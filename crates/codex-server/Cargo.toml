@@ -1,0 +1,40 @@
+[package]
+name = "codex-server"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "codex-server"
+path = "src/main.rs"
+
+[dependencies]
+codex-common = { path = "../codex-common" }
+
+# Async runtime
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures.workspace = true
+
+# Web framework
+axum.workspace = true
+tower.workspace = true
+
+# Serialization
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+# HTTP client (for LLM)
+reqwest.workspace = true
+
+# Utilities
+anyhow.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

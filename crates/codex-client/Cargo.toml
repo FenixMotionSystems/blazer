@@ -1,0 +1,55 @@
+[package]
+name = "codex-client"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "codex"
+path = "src/main.rs"
+
+[features]
+default = ["demo"]
+demo = []
+
+[dependencies]
+codex-common = { path = "../codex-common" }
+codex-core = { path = "../codex-core", features = ["mock"] }
+
+# Async runtime
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures.workspace = true
+
+# TUI
+ratatui.workspace = true
+crossterm.workspace = true
+
+# Database (sessions)
+sqlx.workspace = true
+
+# Filesystem
+walkdir.workspace = true
+ignore.workspace = true
+
+# Serialization
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+# Utilities
+anyhow.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+
+# Fuzzy search
+nucleo.workspace = true
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Config directory
+dirs = "5.0"

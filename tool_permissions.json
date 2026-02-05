@@ -1,0 +1,67 @@
+{
+  "version": "1.0",
+  "description": "Tool permissions configuration - defines which tools auto-execute and which require user confirmation",
+
+  "auto_execute": {
+    "description": "Tools that execute automatically without user confirmation",
+    "tools": [
+      "read_file",
+      "search",
+      "git_status",
+      "git_log",
+      "git_diff"
+    ]
+  },
+
+  "require_confirmation": {
+    "description": "Tools that require user confirmation before execution",
+    "tools": [
+      "write_file",
+      "edit_file",
+      "bash",
+      "git_commit",
+      "git_push",
+      "git_pull",
+      "git_checkout"
+    ]
+  },
+
+  "forbidden": {
+    "description": "Tools that are never allowed to execute",
+    "tools": [
+      "sudo",
+      "rm_rf",
+      "format_disk"
+    ]
+  },
+
+  "bash_rules": {
+    "auto_execute": [
+      "ls", "cat", "echo", "pwd", "which", "file",
+      "grep", "find", "wc", "head", "tail",
+      "cargo check", "cargo test", "cargo clippy",
+      "npm test", "npm run lint",
+      "git status", "git log", "git diff", "git branch"
+    ],
+    "require_confirmation": [
+      "rm", "mv", "cp", "mkdir", "touch", "chmod",
+      "cargo build", "cargo run", "cargo install",
+      "npm install", "npm uninstall", "npm run build",
+      "git add", "git commit", "git push", "git pull",
+      "curl", "wget"
+    ],
+    "forbidden": [
+      "sudo", "su", "dd", "mkfs", "fdisk",
+      "reboot", "shutdown", "poweroff",
+      "kill", "killall", "pkill",
+      "rm -rf /", "rm -rf /*"
+    ]
+  },
+
+  "timeout_seconds": {
+    "default": 30,
+    "bash": 60,
+    "search": 10,
+    "git": 30
+  }
+}

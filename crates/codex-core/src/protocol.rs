@@ -1,0 +1,101 @@
+use serde::{Deserialize, Serialize};
+
+/// Messages sent from host to agent
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HostMessage {
+    /// User input to process
+    UserInput {
+        content: String,
+        context: Vec<ContextFile>,
+    },
+
+    /// Approve a tool execution
+    ApproveTool { tool_id: String },
+
+    /// Reject a tool execution
+    RejectTool { tool_id: String },
+
+    /// Cancel current operation
+    Cancel,
+
+    /// Configure agent settings
+    Configure { config: AgentConfig },
+}
+
+/// Messages sent from agent to host
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentMessage {
+    /// Agent state changed
+    StateChanged { state: String },
+
+    /// Chunk of response being generated
+    ResponseChunk(String),
+
+    /// Thinking/reasoning output
+    ThinkingChunk(String),
+
+    /// Tool execution requested
+    ToolRequest {
+        tool_id: String,
+        tool_name: String,
+        args: serde_json::Value,
+        requires_approval: bool,
+    },
+
+    /// Tool execution progress update
+    ToolProgress {
+        tool_id: String,
+        percent: u8,
+        message: String,
+    },
+
+    /// Tool execution completed
+    ToolCompleted { tool_id: String, result: ToolResult },
+
+    /// Response generation completed
+    ResponseComplete {
+        tokens_used: usize,
+        duration_ms: u64,
+    },
+
+    /// Error occurred
+    Error { message: String },
+}
+
+/// Result of a tool execution
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolResult {
+    pub success: bool,
+    pub output: String,
+    pub error: Option<String>,
+}
+
+/// A file in the context
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContextFile {
+    pub path: String,
+    pub content: String,
+    pub language: Option<String>,
+}
+
+/// Agent configuration
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentConfig {
+    pub model_name: String,
+    pub temperature: f32,
+    pub max_tokens: u32,
+    pub system_prompt: Option<String>,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            model_name: "default".into(),
+            temperature: 0.7,
+            max_tokens: 4096,
+            system_prompt: None,
+        }
+    }
+}

@@ -1,0 +1,108 @@
+use serde_json::Value;
+use walkdir::WalkDir;
+use std::process::Command;
+
+/// Search for text in files using ripgrep
+pub async fn search(args: &Value) -> anyhow::Result<String> {
+    let pattern = args.get("pattern")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Missing 'pattern' argument"))?;
+    
+    let file_pattern = args.get("file_pattern")
+        .and_then(|v| v.as_str());
+    
+    let case_sensitive = args.get("case_sensitive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    
+    let mut cmd = Command::new("rg");
+    
+    if !case_sensitive {
+        cmd.arg("-i");
+    }
+    
+    cmd.arg("--line-number");
+    cmd.arg("--column");
+    cmd.arg(pattern);
+    
+    if let Some(file_pat) = file_pattern {
+        cmd.arg("-g").arg(file_pat);
+    }
+    
+    let output = cmd.output()?;
+    
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.is_empty() {
+            Ok("No matches found".to_string())
+        } else {
+            Err(anyhow::anyhow!("Search failed: {}", stderr))
+        }
+    }
+}
+
+/// Search using walkdir as fallback when ripgrep is not available
+pub async fn search_fallback(args: &Value) -> anyhow::Result<String> {
+    let pattern = args.get("pattern")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Missing 'pattern' argument"))?;
+    
+    let file_pattern = args.get("file_pattern")
+        .and_then(|v| v.as_str());
+    
+    let case_sensitive = args.get("case_sensitive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    
+    let mut results = Vec::new();
+    
+    for entry in WalkDir::new(".")
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+    {
+        let path = entry.path();
+        
+        // Check file pattern if specified
+        if let Some(pat) = file_pattern {
+            if let Some(filename) = path.file_name().and_then(|n| n.to_str()) {
+                if !filename.contains(pat) {
+                    continue;
+                }
+            }
+        }
+        
+        // Search in file content
+        if let Ok(content) = std::fs::read_to_string(path) {
+            for (line_num, line) in content.lines().enumerate() {
+                let search_line = if case_sensitive {
+                    line.to_string()
+                } else {
+                    line.to_lowercase()
+                };
+                let search_pattern = if case_sensitive {
+                    pattern.to_string()
+                } else {
+                    pattern.to_lowercase()
+                };
+                
+                if search_line.contains(&search_pattern) {
+                    results.push(format!(
+                        "{}:{}:{}",
+                        path.display(),
+                        line_num + 1,
+                        line
+                    ));
+                }
+            }
+        }
+    }
+    
+    if results.is_empty() {
+        Ok("No matches found".to_string())
+    } else {
+        Ok(results.join("\n"))
+    }
+}

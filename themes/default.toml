@@ -1,0 +1,59 @@
+# Codex Default Theme (Catppuccin Mocha + Blue Accents)
+
+[base]
+bg = "#1e1e2e"           # Dark background
+bg_alt = "#313244"       # Slightly lighter background
+bg_darker = "#11111b"    # Even darker for modals/tools
+fg = "#cdd6f4"           # Main text color
+fg_dim = "#7f849c"       # Dimmed text (timestamps, etc)
+
+[accents]
+primary = "#89b4fa"      # Blue - main accent
+secondary = "#b4befe"    # Lavender
+accent = "#74c7ec"       # Sky blue
+
+[semantic]
+success = "#a6e3a1"      # Green
+warning = "#f9e2af"      # Yellow
+error = "#f38ba8"        # Red
+info = "#94e2d5"         # Teal
+
+[messages]
+# User messages (WhatsApp style - right side)
+user_bubble_bg = "#89b4fa"         # Blue background
+user_bubble_border = "#74c7ec"     # Sky blue border
+user_text = "#11111b"              # Dark text on blue
+
+# Assistant messages (left side)
+assistant_bubble_bg = "#313244"    # Gray background
+assistant_bubble_border = "#585b70" # Slightly lighter border
+assistant_text = "#cdd6f4"         # Light text
+
+# Tool execution cards
+tool_bubble_bg = "#11111b"         # Darker background
+tool_bubble_border = "#89b4fa"     # Blue border
+tool_text = "#cdd6f4"
+
+# Thinking blocks (collapsible)
+thinking_bg = "#1e1e2e"
+thinking_border = "#585b70"
+thinking_text = "#7f849c"          # Dimmed
+
+[syntax]
+keyword = "#cba6f7"      # Mauve
+function = "#89b4fa"     # Blue
+string = "#a6e3a1"       # Green
+comment = "#585b70"      # Gray
+type = "#f9e2af"         # Yellow
+operator = "#f38ba8"     # Red
+
+[diff]
+added = "#a6e3a1"        # Green for added lines
+removed = "#f38ba8"      # Red for removed lines
+modified = "#f9e2af"     # Yellow for modified lines
+
+[ui]
+border_active = "#89b4fa"    # Blue for active/focused
+border_inactive = "#313244"  # Gray for inactive
+selection = "#89b4fa"        # Blue selection
+cursor = "#f5e0dc"           # Rosewater cursor

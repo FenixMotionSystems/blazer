@@ -1,0 +1,41 @@
+# Codex Server Configuration Example
+# Copy to ~/.config/codex/server.toml and modify as needed
+
+[llm]
+# LLM provider: "ollama" or "lmstudio"
+provider = "ollama"
+
+# Base URL for the LLM API
+base_url = "http://localhost:11434"
+
+# Model name (e.g., april-v1.6, glm-4.7b-flash-reap)
+model = "april-v1.6"
+
+# Temperature (0.0 = deterministic, 1.0 = creative)
+temperature = 0.2
+
+# Maximum tokens to generate
+max_tokens = 4096
+
+# Top-p sampling
+top_p = 0.9
+
+[server]
+# Host to bind to (0.0.0.0 for all interfaces)
+host = "0.0.0.0"
+
+# Port to listen on
+port = 8080
+
+# Enable request logging
+log_requests = true
+
+[context]
+# Maximum context window size
+max_tokens = 16384
+
+# Repository map token budget (% of max)
+repo_map_percent = 15
+
+# Compression threshold (start compressing old messages after N)
+compress_after = 20

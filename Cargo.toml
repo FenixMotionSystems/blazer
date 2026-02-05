@@ -1,0 +1,61 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/codex-common",
+    "crates/codex-core",
+    "crates/codex-server", 
+    "crates/codex-client",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Javier"]
+license = "MIT"
+
+[workspace.dependencies]
+# Async runtime
+tokio = { version = "1.35", features = ["full"] }
+tokio-tungstenite = "0.21"
+futures = "0.3"
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+
+# WebSocket
+axum = { version = "0.7", features = ["ws"] }
+tower = "0.4"
+
+# Database (client-side sessions)
+sqlx = { version = "0.7", features = ["runtime-tokio-native-tls", "sqlite"] }
+
+# TUI (client-side)
+ratatui = "0.25"
+crossterm = "0.27"
+
+# Filesystem
+walkdir = "2.4"
+ignore = "0.4"
+
+# Utilities
+anyhow = "1.0"
+thiserror = "1.0"
+uuid = { version = "1.6", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+# HTTP client (for LLM requests)
+reqwest = { version = "0.11", features = ["json", "stream"] }
+
+# Tree-sitter (for AST parsing)
+tree-sitter = "0.20"
+
+# Fuzzy search
+nucleo = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

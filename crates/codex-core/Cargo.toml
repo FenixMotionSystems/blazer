@@ -1,0 +1,43 @@
+[package]
+name = "codex-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+codex-common = { path = "../codex-common" }
+
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+# Diff computation
+similar = "2.4"
+
+# Filesystem
+walkdir.workspace = true
+ignore.workspace = true
+
+# HTTP client (for LLM requests)
+reqwest.workspace = true
+
+# Tree-sitter (for AST parsing)
+tree-sitter.workspace = true
+
+# Fuzzy search
+nucleo.workspace = true
+
+# Async traits
+async-trait = "0.1"
+
+[features]
+default = []
+mock = []  # Enable mock agent for testing
+
+[dev-dependencies]
+tokio-test = "0.4"
