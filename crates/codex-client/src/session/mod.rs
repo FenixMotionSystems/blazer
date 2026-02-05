@@ -1,4 +1,5 @@
-// Session management - SQLite-based session storage
+// Session management - SQLite-based session storage (skeleton)
+#![allow(dead_code)]
 
 use anyhow::Result;
 use codex_common::Session;
@@ -10,7 +11,7 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
-    pub async fn new(db_path: PathBuf) -> Result<Self> {
+    pub async fn new(_db_path: PathBuf) -> Result<Self> {
         // TODO: Initialize SQLite database
         // let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}", db_path.display())).await?;
         // TODO: Run migrations
@@ -30,17 +31,17 @@ impl SessionManager {
         Ok(Session::new(name, mode, workspace.display().to_string()))
     }
 
-    pub async fn list_for_workspace(&self, workspace: &PathBuf) -> Result<Vec<Session>> {
+    pub async fn list_for_workspace(&self, _workspace: &PathBuf) -> Result<Vec<Session>> {
         // TODO: Query database
         Ok(Vec::new())
     }
 
-    pub async fn load_session(&mut self, id: &str) -> Result<Session> {
+    pub async fn load_session(&mut self, _id: &str) -> Result<Session> {
         // TODO: Query database
         unimplemented!()
     }
 
-    pub async fn delete_session(&mut self, id: &str) -> Result<()> {
+    pub async fn delete_session(&mut self, _id: &str) -> Result<()> {
         // TODO: Delete from database
         Ok(())
     }

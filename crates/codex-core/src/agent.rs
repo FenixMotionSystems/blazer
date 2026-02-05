@@ -1,9 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use tokio::sync::mpsc;
 
 use crate::protocol::{HostMessage, AgentMessage};
-use crate::tools::{ToolExecutor, ToolExecution, ToolStatus};
+use crate::tools::{ToolExecutor, ToolExecution};
 
 /// Core agent that manages conversation state and tool execution
 pub struct Agent {
@@ -78,7 +77,7 @@ impl Agent {
     /// Process a message from the host
     pub async fn process_message(&mut self, message: HostMessage) -> anyhow::Result<()> {
         match message {
-            HostMessage::UserInput { content, context } => {
+            HostMessage::UserInput { content, context: _ } => {
                 self.set_state(AgentState::Processing).await?;
                 
                 // TODO: Send to LLM and process response
@@ -98,7 +97,7 @@ impl Agent {
                 self.tool_executor.cancel_all().await?;
                 self.set_state(AgentState::Idle).await?;
             }
-            HostMessage::Configure { config } => {
+            HostMessage::Configure { config: _ } => {
                 // Update configuration
             }
         }

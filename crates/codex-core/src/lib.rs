@@ -1,3 +1,5 @@
+#![allow(ambiguous_glob_reexports)]
+
 pub mod agent;
 pub mod context;
 pub mod diff;

@@ -1,6 +1,7 @@
 use ratatui::style::Color;
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct Theme {
     // Base colors
     pub bg: Color,
@@ -86,8 +87,9 @@ impl Theme {
         }
     }
     
+    #[allow(dead_code)]
     pub fn load_from_toml(path: &std::path::Path) -> anyhow::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
+        let _content = std::fs::read_to_string(path)?;
         // TODO: Parse TOML and convert to Theme
         // For now, return default
         Ok(Self::default())

@@ -31,8 +31,6 @@ pub fn compute_diff(old: &str, new: &str) -> DiffResult {
     let mut current_hunk: Option<DiffHunk> = None;
     let mut old_line = 1usize;
     let mut new_line = 1usize;
-    let mut hunk_old_start = 0usize;
-    let mut hunk_new_start = 0usize;
 
     for change in diff.iter_all_changes() {
         match change.tag() {
@@ -61,16 +59,11 @@ pub fn compute_diff(old: &str, new: &str) -> DiffResult {
                 let line = change.value().to_string();
 
                 if current_hunk.is_none() {
-                    hunk_old_start = old_line.saturating_sub(3);
-                    hunk_new_start = new_line.saturating_sub(3);
                     current_hunk = Some(DiffHunk {
-                        old_start: hunk_old_start,
-                        new_start: hunk_new_start,
+                        old_start: old_line.saturating_sub(3),
+                        new_start: new_line.saturating_sub(3),
                         changes: Vec::new(),
                     });
-
-                    // Add context lines before the change
-                    // This is simplified - in production you'd want proper context handling
                 }
 
                 if let Some(ref mut hunk) = current_hunk {
@@ -83,11 +76,9 @@ pub fn compute_diff(old: &str, new: &str) -> DiffResult {
                 let line = change.value().to_string();
 
                 if current_hunk.is_none() {
-                    hunk_old_start = old_line.saturating_sub(3);
-                    hunk_new_start = new_line.saturating_sub(3);
                     current_hunk = Some(DiffHunk {
-                        old_start: hunk_old_start,
-                        new_start: hunk_new_start,
+                        old_start: old_line.saturating_sub(3),
+                        new_start: new_line.saturating_sub(3),
                         changes: Vec::new(),
                     });
                 }

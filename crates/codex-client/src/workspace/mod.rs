@@ -1,4 +1,5 @@
-// Workspace file indexer for @ mentions
+// Workspace file indexer for @ mentions (skeleton)
+#![allow(dead_code)]
 
 use anyhow::Result;
 use std::path::PathBuf;

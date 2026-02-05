@@ -1,7 +1,5 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use tokio::process::Command;
-use tokio::time::{timeout, Duration};
 
 /// Tool definitions and execution trait
 pub mod bash;
@@ -313,7 +311,7 @@ impl ToolExecutor {
     }
 
     pub async fn approve_tool(&mut self, tool_id: &str) -> anyhow::Result<()> {
-        if let Some(execution) = self.pending_approvals.remove(tool_id) {
+        if let Some(_execution) = self.pending_approvals.remove(tool_id) {
             // Execute the approved tool
         }
         Ok(())
