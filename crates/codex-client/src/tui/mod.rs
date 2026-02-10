@@ -1661,13 +1661,21 @@ fn render_input_area(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Them
 }
 
 fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Theme) {
+    let llm_status = app.llm_client.as_ref().map(|llm| format!("LLM: {}", llm.model));
+
     let (icon, text, color) = match &app.status {
-        AppStatus::Starting => ("◐", "Starting", theme.warning),
-        AppStatus::MockMode => ("◉", "Mock", theme.info),
-        AppStatus::Generating => ("◐", "Generating", theme.accent),
-        AppStatus::WaitingApproval => ("⚠", "Pendiente: 1 Sí  2 Siempre  3 No  Esc Cancel", theme.warning),
-        AppStatus::Error(m) => ("✗", m.as_str(), theme.error),
-        _ => ("●", "Ready", theme.success),
+        AppStatus::Starting => ("◐", "Starting".to_string(), theme.warning),
+        AppStatus::MockMode => {
+            if let Some(ref status) = llm_status {
+                ("◉", status.clone(), theme.success)
+            } else {
+                ("◉", "Mock".to_string(), theme.info)
+            }
+        },
+        AppStatus::Generating => ("◐", "Generating".to_string(), theme.accent),
+        AppStatus::WaitingApproval => ("⚠", "Pendiente: 1 Sí  2 Siempre  3 No  Esc Cancel".to_string(), theme.warning),
+        AppStatus::Error(m) => ("✗", m.clone(), theme.error),
+        _ => ("●", "Ready".to_string(), theme.success),
     };
 
     let status = Line::from(vec![

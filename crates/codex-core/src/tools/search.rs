@@ -43,6 +43,43 @@ pub async fn search(args: &Value) -> anyhow::Result<String> {
     }
 }
 
+/// Find files by glob pattern using walkdir
+pub async fn glob_files(args: &Value) -> anyhow::Result<String> {
+    let pattern = args.get("pattern")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Missing 'pattern' argument"))?;
+
+    let base_path = args.get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or(".");
+
+    let glob_pattern = glob::Pattern::new(pattern)
+        .map_err(|e| anyhow::anyhow!("Invalid glob pattern '{}': {}", pattern, e))?;
+
+    let mut files = Vec::new();
+    for entry in WalkDir::new(base_path)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+    {
+        let path = entry.path();
+        if let Some(path_str) = path.to_str() {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            // Match against both full relative path and filename
+            if glob_pattern.matches(path_str) || glob_pattern.matches(name) {
+                files.push(path_str.to_string());
+            }
+        }
+    }
+
+    files.sort();
+    if files.is_empty() {
+        Ok(format!("No files matching '{}'", pattern))
+    } else {
+        Ok(files.join("\n"))
+    }
+}
+
 /// Search using walkdir as fallback when ripgrep is not available
 pub async fn search_fallback(args: &Value) -> anyhow::Result<String> {
     let pattern = args.get("pattern")

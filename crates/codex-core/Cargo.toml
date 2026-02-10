@@ -22,6 +22,7 @@ similar = "2.4"
 # Filesystem
 walkdir.workspace = true
 ignore.workspace = true
+glob.workspace = true
 
 # HTTP client (for LLM requests)
 reqwest.workspace = true
