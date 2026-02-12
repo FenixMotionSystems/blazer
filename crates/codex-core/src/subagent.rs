@@ -63,19 +63,12 @@ pub struct SubAgentMission {
 }
 
 /// Minimal context — only what the sub-agent needs to see.
-/// This is the "surgical context" that avoids polluting the sub-agent
-/// with irrelevant chat history.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubAgentContext {
-    /// Full file contents that the sub-agent can read AND modify
     pub input_files: Vec<ContextFile>,
-    /// Interface-only files (signatures, types, not full content)
-    /// Used when the sub-agent needs to know about dependencies
-    /// without loading full files into context
     pub interface_files: Vec<ContextFile>,
-    /// Additional context notes from the main chat
-    /// (e.g., "The user wants argon2, not bcrypt")
     pub notes: Vec<String>,
+    pub verification_commands: Vec<String>, // e.g. ["cargo check", "cargo test"]
 }
 
 /// A file provided as context to the sub-agent.
@@ -119,37 +112,42 @@ impl Default for OutputContract {
     }
 }
 
-// =============================================================================
-// Sub-Agent Result — What comes back from the sub-agent
-// =============================================================================
-
-/// Parsed result from a sub-agent execution.
+/// Result of a sub-agent execution
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubAgentResult {
     /// Short summary for the main chat context (≤200 chars)
-    /// This is what replaces 100 lines of diff in the conversation
     pub summary: String,
-    /// Full unified diff (stored in logs, NOT in chat context)
+    /// Full unified diff (stored in logs)
     pub diff: String,
     /// Files that were changed
     pub files_changed: Vec<String>,
     /// Execution status
     pub status: SubAgentStatus,
-    /// Any remaining errors
-    pub errors: Vec<String>,
+    /// Any remaining errors or warnings
+    pub reports: Vec<ExecutionReport>,
     /// How many iterations the sub-agent took
     pub iterations_used: u32,
-    /// Full raw output (for debugging, never enters chat context)
-    pub raw_output: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExecutionReport {
+    pub level: ReportLevel,
+    pub message: String,
+    pub source: String, // e.g., "cargo check", "eslint", "clippy"
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportLevel {
+    Error,
+    Warning,
+    Info,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SubAgentStatus {
-    /// Task completed successfully
     Success,
-    /// Task partially completed (some changes made, some errors remain)
     Partial,
-    /// Task failed entirely
     Failed,
 }
 
@@ -228,18 +226,28 @@ impl SubAgentTask {
             "ITERACIONES: Tienes un máximo de {} intentos.\n",
             self.max_iterations
         ));
+        prompt.push_str("PROCESO DE VERIFICACIÓN:\n");
+        for cmd in &self.context.verification_commands {
+            prompt.push_str(&format!("  • Ejecuta `{}` después de cada cambio\n", cmd));
+        }
         prompt.push_str(concat!(
-            "En cada iteración:\n",
+            "\nReglas de iteración:\n",
             "  1. Aplica los cambios\n",
-            "  2. Verifica (compilación, tests, clippy según aplique)\n",
-            "  3. Si hay errores, corrígelos en la siguiente iteración\n",
-            "  4. Si el mismo error persiste 3 veces, reporta FAILED\n",
-            "  5. Si errores distintos van apareciendo, sigue iterando con más detalle\n\n",
+            "  2. Verifica ejecutando los comandos de verificación mencionados arriba\n",
+            "  3. Si hay errores o warnings de compilación, corrígelos\n",
+            "  4. Reporta detalladamente qué errores son tuyos y cuáles externos\n\n",
         ));
 
         // === Output Contract ===
+        let mut contract = self.output_contract.clone();
+        contract.format_instructions.push_str(concat!(
+            "\nEl <SUMMARY> debe seguir este formato:\n",
+            "\"Cambios hechos: [lista], Warnings: [menores/mayores en...], Errores: [detalles si los hay]\"\n",
+            "Diferencia claramente si el error es debido a tu código o si ya existía en el entorno."
+        ));
+
         prompt.push_str("OUTPUT FORMAT:\n");
-        prompt.push_str(&self.output_contract.format_instructions);
+        prompt.push_str(&contract.format_instructions);
         prompt.push('\n');
 
         prompt
@@ -484,3 +492,44 @@ impl SubAgentTracker {
         self.attempts.clear();
     }
 }
+
+// =============================================================================
+// Plan Mode — Specialized sub-agent for planning
+// =============================================================================
+
+/// A specialized sub-agent for planning and analysis
+pub struct PlanSubAgent {
+    pub role: String,
+    pub specialization: PlanSpecialization,
+    pub context: SubAgentContext,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum PlanSpecialization {
+    /// Analyze Rust codebase
+    Rust,
+    /// Analyze TypeScript/JavaScript codebase
+    TypeScript,
+    /// Analyze CSS/Styles
+    CSS,
+    /// Analyze HTML/Structure
+    HTML,
+    /// Analyze backend logic
+    Backend,
+    /// Analyze frontend logic
+    Frontend,
+    /// Analyze database schema
+    Database,
+    /// Analyze architecture
+    Architecture,
+    /// Analyze for debugging
+    Debug,
+}
+
+impl PlanSubAgent {
+    /// Generate a prompt for a planning sub-agent
+    pub fn to_prompt(&self) -> String {
+        let mut prompt = String::with_capacity(4096);
+        \n        // Role\n        prompt.push_str(&format!(\n            \"ROLE: Eres un especialista en {} para análisis y planificación.\\n\\n\",\n            self.role\n        ));\n        \n        // Specialization\n        prompt.push_str(&format!(\n            \"SPECIALIZATION: {}\\n\\n\",\n            match self.specialization {\n                PlanSpecialization::Rust => \"Rust\",\n                PlanSpecialization::TypeScript => \"TypeScript/JavaScript\",\n                PlanSpecialization::CSS => \"CSS/Styles\",\n                PlanSpecialization::HTML => \"HTML/Structure\",\n                PlanSpecialization::Backend => \"Backend Logic\",\n                PlanSpecialization::Frontend => \"Frontend Logic\",\n                PlanSpecialization::Database => \"Database Schema\",\n                PlanSpecialization::Architecture => \"Architecture\",\n                PlanSpecialization::Debug => \"Debugging\",\n            }\n        ));\n        \n        // Instructions\n        prompt.push_str(\"INSTRUCTIONS:\\n\");\n        prompt.push_str(\"1. Read and analyze the provided files\\n\");\n        prompt.push_str(\"2. Identify patterns, issues, and opportunities\\n\");\n        prompt.push_str(\"3. Do NOT make any changes\\n\");\n        prompt.push_str(\"4. Return a structured summary with findings\\n\");\n        prompt.push_str(\"5. Be specific about what needs to be done\\n\\n\");\n        \n        // Context\n        if !self.context.input_files.is_empty() {\n            prompt.push_str(\"FILES TO ANALYZE:\\n\");\n            for file in &self.context.input_files {\n                prompt.push_str(&format!(\n                    \"\\n--- {} ---\\n{}\\n\",\n                    file.path, file.content\n                ));\n            }\n            prompt.push('\\n');\n        }\n        \n        // Output format\n        prompt.push_str(\"OUTPUT FORMAT (respond ONLY with these tags):\\n\");\n        prompt.push_str(\"<ANALYSIS>\\n\");\n        prompt.push_str(\"  <SUMMARY>Brief summary of findings</SUMMARY>\\n\");\n        prompt.push_str(\"  <ISSUES>List of issues found (one per line)</ISSUES>\\n\");\n        prompt.push_str(\"  <OPPORTUNITIES>List of improvement opportunities</OPPORTUNITIES>\\n\");\n        prompt.push_str(\"  <RECOMMENDATIONS>Specific recommendations</RECOMMENDATIONS>\\n\");\n        prompt.push_str(\"</ANALYSIS>\\n\");\n        prompt.push_str(\"NO explanations outside these tags.\\n\");\n        \n        prompt\n    }\n}\n\n// =============================================================================
+// Plan Coordinator — Manages multiple planning sub-agents
+// =============================================================================\n\n/// Coordinates multiple planning sub-agents\npub struct PlanCoordinator {\n    pub agents: Vec<PlanSubAgent>,\n    pub workspace_root: String,\n}\n\nimpl PlanCoordinator {\n    /// Create a new plan coordinator\n    pub fn new(workspace_root: String) -> Self {\n        Self {\n            agents: Vec::new(),\n            workspace_root,\n        }\n    }\n    \n    /// Add a planning sub-agent for a specific specialization\n    pub fn add_agent(&mut self, specialization: PlanSpecialization, context: SubAgentContext) {\n        let role = match specialization {\n            PlanSpecialization::Rust => \"Rust Code Analyzer\",\n            PlanSpecialization::TypeScript => \"TypeScript Code Analyzer\",\n            PlanSpecialization::CSS => \"CSS Style Analyzer\",\n            PlanSpecialization::HTML => \"HTML Structure Analyzer\",\n            PlanSpecialization::Backend => \"Backend Logic Analyzer\",\n            PlanSpecialization::Frontend => \"Frontend Logic Analyzer\",\n            PlanSpecialization::Database => \"Database Schema Analyzer\",\n            PlanSpecialization::Architecture => \"Architecture Analyzer\",\n            PlanSpecialization::Debug => \"Debugging Specialist\",\n        };\n        \n        self.agents.push(PlanSubAgent {\n            role: role.to_string(),\n            specialization,\n            context,\n        });\n    }\n    \n    /// Generate prompts for all agents\n    pub fn generate_prompts(&self) -> Vec<String> {\n        self.agents.iter().map(|agent| agent.to_prompt()).collect()\n    }\n    \n    /// Combine analysis results into a comprehensive plan\n    pub fn combine_analyses(&self, analyses: Vec<String>) -> String {\n        let mut combined = String::new();\n        combined.push_str(\"COMPREHENSIVE ANALYSIS:\\n\\n\");\n        \n        for (i, analysis) in analyses.iter().enumerate() {\n            combined.push_str(&format!(\"=== Analysis {} ===\\n\", i + 1));\n            combined.push_str(analysis);\n            combined.push_str(\"\\n\\n\");\n        }\n        \n        combined.push_str(\"\\n=== COMBINED RECOMMENDATIONS ===\\n\");\n        combined.push_str(\"Based on all analyses, here is the recommended plan:\\n\\n\");\n        \n        combined\n    }\n}

@@ -42,5 +42,15 @@ When planning features, provide:
 - `read_file` extensively to understand current structure
 - `search` to find related code and patterns
 - `git` to understand history and evolution
+- `ask_user` to clarify requirements
+
+## Plan Mode Integration
+When a request requires planning:
+1. Enter Planning state
+2. Analyze the request and codebase
+3. Use AskUser tool if needed
+4. Create a structured plan
+5. Present plan to user for approval
+6. Execute plan through sub-agents
 
 Think before building. Good architecture prevents future problems.

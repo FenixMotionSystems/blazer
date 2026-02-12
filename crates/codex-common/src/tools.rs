@@ -62,6 +62,15 @@ pub enum ToolType {
     /// Read-only.
     Lsp,
 
+    // --- User Interaction ---
+    /// Ask the user a question and get their response.
+    /// This allows the LLM to ask questions without breaking its chain of thought.
+    AskUser,
+
+    // --- Planning & State ---
+    /// Manage a structured todo list to track progress and plan tasks.
+    ManageTodoList,
+
     // --- Backward compatibility alias ---
     /// Legacy alias for Grep. Will be removed in future.
     #[serde(alias = "search")]
@@ -83,6 +92,8 @@ impl ToolType {
             Self::ImageAnalysis => "image_analysis",
             Self::SubAgent => "sub_agent",
             Self::Lsp => "lsp",
+            Self::AskUser => "ask_user",
+            Self::ManageTodoList => "manage_todo_list",
             Self::Search => "grep", // Legacy → maps to grep
         }
     }
@@ -103,6 +114,8 @@ impl ToolType {
             "image_analysis" | "vision" | "ImageAnalysis" => Some(Self::ImageAnalysis),
             "sub_agent" | "SubAgent" | "agent" => Some(Self::SubAgent),
             "lsp" | "Lsp" => Some(Self::Lsp),
+            "ask_user" | "AskUser" | "question" => Some(Self::AskUser),
+            "manage_todo_list" | "todo" | "Todo" => Some(Self::ManageTodoList),
             _ => None,
         }
     }
@@ -113,7 +126,7 @@ impl ToolType {
             Self::WriteFile => "Create or overwrite a file with full content",
             Self::EditFile => "Edit a file with precise string replacements (old_string → new_string)",
             Self::Grep => "Search file contents using regex patterns (ripgrep)",
-            Self::Glob => "Find files by glob pattern (e.g., **/*.rs)",
+            Self::Glob => "Find files by glob pattern (e.g., '**/*.rs', 'src/**/*.ts')",
             Self::Bash => "Execute a shell command with configurable timeout",
             Self::Git => "Execute git operations (status, diff, log, commit, etc.)",
             Self::WebFetch => "Fetch a URL and process its content (client-side)",
@@ -122,6 +135,8 @@ impl ToolType {
             Self::SubAgent => "Spawn a specialized sub-agent for a focused task",
             Self::Lsp => "Query LSP for code intelligence (hover, definitions, references)",
             Self::Search => "Search file contents (legacy alias for grep)",
+            Self::AskUser => "Ask the user a question and get their response",
+            Self::ManageTodoList => "Manage a structured todo list to track progress and plan tasks",
         }
     }
 
@@ -139,7 +154,9 @@ impl ToolType {
             Self::ImageAnalysis => "👁",
             Self::SubAgent => "🤖",
             Self::Lsp => "💡",
-            Self::Search => "🔍",
+            Self::AskUser => "💬",
+            Self::ManageTodoList => "✅",
+            Self::Search => "🔍", // Legacy alias
         }
     }
 
@@ -152,23 +169,23 @@ impl ToolType {
         matches!(self,
             Self::ReadFile | Self::Grep | Self::Glob |
             Self::Lsp | Self::Search | Self::WebFetch | Self::WebSearch |
-            Self::ImageAnalysis
+            Self::ImageAnalysis | Self::AskUser | Self::ManageTodoList
         )
     }
 
     /// Tools that can modify or destroy files/state.
     pub fn is_destructive(&self) -> bool {
-        matches!(self, Self::WriteFile | Self::EditFile | Self::Bash)
+        matches!(self, Self::WriteFile | Self::EditFile | Self::Bash | Self::Git | Self::SubAgent)
     }
 
     /// Tools that require network access (executed on client side).
     pub fn is_network(&self) -> bool {
-        matches!(self, Self::WebFetch | Self::WebSearch)
+        matches!(self, Self::WebFetch | Self::WebSearch | Self::ImageAnalysis)
     }
 
     /// Tools that are internal (not directly callable by user, used by agent).
     pub fn is_internal(&self) -> bool {
-        matches!(self, Self::SubAgent)
+        matches!(self, Self::SubAgent | Self::AskUser)
     }
 
     /// All tool types in canonical order (for schema generation, UI, etc.)
@@ -186,6 +203,7 @@ impl ToolType {
             Self::ImageAnalysis,
             Self::SubAgent,
             Self::Lsp,
+            Self::AskUser,
         ]
     }
 
@@ -439,6 +457,41 @@ impl ToolType {
                 },
                 "required": ["action", "path"]
             }),
+
+            Self::AskUser => serde_json::json!({
+                "type": "object",
+                "properties": {
+// Removed from this history: it came from another project and was rewritten later.
+                        "items": { "type": "string" },
+                        "description": "Predefined options for the user"
+                    },
+                    "allow_freeform": {
+                        "type": "boolean",
+                        "description": "Allow freeform text input"
+                    }
+                },
+                "required": ["question"]
+            }),
+
+            Self::ManageTodoList => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "todo_list": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "integer" },
+                                "title": { "type": "string" },
+                                "status": { "type": "string", "enum": ["not-started", "in-progress", "completed"] }
+                            },
+                            "required": ["id", "title", "status"]
+                        },
+                        "description": "The complete list of todos"
+                    }
+                },
+                "required": ["todo_list"]
+            }),
         }
     }
 
@@ -458,6 +511,8 @@ impl ToolType {
             Self::ImageAnalysis => "image_path: str, prompt: str",
             Self::SubAgent => "role: str, task: str, context_files?: [str], constraints?: [str]",
             Self::Lsp => "action: str, path: str, line?: int, column?: int",
+            Self::AskUser => "question: str, options?: [str], allow_freeform?: bool",
+            Self::ManageTodoList => "todo_list: [{id: int, title: str, status: str}]",
         };
         format!("{}({}) — {}", self.name(), params, self.description())
     }

@@ -67,6 +67,15 @@ impl ToolExecutor {
 
             // Sub-agent — handled by agent orchestrator, not tool executor
             ToolType::SubAgent => Err(anyhow::anyhow!("SubAgent must be handled by the agent orchestrator")),
+            
+            // Ask user — handled by agent orchestrator, not tool executor
+            ToolType::AskUser => Err(anyhow::anyhow!("AskUser must be handled by the agent orchestrator")),
+
+            // Todo list — handled by agent orchestrator
+            ToolType::ManageTodoList => Err(anyhow::anyhow!("ManageTodoList must be handled by the agent orchestrator")),
+
+            // Plan Mode — handled by agent orchestrator
+            ToolType::PlanMode => Err(anyhow::anyhow!("PlanMode must be handled by the agent orchestrator")),
 
             // Code intelligence
             ToolType::Lsp => Err(anyhow::anyhow!("LSP tool not yet implemented")),
