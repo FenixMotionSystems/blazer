@@ -179,6 +179,8 @@ pub enum CompactionEvent {
         tokens_before: usize,
         tokens_after: usize,
         tokens_freed: usize,
+        /// Number of summary phases (always 3 in current implementation)
+        summary_phases: u8,
     },
     /// Compaction failed (should not block the user)
     Failed {
@@ -235,43 +237,485 @@ impl SessionFileInfo {
 }
 
 // =============================================================================
-// Summary Format
+// Compaction Prompt Template
 // =============================================================================
 
-/// The compacted summary message that replaces N messages in the conversation.
-/// This is what the model sees after compaction.
+/// System prompt for the compaction sub-agent.
+/// The model receives this + the messages to compact, and must output
+/// a structured 3-phase summary.
+pub const COMPACTION_PROMPT: &str = r#"You are a conversation compactor. Your job is to compress a conversation into a 3-phase summary. You MUST output EXACTLY this XML format:
+
+<COMPACTION>
+<BRIEF>
+A concise overview of what was discussed and done. 2-4 sentences maximum.
+Example: "User asked to implement authentication. I added JWT middleware in auth.rs, created user model in models/user.rs, and added login/register endpoints. User then asked for rate limiting."
+</BRIEF>
+<EVENTS>
+Detailed chronological events. For each significant action, mention:
+- What the problem/request was
+- What files/functions were affected (NO code, just names)
+- What was the outcome
+Example: "1. Added JWT auth: created auth/middleware.rs with verify_token(), modified main.rs to add auth routes. 2. User reported bug in token refresh - fixed expiry logic in auth/token.rs::refresh(). 3. Added rate limiter: new file middleware/rate_limit.rs, configured in config.rs."
+</EVENTS>
+<CURRENT_STATE>
+What was being worked on right before compaction. What's pending. Reference the todo list if items exist.
+Example: "Was implementing rate limiting tests. The middleware is done but tests are incomplete. See todo list for remaining items. For full conversation: {jsonl_path}"
+</CURRENT_STATE>
+</COMPACTION>
+
+RULES:
+- NEVER include code snippets, only file names and function names
+- Keep BRIEF under 100 words
+- Keep EVENTS factual and chronological
+- CURRENT_STATE must mention what was actively being worked on
+- If there's a todo list, reference it instead of repeating items
+- Replace {jsonl_path} with the actual path provided
+"#;
+
+// =============================================================================
+// Summary Format (3-Phase)
+// =============================================================================
+
+/// 3-phase compaction summary.
+/// Phase 1: Brief overview of everything discussed/done
+/// Phase 2: Detailed events with files/functions (no code)
+/// Phase 3: Current state, what was being worked on, link to JSONL
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompactionSummary {
-    /// The dense summary text
-    pub text: String,
+    /// Phase 1: Brief overview
+    /// "First X was discussed, I implemented Y, user asked for Z..."
+    pub brief: String,
+
+    /// Phase 2: Detailed events (problem->solution, files affected)
+    /// "Initial problem was error in foo(). Modified bar.rs and baz.rs.
+    ///  Refactored the handler in handler.rs::process_request()..."
+    /// NO code snippets, only names of files/functions.
+    pub events: String,
+
+    /// Phase 3: Current state + what was being worked on + TODO reference
+    /// "Was working on the auth middleware. See todo list for remaining items.
+    ///  For full chat history: session_abc123_part1.jsonl"
+    pub current_state: String,
+
+    /// Reference to original JSONL file for the compacted messages
+    pub original_jsonl: String,
+
     /// How many messages were compacted
     pub messages_compacted: usize,
     /// Estimated tokens in the original messages
     pub original_tokens: usize,
-    /// Whether this is a continuation of a previous session
-    pub is_continuation: bool,
+    /// Estimated tokens in this summary
+    pub summary_tokens: usize,
     /// Part number (for multi-compaction sessions)
     pub part: u32,
+    /// Whether this is a continuation of a previous compaction
+    pub is_continuation: bool,
+    /// Todo list summary at time of compaction (from TodoList::summary_for_compaction)
+    pub todo_snapshot: Option<String>,
 }
 
 impl CompactionSummary {
-    /// Format as a system message for injection into conversation
+    /// Format as a system message for injection into the conversation.
+    /// The model sees this as context after compaction.
     pub fn to_system_message(&self) -> String {
-        format!(
-            "[Sesión compactada: {} msgs anteriores → resumen. Parte {}]\n\n{}",
+        let mut msg = format!(
+            "[Session compacted: {} messages \u{2192} summary. Part {}]\n\n",
+            self.messages_compacted, self.part
+        );
+
+        msg.push_str("## Overview\n");
+        msg.push_str(&self.brief);
+        msg.push_str("\n\n## Key Events\n");
+        msg.push_str(&self.events);
+        msg.push_str("\n\n## Current State\n");
+        msg.push_str(&self.current_state);
+
+        if let Some(ref todos) = self.todo_snapshot {
+            msg.push_str("\n\n## Active Todo List\n");
+            msg.push_str(todos);
+        }
+
+        msg.push_str(&format!(
+            "\n\n[Full conversation history: {}]",
+            self.original_jsonl
+        ));
+
+        msg
+    }
+
+    /// Compact display for the UI compaction marker.
+    /// Returns a CompactionMarker with collapsed/expanded views.
+    pub fn ui_marker(&self) -> CompactionMarker {
+        let collapsed_text = format!(
+            "Session compacted: {} messages, ~{} tokens freed (part {})",
             self.messages_compacted,
+            self.original_tokens.saturating_sub(self.summary_tokens),
             self.part,
-            self.text
-        )
+        );
+
+        CompactionMarker {
+            collapsed_text,
+            phase1_brief: self.brief.clone(),
+            phase2_events: self.events.clone(),
+            phase3_current: self.current_state.clone(),
+            tokens_before: self.original_tokens,
+            tokens_after: self.summary_tokens,
+            original_jsonl: self.original_jsonl.clone(),
+            part: self.part,
+        }
     }
 
     /// Marker for the UI to show "this is a continuation"
     pub fn continuation_banner(&self) -> String {
         format!(
-            "Esta sesión es continuación de una anterior. \
-            {} mensajes anteriores compactados (parte {}).",
+            "This session continues from a previous one. \
+            {} earlier messages compacted (part {}).",
             self.messages_compacted,
             self.part
         )
+    }
+}
+
+// =============================================================================
+// Compaction Marker (for UI)
+// =============================================================================
+
+/// What the UI shows at the compaction point.
+/// Expandable: click to see the 3 phases.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CompactionMarker {
+    /// Short one-line summary for the collapsed view
+    pub collapsed_text: String,
+    /// The 3 phases for the expanded view
+    pub phase1_brief: String,
+    pub phase2_events: String,
+    pub phase3_current: String,
+    /// Tokens before compaction (original messages)
+    pub tokens_before: usize,
+    /// Tokens after compaction (summary size)
+    pub tokens_after: usize,
+    /// Link to original JSONL
+    pub original_jsonl: String,
+    /// Part number
+    pub part: u32,
+}
+
+// =============================================================================
+// Compaction Output Parser
+// =============================================================================
+
+/// Parse the model's XML output into a CompactionSummary.
+///
+/// The model is expected to produce output matching the COMPACTION_PROMPT template:
+/// ```xml
+/// <COMPACTION>
+///   <BRIEF>...</BRIEF>
+///   <EVENTS>...</EVENTS>
+///   <CURRENT_STATE>...</CURRENT_STATE>
+/// </COMPACTION>
+/// ```
+pub fn parse_compaction_output(
+    xml: &str,
+    messages_compacted: usize,
+    original_tokens: usize,
+    part: u32,
+    original_jsonl: &str,
+    todo_snapshot: Option<String>,
+) -> Result<CompactionSummary, String> {
+    let brief = extract_tag(xml, "BRIEF")?;
+    let events = extract_tag(xml, "EVENTS")?;
+    let current_state = extract_tag(xml, "CURRENT_STATE")?
+        .replace("{jsonl_path}", original_jsonl);
+
+    let summary_tokens = estimate_tokens(&brief)
+        + estimate_tokens(&events)
+        + estimate_tokens(&current_state);
+
+    Ok(CompactionSummary {
+        brief,
+        events,
+        current_state,
+        original_jsonl: original_jsonl.to_string(),
+        messages_compacted,
+        original_tokens,
+        summary_tokens,
+        part,
+        is_continuation: part > 1,
+        todo_snapshot,
+    })
+}
+
+/// Extract text content between matching XML tags.
+/// Returns trimmed content or an error if the tag is not found.
+fn extract_tag(xml: &str, tag: &str) -> Result<String, String> {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+
+    let start = xml.find(&open)
+        .ok_or_else(|| format!("Missing opening tag <{}>", tag))?;
+    let end = xml.find(&close)
+        .ok_or_else(|| format!("Missing closing tag </{}>", tag))?;
+
+    let content_start = start + open.len();
+    if content_start > end {
+        return Err(format!("Malformed XML: closing tag <{}> appears before opening tag content", tag));
+    }
+
+    Ok(xml[content_start..end].trim().to_string())
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_estimate_tokens() {
+        // Empty string
+        assert_eq!(estimate_tokens(""), 0);
+
+        // Simple text
+        let tokens = estimate_tokens("hello world foo bar");
+        assert!(tokens > 0);
+    }
+
+    #[test]
+    fn test_trigger_threshold() {
+        let config = CompactionConfig::default();
+        let threshold = config.trigger_threshold();
+        // 8192 * 0.70 = 5734, minus 1024 + 512 = 4198
+        assert_eq!(threshold, 4198);
+    }
+
+    #[test]
+    fn test_check_compaction_not_needed() {
+        let config = CompactionConfig::default();
+        let messages: Vec<(String, String)> = vec![
+            ("user".into(), "hi".into()),
+        ];
+        match check_compaction(&messages, &config, false) {
+            CompactionDecision::NotNeeded { .. } => {}
+            other => panic!("Expected NotNeeded, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_extract_tag_basic() {
+        let xml = "<BRIEF>Hello world</BRIEF>";
+        assert_eq!(extract_tag(xml, "BRIEF").unwrap(), "Hello world");
+    }
+
+    #[test]
+    fn test_extract_tag_with_whitespace() {
+        let xml = "<EVENTS>\n  Some events here\n  More events\n</EVENTS>";
+        let result = extract_tag(xml, "EVENTS").unwrap();
+        assert_eq!(result, "Some events here\n  More events");
+    }
+
+    #[test]
+    fn test_extract_tag_missing_open() {
+        let xml = "no tags here";
+        let result = extract_tag(xml, "BRIEF");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("Missing opening tag"));
+    }
+
+    #[test]
+    fn test_extract_tag_missing_close() {
+        let xml = "<BRIEF>content but no close";
+        let result = extract_tag(xml, "BRIEF");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("Missing closing tag"));
+    }
+
+    #[test]
+    fn test_parse_compaction_output_full() {
+        let xml = r#"
+<COMPACTION>
+<BRIEF>
+User asked to implement auth. I added JWT middleware and user endpoints.
+</BRIEF>
+<EVENTS>
+1. Created auth/middleware.rs with verify_token().
+2. Added user model in models/user.rs.
+3. Fixed token refresh bug in auth/token.rs::refresh().
+</EVENTS>
+<CURRENT_STATE>
+Was working on rate limiting tests. See todo list for remaining items.
+For full conversation: {jsonl_path}
+</CURRENT_STATE>
+</COMPACTION>
+"#;
+
+        let summary = parse_compaction_output(
+            xml,
+            42,
+            5000,
+            2,
+            "session_abc_part1.jsonl",
+            Some("- [x] Add auth\n- [ ] Add rate limiting tests".into()),
+        ).unwrap();
+
+        assert_eq!(summary.messages_compacted, 42);
+        assert_eq!(summary.original_tokens, 5000);
+        assert_eq!(summary.part, 2);
+        assert!(summary.is_continuation);
+        assert_eq!(summary.original_jsonl, "session_abc_part1.jsonl");
+        assert!(summary.brief.contains("JWT middleware"));
+        assert!(summary.events.contains("verify_token()"));
+        // {jsonl_path} should be replaced
+        assert!(summary.current_state.contains("session_abc_part1.jsonl"));
+        assert!(!summary.current_state.contains("{jsonl_path}"));
+        assert!(summary.todo_snapshot.is_some());
+        assert!(summary.summary_tokens > 0);
+    }
+
+    #[test]
+    fn test_parse_compaction_output_part1_not_continuation() {
+        let xml = r#"
+<COMPACTION>
+<BRIEF>Brief overview.</BRIEF>
+<EVENTS>Event 1. Event 2.</EVENTS>
+<CURRENT_STATE>Working on X.</CURRENT_STATE>
+</COMPACTION>
+"#;
+
+        let summary = parse_compaction_output(
+            xml, 10, 2000, 1, "session_xyz.jsonl", None,
+        ).unwrap();
+
+        assert_eq!(summary.part, 1);
+        assert!(!summary.is_continuation);
+        assert!(summary.todo_snapshot.is_none());
+    }
+
+    #[test]
+    fn test_parse_compaction_output_bad_xml() {
+        let xml = "This is not XML at all";
+        let result = parse_compaction_output(xml, 10, 2000, 1, "test.jsonl", None);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_to_system_message_format() {
+        let summary = CompactionSummary {
+            brief: "Overview text".into(),
+            events: "Event details".into(),
+            current_state: "Current work".into(),
+            original_jsonl: "session_test.jsonl".into(),
+            messages_compacted: 20,
+            original_tokens: 3000,
+            summary_tokens: 200,
+            part: 1,
+            is_continuation: false,
+            todo_snapshot: Some("- [ ] Finish tests".into()),
+        };
+
+        let msg = summary.to_system_message();
+        assert!(msg.contains("[Session compacted: 20 messages"));
+        assert!(msg.contains("Part 1]"));
+        assert!(msg.contains("## Overview\nOverview text"));
+        assert!(msg.contains("## Key Events\nEvent details"));
+        assert!(msg.contains("## Current State\nCurrent work"));
+        assert!(msg.contains("## Active Todo List\n- [ ] Finish tests"));
+        assert!(msg.contains("[Full conversation history: session_test.jsonl]"));
+    }
+
+    #[test]
+    fn test_to_system_message_no_todos() {
+        let summary = CompactionSummary {
+            brief: "Brief".into(),
+            events: "Events".into(),
+            current_state: "State".into(),
+            original_jsonl: "test.jsonl".into(),
+            messages_compacted: 5,
+            original_tokens: 1000,
+            summary_tokens: 100,
+            part: 1,
+            is_continuation: false,
+            todo_snapshot: None,
+        };
+
+        let msg = summary.to_system_message();
+        assert!(!msg.contains("Active Todo List"));
+    }
+
+    #[test]
+    fn test_ui_marker_generation() {
+        let summary = CompactionSummary {
+            brief: "Brief overview".into(),
+            events: "Detailed events".into(),
+            current_state: "Current state info".into(),
+            original_jsonl: "session_abc.jsonl".into(),
+            messages_compacted: 30,
+            original_tokens: 4000,
+            summary_tokens: 300,
+            part: 2,
+            is_continuation: true,
+            todo_snapshot: None,
+        };
+
+        let marker = summary.ui_marker();
+        assert!(marker.collapsed_text.contains("30 messages"));
+        assert!(marker.collapsed_text.contains("3700 tokens freed"));
+        assert!(marker.collapsed_text.contains("part 2"));
+        assert_eq!(marker.phase1_brief, "Brief overview");
+        assert_eq!(marker.phase2_events, "Detailed events");
+        assert_eq!(marker.phase3_current, "Current state info");
+        assert_eq!(marker.tokens_before, 4000);
+        assert_eq!(marker.tokens_after, 300);
+        assert_eq!(marker.original_jsonl, "session_abc.jsonl");
+        assert_eq!(marker.part, 2);
+    }
+
+    #[test]
+    fn test_continuation_banner() {
+        let summary = CompactionSummary {
+            brief: "Brief".into(),
+            events: "Events".into(),
+            current_state: "State".into(),
+            original_jsonl: "test.jsonl".into(),
+            messages_compacted: 15,
+            original_tokens: 2000,
+            summary_tokens: 150,
+            part: 3,
+            is_continuation: true,
+            todo_snapshot: None,
+        };
+
+        let banner = summary.continuation_banner();
+        assert!(banner.contains("15 earlier messages compacted"));
+        assert!(banner.contains("part 3"));
+    }
+
+    #[test]
+    fn test_compaction_event_completed_has_summary_phases() {
+        let event = CompactionEvent::Completed {
+            messages_compacted: 20,
+            tokens_before: 5000,
+            tokens_after: 500,
+            tokens_freed: 4500,
+            summary_phases: 3,
+        };
+
+        if let CompactionEvent::Completed { summary_phases, .. } = event {
+            assert_eq!(summary_phases, 3);
+        } else {
+            panic!("Expected Completed variant");
+        }
+    }
+
+    #[test]
+    fn test_session_file_info() {
+        let mut info = SessionFileInfo::new("/data/sessions", "abc123");
+        assert_eq!(info.current_path(), "/data/sessions/session_abc123.jsonl");
+        assert_eq!(info.full_backup_path(), "/data/sessions/session_abc123_full.jsonl");
+
+        info.advance_part();
+        assert_eq!(info.current_part, 2);
+        assert_eq!(info.current_path(), "/data/sessions/session_abc123_part2.jsonl");
     }
 }

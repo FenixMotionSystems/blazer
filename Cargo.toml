@@ -3,8 +3,9 @@ resolver = "2"
 members = [
     "crates/codex-common",
     "crates/codex-core",
-    "crates/codex-server", 
+    "crates/codex-server",
     "crates/codex-client",
+    "crates/chat-server",
 ]
 
 [workspace.package]
@@ -27,6 +28,10 @@ toml = "0.8"
 # WebSocket
 axum = { version = "0.7", features = ["ws"] }
 tower = "0.4"
+tower-http = { version = "0.5", features = ["fs", "cors", "trace"] }
+
+# Cancellation
+tokio-util = "0.7"
 
 # Database (client-side sessions)
 sqlx = { version = "0.7", features = ["runtime-tokio-native-tls", "sqlite"] }
@@ -43,11 +48,19 @@ glob = "0.3"
 # Utilities
 anyhow = "1.0"
 thiserror = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.6", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 
 # HTTP client (for LLM requests)
-reqwest = { version = "0.11", features = ["json", "stream"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
+
+# OpenAI-compat async client (LM Studio, Ollama, vLLM, llama.cpp /v1, Lemonade…)
+async-openai = { version = "0.33", features = ["chat-completion"] }
+
+# Base64 encoding for image attachments
+base64 = "0.22"
 
 # Tree-sitter (for AST parsing)
 tree-sitter = "0.20"

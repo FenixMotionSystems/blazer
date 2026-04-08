@@ -20,6 +20,18 @@ pub enum ToolType {
     /// Safer than WriteFile: only changes what's specified.
     EditFile,
 
+    /// List directory contents with name, size, modified date, and file/dir type.
+    /// Read-only, safe to auto-execute.
+    ListDir,
+
+    /// Move or rename a file or directory (src → dst).
+    /// Destructive: changes filesystem structure.
+    MoveFile,
+
+    /// Copy a file to a new path (creates or overwrites destination).
+    /// Creates new content; possible overwrite.
+    CopyFile,
+
     // --- Search & Navigation ---
     /// Search file contents using ripgrep (regex patterns).
     /// Read-only.
@@ -67,9 +79,19 @@ pub enum ToolType {
     /// This allows the LLM to ask questions without breaking its chain of thought.
     AskUser,
 
-    // --- Planning & State ---
-    /// Manage a structured todo list to track progress and plan tasks.
-    ManageTodoList,
+    // --- Planning & State (CRUD Todo) ---
+    /// Add new items to the todo list.
+    TodoCreate,
+    /// Modify text, priority, or status of an existing todo item.
+    TodoEdit,
+    /// Remove specific items from the todo list by ID.
+    TodoDelete,
+    /// Mark specific items as completed.
+    TodoComplete,
+    /// Reorganize items by providing a new ordering of IDs.
+    TodoReorder,
+    /// Read the current todo list state (read-only).
+    TodoRead,
 
     // --- Backward compatibility alias ---
     /// Legacy alias for Grep. Will be removed in future.
@@ -83,6 +105,9 @@ impl ToolType {
             Self::ReadFile => "read_file",
             Self::WriteFile => "write_file",
             Self::EditFile => "edit_file",
+            Self::ListDir => "list_dir",
+            Self::MoveFile => "move_file",
+            Self::CopyFile => "copy_file",
             Self::Grep => "grep",
             Self::Glob => "glob",
             Self::Bash => "bash",
@@ -93,7 +118,12 @@ impl ToolType {
             Self::SubAgent => "sub_agent",
             Self::Lsp => "lsp",
             Self::AskUser => "ask_user",
-            Self::ManageTodoList => "manage_todo_list",
+            Self::TodoCreate => "todo_create",
+            Self::TodoEdit => "todo_edit",
+            Self::TodoDelete => "todo_delete",
+            Self::TodoComplete => "todo_complete",
+            Self::TodoReorder => "todo_reorder",
+            Self::TodoRead => "todo_read",
             Self::Search => "grep", // Legacy → maps to grep
         }
     }
@@ -105,6 +135,9 @@ impl ToolType {
             "read_file" | "read" | "Read" => Some(Self::ReadFile),
             "write_file" | "write" | "Write" => Some(Self::WriteFile),
             "edit_file" | "edit" | "Edit" => Some(Self::EditFile),
+            "list_dir" | "ls" | "ListDir" => Some(Self::ListDir),
+            "move_file" | "mv" | "rename" | "MoveFile" => Some(Self::MoveFile),
+            "copy_file" | "cp" | "CopyFile" => Some(Self::CopyFile),
             "grep" | "search" | "Grep" | "Search" => Some(Self::Grep),
             "glob" | "find" | "Glob" => Some(Self::Glob),
             "bash" | "shell" | "Bash" | "terminal" => Some(Self::Bash),
@@ -115,7 +148,12 @@ impl ToolType {
             "sub_agent" | "SubAgent" | "agent" => Some(Self::SubAgent),
             "lsp" | "Lsp" => Some(Self::Lsp),
             "ask_user" | "AskUser" | "question" => Some(Self::AskUser),
-            "manage_todo_list" | "todo" | "Todo" => Some(Self::ManageTodoList),
+            "todo_create" | "TodoCreate" => Some(Self::TodoCreate),
+            "todo_edit" | "TodoEdit" => Some(Self::TodoEdit),
+            "todo_delete" | "TodoDelete" => Some(Self::TodoDelete),
+            "todo_complete" | "TodoComplete" => Some(Self::TodoComplete),
+            "todo_reorder" | "TodoReorder" => Some(Self::TodoReorder),
+            "todo_read" | "TodoRead" | "todo" | "Todo" => Some(Self::TodoRead),
             _ => None,
         }
     }
@@ -125,6 +163,9 @@ impl ToolType {
             Self::ReadFile => "Read file contents with optional offset/limit for large files",
             Self::WriteFile => "Create or overwrite a file with full content",
             Self::EditFile => "Edit a file with precise string replacements (old_string → new_string)",
+            Self::ListDir => "List directory contents with name, size, modified date, and type",
+            Self::MoveFile => "Move or rename a file or directory (src → dst)",
+            Self::CopyFile => "Copy a file to a new path (creates or overwrites destination)",
             Self::Grep => "Search file contents using regex patterns (ripgrep)",
             Self::Glob => "Find files by glob pattern (e.g., '**/*.rs', 'src/**/*.ts')",
             Self::Bash => "Execute a shell command with configurable timeout",
@@ -136,7 +177,12 @@ impl ToolType {
             Self::Lsp => "Query LSP for code intelligence (hover, definitions, references)",
             Self::Search => "Search file contents (legacy alias for grep)",
             Self::AskUser => "Ask the user a question and get their response",
-            Self::ManageTodoList => "Manage a structured todo list to track progress and plan tasks",
+            Self::TodoCreate => "Add new items to the todo list",
+            Self::TodoEdit => "Modify text, priority, or status of an existing todo item",
+            Self::TodoDelete => "Remove specific items from the todo list by ID",
+            Self::TodoComplete => "Mark specific items as completed",
+            Self::TodoReorder => "Reorganize todo items by providing a new ordering of IDs",
+            Self::TodoRead => "Read the current todo list state",
         }
     }
 
@@ -145,6 +191,9 @@ impl ToolType {
             Self::ReadFile => "📄",
             Self::WriteFile => "✏️",
             Self::EditFile => "📝",
+            Self::ListDir => "📂",
+            Self::MoveFile => "📦",
+            Self::CopyFile => "📋",
             Self::Grep => "🔍",
             Self::Glob => "📂",
             Self::Bash => "⚡",
@@ -155,7 +204,12 @@ impl ToolType {
             Self::SubAgent => "🤖",
             Self::Lsp => "💡",
             Self::AskUser => "💬",
-            Self::ManageTodoList => "✅",
+            Self::TodoCreate => "✅",
+            Self::TodoEdit => "✅",
+            Self::TodoDelete => "✅",
+            Self::TodoComplete => "✅",
+            Self::TodoReorder => "✅",
+            Self::TodoRead => "✅",
             Self::Search => "🔍", // Legacy alias
         }
     }
@@ -167,15 +221,18 @@ impl ToolType {
     /// Read-only tools that never modify state. Safe to auto-execute.
     pub fn is_read_only(&self) -> bool {
         matches!(self,
-            Self::ReadFile | Self::Grep | Self::Glob |
+            Self::ReadFile | Self::ListDir | Self::Grep | Self::Glob |
             Self::Lsp | Self::Search | Self::WebFetch | Self::WebSearch |
-            Self::ImageAnalysis | Self::AskUser | Self::ManageTodoList
+            Self::ImageAnalysis | Self::AskUser | Self::TodoRead
         )
     }
 
     /// Tools that can modify or destroy files/state.
     pub fn is_destructive(&self) -> bool {
-        matches!(self, Self::WriteFile | Self::EditFile | Self::Bash | Self::Git | Self::SubAgent)
+        matches!(self,
+            Self::WriteFile | Self::EditFile | Self::MoveFile | Self::CopyFile |
+            Self::Bash | Self::Git | Self::SubAgent
+        )
     }
 
     /// Tools that require network access (executed on client side).
@@ -194,6 +251,9 @@ impl ToolType {
             Self::ReadFile,
             Self::WriteFile,
             Self::EditFile,
+            Self::ListDir,
+            Self::MoveFile,
+            Self::CopyFile,
             Self::Grep,
             Self::Glob,
             Self::Bash,
@@ -204,6 +264,11 @@ impl ToolType {
             Self::SubAgent,
             Self::Lsp,
             Self::AskUser,
+            Self::TodoCreate,
+            Self::TodoEdit,
+            Self::TodoDelete,
+            Self::TodoComplete,
+            Self::TodoReorder,
         ]
     }
 
@@ -473,24 +538,102 @@ impl ToolType {
                 "required": ["question"]
             }),
 
-            Self::ManageTodoList => serde_json::json!({
+            Self::TodoCreate => serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "todo_list": {
+                    "items": {
                         "type": "array",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "id": { "type": "integer" },
-                                "title": { "type": "string" },
-                                "status": { "type": "string", "enum": ["not-started", "in-progress", "completed"] }
+                                "title": { "type": "string", "description": "Title/description of the todo item" },
+                                "priority": { "type": "string", "enum": ["high", "medium", "low"], "description": "Priority level (default: medium)" }
                             },
-                            "required": ["id", "title", "status"]
+                            "required": ["title"]
                         },
-                        "description": "The complete list of todos"
+                        "description": "List of items to add to the todo list"
                     }
                 },
-                "required": ["todo_list"]
+                "required": ["items"]
+            }),
+
+            Self::TodoEdit => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "item_id": { "type": "integer", "description": "ID of the todo item to edit" },
+                    "title": { "type": "string", "description": "New title (optional)" },
+                    "priority": { "type": "string", "enum": ["high", "medium", "low"], "description": "New priority (optional)" },
+                    "status": { "type": "string", "enum": ["pending", "in_progress", "done"], "description": "New status (optional)" }
+                },
+                "required": ["item_id"]
+            }),
+
+            Self::TodoDelete => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "item_ids": {
+                        "type": "array",
+                        "items": { "type": "integer" },
+                        "description": "IDs of items to remove from the todo list"
+                    }
+                },
+                "required": ["item_ids"]
+            }),
+
+            Self::TodoComplete => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "item_ids": {
+                        "type": "array",
+                        "items": { "type": "integer" },
+                        "description": "IDs of items to mark as completed"
+                    }
+                },
+                "required": ["item_ids"]
+            }),
+
+            Self::TodoReorder => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "order": {
+                        "type": "array",
+                        "items": { "type": "integer" },
+                        "description": "Ordered list of item IDs in new priority order"
+                    }
+                },
+                "required": ["order"]
+            }),
+
+            Self::TodoRead => serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+
+            Self::ListDir => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Directory to list (defaults to .)" }
+                },
+                "required": []
+            }),
+
+            Self::MoveFile => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "from": { "type": "string", "description": "Source path" },
+                    "to": { "type": "string", "description": "Destination path" }
+                },
+                "required": ["from", "to"]
+            }),
+
+            Self::CopyFile => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "from": { "type": "string", "description": "Source file path" },
+                    "to": { "type": "string", "description": "Destination file path" }
+                },
+                "required": ["from", "to"]
             }),
         }
     }
@@ -512,7 +655,15 @@ impl ToolType {
             Self::SubAgent => "role: str, task: str, context_files?: [str], constraints?: [str]",
             Self::Lsp => "action: str, path: str, line?: int, column?: int",
             Self::AskUser => "question: str, options?: [str], allow_freeform?: bool",
-            Self::ManageTodoList => "todo_list: [{id: int, title: str, status: str}]",
+            Self::TodoCreate => "items: [{title: str, priority?: str}]",
+            Self::TodoEdit => "item_id: int, title?: str, priority?: str, status?: str",
+            Self::TodoDelete => "item_ids: [int]",
+            Self::TodoComplete => "item_ids: [int]",
+            Self::TodoReorder => "order: [int]",
+            Self::TodoRead => "(no params)",
+            Self::ListDir => "path?: str",
+            Self::MoveFile => "from: str, to: str",
+            Self::CopyFile => "from: str, to: str",
         };
         format!("{}({}) — {}", self.name(), params, self.description())
     }
@@ -652,6 +803,78 @@ pub struct SecurityRules {
     pub blocked_git_ops: Vec<String>,
     /// Maximum file size the agent can write (bytes)
     pub max_write_size_bytes: u64,
+
+    // -------------------------------------------------------------------------
+    // Network access rules (WebFetch / WebSearch)
+    // -------------------------------------------------------------------------
+
+    /// Domains that are always auto-approved for WebFetch (read-only GET).
+    /// Applied in both local and remote modes.
+    /// Subdomains are included: "docs.rs" matches "docs.rs/tokio/latest".
+    pub web_allowed_domains: Vec<String>,
+
+    /// If true, WebFetch/WebSearch to domains NOT in web_allowed_domains
+    /// is Blocked outright (used in autonomous/remote mode — no user to ask).
+    /// If false, unknown domains trigger RequiresApproval (local mode).
+    pub web_block_unknown_domains: bool,
+}
+
+impl SecurityRules {
+    /// Extract the hostname from a URL string.
+    /// "https://docs.rs/tokio" → "docs.rs"
+    fn domain_of(url: &str) -> Option<&str> {
+        let stripped = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+            .unwrap_or(url);
+        // Take everything up to the first '/' or end of string
+        let host = stripped.split('/').next()?;
+        // Drop port if present
+        Some(host.split(':').next().unwrap_or(host))
+    }
+
+    /// Check if a URL's domain is in the allowlist.
+    pub fn is_domain_allowed(&self, url: &str) -> bool {
+        let Some(domain) = Self::domain_of(url) else {
+            return false;
+        };
+        self.web_allowed_domains.iter().any(|allowed| {
+            domain == allowed.as_str() || domain.ends_with(&format!(".{}", allowed))
+        })
+    }
+
+    /// Evaluate network permission for a WebFetch/WebSearch call.
+    /// Returns None if the tool is not a network tool.
+    pub fn evaluate_network(
+        &self,
+        tool: &ToolType,
+        args: &serde_json::Value,
+    ) -> Option<PermissionResult> {
+        match tool {
+            ToolType::WebFetch => {
+                let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                if self.is_domain_allowed(url) {
+                    Some(PermissionResult::AutoExecute)
+                } else if self.web_block_unknown_domains {
+                    Some(PermissionResult::Blocked(format!(
+                        "Security: domain '{}' not in web_allowed_domains \
+                         (autonomous mode blocks unknown domains)",
+                        Self::domain_of(url).unwrap_or(url)
+                    )))
+                } else {
+                    // Local mode: let user decide
+                    Some(PermissionResult::RequiresApproval)
+                }
+            }
+            ToolType::WebSearch => {
+                // WebSearch has no URL — the query goes to the configured search
+                // engine (a trusted service). Auto-approve in both modes.
+                // The results may link to any domain but the request itself is safe.
+                Some(PermissionResult::AutoExecute)
+            }
+            _ => None, // Not a network tool
+        }
+    }
 }
 
 impl Default for SecurityRules {
@@ -674,6 +897,10 @@ impl Default for SecurityRules {
                 "credentials.json".into(), "secrets.yaml".into(),
                 "id_rsa".into(), "id_ed25519".into(),
                 ".ssh/".into(),
+                // Shadow snapshot repo (agent must not tamper with its own history)
+                ".codex/snapshots/".into(),
+                // Worktree management directory (managed by WorktreeManager, not direct edits)
+                ".codex/worktrees/".into(),
             ],
             blocked_commands: vec![
                 "sudo".into(), "su".into(), "runas".into(),
@@ -691,6 +918,22 @@ impl Default for SecurityRules {
                 "reset --hard".into(),
             ],
             max_write_size_bytes: 10 * 1024 * 1024, // 10MB
+
+            // Safe docs/code domains — auto-approved in all modes
+            web_allowed_domains: vec![
+                "docs.rs".into(),
+                "crates.io".into(),
+                "doc.rust-lang.org".into(),
+                "github.com".into(),
+                "raw.githubusercontent.com".into(),
+                "stackoverflow.com".into(),
+                "developer.mozilla.org".into(),
+                "lib.rs".into(),
+                "docs.python.org".into(),
+                "pkg.go.dev".into(),
+            ],
+            // Local mode by default: unknown domains ask user
+            web_block_unknown_domains: false,
         }
     }
 }
@@ -757,10 +1000,12 @@ impl AppToolConfig {
                 ToolType::Bash, ToolType::Git,
                 ToolType::WebFetch, ToolType::WebSearch,
                 ToolType::SubAgent, ToolType::Lsp,
+                ToolType::TodoCreate, ToolType::TodoEdit, ToolType::TodoDelete,
+                ToolType::TodoComplete, ToolType::TodoReorder, ToolType::TodoRead,
             ],
             auto_approve: vec![
                 ToolType::ReadFile, ToolType::Grep, ToolType::Glob,
-                ToolType::Lsp,
+                ToolType::Lsp, ToolType::TodoRead,
             ],
             settings: AppSettings {
                 edits_block_until_reviewed: true,
@@ -783,11 +1028,14 @@ impl AppToolConfig {
                 ToolType::Bash, ToolType::Git,
                 ToolType::WebFetch, ToolType::WebSearch,
                 ToolType::SubAgent, ToolType::Lsp,
+                ToolType::TodoCreate, ToolType::TodoEdit, ToolType::TodoDelete,
+                ToolType::TodoComplete, ToolType::TodoReorder, ToolType::TodoRead,
                 // Editor-specific tools would go here (EditorControl, etc.)
             ],
             auto_approve: vec![
                 ToolType::ReadFile, ToolType::Grep, ToolType::Glob,
                 ToolType::Lsp, ToolType::EditFile, // Editor auto-applies edits
+                ToolType::TodoRead,
             ],
             settings: AppSettings {
                 edits_block_until_reviewed: false,
@@ -809,11 +1057,13 @@ impl AppToolConfig {
                 ToolType::WebFetch, ToolType::WebSearch,
                 ToolType::ImageAnalysis,
                 ToolType::Lsp,
+                ToolType::TodoCreate, ToolType::TodoEdit, ToolType::TodoDelete,
+                ToolType::TodoComplete, ToolType::TodoReorder, ToolType::TodoRead,
                 // NO: WriteFile, EditFile, Bash, Git (security)
             ],
             auto_approve: vec![
                 ToolType::ReadFile, ToolType::Grep, ToolType::Glob,
-                ToolType::Lsp,
+                ToolType::Lsp, ToolType::TodoRead,
             ],
             settings: AppSettings {
                 edits_block_until_reviewed: false,
@@ -821,6 +1071,42 @@ impl AppToolConfig {
                 persistent_memory: true,
                 image_analysis_enabled: true,
                 tree_sitter_context: false,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Config for the autonomous remote agent (no interactive client).
+    /// - All coding tools enabled (agent works on a branch autonomously)
+    /// - WebFetch/WebSearch enabled but domain-gated via SecurityRules
+    /// - No ImageAnalysis (no vision model in remote mode)
+    /// - AskUser disabled (nobody to ask)
+    /// Pair with SecurityRules { web_block_unknown_domains: true } for safety.
+    pub fn codex_remote() -> Self {
+        Self {
+            app_id: "codex_remote".into(),
+            enabled_tools: vec![
+                ToolType::ReadFile, ToolType::WriteFile, ToolType::EditFile,
+                ToolType::Grep, ToolType::Glob,
+                ToolType::Bash, ToolType::Git,
+                ToolType::WebFetch, ToolType::WebSearch,
+                ToolType::SubAgent, ToolType::Lsp,
+                ToolType::TodoCreate, ToolType::TodoEdit, ToolType::TodoDelete,
+                ToolType::TodoComplete, ToolType::TodoReorder, ToolType::TodoRead,
+                // NO: AskUser (nobody to ask), ImageAnalysis (no vision in remote)
+            ],
+            auto_approve: vec![
+                ToolType::ReadFile, ToolType::Grep, ToolType::Glob,
+                ToolType::Lsp, ToolType::TodoRead,
+                // WebFetch/WebSearch: auto-approve handled by SecurityRules domain check
+                // Write/Edit/Bash/Git: always require approval (or go through plan flow)
+            ],
+            settings: AppSettings {
+                edits_block_until_reviewed: false, // Autonomous: no blocking
+                stream_edit_tokens: false,
+                persistent_memory: true,
+                image_analysis_enabled: false,
+                tree_sitter_context: true,
                 ..Default::default()
             },
         }
@@ -930,6 +1216,18 @@ impl PermissionEvaluator {
                         self.security.max_write_size_bytes / 1024 / 1024)
                 );
             }
+        }
+
+        // Network tools: domain allowlist check (short-circuits app/project levels)
+        // AutoExecute if domain is trusted; Blocked or RequiresApproval if not.
+        if let Some(result) = self.security.evaluate_network(tool, args) {
+            // Still check that the app has the tool enabled before auto-approving
+            if !self.app.is_tool_enabled(tool) {
+                return PermissionResult::Blocked(
+                    format!("App '{}': tool '{}' not enabled", self.app.app_id, tool.name())
+                );
+            }
+            return result;
         }
 
         // === Level 2: Application (per-client) ===

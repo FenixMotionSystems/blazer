@@ -11,7 +11,6 @@ use ratatui::{
 use std::io;
 
 mod tui;
-pub mod llm;
 mod session;
 mod workspace;
 

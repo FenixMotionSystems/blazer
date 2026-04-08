@@ -1,8 +1,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use crate::tools::ToolType;
 
-/// Messages sent from client to server
+/// Messages sent from client (web UI / TUI) to server
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
@@ -15,25 +14,21 @@ pub enum ClientMessage {
         id: String,
     },
     ListSessions,
-    
-    // Chat
-    SendMessage {
+
+    // Chat — web UI sends { "type": "message", "content": "...", "session_id": "...", "attachments": [] }
+    Message {
         content: String,
-        mentions: Vec<String>, // @file mentions
+        session_id: Option<String>,
+        #[serde(default)]
+        attachments: Vec<String>,
     },
-    
-    // Tool execution results (client executes tools locally)
-    ToolResult {
-        id: String,
-        result: ToolExecutionResult,
-    },
-    
+
     // Commands (/mode, /clear, etc)
     Command {
         cmd: String,
         args: Vec<String>,
     },
-    
+
     // Control
     StopGeneration,
     ApproveToolExecution {
@@ -42,12 +37,12 @@ pub enum ClientMessage {
     RejectToolExecution {
         id: String,
     },
-    
+
     // Heartbeat
     Ping,
 }
 
-/// Messages sent from server to client
+/// Messages sent from server to client (web UI / TUI)
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
@@ -56,7 +51,7 @@ pub enum ServerMessage {
         server_version: String,
     },
     Pong,
-    
+
     // Session
     SessionCreated {
         session: Session,
@@ -68,43 +63,51 @@ pub enum ServerMessage {
     SessionList {
         sessions: Vec<Session>,
     },
-    
-    // Streaming response
-    TokenChunk {
+
+    // Streaming response — { "type": "chunk", "content": "..." }
+    Chunk {
         content: String,
     },
-    ThinkingChunk {
+
+    // Thinking / reasoning — { "type": "thinking", "content": "..." }
+    Thinking {
         content: String,
     },
-    
-    // Server requests client to execute a tool
-    RequestToolExecution {
+
+    // Server notifies about tool being executed — { "type": "tool_request", "id": "...", "name": "ReadFile", "args": {...}, "requires_approval": true }
+    ToolRequest {
         id: String,
-        tool: ToolType,
+        name: String,
         args: serde_json::Value,
         requires_approval: bool,
     },
-    
-    // Tool progress updates
+
+    // Tool execution result — { "type": "tool_result", "id": "...", "output": "..." }
+    ToolResult {
+        id: String,
+        output: String,
+    },
+
+    // Tool progress update
     ToolProgress {
         id: String,
         percent: u8,
         message: String,
     },
-    
-    // Generation complete
-    MessageComplete {
+
+    // Generation complete — { "type": "done", "tokens_used": 123, "duration_ms": 456, "tokens_per_sec": 7.8 }
+    Done {
         tokens_used: usize,
         duration_ms: u64,
         tokens_per_sec: f32,
     },
-    
+
     // Mode changed
     ModeChanged {
         mode: String,
     },
-    
-    // Errors
+
+    // Error — { "type": "error", "message": "..." }
     Error {
         message: String,
     },
@@ -142,7 +145,7 @@ pub enum MessageRole {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolExecution {
     pub id: String,
-    pub tool: ToolType,
+    pub tool_name: String,
     pub args: serde_json::Value,
     pub status: ToolStatus,
     pub result: Option<ToolExecutionResult>,
@@ -201,7 +204,7 @@ impl ChatMessage {
             timestamp: chrono::Utc::now(),
         }
     }
-    
+
     pub fn new_assistant(content: String) -> Self {
         Self {
             id: Uuid::new_v4().to_string(),

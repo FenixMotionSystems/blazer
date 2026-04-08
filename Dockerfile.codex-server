@@ -1,0 +1,70 @@
+# =============================================================================
+# codex-server — multi-stage build
+#
+# Stage 1: builder  — compiles the binary
+# Stage 2: runtime  — minimal Debian image
+#
+# Note: codex-server connects to llama.cpp which runs on the HOST (GPU machine).
+# It does NOT bundle llama.cpp — that's managed separately.
+# =============================================================================
+
+# ------- Builder stage -------------------------------------------------------
+FROM rust:1.82-slim-bookworm AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config \
+    libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates/codex-common/Cargo.toml   crates/codex-common/Cargo.toml
+COPY crates/codex-core/Cargo.toml     crates/codex-core/Cargo.toml
+COPY crates/codex-server/Cargo.toml   crates/codex-server/Cargo.toml
+COPY crates/codex-client/Cargo.toml   crates/codex-client/Cargo.toml
+COPY crates/chat-server/Cargo.toml    crates/chat-server/Cargo.toml
+
+RUN mkdir -p \
+    crates/codex-common/src \
+    crates/codex-core/src \
+    crates/codex-server/src \
+    crates/codex-client/src \
+    crates/chat-server/src \
+    && echo 'fn main() {}' > crates/codex-server/src/main.rs \
+    && echo '' > crates/codex-common/src/lib.rs \
+    && echo '' > crates/codex-core/src/lib.rs \
+    && echo 'fn main() {}' > crates/chat-server/src/main.rs \
+    && echo 'fn main() {}' > crates/codex-client/src/main.rs
+
+RUN cargo fetch
+
+COPY crates/ crates/
+RUN cargo build --release -p codex-server
+
+# ------- Runtime stage -------------------------------------------------------
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    git \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/codex
+
+COPY --from=builder /build/target/release/codex-server ./bin/codex-server
+
+# Default config
+COPY codex-server.toml ./config/codex-server.toml
+
+# Data directories
+RUN mkdir -p \
+    ./data/sessions \
+    ./data/shadow-git \
+    ./data/worktrees
+
+EXPOSE 8080
+
+ENV RUST_LOG=codex_server=info,tower_http=warn
+
+CMD ["./bin/codex-server", "./config/codex-server.toml"]

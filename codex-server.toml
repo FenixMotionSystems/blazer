@@ -1,0 +1,38 @@
+# Codex Server Configuration
+#
+# TEST SETUP (LM Studio on Windows, server on Ubuntu or same machine):
+#   provider = "openai_compat"
+#   base_url = "http://192.168.1.X:1234"   ← replace X with your main PC LAN IP
+#   model_name = "april-v1.6-15b"          ← or whatever model is loaded in LM Studio
+#
+# PRODUCTION (llama.cpp direct on same machine):
+#   provider = "llamacpp"
+#   base_url = "http://localhost:8081"
+
+[server]
+host = "0.0.0.0"
+port = 8080
+# Serve the SvelteKit SPA from this directory.
+# Run `pnpm run build` in web/ first. Remove or comment to skip static serving.
+web_dir = "web/build"
+
+[llm]
+# OpenAI-compat for LM Studio / Ollama test. Change to "llamacpp" for production.
+provider = "openai_compat"
+base_url = "http://192.0.2.13:1234"    # ← replace X with your LAN IP
+model_name = "qwen3-8b-claude-4.5-opus-high-reasoning-distill"          # ← match whatever is loaded in LM Studio
+context_size = 16384
+temperature = 0.2
+max_tokens = 8192
+top_p = 0.95
+stop_sequences = ["<|im_end|>"]
+
+[storage]
+sessions_dir = "./data/sessions"
+shadow_git_dir = "./data/shadow-git"
+worktrees_dir = "./data/worktrees"
+
+[agent]
+max_iterations = 50
+tool_timeout_seconds = 30
+auto_approve_read_only = true

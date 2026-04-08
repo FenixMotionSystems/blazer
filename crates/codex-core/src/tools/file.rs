@@ -2,14 +2,52 @@ use serde_json::Value;
 use std::path::Path;
 use tokio::fs;
 
-/// Read a file's contents
+/// Read a file's contents, with optional line offset and limit.
+///
+/// - `offset`: 1-indexed line to start from (default: 1)
+/// - `limit`:  maximum number of lines to return (default: all)
+///
+/// Always prepends a header like:
+///   `[Lines 1-100 of 847 total — use offset/limit to read other ranges]`
+/// so the model knows the file size and whether more content exists.
 pub async fn read_file(args: &Value) -> anyhow::Result<String> {
     let path = args.get("path")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'path' argument"))?;
 
+    let offset = args.get("offset")
+        .and_then(|v| v.as_u64())
+        .map(|v| v.max(1) as usize)
+        .unwrap_or(1);
+
+    let limit = args.get("limit")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+
     let content = fs::read_to_string(path).await?;
-    Ok(content)
+    let total_lines: Vec<&str> = content.lines().collect();
+    let total = total_lines.len();
+
+    // Clamp offset to valid range (1-indexed → 0-indexed internally)
+    let start = (offset - 1).min(total);
+    let end = match limit {
+        Some(lim) => (start + lim).min(total),
+        None      => total,
+    };
+
+    let selected = &total_lines[start..end];
+
+    // Header tells the model where it is and how big the file is
+    let header = if start == 0 && end == total {
+        format!("[{} lines total]\n", total)
+    } else {
+        format!(
+            "[Lines {}-{} of {} total — use offset/limit to read other ranges]\n",
+            start + 1, end, total
+        )
+    };
+
+    Ok(format!("{}{}", header, selected.join("\n")))
 }
 
 /// Write content to a file
@@ -75,6 +113,106 @@ pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
     
     let new_content = new_lines.join("\n");
     fs::write(path, new_content).await?;
-    
+
     Ok(format!("File edited: {}", path))
+}
+
+/// List directory contents with metadata.
+/// Returns a formatted table: name, type, size, last modified.
+pub async fn list_dir(args: &Value) -> anyhow::Result<String> {
+    let path = args.get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or(".");
+
+    let mut entries = fs::read_dir(path).await?;
+    let mut rows: Vec<(bool, String, u64, String)> = Vec::new(); // (is_dir, name, size, modified)
+
+    while let Some(entry) = entries.next_entry().await? {
+        let meta = entry.metadata().await?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let is_dir = meta.is_dir();
+        let size = if is_dir { 0 } else { meta.len() };
+        let modified = meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| {
+                let secs = d.as_secs();
+                let days = secs / 86400;
+                // Simple date approximation: days since epoch → YYYY-MM-DD
+                let y = 1970 + days / 365;
+                let rem = days % 365;
+                let m = rem / 30 + 1;
+                let d = rem % 30 + 1;
+                format!("{y:04}-{m:02}-{d:02}")
+            })
+            .unwrap_or_else(|| "?".to_string());
+        rows.push((is_dir, name, size, modified));
+    }
+
+    // Dirs first, then files; each group sorted alphabetically
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+
+    if rows.is_empty() {
+        return Ok(format!("{} (empty)", path));
+    }
+
+    let mut out = format!("{}:\n", path);
+    for (is_dir, name, size, modified) in &rows {
+        if *is_dir {
+            out.push_str(&format!("  {:<40} [dir]   {}\n", format!("{}/", name), modified));
+        } else {
+            let size_str = format_size(*size);
+            out.push_str(&format!("  {:<40} {:>8}   {}\n", name, size_str, modified));
+        }
+    }
+    Ok(out)
+}
+
+/// Move or rename a file or directory.
+pub async fn move_file(args: &Value) -> anyhow::Result<String> {
+    let from = args.get("from")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Missing 'from' argument"))?;
+    let to = args.get("to")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Missing 'to' argument"))?;
+
+    // Create parent dirs of destination if needed
+    if let Some(parent) = Path::new(to).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).await?;
+        }
+    }
+
+    fs::rename(from, to).await?;
+    Ok(format!("Moved: {} → {}", from, to))
+}
+
+/// Copy a file to a new path.
+pub async fn copy_file(args: &Value) -> anyhow::Result<String> {
+    let from = args.get("from")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Missing 'from' argument"))?;
+    let to = args.get("to")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Missing 'to' argument"))?;
+
+    if let Some(parent) = Path::new(to).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).await?;
+        }
+    }
+
+    let bytes = fs::copy(from, to).await?;
+    Ok(format!("Copied: {} → {} ({} bytes)", from, to, bytes))
+}
+
+fn format_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{} B", bytes)
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }

@@ -2,23 +2,31 @@
 
 pub mod agent;
 pub mod compaction;
+pub mod session;
 pub mod context;
 pub mod diff;
 pub mod handshake;
 pub mod host;
 pub mod protocol;
+pub mod snapshot;
 pub mod subagent;
+pub mod todo;
 pub mod tools;
+pub mod worktree;
 
 #[cfg(feature = "mock")]
 pub mod mock;
 
 pub use agent::*;
 pub use compaction::*;
+pub use session::*;
 pub use context::*;
 pub use diff::*;
 pub use handshake::*;
 pub use host::*;
 pub use protocol::*;
+pub use snapshot::*;
 pub use subagent::*;
+pub use todo::*;
 pub use tools::*;
+pub use worktree::*;

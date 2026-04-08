@@ -3,9 +3,10 @@
 use std::time::Duration;
 use tokio::sync::mpsc;
 use codex_common::{
-    ServerMessage, Session, ChatMessage, MessageRole,
+    Session, ChatMessage, MessageRole,
     ToolType, ToolExecutionResult, ToolMetadata,
 };
+use crate::protocol::{AgentMessage, ToolResult};
 
 /// Mock agent that simulates LLM responses and tool executions
 #[derive(Clone)]
@@ -33,13 +34,13 @@ impl MockAgent {
         Session::new(name, mode, ".".to_string())
     }
 
-    /// Generate mock response based on user input
-    /// Returns a channel that streams ServerMessages
+    /// Generate mock response based on user input.
+    /// Returns a channel that streams AgentMessages (same type as the real agent).
     pub fn generate_response(
         &self,
         input: &str,
         _session: &Session,
-    ) -> mpsc::Receiver<ServerMessage> {
+    ) -> mpsc::Receiver<AgentMessage> {
         let (tx, rx) = mpsc::channel(100);
         let input = input.to_lowercase();
         let response_delay = self.response_delay;
@@ -55,35 +56,47 @@ impl MockAgent {
             // Stream thinking if present
             if let Some(thinking) = &response.thinking {
                 for chunk in Self::chunk_text(thinking, 20) {
-                    let _ = tx.send(ServerMessage::ThinkingChunk { content: chunk }).await;
+                    let _ = tx.send(AgentMessage::ThinkingChunk(chunk)).await;
                     tokio::time::sleep(typing_speed).await;
                 }
             }
 
-            // Simulate tool calls if any
+            // Simulate tool calls: ToolRequest → delay → ToolCompleted
             for tool_call in &response.tool_calls {
-                let _ = tx.send(ServerMessage::RequestToolExecution {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    tool: tool_call.tool.clone(),
+                let tool_id = uuid::Uuid::new_v4().to_string();
+
+                let _ = tx.send(AgentMessage::ToolRequest {
+                    tool_id: tool_id.clone(),
+                    tool_name: tool_call.tool.name().to_string(),
                     args: tool_call.args.clone(),
                     requires_approval: tool_call.requires_approval,
                 }).await;
 
-                // Wait a bit to simulate tool execution
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                // Simulate tool execution time
+                tokio::time::sleep(Duration::from_millis(600)).await;
+
+                // Send result
+                let exec_result = mock_tool_result(&tool_call.tool, &tool_call.args);
+                let _ = tx.send(AgentMessage::ToolCompleted {
+                    tool_id,
+                    result: ToolResult {
+                        success: exec_result.success,
+                        output: exec_result.output,
+                        error: exec_result.error,
+                    },
+                }).await;
             }
 
             // Stream the main response
             for chunk in Self::chunk_text(&response.content, 8) {
-                let _ = tx.send(ServerMessage::TokenChunk { content: chunk }).await;
+                let _ = tx.send(AgentMessage::ResponseChunk(chunk)).await;
                 tokio::time::sleep(typing_speed).await;
             }
 
             // Send completion
-            let _ = tx.send(ServerMessage::MessageComplete {
+            let _ = tx.send(AgentMessage::ResponseComplete {
                 tokens_used: response.content.len() / 4,
                 duration_ms: 1500,
-                tokens_per_sec: 45.0,
             }).await;
         });
 
@@ -95,10 +108,10 @@ impl MockAgent {
         // Greetings
         if input.contains("hola") || input.contains("hello") || input.contains("hi") {
             return MockResponse {
-                thinking: Some("El usuario me saluda. Debo responder de forma amigable pero concisa.".into()),
-                content: "Hola! Soy Codex, tu asistente de programacion. \
-                    Puedo ayudarte a leer, escribir y editar codigo, ejecutar comandos, \
-                    buscar en tu proyecto y mas.\n\n\
+                thinking: None,
+                content: "Hola! Soy Blazer, tu agente de codigo local.\n\n\
+                    Puedo leer, editar y crear archivos, ejecutar comandos, buscar en tu \
+                    proyecto y razonar sobre el codigo.\n\n\
                     Que necesitas?".into(),
                 tool_calls: vec![],
             };
@@ -108,15 +121,8 @@ impl MockAgent {
         if input.contains("lee") || input.contains("leer") || input.contains("read") || input.contains("muestra") {
             let path = Self::extract_path(input).unwrap_or("src/main.rs".into());
             return MockResponse {
-                thinking: Some(format!("El usuario quiere ver el archivo {}. Usare read_file.", path)),
-                content: format!("Voy a leer el archivo `{}`...\n\n\
-                    ```rust\n\
-                    // Contenido simulado de {}\n\
-                    fn main() {{\n    \
-                        println!(\"Hello, world!\");\n\
-                    }}\n\
-                    ```\n\n\
-                    El archivo contiene una funcion main basica. Quieres que lo modifique?", path, path),
+                thinking: Some(format!("Voy a leer {} para entender el contenido antes de responder.", path)),
+                content: format!("Leyendo `{}`...", path),
                 tool_calls: vec![MockToolCall {
                     tool: ToolType::ReadFile,
                     args: serde_json::json!({"path": path}),
@@ -153,18 +159,11 @@ impl MockAgent {
         // Write/create file
         if input.contains("crea") || input.contains("escribe") || input.contains("write") || input.contains("create") {
             return MockResponse {
-                thinking: Some("El usuario quiere crear o escribir un archivo. Debo usar write_file.".into()),
-                content: "He creado el archivo. Aqui esta el contenido:\n\n\
-                    ```rust\n\
-                    // Nuevo archivo creado\n\
-                    pub fn new_function() {\n    \
-                        todo!(\"Implementar\")\n\
-                    }\n\
-                    ```\n\n\
-                    Quieres que agregue algo mas?".into(),
+                thinking: Some("El usuario quiere crear un archivo. Usare write_file con el contenido adecuado.".into()),
+                content: "Creando el archivo...".into(),
                 tool_calls: vec![MockToolCall {
                     tool: ToolType::WriteFile,
-                    args: serde_json::json!({"path": "src/new_file.rs", "content": "// New file"}),
+                    args: serde_json::json!({"path": "src/new_file.rs", "content": "pub fn new_function() {\n    todo!()\n}\n"}),
                     requires_approval: true,
                 }],
             };
@@ -193,14 +192,8 @@ impl MockAgent {
         // Run command
         if input.contains("ejecuta") || input.contains("run") || input.contains("cargo") || input.contains("npm") {
             return MockResponse {
-                thinking: Some("El usuario quiere ejecutar un comando. Verificare permisos.".into()),
-                content: "Ejecutando el comando...\n\n\
-                    ```\n\
-                    $ cargo build\n\
-                       Compiling codex v0.1.0\n\
-                        Finished dev [unoptimized + debuginfo] target(s) in 2.34s\n\
-                    ```\n\n\
-                    Compilacion exitosa!".into(),
+                thinking: Some("El usuario quiere ejecutar un comando. Necesito aprobacion antes de ejecutar.".into()),
+                content: "Ejecutando...".into(),
                 tool_calls: vec![MockToolCall {
                     tool: ToolType::Bash,
                     args: serde_json::json!({"command": "cargo build"}),
@@ -235,18 +228,16 @@ impl MockAgent {
         if input.contains("help") || input.contains("ayuda") || input.contains("comando") {
             return MockResponse {
                 thinking: None,
-                content: "Comandos disponibles:\n\n\
-                    - `/mode <modo>` - Cambiar modo (rust_embedded, typescript, debug, architect)\n\
-                    - `/clear` - Limpiar chat\n\
-                    - `/session` - Gestionar sesiones\n\
-                    - `/context` - Ver contexto actual\n\n\
-                    Menciones:\n\
-                    - `@archivo` - Incluir archivo en contexto\n\
-                    - `@carpeta/` - Incluir carpeta\n\n\
+                content: "Comandos:\n\n\
+                    /mode plan|auto|question  — cambiar modo de aprobacion\n\
+                    /clear                    — limpiar historial\n\
+                    /thinking                 — toggle bloque de razonamiento\n\
+                    /help                     — este mensaje\n\n\
+                    Menciones: @archivo para incluir un archivo en contexto\n\n\
                     Atajos:\n\
-                    - `Ctrl+C` - Salir\n\
-                    - `Ctrl+N` - Nueva sesion\n\
-                    - `Ctrl+L` - Limpiar".into(),
+                    Ctrl+C x2  — salir\n\
+                    Esc        — cerrar modal / cancelar\n\
+                    1/2/3      — aprobar / sesion / denegar tool".into(),
                 tool_calls: vec![],
             };
         }
@@ -267,41 +258,52 @@ impl MockAgent {
 
         // Default response
         MockResponse {
-            thinking: Some("Analizando la solicitud del usuario...".into()),
-            content: format!("Entiendo que quieres: \"{}\"\n\n\
-                Puedo ayudarte con:\n\
-                - Leer y modificar archivos\n\
-                - Buscar en el codigo\n\
-                - Ejecutar comandos\n\
-                - Explicar codigo\n\n\
-                Podrias ser mas especifico sobre lo que necesitas?",
-                input.chars().take(50).collect::<String>()),
+            thinking: Some("Analizando la solicitud...".into()),
+            content: format!("Modo mockup — sin LLM conectado.\n\n\
+                Para conectar un modelo real, configura BLAZER_LLM_URL y BLAZER_MODEL en el entorno.\n\n\
+                Tu mensaje: \"{}\"",
+                input.chars().take(80).collect::<String>()),
             tool_calls: vec![],
         }
     }
 
-    /// Split text into chunks for streaming simulation
+    /// Split text into chunks for streaming simulation.
+    /// Processes line-by-line to preserve newlines in the output.
     fn chunk_text(text: &str, chunk_size: usize) -> Vec<String> {
-        let words: Vec<&str> = text.split_whitespace().collect();
         let mut chunks = Vec::new();
-        let mut current_chunk = String::new();
-        let mut word_count = 0;
+        let source_lines: Vec<&str> = text.split('\n').collect();
 
-        for word in words {
-            if word_count >= chunk_size && !current_chunk.is_empty() {
-                chunks.push(current_chunk.clone() + " ");
-                current_chunk.clear();
-                word_count = 0;
+        for (line_idx, line) in source_lines.iter().enumerate() {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            if words.is_empty() {
+                // Blank line — emit as a newline token
+                chunks.push("\n".to_string());
+                continue;
             }
+
+            let mut current_chunk = String::new();
+            let mut word_count = 0;
+
+            for word in &words {
+                if word_count >= chunk_size && !current_chunk.is_empty() {
+                    chunks.push(current_chunk.clone() + " ");
+                    current_chunk.clear();
+                    word_count = 0;
+                }
+                if !current_chunk.is_empty() {
+                    current_chunk.push(' ');
+                }
+                current_chunk.push_str(word);
+                word_count += 1;
+            }
+
             if !current_chunk.is_empty() {
-                current_chunk.push(' ');
+                // Append newline unless this is the very last line of non-newline-terminated text
+                if line_idx < source_lines.len() - 1 {
+                    current_chunk.push('\n');
+                }
+                chunks.push(current_chunk);
             }
-            current_chunk.push_str(word);
-            word_count += 1;
-        }
-
-        if !current_chunk.is_empty() {
-            chunks.push(current_chunk);
         }
 
         chunks
@@ -480,14 +482,14 @@ pub fn format_messages_for_display(messages: &[ChatMessage]) -> Vec<DisplayMessa
         DisplayMessage {
             role: match msg.role {
                 MessageRole::User => "You".into(),
-                MessageRole::Assistant => "Codex".into(),
+                MessageRole::Assistant => "Blazer".into(),
                 MessageRole::System => "System".into(),
             },
             content: msg.content.clone(),
             thinking: msg.thinking.clone(),
             tools: msg.tools.iter().map(|t| DisplayTool {
-                name: t.tool.name().to_string(),
-                icon: t.tool.icon().to_string(),
+                name: t.tool_name.clone(),
+                icon: ToolType::from_name(&t.tool_name).map(|tt| tt.icon().to_string()).unwrap_or_else(|| "⚙".to_string()),
                 status: format!("{:?}", t.status),
                 result_preview: t.result.as_ref().map(|r| {
                     r.output.chars().take(100).collect()

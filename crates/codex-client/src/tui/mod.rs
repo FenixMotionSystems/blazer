@@ -15,8 +15,31 @@ use ratatui::{
 use std::time::{Duration, Instant};
 use std::collections::HashSet;
 use codex_common::{Session, ChatMessage, MessageRole, ToolType, ToolExecution, ToolStatus, ToolPermissions, ToolExecutionResult, ToolMetadata};
-use codex_core::mock::{MockAgent, mock_tool_result};
+use codex_common::llm::{ProviderConfig, ProviderKind, create_provider};
+use codex_core::{AgentBuilder, AgentMessage};
 use crate::tui::theme::Theme;
+
+/// ASCII logo rendered during the startup splash
+const BLAZER_LOGO: &[&str] = &[
+    " ██████╗ ██╗      █████╗ ███████╗███████╗██████╗ ",
+    " ██╔══██╗██║     ██╔══██╗╚══███╔╝██╔════╝██╔══██╗",
+    " ██████╔╝██║     ███████║  ███╔╝ █████╗  ██████╔╝",
+    " ██╔══██╗██║     ██╔══██║ ███╔╝  ██╔══╝  ██╔══██╗",
+    " ██████╔╝███████╗██║  ██║███████╗███████╗██║  ██║",
+    " ╚═════╝ ╚══════╝╚═╝  ╚═╝╚══════╝╚══════╝╚═╝  ╚═╝",
+];
+
+/// Frame count at which the splash animation is considered fully done.
+/// SWEEP_END=38 + 12 buffer. At ~50 ms/frame → ~2500 ms total.
+const SPLASH_DONE_FRAME: u64 = 50;
+
+/// Characters used for the matrix rain effect
+const RAIN_CHARS: &[char] = &[
+    '0','1','2','3','4','5','6','7','8','9',
+    'a','b','c','d','e','f','A','B','C','D','E','F',
+    '|','/','\\','-','+','*','#','@','!','?','%','$',
+    '░','▒','▓','│','═','╠','╣',
+];
 
 /// Available slash commands: (name, short, description)
 const COMMANDS: &[(&str, &str, &str)] = &[
@@ -41,9 +64,6 @@ pub struct App {
 
     // Connection state
     status: AppStatus,
-
-    // Mock agent (for offline mode)
-    mock_agent: MockAgent,
 
     // Theme
     theme: Theme,
@@ -89,8 +109,30 @@ pub struct App {
     mention_popup_selected: Option<usize>,
     file_index: Vec<String>,
 
-    // LLM backend (None = pure mockup)
-    llm_client: Option<crate::llm::LlmClient>,
+    // Agent event channel (Some while agent is running, None otherwise)
+    agent_rx: Option<tokio::sync::mpsc::Receiver<AgentMessage>>,
+
+    // Tool IDs that the user explicitly denied (ignore their ToolCompleted)
+    denied_tool_ids: HashSet<String>,
+
+    // Exit confirmation: set on first Ctrl+C, exit on second within 2 s
+    exit_prompt_until: Option<Instant>,
+
+    // Messages queued while the model is generating; drained one-by-one on completion
+    queued_messages: std::collections::VecDeque<String>,
+
+    // Set to true when a queued message should be auto-submitted next loop iteration
+    pending_submit: bool,
+
+    // Approval panel navigation (0=Allow once, 1=Allow session, 2=Deny)
+    approval_selected: usize,
+
+    // "Explain why not" input box when option 3 is chosen
+    deny_input: Option<String>,
+    deny_input_cursor: usize,
+
+    // Approval option clicked via mouse; processed async in main loop
+    pending_approval_click: Option<usize>,
 }
 
 /// Modal for displaying tool details with diff view
@@ -148,6 +190,7 @@ enum ClickAction {
     OpenToolModal(ToolExecution),
     SelectCommand(usize),
     SelectMention(usize),
+    SelectApproval(usize),
 }
 
 #[derive(Clone, PartialEq)]
@@ -160,13 +203,25 @@ pub enum AppStatus {
     Generating,
     WaitingApproval,
     Error(String),
-    MockMode,
 }
 
 struct PendingApproval {
     id: String,
-    tool: ToolType,
+    tool_name: String,
     args: serde_json::Value,
+}
+
+#[derive(serde::Deserialize)]
+struct CodexServerToml {
+    llm: Option<CodexServerTomlLlm>,
+}
+
+#[derive(serde::Deserialize)]
+struct CodexServerTomlLlm {
+    provider: Option<String>,
+    base_url: Option<String>,
+    model_name: Option<String>,
+    model: Option<String>,
 }
 
 struct StreamingResponse {
@@ -188,7 +243,6 @@ impl Default for App {
             session: None,
             mode: "question".into(),
             status: AppStatus::Starting,
-            mock_agent: MockAgent::new(),
             theme: Theme::default(),
             pending_approvals: vec![],
             streaming_response: None,
@@ -207,7 +261,15 @@ impl Default for App {
             session_approved: HashSet::new(),
             mention_popup_selected: None,
             file_index: vec![],
-            llm_client: None,
+            agent_rx: None,
+            denied_tool_ids: HashSet::new(),
+            exit_prompt_until: None,
+            queued_messages: std::collections::VecDeque::new(),
+            pending_submit: false,
+            approval_selected: 0,
+            deny_input: None,
+            deny_input_cursor: 0,
+            pending_approval_click: None,
         }
     }
 }
@@ -217,7 +279,6 @@ impl App {
         let mut app = Self::default();
         app.load_permissions();
         app.load_history();
-        app.llm_client = crate::llm::LlmClient::from_env();
         app
     }
 
@@ -269,30 +330,111 @@ impl App {
         }
     }
 
+    /// Walk CWD → every ancestor looking for `codex-server.toml`.
+    /// Falls back to `~/.blazer/config.toml` if not found anywhere above.
+    fn find_server_config_path() -> Option<std::path::PathBuf> {
+        let cwd = std::env::current_dir().ok()?;
+        let mut dir: &std::path::Path = &cwd;
+        loop {
+            let candidate = dir.join("codex-server.toml");
+            if candidate.exists() {
+                return Some(candidate);
+            }
+            match dir.parent() {
+                Some(p) => dir = p,
+                None    => break,
+            }
+        }
+        // ~/.blazer/config.toml (shared with server)
+        let global = dirs::home_dir()?.join(".blazer").join("config.toml");
+        if global.exists() { Some(global) } else { None }
+    }
+
+    /// Parse a TOML config file and extract (endpoint, model_name).
+    fn llm_pair_from_toml(path: &std::path::Path) -> Option<(String, String)> {
+        let content = std::fs::read_to_string(path).ok()?;
+        let config: CodexServerToml = toml::from_str(&content).ok()?;
+        let llm = config.llm?;
+        let provider = llm
+            .provider
+            .unwrap_or_else(|| "openai_compat".to_string())
+            .to_lowercase();
+        // All provider strings are openai-compat — only guard against empty provider field
+        let endpoint = llm.base_url?.trim().to_string();
+        let model = llm.model_name.or(llm.model)?.trim().to_string();
+        if endpoint.is_empty() || model.is_empty() { return None; }
+        let _ = provider; // accepted: llamacpp, openai_compat, lmstudio, ollama, etc.
+        Some((endpoint, model))
+    }
+
+    /// Try `~/.blazer/tui.toml` (user's TUI-specific config).
+    fn llm_from_tui_toml() -> Option<(String, String)> {
+        let path = dirs::home_dir()?.join(".blazer").join("tui.toml");
+        Self::llm_pair_from_toml(&path)
+    }
+
+    /// Try `codex-server.toml` found by walking CWD → ancestors → `~/.blazer/config.toml`.
+    fn llm_from_codex_server_toml() -> Option<(String, String)> {
+        let path = Self::find_server_config_path()?;
+        Self::llm_pair_from_toml(&path)
+    }
+
+    /// LLM resolution priority:
+    ///   1. Env vars CODEX_LLM_ENDPOINT + CODEX_LLM_MODEL  (explicit override)
+    ///   2. ~/.blazer/tui.toml                              (permanent user config)
+    ///   3. codex-server.toml (CWD → ancestors → ~/.blazer/config.toml)
+    fn llm_from_env() -> std::result::Result<(String, String), String> {
+        let endpoint = std::env::var("CODEX_LLM_ENDPOINT")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let model = std::env::var("CODEX_LLM_MODEL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+
+        if let (Some(ep), Some(m)) = (endpoint, model) {
+            return Ok((ep, m));
+        }
+        if let Some(pair) = Self::llm_from_tui_toml() {
+            return Ok(pair);
+        }
+        if let Some(pair) = Self::llm_from_codex_server_toml() {
+            return Ok(pair);
+        }
+
+        Err(concat!(
+            "LLM no configurado. Opciones:\n",
+            "  • ~/.blazer/tui.toml  con [llm] base_url + model_name\n",
+            "  • codex-server.toml en el directorio del proyecto\n",
+            "  • CODEX_LLM_ENDPOINT + CODEX_LLM_MODEL (env vars)"
+        ).to_string())
+    }
+
     fn add_welcome_message(&mut self) {
-        let llm_info = if let Some(ref llm) = self.llm_client {
-            format!("[LLM: {}]", llm.model)
-        } else {
-            "[modo mockup]".into()
+        let (llm_info, status) = match Self::llm_from_env() {
+            Ok((endpoint, model)) => (
+                format!("[{}  {}]", model, endpoint),
+                AppStatus::Ready,
+            ),
+            Err(err) => (
+                format!("[LLM no configurado: {}]", err),
+                AppStatus::Error(
+                    "Crea ~/.blazer/tui.toml o codex-server.toml con [llm] base_url + model_name".to_string(),
+                ),
+            ),
         };
         self.messages.push(ChatMessage {
             id: "welcome".into(),
             role: MessageRole::System,
-            content: format!("Bienvenido a Codex!  {}\n\n\
-                Modo actual: question — solicita confirmación según permissions.\n\
-                Modos: /mode plan | /mode auto | /mode question\n\n\
-                Prueba:\n\
-                  \"hola\"            — Saludo / pregunta al LLM\n\
-                  \"lee test/main.rs\" — Leer archivo real\n\
-                  \"edita test/main.rs\" — Editar (pide confirmación)\n\
-                  \"busca TODO\"      — Buscar (ripgrep)\n\
-                  @               — Mencionar archivo\n\n\
-                Comandos: /  →  abre menú", llm_info),
+            content: format!("Blazer listo.  {}\n\n\
+                Escribe lo que necesitas en lenguaje natural.\n\
+                Escribe / para ver los comandos disponibles.", llm_info),
             thinking: None,
             tools: vec![],
             timestamp: chrono::Local::now().into(),
         });
-        self.status = AppStatus::MockMode;
+        self.status = status;
     }
 
     /// Open modal for a tool execution
@@ -319,15 +461,15 @@ impl App {
         let mut is_creation = false;
 
         if let Some(result) = &tool.result {
-            match tool.tool {
-                ToolType::EditFile => {
+            match tool.tool_name.as_str() {
+                "edit_file" => {
                     is_diff = true;
                     // Mock side-by-side diff
                     let (left, right) = generate_mock_side_by_side(&file_path);
                     left_lines = left;
                     right_lines = right;
                 }
-                ToolType::WriteFile => {
+                "write_file" => {
                     is_diff = true;
                     is_creation = true;
                     // Creation is just right side, full green
@@ -340,7 +482,7 @@ impl App {
                         })
                         .collect();
                 }
-                ToolType::ReadFile => {
+                "read_file" => {
                     diff_lines = result.output.lines()
                         .enumerate()
                         .map(|(i, line)| DiffLine {
@@ -356,9 +498,12 @@ impl App {
             }
         }
 
+        let tool_icon = ToolType::from_name(&tool.tool_name)
+            .map(|tt| tt.icon().to_string())
+            .unwrap_or_else(|| "⚙".to_string());
         self.modal = Some(ToolModal {
-            tool_name: tool.tool.name().to_string(),
-            tool_icon: tool.tool.icon().to_string(),
+            tool_name: tool.tool_name.clone(),
+            tool_icon,
             file_path,
             status,
             duration,
@@ -452,39 +597,30 @@ impl App {
         self.mention_popup_selected = None;
     }
 
-    /// Approve the first pending tool: execute and update message
+    /// Approve the first pending tool.
+    /// Phase 1: agent already auto-executed; we just dismiss the panel.
+    /// ToolCompleted event from the agent channel will update the tool card.
     async fn approve_pending_tool(&mut self) {
         if self.pending_approvals.is_empty() { return; }
-        let approval = self.pending_approvals.remove(0);
-        let result = execute_tool(&approval.tool, &approval.args).await;
-        let duration_ms = result.metadata.duration_ms;
-        let mut result_opt = Some(result);
-
-        for msg in self.messages.iter_mut() {
-            if let Some(tool) = msg.tools.iter_mut().find(|t| t.id == approval.id) {
-                tool.status = ToolStatus::Success { duration_ms };
-                tool.result = result_opt.take();
-                break;
-            }
-        }
+        self.pending_approvals.remove(0);
         if self.pending_approvals.is_empty() {
-            self.status = AppStatus::MockMode;
+            self.status = AppStatus::Generating;
         }
         self.save_history();
     }
 
-    /// Deny the first pending tool: mark as Rejected
+    /// Deny the first pending tool: mark as Rejected and suppress its ToolCompleted.
     fn deny_pending_tool(&mut self) {
         if self.pending_approvals.is_empty() { return; }
         let approval = self.pending_approvals.remove(0);
-        for msg in self.messages.iter_mut() {
-            if let Some(tool) = msg.tools.iter_mut().find(|t| t.id == approval.id) {
+        self.denied_tool_ids.insert(approval.id.clone());
+        if let Some(ref mut stream) = self.streaming_response {
+            if let Some(tool) = stream.tool_results.iter_mut().find(|t| t.id == approval.id) {
                 tool.status = ToolStatus::Rejected;
-                break;
             }
         }
         if self.pending_approvals.is_empty() {
-            self.status = AppStatus::MockMode;
+            self.status = AppStatus::Generating;
         }
         self.save_history();
     }
@@ -595,6 +731,9 @@ impl App {
                     ClickAction::OpenToolModal(tool) => {
                         self.open_tool_modal(tool);
                     }
+                    ClickAction::SelectApproval(opt) => {
+                        self.pending_approval_click = Some(*opt);
+                    }
                     ClickAction::SelectCommand(_) | ClickAction::SelectMention(_) => {
                         // Handled in their respective popup blocks above
                     }
@@ -609,7 +748,7 @@ impl App {
             return;
         }
 
-        let user_input = self.input.clone();
+        let user_input = self.input.trim().to_string();
         self.input.clear();
         self.input_cursor = 0;
 
@@ -618,28 +757,34 @@ impl App {
             return;
         }
 
+        // If the model is busy, queue the message and return
+        if matches!(self.status, AppStatus::Generating | AppStatus::WaitingApproval) {
+            self.queued_messages.push_back(user_input);
+            return;
+        }
+
+        let (endpoint, model) = match Self::llm_from_env() {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                self.status = AppStatus::Error(format!(
+                    "LLM no configurado: {}",
+                    err
+                ));
+                return;
+            }
+        };
+
         self.messages.push(ChatMessage::new_user(user_input.clone()));
 
         if self.session.is_none() {
             self.session = Some(Session::new(
-                "Mock Session".into(),
+                "Blazer Session".into(),
                 self.mode.clone(),
                 ".".to_string(),
             ));
         }
 
         self.status = AppStatus::Generating;
-
-        // Route: tool-trigger inputs → mock agent (generates tool calls + real execution);
-        //        natural questions   → LLM if configured, else mock.
-        let mut rx = if self.llm_client.is_some() && !is_tool_trigger(&user_input) {
-            let history = self.build_llm_history();
-            self.llm_client.as_ref().unwrap().chat(&history, 0.3, 4096)
-        } else {
-            let session = self.session.as_ref().unwrap();
-            self.mock_agent.generate_response(&user_input, session)
-        };
-
         self.streaming_response = Some(StreamingResponse {
             thinking: String::new(),
             content: String::new(),
@@ -647,86 +792,162 @@ impl App {
             partial_tool: None,
         });
 
-        while let Some(msg) = rx.recv().await {
-            match msg {
-                codex_common::ServerMessage::ThinkingChunk { content } => {
-                    if let Some(ref mut stream) = self.streaming_response {
-                        stream.thinking.push_str(&content);
-                    }
-                }
-                codex_common::ServerMessage::TokenChunk { content } => {
-                    if let Some(ref mut stream) = self.streaming_response {
-                        stream.content.push_str(&content);
-                    }
-                }
-                codex_common::ServerMessage::RequestToolExecution { id, tool, args, .. } => {
-                    let needs_approval = if self.session_approved.contains(tool.name()) {
-                        false // aprobado para esta sesión
-                    } else {
-                        match self.mode.as_str() {
-                            "auto"  => false,
-                            "plan"  => matches!(tool, ToolType::EditFile | ToolType::WriteFile | ToolType::Bash),
-                            _       => { // "question"
-                                if let Some(perms) = &self.permissions {
-                                    perms.should_approve(&tool, &args)
-                                } else {
-                                    true
-                                }
-                            }
-                        }
-                    };
+        // Create event channel shared by real agent or mock forwarder
+        let (tx, rx) = tokio::sync::mpsc::channel::<AgentMessage>(256);
 
-                    if needs_approval {
-                        // Add tool card visible with AwaitingApproval status
-                        if let Some(ref mut stream) = self.streaming_response {
-                            stream.tool_results.push(ToolExecution {
-                                id: id.clone(),
-                                tool: tool.clone(),
-                                args: args.clone(),
-                                status: ToolStatus::AwaitingApproval,
-                                result: None,
-                            });
-                        }
-                        self.pending_approvals.push(PendingApproval { id, tool, args });
-                        self.status = AppStatus::WaitingApproval;
-                    } else {
-                        let result = execute_tool(&tool, &args).await;
-                        if let Some(ref mut stream) = self.streaming_response {
-                            stream.tool_results.push(ToolExecution {
-                                id,
-                                tool,
-                                args,
-                                status: ToolStatus::Success { duration_ms: result.metadata.duration_ms },
-                                result: Some(result),
-                            });
-                        }
-                    }
-                }
-                codex_common::ServerMessage::MessageComplete { .. } => {
-                    if let Some(stream) = self.streaming_response.take() {
-                        let id = uuid::Uuid::new_v4().to_string();
-                        self.collapsed_thinking.insert(id.clone());
-                        for tool in &stream.tool_results {
-                            if !matches!(tool.status, ToolStatus::AwaitingApproval) {
-                                self.collapsed_tools.insert(tool.id.clone());
-                            }
-                        }
-
-                        self.messages.push(ChatMessage {
-                            id,
-                            role: MessageRole::Assistant,
-                            content: stream.content,
-                            thinking: if stream.thinking.is_empty() { None } else { Some(stream.thinking) },
-                            tools: stream.tool_results,
-                            timestamp: chrono::Local::now().into(),
-                        });
-                    }
-                    self.status = AppStatus::MockMode;
-                }
-                _ => {}
+        let config = ProviderConfig {
+            provider: ProviderKind::OpenAiCompat,
+            base_url: endpoint,
+            model_name: Some(model),
+            ..ProviderConfig::default()
+        };
+        let provider = create_provider(config);
+        match AgentBuilder::new()
+            .main_provider(provider)
+            .with_auto_approve_read_only(true)
+            .build(tx)
+        {
+            Ok(mut agent) => {
+                let input = user_input.clone();
+                tokio::spawn(async move {
+                    let _ = agent.run_autonomous_loop(input).await;
+                });
+            }
+            Err(e) => {
+                self.status = AppStatus::Error(e.to_string());
+                self.streaming_response = None;
+                return;
             }
         }
 
+        self.agent_rx = Some(rx);
+        self.scroll_to_bottom();
+    }
+
+    /// Process a single AgentMessage and update TUI state accordingly.
+    fn handle_agent_message(&mut self, msg: AgentMessage) {
+        match msg {
+            AgentMessage::ThinkingChunk(content) => {
+                if let Some(ref mut stream) = self.streaming_response {
+                    stream.thinking.push_str(&content);
+                }
+            }
+            AgentMessage::ResponseChunk(content) => {
+                if let Some(ref mut stream) = self.streaming_response {
+                    stream.content.push_str(&content);
+                }
+            }
+            AgentMessage::ToolRequest { tool_id, tool_name, args, requires_approval } => {
+                let needs_approval = if self.session_approved.contains(&tool_name) {
+                    false
+                } else {
+                    match self.mode.as_str() {
+                        "auto" => false,
+                        "plan" => matches!(tool_name.as_str(), "edit_file" | "write_file" | "bash"),
+                        _ => {
+                            if let Some(perms) = &self.permissions {
+                                let tt = ToolType::from_name(&tool_name).unwrap_or(ToolType::Bash);
+                                perms.should_approve(&tt, &args)
+                            } else {
+                                requires_approval
+                            }
+                        }
+                    }
+                };
+
+                if let Some(ref mut stream) = self.streaming_response {
+                    stream.tool_results.push(ToolExecution {
+                        id: tool_id.clone(),
+                        tool_name: tool_name.clone(),
+                        args: args.clone(),
+                        status: if needs_approval { ToolStatus::AwaitingApproval } else { ToolStatus::Running { percent: 0, elapsed_ms: 0 } },
+                        result: None,
+                    });
+                }
+
+                if needs_approval {
+                    self.pending_approvals.push(PendingApproval { id: tool_id, tool_name, args });
+                    self.status = AppStatus::WaitingApproval;
+                    self.approval_selected = 0;
+                    self.deny_input = None;
+                    self.deny_input_cursor = 0;
+                }
+            }
+            AgentMessage::ToolProgress { tool_id, percent, .. } => {
+                if let Some(ref mut stream) = self.streaming_response {
+                    if let Some(tool) = stream.tool_results.iter_mut().find(|t| t.id == tool_id) {
+                        let elapsed = match &tool.status {
+                            ToolStatus::Running { elapsed_ms, .. } => *elapsed_ms,
+                            _ => 0,
+                        };
+                        tool.status = ToolStatus::Running { percent, elapsed_ms: elapsed };
+                    }
+                }
+            }
+            AgentMessage::ToolCompleted { tool_id, result } => {
+                if self.denied_tool_ids.contains(&tool_id) {
+                    return;
+                }
+                let status = if result.success {
+                    ToolStatus::Success { duration_ms: 0 }
+                } else {
+                    ToolStatus::Error { message: result.error.clone().unwrap_or_default() }
+                };
+                if let Some(ref mut stream) = self.streaming_response {
+                    if let Some(tool) = stream.tool_results.iter_mut().find(|t| t.id == tool_id) {
+                        tool.status = status;
+                        tool.result = Some(ToolExecutionResult {
+                            success: result.success,
+                            output: result.output,
+                            error: result.error,
+                            metadata: ToolMetadata {
+                                duration_ms: 0,
+                                bytes_read: None,
+                                bytes_written: None,
+                                files_affected: vec![],
+                            },
+                        });
+                    }
+                }
+            }
+            AgentMessage::ResponseComplete { .. } => {
+                self.agent_rx = None;
+                self.finalize_streaming_message();
+                self.status = AppStatus::Ready;
+                if let Some(queued) = self.queued_messages.pop_front() {
+                    self.input = queued;
+                    self.input_cursor = self.input.len();
+                    self.pending_submit = true;
+                }
+            }
+            AgentMessage::Error { message } => {
+                self.agent_rx = None;
+                self.finalize_streaming_message();
+                self.status = AppStatus::Error(message);
+            }
+            _ => {}
+        }
+    }
+
+    /// Move the current streaming_response into messages list.
+    fn finalize_streaming_message(&mut self) {
+        if let Some(stream) = self.streaming_response.take() {
+            let id = uuid::Uuid::new_v4().to_string();
+            self.collapsed_thinking.insert(id.clone());
+            for tool in &stream.tool_results {
+                if !matches!(tool.status, ToolStatus::AwaitingApproval) {
+                    self.collapsed_tools.insert(tool.id.clone());
+                }
+            }
+            self.messages.push(ChatMessage {
+                id,
+                role: MessageRole::Assistant,
+                content: stream.content,
+                thinking: if stream.thinking.is_empty() { None } else { Some(stream.thinking) },
+                tools: stream.tool_results,
+                timestamp: chrono::Local::now().into(),
+            });
+        }
         self.scroll_to_bottom();
         self.save_history();
     }
@@ -738,14 +959,13 @@ impl App {
         match command {
             "/clear" | "/c" => {
                 self.messages.clear();
-                self.messages.push(ChatMessage {
-                    id: "cleared".into(),
-                    role: MessageRole::System,
-                    content: "Chat limpiado.".into(),
-                    thinking: None,
-                    tools: vec![],
-                    timestamp: chrono::Local::now().into(),
-                });
+                self.queued_messages.clear();
+                // Wipe the history file so the next launch starts fresh too
+                if let Some(dir) = Self::project_config_dir() {
+                    let _ = std::fs::remove_file(dir.join("history.json"));
+                }
+                self.scroll_offset = 0;
+                self.add_welcome_message();
             }
             "/mode" | "/m" => {
                 let msg = match parts.get(1) {
@@ -822,41 +1042,22 @@ impl App {
         }
     }
 
-    /// Build conversation history for the LLM from the stored messages.
-    /// Includes a system prompt and the last N exchanges.
-    fn build_llm_history(&self) -> Vec<(String, String)> {
-        let mut history: Vec<(String, String)> = vec![
-            ("system".into(),
-             "Eres un asistente de programación conciso y útil. \
-              Cuando el usuario pida ver, editar o buscar archivos, sugíerele usar los comandos del TUI \
-              (lee, edita, busca). Responde en español si el usuario escribe en español.".into()),
-        ];
-        // Last 20 messages for context
-        let start = if self.messages.len() > 20 { self.messages.len() - 20 } else { 0 };
-        for msg in &self.messages[start..] {
-            match msg.role {
-                MessageRole::User      => history.push(("user".into(), msg.content.clone())),
-                MessageRole::Assistant => history.push(("assistant".into(), msg.content.clone())),
-                MessageRole::System    => {} // skip
-            }
-        }
-        history
-    }
 }
 
-/// Whether the input is likely a tool-trigger (use mock agent to generate tool calls)
-/// vs. a natural-language question (route to LLM if available).
-fn is_tool_trigger(input: &str) -> bool {
-    let lower = input.to_lowercase();
-    const TRIGGERS: &[&str] = &[
-        "lee ", "leer", "read ", "muestra", "show ",
-        "edita", "edit ", "modifica", "cambia",
-        "crea ", "escribe", "write ", "create ",
-        "busca", "search", "encuentra", "find ",
-        "ejecuta", "run ", "cargo ", "npm ",
-        "git ", "commit", "status",
-    ];
-    TRIGGERS.iter().any(|t| lower.starts_with(t) || lower.contains(&format!(" {}", t.trim())))
+/// Previous UTF-8 char boundary (for Left arrow / Backspace on multi-byte input).
+fn prev_char_boundary(s: &str, cursor: usize) -> usize {
+    if cursor == 0 { return 0; }
+    let mut idx = cursor.saturating_sub(1);
+    while idx > 0 && !s.is_char_boundary(idx) { idx -= 1; }
+    idx
+}
+
+/// Next UTF-8 char boundary (for Right arrow on multi-byte input).
+fn next_char_boundary(s: &str, cursor: usize) -> usize {
+    if cursor >= s.len() { return s.len(); }
+    let mut idx = cursor + 1;
+    while idx < s.len() && !s.is_char_boundary(idx) { idx += 1; }
+    idx
 }
 
 /// Compact unified diff for inline display in tool cards.
@@ -872,36 +1073,6 @@ fn compact_inline_diff() -> Vec<(char, String)> {
         ('+', "    Ok(())".into()),
         (' ', "}".into()),
     ]
-}
-
-/// Execute a tool: real implementation for read-only tools (ReadFile, Search, Git),
-/// fallback to mock on error or for mutation tools.
-async fn execute_tool(tool: &ToolType, args: &serde_json::Value) -> ToolExecutionResult {
-    let start = std::time::Instant::now();
-    let real_output = match tool {
-        ToolType::ReadFile => codex_core::tools::file::read_file(args).await.ok(),
-        ToolType::Search   => codex_core::tools::search::search(args).await.ok(),
-        ToolType::Git      => codex_core::tools::bash::execute_git(args, 10).await.ok(),
-        _ => None,
-    };
-    if let Some(output) = real_output {
-        let duration_ms = start.elapsed().as_millis() as u64;
-        return ToolExecutionResult {
-            success: true,
-            output,
-            error: None,
-            metadata: ToolMetadata {
-                duration_ms,
-                bytes_read: None,
-                bytes_written: None,
-                files_affected: match tool {
-                    ToolType::ReadFile => vec![args.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string()],
-                    _ => vec![],
-                },
-            },
-        };
-    }
-    mock_tool_result(tool, args)
 }
 
 /// Generate mock side-by-side diff
@@ -941,17 +1112,72 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
     loop {
         app.frame_count = app.frame_count.wrapping_add(1);
 
+        // Clear expired exit prompt
+        if app.exit_prompt_until.map_or(false, |t| Instant::now() >= t) {
+            app.exit_prompt_until = None;
+        }
+
         if !app.startup_complete {
-            if start_time.elapsed() > Duration::from_millis(2000) {
+            // Wait until animation is fully done AND a minimum time has elapsed.
+            // Hard cap at 3 s so slow machines don't get stuck.
+            let elapsed = start_time.elapsed();
+            let anim_done = app.frame_count >= SPLASH_DONE_FRAME;
+            if elapsed > Duration::from_millis(3000) || (elapsed > Duration::from_millis(1500) && anim_done) {
                 app.startup_complete = true;
                 if app.messages.is_empty() {
                     app.add_welcome_message();
                 } else {
-                    app.status = AppStatus::MockMode;
+                    app.status = if App::llm_from_env().is_ok() {
+                        AppStatus::Ready
+                    } else {
+                        AppStatus::Error(
+                            "Crea ~/.blazer/tui.toml o codex-server.toml con [llm] base_url + model_name".to_string(),
+                        )
+                    };
                 }
             } else {
-                app.startup_frame = (start_time.elapsed().as_millis() / 100) as usize;
+                app.startup_frame = (elapsed.as_millis() / 100) as usize;
             }
+        }
+
+        // Drain non-blocking agent events (keeps TUI responsive during streaming)
+        {
+            let msgs: Vec<AgentMessage> = {
+                let mut collected = Vec::new();
+                if let Some(ref mut rx) = app.agent_rx {
+                    while let Ok(msg) = rx.try_recv() {
+                        collected.push(msg);
+                    }
+                }
+                collected
+            };
+            for msg in msgs {
+                app.handle_agent_message(msg);
+            }
+        }
+
+        // Process approval option clicked via mouse
+        if let Some(opt) = app.pending_approval_click.take() {
+            app.approval_selected = opt;
+            match opt {
+                0 => { app.approve_pending_tool().await; }
+                1 => {
+                    if let Some(a) = app.pending_approvals.first() {
+                        app.session_approved.insert(a.tool_name.clone());
+                    }
+                    app.approve_pending_tool().await;
+                }
+                _ => {
+                    app.deny_input = Some(String::new());
+                    app.deny_input_cursor = 0;
+                }
+            }
+        }
+
+        // Auto-submit queued message (set by MessageComplete drain)
+        if app.pending_submit {
+            app.pending_submit = false;
+            app.handle_submit().await;
         }
 
         terminal.draw(|f| ui(f, &mut app))?;
@@ -961,7 +1187,11 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     match (key.code, key.modifiers) {
                         (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                            return Ok(());
+                            if app.exit_prompt_until.map_or(false, |t| Instant::now() < t) {
+                                return Ok(()); // second Ctrl+C within window → exit
+                            }
+                            // First Ctrl+C → open 2-second confirmation window
+                            app.exit_prompt_until = Some(Instant::now() + Duration::from_secs(2));
                         }
                         (KeyCode::Esc, _) => {
                             if app.modal.is_some() {
@@ -972,6 +1202,9 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                 app.command_menu_selected = None;
                                 app.input.clear();
                                 app.input_cursor = 0;
+                            } else if app.deny_input.is_some() {
+                                // Cancel deny input → go back to option selection
+                                app.deny_input = None;
                             } else if !app.pending_approvals.is_empty() {
                                 app.deny_pending_tool();
                             } else {
@@ -992,6 +1225,33 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                     app.input.clear();
                                     app.input_cursor = 0;
                                     app.command_menu_selected = None;
+                                } else if !app.pending_approvals.is_empty() {
+                                    if app.deny_input.is_some() {
+                                        // Submit deny with optional reason
+                                        let reason = app.deny_input.take().unwrap_or_default();
+                                        app.deny_input_cursor = 0;
+                                        app.deny_pending_tool();
+                                        if !reason.is_empty() {
+                                            app.queued_messages.push_front(
+                                                format!("No uses esa herramienta. {}", reason)
+                                            );
+                                        }
+                                    } else {
+                                        match app.approval_selected {
+                                            0 => { app.approve_pending_tool().await; }
+                                            1 => {
+                                                if let Some(a) = app.pending_approvals.first() {
+                                                    app.session_approved.insert(a.tool_name.clone());
+                                                }
+                                                app.approve_pending_tool().await;
+                                            }
+                                            _ => {
+                                                // Open deny-with-reason input box
+                                                app.deny_input = Some(String::new());
+                                                app.deny_input_cursor = 0;
+                                            }
+                                        }
+                                    }
                                 } else {
                                     app.handle_submit().await;
                                 }
@@ -999,24 +1259,41 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                         }
                         (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                             if app.modal.is_none() && app.startup_complete {
+                                // Route characters to deny input box when active
+                                if app.deny_input.is_some() {
+                                    if let Some(ref mut di) = app.deny_input {
+                                        di.insert(app.deny_input_cursor, c);
+                                        app.deny_input_cursor += c.len_utf8();
+                                    }
+                                    continue;
+                                }
                                 // Approval keys: 1/2/3 when pending and input empty
                                 if !app.pending_approvals.is_empty() && app.input.is_empty() {
                                     match c {
-                                        '1' => { app.approve_pending_tool().await; continue; }
+                                        '1' => {
+                                            app.approval_selected = 0;
+                                            app.approve_pending_tool().await;
+                                            continue;
+                                        }
                                         '2' => {
-                                            // Allow for this session
+                                            app.approval_selected = 1;
                                             if let Some(a) = app.pending_approvals.first() {
-                                                app.session_approved.insert(a.tool.name().to_string());
+                                                app.session_approved.insert(a.tool_name.clone());
                                             }
                                             app.approve_pending_tool().await;
                                             continue;
                                         }
-                                        '3' => { app.deny_pending_tool(); continue; }
+                                        '3' => {
+                                            app.approval_selected = 2;
+                                            app.deny_input = Some(String::new());
+                                            app.deny_input_cursor = 0;
+                                            continue;
+                                        }
                                         _ => {}
                                     }
                                 }
                                 app.input.insert(app.input_cursor, c);
-                                app.input_cursor += 1;
+                                app.input_cursor += c.len_utf8();
                                 // Open / update command menu
                                 if app.input.starts_with('/') {
                                     let filtered = app.filtered_commands();
@@ -1057,9 +1334,20 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                             }
                         }
                         (KeyCode::Backspace, _) => {
+                            if app.modal.is_none() && app.deny_input.is_some() {
+                                if app.deny_input_cursor > 0 {
+                                    if let Some(ref mut di) = app.deny_input {
+                                        let new_cur = prev_char_boundary(di, app.deny_input_cursor);
+                                        di.remove(new_cur);
+                                        app.deny_input_cursor = new_cur;
+                                    }
+                                }
+                                continue;
+                            }
                             if app.modal.is_none() && app.input_cursor > 0 {
-                                app.input_cursor -= 1;
-                                app.input.remove(app.input_cursor);
+                                let new_cur = prev_char_boundary(&app.input, app.input_cursor);
+                                app.input.remove(new_cur);
+                                app.input_cursor = new_cur;
                                 if !app.input.starts_with('/') {
                                     app.command_menu_selected = None;
                                 } else {
@@ -1084,12 +1372,38 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                         }
                         (KeyCode::Left, KeyModifiers::NONE) => {
                             if app.modal.is_none() {
-                                app.input_cursor = app.input_cursor.saturating_sub(1);
+                                app.input_cursor = prev_char_boundary(&app.input, app.input_cursor);
+                            }
+                        }
+                        (KeyCode::Tab, _) => {
+                            // Complete selected slash command into the input field (keeps args editable)
+                            if let Some(sel) = app.command_menu_selected {
+                                let filtered = app.filtered_commands();
+                                if let Some(&cmd_idx) = filtered.get(sel) {
+                                    let cmd_name = COMMANDS[cmd_idx].0;
+                                    app.input = format!("/{} ", cmd_name);
+                                    app.input_cursor = app.input.len();
+                                    app.command_menu_selected = None;
+                                }
                             }
                         }
                         (KeyCode::Right, KeyModifiers::NONE) => {
                             if app.modal.is_none() {
-                                app.input_cursor = (app.input_cursor + 1).min(app.input.len());
+                                // If command menu open and cursor is already at end → autocomplete (like Tab)
+                                if app.command_menu_selected.is_some()
+                                    && app.input_cursor == app.input.len()
+                                {
+                                    let filtered = app.filtered_commands();
+                                    let sel = app.command_menu_selected.unwrap_or(0);
+                                    if let Some(&cmd_idx) = filtered.get(sel) {
+                                        let cmd_name = COMMANDS[cmd_idx].0;
+                                        app.input = format!("/{} ", cmd_name);
+                                        app.input_cursor = app.input.len();
+                                        app.command_menu_selected = None;
+                                    }
+                                } else {
+                                    app.input_cursor = next_char_boundary(&app.input, app.input_cursor);
+                                }
                             }
                         }
                         (KeyCode::Up, _) | (KeyCode::PageUp, _) => {
@@ -1105,6 +1419,9 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                     let cur = app.command_menu_selected.unwrap_or(0);
                                     app.command_menu_selected = Some(if cur == 0 { filtered.len() - 1 } else { cur - 1 });
                                 }
+                            } else if !app.pending_approvals.is_empty() && app.deny_input.is_none() {
+                                // Navigate approval options
+                                app.approval_selected = if app.approval_selected == 0 { 2 } else { app.approval_selected - 1 };
                             } else {
                                 app.scroll_up();
                             }
@@ -1122,6 +1439,9 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                     let cur = app.command_menu_selected.unwrap_or(0);
                                     app.command_menu_selected = Some((cur + 1) % filtered.len());
                                 }
+                            } else if !app.pending_approvals.is_empty() && app.deny_input.is_none() {
+                                // Navigate approval options
+                                app.approval_selected = (app.approval_selected + 1) % 3;
                             } else {
                                 app.scroll_down();
                             }
@@ -1182,47 +1502,155 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
     }
 }
 
+// ── Splash / matrix rain helpers ────────────────────────────────────────────
+
+/// Splitmix64 finaliser — maps (x, y, frame) → a well-distributed u64.
+fn splash_hash(x: u16, y: u16, frame: u64) -> u64 {
+    let mut v = (x as u64).wrapping_mul(6364136223846793005)
+        ^ (y as u64).wrapping_mul(1442695040888963407)
+        ^ frame.wrapping_mul(2654435761);
+    v ^= v >> 30;
+    v = v.wrapping_mul(0xbf58476d1ce4e5b9);
+    v ^= v >> 27;
+    v = v.wrapping_mul(0x94d049bb133111eb);
+    v ^= v >> 31;
+    v
+}
+
+fn splash_rain_char(x: u16, y: u16, frame: u64) -> char {
+    RAIN_CHARS[(splash_hash(x, y, frame) as usize) % RAIN_CHARS.len()]
+}
+
+/// Returns brightness 0-255 for a matrix-rain stream.
+/// 255 = stream head (white), fades down the trail, 0 = dark cell.
+fn splash_rain_brightness(x: u16, y: u16, frame: u64, height: u16) -> u8 {
+    let col_seed = splash_hash(x, 0xffff, 0);
+    let speed   = ((col_seed % 3) + 2) as u64;          // 2-4
+    let phase   = (col_seed >> 8) % (height as u64 + 20);
+    let cycle   = height as u64 + 14;
+    let head    = (frame * speed / 4 + phase) % cycle;
+    let y64     = y as u64;
+
+    if head >= height as u64 { return 0; }
+    if y64 == head {
+        255
+    } else if y64 < head {
+        let dist = head - y64;
+        if dist <= 8 { ((8 - dist) * 28 + 20).min(255) as u8 } else { 0 }
+    } else {
+        0
+    }
+}
+
+fn splash_rain_color(b: u8, bg: Color) -> Color {
+    if b >= 220      { Color::White }
+    else if b >= 140 { Color::Rgb(b / 5, b, b / 4) }
+    else if b > 0    { Color::Rgb(0, b.max(35), 20) }
+    else             { bg }
+}
+
 fn render_startup(f: &mut ratatui::Frame, app: &App, theme: &Theme) {
     let area = f.size();
+    let frame = app.frame_count;
+    let bg    = theme.bg_darker;
 
-    let block = Block::default().style(Style::default().bg(theme.bg_darker));
-    f.render_widget(block, area);
+    // Build logo char grid
+    let logo_chars: Vec<Vec<char>> = BLAZER_LOGO.iter()
+        .map(|l| l.chars().collect())
+        .collect();
+    let logo_width  = logo_chars.iter().map(|l| l.len()).max().unwrap_or(0);
+    let logo_height = logo_chars.len();
 
-    let logo = vec![
-        "  ██████╗ ██████╗ ██████╗ ███████╗██╗  ██╗",
-        " ██╔════╝██╔═══██╗██╔══██╗██╔════╝╚██╗██╔╝",
-        " ██║     ██║   ██║██║  ██║█████╗   ╚███╔╝ ",
-        " ██║     ██║   ██║██║  ██║██╔══╝   ██╔██╗ ",
-        " ╚██████╗╚██████╔╝██████╔╝███████╗██╔╝ ██╗",
-        "  ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝╚═╝  ╚═╝",
-    ];
+    // Center the logo (slightly above center to leave room for subtitle)
+    let logo_x0 = (area.width  as usize).saturating_sub(logo_width)      / 2;
+    let logo_y0 = (area.height as usize).saturating_sub(logo_height + 5) / 2;
 
-    let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][app.startup_frame % 10];
-    let stages = ["Inicializando...", "Cargando...", "Conectando...", "Preparando..."];
-    let stage = stages[(app.startup_frame / 5) % stages.len()];
+    // Crystallisation sweep: left-to-right column unlock
+    //   frame 0-13  → pure rain (~650 ms at 50 ms/frame)
+    //   frame 14-38 → sweep, each column locks in sequentially
+    //   frame 38+   → fully formed
+    const SWEEP_START: u64 = 14;
+    const SWEEP_END:   u64 = 38;
 
-    let center_y = area.height / 2 - 4;
+    // Build every row as a Line of styled Spans, then render one Paragraph
+    let mut all_lines: Vec<Line> = Vec::with_capacity(area.height as usize);
 
-    for (i, line) in logo.iter().enumerate() {
-        let y = center_y + i as u16;
-        if y < area.height {
-            f.render_widget(
-                Paragraph::new(*line)
-                    .style(Style::default().fg(theme.primary))
-                    .alignment(Alignment::Center),
-                Rect::new(0, y, area.width, 1),
-            );
+    for row in 0..area.height as usize {
+        let in_logo_y  = row >= logo_y0 && row < logo_y0 + logo_height;
+        let logo_row   = row.wrapping_sub(logo_y0);
+
+        let mut spans: Vec<Span> = Vec::with_capacity(area.width as usize);
+
+        for col in 0..area.width as usize {
+            let in_logo = in_logo_y
+                && col >= logo_x0
+                && col < logo_x0 + logo_width;
+
+            let (ch, fg) = if in_logo {
+                let lc         = col - logo_x0;
+                let logo_char  = logo_chars[logo_row].get(lc).copied().unwrap_or(' ');
+                let lock_frame = SWEEP_START
+                    + (lc as u64 * (SWEEP_END - SWEEP_START))
+                        / logo_width.max(1) as u64;
+
+                if frame >= lock_frame {
+                    // Locked in — brief white flash, then primary colour
+                    let age   = frame - lock_frame;
+                    let color = if age < 3 {
+                        Color::White
+                    } else if logo_char == ' ' {
+                        bg
+                    } else {
+                        theme.primary
+                    };
+                    (logo_char, color)
+                } else {
+                    // Still raining inside the logo area
+                    let rc = splash_rain_char(col as u16, row as u16, frame);
+                    let b  = splash_rain_brightness(col as u16, row as u16, frame, area.height);
+                    (rc, splash_rain_color(b, bg))
+                }
+            } else {
+                // Background rain
+                let b = splash_rain_brightness(col as u16, row as u16, frame, area.height);
+                if b > 0 {
+                    (splash_rain_char(col as u16, row as u16, frame), splash_rain_color(b, bg))
+                } else {
+                    (' ', bg)
+                }
+            };
+
+            spans.push(Span::styled(ch.to_string(), Style::default().fg(fg).bg(bg)));
         }
+
+        all_lines.push(Line::from(spans));
     }
 
-    let status_y = center_y + logo.len() as u16 + 2;
-    if status_y < area.height {
-        f.render_widget(
-            Paragraph::new(format!("{} {}", spinner, stage))
-                .style(Style::default().fg(theme.info))
-                .alignment(Alignment::Center),
-            Rect::new(0, status_y, area.width, 1),
-        );
+    f.render_widget(Paragraph::new(all_lines), area);
+
+    // After sweep: show tagline + spinner below the logo
+    if frame >= SWEEP_END {
+        let tagline_y = (logo_y0 + logo_height + 1) as u16;
+        let spinner_y = tagline_y + 1;
+
+        if tagline_y < area.height {
+            f.render_widget(
+                Paragraph::new("local AI coding agent")
+                    .style(Style::default().fg(theme.accent))
+                    .alignment(Alignment::Center),
+                Rect::new(0, tagline_y, area.width, 1),
+            );
+        }
+
+        if spinner_y < area.height {
+            let spin = ["⠋","⠙","⠹","⠸","⠼","⠴","⠦","⠧","⠇","⠏"][(frame / 3) as usize % 10];
+            f.render_widget(
+                Paragraph::new(format!("{} Iniciando...", spin))
+                    .style(Style::default().fg(theme.fg_dim))
+                    .alignment(Alignment::Center),
+                Rect::new(0, spinner_y, area.width, 1),
+            );
+        }
     }
 }
 
@@ -1231,7 +1659,7 @@ fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Theme) 
     let time_str = chrono::Local::now().format("%H:%M").to_string();
 
     let title = Line::from(vec![
-        Span::styled(" CODEX ", Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)),
+        Span::styled(" BLAZER ", Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)),
         Span::raw("  "),
         Span::styled(session_name, Style::default().fg(theme.fg)),
         Span::raw("  "),
@@ -1255,6 +1683,13 @@ fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Theme) 
     );
 }
 
+/// How many terminal rows a ratatui Line actually occupies (accounting for wrapping).
+/// Used to keep `current_y` aligned with real screen positions for click regions.
+fn visual_height_of(line: &Line, width: usize) -> u16 {
+    let len: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+    if len == 0 || width == 0 { 1 } else { ((len + width - 1) / width).max(1) as u16 }
+}
+
 fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &Theme) {
     app.chat_area = Some(area);
     app.clickable_regions.clear();
@@ -1273,23 +1708,37 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
     let mut current_y: u16 = 0;
 
     for msg in &app.messages {
+        // Separator between messages
         if !lines.is_empty() {
-            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "─".repeat(inner.width as usize),
+                Style::default().fg(theme.bg_alt),
+            )));
             current_y += 1;
         }
 
-        let (role_text, role_style) = match msg.role {
-            MessageRole::User => ("You", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
-            MessageRole::Assistant => ("Codex", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            MessageRole::System => ("System", Style::default().fg(theme.fg_dim)),
-        };
+        let is_user      = matches!(msg.role, MessageRole::User);
+        let is_assistant = matches!(msg.role, MessageRole::Assistant);
 
         let timestamp = chrono::DateTime::<chrono::Local>::from(msg.timestamp).format("%H:%M").to_string();
 
-        lines.push(Line::from(vec![
-            Span::styled(role_text, role_style),
-            Span::styled(format!("  {}", timestamp), Style::default().fg(theme.fg_dim)),
-        ]));
+        // Header line — different layout per role
+        let header = match msg.role {
+            MessageRole::User => Line::from(vec![
+                Span::styled("▶ ", Style::default().fg(theme.primary)),
+                Span::styled("You", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("  {}", timestamp), Style::default().fg(theme.fg_dim)),
+            ]),
+            MessageRole::Assistant => Line::from(vec![
+                Span::styled("◆ ", Style::default().fg(theme.accent)),
+                Span::styled("Blazer", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("  {}", timestamp), Style::default().fg(theme.fg_dim)),
+            ]),
+            MessageRole::System => Line::from(vec![
+                Span::styled(format!("· System  {}", timestamp), Style::default().fg(theme.fg_dim)),
+            ]),
+        };
+        lines.push(header);
         current_y += 1;
 
         // Thinking (collapsible) - only add clickable region if visible on screen
@@ -1311,8 +1760,9 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
                     });
                 }
 
-                lines.push(Line::from(Span::styled(text, Style::default().fg(theme.thinking_text).add_modifier(Modifier::ITALIC))));
-                current_y += 1;
+                let thinking_line = Line::from(Span::styled(text, Style::default().fg(theme.thinking_text).add_modifier(Modifier::ITALIC)));
+                current_y += visual_height_of(&thinking_line, inner.width as usize);
+                lines.push(thinking_line);
             }
         }
 
@@ -1320,7 +1770,10 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
         for tool in &msg.tools {
             let is_collapsed = app.collapsed_tools.contains(&tool.id);
             let path = tool.args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let is_read_only = matches!(tool.tool, ToolType::ReadFile);
+            let is_read_only = tool.tool_name == "read_file";
+            let tool_icon_str = ToolType::from_name(&tool.tool_name)
+                .map(|tt| tt.icon().to_string())
+                .unwrap_or_else(|| "⚙".to_string());
 
             let (status_icon, status_color) = match &tool.status {
                 ToolStatus::Success { .. }      => ("✓", theme.success),
@@ -1333,8 +1786,8 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
 
             // Build tool header based on type
             let mut header_spans: Vec<Span> = vec![
-                Span::styled(format!("{} ", tool.tool.icon()), Style::default().fg(status_color)),
-                Span::styled(tool.tool.name(), Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("{} ", tool_icon_str), Style::default().fg(status_color)),
+                Span::styled(tool.tool_name.clone(), Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)),
                 Span::raw(" "),
                 Span::styled(path, Style::default().fg(theme.fg_dim)),
                 Span::raw("  "),
@@ -1347,47 +1800,56 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
                 // Other tools: toggle arrow + [diff] button
                 let arrow = if is_collapsed { "▶" } else { "▼" };
                 header_spans.insert(0, Span::styled(format!("{} ", arrow), Style::default().fg(status_color)));
-                header_spans.push(Span::styled(" [toggle]", Style::default().fg(theme.fg_dim)));
-                header_spans.push(Span::raw("  "));
-                header_spans.push(Span::styled("[diff]", Style::default().fg(theme.accent)));
+                header_spans.push(Span::styled("  [diff]", Style::default().fg(theme.accent)));
             }
+
+            // Calculate exact char offset where "[diff]" starts (all spans except the last "  [diff]")
+            let diff_x_offset: u16 = if !is_read_only {
+                header_spans[..header_spans.len() - 1]
+                    .iter()
+                    .map(|s| s.content.chars().count() as u16)
+                    .sum::<u16>()
+                    + 2  // the "  " before "[diff]"
+            } else { 0 };
 
             let tool_line = Line::from(header_spans);
 
-            // Clickable regions - adjusted for scroll offset
+            // Clickable regions at actual character positions (not hardcoded to right edge)
             let screen_y = current_y as i32 - app.scroll_offset as i32;
             if screen_y >= 0 && (screen_y as u16) < inner.height {
                 if !is_read_only {
-                    // Toggle region (left)
+                    // Toggle region: everything before "  [diff]"
+                    let toggle_width = diff_x_offset.saturating_sub(2);
                     app.clickable_regions.push(ClickableRegion {
-                        rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width.saturating_sub(10), 1),
+                        rect: Rect::new(inner.x, inner.y + screen_y as u16, toggle_width.max(10), 1),
                         action: ClickAction::ToggleTool(tool.id.clone()),
                     });
-                    // Diff modal region (right "[diff]")
+                    // Diff modal region: "[diff]" text at its actual column
                     app.clickable_regions.push(ClickableRegion {
-                        rect: Rect::new(inner.x + inner.width.saturating_sub(8), inner.y + screen_y as u16, 8, 1),
+                        rect: Rect::new(inner.x + diff_x_offset, inner.y + screen_y as u16, 6, 1),
                         action: ClickAction::OpenToolModal(tool.clone()),
                     });
                 }
             }
 
+            current_y += visual_height_of(&tool_line, inner.width as usize);
             lines.push(tool_line);
-            current_y += 1;
 
             // Inline content
             if is_read_only {
                 // ReadFile: always show content inline (no toggle)
                 if let Some(result) = &tool.result {
                     for line in result.output.lines() {
-                        lines.push(Line::from(vec![
+                        let l = Line::from(vec![
                             Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
                             Span::styled(line, Style::default().fg(theme.fg_dim)),
-                        ]));
-                        current_y += 1;
+                        ]);
+                        current_y += visual_height_of(&l, inner.width as usize);
+                        lines.push(l);
                     }
                 }
             } else if !is_collapsed {
-                if matches!(tool.tool, ToolType::EditFile) {
+                if tool.tool_name == "edit_file" {
                     // EditFile: compact inline diff
                     if tool.result.is_some() {
                         // Show compact unified diff (affected lines + context)
@@ -1398,36 +1860,40 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
                                 '-' => (theme.diff_removed, "- "),
                                 _   => (theme.fg_dim,       "  "),
                             };
-                            lines.push(Line::from(vec![
+                            let dl = Line::from(vec![
                                 Span::styled("  │", Style::default().fg(theme.bg_alt)),
                                 Span::styled(prefix, Style::default().fg(color)),
                                 Span::styled(content.clone(), Style::default().fg(color)),
-                            ]));
-                            current_y += 1;
+                            ]);
+                            current_y += visual_height_of(&dl, inner.width as usize);
+                            lines.push(dl);
                         }
-                        lines.push(Line::from(vec![
+                        let hint_line = Line::from(vec![
                             Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
                             Span::styled("click [diff] para ver completo →", Style::default().fg(theme.fg_dim).add_modifier(Modifier::ITALIC)),
-                        ]));
-                        current_y += 1;
+                        ]);
+                        current_y += visual_height_of(&hint_line, inner.width as usize);
+                        lines.push(hint_line);
                     } else if matches!(tool.status, ToolStatus::AwaitingApproval) {
                         // Show summary of proposed edits from args
                         if let Some(edits) = tool.args.get("edits").and_then(|v| v.as_array()) {
-                            lines.push(Line::from(vec![
+                            let summary_line = Line::from(vec![
                                 Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
                                 Span::styled(format!("{} cambio(s) propuestos ↓", edits.len()), Style::default().fg(theme.warning)),
-                            ]));
-                            current_y += 1;
+                            ]);
+                            current_y += visual_height_of(&summary_line, inner.width as usize);
+                            lines.push(summary_line);
                             for edit in edits.iter().take(3) {
                                 let start = edit.get("start_line").and_then(|v| v.as_i64()).unwrap_or(0);
                                 if let Some(new_content) = edit.get("new_content").and_then(|v| v.as_str()) {
                                     for new_line in new_content.lines().take(2) {
-                                        lines.push(Line::from(vec![
+                                        let el = Line::from(vec![
                                             Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
                                             Span::styled(format!("L{} + ", start), Style::default().fg(theme.diff_added)),
                                             Span::styled(new_line, Style::default().fg(theme.diff_added)),
-                                        ]));
-                                        current_y += 1;
+                                        ]);
+                                        current_y += visual_height_of(&el, inner.width as usize);
+                                        lines.push(el);
                                     }
                                 }
                             }
@@ -1437,96 +1903,261 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
                     // Other tools: generic output preview (Bash, Search, etc.)
                     let output_preview: Vec<&str> = result.output.lines().take(5).collect();
                     for line in &output_preview {
-                        lines.push(Line::from(vec![
+                        let l = Line::from(vec![
                             Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
                             Span::styled(*line, Style::default().fg(theme.fg_dim)),
-                        ]));
-                        current_y += 1;
+                        ]);
+                        current_y += visual_height_of(&l, inner.width as usize);
+                        lines.push(l);
                     }
                     if result.output.lines().count() > 5 {
-                        lines.push(Line::from(vec![
+                        let l = Line::from(vec![
                             Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
                             Span::styled("...", Style::default().fg(theme.fg_dim)),
-                        ]));
-                        current_y += 1;
+                        ]);
+                        current_y += visual_height_of(&l, inner.width as usize);
+                        lines.push(l);
                     }
                 }
             }
         }
 
-        // Message content
-        for line in msg.content.lines() {
-            lines.push(Line::from(Span::styled(line, Style::default().fg(theme.fg))));
-            current_y += 1;
+        // Message content — left bar for AI, indent for user.
+        // AI lines are pre-split at (width-2) chars so ▌ appears on every terminal row.
+        // Basic markdown: ``` fences are rendered as visual separators instead of raw text.
+        let mut in_code_block = false;
+        for raw_line in msg.content.lines() {
+            // Toggle and render markdown code fences
+            if raw_line.starts_with("```") {
+                in_code_block = !in_code_block;
+                if is_assistant {
+                    let lang = raw_line.trim_start_matches('`').trim();
+                    let fence = if in_code_block {
+                        if lang.is_empty() { "── code ──────────────────────".to_string() }
+                        else { format!("── {} ──────────────────────", lang) }
+                    } else {
+                        "──────────────────────────────".to_string()
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled("▌ ", Style::default().fg(theme.accent)),
+                        Span::styled(fence, Style::default().fg(theme.fg_dim)),
+                    ]));
+                    current_y += 1;
+                }
+                continue;
+            }
+
+            let text_fg = if in_code_block { theme.fg_dim } else { theme.fg };
+
+            if is_assistant {
+                // Pre-split so ▌ appears on every visual row
+                let available = (inner.width as usize).saturating_sub(2).max(1);
+                let chars: Vec<char> = raw_line.chars().collect();
+                if chars.is_empty() {
+                    lines.push(Line::from(Span::styled("▌ ", Style::default().fg(theme.accent))));
+                    current_y += 1;
+                } else {
+                    let mut start = 0;
+                    while start < chars.len() {
+                        let end = (start + available).min(chars.len());
+                        let chunk: String = chars[start..end].iter().collect();
+                        lines.push(Line::from(vec![
+                            Span::styled("▌ ", Style::default().fg(theme.accent)),
+                            Span::styled(chunk, Style::default().fg(text_fg)),
+                        ]));
+                        current_y += 1;
+                        start = end;
+                    }
+                }
+            } else if is_user {
+                let content_line = Line::from(vec![
+                    Span::styled("  ", Style::default()),
+                    Span::styled(raw_line, Style::default().fg(theme.fg)),
+                ]);
+                current_y += visual_height_of(&content_line, inner.width as usize);
+                lines.push(content_line);
+            } else {
+                let l = Line::from(Span::styled(raw_line, Style::default().fg(theme.fg_dim)));
+                current_y += visual_height_of(&l, inner.width as usize);
+                lines.push(l);
+            }
         }
     }
 
-    // Streaming
+    // Streaming — only show block when there is actually something to display
     if let Some(stream) = &app.streaming_response {
-        if !lines.is_empty() { lines.push(Line::from("")); }
-        lines.push(Line::from(Span::styled("Codex", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD))));
+        let has_content = !stream.thinking.is_empty()
+            || !stream.tool_results.is_empty()
+            || !stream.content.is_empty();
+        if !has_content {
+            // Nothing to show yet — skip rendering (avoids blank separator flash)
+        } else {
+        if !lines.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "─".repeat(inner.width as usize),
+                Style::default().fg(theme.bg_alt),
+            )));
+        }
+        lines.push(Line::from(vec![
+            Span::styled("◆ ", Style::default().fg(theme.accent)),
+            Span::styled("Blazer", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+        ]));
 
         if app.show_thinking && !stream.thinking.is_empty() {
-            lines.push(Line::from(Span::styled(format!("▼ Thinking: {}", stream.thinking), Style::default().fg(theme.thinking_text))));
+            // First line: "▼ Thinking..." header
+            lines.push(Line::from(vec![
+                Span::styled("▌ ", Style::default().fg(theme.accent)),
+                Span::styled("▼ Thinking...", Style::default().fg(theme.thinking_text).add_modifier(Modifier::ITALIC)),
+            ]));
+            // Remaining thinking lines (multi-line, word-wrapped)
+            let think_available = (inner.width as usize).saturating_sub(4).max(1);
+            for raw in stream.thinking.lines() {
+                let chars: Vec<char> = raw.chars().collect();
+                if chars.is_empty() {
+                    lines.push(Line::from(Span::styled("▌ ", Style::default().fg(theme.accent))));
+                } else {
+                    let mut start = 0;
+                    while start < chars.len() {
+                        let end = (start + think_available).min(chars.len());
+                        let chunk: String = chars[start..end].iter().collect();
+                        lines.push(Line::from(vec![
+                            Span::styled("▌ ", Style::default().fg(theme.accent)),
+                            Span::styled(chunk, Style::default().fg(theme.thinking_text).add_modifier(Modifier::ITALIC)),
+                        ]));
+                        start = end;
+                    }
+                }
+            }
         }
 
-        // Parse content for partial tools
         let content = &stream.content;
-        
-        // Simple search for <tool ...>...</tool>
-        
-        // For rendering, we'll just show what's before the first <tool if it's there
-        if let Some(tool_start) = content.find("<tool") {
-            let before = &content[..tool_start];
-            for line in before.lines() {
-                lines.push(Line::from(Span::styled(line, Style::default().fg(theme.fg))));
+        let stream_available = (inner.width as usize).saturating_sub(2).max(1);
+
+        let push_stream_lines = |lines: &mut Vec<Line>, text: &str| {
+            let available = stream_available;
+            let mut in_code = false;
+            for raw in text.lines() {
+                if raw.starts_with("```") {
+                    in_code = !in_code;
+                    continue;
+                }
+                let fg = if in_code { theme.fg_dim } else { theme.fg };
+                let chars: Vec<char> = raw.chars().collect();
+                if chars.is_empty() {
+                    lines.push(Line::from(Span::styled("▌ ", Style::default().fg(theme.accent))));
+                } else {
+                    let mut start = 0;
+                    while start < chars.len() {
+                        let end = (start + available).min(chars.len());
+                        let chunk: String = chars[start..end].iter().collect();
+                        lines.push(Line::from(vec![
+                            Span::styled("▌ ", Style::default().fg(theme.accent)),
+                            Span::styled(chunk, Style::default().fg(fg)),
+                        ]));
+                        start = end;
+                    }
+                }
             }
-            
-            // Show a "parsing tool..." placeholder
+        };
+
+        if let Some(tool_start) = content.find("<tool") {
+            push_stream_lines(&mut lines, &content[..tool_start]);
             lines.push(Line::from(vec![
-                Span::styled(" ⚙ ", Style::default().fg(theme.warning)),
+                Span::styled("▌ ⚙ ", Style::default().fg(theme.warning)),
                 Span::styled("Detectando herramienta...", Style::default().fg(theme.warning).add_modifier(Modifier::ITALIC)),
             ]));
         } else {
-            for line in content.lines() {
-                lines.push(Line::from(Span::styled(line, Style::default().fg(theme.fg))));
-            }
+            push_stream_lines(&mut lines, content);
         }
 
-        let cursor = if app.frame_count % 20 < 10 { "█" } else { " " };
-        lines.push(Line::from(Span::styled(cursor, Style::default().fg(theme.primary))));
+        let cursor = if app.frame_count % 20 < 10 { "▌" } else { " " };
+        lines.push(Line::from(Span::styled(cursor, Style::default().fg(theme.accent))));
+        } // end has_content
     }
 
     // ── Pending approval prompt (estilo Gemini CLI) ──────────────────
     if !app.pending_approvals.is_empty() {
         let (tool_name, tool_icon, path) = {
             let a = &app.pending_approvals[0];
-            (a.tool.name().to_string(), a.tool.icon().to_string(), a.args.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string())
+            let icon = ToolType::from_name(&a.tool_name).map(|t| t.icon().to_string()).unwrap_or_else(|| "⚙".to_string());
+            (a.tool_name.clone(), icon, a.args.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string())
         };
 
         lines.push(Line::from(""));
+        current_y += 1;
         lines.push(Line::from(Span::styled("─".repeat(inner.width as usize), Style::default().fg(theme.warning))));
+        current_y += 1;
         lines.push(Line::from(vec![
             Span::styled("  ⚠ Action Required", Style::default().fg(theme.warning).add_modifier(Modifier::BOLD)),
         ]));
+        current_y += 1;
         lines.push(Line::from(vec![
             Span::styled(format!("  ? {} ", tool_icon), Style::default().fg(theme.warning)),
             Span::styled(tool_name, Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)),
             Span::raw(" "),
             Span::styled(path, Style::default().fg(theme.fg_dim)),
         ]));
-        lines.push(Line::from(vec![
-            Span::styled("  ● 1  Allow once         ", Style::default().fg(theme.bg).bg(theme.success)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("    2  Allow this session ", Style::default().fg(theme.fg)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("    3  No, deny           ", Style::default().fg(theme.fg)),
-        ]));
+        current_y += 1;
+
+        // The 3 options — highlighted by approval_selected
+        let option_labels: &[(&str, &str)] = &[
+            ("1", "Allow once"),
+            ("2", "Allow this session"),
+            ("3", "No, explain why not"),
+        ];
+        for (i, (num, label)) in option_labels.iter().enumerate() {
+            let is_sel = app.approval_selected == i;
+            let line = if is_sel {
+                Line::from(vec![
+                    Span::styled(
+                        format!("  ● {}  {:<22}", num, label),
+                        Style::default().fg(theme.bg).bg(theme.success),
+                    ),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled(
+                        format!("    {}  {:<22}", num, label),
+                        Style::default().fg(theme.fg),
+                    ),
+                ])
+            };
+            // Register click region for this option
+            let screen_y = current_y as i32 - app.scroll_offset as i32;
+            if screen_y >= 0 && (screen_y as u16) < inner.height {
+                app.clickable_regions.push(ClickableRegion {
+                    rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
+                    action: ClickAction::SelectApproval(i),
+                });
+            }
+            lines.push(line);
+            current_y += 1;
+        }
+
+        // Deny-with-reason input box (shown when option 3 is active)
+        if let Some(ref di) = app.deny_input {
+            let cursor_char = if app.frame_count % 20 < 10 { "█" } else { " " };
+            let before = &di[..app.deny_input_cursor];
+            let after = &di[app.deny_input_cursor..];
+            let input_display = format!("{}{}{}", before, cursor_char, after);
+            lines.push(Line::from(vec![
+                Span::styled("  ↳ ¿Por qué no? ", Style::default().fg(theme.warning)),
+                Span::styled(input_display, Style::default().fg(theme.fg)),
+            ]));
+            current_y += 1;
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "    Enter enviar  Esc cancelar",
+                    Style::default().fg(theme.fg_dim).add_modifier(Modifier::ITALIC),
+                ),
+            ]));
+            current_y += 1;
+        }
+
         lines.push(Line::from(vec![
             Span::styled("   Esc Cancel             ", Style::default().fg(theme.fg_dim)),
         ]));
+        current_y += 1;
     }
 
     // Calculate actual visual lines (accounting for wrap)
@@ -1538,6 +2169,14 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
 
     let visible_height = inner.height as usize;
     let max_scroll = total_visual_lines.saturating_sub(visible_height);
+
+    // If we were at the bottom before (e.g. after resize), stay at the bottom
+    let prev_max = app.scroll_area.as_ref().map(|s| s.max_scroll);
+    if let Some(pm) = prev_max {
+        if app.scroll_offset >= pm {
+            app.scroll_offset = max_scroll;
+        }
+    }
 
     if app.scroll_offset == usize::MAX {
         app.scroll_offset = max_scroll;
@@ -1638,7 +2277,7 @@ fn render_input_area(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Them
     f.render_widget(block, area);
 
     let before = &app.input[..app.input_cursor];
-    let cursor_char = app.input.chars().nth(app.input_cursor).unwrap_or(' ');
+    let cursor_char = app.input[app.input_cursor..].chars().next().unwrap_or(' ');
     let after = if app.input_cursor < app.input.len() {
         &app.input[app.input_cursor + cursor_char.len_utf8()..]
     } else { "" };
@@ -1661,26 +2300,79 @@ fn render_input_area(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Them
 }
 
 fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Theme) {
-    let llm_status = app.llm_client.as_ref().map(|llm| format!("LLM: {}", llm.model));
+    // Exit confirmation takes over the whole status bar
+    if app.exit_prompt_until.map_or(false, |t| Instant::now() < t) {
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    " ⚠  Presiona Ctrl+C de nuevo para salir  ⚠ ",
+                    Style::default().fg(theme.bg).bg(theme.error).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  (Esc para cancelar)", Style::default().fg(theme.fg_dim)),
+            ])),
+            area,
+        );
+        return;
+    }
+
+    let llm_status = App::llm_from_env()
+        .ok()
+        .map(|(ep, model)| format!("LLM: {}  {}", model, ep));
 
     let (icon, text, color) = match &app.status {
         AppStatus::Starting => ("◐", "Starting".to_string(), theme.warning),
-        AppStatus::MockMode => {
+        AppStatus::Ready => {
             if let Some(ref status) = llm_status {
                 ("◉", status.clone(), theme.success)
             } else {
-                ("◉", "Mock".to_string(), theme.info)
+                (
+                    "⚠",
+                    "LLM no configurado — crea ~/.blazer/tui.toml con [llm] base_url + model_name".to_string(),
+                    theme.warning,
+                )
             }
         },
-        AppStatus::Generating => ("◐", "Generating".to_string(), theme.accent),
-        AppStatus::WaitingApproval => ("⚠", "Pendiente: 1 Sí  2 Siempre  3 No  Esc Cancel".to_string(), theme.warning),
+        AppStatus::Generating => {
+            // Show context-aware status based on what tool is active (opencode pattern)
+            let ctx = if let Some(ref stream) = app.streaming_response {
+                if let Some(last_tool) = stream.tool_results.last() {
+                    match last_tool.tool_name.as_str() {
+                        "read_file"  => "Leyendo archivo...",
+                        "write_file" => "Escribiendo archivo...",
+                        "edit_file"  => "Editando archivo...",
+                        "grep" | "glob" | "search" => "Buscando en el proyecto...",
+                        "bash"       => "Ejecutando comando...",
+                        "git"        => "Consultando git...",
+                        _            => "Procesando...",
+                    }
+                } else if !stream.thinking.is_empty() {
+                    "Razonando..."
+                } else {
+                    "Generando..."
+                }
+            } else {
+                "Generando..."
+            };
+            ("◐", ctx.to_string(), theme.accent)
+        }
+        AppStatus::WaitingApproval => ("⚠", "Pendiente: ↑↓ navegar  Enter confirmar  1/2/3 atajo  Esc cancelar".to_string(), theme.warning),
         AppStatus::Error(m) => ("✗", m.clone(), theme.error),
         _ => ("●", "Ready".to_string(), theme.success),
     };
 
+    // Show queued count if messages are waiting
+    let queue_hint = if !app.queued_messages.is_empty() {
+        format!(" │ {} en cola", app.queued_messages.len())
+    } else {
+        String::new()
+    };
+
     let status = Line::from(vec![
         Span::styled(format!(" {} {} ", icon, text), Style::default().fg(color)),
-        Span::styled("│ Ctrl+C salir │ Esc cerrar │ Click tools", Style::default().fg(theme.fg_dim)),
+        Span::styled(
+            format!("│ Ctrl+C×2 salir │ Tab completa │ Click tools{}", queue_hint),
+            Style::default().fg(theme.fg_dim),
+        ),
     ]);
 
     f.render_widget(Paragraph::new(status), area);

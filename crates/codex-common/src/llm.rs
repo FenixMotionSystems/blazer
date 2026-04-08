@@ -1,0 +1,450 @@
+//! LLM provider abstraction.
+//!
+//! Single concrete implementation:
+//!   - `OpenAiCompatClient` — OpenAI-compat `/v1/chat/completions` via async-openai.
+//!     Works with: llama.cpp (`--server`), LM Studio, Ollama, vLLM, SGLang, Lemonade, …
+//!
+//! All providers use the `/v1/chat/completions` endpoint — including llama.cpp, which
+//! has exposed it since mid-2023. The legacy `/completion` endpoint is no longer used.
+//!
+//! Use `create_provider(config)` to get an `Arc<dyn LlmProvider>` at runtime.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::Result;
+use async_openai::{
+    config::OpenAIConfig,
+    types::chat::{
+        ChatCompletionRequestAssistantMessageArgs, ChatCompletionRequestMessage,
+        ChatCompletionRequestMessageContentPartImage, ChatCompletionRequestMessageContentPartText,
+        ChatCompletionRequestSystemMessageArgs, ChatCompletionRequestUserMessageArgs,
+        ChatCompletionRequestUserMessageContent, ChatCompletionRequestUserMessageContentPart,
+        CreateChatCompletionRequestArgs, ImageUrl, StopConfiguration,
+    },
+    Client as OaiClient,
+};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use futures::StreamExt;
+use reqwest::Client;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, warn};
+
+// =============================================================================
+// Shared input / output types
+// =============================================================================
+
+/// An image attached to a chat message.
+///
+/// The path is stored as-is; encoding happens lazily inside the provider's
+/// `build_messages()` call so the agent loop never deals with raw bytes.
+#[derive(Clone, Debug)]
+pub struct ImageAttachment {
+    /// Original file path on disk (shown in UI, used for loading).
+    pub path: String,
+    /// MIME type — "image/png", "image/jpeg", "image/webp", "image/gif".
+    pub mime_type: String,
+}
+
+impl ImageAttachment {
+    /// Guess MIME type from the file extension.
+    pub fn from_path(path: impl Into<String>) -> Self {
+        let path = path.into();
+        let mime = match path.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp"         => "image/webp",
+            "gif"          => "image/gif",
+            _              => "image/png",
+        };
+        Self { path, mime_type: mime.into() }
+    }
+}
+
+/// A single turn in the conversation (text + optional image attachments).
+#[derive(Clone, Debug)]
+pub struct ChatMessage {
+    /// "user" | "assistant"
+    pub role: String,
+    /// Main text content.
+    pub content: String,
+    /// Images attached to this message (empty for most turns).
+    pub images: Vec<ImageAttachment>,
+}
+
+impl ChatMessage {
+    /// Create a plain text message.
+    pub fn text(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self { role: role.into(), content: content.into(), images: vec![] }
+    }
+
+    /// Create a user message that includes image attachments.
+    pub fn with_images(
+        role: impl Into<String>,
+        content: impl Into<String>,
+        images: Vec<ImageAttachment>,
+    ) -> Self {
+        Self { role: role.into(), content: content.into(), images }
+    }
+}
+
+/// Conversation input — provider-independent.
+#[derive(Clone, Debug)]
+pub struct ChatInput {
+    /// System / instruction message.
+    pub system: String,
+    /// Conversation turns. Use `ChatMessage::text()` for plain turns.
+    pub messages: Vec<ChatMessage>,
+}
+
+/// Health status from a provider's health check.
+#[derive(Debug, Clone)]
+pub struct LlmHealth {
+    pub status: String,
+    pub slots_idle: Option<usize>,
+    pub slots_processing: Option<usize>,
+}
+
+/// Events streamed from `LlmProvider::stream_completion`.
+#[derive(Debug, Clone)]
+pub enum StreamEvent {
+    Token { content: String },
+    Done {
+        tokens_predicted: usize,
+        tokens_evaluated: usize,
+        duration_ms: u64,
+    },
+    Error { message: String },
+}
+
+// =============================================================================
+// Provider configuration
+// =============================================================================
+
+/// All backends use the OpenAI-compat `/v1/chat/completions` endpoint.
+/// `"llamacpp"` is accepted as an alias for historical configs — it maps to the same
+/// `OpenAiCompatClient` pointing at llama.cpp's `/v1` endpoint.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProviderKind {
+    OpenAiCompat,
+}
+
+impl ProviderKind {
+    pub fn from_str(_s: &str) -> Self {
+        // All known provider strings — including "llamacpp" — use the OpenAI-compat client.
+        Self::OpenAiCompat
+    }
+}
+
+/// All fields needed to instantiate any provider.
+#[derive(Debug, Clone)]
+pub struct ProviderConfig {
+    pub provider: ProviderKind,
+    /// Base URL (no trailing slash). `/v1` is appended automatically if absent.
+    /// llama.cpp:  "http://localhost:8081"
+    /// LM Studio:  "http://localhost:1234"
+    /// Ollama:     "http://localhost:11434"
+    pub base_url: String,
+    /// Model name — required for all providers (used in the `model` field of the request).
+    /// For llama.cpp with a single loaded model, any non-empty string works.
+    pub model_name: Option<String>,
+    pub temperature: f32,
+    pub max_tokens: u32,
+    pub top_p: f32,
+    pub stop_sequences: Vec<String>,
+    /// Whether the loaded model supports vision (image) inputs.
+    /// When false, attached images generate a warning text instead of being sent.
+    /// Set true only for models like GLM-4V, Gemma3n, Qwen-VL, etc.
+    pub vision_supported: bool,
+}
+
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        Self {
+            provider: ProviderKind::OpenAiCompat,
+            base_url: "http://localhost:8081".into(),
+            model_name: None,
+            temperature: 0.7,
+            max_tokens: 4096,
+            top_p: 0.95,
+            stop_sequences: vec!["<|im_end|>".into()],
+            vision_supported: false,
+        }
+    }
+}
+
+// =============================================================================
+// Trait
+// =============================================================================
+
+pub trait LlmProvider: Send + Sync {
+    fn health(&self) -> Pin<Box<dyn Future<Output = Result<LlmHealth>> + Send + '_>>;
+
+    /// Start a streaming completion. Returns a channel receiver immediately;
+    /// tokens arrive as `StreamEvent::Token`, stream ends with `Done` or `Error`.
+    fn stream_completion(
+        &self,
+        input: ChatInput,
+        cancel: CancellationToken,
+    ) -> mpsc::Receiver<StreamEvent>;
+}
+
+// =============================================================================
+// Factory
+// =============================================================================
+
+pub fn create_provider(config: ProviderConfig) -> Arc<dyn LlmProvider> {
+    Arc::new(OpenAiCompatClient::new(config))
+}
+
+// =============================================================================
+// OpenAiCompatClient — /v1/chat/completions via async-openai
+// Supports: LM Studio, Ollama, vLLM, SGLang, Lemonade, llama.cpp /v1, …
+// =============================================================================
+
+pub struct OpenAiCompatClient {
+    config: ProviderConfig,
+    oai: OaiClient<OpenAIConfig>,
+    http: Client, // for health check only
+}
+
+impl OpenAiCompatClient {
+    pub fn new(config: ProviderConfig) -> Self {
+        let base = config.base_url.trim_end_matches('/').to_string();
+        // async-openai appends the endpoint path to api_base, so we need /v1 here.
+        // If user already passed "http://host:port/v1" we don't double it.
+        let api_base = if base.ends_with("/v1") {
+            base.clone()
+        } else {
+            format!("{}/v1", base)
+        };
+
+        let oai_cfg = OpenAIConfig::new()
+            .with_api_base(api_base)
+            .with_api_key("blazer-local"); // non-empty required by some servers
+
+        Self {
+            config,
+            oai: OaiClient::with_config(oai_cfg),
+            http: Client::new(),
+        }
+    }
+
+    fn model(&self) -> String {
+        self.config.model_name.clone().unwrap_or_else(|| "local-model".into())
+    }
+
+    /// Build the messages vec for async-openai from our provider-agnostic ChatInput.
+    fn build_messages(input: &ChatInput, vision_supported: bool) -> Vec<ChatCompletionRequestMessage> {
+        let mut msgs: Vec<ChatCompletionRequestMessage> = Vec::new();
+
+        if !input.system.is_empty() {
+            if let Ok(m) = ChatCompletionRequestSystemMessageArgs::default()
+                .content(input.system.clone())
+                .build()
+            {
+                msgs.push(ChatCompletionRequestMessage::System(m));
+            }
+        }
+
+        for msg in &input.messages {
+            let built: Option<ChatCompletionRequestMessage> = match msg.role.as_str() {
+                "assistant" => {
+                    // Assistant turns are always text-only
+                    ChatCompletionRequestAssistantMessageArgs::default()
+                        .content(msg.content.clone())
+                        .build()
+                        .ok()
+                        .map(ChatCompletionRequestMessage::Assistant)
+                }
+                _ => {
+                    if msg.images.is_empty() {
+                        // Fast path: plain text user message
+                        ChatCompletionRequestUserMessageArgs::default()
+                            .content(msg.content.clone())
+                            .build()
+                            .ok()
+                            .map(ChatCompletionRequestMessage::User)
+                    } else {
+                        // Multimodal: text + image parts
+                        let mut parts: Vec<ChatCompletionRequestUserMessageContentPart> = vec![
+                            ChatCompletionRequestUserMessageContentPart::Text(
+                                ChatCompletionRequestMessageContentPartText { text: msg.content.clone() }
+                            ),
+                        ];
+                        for img in &msg.images {
+                            if vision_supported {
+                                match std::fs::read(&img.path) {
+                                    Ok(bytes) => {
+                                        let data_url = format!(
+                                            "data:{};base64,{}",
+                                            img.mime_type,
+                                            B64.encode(&bytes)
+                                        );
+                                        parts.push(
+                                            ChatCompletionRequestUserMessageContentPart::ImageUrl(
+                                                ChatCompletionRequestMessageContentPartImage {
+                                                    image_url: ImageUrl { url: data_url, detail: None },
+                                                }
+                                            )
+                                        );
+                                    }
+                                    Err(e) => {
+                                        parts.push(
+                                            ChatCompletionRequestUserMessageContentPart::Text(
+                                                ChatCompletionRequestMessageContentPartText {
+                                                    text: format!("[Image '{}' could not be read: {}]", img.path, e),
+                                                }
+                                            )
+                                        );
+                                    }
+                                }
+                            } else {
+                                // Vision not supported — warn the model so it can tell the user
+                                parts.push(
+                                    ChatCompletionRequestUserMessageContentPart::Text(
+                                        ChatCompletionRequestMessageContentPartText {
+                                            text: format!(
+                                                "[Image attached: '{}' — current model does not support vision, image ignored]",
+                                                img.path
+                                            ),
+                                        }
+                                    )
+                                );
+                            }
+                        }
+                        ChatCompletionRequestUserMessageArgs::default()
+                            .content(ChatCompletionRequestUserMessageContent::Array(parts))
+                            .build()
+                            .ok()
+                            .map(ChatCompletionRequestMessage::User)
+                    }
+                }
+            };
+            if let Some(m) = built {
+                msgs.push(m);
+            }
+        }
+
+        msgs
+    }
+}
+
+impl LlmProvider for OpenAiCompatClient {
+    fn health(&self) -> Pin<Box<dyn Future<Output = Result<LlmHealth>> + Send + '_>> {
+        Box::pin(async move {
+            // GET /v1/models — standard OpenAI-compat health probe
+            let base = self.config.base_url.trim_end_matches('/');
+            let url = if base.ends_with("/v1") {
+                format!("{}/models", base)
+            } else {
+                format!("{}/v1/models", base)
+            };
+            let resp = self.http.get(&url).send().await?;
+            let status = if resp.status().is_success() {
+                "ok".into()
+            } else {
+                format!("http_{}", resp.status().as_u16())
+            };
+            Ok(LlmHealth { status, slots_idle: None, slots_processing: None })
+        })
+    }
+
+    fn stream_completion(
+        &self,
+        input: ChatInput,
+        cancel: CancellationToken,
+    ) -> mpsc::Receiver<StreamEvent> {
+        let (tx, rx) = mpsc::channel(64);
+
+        let oai = self.oai.clone();
+        let model = self.model();
+        let temperature = self.config.temperature;
+        let max_tokens = self.config.max_tokens;
+        let stop = self.config.stop_sequences.clone();
+        let vision_supported = self.config.vision_supported;
+
+        tokio::spawn(async move {
+            let start = Instant::now();
+            let mut tok_pred: usize = 0;
+            let mut tok_eval: usize = 0;
+
+            let res: Result<(), String> = async {
+                let messages = Self::build_messages(&input, vision_supported);
+
+                let request = CreateChatCompletionRequestArgs::default()
+                    .model(&model)
+                    .messages(messages)
+                    .temperature(temperature)
+                    .max_tokens(max_tokens)
+                    .stop(StopConfiguration::StringArray(stop))
+                    .stream(true)
+                    .build()
+                    .map_err(|e| format!("request build error: {e}"))?;
+
+                let mut stream = oai
+                    .chat()
+                    .create_stream(request)
+                    .await
+                    .map_err(|e| format!("stream error: {e}"))?;
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            debug!("openai-compat: cancelled");
+                            break;
+                        }
+                        item = stream.next() => match item {
+                            Some(Ok(response)) => {
+                                // Usage is in the final chunk (most servers)
+                                if let Some(usage) = &response.usage {
+                                    tok_eval = usage.prompt_tokens as usize;
+                                    tok_pred = usage.completion_tokens as usize;
+                                }
+                                for choice in &response.choices {
+                                    if let Some(ref content) = choice.delta.content {
+                                        if !content.is_empty() {
+                                            tok_pred += 1;
+                                            let _ = tx
+                                                .send(StreamEvent::Token { content: content.clone() })
+                                                .await;
+                                        }
+                                    }
+                                    if choice.finish_reason.is_some() {
+                                        break; // finish signal from server
+                                    }
+                                }
+                            }
+                            Some(Err(e)) => return Err(format!("stream chunk error: {e}")),
+                            None => break, // stream ended normally
+                        }
+                    }
+                }
+                Ok(())
+            }
+            .await;
+
+            let dur = start.elapsed().as_millis() as u64;
+            match res {
+                Ok(()) => {
+                    let _ = tx
+                        .send(StreamEvent::Done {
+                            tokens_predicted: tok_pred,
+                            tokens_evaluated: tok_eval,
+                            duration_ms: dur,
+                        })
+                        .await;
+                }
+                Err(msg) => {
+                    warn!("OpenAiCompat error: {}", msg);
+                    let _ = tx.send(StreamEvent::Error { message: msg }).await;
+                }
+            }
+        });
+
+        rx
+    }
+}

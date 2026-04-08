@@ -277,6 +277,7 @@ impl SubAgentTask {
                 }],
                 interface_files: interfaces,
                 notes: vec![],
+                verification_commands: vec!["cargo check".into()],
             },
             constraints,
             output_contract: OutputContract::default(),
@@ -297,6 +298,7 @@ impl SubAgentTask {
                 input_files: vec![],
                 interface_files: vec![],
                 notes: vec![],
+                verification_commands: vec![command.into()],
             },
             constraints: vec![
                 "Solo reportar errores y warnings, no output exitoso".into(),
@@ -339,6 +341,7 @@ impl SubAgentTask {
                 }],
                 interface_files: vec![],
                 notes: vec![],
+                verification_commands: vec![],
             },
             constraints: vec![
                 "Formato: líneas cortas con prefijo usr:/agt:".into(),
@@ -386,25 +389,28 @@ impl SubAgentResult {
             _ => SubAgentStatus::Failed,
         };
 
-        let errors: Vec<String> = errors_str
+        let reports: Vec<ExecutionReport> = errors_str
             .lines()
             .map(|l| l.trim().to_string())
             .filter(|l| !l.is_empty())
+            .map(|msg| ExecutionReport {
+                level: ReportLevel::Error,
+                message: msg,
+                source: "sub-agent".into(),
+            })
             .collect();
 
         Self {
             summary: if summary.is_empty() {
                 "Sub-agent returned no summary".into()
             } else {
-                // Truncate to ~200 chars for context efficiency
                 summary.chars().take(200).collect()
             },
             diff,
             files_changed,
             status,
-            errors,
+            reports,
             iterations_used,
-            raw_output: raw.into(),
         }
     }
 }
@@ -470,7 +476,7 @@ impl SubAgentTracker {
         if self.attempts.len() >= 3 {
             let last_3: Vec<&str> = self.attempts.iter().rev()
                 .take(3)
-                .filter_map(|a| a.result.errors.first().map(|e| e.as_str()))
+                .filter_map(|a| a.result.reports.first().map(|r| r.message.as_str()))
                 .collect();
 
             if last_3.len() == 3 && last_3[0] == last_3[1] && last_3[1] == last_3[2] {
@@ -530,6 +536,122 @@ impl PlanSubAgent {
     /// Generate a prompt for a planning sub-agent
     pub fn to_prompt(&self) -> String {
         let mut prompt = String::with_capacity(4096);
-        \n        // Role\n        prompt.push_str(&format!(\n            \"ROLE: Eres un especialista en {} para análisis y planificación.\\n\\n\",\n            self.role\n        ));\n        \n        // Specialization\n        prompt.push_str(&format!(\n            \"SPECIALIZATION: {}\\n\\n\",\n            match self.specialization {\n                PlanSpecialization::Rust => \"Rust\",\n                PlanSpecialization::TypeScript => \"TypeScript/JavaScript\",\n                PlanSpecialization::CSS => \"CSS/Styles\",\n                PlanSpecialization::HTML => \"HTML/Structure\",\n                PlanSpecialization::Backend => \"Backend Logic\",\n                PlanSpecialization::Frontend => \"Frontend Logic\",\n                PlanSpecialization::Database => \"Database Schema\",\n                PlanSpecialization::Architecture => \"Architecture\",\n                PlanSpecialization::Debug => \"Debugging\",\n            }\n        ));\n        \n        // Instructions\n        prompt.push_str(\"INSTRUCTIONS:\\n\");\n        prompt.push_str(\"1. Read and analyze the provided files\\n\");\n        prompt.push_str(\"2. Identify patterns, issues, and opportunities\\n\");\n        prompt.push_str(\"3. Do NOT make any changes\\n\");\n        prompt.push_str(\"4. Return a structured summary with findings\\n\");\n        prompt.push_str(\"5. Be specific about what needs to be done\\n\\n\");\n        \n        // Context\n        if !self.context.input_files.is_empty() {\n            prompt.push_str(\"FILES TO ANALYZE:\\n\");\n            for file in &self.context.input_files {\n                prompt.push_str(&format!(\n                    \"\\n--- {} ---\\n{}\\n\",\n                    file.path, file.content\n                ));\n            }\n            prompt.push('\\n');\n        }\n        \n        // Output format\n        prompt.push_str(\"OUTPUT FORMAT (respond ONLY with these tags):\\n\");\n        prompt.push_str(\"<ANALYSIS>\\n\");\n        prompt.push_str(\"  <SUMMARY>Brief summary of findings</SUMMARY>\\n\");\n        prompt.push_str(\"  <ISSUES>List of issues found (one per line)</ISSUES>\\n\");\n        prompt.push_str(\"  <OPPORTUNITIES>List of improvement opportunities</OPPORTUNITIES>\\n\");\n        prompt.push_str(\"  <RECOMMENDATIONS>Specific recommendations</RECOMMENDATIONS>\\n\");\n        prompt.push_str(\"</ANALYSIS>\\n\");\n        prompt.push_str(\"NO explanations outside these tags.\\n\");\n        \n        prompt\n    }\n}\n\n// =============================================================================
+
+        // Role
+        prompt.push_str(&format!(
+            "ROLE: Eres un especialista en {} para análisis y planificación.\n\n",
+            self.role
+        ));
+
+        // Specialization
+        prompt.push_str(&format!(
+            "SPECIALIZATION: {}\n\n",
+            match self.specialization {
+                PlanSpecialization::Rust => "Rust",
+                PlanSpecialization::TypeScript => "TypeScript/JavaScript",
+                PlanSpecialization::CSS => "CSS/Styles",
+                PlanSpecialization::HTML => "HTML/Structure",
+                PlanSpecialization::Backend => "Backend Logic",
+                PlanSpecialization::Frontend => "Frontend Logic",
+                PlanSpecialization::Database => "Database Schema",
+                PlanSpecialization::Architecture => "Architecture",
+                PlanSpecialization::Debug => "Debugging",
+            }
+        ));
+
+        // Instructions
+        prompt.push_str("INSTRUCTIONS:\n");
+        prompt.push_str("1. Read and analyze the provided files\n");
+        prompt.push_str("2. Identify patterns, issues, and opportunities\n");
+        prompt.push_str("3. Do NOT make any changes\n");
+        prompt.push_str("4. Return a structured summary with findings\n");
+        prompt.push_str("5. Be specific about what needs to be done\n\n");
+
+        // Context
+        if !self.context.input_files.is_empty() {
+            prompt.push_str("FILES TO ANALYZE:\n");
+            for file in &self.context.input_files {
+                prompt.push_str(&format!(
+                    "\n--- {} ---\n{}\n",
+                    file.path, file.content
+                ));
+            }
+            prompt.push('\n');
+        }
+
+        // Output format
+        prompt.push_str("OUTPUT FORMAT (respond ONLY with these tags):\n");
+        prompt.push_str("<ANALYSIS>\n");
+        prompt.push_str("  <SUMMARY>Brief summary of findings</SUMMARY>\n");
+        prompt.push_str("  <ISSUES>List of issues found (one per line)</ISSUES>\n");
+        prompt.push_str("  <OPPORTUNITIES>List of improvement opportunities</OPPORTUNITIES>\n");
+        prompt.push_str("  <RECOMMENDATIONS>Specific recommendations</RECOMMENDATIONS>\n");
+        prompt.push_str("</ANALYSIS>\n");
+        prompt.push_str("NO explanations outside these tags.\n");
+
+        prompt
+    }
+}
+
+// =============================================================================
 // Plan Coordinator — Manages multiple planning sub-agents
-// =============================================================================\n\n/// Coordinates multiple planning sub-agents\npub struct PlanCoordinator {\n    pub agents: Vec<PlanSubAgent>,\n    pub workspace_root: String,\n}\n\nimpl PlanCoordinator {\n    /// Create a new plan coordinator\n    pub fn new(workspace_root: String) -> Self {\n        Self {\n            agents: Vec::new(),\n            workspace_root,\n        }\n    }\n    \n    /// Add a planning sub-agent for a specific specialization\n    pub fn add_agent(&mut self, specialization: PlanSpecialization, context: SubAgentContext) {\n        let role = match specialization {\n            PlanSpecialization::Rust => \"Rust Code Analyzer\",\n            PlanSpecialization::TypeScript => \"TypeScript Code Analyzer\",\n            PlanSpecialization::CSS => \"CSS Style Analyzer\",\n            PlanSpecialization::HTML => \"HTML Structure Analyzer\",\n            PlanSpecialization::Backend => \"Backend Logic Analyzer\",\n            PlanSpecialization::Frontend => \"Frontend Logic Analyzer\",\n            PlanSpecialization::Database => \"Database Schema Analyzer\",\n            PlanSpecialization::Architecture => \"Architecture Analyzer\",\n            PlanSpecialization::Debug => \"Debugging Specialist\",\n        };\n        \n        self.agents.push(PlanSubAgent {\n            role: role.to_string(),\n            specialization,\n            context,\n        });\n    }\n    \n    /// Generate prompts for all agents\n    pub fn generate_prompts(&self) -> Vec<String> {\n        self.agents.iter().map(|agent| agent.to_prompt()).collect()\n    }\n    \n    /// Combine analysis results into a comprehensive plan\n    pub fn combine_analyses(&self, analyses: Vec<String>) -> String {\n        let mut combined = String::new();\n        combined.push_str(\"COMPREHENSIVE ANALYSIS:\\n\\n\");\n        \n        for (i, analysis) in analyses.iter().enumerate() {\n            combined.push_str(&format!(\"=== Analysis {} ===\\n\", i + 1));\n            combined.push_str(analysis);\n            combined.push_str(\"\\n\\n\");\n        }\n        \n        combined.push_str(\"\\n=== COMBINED RECOMMENDATIONS ===\\n\");\n        combined.push_str(\"Based on all analyses, here is the recommended plan:\\n\\n\");\n        \n        combined\n    }\n}
+// =============================================================================
+
+/// Coordinates multiple planning sub-agents
+pub struct PlanCoordinator {
+    pub agents: Vec<PlanSubAgent>,
+    pub workspace_root: String,
+}
+
+impl PlanCoordinator {
+    /// Create a new plan coordinator
+    pub fn new(workspace_root: String) -> Self {
+        Self {
+            agents: Vec::new(),
+            workspace_root,
+        }
+    }
+
+    /// Add a planning sub-agent for a specific specialization
+    pub fn add_agent(&mut self, specialization: PlanSpecialization, context: SubAgentContext) {
+        let role = match specialization {
+            PlanSpecialization::Rust => "Rust Code Analyzer",
+            PlanSpecialization::TypeScript => "TypeScript Code Analyzer",
+            PlanSpecialization::CSS => "CSS Style Analyzer",
+            PlanSpecialization::HTML => "HTML Structure Analyzer",
+            PlanSpecialization::Backend => "Backend Logic Analyzer",
+            PlanSpecialization::Frontend => "Frontend Logic Analyzer",
+            PlanSpecialization::Database => "Database Schema Analyzer",
+            PlanSpecialization::Architecture => "Architecture Analyzer",
+            PlanSpecialization::Debug => "Debugging Specialist",
+        };
+
+        self.agents.push(PlanSubAgent {
+            role: role.to_string(),
+            specialization,
+            context,
+        });
+    }
+
+    /// Generate prompts for all agents
+    pub fn generate_prompts(&self) -> Vec<String> {
+        self.agents.iter().map(|agent| agent.to_prompt()).collect()
+    }
+
+    /// Combine analysis results into a comprehensive plan
+    pub fn combine_analyses(&self, analyses: Vec<String>) -> String {
+        let mut combined = String::new();
+        combined.push_str("COMPREHENSIVE ANALYSIS:\n\n");
+
+        for (i, analysis) in analyses.iter().enumerate() {
+            combined.push_str(&format!("=== Analysis {} ===\n", i + 1));
+            combined.push_str(analysis);
+            combined.push_str("\n\n");
+        }
+
+        combined.push_str("\n=== COMBINED RECOMMENDATIONS ===\n");
+        combined.push_str("Based on all analyses, here is the recommended plan:\n\n");
+
+        combined
+    }
+}

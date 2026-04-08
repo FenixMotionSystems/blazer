@@ -10,12 +10,12 @@ name = "codex"
 path = "src/main.rs"
 
 [features]
-default = ["demo"]
+default = []
 demo = []
 
 [dependencies]
 codex-common = { path = "../codex-common" }
-codex-core = { path = "../codex-core", features = ["mock"] }
+codex-core = { path = "../codex-core" }
 
 # Async runtime
 tokio.workspace = true

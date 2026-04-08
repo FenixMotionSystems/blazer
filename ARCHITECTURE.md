@@ -1,380 +1,528 @@
-# Codex - Architecture Documentation
+# Blazer Coder — Architecture
 
-## System Overview
+> Cross-session reference. Three parallel chats build this project:
+> - **Chat Core/Server** (this one) — crates, agent pipeline, server, hardware
+> - **Chat TUI** — `codex-client` ratatui app
+> - **Chat Web UI** — SvelteKit frontend + `chat-server`
+>
+> Each chat should keep its section up to date.
 
-Codex is a client-server AI coding agent with a clean separation between the LLM inference (server) and tool execution (client).
+---
 
-```
-┌──────────────────────────────────────────────────────────────┐
-│                         CODEX SYSTEM                          │
-├─────────────────────────────┬────────────────────────────────┤
-│         CLIENT (TUI)        │        SERVER (GPU)            │
-│                             │                                │
-│  ┌───────────────────────┐  │  ┌──────────────────────────┐ │
-│  │   User Interface      │  │  │   WebSocket Handler      │ │
-│  │   (ratatui + theme)   │  │  │   (axum + tokio-tungstenite) │
-│  └───────────────────────┘  │  └──────────────────────────┘ │
-│             │               │               │                │
-│             ▼               │               ▼                │
-│  ┌───────────────────────┐  │  ┌──────────────────────────┐ │
-│  │   WebSocket Client    │◄─┼─►│   Agent Orchestrator     │ │
-│  │   (tokio-tungstenite) │  │  │   (mode + context mgmt)  │ │
-│  └───────────────────────┘  │  └──────────────────────────┘ │
-│             │               │               │                │
-│             ▼               │               ▼                │
-│  ┌───────────────────────┐  │  ┌──────────────────────────┐ │
-│  │   Tool Executor       │  │  │   LLM Provider           │ │
-│  │   (local fs, bash)    │  │  │   (Ollama/LMStudio)      │ │
-│  └───────────────────────┘  │  └──────────────────────────┘ │
-│             │               │                                │
-│             ▼               │                                │
-│  ┌───────────────────────┐  │                                │
-│  │   Session Manager     │  │                                │
-│  │   (SQLite)            │  │                                │
-│  └───────────────────────┘  │                                │
-│             │               │                                │
-│             ▼               │                                │
-│  ┌───────────────────────┐  │                                │
-│  │   File Indexer        │  │                                │
-│  │   (workspace scan)    │  │                                │
-│  └───────────────────────┘  │                                │
-└─────────────────────────────┴────────────────────────────────┘
-```
+## Project Overview
 
-## Component Breakdown
+**Blazer Coder** — local-first AI coding agent. CLI binary: `blaze`.
+- Runs fully local (llama.cpp). Cloud is opt-in, off by default.
+- Key differentiator: `blazer-remote` — autonomous agent clones repo, works in git worktree, commits, opens PR. No user interaction needed. Runs on your GPU machine 24/7.
 
-### 1. Client (codex-client)
+Codebase prefix is still `codex-*` — rename to `blazer-*` pending (not urgent).
 
-**Status**: 🟠 UI Finalized / Logic In-Progress
-**Purpose**: Provide a beautiful TUI and execute tools locally on the user's machine.
+---
 
-**Responsibilities**:
-- Render chat interface with WhatsApp-style messages (Implemented)
-- Handle user input (text, @mentions, /commands) (Basic UI implemented)
-- Execute tools locally (read files, write files, run bash) (Skeletal)
-- Manage sessions per workspace (SQLite schema defined)
-- Index workspace files for autocomplete (Basic walkdir)
-- Request approval for destructive operations (UI implemented)
-
-**Mock System**:
-The client includes a `MockAgent` that simulates server responses, allowing for UI development and testing without a functional LLM backend. It supports streaming tokens, thinking blocks, and tool call visualization.
-
-### 2. Server (codex-server)
-
-**Status**: 🔴 Skeletal
-**Purpose**: Coordinate LLM inference and orchestrate tool calls.
-
-**Responsibilities**:
-- Maintain WebSocket connections with clients (Basic setup)
-- Inject appropriate system prompts per mode (Prompts ready)
-- Stream LLM responses in real-time (Pending implementation)
-- Parse tool calls from LLM output (Pending implementation)
-- Request tool execution from client (Pending implementation)
-- Manage context window and optimize tokens (Pending implementation)
-
-### 3. Common (codex-common)
-
-**Purpose**: Shared types and protocol between client and server.
-
-**Key Files**:
-- `src/protocol.rs` - WebSocket message definitions
-- `src/tools.rs` - Tool type definitions
-- `src/types.rs` - Shared types (modes, config, etc)
-
-## Communication Flow
-
-### Message Sending Flow
+## Monorepo Structure
 
 ```
-1. User types message in TUI
-   ↓
-2. Client sends ClientMessage::SendMessage { content, mentions }
-   ↓ WebSocket
-3. Server receives message
-   ↓
-4. Agent builds prompt (system + history + new message)
-   ↓
-5. LLM generates response with potential tool calls
-   ↓ Stream
-6. Server sends ServerMessage::TokenChunk { content }
-   ↓ WebSocket
-7. Client renders chunks in real-time
+crates/
+  codex-common/     # Shared types: LlmProvider trait, ProviderConfig, tools, protocol
+  codex-core/       # Agent loop, tool executor, session JSONL, compaction, sub-agents
+  codex-client/     # TUI (ratatui) — embeds codex-core directly
+  codex-server/     # WebSocket server — embeds codex-core, serves web UI
+  chat-server/      # Lightweight web chat server (separate binary)
+web/                # SvelteKit SPA (adapter-static) — built to web/build/
 ```
 
-### Tool Execution Flow
-
+### Dependency graph
 ```
-1. LLM generates tool call in response
-   ↓
-2. Server parses tool call
-   ↓
-3. Server sends ServerMessage::RequestToolExecution {
-      id, tool, args, requires_approval
-   }
-   ↓ WebSocket
-4. Client receives request
-   ↓
-5. If requires_approval:
-     Show modal → User approves/rejects
-   Else:
-     Execute immediately
-   ↓
-6. Client executes tool locally
-   ↓
-7. Client sends ClientMessage::ToolResult { id, result }
-   ↓ WebSocket
-8. Server receives result
-   ↓
-9. Server adds result to context
-   ↓
-10. LLM continues with tool result in context
-```
-
-## Mode System
-
-Each mode has:
-- **System Prompt**: Expert persona and instructions
-- **Temperature**: Creativity vs determinism
-- **Tools**: Which tools are available
-- **Auto-approve**: Which tools don't need user approval
-- **Context Strategy**: How to manage context window
-
-### Mode Examples
-
-```rust
-rust_embedded:
-  - Temperature: 0.1 (very deterministic)
-  - Tools: ReadFile, WriteFile, EditFile, Bash, Search, Git
-  - Auto-approve: ReadFile, Search
-  - Focus: ESP32, no_std, embassy
-
-typescript:
-  - Temperature: 0.3 (slightly creative)
-  - Tools: ReadFile, WriteFile, EditFile, Bash, Search, Git
-  - Auto-approve: ReadFile, Search
-  - Focus: React, Node.js, modern web
-
-debug:
-  - Temperature: 0.2 (mostly deterministic)
-  - Tools: ReadFile, Bash, Search, Git
-  - Auto-approve: All (read-only tools)
-  - Focus: Error analysis, debugging
-
-architect:
-  - Temperature: 0.4 (creative for planning)
-  - Tools: ReadFile, Search, Git (NO WRITE TOOLS)
-  - Auto-approve: All
-  - Focus: Planning, architecture, design
-```
-
-## Context Management
-
-### Problem
-LLMs have limited context windows (e.g., 16k tokens). We need to fit:
-- System prompt (~1k tokens)
-- Repository structure (~2k tokens)
-- Chat history (variable)
-- Current task
-
-### Solution: Smart Context Strategy
-
-```
-Total Budget: 16,384 tokens
-
-┌──────────────────────────────────────┐
-│ System Prompt (1024 tokens)    6%   │ ← Always included
-├──────────────────────────────────────┤
-│ Repository Map (2458 tokens)  15%   │ ← AST-based, compressed
-├──────────────────────────────────────┤
-│ Recent Messages (12,000 tokens) 73% │ ← Reverse chronological
-├──────────────────────────────────────┤
-│ Reserved (902 tokens)          6%   │ ← Safety buffer
-└──────────────────────────────────────┘
-```
-
-**Repository Map**:
-- Tree-sitter AST parsing
-- Extract function signatures, types, imports
-- Compress into compact representation
-- Update incrementally when files change
-
-**Message Compression**:
-- Keep last N messages in full
-- Summarize older messages
-- Preserve tool calls and results
-- Discard redundant thinking blocks
-
-## Tool Security
-
-### Path Traversal Protection
-
-```rust
-fn sanitize_path(workspace: &Path, requested: &Path) -> Result<PathBuf> {
-    let full = workspace.join(requested);
-    let canonical = full.canonicalize()?;
-    
-    if !canonical.starts_with(workspace) {
-        bail!("Path traversal detected");
-    }
-    
-    Ok(canonical)
-}
-```
-
-### Bash Command Whitelist
-
-Three tiers:
-1. **Allowed**: Auto-approved, safe read-only commands
-   - `ls`, `cat`, `grep`, `git status`
-   
-2. **Requires Approval**: Potentially destructive
-   - `rm`, `mv`, `git commit`, `cargo build`
-   
-3. **Forbidden**: Never allowed
-   - `sudo`, `dd`, `shutdown`, `kill`
-
-### Tool Execution Timeout
-
-All bash commands have a configurable timeout (default: 30s) to prevent hanging.
-
-## Session Management
-
-Sessions are **scoped to workspaces**:
-
-```
-~/.local/share/codex/sessions.db
-
-sessions table:
-  - id (UUID)
-  - name (user-friendly)
-  - mode (rust_embedded, typescript, etc)
-  - workspace (absolute path)
-  - created_at, updated_at
-  - message_count
-
-messages table:
-  - id (UUID)
-  - session_id (FK)
-  - role (user, assistant, system)
-  - content
-  - thinking (optional)
-  - tools (JSON array)
-  - timestamp
-```
-
-**Why workspace-scoped?**
-- Each project has different context
-- Prevents context pollution between projects
-- Easier to manage and clean up
-
-## Performance Optimizations
-
-### Client Side
-- **Lazy Rendering**: Only render visible chat messages
-- **Incremental File Indexing**: Watch filesystem for changes
-- **Message Batching**: Batch multiple WebSocket messages
-
-### Server Side
-- **Streaming Responses**: Stream tokens as they're generated
-- **Connection Pooling**: Reuse LLM connections
-- **Context Caching**: Cache repo maps per workspace
-
-### Network
-- **Binary WebSocket**: Use binary frames for large data
-- **Compression**: Gzip large tool results
-- **Heartbeat**: Keep connections alive with ping/pong
-
-## Future Architecture Considerations
-
-### Scaling
-- Multiple server instances behind load balancer
-- Redis for shared session state
-- Distributed context storage
-
-### Plugins
-- Plugin API for custom tools
-- WASM plugins for safety
-- Plugin registry and marketplace
-
-### Multi-Model
-- Support multiple LLM providers simultaneously
-- Model routing based on task type
-- Fallback models for availability
-
-## Technology Choices
-
-### Why Rust?
-- **Performance**: Fast compilation, low memory usage
-- **Safety**: Prevents entire classes of bugs
-- **Async**: Excellent async ecosystem (tokio)
-- **Cross-platform**: Windows, Linux, macOS
-
-### Why ratatui?
-- **Modern**: Active development, great docs
-- **Flexible**: Full control over rendering
-- **Performant**: Efficient terminal updates
-- **Beautiful**: Supports modern terminal features
-
-### Why SQLite?
-- **Embedded**: No separate database server
-- **Reliable**: Battle-tested, ACID compliant
-- **Fast**: Excellent for local storage
-- **Portable**: Single file database
-
-### Why WebSocket?
-- **Bidirectional**: Server can push to client
-- **Low latency**: Persistent connection
-- **Streaming**: Perfect for LLM token streaming
-- **Standard**: Well-supported everywhere
-
-## Development Workflow
-
-```bash
-# Terminal 1: Run server in watch mode
-./dev.sh watch server
-
-# Terminal 2: Run client in watch mode  
-./dev.sh watch client
-
-# Terminal 3: Tests
-./dev.sh test --watch
-
-# Check everything before commit
-./dev.sh check
-```
-
-## Deployment
-
-### Server (GPU Machine)
-```bash
-# Build optimized binary
-cargo build --release --bin codex-server
-
-# Copy to server
-scp target/release/codex-server server:/usr/local/bin/
-
-# Setup systemd service
-sudo systemctl enable codex-server
-sudo systemctl start codex-server
-```
-
-### Client (Your PC)
-```bash
-# Build optimized binary
-cargo build --release --bin codex
-
-# Copy to PATH
-sudo cp target/release/codex /usr/local/bin/
-
-# Or use directly
-./target/release/codex
+codex-common
+    └── codex-core
+            ├── codex-client  (TUI binary: blaze)
+            ├── codex-server  (server binary)
+            └── chat-server
 ```
 
 ---
 
-This architecture prioritizes:
-1. **Separation of Concerns**: Clear boundaries between components
-2. **Security**: Path traversal protection, command whitelisting
-3. **Performance**: Streaming, lazy rendering, efficient protocols
-4. **User Experience**: Beautiful TUI, fast responses, clear feedback
-5. **Extensibility**: Plugin system, multiple modes, configurable tools
+## Provider Architecture
+
+### Single client for everything: `OpenAiCompatClient`
+
+All LLM backends — including llama.cpp — use the OpenAI-compat `/v1/chat/completions`
+endpoint. The legacy llama.cpp `/completion` endpoint has been removed.
+
+`"llamacpp"` in TOML config is accepted as an alias; it creates the same `OpenAiCompatClient`
+pointed at the llama.cpp `/v1` server. This keeps old configs working without changes.
+
+```
+Provider string in TOML          →  Client created
+──────────────────────────────────────────────────
+llamacpp / openai_compat /        →  OpenAiCompatClient  (all the same)
+lmstudio / ollama / vllm /
+sglang / lemonade
+```
+
+### Two ways to connect a core instance to an LLM
+
+| Mode | Setup | Capabilities |
+|------|-------|--------------|
+| External provider | Core → any OpenAI-compat endpoint directly | Chat + tools. No FIM routing, no OracleCall from server |
+| blazer-server | Core → codex-server → llama.cpp | Full: 31B agent + FIM + vision + OracleCall + blazer-remote |
+
+### Multi-model routing (planned — Phase 2)
+
+Multiple `Arc<dyn LlmProvider>` instances, each pointing to a different endpoint:
+
+```toml
+[agent]
+provider  = "openai_compat"
+base_url  = "http://localhost:8081"   # main 31B agent
+model_name = "qwen3.5-27b"
+
+[fim]
+provider  = "openai_compat"
+base_url  = "http://localhost:8082"   # 1.5B FIM model
+model_name = "deepseek-coder-1.3b"
+format    = "deepseek"                 # deepseek | starcoder | codellama
+enabled   = true
+
+[tools.image_analysis]
+provider  = "openai_compat"
+base_url  = "http://localhost:8082"   # Gemma 3n e2b (vision)
+model_name = "gemma-3n-e2b"
+```
+
+Each entry creates an `Arc<dyn LlmProvider>` via `create_provider()`. Routing happens at
+the `ToolExecutor` and `FimProvider` level — the `LlmProvider` trait stays provider-agnostic.
+
+### `allow_outbound_api` toggle (server-side)
+| Value | Behaviour |
+|-------|-----------|
+| `false` (default) | Full local, zero cloud |
+| `true` | Local primary + OracleCall escalation + WebSearch enabled |
+
+API keys live on the server. Browser/TUI never holds them. Server proxies all outbound requests.
+
+### OracleCall tool (TODO — not yet implemented)
+Small local model curates context → asks large cloud model for help.
+- Auto-enabled when routing to local model (assumed weaker)
+- Privacy by design: model only sends what it chooses, not the full codebase
+- Config: `oracle_provider = "openrouter"`, `oracle_model = "anthropic/claude-opus-4"`
+
+### FIM / Autocomplete (TODO — Phase 2)
+
+FIM is a **separate path from the agent loop** — direct call, not a tool call:
+
+```
+User types code → TUI/ScalePad detects idle → FimProvider::complete() → insert
+```
+
+FIM requires a local model running. Each FIM format needs its own token layout:
+- DeepSeek-Coder:  `<｜fim▁begin｜>{prefix}<｜fim▁hole｜>{suffix}<｜fim▁end｜>`
+- StarCoder2:      `<fim_prefix>{prefix}<fim_suffix>{suffix}<fim_middle>`
+- CodeLlama:       `<PRE> {prefix} <SUF>{suffix} <MID>`
+
+FIM is NOT available in the web UI (requires local model). TUI + ScalePad only.
+
+### ScalePad / Tauri clients (TODO — Phase 3)
+
+Tauri apps embed `blazer-core` directly via `invoke()` — no HTTP between UI and core:
+
+```
+ScalePad UI (SvelteKit in webview)
+  ├── invoke("agent_send")    → blazer-core::Agent → OpenAiCompatClient → llama.cpp :8081
+  ├── invoke("fim_complete")  → blazer-core::FimProvider → OpenAiCompatClient → :8082
+  └── (vision via tool)       → blazer-core::ImageAnalysisTool → OpenAiCompatClient → :8082
+```
+
+Config is shared: TUI and ScalePad both read `~/.blazer/config.toml`.
+Tools always execute on the machine where the core runs (dev PC for TUI/ScalePad).
+
+---
+
+## Agent Loop (codex-core)
+
+File: `crates/codex-core/src/agent.rs`
+
+```
+run_autonomous_loop(user_input)
+  └── loop (max_iterations):
+        1. history.push("user", input) + session.append(User)
+        2. ChatInput { system: tool_defs + system_prompt, messages: history }
+        3. main_provider.stream_completion() → stream ResponseChunks
+        4. collect full_response → history + JSONL
+        5. parse_tool_calls(full_response)           ← Hermes XML format
+        6. if empty → ResponseComplete → break
+        7. for each tool_call:
+             a. ToolRequest event (requires_approval flag for UI)
+             b. tool_executor.execute()
+             c. ToolCompleted event
+             d. session.append(ToolCall)
+        8. history.push("user", tool_results_block)  ← model sees results
+        9. check_and_trigger_compaction()
+```
+
+### Tool call format (Hermes XML — works with any instruction-tuned model)
+```
+<tool_call>{"name": "ReadFile", "arguments": {"path": "src/main.rs"}}</tool_call>
+```
+
+### Available tools
+`ReadFile`, `WriteFile`, `EditFile`, `Grep`, `Glob`, `Bash`, `Git`
++ planned: `WebFetch`, `WebSearch`, `ImageAnalysis`, `SubAgent`, `LSP`, `OracleCall`, `MemorySearch`
++ todo tools: `TodoCreate`, `TodoEdit`, `TodoDelete`, `TodoComplete`, `TodoReorder`, `TodoRead`
+
+---
+
+## Session Persistence
+
+File: `crates/codex-core/src/session.rs`
+
+- Path: `~/.blazer/sessions/{uuid}.jsonl`
+- Append-only, one JSON line per entry
+- Entry types: `user`, `assistant`, `tool_call`, `compaction`
+- Sessions are **provider-agnostic** — no provider name stored
+- `blazer-remote` sessions: `~/.blazer/remote/{uuid}.jsonl` on whichever machine runs the server
+- Git commits = real persistence for remote; JSONL = audit log for web UI inspection
+
+---
+
+## Configuration
+
+### Per-app (each app loads its own TOML)
+```
+~/.blazer/tui.toml          ← blaze TUI
+codex-server.toml           ← codex-server (already implemented)
+```
+
+Tauri/native apps build `CoreConfig` from their own settings store — no TOML needed.
+
+### codex-server.toml structure
+```toml
+[server]
+host = "0.0.0.0"
+port = 8080
+web_dir = "web/build"       # serves the SvelteKit SPA; omit to disable
+
+[llm]
+# All strings are aliases for the same OpenAiCompatClient → /v1/chat/completions
+provider = "openai_compat"  # llamacpp | openai_compat | lmstudio | ollama — all identical
+base_url = "http://localhost:8081"
+model_name = "qwen3.5-27b"
+context_size = 32768
+temperature = 0.2
+max_tokens = 8192
+vision_supported = false    # true only for GLM-4V, Gemma3n, Qwen-VL, etc.
+
+[agent]
+max_iterations = 50
+auto_approve_read_only = true
+system_prompt = "You are a helpful coding assistant."  # optional override
+
+[storage]
+sessions_dir = "./data/sessions"
+worktrees_dir = "./data/worktrees"
+```
+
+### Server REST config endpoints (TODO — not yet implemented)
+```
+GET  /config      → current server config (no secrets)
+PATCH /config     → update at runtime (allow_outbound_api, etc.)
+GET  /health      → status + capabilities: ["agent", "fim", "vision"]
+```
+
+---
+
+## Streaming: ThinkingChunk vs ResponseChunk
+
+- **ThinkingChunk** = `<think>...</think>` tokens. Internal model reasoning. Collapsible in UI. Only on reasoning models (DeepSeek-R1, Qwen3, April, etc.).
+- **ResponseChunk** = text the model deliberately outputs before tool calls. Always visible. e.g. "I need to read this file first:"
+- Streaming parser must detect `<think>` tags and route accordingly (TODO).
+
+---
+
+## Hardware Target
+
+- **Available now**: 1x Tesla P100 (16GB VRAM), Ubuntu Server 24.04 LTS
+- **Model**: April v1.6 15B Q4 (fits in 16GB with `--cache-type-k q8_0`)
+- **Stack**: llama.cpp direct (NOT Ollama), CUDA build
+- **Future**: 2x P100 (32GB) → 31B agent + Gemma 3n for FIM/vision
+
+---
+
+## Testing Plan
+
+### Stage 1 — LM Studio on Windows (this week)
+- LM Studio → any small model (Qwen2.5 3B, Phi-3 mini)
+- `codex-server.toml`: `provider = "openai_compat"`, `base_url = "http://localhost:1234"`
+- `cargo run -p codex-server` → connect TUI or web UI → verify agent loop + tool calls
+- What can't be tested: performance, FIM with 31B, blazer-remote autonomous
+
+### Stage 2 — P100 on Linux (soon)
+- Docker: llama.cpp CUDA build + April v1.6 15B
+- `docker-compose.yml` already in repo
+- Full stack: server → agent loop → tool calls → JSONL → PR
+- First real test of blazer-remote
+
+---
+
+## TUI (codex-client)
+
+Binary: `codex` (future alias: `blaze`). Fullscreen terminal UI built with **ratatui 0.25** + crossterm. Runs on Windows (PowerShell / WT) and Linux.
+
+### Current state
+
+| Feature | Status |
+|---------|--------|
+| Splash screen (matrix rain + ASCII logo) | ✅ working |
+| Chat rendering — user + assistant messages | ✅ working |
+| `▌` prefix on every wrapped row of AI output | ✅ working |
+| Markdown code fence rendering (` ``` ` → `── lang ──────`) | ✅ working |
+| ThinkingChunk blocks (`[think]` collapsible, toggle with click) | ✅ working |
+| Tool execution cards (icon, path, status, duration) | ✅ working |
+| Inline diff preview (collapsed `[diff]` button on tool header) | ✅ working |
+| Diff modal (side-by-side Original / Nuevo with line numbers) | ✅ working |
+| Tool approval panel (allow once / session / deny) | ✅ working |
+| Approval: ↑↓ navigate, Enter confirm, 1/2/3 shortcuts, mouse click | ✅ working |
+| "Explain why not" input box on deny (queues reason to agent) | ✅ working |
+| Slash command menu (`/`, Tab/→ to complete, ↑↓ navigate) | ✅ working |
+| `@` mention popup for file references | ✅ working |
+| Message queue while model generates (drain on completion) | ✅ working |
+| Scrollbar + mouse click | ✅ working |
+| Line virtualization (MAX_RENDER_LINES=70) | ✅ working |
+| Stay-at-bottom on resize | ✅ working |
+| LLM client (Ollama/LM Studio compat, streaming NDJSON) | ✅ working |
+| Mock agent (offline testing, realistic tool call simulation) | ✅ working |
+| Session history persistence (`~/.blazer/client/history.json`) | ✅ working |
+| `/clear` command | ✅ working |
+| **codex-core agent loop wired into TUI** | ✅ working (AgentBuilder, real tool execution) |
+| Tool approval routed to real core agent | ✅ Phase 1 (approve/deny dismisses panel; ToolCompleted arrives via AgentMessage) |
+| `/mode`, `/thinking` commands | ❌ stub only |
+| `~/.blazer/tui.toml` config file loading | ❌ not yet |
+| Text stream throttle (100ms batch, reduce flicker) | ❌ not yet |
+| Clipboard copy (arboard) | ❌ not yet |
+| FIM/autocomplete inline ghost text | ❌ not yet |
+
+**TUI is currently in "hybrid mock mode":** the LLM client (env vars below) drives real streaming text from any Ollama-compat endpoint, but tool calls are intercepted and routed through `MockAgent` (not the real `codex-core` `ToolExecutor`). Visually indistinguishable from real operation — useful for UI development without needing a full server.
+
+### Key files
+
+| File | Responsibility |
+|------|---------------|
+| `crates/codex-client/src/main.rs` | Binary entry: terminal setup, `run_app()` |
+| `crates/codex-client/src/tui/mod.rs` | Everything: `App` struct, event loop, all rendering functions |
+| `crates/codex-client/src/tui/theme.rs` | Color palette (`Theme` struct, dark theme default) |
+| `crates/codex-client/src/llm.rs` | Ollama/LM Studio HTTP client (NDJSON streaming). Reads `CODEX_LLM_ENDPOINT` + `CODEX_LLM_MODEL` |
+| `crates/codex-client/src/session/mod.rs` | Local history persistence |
+| `crates/codex-client/src/workspace/mod.rs` | Workspace/file index (for `@` mentions) |
+| `crates/codex-core/src/mock.rs` | Mock agent: realistic fake responses + tool calls for offline dev |
+
+### How to run
+
+```bash
+# Pure mock mode (no LLM needed — all responses are scripted)
+cargo run -p codex-client
+
+# With real LLM (Ollama or LM Studio on localhost)
+CODEX_LLM_ENDPOINT=http://localhost:11434 \
+CODEX_LLM_MODEL=qwen2.5-coder:8b \
+cargo run -p codex-client
+
+# LM Studio (same vars, different port)
+CODEX_LLM_ENDPOINT=http://localhost:1234 \
+CODEX_LLM_MODEL=local-model \
+cargo run -p codex-client
+```
+
+Tool-trigger inputs (e.g. "lee el fichero X", "busca Y en Z") always go through MockAgent even with LLM configured — natural-language chat goes to the LLM. Controlled by `is_tool_trigger()` heuristic in `mod.rs`.
+
+### Pending TUI work
+
+1. **Wire `AgentBuilder` from `codex-core`** — replace `MockAgent` + `LlmClient` with the real `run_autonomous_loop()`. The TUI needs to receive `AgentEvent` from core and render them (tool requests, approval callbacks, responses).
+2. **Approval callback to core** — when user approves/denies, signal back to the agent loop (currently just updates mock state).
+3. **`<think>` streaming parser** — detect `<think>...</think>` in real stream chunks and route to ThinkingChunk vs ResponseChunk.
+4. **Text throttle (100ms)** — batch stream chunks before pushing to UI to reduce flicker on fast models.
+5. **Clipboard (arboard)** — copy tool output / code blocks with `y` or a copy button.
+6. **`~/.blazer/tui.toml` config** — load LLM endpoint, model, theme, keybinds from file instead of env vars.
+7. **`/mode` + `/thinking` commands** — currently stubs.
+8. **FIM ghost text** — inline autocomplete rendering (requires FIM endpoint running).
+9. **Session list** — `/sessions` command to load/switch past sessions.
+10. **Rename logo** — `CODEX → BLAZE` in `BLAZER_LOGO` constant once crate rename happens.
+
+### Design decisions / gotchas
+
+- **ratatui 0.25**: use `f.size()` not `f.area()`. `Span::styled()` needs owned `String`, not `&str` from local scope (`Cow<str>` lifetime issue → `.clone()`).
+- **Visual line height**: `if len == 0 { 1 } else { (len + width - 1) / width }` — used everywhere for scroll math and click regions.
+- **Pre-split AI lines** at `(inner.width - 2)` chars before pushing to `lines` — ratatui `Paragraph::wrap` can't re-apply span prefixes on continuation rows.
+- **Click regions** use `screen_y = current_y as i32 - app.scroll_offset as i32` — only register if `screen_y >= 0 && screen_y < inner.height`.
+- **Async recursion avoided**: `handle_submit` must not call itself. Message queue drained via `pending_submit: bool` flag checked at top of main loop.
+- **`cargo build` on Windows**: TUI process must be closed first or the build will fail with "Access Denied" (locked binary).
+
+---
+
+## Web UI (SvelteKit + chat-server)
+
+### Current state
+
+`web/` is **wired to the real server** — WebSocket manager live, all message types handled,
+config persists to localStorage, tool approval UI implemented. No mock data remains.
+
+| Feature | Status |
+|---------|--------|
+| Chat view — messages, attachment chips, tool rows, markdown/code render | ✅ |
+| Attachment popover (Media / Documents / Code & Text) | ✅ |
+| Attachment modal previews (image, PDF text, audio waveform) | ✅ |
+| Coder view — job form (idle), pipeline steps + logs + diffs (running) | ✅ |
+| Agent log panel with ping animation on live-dot | ✅ |
+| Settings view — connection mode, server URL + Test, capability badges | ✅ |
+| Sidebar — session list, job list, theme toggle, Coder capability-gated | ✅ |
+| Light / dark mode toggle | ✅ |
+| `probeServer()` hits `GET /api/capabilities` → populates model pill | ✅ wired, server pending |
+| `ws.svelte.ts` — WebSocket manager `/ws/chat`, all server message types | ✅ wired, server pending |
+| Tool approval UI — approve/deny buttons on `requires_approval` tool_requests | ✅ |
+| `conn.config` persists to `localStorage` (key: `blazer_conn_config`) | ✅ |
+| SSR disabled (`+layout.ts` `ssr = false`) — pure SPA, no SSR crashes | ✅ |
+| ThinkingChunk collapsible block — `✦ Thinking` toggle, collapsed by default | ✅ |
+| GitHub OAuth flow | ❌ UI exists, no backend |
+| Session history loaded from server JSONL | ❌ not yet |
+| Real blazer-remote job pipeline via WS | ❌ not yet |
+
+### Connection modes (UI-level)
+
+| Mode | Coder tab | Notes |
+|------|-----------|-------|
+| `local` | available (optimistic) | default, dev |
+| `remote` | available (optimistic) | tunnel / VPN / LAN |
+| `direct` | locked 🔒 | core → external provider, no blazer-remote |
+| `offline` | locked 🔒 | no LLM |
+
+Coder locked only when `conn.status === 'connected' && !conn.caps.coder`.
+Before first probe: optimistic (unlocked).
+
+### Key files
+
+```
+web/
+  src/
+    lib/
+      stores/
+        app.svelte.ts          ← Global reactive state (single $state object, no mocks)
+        connection.svelte.ts   ← Server config + ServerCapabilities + probeServer() + persistConfig()
+        ws.svelte.ts           ← WebSocket manager: connectWs, sendChatMessage, approveTool, rejectTool
+      types.ts                 ← All shared TS types (Mode, ServerCapabilities, ConnectionConfig, …)
+      components/
+        Sidebar.svelte         ← Mode tabs, session/job lists, footer conn status
+        chat/
+          ChatView.svelte      ← Message list, tool rows, markdown render
+          ChatInput.svelte     ← Auto-grow textarea, pending attachments, send
+          AttachPopover.svelte ← Attachment type selector popover (opens upward)
+        coder/
+          CoderView.svelte     ← Dot-grid bg + accent top-line, idle/running switch
+          JobForm.svelte       ← Repo, branch, prompt, GitHub banner
+          Pipeline.svelte      ← Steps, expandable logs, diff chips, PR card
+          AgentLog.svelte      ← Agent message stream with warnings
+        settings/
+          SettingsView.svelte  ← Connection config, capability display
+        ui/
+          Modal.svelte         ← Attachment preview modal (img/pdf/audio)
+    routes/
+      +layout.svelte           ← Imports app.css
+      +page.svelte             ← Shell: Sidebar + views (chat/coder/settings)
+    app.css                    ← All CSS custom properties (--bg, --accent, --border-*, …)
+  svelte.config.js             ← adapter-static, fallback: index.html (SPA mode)
+  vite.config.ts               ← /api + /ws proxied to localhost:8080 in dev
+```
+
+### Running
+
+```bash
+# Dev — hot reload, /api + /ws proxied → localhost:8080
+cd web && pnpm run dev         # → http://localhost:5173
+
+# Production build → web/build/  (served by blazer-server via ServeDir)
+cd web && pnpm run build
+```
+
+### Server integration contract (ready to implement in Rust)
+
+**`GET /api/capabilities`** — called by `probeServer()` on first load / Test button:
+```json
+{
+  "chat": true, "coder": true, "fim": false,
+  "vision": false, "webSearch": false, "oracleCall": false,
+  "agentModel": "Qwen3-30B-A3B-Q4_K_M"
+}
+```
+
+**Chat WebSocket** `WS /ws/chat` — web UI fully implements this contract:
+```
+// Client → Server
+{ "type": "message",                "content": "…", "session_id": "…", "attachments": [] }
+{ "type": "approve_tool_execution", "id": "…" }
+{ "type": "reject_tool_execution",  "id": "…" }
+
+// Server → Client (streaming)
+{ "type": "chunk",        "content": "…" }
+{ "type": "thinking",     "content": "…" }   ← <think> block, stored in thinkingContent
+{ "type": "tool_request", "id": "…", "name": "ReadFile", "args": {…}, "requires_approval": true }
+{ "type": "tool_result",  "id": "…", "output": "…" }
+{ "type": "done" }
+{ "type": "error",        "message": "…" }
+```
+Note: `codex-common/src/protocol.rs` `ServerMessage` already serializes to these exact `type` tags.
+
+**Coder / blazer-remote** REST + WS — planned:
+```
+POST /api/coder/jobs        { repo, branch, prompt }
+GET  /api/coder/jobs        → CoderJob[]
+WS   /ws/coder/:id          streaming step/log/agentMessage updates
+```
+
+### Pending Web UI work
+
+- [x] Wire WebSocket chat to `codex-server` (`ws.svelte.ts`, `/ws/chat`)
+- [x] Stream ThinkingChunk — collapsible `✦ Thinking` block, default collapsed
+- [x] Tool approval UI — approve/deny buttons, optimistic update
+- [x] `conn.config` persisted to localStorage
+- [x] Model selector populated from `GET /api/capabilities` response
+- [ ] GitHub OAuth flow (connect → browser → deep link → token server-side)
+- [ ] Real blazer-remote job submission + live pipeline updates via WS
+- [ ] Session list loaded from server JSONL audit log
+
+### Dev proxy (vite.config.ts)
+```
+/api  → http://localhost:8080   (REST: /api/capabilities, /health)
+/ws   → ws://localhost:8080     (covers /ws/chat — prefix match)
+```
+In production, server binary serves everything at port 8080 directly (no proxy needed).
+
+---
+
+## Pending (cross-session)
+
+### Core / Server
+- [ ] `ReadFile`-before-`EditFile` enforcement in `ToolExecutor`
+- [ ] ThinkingChunk streaming parser (`<think>` tag detection) — strip raw tags from TUI display too
+- [ ] Wire sub-agents into `run_autonomous_loop()`
+- [ ] `ImageAnalysis` tool — calls a vision-capable `OpenAiCompatClient` (separate config section)
+- [ ] `FimProvider` struct — separate from agent, `[fim]` config section, format-aware token builder
+- [ ] OracleCall tool — `[oracle]` config section, `allow_outbound_api` guard
+- [ ] `GET /config` + `PATCH /config` REST endpoints on server
+- [ ] `/health` advertise capabilities: `["agent", "fim", "vision", "oracle"]`
+- [ ] CWD config search: walk CWD → parents → `~/.blazer/` (TUI & server)
+- [ ] Cross-session `MemorySearch` tool (usearch + llama.cpp embeddings)
+
+### TUI
+- [ ] Strip `<tool_call>...</tool_call>` XML from rendered assistant text
+- [ ] `<think>` streaming parser wired into TUI (model ThinkingChunk vs ResponseChunk)
+- [ ] `~/.blazer/tui.toml` config (replace env vars)
+- [ ] Text stream throttle (100ms batch)
+- [ ] Clipboard copy (arboard)
+- [ ] FIM ghost text inline
+
+### ScalePad / Tauri (Phase 3)
+- [ ] Tauri plugin / sidecar wrapping blazer-core
+- [ ] `invoke("agent_send")` + `invoke("fim_complete")` Tauri commands
+- [ ] Shared `~/.blazer/config.toml` between TUI and ScalePad
+
+### Housekeeping
+- [ ] Rename codebase `codex-*` → `blazer-*` (not urgent)
+- [ ] Rename TUI logo CODEX → BLAZE

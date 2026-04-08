@@ -1,0 +1,95 @@
+# =============================================================================
+# Codex Project — Docker Compose
+#
+# Services:
+#   chat-server   — WebUI gateway (port 3080)
+#   codex-server  — Autonomous agent server (port 8080)
+#
+# NOT included here (runs on bare metal with GPU access):
+#   llama.cpp     — Start manually: ./llama-server -m model.gguf --port 8081
+#
+# Usage:
+#   docker compose up                  # start both servers
+#   docker compose up chat-server      # only chat-server
+#   docker compose build               # rebuild images
+#
+# For deployment on GPU machine (SCP workflow):
+#   1. cargo build --release (on dev machine or CI)
+#   2. scp target/release/chat-server gpu-box:/opt/codex/bin/
+#   3. scp target/release/codex-server gpu-box:/opt/codex/bin/
+#   OR use docker compose on the GPU machine directly.
+# =============================================================================
+
+version: "3.9"
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # chat-server: conversational WebUI + dispatch gateway
+  # ---------------------------------------------------------------------------
+  chat-server:
+    build:
+      context: .
+      dockerfile: Dockerfile.chat-server
+    image: codex/chat-server:latest
+    container_name: chat-server
+    restart: unless-stopped
+    ports:
+      - "3080:3080"
+    volumes:
+      # Persist session data across restarts
+      - chat-sessions:/opt/codex/data/chat-sessions
+      # Override config without rebuilding
+      - ./chat-server.toml:/opt/codex/config/chat-server.toml:ro
+      # Optional: mount built frontend (for live updates without rebuild)
+      # - ./web/chat-ui/dist:/opt/codex/web/chat-ui/dist:ro
+    environment:
+      RUST_LOG: chat_server=info,tower_http=warn
+    # llama.cpp runs on the host — use host.docker.internal or host network
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - codex-net
+
+  # ---------------------------------------------------------------------------
+  # codex-server: autonomous agent (WebSocket, used by TUI + chat dispatch)
+  # ---------------------------------------------------------------------------
+  codex-server:
+    build:
+      context: .
+      dockerfile: Dockerfile.codex-server
+    image: codex/codex-server:latest
+    container_name: codex-server
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - codex-sessions:/opt/codex/data/sessions
+      - codex-shadow-git:/opt/codex/data/shadow-git
+      - ./codex-server.toml:/opt/codex/config/codex-server.toml:ro
+      # Mount workspace for the agent to operate on
+      # - /home/user/my-project:/workspace:rw
+    environment:
+      RUST_LOG: codex_server=info,tower_http=warn
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - codex-net
+
+# =============================================================================
+# Volumes
+# =============================================================================
+volumes:
+  chat-sessions:
+    driver: local
+  codex-sessions:
+    driver: local
+  codex-shadow-git:
+    driver: local
+
+# =============================================================================
+# Networks
+# =============================================================================
+networks:
+  codex-net:
+    driver: bridge

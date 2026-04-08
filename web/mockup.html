@@ -1,0 +1,887 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Blazer — Mockup</title>
+<style>
+:root {
+  --bg:          #0c0c0f;
+  --surface:     #141418;
+  --surface2:    #1c1c22;
+  --surface3:    #222229;
+  --border:      #2a2a33;
+  --border2:     #38383f;
+  --text:        #e4e4ed;
+  --text-2:      #9898ac;
+  --text-3:      #55556a;
+  --accent:      #7c6af7;
+  --accent-soft: rgba(124,106,247,0.12);
+  --green:       #4ade80;
+  --green-soft:  rgba(74,222,128,0.1);
+  --yellow:      #fbbf24;
+  --yellow-soft: rgba(251,191,36,0.08);
+  --red:         #f87171;
+  --red-soft:    rgba(248,113,113,0.08);
+  --blue:        #60a5fa;
+  --r:           10px;
+  --r-sm:        7px;
+  --sidebar:     256px;
+}
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-size: 14px; background: var(--bg); color: var(--text); -webkit-font-smoothing: antialiased; }
+
+/* ═══ LAYOUT ═══ */
+.app { display: flex; height: 100vh; overflow: hidden; }
+
+/* ═══ SIDEBAR ═══ */
+.sidebar { width: var(--sidebar); min-width: var(--sidebar); background: var(--surface); border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
+
+.sidebar-top { padding: 13px 12px 10px; flex-shrink: 0; }
+
+.brand { display: flex; align-items: center; gap: 8px; margin-bottom: 11px; padding: 0 3px; }
+.brand-icon { width: 25px; height: 25px; background: linear-gradient(135deg, #7c6af7, #a78bfa); border-radius: 6px; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 800; color: #fff; box-shadow: 0 2px 10px rgba(124,106,247,0.4); flex-shrink: 0; }
+.brand-name { font-size: 13.5px; font-weight: 700; letter-spacing: -0.01em; }
+.brand-name em { color: var(--accent); font-style: normal; }
+
+.mode-tabs { display: flex; background: var(--bg); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 3px; gap: 2px; margin-bottom: 9px; }
+.mode-tab { flex: 1; padding: 5px 8px; background: transparent; border: none; color: var(--text-3); border-radius: 5px; cursor: pointer; font-size: 12px; font-weight: 500; display: flex; align-items: center; justify-content: center; gap: 4px; transition: all 0.15s; font-family: inherit; }
+.mode-tab svg { width: 11px; height: 11px; }
+.mode-tab:hover { color: var(--text-2); background: var(--surface); }
+.mode-tab.active { background: var(--surface2); color: var(--text); box-shadow: 0 1px 4px rgba(0,0,0,0.3); }
+.mode-tab.active svg { color: var(--accent); }
+
+/* Search bar */
+.search-bar { display: flex; align-items: center; gap: 7px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 7px 10px; margin-bottom: 8px; cursor: text; transition: border-color 0.15s; }
+.search-bar:focus-within { border-color: rgba(124,106,247,0.4); }
+.search-bar svg { width: 12px; height: 12px; color: var(--text-3); flex-shrink: 0; }
+.search-bar input { background: transparent; border: none; outline: none; color: var(--text); font-size: 12.5px; width: 100%; font-family: inherit; }
+.search-bar input::placeholder { color: var(--text-3); }
+
+.new-btn { width: 100%; padding: 7px 11px; background: var(--accent-soft); border: 1px solid rgba(124,106,247,0.22); color: var(--accent); border-radius: var(--r-sm); cursor: pointer; font-size: 12.5px; font-weight: 500; display: flex; align-items: center; gap: 6px; transition: all 0.15s; font-family: inherit; }
+.new-btn:hover { background: rgba(124,106,247,0.2); border-color: rgba(124,106,247,0.4); }
+.new-btn svg { width: 12px; height: 12px; }
+
+/* Session lists */
+.sess-list { flex: 1; overflow-y: auto; padding: 6px 6px 0; min-height: 0; }
+.sess-label { font-size: 10.5px; font-weight: 600; letter-spacing: 0.06em; color: var(--text-3); text-transform: uppercase; padding: 4px 7px 5px; }
+
+.sess { display: flex; align-items: center; gap: 7px; padding: 6px 8px; border-radius: var(--r-sm); cursor: pointer; transition: background 0.1s; }
+.sess:hover { background: var(--surface2); }
+.sess.active { background: var(--surface2); }
+.sess-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--text-3); flex-shrink: 0; }
+.sess-dot.green { background: var(--green); box-shadow: 0 0 5px rgba(74,222,128,0.5); }
+.sess-dot.accent { background: var(--accent); }
+.sess-dot.red { background: var(--red); }
+.sess-title { font-size: 12.5px; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text-2); }
+.sess.active .sess-title { color: var(--text); }
+.sess-time { font-size: 10.5px; color: var(--text-3); flex-shrink: 0; }
+
+/* Coder jobs */
+.coder-job { display: flex; flex-direction: column; gap: 2px; padding: 7px 9px; border-radius: var(--r-sm); cursor: pointer; border: 1px solid transparent; transition: all 0.1s; margin-bottom: 1px; }
+.coder-job:hover { background: var(--surface2); border-color: var(--border); }
+.coder-job.active { background: var(--surface2); border-color: var(--border); }
+.cj-top { display: flex; align-items: center; gap: 6px; }
+.cj-status { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+.cj-status.run  { background: var(--accent); box-shadow: 0 0 5px rgba(124,106,247,0.5); animation: gpulse 1.8s infinite; }
+.cj-status.done { background: var(--green); }
+.cj-status.fail { background: var(--red); }
+.cj-repo { font-size: 12px; font-weight: 500; color: var(--text); flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.cj-time { font-size: 10.5px; color: var(--text-3); }
+.cj-task { font-size: 11.5px; color: var(--text-3); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding-left: 12px; }
+.cj-branch { font-size: 10.5px; font-family: monospace; color: var(--accent); padding-left: 12px; }
+
+@keyframes gpulse { 0%,100%{opacity:1} 50%{opacity:.4} }
+
+.sidebar-footer { padding: 10px 12px; border-top: 1px solid var(--border); display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.user-ava { width: 25px; height: 25px; border-radius: 50%; background: var(--accent-soft); border: 1px solid rgba(124,106,247,0.3); display: flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700; color: var(--accent); flex-shrink: 0; }
+.user-name { font-size: 12.5px; font-weight: 500; flex: 1; }
+.user-sub  { font-size: 11px; color: var(--text-3); }
+.gear-btn { background: transparent; border: none; color: var(--text-3); cursor: pointer; padding: 4px; border-radius: 5px; display: flex; transition: color 0.1s; }
+.gear-btn:hover { color: var(--text-2); }
+.gear-btn svg { width: 13px; height: 13px; }
+
+/* ═══ MAIN ═══ */
+.main { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; position: relative; }
+.view { position: absolute; inset: 0; display: flex; flex-direction: column; opacity: 0; pointer-events: none; transition: opacity 0.15s ease; }
+.view.active { opacity: 1; pointer-events: all; }
+#v-coder.active { flex-direction: column; }
+
+/* ═══ CHAT VIEW ═══ */
+.chat-bar { display: flex; align-items: center; gap: 10px; padding: 11px 20px; border-bottom: 1px solid var(--border); flex-shrink: 0; background: var(--surface); }
+.model-pill { display: flex; align-items: center; gap: 7px; background: var(--surface2); border: 1px solid var(--border2); padding: 5px 12px; border-radius: 20px; cursor: pointer; font-size: 12.5px; font-weight: 500; transition: border-color 0.1s; }
+.model-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); box-shadow: 0 0 6px rgba(74,222,128,0.6); }
+.model-pill .arr { color: var(--text-3); font-size: 10px; margin-left: 2px; }
+.bar-right { margin-left: auto; display: flex; gap: 4px; }
+.iBtn { width: 30px; height: 30px; background: transparent; border: 1px solid var(--border); color: var(--text-3); border-radius: var(--r-sm); cursor: pointer; display: flex; align-items: center; justify-content: center; transition: all 0.1s; }
+.iBtn:hover { background: var(--surface2); color: var(--text-2); }
+.iBtn svg { width: 13px; height: 13px; }
+
+.msgs { flex: 1; overflow-y: auto; padding: 28px 0; display: flex; flex-direction: column; gap: 0; }
+
+.msg-wrap { display: flex; gap: 14px; padding: 6px 36px; max-width: 860px; width: 100%; align-self: center; }
+.msg-wrap.user { flex-direction: row-reverse; }
+.msg-ava { width: 27px; height: 27px; border-radius: 50%; flex-shrink: 0; margin-top: 2px; display: flex; align-items: center; justify-content: center; font-size: 12px; }
+.msg-ava.ai { background: linear-gradient(135deg, rgba(124,106,247,0.25), rgba(167,139,250,0.15)); border: 1px solid rgba(124,106,247,0.3); color: var(--accent); }
+.msg-ava.hu { background: var(--surface3); border: 1px solid var(--border2); color: var(--text-2); font-weight: 600; }
+.msg-body { flex: 1; min-width: 0; }
+.msg-meta { font-size: 11px; color: var(--text-3); margin-bottom: 5px; }
+.msg-wrap.user .msg-meta { text-align: right; }
+
+/* Attachment chips — clickable */
+.att-row { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; }
+.msg-wrap.user .att-row { justify-content: flex-end; }
+.att { display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px; border-radius: 20px; font-size: 11.5px; font-weight: 500; cursor: pointer; transition: all 0.15s; user-select: none; }
+.att:hover { filter: brightness(1.2); transform: translateY(-1px); }
+.att:active { transform: translateY(0); }
+.att.img { background: rgba(74,222,128,0.08); border: 1px solid rgba(74,222,128,0.25); color: var(--green); }
+.att.pdf { background: rgba(251,191,36,0.08); border: 1px solid rgba(251,191,36,0.25); color: var(--yellow); }
+.att.aud { background: rgba(96,165,250,0.08); border: 1px solid rgba(96,165,250,0.25); color: var(--blue); }
+
+.bubble { padding: 10px 14px; border-radius: 12px; line-height: 1.65; font-size: 13.5px; background: var(--surface2); border: 1px solid var(--border); }
+.msg-wrap.user .bubble { background: rgba(124,106,247,0.13); border-color: rgba(124,106,247,0.28); }
+.bubble code { font-family: 'JetBrains Mono', monospace; font-size: 12px; background: rgba(255,255,255,0.06); padding: 1px 5px; border-radius: 4px; }
+.bubble pre { font-family: 'JetBrains Mono', monospace; font-size: 12px; line-height: 1.6; background: var(--bg); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 10px 13px; margin-top: 8px; overflow-x: auto; }
+.pre-lang { font-size: 10px; color: var(--text-3); font-family: monospace; margin-bottom: 4px; }
+
+.tool-row { display: flex; align-items: center; gap: 8px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 6px 10px; margin: 3px 0; font-size: 12px; font-family: monospace; }
+.tool-name { color: #a78bfa; font-weight: 600; }
+.tool-args { color: var(--text-3); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-ok { color: var(--green); font-size: 11px; white-space: nowrap; margin-left: auto; }
+
+/* Chat Input */
+.input-zone { padding: 10px 36px 16px; flex-shrink: 0; max-width: 860px; width: 100%; align-self: center; }
+.input-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; transition: border-color 0.15s; overflow: visible; }
+.input-card:focus-within { border-color: rgba(124,106,247,0.45); }
+.input-tools { display: flex; align-items: center; gap: 4px; padding: 7px 9px 0; position: relative; }
+.tool-btn { display: flex; align-items: center; gap: 4px; padding: 4px 8px; border-radius: 5px; background: transparent; border: none; color: var(--text-3); font-size: 12px; cursor: pointer; font-family: inherit; transition: all 0.1s; }
+.tool-btn:hover { background: var(--surface2); color: var(--text-2); }
+.tool-btn svg { width: 12px; height: 12px; }
+.tool-sep { width: 1px; height: 13px; background: var(--border); margin: 0 2px; flex-shrink: 0; }
+
+/* Attach button + popover */
+.attach-wrap { position: relative; }
+.attach-btn {
+  display: flex; align-items: center; gap: 5px;
+  padding: 4px 9px; border-radius: 5px;
+  background: transparent; border: none;
+  color: var(--text-3); font-size: 12px; cursor: pointer;
+  font-family: inherit; transition: all 0.1s;
+}
+.attach-btn:hover { background: var(--surface2); color: var(--text-2); }
+.attach-btn svg { width: 13px; height: 13px; }
+
+.attach-popover {
+  position: absolute; bottom: calc(100% + 8px); left: 0;
+  background: var(--surface2); border: 1px solid var(--border2);
+  border-radius: var(--r); padding: 6px; width: 240px;
+  box-shadow: 0 8px 32px rgba(0,0,0,0.5);
+  opacity: 0; pointer-events: none; transform: translateY(6px);
+  transition: all 0.15s ease; z-index: 50;
+}
+.attach-popover.open { opacity: 1; pointer-events: all; transform: translateY(0); }
+
+.ap-label {
+  font-size: 10px; font-weight: 600; letter-spacing: 0.07em;
+  text-transform: uppercase; color: var(--text-3);
+  padding: 4px 8px 3px;
+}
+.ap-item {
+  display: flex; align-items: center; gap: 9px;
+  padding: 7px 9px; border-radius: 6px; cursor: pointer;
+  transition: background 0.1s; color: var(--text-2); font-size: 12.5px;
+}
+.ap-item:hover { background: var(--surface3); color: var(--text); }
+.ap-item .ap-icon {
+  width: 26px; height: 26px; border-radius: 6px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 13px; flex-shrink: 0;
+}
+.ap-item .ap-ext { font-size: 10.5px; color: var(--text-3); margin-left: auto; font-family: monospace; }
+.ap-sep { height: 1px; background: var(--border); margin: 4px 0; }
+.input-row { display: flex; align-items: flex-end; gap: 8px; padding: 5px 9px 8px; }
+textarea.ti { flex: 1; background: transparent; border: none; outline: none; color: var(--text); font-size: 13.5px; resize: none; font-family: inherit; line-height: 1.5; min-height: 22px; max-height: 140px; }
+textarea.ti::placeholder { color: var(--text-3); }
+.send { width: 29px; height: 29px; background: var(--accent); border: none; border-radius: 7px; cursor: pointer; display: flex; align-items: center; justify-content: center; flex-shrink: 0; transition: opacity 0.1s; }
+.send:hover { opacity: 0.85; }
+.send svg { width: 12px; height: 12px; }
+.input-hint { font-size: 11px; color: var(--text-3); text-align: right; padding: 0 10px 5px; }
+
+/* ═══ CODER VIEW ═══ */
+/* When idle: show centered job form */
+/* When running: show pipeline + agent log */
+
+.coder-state { flex: 1; display: none; flex-direction: column; overflow: hidden; }
+.coder-state.active { display: flex; }
+
+/* Idle state */
+.coder-idle { flex: 1; overflow-y: auto; display: flex; align-items: flex-start; justify-content: center; padding: 40px 32px; }
+.job-form { width: 100%; max-width: 640px; }
+.job-form-title { font-size: 18px; font-weight: 700; margin-bottom: 4px; }
+.job-form-sub { font-size: 13px; color: var(--text-3); margin-bottom: 24px; }
+
+/* GitHub connect banner */
+.gh-banner { display: flex; align-items: center; gap: 10px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); padding: 12px 14px; margin-bottom: 18px; }
+.gh-icon { width: 32px; height: 32px; background: var(--surface2); border: 1px solid var(--border2); border-radius: 8px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.gh-icon svg { width: 17px; height: 17px; fill: var(--text-2); }
+.gh-info { flex: 1; }
+.gh-info b { font-size: 13px; display: block; margin-bottom: 1px; }
+.gh-info span { font-size: 12px; color: var(--text-3); }
+.gh-connect { padding: 6px 14px; background: var(--surface2); border: 1px solid var(--border2); color: var(--text); border-radius: var(--r-sm); cursor: pointer; font-size: 12.5px; font-weight: 500; white-space: nowrap; transition: all 0.15s; font-family: inherit; }
+.gh-connect:hover { border-color: var(--border2); background: var(--surface3); }
+.gh-connect.linked { background: var(--green-soft); border-color: rgba(74,222,128,0.3); color: var(--green); cursor: default; }
+
+/* Form fields */
+.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
+.frow { margin-bottom: 10px; }
+.flabel { font-size: 11.5px; color: var(--text-2); margin-bottom: 4px; font-weight: 500; }
+.flabel span { color: var(--text-3); font-weight: 400; }
+.repo-select { width: 100%; background: var(--surface); border: 1px solid var(--border2); color: var(--text); padding: 8px 11px; border-radius: var(--r-sm); font-size: 13px; font-family: inherit; outline: none; transition: border-color 0.15s; appearance: none; cursor: pointer; }
+.repo-select:focus { border-color: rgba(124,106,247,0.5); }
+.finput { width: 100%; background: var(--surface); border: 1px solid var(--border2); color: var(--text); padding: 8px 11px; border-radius: var(--r-sm); font-size: 13px; font-family: inherit; outline: none; transition: border-color 0.15s; }
+.finput:focus { border-color: rgba(124,106,247,0.5); }
+.finput::placeholder { color: var(--text-3); }
+
+/* Big prompt textarea */
+.prompt-card { background: var(--surface); border: 1px solid var(--border2); border-radius: var(--r); overflow: hidden; margin-bottom: 10px; transition: border-color 0.15s; }
+.prompt-card:focus-within { border-color: rgba(124,106,247,0.45); }
+.prompt-ta { width: 100%; background: transparent; border: none; outline: none; color: var(--text); padding: 11px 13px 6px; font-size: 13.5px; font-family: inherit; resize: none; line-height: 1.6; min-height: 80px; max-height: 200px; }
+.prompt-ta::placeholder { color: var(--text-3); }
+.prompt-bottom { display: flex; align-items: center; gap: 4px; padding: 6px 9px 8px; border-top: 1px solid var(--border); }
+.p-att-btn { display: flex; align-items: center; gap: 4px; padding: 4px 8px; border-radius: 5px; background: transparent; border: none; color: var(--text-3); font-size: 12px; cursor: pointer; font-family: inherit; transition: all 0.1s; }
+.p-att-btn:hover { background: var(--surface2); color: var(--text-2); }
+
+.run-btn { width: 100%; padding: 10px; background: var(--accent); border: none; color: #fff; border-radius: var(--r-sm); cursor: pointer; font-size: 13.5px; font-weight: 600; font-family: inherit; display: flex; align-items: center; justify-content: center; gap: 8px; transition: opacity 0.15s; }
+.run-btn:hover { opacity: 0.88; }
+.run-btn svg { width: 14px; height: 14px; }
+
+/* Running state */
+.coder-running { flex: 1; display: flex; overflow: hidden; }
+
+.pipeline { width: 326px; min-width: 326px; border-right: 1px solid var(--border); display: flex; flex-direction: column; background: var(--surface); overflow: hidden; }
+.pipeline-head { padding: 12px 15px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.pipeline-head h3 { font-size: 13px; font-weight: 600; flex: 1; }
+.badge { font-size: 10.5px; font-weight: 600; padding: 2px 8px; border-radius: 20px; }
+.badge-run  { background: var(--accent-soft); color: var(--accent); border: 1px solid rgba(124,106,247,0.3); }
+.badge-done { background: var(--green-soft);  color: var(--green);  border: 1px solid rgba(74,222,128,0.3); }
+.back-btn { background: transparent; border: none; color: var(--text-3); cursor: pointer; font-size: 12px; display: flex; align-items: center; gap: 4px; font-family: inherit; transition: color 0.1s; padding: 4px; border-radius: 5px; }
+.back-btn:hover { color: var(--text-2); background: var(--surface2); }
+
+.pipeline-meta { padding: 9px 14px; background: var(--bg); border-bottom: 1px solid var(--border); font-size: 12px; color: var(--text-3); display: flex; flex-direction: column; gap: 3px; flex-shrink: 0; }
+.pipeline-meta b { color: var(--text-2); font-weight: 500; }
+.br-tag { display: inline-flex; align-items: center; gap: 3px; background: var(--accent-soft); color: var(--accent); border: 1px solid rgba(124,106,247,0.22); padding: 1px 7px; border-radius: 4px; font-family: monospace; font-size: 11px; }
+
+.steps { flex: 1; overflow-y: auto; padding: 8px; }
+.step { display: flex; gap: 7px; position: relative; }
+.step-track { display: flex; flex-direction: column; align-items: center; width: 22px; flex-shrink: 0; padding-top: 8px; }
+.step-ico { width: 19px; height: 19px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 9.5px; flex-shrink: 0; z-index: 1; }
+.step-ico.done { background: var(--green-soft);  color: var(--green);  border: 1px solid rgba(74,222,128,0.3); }
+.step-ico.spin { background: var(--accent-soft); color: var(--accent); border: 1px solid rgba(124,106,247,0.3); animation: gpulse 1.8s ease-in-out infinite; }
+.step-ico.wait { background: var(--surface3);    color: var(--text-3); border: 1px solid var(--border); font-size: 9px; }
+.step-line { width: 1px; flex: 1; margin-top: 3px; background: linear-gradient(to bottom, var(--border), transparent); min-height: 6px; }
+
+.step-card { flex: 1; background: var(--surface2); border: 1px solid var(--border); border-radius: var(--r-sm); margin-bottom: 5px; padding: 8px 10px; cursor: pointer; transition: border-color 0.1s; min-width: 0; }
+.step-card:hover { border-color: var(--border2); }
+.step-card.cur { border-color: rgba(124,106,247,0.3); }
+.step-hd { display: flex; align-items: center; gap: 5px; margin-bottom: 2px; }
+.step-n { font-size: 12.5px; font-weight: 500; flex: 1; }
+.step-t { font-size: 11px; color: var(--text-3); white-space: nowrap; }
+.step-sub { font-size: 12px; color: var(--text-3); line-height: 1.5; }
+.step-sub code { font-family: monospace; font-size: 11.5px; color: var(--text-2); }
+.diff-row { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 5px; }
+.dchip { font-size: 11px; font-family: monospace; padding: 2px 6px; border-radius: 4px; background: var(--bg); border: 1px solid var(--border); color: var(--text-3); display: flex; gap: 3px; }
+.dchip .a { color: var(--green); } .dchip .d { color: var(--red); }
+.log-toggle { background: none; border: none; color: var(--accent); font-size: 11px; cursor: pointer; padding: 0; margin-top: 4px; display: flex; align-items: center; gap: 3px; font-family: inherit; transition: opacity 0.1s; }
+.log-toggle:hover { opacity: 0.75; }
+.log-box { background: var(--bg); border: 1px solid var(--border); border-radius: 5px; padding: 7px 9px; margin-top: 4px; font-size: 11px; font-family: monospace; line-height: 1.65; max-height: 100px; overflow-y: auto; color: var(--text-3); }
+.log-box .l { display: block; }
+.log-box .l.ok { color: var(--green); } .log-box .l.info { color: var(--blue); } .log-box .l.warn { color: var(--yellow); }
+
+/* Agent log panel */
+.agent-log { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+.agent-log-head { padding: 12px 18px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); animation: gpulse 1.8s infinite; }
+.agent-log-head h3 { font-size: 13px; font-weight: 600; color: var(--text-2); }
+.agent-log-head .meta { margin-left: auto; font-size: 11.5px; color: var(--text-3); }
+.agent-msgs { flex: 1; overflow-y: auto; padding: 18px; display: flex; flex-direction: column; gap: 13px; }
+.amsg { display: flex; gap: 10px; }
+.amsg-ava { width: 25px; height: 25px; border-radius: 50%; flex-shrink: 0; background: var(--accent-soft); border: 1px solid rgba(124,106,247,0.28); display: flex; align-items: center; justify-content: center; font-size: 11px; color: var(--accent); margin-top: 1px; }
+.amsg-body { flex: 1; min-width: 0; }
+.amsg-meta { font-size: 11px; color: var(--text-3); margin-bottom: 4px; display: flex; align-items: center; gap: 6px; }
+.step-tag { background: var(--surface3); border: 1px solid var(--border); color: var(--text-3); font-size: 10px; padding: 1px 6px; border-radius: 4px; }
+.amsg-bub { background: var(--surface2); border: 1px solid var(--border); border-radius: 10px; padding: 9px 13px; font-size: 13px; line-height: 1.62; max-width: 580px; }
+.amsg-bub code { font-family: monospace; font-size: 12px; background: rgba(255,255,255,0.05); padding: 1px 5px; border-radius: 3px; }
+.amsg-bub.warn { border-color: rgba(251,191,36,0.28); background: var(--yellow-soft); }
+
+/* ═══ MODAL ═══ */
+.modal-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.75); backdrop-filter: blur(6px); z-index: 100; display: flex; align-items: center; justify-content: center; padding: 32px; opacity: 0; pointer-events: none; transition: opacity 0.15s ease; }
+.modal-overlay.open { opacity: 1; pointer-events: all; }
+.modal { background: var(--surface); border: 1px solid var(--border2); border-radius: 14px; max-width: 780px; width: 100%; max-height: 80vh; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 25px 60px rgba(0,0,0,0.6); transform: translateY(8px) scale(0.98); transition: transform 0.15s ease; }
+.modal-overlay.open .modal { transform: translateY(0) scale(1); }
+.modal-head { display: flex; align-items: center; gap: 10px; padding: 13px 16px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.modal-title { font-size: 13.5px; font-weight: 600; flex: 1; }
+.modal-close { background: transparent; border: none; color: var(--text-3); cursor: pointer; width: 26px; height: 26px; border-radius: 6px; display: flex; align-items: center; justify-content: center; transition: all 0.1s; font-size: 16px; line-height: 1; }
+.modal-close:hover { background: var(--surface2); color: var(--text); }
+.modal-body { flex: 1; overflow: auto; padding: 0; }
+
+/* Image modal */
+.modal-img-wrap { display: flex; align-items: center; justify-content: center; padding: 20px; min-height: 200px; background: var(--bg); }
+.modal-img-placeholder { width: 100%; height: 320px; background: linear-gradient(135deg, var(--surface2), var(--surface3)); border-radius: var(--r); display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 8px; color: var(--text-3); font-size: 13px; }
+.modal-img-placeholder svg { width: 40px; height: 40px; opacity: 0.3; }
+
+/* PDF modal */
+.modal-pdf { padding: 20px; }
+.modal-pdf h4 { font-size: 13px; font-weight: 600; margin-bottom: 10px; color: var(--text-2); }
+.modal-pdf p { font-size: 13px; line-height: 1.7; color: var(--text-2); margin-bottom: 8px; }
+.modal-pdf .pdf-pages { font-size: 11.5px; color: var(--text-3); margin-bottom: 14px; }
+.pdf-page-nav { display: flex; align-items: center; gap: 8px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+.pdf-nav-btn { background: var(--surface2); border: 1px solid var(--border); color: var(--text-2); padding: 5px 12px; border-radius: 6px; cursor: pointer; font-size: 12px; font-family: inherit; transition: all 0.1s; }
+.pdf-nav-btn:hover { border-color: var(--border2); }
+.pdf-page-info { font-size: 12px; color: var(--text-3); }
+
+/* Audio modal */
+.modal-audio { padding: 24px 20px; }
+.audio-info { font-size: 13px; color: var(--text-2); margin-bottom: 16px; }
+.waveform { height: 56px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--r-sm); margin-bottom: 14px; display: flex; align-items: center; justify-content: center; gap: 2px; padding: 0 12px; overflow: hidden; }
+.wbar { background: var(--accent); border-radius: 2px; width: 3px; flex-shrink: 0; opacity: 0.6; }
+.audio-controls { display: flex; align-items: center; gap: 10px; }
+.play-btn { width: 34px; height: 34px; background: var(--accent); border: none; border-radius: 50%; cursor: pointer; display: flex; align-items: center; justify-content: center; color: white; transition: opacity 0.1s; }
+.play-btn:hover { opacity: 0.85; }
+.audio-time { font-size: 12.5px; color: var(--text-3); font-family: monospace; }
+.audio-progress { flex: 1; height: 3px; background: var(--border2); border-radius: 2px; }
+.audio-progress-fill { width: 35%; height: 100%; background: var(--accent); border-radius: 2px; }
+.modal-transcription { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+.modal-transcription h5 { font-size: 11.5px; font-weight: 600; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 7px; }
+.modal-transcription p { font-size: 13px; line-height: 1.65; color: var(--text-2); }
+
+/* Scrollbars */
+::-webkit-scrollbar { width: 4px; height: 4px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--border2); border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: var(--text-3); }
+</style>
+</head>
+<body>
+<div class="app">
+
+<!-- ════ SIDEBAR ════ -->
+<aside class="sidebar">
+  <div class="sidebar-top">
+    <div class="brand">
+      <div class="brand-icon">B</div>
+      <div class="brand-name">blazer<em>coder</em></div>
+    </div>
+    <div class="mode-tabs">
+      <button class="mode-tab active" id="tab-chat" onclick="show('chat')">
+        <svg viewBox="0 0 16 16" fill="currentColor"><path d="M2.678 11.894a1 1 0 0 1 .287.801 10.97 10.97 0 0 1-.398 2c1.395-.323 2.247-.697 2.634-.893a1 1 0 0 1 .71-.074A8.06 8.06 0 0 0 8 14c3.996 0 7-2.807 7-6 0-3.192-3.004-6-7-6S1 4.808 1 8c0 1.468.617 2.83 1.678 3.894z"/></svg>
+        Chat
+      </button>
+      <button class="mode-tab" id="tab-coder" onclick="show('coder')">
+        <svg viewBox="0 0 16 16" fill="currentColor"><path d="M5.854 4.854a.5.5 0 1 0-.708-.708l-3.5 3.5a.5.5 0 0 0 0 .708l3.5 3.5a.5.5 0 0 0 .708-.708L2.707 8l3.147-3.146zm4.292 0a.5.5 0 0 1 .708-.708l3.5 3.5a.5.5 0 0 1 0 .708l-3.5 3.5a.5.5 0 0 1-.708-.708L13.293 8l-3.147-3.146z"/></svg>
+        Coder
+      </button>
+    </div>
+  </div>
+
+  <!-- Chat sidebar content -->
+  <div id="sb-chat" style="display:flex;flex-direction:column;flex:1;overflow:hidden;padding:0 6px">
+    <div style="padding:0 6px 6px">
+      <div class="search-bar">
+        <svg viewBox="0 0 16 16" fill="currentColor"><path d="M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001q.044.06.098.115l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85a1 1 0 0 0-.115-.099zM12 6.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0"/></svg>
+        <input type="text" placeholder="Search chats…">
+      </div>
+      <button class="new-btn" style="width:100%">
+        <svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 4a.5.5 0 0 1 .5.5v3h3a.5.5 0 0 1 0 1h-3v3a.5.5 0 0 1-1 0v-3h-3a.5.5 0 0 1 0-1h3v-3A.5.5 0 0 1 8 4z"/></svg>
+        New chat
+      </button>
+    </div>
+    <div class="sess-list">
+      <div class="sess-label">Recent</div>
+      <div class="sess active">
+        <span class="sess-dot"></span>
+        <span class="sess-title">Explain authentication flow</span>
+        <span class="sess-time">2m</span>
+      </div>
+      <div class="sess">
+        <span class="sess-dot"></span>
+        <span class="sess-title">Debug CORS issue in axum</span>
+        <span class="sess-time">1h</span>
+      </div>
+      <div class="sess">
+        <span class="sess-dot"></span>
+        <span class="sess-title">Review architecture notes</span>
+        <span class="sess-time">1d</span>
+      </div>
+      <div class="sess">
+        <span class="sess-dot"></span>
+        <span class="sess-title">PDF parsing approach</span>
+        <span class="sess-time">3d</span>
+      </div>
+      <div class="sess">
+        <span class="sess-dot"></span>
+        <span class="sess-title">llama.cpp context window limits</span>
+        <span class="sess-time">4d</span>
+      </div>
+      <div class="sess">
+        <span class="sess-dot"></span>
+        <span class="sess-title">Svelte vs React performance</span>
+        <span class="sess-time">5d</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Coder sidebar content -->
+  <div id="sb-coder" style="display:none;flex-direction:column;flex:1;overflow:hidden;padding:0 6px">
+    <div style="padding:0 6px 6px">
+      <button class="new-btn" style="width:100%" onclick="coderState('idle')">
+        <svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 4a.5.5 0 0 1 .5.5v3h3a.5.5 0 0 1 0 1h-3v3a.5.5 0 0 1-1 0v-3h-3a.5.5 0 0 1 0-1h3v-3A.5.5 0 0 1 8 4z"/></svg>
+        New job
+      </button>
+    </div>
+    <div class="sess-list">
+      <div class="sess-label">Jobs</div>
+
+      <div class="coder-job active" onclick="coderState('running')">
+        <div class="cj-top">
+          <span class="cj-status run"></span>
+          <span class="cj-repo">chat-server</span>
+          <span class="cj-time">3m</span>
+        </div>
+        <div class="cj-task">Add rate limiting middleware</div>
+        <div class="cj-branch">⎇ main-coder</div>
+      </div>
+
+      <div class="coder-job" onclick="coderState('running')">
+        <div class="cj-top">
+          <span class="cj-status done"></span>
+          <span class="cj-repo">chat-server</span>
+          <span class="cj-time">3h</span>
+        </div>
+        <div class="cj-task">Add OAuth2 to auth module</div>
+        <div class="cj-branch">⎇ main-coder</div>
+      </div>
+
+      <div class="coder-job">
+        <div class="cj-top">
+          <span class="cj-status done"></span>
+          <span class="cj-repo">blazer-core</span>
+          <span class="cj-time">1d</span>
+        </div>
+        <div class="cj-task">Migrate sessions to SQLite</div>
+        <div class="cj-branch">⎇ feat/sqlite-coder</div>
+      </div>
+
+      <div class="coder-job">
+        <div class="cj-top">
+          <span class="cj-status fail"></span>
+          <span class="cj-repo">blazer-core</span>
+          <span class="cj-time">2d</span>
+        </div>
+        <div class="cj-task">Implement FIM endpoint</div>
+        <div class="cj-branch">⎇ dev-coder</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="sidebar-footer">
+    <div class="user-ava">J</div>
+    <div style="flex:1">
+      <div class="user-name">Javi</div>
+      <div class="user-sub">Local · Qwen3-31B</div>
+    </div>
+    <button class="gear-btn">
+      <svg viewBox="0 0 16 16" fill="currentColor"><path d="M9.405 1.05c-.413-1.4-2.397-1.4-2.81 0l-.1.34a1.464 1.464 0 0 1-2.105.872l-.31-.17c-1.283-.698-2.686.705-1.987 1.987l.169.311c.446.82.023 1.841-.872 2.105l-.34.1c-1.4.413-1.4 2.397 0 2.81l.34.1a1.464 1.464 0 0 1 .872 2.105l-.17.31c-.698 1.283.705 2.686 1.987 1.987l.311-.169a1.464 1.464 0 0 1 2.105.872l.1.34c.413 1.4 2.397 1.4 2.81 0l.1-.34a1.464 1.464 0 0 1 2.105-.872l.31.17c1.283.698 2.686-.705 1.987-1.987l-.169-.311a1.464 1.464 0 0 1 .872-2.105l.34-.1c1.4-.413 1.4-2.397 0-2.81l-.34-.1a1.464 1.464 0 0 1-.872-2.105l.17-.31c.698-1.283-.705-2.686-1.987-1.987l-.311.169a1.464 1.464 0 0 1-2.105-.872l-.1-.34zM8 10.93a2.929 2.929 0 1 1 0-5.858 2.929 2.929 0 0 1 0 5.858z"/></svg>
+    </button>
+  </div>
+</aside>
+
+<!-- ════ MAIN ════ -->
+<main class="main">
+
+  <!-- ── CHAT VIEW ── -->
+  <div class="view active" id="v-chat">
+    <div class="chat-bar">
+      <div class="model-pill">
+        <span class="model-dot"></span>
+        Qwen3-31B · local
+        <span class="arr">▾</span>
+      </div>
+      <div class="bar-right">
+        <button class="iBtn"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001q.044.06.098.115l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85a1 1 0 0 0-.115-.099zM12 6.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0"/></svg></button>
+      </div>
+    </div>
+
+    <div class="msgs">
+      <div class="msg-wrap user">
+        <div class="msg-ava hu">J</div>
+        <div class="msg-body">
+          <div class="msg-meta">You · 14:32</div>
+          <div class="att-row">
+            <span class="att img" onclick="openModal('img')">🖼 screenshot.png</span>
+            <span class="att pdf" onclick="openModal('pdf')">📄 architecture.pdf</span>
+            <span class="att" style="background:rgba(124,106,247,0.08);border:1px solid rgba(124,106,247,0.25);color:#a78bfa">💻 auth.rs</span>
+          </div>
+          <div class="bubble">Can you analyze this architecture diagram and cross-check it with the PDF? I want to know if the auth flow makes sense. Also look at <code>auth.rs</code> — I think the issue might be there.</div>
+        </div>
+      </div>
+
+      <div class="msg-wrap">
+        <div class="msg-ava ai">⚡</div>
+        <div class="msg-body">
+          <div class="msg-meta">Blazer · 14:32</div>
+          <div class="tool-row"><span class="tool-name">ImageAnalysis</span><span class="tool-args">screenshot.png → extracting diagram structure</span><span class="tool-ok">✓ done</span></div>
+          <div class="tool-row"><span class="tool-name">ReadFile</span><span class="tool-args">architecture.pdf → 14 pages → text extracted</span><span class="tool-ok">✓ done</span></div>
+          <div class="bubble">I analyzed both files. The diagram shows a JWT-based auth flow with a refresh token strategy, which aligns with the PDF's section 3.2.<br><br>However, there's a discrepancy: the diagram routes token refresh through <code>/api/auth/refresh</code>, but the PDF specifies <code>/api/v2/token</code>. This could cause a 404 in production.<br><br>The PDF also mentions a Redis session store for revoked tokens — is that intentional to leave out of the diagram?</div>
+        </div>
+      </div>
+
+      <div class="msg-wrap user">
+        <div class="msg-ava hu">J</div>
+        <div class="msg-body">
+          <div class="msg-meta">You · 14:35</div>
+          <div class="att-row">
+            <span class="att aud" onclick="openModal('aud')">🎤 voice-note.wav · 0:12</span>
+          </div>
+          <div class="bubble">
+            <em style="color:var(--text-3);font-size:12px;display:block;margin-bottom:4px">Voice transcription</em>
+            Yeah the Redis thing is intentional, next sprint. Just focus on the endpoint mismatch — where exactly do I fix it?
+          </div>
+        </div>
+      </div>
+
+      <div class="msg-wrap">
+        <div class="msg-ava ai">⚡</div>
+        <div class="msg-body">
+          <div class="msg-meta">Blazer · 14:35</div>
+          <div class="bubble">
+            The fix is in two places:
+            <div class="pre-lang">src/routes/auth.rs</div>
+            <pre>- Router::new().route("/api/auth/refresh", post(refresh_token))
++ Router::new().route("/api/v2/token",    post(refresh_token))</pre>
+            Then search for client-side hardcoded paths. Want me to grep the codebase for <code>/api/auth/refresh</code>?
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="input-zone">
+      <div class="input-card">
+        <div class="input-tools">
+          <!-- Attach button with popover -->
+          <div class="attach-wrap">
+            <button class="attach-btn" onclick="toggleAttach(event)">
+              <svg viewBox="0 0 16 16" fill="currentColor"><path d="M4.5 3a2.5 2.5 0 0 1 5 0v9a1.5 1.5 0 0 1-3 0V5a.5.5 0 0 1 1 0v7a.5.5 0 0 0 1 0V3a1.5 1.5 0 1 0-3 0v9a2.5 2.5 0 0 0 5 0V5a.5.5 0 0 1 1 0v7a3.5 3.5 0 1 1-7 0z"/></svg>
+              Attach
+              <svg viewBox="0 0 16 16" fill="currentColor" width="9" height="9" style="opacity:.5"><path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/></svg>
+            </button>
+
+            <div class="attach-popover" id="attach-pop">
+              <div class="ap-label">Media</div>
+              <div class="ap-item" onclick="addChip('img','🖼','photo.png','img');closeAttach()">
+                <span class="ap-icon" style="background:rgba(74,222,128,0.1);color:var(--green)">🖼</span>
+                Image / Video
+                <span class="ap-ext">png jpg mp4…</span>
+              </div>
+              <div class="ap-item" onclick="addChip('aud','🎤','voice.wav','aud');closeAttach()">
+                <span class="ap-icon" style="background:rgba(96,165,250,0.1);color:var(--blue)">🎤</span>
+                Audio
+                <span class="ap-ext">mp3 wav m4a…</span>
+              </div>
+
+              <div class="ap-sep"></div>
+              <div class="ap-label">Documents</div>
+              <div class="ap-item" onclick="addChip('pdf','📄','document.pdf','pdf');closeAttach()">
+                <span class="ap-icon" style="background:rgba(251,191,36,0.1);color:var(--yellow)">📄</span>
+                PDF
+                <span class="ap-ext">.pdf</span>
+              </div>
+              <div class="ap-item" onclick="addChip('doc','📝','report.docx','doc');closeAttach()">
+                <span class="ap-icon" style="background:rgba(96,165,250,0.1);color:#93c5fd">📝</span>
+                Word
+                <span class="ap-ext">.docx</span>
+              </div>
+              <div class="ap-item" onclick="addChip('xls','📊','data.xlsx','xls');closeAttach()">
+                <span class="ap-icon" style="background:rgba(74,222,128,0.1);color:var(--green)">📊</span>
+                Excel
+                <span class="ap-ext">.xlsx</span>
+              </div>
+              <div class="ap-item" onclick="addChip('ppt','📋','slides.pptx','ppt');closeAttach()">
+                <span class="ap-icon" style="background:rgba(248,113,113,0.1);color:var(--red)">📋</span>
+                PowerPoint
+                <span class="ap-ext">.pptx</span>
+              </div>
+
+              <div class="ap-sep"></div>
+              <div class="ap-label">Code & Text</div>
+              <div class="ap-item" onclick="addChip('code','💻','main.rs','code');closeAttach()">
+                <span class="ap-icon" style="background:rgba(124,106,247,0.1);color:var(--accent)">💻</span>
+                Any file
+                <span class="ap-ext">rs ts py…</span>
+              </div>
+              <div class="ap-item" onclick="addChip('md','📋','notes.md','md');closeAttach()">
+                <span class="ap-icon" style="background:rgba(255,255,255,0.05);color:var(--text-2)">Md</span>
+                Markdown
+                <span class="ap-ext">.md</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="tool-sep"></div>
+          <button class="tool-btn"><svg viewBox="0 0 16 16" fill="currentColor" width="12" height="12"><path d="M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001q.044.06.098.115l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85a1 1 0 0 0-.115-.099zM12 6.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0"/></svg> Search</button>
+        </div>
+
+        <!-- Pending attachments row (shown when files are queued) -->
+        <div id="pending-atts" style="padding:0 9px 6px;display:none;flex-wrap:wrap;gap:5px"></div>
+        <div class="input-row">
+          <textarea class="ti" placeholder="Ask anything…" rows="1"></textarea>
+          <button class="send"><svg viewBox="0 0 16 16" fill="white" width="12" height="12"><path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11"/></svg></button>
+        </div>
+        <div class="input-hint">Enter to send · Shift+Enter for new line</div>
+      </div>
+    </div>
+  </div><!-- /v-chat -->
+
+  <!-- ── CODER VIEW ── -->
+  <div class="view" id="v-coder">
+
+    <!-- IDLE: new job form -->
+    <div class="coder-state active" id="cs-idle">
+      <div class="coder-idle">
+        <div class="job-form">
+          <div class="job-form-title">New agent job</div>
+          <div class="job-form-sub">The agent will clone, edit, and open a PR autonomously on a parallel branch.</div>
+
+          <!-- GitHub link -->
+          <div class="gh-banner">
+            <div class="gh-icon">
+              <svg viewBox="0 0 16 16"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.012 8.012 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
+            </div>
+            <div class="gh-info">
+              <b>GitHub account</b>
+              <span>Link your account to browse repos and push on your behalf</span>
+            </div>
+            <button class="gh-connect linked">✓ Linked as @javiju555</button>
+          </div>
+
+          <!-- Repo + branch -->
+          <div class="form-grid">
+            <div class="frow" style="margin:0">
+              <div class="flabel">Repository</div>
+              <select class="repo-select">
+                <option>javiju555/chat-server</option>
+                <option>javiju555/blazer-core</option>
+                <option>javiju555/GoofyMixer</option>
+                <option>javiju555/esp32-firmware</option>
+              </select>
+            </div>
+            <div class="frow" style="margin:0">
+              <div class="flabel">Base branch <span>(agent creates {branch}-coder)</span></div>
+              <input class="finput" type="text" value="main" placeholder="main">
+            </div>
+          </div>
+
+          <!-- Prompt -->
+          <div class="frow" style="margin-top:10px">
+            <div class="flabel">Describe what you want the agent to do</div>
+            <div class="prompt-card">
+              <textarea class="prompt-ta" placeholder="e.g. Add rate limiting middleware to all API routes. Use tower-governor. Limit: 100 req/min per IP. WebSocket routes should be excluded."></textarea>
+              <div class="prompt-bottom">
+                <button class="p-att-btn">
+                  <svg viewBox="0 0 16 16" fill="currentColor" width="12" height="12"><path d="M4.5 3a2.5 2.5 0 0 1 5 0v9a1.5 1.5 0 0 1-3 0V5a.5.5 0 0 1 1 0v7a.5.5 0 0 0 1 0V3a1.5 1.5 0 1 0-3 0v9a2.5 2.5 0 0 0 5 0V5a.5.5 0 0 1 1 0v7a3.5 3.5 0 1 1-7 0z"/></svg>
+                  Attach context
+                </button>
+                <button class="p-att-btn">
+                  <svg viewBox="0 0 16 16" fill="currentColor" width="12" height="12"><path d="M14 14V4.5L9.5 0H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2M9.5 3A1.5 1.5 0 0 0 11 4.5h2V14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1h5.5z"/></svg>
+                  Add PDF spec
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <button class="run-btn" onclick="coderState('running')">
+            <svg viewBox="0 0 16 16" fill="currentColor"><path d="M11.596 8.697l-6.363 3.692c-.54.313-1.233-.066-1.233-.697V4.308c0-.63.692-1.01 1.233-.696l6.363 3.692a.802.802 0 0 1 0 1.393"/></svg>
+            Launch agent
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- RUNNING: pipeline + log -->
+    <div class="coder-state" id="cs-running">
+      <div class="coder-running">
+
+        <div class="pipeline">
+          <div class="pipeline-head">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" style="color:var(--accent)"><path d="M5.854 4.854a.5.5 0 1 0-.708-.708l-3.5 3.5a.5.5 0 0 0 0 .708l3.5 3.5a.5.5 0 0 0 .708-.708L2.707 8l3.147-3.146zm4.292 0a.5.5 0 0 1 .708-.708l3.5 3.5a.5.5 0 0 1 0 .708l-3.5 3.5a.5.5 0 0 1-.708-.708L13.293 8l-3.147-3.146z"/></svg>
+            <h3>blazer-remote</h3>
+            <span class="badge badge-run">● running</span>
+            <button class="back-btn" onclick="coderState('idle')" title="New job" style="margin-left:auto">
+              <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><path d="M8 4a.5.5 0 0 1 .5.5v3h3a.5.5 0 0 1 0 1h-3v3a.5.5 0 0 1-1 0v-3h-3a.5.5 0 0 1 0-1h3v-3A.5.5 0 0 1 8 4z"/></svg>
+            </button>
+          </div>
+          <div class="pipeline-meta">
+            <span>Repo: <b>javiju555/chat-server</b></span>
+            <span>Branch: <span class="br-tag">⎇ main-coder</span></span>
+            <span>Task: <b>Add rate limiting to all API routes</b></span>
+          </div>
+          <div class="steps">
+            <div class="step"><div class="step-track"><div class="step-ico done">✓</div><div class="step-line"></div></div>
+              <div class="step-card"><div class="step-hd"><span class="step-n">Clone repo</span><span class="step-t">1.2s</span></div><div class="step-sub">Cloned <code>main</code> → created <code>main-coder</code></div></div></div>
+            <div class="step"><div class="step-track"><div class="step-ico done">✓</div><div class="step-line"></div></div>
+              <div class="step-card">
+                <div class="step-hd"><span class="step-n">Analyze codebase</span><span class="step-t">8.4s</span></div>
+                <div class="step-sub">12 route files · middleware: Logger → CORS → Auth</div>
+                <button class="log-toggle" onclick="toggleLog('l2')">▾ show log</button>
+                <div class="log-box" id="l2" style="display:none"><span class="l info">[glob] 12 route files in src/routes/</span><span class="l info">[read] src/main.rs — middleware chain found</span><span class="l ok">[ok] no existing rate-limit dep in Cargo.toml</span><span class="l ok">[plan] tower-governor 0.4 → create middleware/rate_limit.rs</span></div>
+              </div></div>
+            <div class="step"><div class="step-track"><div class="step-ico spin">●</div><div class="step-line"></div></div>
+              <div class="step-card cur">
+                <div class="step-hd"><span class="step-n">Edit files</span><span class="step-t" style="color:var(--accent)">running…</span></div>
+                <div class="step-sub">Creating rate limit middleware, wiring into router</div>
+                <div class="diff-row"><span class="dchip">Cargo.toml <span class="a">+2</span></span><span class="dchip">middleware/rate_limit.rs <span class="a">+87</span></span><span class="dchip">src/main.rs <span class="a">+4</span><span class="d"> -1</span></span></div>
+                <button class="log-toggle" onclick="toggleLog('l3')">▾ live log</button>
+                <div class="log-box" id="l3" style="display:none"><span class="l ok">[write] Cargo.toml +tower-governor="0.4"</span><span class="l ok">[write] src/middleware/rate_limit.rs created</span><span class="l info">[edit] src/main.rs inserting .layer(RateLimit…)</span><span class="l warn">[warn] /api/ws is WebSocket — excluding from rate limit</span></div>
+              </div></div>
+            <div class="step"><div class="step-track"><div class="step-ico wait">4</div><div class="step-line"></div></div>
+              <div class="step-card"><div class="step-hd"><span class="step-n">Build & test</span><span class="step-t">—</span></div><div class="step-sub" style="color:var(--text-3)">Waiting…</div></div></div>
+            <div class="step"><div class="step-track"><div class="step-ico wait">5</div><div class="step-line"></div></div>
+              <div class="step-card"><div class="step-hd"><span class="step-n">Commit & push</span><span class="step-t">—</span></div><div class="step-sub" style="color:var(--text-3)">Waiting…</div></div></div>
+            <div class="step"><div class="step-track"><div class="step-ico wait">6</div></div>
+              <div class="step-card"><div class="step-hd"><span class="step-n">Open Pull Request</span><span class="step-t">—</span></div><div class="step-sub" style="color:var(--text-3)">Waiting…</div></div></div>
+          </div>
+        </div>
+
+        <div class="agent-log">
+          <div class="agent-log-head">
+            <div class="live-dot"></div>
+            <h3>Agent log</h3>
+            <span class="meta">main-coder · 3 min ago</span>
+          </div>
+          <div class="agent-msgs">
+            <div class="amsg"><div class="amsg-ava">⚡</div><div class="amsg-body"><div class="amsg-meta"><span class="step-tag">Step 1</span>14:01</div><div class="amsg-bub">Cloned the repository and created branch <code>main-coder</code>. Starting codebase analysis.</div></div></div>
+            <div class="amsg"><div class="amsg-ava">⚡</div><div class="amsg-body"><div class="amsg-meta"><span class="step-tag">Step 2</span>14:01</div><div class="amsg-bub">Middleware chain in <code>src/main.rs</code>: Logger → CORS → Auth. Rate limiting should go after Auth so authenticated requests can have different limits.<br><br>Adding <code>tower-governor</code> — no existing dep in Cargo.toml, integrates natively with the axum + tower stack.</div></div></div>
+            <div class="amsg"><div class="amsg-ava">⚡</div><div class="amsg-body"><div class="amsg-meta"><span class="step-tag">Step 3</span>14:04</div><div class="amsg-bub warn">⚠️ The <code>/api/ws</code> WebSocket route shares the same router as the REST endpoints. Rate limiting it per-IP would drop persistent connections when limits reset.<br><br>Excluding <code>/api/ws</code> from the layer — will document this in the PR so you can review the decision.</div></div></div>
+          </div>
+        </div>
+
+      </div>
+    </div>
+
+  </div><!-- /v-coder -->
+</main>
+</div>
+
+<!-- ════ MODALS ════ -->
+<div class="modal-overlay" id="modal" onclick="closeModal(event)">
+  <div class="modal" id="modal-box">
+    <div class="modal-head">
+      <span class="modal-title" id="modal-title">Attachment</span>
+      <button class="modal-close" onclick="closeModalBtn()">×</button>
+    </div>
+    <div class="modal-body" id="modal-body"></div>
+  </div>
+</div>
+
+<script>
+// ── Mode switching ──
+function show(mode) {
+  document.getElementById('v-chat').classList.toggle('active', mode === 'chat');
+  document.getElementById('v-coder').classList.toggle('active', mode === 'coder');
+  document.getElementById('tab-chat').classList.toggle('active', mode === 'chat');
+  document.getElementById('tab-coder').classList.toggle('active', mode === 'coder');
+  document.getElementById('sb-chat').style.display = mode === 'chat' ? 'flex' : 'none';
+  document.getElementById('sb-coder').style.display = mode === 'coder' ? 'flex' : 'none';
+}
+
+// ── Coder states ──
+function coderState(state) {
+  document.getElementById('cs-idle').classList.toggle('active', state === 'idle');
+  document.getElementById('cs-running').classList.toggle('active', state === 'running');
+}
+
+// ── Log toggle ──
+function toggleLog(id) {
+  const el = document.getElementById(id);
+  el.style.display = el.style.display === 'none' ? 'block' : 'none';
+}
+
+// ── Modals ──
+const MODAL_CONTENT = {
+  img: {
+    title: '🖼 screenshot.png',
+    html: `<div class="modal-img-wrap"><div class="modal-img-placeholder"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M6.002 5.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0"/><path d="M2.002 1a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V3a2 2 0 0 0-2-2zm12 1a1 1 0 0 1 1 1v6.5l-3.777-1.947a.5.5 0 0 0-.577.093l-3.71 3.71-2.66-1.772a.5.5 0 0 0-.63.062L1.002 12V3a1 1 0 0 1 1-1z"/></svg><span>screenshot.png · 1920×1080 · 284 KB</span></div></div>`
+  },
+  pdf: {
+    title: '📄 architecture.pdf · 14 pages',
+    html: `<div class="modal-pdf"><div class="pdf-pages">Page 1 of 14 · Extracted text</div><h4>System Architecture — Chat Server v2</h4><p>This document describes the architecture of the chat server backend, including the authentication module, session management, and the WebSocket gateway for real-time messaging.</p><p>Section 3.2 — Authentication Flow: All API requests must include a valid JWT token in the Authorization header. Token refresh is handled via <code style="font-family:monospace;background:rgba(255,255,255,0.06);padding:1px 5px;border-radius:3px">/api/v2/token</code> with a valid refresh token. Refresh tokens expire after 30 days.</p><p>Section 3.3 — Session Store: Revoked tokens are tracked in a Redis instance (default: localhost:6379). The TTL matches the original token expiry to avoid unbounded growth.</p><div class="pdf-page-nav"><button class="pdf-nav-btn">← Prev</button><span class="pdf-page-info">Page 1 / 14</span><button class="pdf-nav-btn">Next →</button></div></div>`
+  },
+  aud: {
+    title: '🎤 voice-note.wav · 0:12',
+    html: `<div class="modal-audio"><div class="audio-info">Recorded · 12 seconds · 22kHz mono</div><div class="waveform" id="wv"></div><div class="audio-controls"><button class="play-btn"><svg width="12" height="12" viewBox="0 0 16 16" fill="white"><path d="M11.596 8.697l-6.363 3.692c-.54.313-1.233-.066-1.233-.697V4.308c0-.63.692-1.01 1.233-.696l6.363 3.692a.802.802 0 0 1 0 1.393"/></svg></button><div class="audio-progress"><div class="audio-progress-fill"></div></div><span class="audio-time">0:04 / 0:12</span></div><div class="modal-transcription"><h5>Transcription</h5><p>Yeah the Redis thing is intentional, next sprint. Just focus on the endpoint mismatch — where exactly do I fix it?</p></div></div>`
+  }
+};
+
+function openModal(type) {
+  const c = MODAL_CONTENT[type];
+  document.getElementById('modal-title').textContent = c.title;
+  document.getElementById('modal-body').innerHTML = c.html;
+  document.getElementById('modal').classList.add('open');
+  // Generate waveform bars for audio
+  if (type === 'aud') {
+    const wv = document.getElementById('wv');
+    if (wv) {
+      const heights = [8,14,22,18,28,35,30,24,38,42,36,28,20,26,32,28,18,24,30,22,16,20,28,24,18,30,36,42,38,30,22,26,20,16,14,20,26,30,24,18,14,16,20,14,10,14,18,12,8,10];
+      wv.innerHTML = heights.map(h => `<div class="wbar" style="height:${h}px;opacity:${0.4+h/90}"></div>`).join('');
+    }
+  }
+}
+
+function closeModalBtn() {
+  document.getElementById('modal').classList.remove('open');
+}
+function closeModal(e) {
+  if (e.target === document.getElementById('modal')) closeModalBtn();
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModalBtn(); });
+
+// ── Attach popover ──
+function toggleAttach(e) {
+  e.stopPropagation();
+  const pop = document.getElementById('attach-pop');
+  pop.classList.toggle('open');
+}
+function closeAttach() {
+  document.getElementById('attach-pop').classList.remove('open');
+}
+document.addEventListener('click', () => closeAttach());
+
+// Chip colors per type
+const CHIP_STYLES = {
+  img:  'background:rgba(74,222,128,0.08);border:1px solid rgba(74,222,128,0.25);color:#4ade80',
+  aud:  'background:rgba(96,165,250,0.08);border:1px solid rgba(96,165,250,0.25);color:#60a5fa',
+  pdf:  'background:rgba(251,191,36,0.08);border:1px solid rgba(251,191,36,0.25);color:#fbbf24',
+  doc:  'background:rgba(96,165,250,0.08);border:1px solid rgba(96,165,250,0.25);color:#93c5fd',
+  xls:  'background:rgba(74,222,128,0.08);border:1px solid rgba(74,222,128,0.25);color:#4ade80',
+  ppt:  'background:rgba(248,113,113,0.08);border:1px solid rgba(248,113,113,0.25);color:#f87171',
+  code: 'background:rgba(124,106,247,0.08);border:1px solid rgba(124,106,247,0.25);color:#a78bfa',
+  md:   'background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.12);color:#9898ac',
+};
+function addChip(type, icon, name, cssType) {
+  const row = document.getElementById('pending-atts');
+  row.style.display = 'flex';
+  const chip = document.createElement('span');
+  chip.style.cssText = `display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:20px;font-size:11.5px;font-weight:500;cursor:pointer;${CHIP_STYLES[cssType]||CHIP_STYLES.code}`;
+  chip.innerHTML = `${icon} ${name} <span style="opacity:.5;font-size:10px;margin-left:2px" onclick="this.parentElement.remove()">×</span>`;
+  row.appendChild(chip);
+}
+
+// ── Auto-grow textarea ──
+document.querySelectorAll('textarea').forEach(ta => {
+  ta.addEventListener('input', function() {
+    this.style.height = 'auto';
+    this.style.height = Math.min(this.scrollHeight, 200) + 'px';
+  });
+});
+</script>
+</body>
+</html>

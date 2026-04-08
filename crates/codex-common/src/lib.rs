@@ -1,3 +1,4 @@
+pub mod llm;
 pub mod protocol;
 pub mod tools;
 pub mod types;

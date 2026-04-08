@@ -21,6 +21,12 @@ pub enum HostMessage {
 
     /// Configure agent settings
     Configure { config: AgentConfig },
+
+    /// Approve the agent's plan (Plan Mode)
+    ApprovePlan,
+
+    /// User responds to a question from the agent (AskUser tool)
+    UserInputResponse(String),
 }
 
 /// Messages sent from agent to host

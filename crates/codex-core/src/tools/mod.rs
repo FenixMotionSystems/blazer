@@ -15,11 +15,15 @@ pub use codex_common::protocol::{
 /// Tool implementations
 pub mod bash;
 pub mod file;
+pub mod parser;
 pub mod search;
+pub mod system_prompt;
 
 pub use bash::*;
 pub use file::*;
+pub use parser::*;
 pub use search::*;
+pub use system_prompt::*;
 
 // =============================================================================
 // Tool Executor — Routes tool calls to implementations
@@ -47,6 +51,9 @@ impl ToolExecutor {
             ToolType::ReadFile => file::read_file(&args).await,
             ToolType::WriteFile => file::write_file(&args).await,
             ToolType::EditFile => file::edit_file(&args).await,
+            ToolType::ListDir => file::list_dir(&args).await,
+            ToolType::MoveFile => file::move_file(&args).await,
+            ToolType::CopyFile => file::copy_file(&args).await,
 
             // Search (Grep and legacy Search both use ripgrep)
             ToolType::Grep | ToolType::Search => search::search(&args).await,
@@ -71,11 +78,11 @@ impl ToolExecutor {
             // Ask user — handled by agent orchestrator, not tool executor
             ToolType::AskUser => Err(anyhow::anyhow!("AskUser must be handled by the agent orchestrator")),
 
-            // Todo list — handled by agent orchestrator
-            ToolType::ManageTodoList => Err(anyhow::anyhow!("ManageTodoList must be handled by the agent orchestrator")),
-
-            // Plan Mode — handled by agent orchestrator
-            ToolType::PlanMode => Err(anyhow::anyhow!("PlanMode must be handled by the agent orchestrator")),
+            // Todo tools — handled by agent orchestrator (state lives in TodoList)
+            ToolType::TodoCreate | ToolType::TodoEdit | ToolType::TodoDelete |
+            ToolType::TodoComplete | ToolType::TodoReorder | ToolType::TodoRead => {
+                Err(anyhow::anyhow!("Todo tools must be handled by the agent orchestrator"))
+            }
 
             // Code intelligence
             ToolType::Lsp => Err(anyhow::anyhow!("LSP tool not yet implemented")),
