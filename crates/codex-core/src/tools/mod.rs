@@ -119,7 +119,7 @@ impl ToolExecutor {
                                     } else {
                                         serde_json::to_string_pretty(&serde_json::json!({
                                             "error": format!("unknown host capability topic '{}'", topic),
-                                            "available_topics": ["all", "workspace", "attachments", "artifacts", "memory", "multimodal", "backend", "policy"]
+                                            "available_topics": ["all", "summary", "workspace", "attachments", "artifacts", "tool_profiles", "memory", "multimodal", "backend", "policy"]
                                         }))?
                                     }
                                 }

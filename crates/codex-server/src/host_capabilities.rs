@@ -5,7 +5,10 @@ use serde_json::{json, Value};
 
 use crate::backend::BackendProviderHandle;
 use crate::config::Config;
-use crate::files::{artifacts_dir, attachments_dir, session_workspace_dir};
+use crate::files::{
+    artifacts_dir, attachments_dir, current_workspace_id, logs_dir, scratch_dir,
+    session_workspace_dir, workspace_memory_dir, workspace_root_dir,
+};
 
 fn memory_scope_label(scope: MemoryScope) -> &'static str {
     match scope {
@@ -44,16 +47,22 @@ pub fn build_host_capabilities_manifest(
     session_id: Option<&str>,
 ) -> Value {
     let cwd = std::env::current_dir().ok();
+    let workspace_id = current_workspace_id();
     let workspace = session_id.map(|sid| {
-        let worktrees_dir = PathBuf::from(&config.storage.worktrees_dir);
-        let root = session_workspace_dir(&worktrees_dir, sid);
+        let storage_root = PathBuf::from(&config.storage.worktrees_dir);
+        let root = session_workspace_dir(&storage_root, sid);
         json!({
+            "workspaceId": workspace_id,
             "sessionId": sid,
             "sessionBound": true,
+            "workspaceRoot": workspace_root_dir(&storage_root).display().to_string(),
             "root": root.display().to_string(),
-            "attachmentsDir": attachments_dir(&worktrees_dir, sid).display().to_string(),
-            "artifactsDir": artifacts_dir(&worktrees_dir, sid).display().to_string(),
-            "preferredGenerationDir": artifacts_dir(&worktrees_dir, sid).display().to_string(),
+            "attachmentsDir": attachments_dir(&storage_root, sid).display().to_string(),
+            "artifactsDir": artifacts_dir(&storage_root, sid).display().to_string(),
+            "scratchDir": scratch_dir(&storage_root, sid).display().to_string(),
+            "logsDir": logs_dir(&storage_root, sid).display().to_string(),
+            "memoryDir": workspace_memory_dir(&storage_root).display().to_string(),
+            "preferredGenerationDir": artifacts_dir(&storage_root, sid).display().to_string(),
             "projectRoot": cwd.as_ref().map(|path| path.display().to_string()),
         })
     });
@@ -73,6 +82,16 @@ pub fn build_host_capabilities_manifest(
 
     json!({
         "schema": "blazer.host_capabilities/v1",
+        "summary": {
+            "executionMode": "server",
+            "surface": surface.as_str(),
+            "workload": workload.as_str(),
+            "provider": backend.config.display_name(&backend.id),
+            "model": backend.config.model_name,
+            "workspaceId": workspace_id,
+            "hasSessionWorkspace": session_id.is_some(),
+            "callForDetails": "Call host_capabilities(topic) with one of: workspace, attachments, artifacts, memory, multimodal, backend, policy, tool_profiles"
+        },
         "runtime": {
             "executionMode": "server",
             "surface": surface.as_str(),
@@ -91,11 +110,16 @@ pub fn build_host_capabilities_manifest(
             "allowOutboundApi": config.backend.allow_outbound_api,
         },
         "workspace": workspace.unwrap_or_else(|| json!({
+            "workspaceId": workspace_id,
             "sessionId": Value::Null,
             "sessionBound": false,
+            "workspaceRoot": workspace_root_dir(&PathBuf::from(&config.storage.worktrees_dir)).display().to_string(),
             "root": Value::Null,
             "attachmentsDir": Value::Null,
             "artifactsDir": Value::Null,
+            "scratchDir": Value::Null,
+            "logsDir": Value::Null,
+            "memoryDir": workspace_memory_dir(&PathBuf::from(&config.storage.worktrees_dir)).display().to_string(),
             "preferredGenerationDir": Value::Null,
             "projectRoot": cwd.as_ref().map(|path| path.display().to_string()),
         })),
@@ -127,12 +151,32 @@ pub fn build_host_capabilities_manifest(
                 "When a message references uploaded attachments, the host injects attachment context automatically."
             ]
         },
+        "multimodal": {
+            "imageInput": backend.config.vision_supported,
+            "audioInput": false,
+            "videoInput": false,
+            "notes": [
+                "Image understanding depends on the active backend model supporting vision.",
+                "Audio and video ingestion are not wired yet; files can still be stored in attachments for later host-side processing."
+            ]
+        },
         "artifacts": {
             "generationSupported": true,
             "downloadSupported": true,
             "notes": [
                 "Generate outputs inside the session artifacts directory when creating files for the user.",
                 "This host does not provide a VM or microVM yet; treat the session workspace as the preferred scratch area, not as hard isolation."
+            ]
+        },
+        "tool_profiles": {
+            "summary": [
+                "docs_lab: document inspection and conversion workflows",
+                "python_lab: script-driven data/report generation",
+                "cad_lab: reserved for future STEP/STL/3MF/CAD tooling",
+            ],
+            "notes": [
+                "Profiles are conceptual server environments; they are not isolated containers yet.",
+                "Today the host offers per-session workspace folders plus normal file and shell tools."
             ]
         },
         "memory": {
