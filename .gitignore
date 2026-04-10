@@ -21,7 +21,7 @@ codex-client.toml
 !.env.example
 
 # Local reference repos
-claurst/
+# (Empty for now, claurst is now a submodule)
 
 # Logs
 *.log

@@ -91,6 +91,7 @@ struct McpActionResponse {
     enabled: bool,
     config_path: Option<String>,
     server: McpServerView,
+    message: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -436,6 +437,7 @@ async fn main() -> Result<()> {
         .route("/api/mcp/config", get(mcp_config_path_handler))
         .route("/api/mcp/config/upsert", post(mcp_config_upsert_handler))
         .route("/api/mcp/config/remove", post(mcp_config_remove_handler))
+        .route("/api/mcp/reload", post(mcp_reload_handler))
         .route("/api/mcp/connect/:name", post(mcp_connect_handler))
         .route("/api/mcp/disconnect/:name", post(mcp_disconnect_handler))
         .route("/api/mcp/restart/:name", post(mcp_restart_handler))
@@ -742,6 +744,22 @@ fn build_mcp_server_view(name: &str, manager: &codex_mcp::McpConnectionManager) 
     }
 }
 
+fn build_pending_mcp_server_view(name: &str, server_type: &str) -> McpServerView {
+    McpServerView {
+        name: name.to_string(),
+        status: "saved".to_string(),
+        display: format!("{} [{}] · guardado", name, server_type),
+        connected: false,
+        tool_count: 0,
+        resource_count: 0,
+        prompt_count: 0,
+        resources: vec![],
+        prompts: vec![],
+        last_error: None,
+        retry_in_secs: None,
+    }
+}
+
 async fn active_mcp_manager(
     state: &AppState,
 ) -> Option<Arc<codex_mcp::McpConnectionManager>> {
@@ -796,7 +814,7 @@ async fn mcp_overview_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
     names.sort();
     let servers = names
         .iter()
-        .map(|name| build_mcp_server_view(name, manager))
+        .map(|name| build_mcp_server_view(name, &manager))
         .collect::<Vec<_>>();
 
     (
@@ -907,14 +925,52 @@ async fn mcp_config_upsert_handler(
                 enabled: true,
                 config_path: Some(config_path),
                 server: build_mcp_server_view(name, &manager),
+                message: None,
             })),
         ),
         Ok(None) => (
             StatusCode::OK,
-            axum::Json(serde_json::json!({
-                "enabled": false,
-                "configPath": config_path,
-                "message": format!("MCP '{}' guardado, pero no quedó ningún manager activo", name)
+            axum::Json(serde_json::json!(McpActionResponse {
+                enabled: false,
+                config_path: Some(config_path),
+                server: build_pending_mcp_server_view(name, &server_type),
+                message: Some(format!(
+                    "MCP '{}' guardado, pero no quedó ningún manager activo",
+                    name
+                )),
+            })),
+        ),
+        Err(error) => (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        ),
+    }
+}
+
+async fn mcp_reload_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match reload_mcp_manager_from_disk(&state).await {
+        Ok(Some(manager)) => {
+            let mut names = manager.server_names();
+            names.sort();
+            let servers = names
+                .iter()
+                .map(|name| build_mcp_server_view(name, &manager))
+                .collect::<Vec<_>>();
+            (
+                StatusCode::OK,
+                axum::Json(serde_json::json!(McpOverviewResponse {
+                    enabled: true,
+                    config_path: mcp_config_path_string(),
+                    servers,
+                })),
+            )
+        }
+        Ok(None) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!(McpOverviewResponse {
+                enabled: false,
+                config_path: mcp_config_path_string(),
+                servers: vec![],
             })),
         ),
         Err(error) => (
@@ -1005,7 +1061,8 @@ async fn mcp_connect_handler(
             axum::Json(serde_json::json!(McpActionResponse {
                 enabled: true,
                 config_path: mcp_config_path_string(),
-                server: build_mcp_server_view(name, manager),
+                server: build_mcp_server_view(name, &manager),
+                message: None,
             })),
         ),
         Err(error) => (
@@ -1046,7 +1103,8 @@ async fn mcp_disconnect_handler(
         axum::Json(serde_json::json!(McpActionResponse {
             enabled: true,
             config_path: mcp_config_path_string(),
-            server: build_mcp_server_view(name, manager),
+            server: build_mcp_server_view(name, &manager),
+            message: None,
         })),
     )
 }
@@ -1076,7 +1134,8 @@ async fn mcp_restart_handler(
             axum::Json(serde_json::json!(McpActionResponse {
                 enabled: true,
                 config_path: mcp_config_path_string(),
-                server: build_mcp_server_view(name, manager),
+                server: build_mcp_server_view(name, &manager),
+                message: None,
             })),
         ),
         Err(error) => (

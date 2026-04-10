@@ -9,6 +9,7 @@ use crate::files::{
     artifacts_dir, attachments_dir, current_workspace_id, logs_dir, scratch_dir,
     session_workspace_dir, workspace_memory_dir, workspace_root_dir,
 };
+use crate::mcp_config;
 
 fn memory_scope_label(scope: MemoryScope) -> &'static str {
     match scope {
@@ -39,6 +40,25 @@ fn memory_title(content: &str, path: &std::path::Path) -> String {
         })
 }
 
+fn configured_mcp_servers() -> (Option<String>, Vec<String>) {
+    let config_path = mcp_config::McpConfig::default_path()
+        .ok()
+        .map(|path| path.display().to_string());
+
+    let mut servers = match mcp_config::McpConfig::load_default() {
+        Ok(Some(config)) => config.mcp_servers.keys().cloned().collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    servers.sort();
+
+    (config_path, servers)
+}
+
+fn mcp_autoconfig_doc_path(cwd: Option<&PathBuf>) -> Option<String> {
+    let path = cwd?.join("MCP_AUTOCONFIG.md");
+    path.exists().then(|| path.display().to_string())
+}
+
 pub fn build_host_capabilities_manifest(
     config: &Config,
     backend: &BackendProviderHandle,
@@ -48,6 +68,8 @@ pub fn build_host_capabilities_manifest(
 ) -> Value {
     let cwd = std::env::current_dir().ok();
     let workspace_id = current_workspace_id();
+    let (mcp_config_path, mcp_servers) = configured_mcp_servers();
+    let mcp_doc_path = mcp_autoconfig_doc_path(cwd.as_ref());
     let workspace = session_id.map(|sid| {
         let storage_root = PathBuf::from(&config.storage.worktrees_dir);
         let root = session_workspace_dir(&storage_root, sid);
@@ -90,7 +112,7 @@ pub fn build_host_capabilities_manifest(
             "model": backend.config.model_name,
             "workspaceId": workspace_id,
             "hasSessionWorkspace": session_id.is_some(),
-            "callForDetails": "Call host_capabilities(topic) with one of: workspace, attachments, artifacts, memory, multimodal, backend, policy, tool_profiles"
+            "callForDetails": "Call host_capabilities(topic) with one of: workspace, attachments, artifacts, memory, multimodal, backend, policy, tool_profiles, mcp"
         },
         "runtime": {
             "executionMode": "server",
@@ -179,6 +201,26 @@ pub fn build_host_capabilities_manifest(
                 "Today the host offers per-session workspace folders plus normal file and shell tools."
             ]
         },
+        "mcp": {
+            "supported": true,
+            "configPath": mcp_config_path,
+            "configuredServers": mcp_servers,
+            "documentationPath": mcp_doc_path,
+            "slashCommands": [
+                "/mcp",
+                "/mcp file",
+                "/mcp reload",
+                "/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]",
+                "/mcp add http <name> <url>",
+                "/mcp add sse <name> <url>",
+                "/mcp remove <name>"
+            ],
+            "notes": [
+                "Use slash commands from the TUI for normal MCP setup and lifecycle management.",
+                "If the user explicitly wants autonomous setup, edit ~/.blazer/mcp.json and then reload MCP from the TUI or server API.",
+                "Only server names should be assumed from ambient reminders; inspect resources/prompts/tools explicitly before relying on them."
+            ]
+        },
         "memory": {
             "indexOnly": true,
             "strategy": "Titles and paths are discoverable here; read the underlying file on demand instead of assuming its contents.",
@@ -215,9 +257,28 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
         .and_then(|value| value.get("model"))
         .and_then(|value| value.as_str())
         .unwrap_or("unspecified");
+    let mcp_servers = manifest
+        .get("mcp")
+        .and_then(|value| value.get("configuredServers"))
+        .and_then(|value| value.as_array())
+        .map(|servers| {
+            servers
+                .iter()
+                .filter_map(|server| server.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mcp_hint = if mcp_servers.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nConfigured MCP servers: {}. If you need MCP details or setup instructions, call host_capabilities(\"mcp\") before relying on them.",
+            mcp_servers.join(", ")
+        )
+    };
 
     format!(
-        "This run is server-managed. If you need exact host details, call host_capabilities(topic?: str).\nActive backend: {} / {}.\nPreferred generated-file area: {}.\nUploaded inputs for this session live under: {}.\nDo not assume VM-grade isolation unless host_capabilities explicitly says so.",
-        provider, model, artifacts_dir, attachments_dir
+        "This run is server-managed. If you need exact host details, call host_capabilities(topic?: str).\nActive backend: {} / {}.\nPreferred generated-file area: {}.\nUploaded inputs for this session live under: {}.\nDo not assume VM-grade isolation unless host_capabilities explicitly says so.{}",
+        provider, model, artifacts_dir, attachments_dir, mcp_hint
     )
 }
