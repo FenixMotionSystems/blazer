@@ -90,7 +90,9 @@ pub fn workspace_root_dir(base_dir: &Path) -> PathBuf {
 }
 
 pub fn session_workspace_dir(base_dir: &Path, session_id: &str) -> PathBuf {
-    workspace_root_dir(base_dir).join("sessions").join(session_id)
+    workspace_root_dir(base_dir)
+        .join("sessions")
+        .join(session_id)
 }
 
 pub fn attachments_dir(base_dir: &Path, session_id: &str) -> PathBuf {

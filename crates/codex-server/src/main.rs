@@ -760,9 +760,7 @@ fn build_pending_mcp_server_view(name: &str, server_type: &str) -> McpServerView
     }
 }
 
-async fn active_mcp_manager(
-    state: &AppState,
-) -> Option<Arc<codex_mcp::McpConnectionManager>> {
+async fn active_mcp_manager(state: &AppState) -> Option<Arc<codex_mcp::McpConnectionManager>> {
     state.mcp_manager.read().await.clone()
 }
 
@@ -858,9 +856,7 @@ async fn mcp_config_upsert_handler(
     if !matches!(server_type.as_str(), "stdio" | "http" | "sse") {
         return (
             StatusCode::BAD_REQUEST,
-            axum::Json(
-                serde_json::json!({ "error": "server_type must be stdio, http or sse" }),
-            ),
+            axum::Json(serde_json::json!({ "error": "server_type must be stdio, http or sse" })),
         );
     }
 
@@ -900,7 +896,7 @@ async fn mcp_config_upsert_handler(
         name.to_string(),
         codex_mcp::McpServerConfig {
             name: name.to_string(),
-            server_type,
+            server_type: server_type.clone(),
             url,
             command,
             args: request.args.unwrap_or_default(),

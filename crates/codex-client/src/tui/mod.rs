@@ -379,6 +379,7 @@ struct ServerMcpActionView {
     enabled: bool,
     config_path: Option<String>,
     server: ServerMcpServerView,
+    message: Option<String>,
 }
 
 #[derive(Clone, serde::Deserialize)]
@@ -1144,6 +1145,29 @@ impl App {
         serde_json::from_value::<ServerMcpActionView>(value).map_err(|e| e.to_string())
     }
 
+    async fn reload_server_mcp_overview(
+        server_url: &str,
+    ) -> std::result::Result<ServerMcpOverviewView, String> {
+        let base = Self::server_http_base_url(server_url);
+        let res = reqwest::Client::new()
+            .post(format!("{}/api/mcp/reload", base))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = res.status();
+        let value = res
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+            return Err(error.to_string());
+        }
+        if !status.is_success() {
+            return Err(format!("HTTP {}", status));
+        }
+        serde_json::from_value::<ServerMcpOverviewView>(value).map_err(|e| e.to_string())
+    }
+
     async fn fetch_server_mcp_resources(
         server_url: &str,
         server_name: Option<&str>,
@@ -1274,7 +1298,9 @@ impl App {
         serde_json::from_value::<ServerMcpRemoveView>(value).map_err(|e| e.to_string())
     }
 
-    fn parse_mcp_stdio_args(parts: &[&str]) -> std::result::Result<(Vec<String>, BTreeMap<String, String>), String> {
+    fn parse_mcp_stdio_args(
+        parts: &[&str],
+    ) -> std::result::Result<(Vec<String>, BTreeMap<String, String>), String> {
         let mut args = Vec::new();
         let mut env = BTreeMap::new();
         let mut idx = 0usize;
@@ -1329,7 +1355,7 @@ impl App {
         if !overview.enabled {
             return match overview.config_path {
                 Some(path) => format!(
-                    "Este server no tiene MCP configurado todavía.\nConfig MCP: {}\n\nUsa /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n   o /mcp add http <name> <url>",
+                    "Este server no tiene MCP configurado todavía.\nConfig MCP: {}\n\nUsa /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n   o /mcp add http <name> <url>\n   o /mcp add sse <name> <url>\nDespués puedes aplicar cambios con /mcp reload.",
                     path
                 ),
                 None => "Este server no tiene MCP configurado.".to_string(),
@@ -1371,14 +1397,14 @@ impl App {
             }
         }
         lines.push(
-            "\nUsa /mcp connect|disconnect|restart <server>, /mcp resources [server] o /mcp prompts [server]."
+            "\nUsa /mcp add|remove|reload|file, /mcp connect|disconnect|restart <server>, /mcp resources [server] o /mcp prompts [server]."
                 .to_string(),
         );
         lines.join("\n")
     }
 
     fn format_mcp_action(action: &str, response: ServerMcpActionView) -> String {
-        if !response.enabled {
+        if !response.enabled && response.message.is_none() {
             return "Este server no tiene MCP configurado.".to_string();
         }
         let server = response.server;
@@ -1394,7 +1420,29 @@ impl App {
         if let Some(path) = response.config_path {
             lines.push(format!("config: {}", path));
         }
+        if let Some(message) = response.message {
+            lines.push(message);
+        }
         lines.join("\n")
+    }
+
+    fn format_mcp_remove(response: ServerMcpRemoveView) -> String {
+        let state = if response.enabled {
+            "activo"
+        } else {
+            "sin manager activo"
+        };
+        if response.ok {
+            format!(
+                "MCP eliminado: {}\nconfig: {}\nestado MCP: {}",
+                response.removed, response.config_path, state
+            )
+        } else {
+            format!(
+                "No se pudo eliminar el MCP '{}'.\nconfig: {}",
+                response.removed, response.config_path
+            )
+        }
     }
 
     fn format_mcp_resources(response: ServerMcpResourcesView) -> String {
@@ -1480,6 +1528,95 @@ impl App {
                 Ok(overview) => Self::format_mcp_overview(overview),
                 Err(error) => format!("No se pudo leer MCP del server: {}", error),
             },
+            Some("help") => "Sintaxis MCP:\n\
+                /mcp\n\
+                /mcp file\n\
+                /mcp reload\n\
+                /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n\
+                /mcp add http <name> <url>\n\
+                /mcp add sse <name> <url>\n\
+                /mcp remove <name>\n\
+                /mcp connect <server>\n\
+                /mcp disconnect <server>\n\
+                /mcp restart <server>\n\
+                /mcp resources [server]\n\
+                /mcp prompts [server]"
+                .to_string(),
+            Some("file") | Some("config") => match Self::fetch_server_mcp_config_path(&server_url).await
+            {
+                Ok(view) => format!(
+                    "Config MCP del server: {}\n\nSintaxis rápida:\n/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n/mcp add http <name> <url>\n/mcp add sse <name> <url>\n/mcp remove <name>\n/mcp reload",
+                    view.config_path
+                ),
+                Err(error) => format!("No se pudo resolver la ruta de config MCP: {}", error),
+            },
+            Some("reload") => match Self::reload_server_mcp_overview(&server_url).await {
+                Ok(overview) => Self::format_mcp_overview(overview),
+                Err(error) => format!("No se pudo recargar la config MCP: {}", error),
+            },
+            Some("add") => match parts.get(2).copied() {
+                Some("stdio") => match (parts.get(3).copied(), parts.get(4).copied()) {
+                    (Some(name), Some(command))
+                        if !name.trim().is_empty() && !command.trim().is_empty() =>
+                    {
+                        match Self::parse_mcp_stdio_args(&parts[5..]) {
+                            Ok((args, env)) => {
+                                let payload = serde_json::json!({
+                                    "name": name.trim(),
+                                    "serverType": "stdio",
+                                    "command": command.trim(),
+                                    "args": args,
+                                    "env": env,
+                                    "url": serde_json::Value::Null,
+                                });
+                                match Self::upsert_server_mcp_config(&server_url, payload).await {
+                                    Ok(response) => Self::format_mcp_action("guardado", response),
+                                    Err(error) => {
+                                        format!("No se pudo guardar el MCP '{}': {}", name, error)
+                                    }
+                                }
+                            }
+                            Err(error) => error,
+                        }
+                    }
+                    _ => "Usa /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]"
+                        .to_string(),
+                },
+                Some("http") | Some("sse") => {
+                    let server_type = parts.get(2).copied().unwrap_or("http");
+                    match (parts.get(3).copied(), parts.get(4).copied()) {
+                        (Some(name), Some(url))
+                            if !name.trim().is_empty() && !url.trim().is_empty() =>
+                        {
+                            let payload = serde_json::json!({
+                                "name": name.trim(),
+                                "serverType": server_type,
+                                "command": serde_json::Value::Null,
+                                "args": Vec::<String>::new(),
+                                "env": BTreeMap::<String, String>::new(),
+                                "url": url.trim(),
+                            });
+                            match Self::upsert_server_mcp_config(&server_url, payload).await {
+                                Ok(response) => Self::format_mcp_action("guardado", response),
+                                Err(error) => {
+                                    format!("No se pudo guardar el MCP '{}': {}", name, error)
+                                }
+                            }
+                        }
+                        _ => format!("Usa /mcp add {} <name> <url>", server_type),
+                    }
+                }
+                _ => "Usa /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...], /mcp add http <name> <url> o /mcp add sse <name> <url>".to_string(),
+            },
+            Some("remove") => match parts.get(2).copied() {
+                Some(name) if !name.trim().is_empty() => {
+                    match Self::remove_server_mcp_config(&server_url, name).await {
+                        Ok(response) => Self::format_mcp_remove(response),
+                        Err(error) => format!("No se pudo eliminar el MCP '{}': {}", name, error),
+                    }
+                }
+                _ => "Usa /mcp remove <name>".to_string(),
+            },
             Some("connect") => match parts.get(2).copied() {
                 Some(server_name) if !server_name.trim().is_empty() => {
                     match Self::post_server_mcp_action(&server_url, "connect", server_name).await {
@@ -1526,7 +1663,7 @@ impl App {
                 }
             }
             Some(other) => format!(
-                "Subcomando MCP '{}' inválido. Opciones: /mcp, /mcp connect <server>, /mcp disconnect <server>, /mcp restart <server>, /mcp resources [server], /mcp prompts [server]",
+                "Subcomando MCP '{}' inválido. Opciones: /mcp, /mcp file, /mcp reload, /mcp add ..., /mcp remove <name>, /mcp connect <server>, /mcp disconnect <server>, /mcp restart <server>, /mcp resources [server], /mcp prompts [server]",
                 other
             ),
         }
@@ -3876,7 +4013,7 @@ impl App {
                          /new /n        — Crear una sesión nueva\n\
                          /sessions /ls  — Listar sesiones guardadas\n\
                          /compact /cmp  — Compactar historial y saltar de sesión\n\
-                         /mcp ...       — Ver / conectar / reiniciar MCP del server\n\
+                         /mcp ...       — Ver, configurar y recargar MCP del server\n\
                          /mode <modo>   — Cambiar modo (actual: {})\n\
                          /model <id>    — Cambiar modelo LLM en caliente\n\
                          /provider ...  — Configurar provider directo\n\

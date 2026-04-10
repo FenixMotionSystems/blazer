@@ -206,7 +206,7 @@ impl ToolType {
                 "Execute a tool provided by an active Model Context Protocol (MCP) server"
             }
             Self::HostCapabilities => {
-                "Inspect host/runtime capabilities such as workspace layout, attachments, artifacts, memory, and multimodal support"
+                "Inspect host/runtime capabilities such as workspace layout, attachments, artifacts, memory, multimodal support, and MCP setup"
             }
         }
     }
@@ -681,7 +681,7 @@ impl ToolType {
                 "properties": {
                     "topic": {
                         "type": "string",
-                        "description": "Optional section to inspect: all, workspace, attachments, artifacts, memory, multimodal, backend, policy",
+                        "description": "Optional section to inspect: all, workspace, attachments, artifacts, memory, multimodal, backend, policy, mcp",
                         "default": "all"
                     }
                 },
