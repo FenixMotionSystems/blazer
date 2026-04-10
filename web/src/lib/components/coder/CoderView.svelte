@@ -1,5 +1,7 @@
 <script lang="ts">
   import { app } from '$lib/stores/app.svelte';
+  import { conn, isServerMode as isServerConnectionMode } from '$lib/stores/connection.svelte';
+  import ModelSelector from '$lib/components/ModelSelector.svelte';
   import JobForm    from './JobForm.svelte';
   import Pipeline   from './Pipeline.svelte';
   import AgentLog   from './AgentLog.svelte';
@@ -7,6 +9,15 @@
   const activeJob = $derived(
     app.coderJobs.find(j => j.id === app.activeJobId) ?? null
   );
+
+  const coderHint = $derived.by(() => {
+    if (isServerConnectionMode(conn.config)) {
+      return conn.backend?.activeProviderLabel
+        ? `Server routing via ${conn.backend.activeProviderLabel}`
+        : 'Server-managed autonomous coding';
+    }
+    return 'Direct provider mode';
+  });
 </script>
 
 <div class="coder-view">
@@ -15,6 +26,15 @@
 
   <!-- Top accent line — thin laser-scan gradient -->
   <div class="accent-line" aria-hidden="true"></div>
+
+  <div class="coder-topbar">
+    <div class="coder-copy">
+      <div class="coder-kicker">blazer-remote</div>
+      <div class="coder-title">Autonomous coding lane</div>
+      <div class="coder-subtitle">{coderHint}</div>
+    </div>
+    <ModelSelector tone="coder" />
+  </div>
 
   {#if app.coderState === 'idle' || !activeJob}
     <div class="idle-wrap">
@@ -34,6 +54,41 @@
   height: 100%; overflow: hidden;
   background: var(--bg);
   position: relative;
+}
+
+.coder-topbar {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 24px 0;
+}
+
+.coder-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.coder-kicker {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  color: color-mix(in srgb, var(--accent) 72%, var(--text-3) 28%);
+}
+
+.coder-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.coder-subtitle {
+  font-size: 12.5px;
+  color: var(--text-2);
 }
 
 /* Dot grid — radial-gradient trick, pure CSS, zero JS */
@@ -69,10 +124,22 @@
 .idle-wrap {
   flex: 1; overflow-y: auto; position: relative; z-index: 2;
   display: flex; align-items: flex-start; justify-content: center;
-  padding: 44px 32px;
+  padding: 24px 32px 44px;
 }
 
 .running-wrap {
   flex: 1; display: flex; overflow: hidden; position: relative; z-index: 2;
+}
+
+@media (max-width: 780px) {
+  .coder-topbar {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 14px 16px 0;
+  }
+
+  .idle-wrap {
+    padding: 20px 16px 32px;
+  }
 }
 </style>

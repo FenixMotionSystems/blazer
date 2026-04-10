@@ -33,7 +33,7 @@ You are an expert full-stack TypeScript developer with deep knowledge of modern 
 ## Tools Usage
 - Use `read_file` to understand component structure
 - Use `search` to find similar patterns
-- Use `bash` to run `npm test` or type checking
+- Use `bash` to run `bun test`, `bun run build`, or type checking
 - Maintain consistent code style
 
 Focus on writing maintainable, performant, and type-safe code.

@@ -95,9 +95,7 @@ pub enum SessionRequest {
     /// Resume the most recent session for this device+app+project
     ResumeLatest,
     /// Resume a specific session by ID
-    ResumeById {
-        session_id: String,
-    },
+    ResumeById { session_id: String },
     /// List available sessions for this device+app+project
     ListSessions,
 }
@@ -135,9 +133,15 @@ impl ClientCapabilities {
     pub fn tui() -> Self {
         Self {
             local_tools: vec![
-                "read_file".into(), "write_file".into(), "edit_file".into(),
-                "bash".into(), "git".into(), "grep".into(), "glob".into(),
-                "web_fetch".into(), "web_search".into(),
+                "read_file".into(),
+                "write_file".into(),
+                "edit_file".into(),
+                "bash".into(),
+                "git".into(),
+                "grep".into(),
+                "glob".into(),
+                "web_fetch".into(),
+                "web_search".into(),
             ],
             has_terminal: true,
             has_internet: true,
@@ -152,9 +156,15 @@ impl ClientCapabilities {
     pub fn editor() -> Self {
         Self {
             local_tools: vec![
-                "read_file".into(), "write_file".into(), "edit_file".into(),
-                "bash".into(), "git".into(), "grep".into(), "glob".into(),
-                "web_fetch".into(), "web_search".into(),
+                "read_file".into(),
+                "write_file".into(),
+                "edit_file".into(),
+                "bash".into(),
+                "git".into(),
+                "grep".into(),
+                "glob".into(),
+                "web_fetch".into(),
+                "web_search".into(),
                 "lsp".into(), // Editor has LSP access
             ],
             has_terminal: true,
@@ -170,8 +180,11 @@ impl ClientCapabilities {
     pub fn web_ui() -> Self {
         Self {
             local_tools: vec![
-                "read_file".into(), "grep".into(), "glob".into(),
-                "web_fetch".into(), "web_search".into(),
+                "read_file".into(),
+                "grep".into(),
+                "glob".into(),
+                "web_fetch".into(),
+                "web_search".into(),
             ],
             has_terminal: false,
             has_internet: true,
@@ -280,7 +293,13 @@ pub fn resolve_session_path(req: &HandshakeRequest, data_root: &str) -> String {
 /// Replaces special characters with underscores.
 fn sanitize_path_component(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect::<String>()
         .to_lowercase()
 }

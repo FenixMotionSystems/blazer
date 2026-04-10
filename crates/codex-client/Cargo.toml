@@ -40,12 +40,14 @@ toml.workspace = true
 
 # HTTP client (LLM streaming)
 reqwest.workspace = true
+tokio-util.workspace = true
 
 # Utilities
 anyhow.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+regex.workspace = true
 
 # Fuzzy search
 nucleo.workspace = true

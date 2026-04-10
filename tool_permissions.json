@@ -40,13 +40,13 @@
       "ls", "cat", "echo", "pwd", "which", "file",
       "grep", "find", "wc", "head", "tail",
       "cargo check", "cargo test", "cargo clippy",
-      "npm test", "npm run lint",
+      "bun test", "bun run lint",
       "git status", "git log", "git diff", "git branch"
     ],
     "require_confirmation": [
       "rm", "mv", "cp", "mkdir", "touch", "chmod",
       "cargo build", "cargo run", "cargo install",
-      "npm install", "npm uninstall", "npm run build",
+      "bun install", "bun remove", "bun run build",
       "git add", "git commit", "git push", "git pull",
       "curl", "wget"
     ],

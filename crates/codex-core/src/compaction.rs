@@ -56,7 +56,7 @@ pub struct CompactionConfig {
 impl Default for CompactionConfig {
     fn default() -> Self {
         Self {
-            max_context_tokens: 8192,  // Conservative default, calibrate per hardware
+            max_context_tokens: 8192, // Conservative default, calibrate per hardware
             trigger_threshold_pct: 0.70,
             generation_reserve_tokens: 1024,
             user_input_reserve_tokens: 512,
@@ -105,7 +105,8 @@ pub fn estimate_tokens(text: &str) -> usize {
 
 /// Estimate total tokens in a conversation.
 pub fn estimate_conversation_tokens(messages: &[(String, String)]) -> usize {
-    messages.iter()
+    messages
+        .iter()
         .map(|(role, content)| {
             // Each message has overhead: role tokens + formatting
             let overhead = 4; // ~4 tokens for role + delimiters
@@ -122,11 +123,21 @@ pub fn estimate_conversation_tokens(messages: &[(String, String)]) -> usize {
 #[derive(Debug, Clone)]
 pub enum CompactionDecision {
     /// No compaction needed, everything fits
-    NotNeeded { current_tokens: usize, threshold: usize },
+    NotNeeded {
+        current_tokens: usize,
+        threshold: usize,
+    },
     /// Compaction should happen AFTER current generation finishes
-    CompactAfterGeneration { current_tokens: usize, threshold: usize },
+    CompactAfterGeneration {
+        current_tokens: usize,
+        threshold: usize,
+    },
     /// Compaction is URGENT — should happen BEFORE processing next input
-    CompactNow { current_tokens: usize, threshold: usize, messages_to_compact: usize },
+    CompactNow {
+        current_tokens: usize,
+        threshold: usize,
+        messages_to_compact: usize,
+    },
 }
 
 /// Check if compaction is needed based on current state.
@@ -139,7 +150,10 @@ pub fn check_compaction(
     let threshold = config.trigger_threshold();
 
     if current_tokens < threshold {
-        return CompactionDecision::NotNeeded { current_tokens, threshold };
+        return CompactionDecision::NotNeeded {
+            current_tokens,
+            threshold,
+        };
     }
 
     // How many messages to compact (keep the most recent ones)
@@ -147,11 +161,17 @@ pub fn check_compaction(
 
     if messages_to_compact == 0 {
         // Not enough messages to compact — we're at the limit with just recent messages
-        return CompactionDecision::NotNeeded { current_tokens, threshold };
+        return CompactionDecision::NotNeeded {
+            current_tokens,
+            threshold,
+        };
     }
 
     if is_generating {
-        CompactionDecision::CompactAfterGeneration { current_tokens, threshold }
+        CompactionDecision::CompactAfterGeneration {
+            current_tokens,
+            threshold,
+        }
     } else {
         CompactionDecision::CompactNow {
             current_tokens,
@@ -183,9 +203,7 @@ pub enum CompactionEvent {
         summary_phases: u8,
     },
     /// Compaction failed (should not block the user)
-    Failed {
-        reason: String,
-    },
+    Failed { reason: String },
 }
 
 // =============================================================================
@@ -220,8 +238,10 @@ impl SessionFileInfo {
         if self.current_part == 1 {
             format!("{}/session_{}.jsonl", self.base_path, self.session_id)
         } else {
-            format!("{}/session_{}_part{}.jsonl",
-                self.base_path, self.session_id, self.current_part)
+            format!(
+                "{}/session_{}_part{}.jsonl",
+                self.base_path, self.session_id, self.current_part
+            )
         }
     }
 
@@ -370,8 +390,7 @@ impl CompactionSummary {
         format!(
             "This session continues from a previous one. \
             {} earlier messages compacted (part {}).",
-            self.messages_compacted,
-            self.part
+            self.messages_compacted, self.part
         )
     }
 }
@@ -424,12 +443,10 @@ pub fn parse_compaction_output(
 ) -> Result<CompactionSummary, String> {
     let brief = extract_tag(xml, "BRIEF")?;
     let events = extract_tag(xml, "EVENTS")?;
-    let current_state = extract_tag(xml, "CURRENT_STATE")?
-        .replace("{jsonl_path}", original_jsonl);
+    let current_state = extract_tag(xml, "CURRENT_STATE")?.replace("{jsonl_path}", original_jsonl);
 
-    let summary_tokens = estimate_tokens(&brief)
-        + estimate_tokens(&events)
-        + estimate_tokens(&current_state);
+    let summary_tokens =
+        estimate_tokens(&brief) + estimate_tokens(&events) + estimate_tokens(&current_state);
 
     Ok(CompactionSummary {
         brief,
@@ -451,14 +468,19 @@ fn extract_tag(xml: &str, tag: &str) -> Result<String, String> {
     let open = format!("<{}>", tag);
     let close = format!("</{}>", tag);
 
-    let start = xml.find(&open)
+    let start = xml
+        .find(&open)
         .ok_or_else(|| format!("Missing opening tag <{}>", tag))?;
-    let end = xml.find(&close)
+    let end = xml
+        .find(&close)
         .ok_or_else(|| format!("Missing closing tag </{}>", tag))?;
 
     let content_start = start + open.len();
     if content_start > end {
-        return Err(format!("Malformed XML: closing tag <{}> appears before opening tag content", tag));
+        return Err(format!(
+            "Malformed XML: closing tag <{}> appears before opening tag content",
+            tag
+        ));
     }
 
     Ok(xml[content_start..end].trim().to_string())
@@ -493,9 +515,7 @@ mod tests {
     #[test]
     fn test_check_compaction_not_needed() {
         let config = CompactionConfig::default();
-        let messages: Vec<(String, String)> = vec![
-            ("user".into(), "hi".into()),
-        ];
+        let messages: Vec<(String, String)> = vec![("user".into(), "hi".into())];
         match check_compaction(&messages, &config, false) {
             CompactionDecision::NotNeeded { .. } => {}
             other => panic!("Expected NotNeeded, got {:?}", other),
@@ -557,7 +577,8 @@ For full conversation: {jsonl_path}
             2,
             "session_abc_part1.jsonl",
             Some("- [x] Add auth\n- [ ] Add rate limiting tests".into()),
-        ).unwrap();
+        )
+        .unwrap();
 
         assert_eq!(summary.messages_compacted, 42);
         assert_eq!(summary.original_tokens, 5000);
@@ -583,9 +604,7 @@ For full conversation: {jsonl_path}
 </COMPACTION>
 "#;
 
-        let summary = parse_compaction_output(
-            xml, 10, 2000, 1, "session_xyz.jsonl", None,
-        ).unwrap();
+        let summary = parse_compaction_output(xml, 10, 2000, 1, "session_xyz.jsonl", None).unwrap();
 
         assert_eq!(summary.part, 1);
         assert!(!summary.is_continuation);
@@ -712,10 +731,16 @@ For full conversation: {jsonl_path}
     fn test_session_file_info() {
         let mut info = SessionFileInfo::new("/data/sessions", "abc123");
         assert_eq!(info.current_path(), "/data/sessions/session_abc123.jsonl");
-        assert_eq!(info.full_backup_path(), "/data/sessions/session_abc123_full.jsonl");
+        assert_eq!(
+            info.full_backup_path(),
+            "/data/sessions/session_abc123_full.jsonl"
+        );
 
         info.advance_part();
         assert_eq!(info.current_part, 2);
-        assert_eq!(info.current_path(), "/data/sessions/session_abc123_part2.jsonl");
+        assert_eq!(
+            info.current_path(),
+            "/data/sessions/session_abc123_part2.jsonl"
+        );
     }
 }

@@ -56,6 +56,7 @@ impl LlmConfig {
         codex_common::llm::ProviderConfig {
             provider: codex_common::llm::ProviderKind::from_str(&self.provider),
             base_url: self.base_url.clone(),
+            api_key: None,
             model_name: self.model_name.clone(),
             temperature: self.temperature,
             max_tokens: self.max_tokens,

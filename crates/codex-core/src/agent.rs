@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -6,14 +7,18 @@ use tokio_util::sync::CancellationToken;
 
 use codex_common::llm::{ChatInput, ChatMessage, LlmProvider, StreamEvent};
 
-use crate::compaction::CompactionConfig;
+use crate::compaction::{
+    check_compaction, estimate_conversation_tokens, estimate_tokens, parse_compaction_output,
+    CompactionConfig, CompactionDecision, COMPACTION_PROMPT,
+};
+use crate::hooks::AgentHook;
 use crate::protocol::{AgentMessage, HostMessage, ToolResult};
 use crate::session::{now_ts, SessionEntry, SessionStore};
 use crate::tools::{
-    build_tool_definitions, is_read_only, parse_tool_calls, tool_type_from_name, ToolExecutor,
-    ToolExecution,
+    build_tool_definitions, is_read_only, parse_tool_calls, tool_type_from_name, ToolExecution,
+    ToolExecutor, ToolType,
 };
-
+use async_trait::async_trait;
 // =============================================================================
 // Agent
 // =============================================================================
@@ -30,13 +35,15 @@ pub struct Agent {
 
     // Tool execution
     tool_executor: ToolExecutor,
+    mcp_executor: Option<Arc<dyn McpToolExecutor>>,
 
     // Communication with host (TUI / server WS handler)
     event_tx: mpsc::Sender<AgentMessage>,
 
     // Conversation & session persistence
     history: Vec<ChatMessage>,
-    system_prompt: String,          // per-app, set at construction
+    system_prompt: String, // per-app, set at construction
+    tool_runtime_hint: Option<String>,
     session: SessionStore,
 
     // Todo list
@@ -46,8 +53,21 @@ pub struct Agent {
     compaction_config: CompactionConfig,
     current_tokens: usize,
 
+    // Hooks
+    hooks: Vec<Arc<dyn AgentHook>>,
+
     // Cancellation
     cancel: CancellationToken,
+}
+
+#[async_trait]
+pub trait McpToolExecutor: Send + Sync {
+    async fn call_mcp_tool(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> anyhow::Result<String>;
 }
 
 // =============================================================================
@@ -98,15 +118,30 @@ impl Default for AgentConfig {
 pub enum AgentEvent {
     StateChanged(AgentState),
     ToolExecutionStarted(ToolExecution),
-    ToolExecutionCompleted { tool_id: String, result: ToolResult },
-    ToolApprovalRequested { tool_id: String, tool_name: String },
+    ToolExecutionCompleted {
+        tool_id: String,
+        result: ToolResult,
+    },
+    ToolApprovalRequested {
+        tool_id: String,
+        tool_name: String,
+    },
     MessageGenerated(String),
     Error(String),
     PlanningStarted,
-    PlanReady { plan: String },
+    PlanReady {
+        plan: String,
+    },
     PlanExecutionStarted,
-    SubAgentCompleted { summary: String, status: String },
-    AskUserQuestion { question: String, options: Vec<String>, allow_freeform: bool },
+    SubAgentCompleted {
+        summary: String,
+        status: String,
+    },
+    AskUserQuestion {
+        question: String,
+        options: Vec<String>,
+        allow_freeform: bool,
+    },
     TodoListUpdated(Vec<TodoItem>),
 }
 
@@ -159,9 +194,10 @@ impl Agent {
     pub async fn run_autonomous_loop(&mut self, user_input: String) -> anyhow::Result<()> {
         // 1. Persist + add to history
         let ts = now_ts();
-        let _ = self
-            .session
-            .append(&SessionEntry::User { content: user_input.clone(), ts });
+        let _ = self.session.append(&SessionEntry::User {
+            content: user_input.clone(),
+            ts,
+        });
         self.history.push(ChatMessage::text("user", &user_input));
 
         let max_iter = self.config.max_iterations;
@@ -169,16 +205,45 @@ impl Agent {
         let mut total_duration_ms: u64 = 0;
 
         for _iter in 0..max_iter {
+            // Run pre-turn hooks
+            let mut dynamic_reminders = Vec::new();
+            let ws_dir = self
+                .session
+                .path()
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent());
+            for hook in &self.hooks {
+                if let Ok(Some(rem)) = hook.pre_turn(ws_dir) {
+                    dynamic_reminders.push(rem);
+                }
+            }
+
             // 2. Build ChatInput
-            let system = format!("{}\n\n{}", build_tool_definitions(), self.system_prompt);
+            let mut system = format!(
+                "{}\n\n{}",
+                build_tool_definitions(self.tool_runtime_hint.as_deref()),
+                self.system_prompt
+            );
+            if !dynamic_reminders.is_empty() {
+                system.push_str("\n\n<system_reminders>\n");
+                for rem in dynamic_reminders {
+                    system.push_str(&rem);
+                    system.push('\n');
+                }
+                system.push_str("</system_reminders>");
+            }
+
             let input = ChatInput {
                 system,
-                messages: self.history.clone(),
+                messages: self.windowed_history(),
             };
 
             // 3. Stream completion
             self.set_state(AgentState::Processing).await?;
-            let mut rx = self.main_provider.stream_completion(input, self.cancel.clone());
+            let mut rx = self
+                .main_provider
+                .stream_completion(input, self.cancel.clone());
 
             let mut full_response = String::new();
             let mut parser = ThinkingParser::new();
@@ -190,7 +255,11 @@ impl Agent {
                             let _ = self.event_tx.send(msg).await;
                         }
                     }
-                    StreamEvent::Done { tokens_predicted, duration_ms, .. } => {
+                    StreamEvent::Done {
+                        tokens_predicted,
+                        duration_ms,
+                        ..
+                    } => {
                         // Flush any buffered content (e.g. partial tag at end of stream)
                         for msg in parser.flush() {
                             let _ = self.event_tx.send(msg).await;
@@ -206,7 +275,9 @@ impl Agent {
                     StreamEvent::Error { message } => {
                         let _ = self
                             .event_tx
-                            .send(AgentMessage::Error { message: message.clone() })
+                            .send(AgentMessage::Error {
+                                message: message.clone(),
+                            })
                             .await;
                         self.set_state(AgentState::Error { message }).await?;
                         return Ok(());
@@ -220,11 +291,13 @@ impl Agent {
                 content: full_response.clone(),
                 ts,
             });
-            self.history.push(ChatMessage::text("assistant", &full_response));
+            self.history
+                .push(ChatMessage::text("assistant", &full_response));
 
             // 5. Parse tool calls
             let tool_calls = parse_tool_calls(&full_response);
             if tool_calls.is_empty() {
+                self.check_and_trigger_compaction().await?;
                 // No more tool calls → agent loop is truly done
                 let _ = self
                     .event_tx
@@ -246,10 +319,8 @@ impl Agent {
                 let tool_type = match tool_type_from_name(&call.name) {
                     Some(t) => t,
                     None => {
-                        tool_results_block.push_str(&format!(
-                            "[Tool: {}]\nError: unknown tool\n\n",
-                            call.name
-                        ));
+                        tool_results_block
+                            .push_str(&format!("[Tool: {}]\nError: unknown tool\n\n", call.name));
                         continue;
                     }
                 };
@@ -268,13 +339,57 @@ impl Agent {
                     })
                     .await;
 
-                self.set_state(AgentState::ExecutingTool { tool_id: tool_id.clone() })
-                    .await?;
+                self.set_state(AgentState::ExecutingTool {
+                    tool_id: tool_id.clone(),
+                })
+                .await?;
+
+                // Hook pre tool
+                for hook in &self.hooks {
+                    let _ = hook.pre_tool_use(crate::hooks::HookToolContext {
+                        name: &call.name,
+                        args: &call.arguments,
+                    });
+                }
 
                 // Execute (no pause-for-approval in Phase 1; host receives ToolRequest for UI only)
-                let result_str = match self.tool_executor.execute(tool_type, call.arguments.clone()).await {
-                    Ok(r)  => r.output,
-                    Err(e) => format!("Error: {}", e),
+                let result_str = if tool_type == ToolType::McpCall {
+                    if let Some(mcp) = &self.mcp_executor {
+                        let server_name = call
+                            .arguments
+                            .get("server_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        let tool_name = call
+                            .arguments
+                            .get("tool_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        let tool_args = call
+                            .arguments
+                            .get("arguments")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
+
+                        match mcp.call_mcp_tool(server_name, tool_name, tool_args).await {
+                            Ok(res) => res,
+                            Err(e) => format!(
+                                "Error executing MCP tool '{}' on '{}': {}",
+                                tool_name, server_name, e
+                            ),
+                        }
+                    } else {
+                        "Error: MCP is not configured for this agent run.".to_string()
+                    }
+                } else {
+                    match self
+                        .tool_executor
+                        .execute(tool_type, call.arguments.clone())
+                        .await
+                    {
+                        Ok(r) => r.output,
+                        Err(e) => format!("Error: {}", e),
+                    }
                 };
 
                 // Notify host of completion
@@ -290,6 +405,11 @@ impl Agent {
                     })
                     .await;
 
+                // Hook post tool
+                for hook in &self.hooks {
+                    let _ = hook.post_tool_use(&call.name, true, &result_str);
+                }
+
                 // Persist
                 let ts = now_ts();
                 let _ = self.session.append(&SessionEntry::ToolCall {
@@ -299,15 +419,27 @@ impl Agent {
                     ts,
                 });
 
-                tool_results_block
-                    .push_str(&format!("[Tool: {}]\n{}\n\n", call.name, result_str));
+                tool_results_block.push_str(&format!("[Tool: {}]\n{}\n\n", call.name, result_str));
             }
 
             // 7. Feed tool results back to model
-            self.history.push(ChatMessage::text("user", tool_results_block));
+            self.history
+                .push(ChatMessage::text("user", tool_results_block));
 
             // 8. Check compaction
             self.check_and_trigger_compaction().await?;
+
+            // 9. Post model turn hook
+            let session_id_str = self
+                .session
+                .path()
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            for hook in &self.hooks {
+                let _ = hook.post_model_turn(&session_id_str);
+            }
         }
 
         // Max iterations reached
@@ -360,16 +492,133 @@ impl Agent {
     // -------------------------------------------------------------------------
 
     async fn check_and_trigger_compaction(&mut self) -> anyhow::Result<()> {
-        if self.current_tokens > self.compaction_config.trigger_threshold() {
-            let _ = self
-                .event_tx
-                .send(AgentMessage::ResponseChunk(
-                    "\n[System] Compacting conversation...\n".into(),
-                ))
-                .await;
-            // TODO: wire real compaction.rs here
-            self.current_tokens = self.compaction_config.summary_target_tokens;
+        let pairs = self
+            .history
+            .iter()
+            .map(|message| (message.role.clone(), message.content.clone()))
+            .collect::<Vec<_>>();
+
+        let decision = check_compaction(&pairs, &self.compaction_config, false);
+        let messages_to_compact = match decision {
+            CompactionDecision::CompactNow {
+                messages_to_compact,
+                ..
+            } => messages_to_compact,
+            _ => return Ok(()),
+        };
+
+        if messages_to_compact == 0 || messages_to_compact >= self.history.len() {
+            return Ok(());
         }
+
+        let compacted = self.history[..messages_to_compact].to_vec();
+        let recent = self.history[messages_to_compact..].to_vec();
+        let original_tokens = compacted
+            .iter()
+            .map(Self::history_message_tokens)
+            .sum::<usize>();
+        let part = self
+            .session
+            .load()?
+            .iter()
+            .filter(|entry| matches!(entry, SessionEntry::Compaction { .. }))
+            .count() as u32
+            + 1;
+
+        let render = compacted
+            .iter()
+            .enumerate()
+            .map(|(index, message)| {
+                format!(
+                    "{}. {}:\n{}",
+                    index + 1,
+                    message.role.to_uppercase(),
+                    message.content
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let todo_snapshot = self.todo_snapshot();
+        let prompt = if let Some(ref todos) = todo_snapshot {
+            format!(
+                "Original JSONL path: {}\n\nConversation to compact:\n{}\n\nActive TODO snapshot:\n{}",
+                self.session.path().display(),
+                render,
+                todos
+            )
+        } else {
+            format!(
+                "Original JSONL path: {}\n\nConversation to compact:\n{}",
+                self.session.path().display(),
+                render
+            )
+        };
+
+        let _ = self
+            .event_tx
+            .send(AgentMessage::StateChanged {
+                state: "compacting".to_string(),
+            })
+            .await;
+
+        let mut rx = self.main_provider.stream_completion(
+            ChatInput {
+                system: COMPACTION_PROMPT.to_string(),
+                messages: vec![ChatMessage::text("user", prompt)],
+            },
+            CancellationToken::new(),
+        );
+        let mut summary_xml = String::new();
+
+        while let Some(event) = rx.recv().await {
+            match event {
+                StreamEvent::Token { content } => summary_xml.push_str(&content),
+                StreamEvent::Done { .. } => break,
+                StreamEvent::Error { message } => {
+                    eprintln!("Automatic compaction failed: {}", message);
+                    return Ok(());
+                }
+            }
+        }
+
+        let summary = match parse_compaction_output(
+            &summary_xml,
+            compacted.len(),
+            original_tokens,
+            part,
+            &self.session.path().display().to_string(),
+            todo_snapshot,
+        ) {
+            Ok(summary) => summary,
+            Err(error) => {
+                eprintln!("Automatic compaction parse failed: {}", error);
+                return Ok(());
+            }
+        };
+
+        let compacted_message = format!("[Session summary]\n{}", summary.to_system_message());
+        let _ = self.session.append(&SessionEntry::Compaction {
+            summary: summary.to_system_message(),
+            part,
+            ts: now_ts(),
+        });
+        self.history = std::iter::once(ChatMessage::text("user", compacted_message))
+            .chain(recent.into_iter())
+            .collect();
+        self.current_tokens = estimate_conversation_tokens(
+            &self
+                .history
+                .iter()
+                .map(|message| (message.role.clone(), message.content.clone()))
+                .collect::<Vec<_>>(),
+        );
+
+        let _ = self
+            .event_tx
+            .send(AgentMessage::StateChanged {
+                state: "processing".to_string(),
+            })
+            .await;
         Ok(())
     }
 
@@ -459,7 +708,11 @@ impl Agent {
 // =============================================================================
 
 #[derive(PartialEq)]
-enum ParseState { Normal, InThink, InToolCall }
+enum ParseState {
+    Normal,
+    InThink,
+    InToolCall,
+}
 
 /// Stateful parser that:
 ///   • routes <think>…</think>       → ThinkingChunk  (shown in collapsible block)
@@ -473,7 +726,10 @@ struct ThinkingParser {
 
 impl ThinkingParser {
     fn new() -> Self {
-        Self { pending: String::new(), state: ParseState::Normal }
+        Self {
+            pending: String::new(),
+            state: ParseState::Normal,
+        }
     }
 
     fn feed(&mut self, token: &str) -> Vec<AgentMessage> {
@@ -486,23 +742,28 @@ impl ThinkingParser {
                     let cp = self.pending.find("<tool_call>");
                     match (tp, cp) {
                         (None, None) => {
-                            let hold = max_suffix_prefix(&self.pending, &["<think>", "<tool_call>"]);
+                            let hold =
+                                max_suffix_prefix(&self.pending, &["<think>", "<tool_call>"]);
                             let safe = self.pending.len() - hold;
                             if safe > 0 {
-                                out.push(AgentMessage::ResponseChunk(self.pending[..safe].to_string()));
+                                out.push(AgentMessage::ResponseChunk(
+                                    self.pending[..safe].to_string(),
+                                ));
                                 self.pending = self.pending[safe..].to_string();
                             }
                             break;
                         }
                         _ => {
                             let (pos, tag, next) = match (tp, cp) {
-                                (Some(t), Some(c)) if t <= c => (t, "<think>",     ParseState::InThink),
-                                (Some(t), None)              => (t, "<think>",     ParseState::InThink),
-                                (_, Some(c))                 => (c, "<tool_call>", ParseState::InToolCall),
+                                (Some(t), Some(c)) if t <= c => (t, "<think>", ParseState::InThink),
+                                (Some(t), None) => (t, "<think>", ParseState::InThink),
+                                (_, Some(c)) => (c, "<tool_call>", ParseState::InToolCall),
                                 _ => unreachable!(),
                             };
                             if pos > 0 {
-                                out.push(AgentMessage::ResponseChunk(self.pending[..pos].to_string()));
+                                out.push(AgentMessage::ResponseChunk(
+                                    self.pending[..pos].to_string(),
+                                ));
                             }
                             self.pending = self.pending[pos + tag.len()..].to_string();
                             self.state = next;
@@ -520,7 +781,9 @@ impl ThinkingParser {
                         let hold = suffix_prefix_len(&self.pending, "</think>");
                         let safe = self.pending.len() - hold;
                         if safe > 0 {
-                            out.push(AgentMessage::ThinkingChunk(self.pending[..safe].to_string()));
+                            out.push(AgentMessage::ThinkingChunk(
+                                self.pending[..safe].to_string(),
+                            ));
                             self.pending = self.pending[safe..].to_string();
                         }
                         break;
@@ -547,11 +810,13 @@ impl ThinkingParser {
     }
 
     fn flush(&mut self) -> Vec<AgentMessage> {
-        if self.pending.is_empty() { return vec![]; }
+        if self.pending.is_empty() {
+            return vec![];
+        }
         let content = std::mem::take(&mut self.pending);
         match self.state {
-            ParseState::Normal     => vec![AgentMessage::ResponseChunk(content)],
-            ParseState::InThink    => vec![AgentMessage::ThinkingChunk(content)],
+            ParseState::Normal => vec![AgentMessage::ResponseChunk(content)],
+            ParseState::InThink => vec![AgentMessage::ThinkingChunk(content)],
             ParseState::InToolCall => vec![], // drop incomplete tool call
         }
     }
@@ -559,7 +824,10 @@ impl ThinkingParser {
 
 /// Largest suffix-prefix overlap across multiple candidate tags.
 fn max_suffix_prefix(s: &str, tags: &[&str]) -> usize {
-    tags.iter().map(|t| suffix_prefix_len(s, t)).max().unwrap_or(0)
+    tags.iter()
+        .map(|t| suffix_prefix_len(s, t))
+        .max()
+        .unwrap_or(0)
 }
 
 /// How many bytes at the end of `s` match a prefix of `tag`.
@@ -583,7 +851,13 @@ pub struct AgentBuilder {
     main_provider: Option<Arc<dyn LlmProvider>>,
     oracle_provider: Option<Arc<dyn LlmProvider>>,
     system_prompt: String,
+    tool_runtime_hint: Option<String>,
+    host_capabilities_manifest: Option<String>,
     session_id: Option<String>,
+    session_store_dir: Option<PathBuf>,
+    compaction_config: CompactionConfig,
+    hooks: Vec<Arc<dyn AgentHook>>,
+    mcp_executor: Option<Arc<dyn McpToolExecutor>>,
 }
 
 impl AgentBuilder {
@@ -593,7 +867,13 @@ impl AgentBuilder {
             main_provider: None,
             oracle_provider: None,
             system_prompt: "You are a helpful coding assistant.".into(),
+            tool_runtime_hint: None,
+            host_capabilities_manifest: None,
             session_id: None,
+            session_store_dir: None,
+            compaction_config: CompactionConfig::default(),
+            hooks: Vec::new(),
+            mcp_executor: None,
         }
     }
 
@@ -612,13 +892,45 @@ impl AgentBuilder {
         self
     }
 
+    pub fn tool_runtime_hint(mut self, hint: String) -> Self {
+        self.tool_runtime_hint = Some(hint);
+        self
+    }
+
+    pub fn host_capabilities_manifest(mut self, manifest: String) -> Self {
+        self.host_capabilities_manifest = Some(manifest);
+        self
+    }
+
     pub fn session_id(mut self, id: String) -> Self {
         self.session_id = Some(id);
         self
     }
 
+    pub fn session_store_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.session_store_dir = Some(dir.into());
+        self
+    }
+
+    pub fn context_window_tokens(mut self, max_context_tokens: usize) -> Self {
+        if max_context_tokens > 0 {
+            self.compaction_config.max_context_tokens = max_context_tokens;
+        }
+        self
+    }
+
     pub fn with_auto_approve_read_only(mut self, v: bool) -> Self {
         self.config.auto_approve_read_only = v;
+        self
+    }
+
+    pub fn with_hook(mut self, hook: Arc<dyn AgentHook>) -> Self {
+        self.hooks.push(hook);
+        self
+    }
+
+    pub fn mcp_executor(mut self, executor: Arc<dyn McpToolExecutor>) -> Self {
+        self.mcp_executor = Some(executor);
         self
     }
 
@@ -631,22 +943,59 @@ impl AgentBuilder {
             .session_id
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
-        let session = SessionStore::new(&sid)?;
+        let session = match self.session_store_dir {
+            Some(dir) => SessionStore::new_in_dir(dir, &sid)?,
+            None => {
+                return Err(anyhow::anyhow!(
+                    "session_store_dir is required (use workspace session dir)"
+                ))
+            }
+        };
         let tool_timeout = self.config.tool_timeout_seconds;
+        let history = session
+            .load()?
+            .into_iter()
+            .filter_map(|entry| match entry {
+                SessionEntry::User { content, .. } => Some(ChatMessage::text("user", content)),
+                SessionEntry::Assistant { content, .. } => {
+                    Some(ChatMessage::text("assistant", content))
+                }
+                SessionEntry::Compaction { summary, .. } => Some(ChatMessage::text(
+                    "user",
+                    format!("[Session summary]\n{}", summary),
+                )),
+                SessionEntry::ToolCall { .. }
+                | SessionEntry::Attachment { .. }
+                | SessionEntry::SessionStart { .. }
+                | SessionEntry::SessionMeta { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        let current_tokens = estimate_conversation_tokens(
+            &history
+                .iter()
+                .map(|message| (message.role.clone(), message.content.clone()))
+                .collect::<Vec<_>>(),
+        );
 
         Ok(Agent {
             config: self.config,
             state: AgentState::Idle,
             main_provider,
             oracle_provider: self.oracle_provider,
-            tool_executor: ToolExecutor::new(tool_timeout),
+            tool_executor: ToolExecutor::new_with_host_capabilities(
+                tool_timeout,
+                self.host_capabilities_manifest,
+            ),
+            mcp_executor: self.mcp_executor,
             event_tx,
-            history: Vec::<ChatMessage>::new(),
+            history,
             system_prompt: self.system_prompt,
+            tool_runtime_hint: self.tool_runtime_hint,
             session,
             todo_list: Vec::new(),
-            compaction_config: CompactionConfig::default(),
-            current_tokens: 0,
+            compaction_config: self.compaction_config,
+            current_tokens,
+            hooks: self.hooks,
             cancel: CancellationToken::new(),
         })
     }
@@ -655,5 +1004,129 @@ impl AgentBuilder {
 impl Default for AgentBuilder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Agent {
+    fn todo_snapshot(&self) -> Option<String> {
+        if self.todo_list.is_empty() {
+            return None;
+        }
+
+        let lines = self
+            .todo_list
+            .iter()
+            .map(|item| {
+                let status = match item.status {
+                    TodoStatus::NotStarted => "not-started",
+                    TodoStatus::InProgress => "in-progress",
+                    TodoStatus::Completed => "completed",
+                };
+                format!("- [{}] {}", status, item.title)
+            })
+            .collect::<Vec<_>>();
+
+        Some(lines.join("\n"))
+    }
+
+    fn history_message_tokens(message: &ChatMessage) -> usize {
+        4 + estimate_tokens(&message.role) + estimate_tokens(&message.content)
+    }
+
+    fn rolling_summary_message(omitted: &[ChatMessage]) -> Option<ChatMessage> {
+        if omitted.is_empty() {
+            return None;
+        }
+
+        let mut lines = vec![format!(
+            "[Rolling context summary: {} earlier messages compressed in-place]",
+            omitted.len()
+        )];
+
+        for message in omitted.iter().rev().take(6).rev() {
+            let compact = message
+                .content
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if compact.is_empty() {
+                continue;
+            }
+            let snippet = if compact.chars().count() > 180 {
+                format!("{}…", compact.chars().take(180).collect::<String>())
+            } else {
+                compact
+            };
+            let role = if message.role == "assistant" {
+                "assistant"
+            } else {
+                "user"
+            };
+            lines.push(format!("- {}: {}", role, snippet));
+        }
+
+        Some(ChatMessage::text("assistant", lines.join("\n")))
+    }
+
+    fn windowed_history(&self) -> Vec<ChatMessage> {
+        if self.history.is_empty() {
+            return Vec::new();
+        }
+
+        let threshold = self.compaction_config.trigger_threshold();
+        let total_tokens = estimate_conversation_tokens(
+            &self
+                .history
+                .iter()
+                .map(|message| (message.role.clone(), message.content.clone()))
+                .collect::<Vec<_>>(),
+        );
+
+        if total_tokens <= threshold {
+            return self.history.clone();
+        }
+
+        let keep_recent = self
+            .compaction_config
+            .keep_recent_messages
+            .max(4)
+            .min(self.history.len());
+        let recent_start = self.history.len().saturating_sub(keep_recent);
+        let mut included = vec![false; self.history.len()];
+        let mut selected_tokens = 0usize;
+
+        for index in recent_start..self.history.len() {
+            included[index] = true;
+            selected_tokens += Self::history_message_tokens(&self.history[index]);
+        }
+
+        for index in (0..recent_start).rev() {
+            let tokens = Self::history_message_tokens(&self.history[index]);
+            if selected_tokens + tokens > threshold {
+                continue;
+            }
+            included[index] = true;
+            selected_tokens += tokens;
+        }
+
+        let omitted = self
+            .history
+            .iter()
+            .enumerate()
+            .filter_map(|(index, message)| (!included[index]).then_some(message.clone()))
+            .collect::<Vec<_>>();
+
+        let mut windowed = Vec::new();
+        if let Some(summary) = Self::rolling_summary_message(&omitted) {
+            windowed.push(summary);
+        }
+
+        for (index, message) in self.history.iter().enumerate() {
+            if included[index] {
+                windowed.push(message.clone());
+            }
+        }
+
+        windowed
     }
 }

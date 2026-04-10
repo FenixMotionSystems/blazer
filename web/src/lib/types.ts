@@ -1,6 +1,6 @@
 export type Mode = 'chat' | 'coder' | 'settings';
 
-export type ConnectionMode = 'local' | 'remote' | 'direct' | 'offline';
+export type ConnectionMode = 'server' | 'direct';
 
 export interface ServerCapabilities {
   chat:        boolean;
@@ -10,6 +10,8 @@ export interface ServerCapabilities {
   webSearch:   boolean;   // server-side web search
   oracleCall:  boolean;   // cloud escalation
   agentModel:  string;
+  providerId?: string;
+  providerLabel?: string;
   fimModel?:   string;
   visionModel?: string;
 }
@@ -18,8 +20,32 @@ export interface ConnectionConfig {
   mode:          ConnectionMode;
   serverUrl:     string;
   providerKind?: string;
+  directBaseUrl?: string;
   apiKey?:       string;
   model?:        string;
+}
+
+export type ProviderSource = 'local' | 'lan' | 'cloud';
+
+export interface BackendProvider {
+  id:               string;
+  label:            string;
+  provider:         string;
+  source:           ProviderSource;
+  baseUrl:          string;
+  activeModel?:     string;
+  models:           string[];
+  visionSupported:  boolean;
+  apiKeyConfigured: boolean;
+  apiKeyEnv?:       string;
+}
+
+export interface BackendState {
+  activeProviderId:    string;
+  activeProviderLabel: string;
+  activeModel?:        string;
+  allowOutboundApi:    boolean;
+  providers:           BackendProvider[];
 }
 
 export type CoderJobStatus = 'running' | 'done' | 'failed';

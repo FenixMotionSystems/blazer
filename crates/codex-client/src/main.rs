@@ -1,17 +1,14 @@
 use anyhow::Result;
 use crossterm::{
+    event::{DisableMouseCapture, EnableMouseCapture},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-    event::{DisableMouseCapture, EnableMouseCapture},
 };
-use ratatui::{
-    backend::CrosstermBackend,
-    Terminal,
-};
+use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io;
 
-mod tui;
 mod session;
+mod tui;
 mod workspace;
 
 #[cfg(feature = "demo")]
@@ -22,7 +19,7 @@ async fn main() -> Result<()> {
     // Parse args
     let args: Vec<String> = std::env::args().collect();
     let demo_mode = args.contains(&"--demo".to_string());
-    
+
     // Setup terminal
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -60,4 +57,3 @@ async fn main() -> Result<()> {
 
     Ok(())
 }
-

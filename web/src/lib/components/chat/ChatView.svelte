@@ -1,13 +1,50 @@
 <script lang="ts">
-  import { app }                                    from '$lib/stores/app.svelte';
-  import { ws, connectWs, approveTool, rejectTool } from '$lib/stores/ws.svelte';
-  import { conn, probeServer }                      from '$lib/stores/connection.svelte';
+  import { tick } from 'svelte';
+  import { slide } from 'svelte/transition';
+  import { copyFor } from '$lib/i18n';
+  import { app, requestChatSearchFocus }            from '$lib/stores/app.svelte';
+  import { ws, connectWs, disconnectWs, approveTool, rejectTool } from '$lib/stores/ws.svelte';
+  import { conn, isServerMode as isServerConnectionMode, probeServer } from '$lib/stores/connection.svelte';
   import ChatInput           from './ChatInput.svelte';
+  import ModelSelector       from '$lib/components/ModelSelector.svelte';
   import type { Attachment } from '$lib/types';
 
   // Auto-connect WebSocket when entering chat (server modes only)
   $effect(() => {
-    if (conn.config.mode !== 'offline' && ws.status === 'idle') connectWs();
+    if (isServerConnectionMode(conn.config) && ws.status === 'idle') {
+      connectWs();
+    } else if (!isServerConnectionMode(conn.config)) {
+      disconnectWs();
+    }
+  });
+
+  let msgsContainer = $state<HTMLElement | null>(null);
+
+  $effect(() => {
+    if (!msgsContainer) return;
+    
+    let autoScroll = true;
+
+    function onScroll() {
+      if (!msgsContainer) return;
+      const { scrollTop, scrollHeight, clientHeight } = msgsContainer;
+      autoScroll = scrollHeight - scrollTop - clientHeight < 25;
+    }
+
+    msgsContainer.addEventListener('scroll', onScroll);
+
+    const observer = new MutationObserver(() => {
+      if (autoScroll && msgsContainer) {
+        msgsContainer.scrollTop = msgsContainer.scrollHeight;
+      }
+    });
+
+    observer.observe(msgsContainer, { childList: true, subtree: true, characterData: true });
+
+    return () => {
+      msgsContainer?.removeEventListener('scroll', onScroll);
+      observer.disconnect();
+    };
   });
 
   // Auto-probe server for capabilities once WS connects (populates model pill)
@@ -42,49 +79,148 @@
     }
   }
 
-  // Render markdown-ish code blocks
-  function renderContent(text: string): string {
-    return text
-      .replace(/```(\w+)?\n([\s\S]*?)```/g, (_, lang, code) =>
-        `<div class="pre-lang">${lang || 'code'}</div><pre>${escHtml(code.trim())}</pre>`)
-      .replace(/`([^`]+)`/g, '<code>$1</code>')
-      .replace(/\n/g, '<br>');
+  // Render markdown-ish text and code blocks
+  function renderContent(rawText: string): string {
+    let html = rawText;
+    
+    // 1. Temporarily store Code Blocks
+    const codeBlocks: string[] = [];
+    html = html.replace(/```(\w+)?\n([\s\S]*?)```/g, (_, lang, code) => {
+      codeBlocks.push(`<div class="pre-lang">${lang || 'code'}</div><pre>${escHtml(code.trim())}</pre>`);
+      return `%%%CB_${codeBlocks.length - 1}%%%`;
+    });
+
+    // 2. Temporarily store Inline Code
+    const inlineCodes: string[] = [];
+    html = html.replace(/`([^`\n]+)`/g, (_, code) => {
+      inlineCodes.push(`<code>${escHtml(code)}</code>`);
+      return `%%%IC_${inlineCodes.length - 1}%%%`;
+    });
+
+    // 3. Escape HTML to prevent injection
+    html = escHtml(html);
+
+    // 4. Parse Markdown headers, bold, italics, lists, and links
+    html = html
+      .replace(/^### (.*$)/gim, '<h3>$1</h3>')
+      .replace(/^## (.*$)/gim, '<h2>$1</h2>')
+      .replace(/^# (.*$)/gim, '<h1>$1</h1>')
+      .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
+      .replace(/\*(.*?)\*/g, '<em>$1</em>')
+      .replace(/~~(.*?)~~/g, '<del>$1</del>')
+      .replace(/\[(.*?)\]\((.*?)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+
+    // 4.5 Tables (Find contiguous lines starting and ending with |)
+    const tableRegex = /(?:^\|.*?\|(?:\n|$))+/gm;
+    html = html.replace(tableRegex, (match) => {
+      const rows = match.trim().split('\n');
+      let table = '<div class="table-wrap"><table>';
+      rows.forEach((row, idx) => {
+        // ignore separator rows: |---|---|
+        if (row.replace(/[\s|:\-]/g, '').length === 0) return;
+        const isHeader = idx === 0;
+        const cells = row.split('|').slice(1, -1);
+        table += '<tr>';
+        cells.forEach(cell => table += `<${isHeader ? 'th' : 'td'}>${cell.trim()}</${isHeader ? 'th' : 'td'}>`);
+        table += '</tr>';
+      });
+      table += '</table></div>';
+      return table;
+    });
+
+    // 4.6 Blocks and generic layout
+    html = html
+      // lists
+      .replace(/^\s*[-*+] (.*$)/gim, '<ul><li>$1</li></ul>')
+      .replace(/<\/ul>\n<ul>/g, '\n') // fuse consecutive lists
+      // blockquotes
+      .replace(/^\s*> (.*$)/gim, '<blockquote>$1</blockquote>')
+      .replace(/<\/blockquote>\n<blockquote>/g, '\n')
+      // new lines
+      .replace(/\n\n/g, '<br><br>')
+      .replace(/([^>])\n([^<])/g, '$1<br>$2');
+
+    // 5. Restore Inline Code and Code Blocks
+    html = html.replace(/%%%IC_(\d+)%%%/g, (_, idx) => inlineCodes[Number(idx)]);
+    html = html.replace(/%%%CB_(\d+)%%%/g, (_, idx) => codeBlocks[Number(idx)]);
+
+    return html;
   }
   function escHtml(s: string) {
     return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
   }
+
+  const copy = $derived(copyFor(app.locale));
+  const emptyCapabilitiesCopy = $derived.by(() => {
+    if (!isServerConnectionMode(conn.config)) {
+      return app.locale === 'en'
+        ? 'Direct provider ready. Ask a question or describe a task.'
+        : 'Provider directo listo. Pregunta algo o describe una tarea.';
+    }
+
+    const capabilities: string[] = [];
+    if (conn.caps.coder) capabilities.push(app.locale === 'en' ? 'autonomous coding' : 'coding autónomo');
+    if (conn.caps.fim) capabilities.push('FIM');
+    if (conn.caps.vision) capabilities.push(app.locale === 'en' ? 'vision' : 'visión');
+    if (conn.caps.webSearch) capabilities.push(app.locale === 'en' ? 'web search' : 'búsqueda web');
+    if (conn.caps.oracleCall) capabilities.push('oracle');
+
+    if (capabilities.length === 0) {
+      return app.locale === 'en'
+        ? 'This web UI controls the server-side model and backend capabilities.'
+        : 'Esta UI web controla el modelo del server y las capacidades expuestas por el backend.';
+    }
+
+    return app.locale === 'en'
+      ? `Active server capabilities: ${capabilities.join(', ')}.`
+      : `Capacidades activas del server: ${capabilities.join(', ')}.`;
+  });
+
+  const activeSessionTitle = $derived(
+    app.chatSessions.find(s => s.id === app.activeChatId)?.title ||
+    (app.locale === 'en' ? 'New conversation' : 'Nueva conversación')
+  );
 </script>
 
 <div class="chat-view">
   <!-- Topbar -->
   <div class="topbar">
-    <button class="model-pill">
-      <span class="model-dot" class:dot-error={ws.status === 'error' || ws.status === 'closed'}></span>
-      {conn.caps.agentModel !== '—'
-        ? conn.caps.agentModel
-        : conn.config.mode === 'direct'
-          ? (conn.config.model ?? 'No model')
-          : (ws.status === 'connected' || ws.status === 'connecting')
-            ? conn.config.serverUrl.replace(/^https?:\/\//, '').replace(/\/$/, '')
-            : 'Not connected'}
-      <svg viewBox="0 0 16 16" fill="currentColor" class="arr">
-        <path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/>
-      </svg>
-    </button>
+    {#if !app.sidebarOpen}
+      <button class="icon-btn sidebar-toggle" aria-label="Toggle Sidebar" title="Toggle Sidebar" onclick={() => app.sidebarOpen = true}>
+        <svg viewBox="0 0 16 16" fill="currentColor">
+          <path fill-rule="evenodd" d="M2 3.5a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5z"/>
+        </svg>
+      </button>
+    {/if}
+    <div class="topbar-copy" class:shifted={!app.sidebarOpen}>
+      <div class="topbar-kicker">{app.locale === 'en' ? 'conversation surface' : 'superficie conversacional'}</div>
+      <div class="topbar-title">{activeSessionTitle}</div>
+    </div>
+    <ModelSelector tone="chat" />
     <div class="topbar-actions">
-      <button class="icon-btn" aria-label="Search">
-        <svg viewBox="0 0 16 16" fill="currentColor"><path d="M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001q.044.06.098.115l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85a1 1 0 0 0-.115-.099zM12 6.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0"/></svg>
+      <button class="icon-btn incognito-btn" class:active={app.incognito} aria-label={copy.incognito} title={copy.incognito} onclick={() => app.incognito = !app.incognito}>
+        <svg viewBox="0 0 16 16" fill="currentColor">
+          <path d="M7.5 1A5.5 5.5 0 0 0 2 6.5C2 9.5 4.5 12 7.5 12s5.5-2.5 5.5-5.5A5.5 5.5 0 0 0 7.5 1zm3.7.8a4.5 4.5 0 1 1-7.4 0 4.5 4.5 0 0 1 7.4 0zM8 8.5a.5.5 0 0 1-1 0V4a.5.5 0 0 1 1 0v4.5zM7.5 10a.5.5 0 1 1 0-1 .5.5 0 0 1 0 1z"/>
+        </svg>
       </button>
     </div>
   </div>
 
   <!-- Messages -->
-  <div class="msgs">
+  <div class="msgs" bind:this={msgsContainer}>
     {#if app.messages.length === 0}
       <div class="empty-chat">
         <div class="empty-logo">⚡</div>
         <h2 class="empty-h">blazer<em>coder</em></h2>
-        <p class="empty-sub">Ask anything or describe a task. Tools available: ReadFile, EditFile, Grep, Bash, Git…</p>
+        <p class="empty-sub">
+          {#if app.locale === 'en'}
+            Ask anything or describe a task.
+          {:else}
+            Pregunta cualquier cosa o describe una tarea.
+          {/if}
+          <br />
+          {emptyCapabilitiesCopy}
+        </p>
       </div>
     {/if}
     {#each app.messages as msg (msg.id)}
@@ -129,19 +265,22 @@
           {/if}
 
           {#if msg.isThinking && msg.thinkingContent}
-            <div class="think-block">
+            <div class="think-block" class:pulse={!msg.done}>
               <button
                 class="think-toggle"
                 onclick={() => toggleThinking(msg.id)}
               >
                 <span class="think-icon">✦</span>
-                {expandedThinking.has(msg.id) ? 'Hide' : 'Thinking'}
+                <span class="think-lbl">{expandedThinking.has(msg.id) ? 'Hide' : 'Thinking'}</span>
+                {#if !msg.done}
+                  <span class="think-spinner"></span>
+                {/if}
                 <svg class="think-arr" class:open={expandedThinking.has(msg.id)} viewBox="0 0 16 16" fill="currentColor">
                   <path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/>
                 </svg>
               </button>
               {#if expandedThinking.has(msg.id)}
-                <div class="think-content">
+                <div class="think-content" transition:slide={{axis: 'y', duration: 250}}>
                   <!-- eslint-disable-next-line svelte/no-at-html-tags -->
                   {@html renderContent(msg.thinkingContent)}
                 </div>
@@ -176,30 +315,48 @@
   padding: 11px 20px; border-bottom: 1px solid var(--border);
   background: var(--surface); flex-shrink: 0;
 }
-.model-pill {
-  display: flex; align-items: center; gap: 7px;
-  background: var(--surface-2); border: 1px solid var(--border-2);
-  padding: 5px 12px; border-radius: 20px;
-  cursor: pointer; font-size: 12.5px; font-weight: 500;
-  font-family: inherit; transition: border-color 0.1s;
+.sidebar-toggle {
+  margin-right: 4px;
 }
-.model-dot {
-  width: 6px; height: 6px; border-radius: 50%;
-  background: var(--green); box-shadow: 0 0 6px rgba(74,222,128,0.6);
-  transition: background 0.2s;
+.topbar-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
-.model-dot.dot-error { background: var(--red); box-shadow: 0 0 6px rgba(248,113,113,0.5); }
-.arr { width: 10px; height: 10px; color: var(--text-3); }
-.topbar-actions { margin-left: auto; display: flex; gap: 4px; }
+.topbar-kicker {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--text-3);
+}
+.topbar-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+.topbar-actions { margin-left: auto; display: flex; gap: 6px; }
 .icon-btn {
-  width: 30px; height: 30px; background: transparent;
+  width: 32px; height: 32px; background: transparent;
   border: 1px solid var(--border); color: var(--text-3);
   border-radius: var(--r-sm); cursor: pointer;
   display: flex; align-items: center; justify-content: center;
-  transition: all 0.1s;
+  transition: all 0.15s ease;
 }
-.icon-btn:hover { background: var(--surface-2); color: var(--text-2); }
-.icon-btn svg { width: 13px; height: 13px; }
+.icon-btn:hover { background: var(--surface-2); color: var(--text); border-color: rgba(124,106,247,0.3); }
+.icon-btn svg { width: 14px; height: 14px; }
+
+.incognito-btn.active {
+  background: rgba(155,135,255,0.1);
+  border-color: rgba(155,135,255,0.4);
+  color: var(--accent);
+}
+.incognito-btn.active svg {
+  filter: drop-shadow(0 0 4px rgba(155,135,255,0.4));
+}
+
+@media (max-width: 720px) {
+  .topbar-copy { display: none; }
+}
 
 /* Messages */
 .msgs {
@@ -292,8 +449,12 @@
   margin-bottom: 5px;
   border: 1px solid rgba(155,135,255,0.2);
   border-radius: var(--r-sm);
-  overflow: hidden;
   background: rgba(155,135,255,0.03);
+  transition: all 0.3s;
+}
+.think-block.pulse {
+  border-color: rgba(155,135,255,0.4);
+  box-shadow: 0 0 8px rgba(155,135,255,0.1);
 }
 .think-toggle {
   display: flex; align-items: center; gap: 6px;
@@ -304,6 +465,15 @@
 }
 .think-toggle:hover { color: var(--accent); }
 .think-icon { color: var(--accent); font-size: 10px; }
+.think-lbl { flex-shrink: 0; }
+.think-spinner {
+  width: 12px; height: 12px; border-radius: 50%;
+  border: 2px solid rgba(155,135,255,0.2);
+  border-top-color: var(--accent);
+  animation: spin 0.8s linear infinite;
+  margin-left: 4px;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
 .think-arr {
   width: 9px; height: 9px; margin-left: auto; flex-shrink: 0;
   transition: transform 0.15s;
@@ -315,6 +485,7 @@
   font-size: 12px; color: var(--text-3); line-height: 1.65;
   border-top: 1px solid rgba(155,135,255,0.12);
   font-style: italic;
+  overflow: hidden;
 }
 
 /* Bubble */
@@ -361,8 +532,73 @@
   border-radius: var(--r-sm); padding: 10px 13px; margin-top: 8px;
   overflow-x: auto; white-space: pre;
 }
-:global(.bubble .pre-lang) {
-  font-size: 10px; color: var(--text-3); font-family: var(--font-mono);
-  margin-bottom: 4px; margin-top: 8px;
+.msg-wrap :global(pre) {
+  background: var(--bg); border: 1px solid var(--border);
+  border-radius: 0 0 var(--r-sm) var(--r-sm);
+  padding: 12px; font-family: var(--font-mono); font-size: 12.5px;
+  overflow-x: auto; margin-top: 0; line-height: 1.5;
 }
+.msg-wrap :global(.pre-lang) {
+  background: var(--surface); border: 1px solid var(--border); border-bottom: none;
+  border-radius: var(--r-sm) var(--r-sm) 0 0;
+  padding: 4px 10px; font-size: 11px; font-family: var(--font-mono); color: var(--text-3);
+  text-transform: uppercase; font-weight: 600; letter-spacing: 0.05em; display: inline-block;
+  margin-top: 10px; border-top-left-radius: var(--r-sm); border-top-right-radius: var(--r-sm);
+  width: 100%; border-bottom: 1px solid var(--border);
+}
+.msg-wrap :global(code) {
+  background: rgba(124,106,247,0.1); color: var(--accent);
+  padding: 2px 4px; border-radius: 4px; font-family: var(--font-mono); font-size: 0.9em;
+}
+.msg-wrap :global(pre code) {
+  background: transparent; color: var(--text-2); padding: 0; border-radius: 0;
+}
+.msg-wrap :global(ul), .msg-wrap :global(ol) {
+  padding-left: 24px; margin: 6px 0;
+}
+.msg-wrap :global(li) {
+  margin-bottom: 2px;
+}
+.msg-wrap :global(blockquote) {
+  border-left: 3px solid rgba(124,106,247,0.4);
+  padding-left: 12px; margin: 8px 0;
+  color: var(--text-3); font-style: italic;
+}
+.msg-wrap :global(h1), .msg-wrap :global(h2), .msg-wrap :global(h3) {
+  margin: 16px 0 8px; color: var(--text); font-weight: 600;
+}
+.msg-wrap :global(h1) { font-size: 1.25em; }
+.msg-wrap :global(h2) { font-size: 1.15em; }
+.msg-wrap :global(h3) { font-size: 1.05em; }
+
+/* Tables */
+.msg-wrap :global(.table-wrap) {
+  overflow-x: auto;
+  margin: 12px 0;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+}
+.msg-wrap :global(table) {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+}
+.msg-wrap :global(th), .msg-wrap :global(td) {
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  text-align: left;
+}
+.msg-wrap :global(th) {
+  background: var(--surface);
+  font-weight: 600;
+  color: var(--text-2);
+}
+.msg-wrap :global(tr:nth-child(even)) {
+  background: rgba(0, 0, 0, 0.02);
+}
+.msg-wrap.assistant :global(tr:nth-child(even)) {
+  background: rgba(255, 255, 255, 0.02);
+}
+.msg-wrap :global(a) { color: var(--accent); text-decoration: none; }
+.msg-wrap :global(a:hover) { text-decoration: underline; }
 </style>

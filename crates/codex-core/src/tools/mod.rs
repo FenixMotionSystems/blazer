@@ -2,15 +2,12 @@ use std::collections::HashMap;
 
 // Re-export tool types from codex-common (single source of truth)
 pub use codex_common::tools::{
-    ToolType, BashConfig, BashPermission,
-    SecurityRules, AppToolConfig, AppSettings, ProjectToolConfig,
-    PermissionEvaluator, PermissionResult,
+    AppSettings, AppToolConfig, BashConfig, BashPermission, PermissionEvaluator, PermissionResult,
+    ProjectToolConfig, SecurityRules, ToolType,
 };
 
 // Re-export execution types from codex-common protocol (also single source)
-pub use codex_common::protocol::{
-    ToolStatus, ToolExecution, ToolExecutionResult, ToolMetadata,
-};
+pub use codex_common::protocol::{ToolExecution, ToolExecutionResult, ToolMetadata, ToolStatus};
 
 /// Tool implementations
 pub mod bash;
@@ -33,6 +30,7 @@ pub use system_prompt::*;
 pub struct ToolExecutor {
     timeout_seconds: u64,
     pending_approvals: HashMap<String, ToolExecution>,
+    host_capabilities_manifest: Option<String>,
 }
 
 impl ToolExecutor {
@@ -40,10 +38,26 @@ impl ToolExecutor {
         Self {
             timeout_seconds,
             pending_approvals: HashMap::new(),
+            host_capabilities_manifest: None,
         }
     }
 
-    pub async fn execute(&self, tool: ToolType, args: serde_json::Value) -> anyhow::Result<ToolExecutionResult> {
+    pub fn new_with_host_capabilities(
+        timeout_seconds: u64,
+        host_capabilities_manifest: Option<String>,
+    ) -> Self {
+        Self {
+            timeout_seconds,
+            pending_approvals: HashMap::new(),
+            host_capabilities_manifest,
+        }
+    }
+
+    pub async fn execute(
+        &self,
+        tool: ToolType,
+        args: serde_json::Value,
+    ) -> anyhow::Result<ToolExecutionResult> {
         let start = std::time::Instant::now();
 
         let result = match tool {
@@ -70,19 +84,71 @@ impl ToolExecutor {
             ToolType::WebSearch => Err(anyhow::anyhow!("WebSearch must be executed by the client")),
 
             // Vision — delegated to server (loads vision model on-demand)
-            ToolType::ImageAnalysis => Err(anyhow::anyhow!("ImageAnalysis must be executed by the server")),
+            ToolType::ImageAnalysis => Err(anyhow::anyhow!(
+                "ImageAnalysis must be executed by the server"
+            )),
 
             // Sub-agent — handled by agent orchestrator, not tool executor
-            ToolType::SubAgent => Err(anyhow::anyhow!("SubAgent must be handled by the agent orchestrator")),
-            
+            ToolType::SubAgent => Err(anyhow::anyhow!(
+                "SubAgent must be handled by the agent orchestrator"
+            )),
+
+            // MCP — handled by agent orchestrator, not tool executor
+            ToolType::McpCall => Err(anyhow::anyhow!(
+                "McpCall must be handled by the agent orchestrator"
+            )),
+
+            // Host/runtime discovery — executed locally by the current host
+            ToolType::HostCapabilities => {
+                let topic = args
+                    .get("topic")
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("all");
+
+                match self.host_capabilities_manifest.as_deref() {
+                    Some(manifest) => {
+                        let output = if topic.eq_ignore_ascii_case("all") {
+                            manifest.to_string()
+                        } else {
+                            match serde_json::from_str::<serde_json::Value>(manifest) {
+                                Ok(value) => {
+                                    if let Some(section) = value.get(topic) {
+                                        serde_json::to_string_pretty(section)?
+                                    } else {
+                                        serde_json::to_string_pretty(&serde_json::json!({
+                                            "error": format!("unknown host capability topic '{}'", topic),
+                                            "available_topics": ["all", "workspace", "attachments", "artifacts", "memory", "multimodal", "backend", "policy"]
+                                        }))?
+                                    }
+                                }
+                                Err(_) => manifest.to_string(),
+                            }
+                        };
+                        Ok(output)
+                    }
+                    None => Ok(serde_json::to_string_pretty(&serde_json::json!({
+                        "runtime": "unknown",
+                        "message": "No host capability manifest was provided for this agent run."
+                    }))?),
+                }
+            }
+
             // Ask user — handled by agent orchestrator, not tool executor
-            ToolType::AskUser => Err(anyhow::anyhow!("AskUser must be handled by the agent orchestrator")),
+            ToolType::AskUser => Err(anyhow::anyhow!(
+                "AskUser must be handled by the agent orchestrator"
+            )),
 
             // Todo tools — handled by agent orchestrator (state lives in TodoList)
-            ToolType::TodoCreate | ToolType::TodoEdit | ToolType::TodoDelete |
-            ToolType::TodoComplete | ToolType::TodoReorder | ToolType::TodoRead => {
-                Err(anyhow::anyhow!("Todo tools must be handled by the agent orchestrator"))
-            }
+            ToolType::TodoCreate
+            | ToolType::TodoEdit
+            | ToolType::TodoDelete
+            | ToolType::TodoComplete
+            | ToolType::TodoReorder
+            | ToolType::TodoRead => Err(anyhow::anyhow!(
+                "Todo tools must be handled by the agent orchestrator"
+            )),
 
             // Code intelligence
             ToolType::Lsp => Err(anyhow::anyhow!("LSP tool not yet implemented")),

@@ -146,11 +146,7 @@ impl SnapshotManager {
     /// Returns at most `limit` entries. The snapshots are reconstructed by
     /// parsing the structured commit messages written by [`take_snapshot`](Self::take_snapshot).
     pub fn list(&self, limit: usize) -> Result<Vec<Snapshot>, SnapshotError> {
-        let output = self.git(&[
-            "log",
-            "--format=%H%n%s%n%b%n---",
-            &format!("-{}", limit),
-        ])?;
+        let output = self.git(&["log", "--format=%H%n%s%n%b%n---", &format!("-{}", limit)])?;
         parse_snapshot_log(&output)
     }
 

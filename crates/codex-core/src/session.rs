@@ -1,8 +1,13 @@
+use anyhow::Result;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use codex_common::{
+    ChatMessage as ProtocolChatMessage, MessageRole, Session as ProtocolSession, ToolExecution,
+    ToolExecutionResult, ToolMetadata, ToolStatus,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -21,10 +26,45 @@ pub enum SessionEntry {
         project_dir: Option<String>,
         ts: String,
     },
-    User       { content: String, ts: String },
-    Assistant  { content: String, ts: String },
-    ToolCall   { name: String, args: Value, result: String, ts: String },
-    Compaction { summary: String, part: u32, ts: String },
+    User {
+        content: String,
+        ts: String,
+    },
+    Assistant {
+        content: String,
+        ts: String,
+    },
+    ToolCall {
+        name: String,
+        args: Value,
+        result: String,
+        ts: String,
+    },
+    Attachment {
+        file_id: String,
+        original_name: String,
+        stored_path: String,
+        mime_type: String,
+        kind: String,
+        size_bytes: u64,
+        #[serde(default)]
+        preview: Option<String>,
+        ts: String,
+    },
+    SessionMeta {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        preview: Option<String>,
+        #[serde(default)]
+        mode: Option<String>,
+        ts: String,
+    },
+    Compaction {
+        summary: String,
+        part: u32,
+        ts: String,
+    },
 }
 
 // =============================================================================
@@ -40,17 +80,34 @@ pub struct SessionStore {
 }
 
 impl SessionStore {
-    /// Opens (or creates) the session file for `session_id`.
+    /// Opens (or creates) the session file for a project directory.
     /// If the file is new, writes a `SessionStart` entry as the first line.
-    pub fn new(session_id: &str) -> anyhow::Result<Self> {
-        let dir = blazer_sessions_dir();
-        std::fs::create_dir_all(&dir)?;
+    pub fn new_for_project(project_dir: &Path, session_id: &str) -> anyhow::Result<Self> {
+        Self::new_in_dir(blazer_sessions_dir_for_project(project_dir), session_id)
+    }
 
-        let path = dir.join(format!("{}.jsonl", session_id));
-        let is_new = !path.exists() || std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(true);
+    /// Opens (or creates) the session file inside the provided base directory.
+    /// Layout: `base_dir/<session_id>/conversation.jsonl`
+    pub fn new_in_dir(base_dir: impl AsRef<Path>, session_id: &str) -> anyhow::Result<Self> {
+        let dir = base_dir.as_ref().to_path_buf();
+        // Ensure both the sessions root and the per-session subdir exist.
+        let sess_dir = session_dir(&dir, session_id);
+        std::fs::create_dir_all(&sess_dir)?;
+        // Also pre-create asset and memory subdirs.
+        let _ = std::fs::create_dir_all(session_assets_dir(&dir, session_id));
+        let _ = std::fs::create_dir_all(session_memory_dir(&dir, session_id));
+
+        let path = session_file_path(&dir, session_id);
+        let is_new = !path.exists()
+            || std::fs::metadata(&path)
+                .map(|m| m.len() == 0)
+                .unwrap_or(true);
 
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
-        let mut store = Self { path, writer: BufWriter::new(file) };
+        let mut store = Self {
+            path,
+            writer: BufWriter::new(file),
+        };
 
         if is_new {
             let project_dir = find_project_root(std::env::current_dir().ok().as_deref())
@@ -63,7 +120,7 @@ impl SessionStore {
             })?;
 
             // Update the local index
-            update_session_index(session_id, project_dir.as_deref())?;
+            update_session_index_in_dir(&dir, session_id, project_dir.as_deref(), None, None)?;
         }
 
         Ok(store)
@@ -99,6 +156,50 @@ impl SessionStore {
     pub fn path(&self) -> &PathBuf {
         &self.path
     }
+
+    pub fn append_metadata(
+        &mut self,
+        title: Option<&str>,
+        preview: Option<&str>,
+        mode: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let title = title
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+        let preview = preview
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+        let mode = mode
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+
+        if title.is_none() && preview.is_none() && mode.is_none() {
+            return Ok(());
+        }
+
+        // Keep index in sync with title/preview changes.
+        if (title.is_some() || preview.is_some()) {
+            if let Some(dir) = self.path.parent() {
+                let _ = update_session_index_in_dir(
+                    dir,
+                    self.path.file_stem().and_then(|s| s.to_str()).unwrap_or(""),
+                    None,
+                    title.as_deref(),
+                    preview.as_deref(),
+                );
+            }
+        }
+
+        self.append(&SessionEntry::SessionMeta {
+            title,
+            preview,
+            mode,
+            ts: now_ts(),
+        })
+    }
 }
 
 // =============================================================================
@@ -109,6 +210,10 @@ impl SessionStore {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionIndexEntry {
     pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub preview: Option<String>,
     pub project_dir: Option<String>,
     pub created_at: String,
     pub last_updated: String,
@@ -117,7 +222,19 @@ pub struct SessionIndexEntry {
 /// Append or update the local session index.
 /// Index is at `~/.blazer/sessions/index.json`.
 pub fn update_session_index(session_id: &str, project_dir: Option<&str>) -> anyhow::Result<()> {
-    let index_path = blazer_sessions_dir().join("index.json");
+    let sessions_dir =
+        blazer_sessions_dir_for_project(Path::new(project_dir.as_deref().unwrap_or(".")));
+    update_session_index_in_dir(sessions_dir, session_id, project_dir, None, None)
+}
+
+pub fn update_session_index_in_dir(
+    base_dir: impl AsRef<Path>,
+    session_id: &str,
+    project_dir: Option<&str>,
+    title: Option<&str>,
+    preview: Option<&str>,
+) -> anyhow::Result<()> {
+    let index_path = base_dir.as_ref().join("index.json");
 
     let mut entries: Vec<SessionIndexEntry> = if index_path.exists() {
         let data = std::fs::read_to_string(&index_path).unwrap_or_default();
@@ -127,11 +244,22 @@ pub fn update_session_index(session_id: &str, project_dir: Option<&str>) -> anyh
     };
 
     let ts = now_ts();
+    let title = title.map(|s| s.to_string());
+    let preview = preview.map(|s| s.to_string());
+
     if let Some(existing) = entries.iter_mut().find(|e| e.id == session_id) {
         existing.last_updated = ts;
+        if title.is_some() {
+            existing.title = title;
+        }
+        if preview.is_some() {
+            existing.preview = preview;
+        }
     } else {
         entries.push(SessionIndexEntry {
             id: session_id.to_string(),
+            title,
+            preview,
             project_dir: project_dir.map(|s| s.to_string()),
             created_at: ts.clone(),
             last_updated: ts,
@@ -143,9 +271,34 @@ pub fn update_session_index(session_id: &str, project_dir: Option<&str>) -> anyh
     Ok(())
 }
 
+/// Remove a session from the index (call on deletion).
+pub fn remove_from_session_index_in_dir(
+    base_dir: impl AsRef<Path>,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    let index_path = base_dir.as_ref().join("index.json");
+    if !index_path.exists() {
+        return Ok(());
+    }
+    let data = std::fs::read_to_string(&index_path).unwrap_or_default();
+    let mut entries: Vec<SessionIndexEntry> = serde_json::from_str(&data).unwrap_or_default();
+    let before = entries.len();
+    entries.retain(|e| e.id != session_id);
+    if entries.len() != before {
+        std::fs::write(&index_path, serde_json::to_string_pretty(&entries)?)?;
+    }
+    Ok(())
+}
+
 /// Load the session index. Returns empty vec if index doesn't exist yet.
 pub fn load_session_index() -> anyhow::Result<Vec<SessionIndexEntry>> {
-    let index_path = blazer_sessions_dir().join("index.json");
+    load_session_index_in_dir(blazer_sessions_dir_for_project(Path::new("."))) // WARNING: Need to fix caller to pass correct path
+}
+
+pub fn load_session_index_in_dir(
+    base_dir: impl AsRef<Path>,
+) -> anyhow::Result<Vec<SessionIndexEntry>> {
+    let index_path = base_dir.as_ref().join("index.json");
     if !index_path.exists() {
         return Ok(Vec::new());
     }
@@ -159,6 +312,172 @@ pub fn sessions_for_project(project_dir: &str) -> anyhow::Result<Vec<SessionInde
         .into_iter()
         .filter(|e| e.project_dir.as_deref() == Some(project_dir))
         .collect())
+}
+
+// =============================================================================
+// Session retention / pruning
+// =============================================================================
+
+#[derive(Debug, Clone)]
+pub struct SessionRetentionPolicy {
+    /// Delete sessions older than this many days (0 = no limit).
+    pub retention_days: u32,
+    /// Keep only the N most-recently-updated sessions (0 = no limit).
+    pub max_count: u32,
+    /// Delete oldest sessions once the combined size exceeds this MiB (0 = no limit).
+    pub max_total_mb: u32,
+}
+
+/// Returns the total size in bytes of a directory tree (best-effort).
+fn dir_size(path: &Path) -> u64 {
+    if !path.exists() {
+        return 0;
+    }
+    let Ok(rd) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    rd.flatten()
+        .map(|e| {
+            let meta = e.metadata().ok();
+            if meta.as_ref().map_or(false, |m| m.is_dir()) {
+                dir_size(&e.path())
+            } else {
+                meta.map_or(0, |m| m.len())
+            }
+        })
+        .sum()
+}
+
+/// Prune sessions according to policy. Returns the number of sessions deleted.
+/// This is an async fn because deleting worktree directories can be large;
+/// `worktrees_dir` is the server's `data/worktrees` root (optional).
+pub async fn prune_sessions(
+    sessions_dir: &Path,
+    worktrees_dir: Option<&Path>,
+    policy: &SessionRetentionPolicy,
+) -> anyhow::Result<usize> {
+    if policy.retention_days == 0 && policy.max_count == 0 && policy.max_total_mb == 0 {
+        return Ok(0);
+    }
+
+    let mut entries = load_session_index_in_dir(sessions_dir)?;
+    if entries.is_empty() {
+        return Ok(0);
+    }
+
+    // Always work newest-first.
+    entries.sort_by(|a, b| b.last_updated.cmp(&a.last_updated));
+
+    let mut to_delete: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let now = Utc::now();
+
+    // 1. Age-based retention.
+    if policy.retention_days > 0 {
+        let cutoff = now - chrono::Duration::days(policy.retention_days as i64);
+        for entry in &entries {
+            if let Ok(dt) = DateTime::parse_from_rfc3339(&entry.last_updated) {
+                if dt.with_timezone(&Utc) < cutoff {
+                    to_delete.insert(entry.id.clone());
+                }
+            }
+        }
+    }
+
+    // 2. Count-based FIFO.
+    if policy.max_count > 0 {
+        for entry in entries.iter().skip(policy.max_count as usize) {
+            to_delete.insert(entry.id.clone());
+        }
+    }
+
+    // 3. Size-based (skip already-condemned sessions).
+    if policy.max_total_mb > 0 {
+        let max_bytes = (policy.max_total_mb as u64) * 1024 * 1024;
+        let mut total: u64 = 0;
+        for entry in &entries {
+            if to_delete.contains(&entry.id) {
+                continue;
+            }
+            let jsonl_bytes = std::fs::metadata(session_file_path(sessions_dir, &entry.id))
+                .map_or(0, |m| m.len());
+            let wt_bytes = worktrees_dir
+                .map(|d| dir_size(&d.join("sessions").join(&entry.id)))
+                .unwrap_or(0);
+            let session_bytes = jsonl_bytes + wt_bytes;
+
+            if total + session_bytes > max_bytes {
+                to_delete.insert(entry.id.clone());
+            } else {
+                total += session_bytes;
+            }
+        }
+    }
+
+    let count = to_delete.len();
+    for id in &to_delete {
+        // Delete the entire session directory (contains jsonl + assets + memory)
+        let sdir = session_dir(sessions_dir, id);
+        if sdir.exists() {
+            let _ = tokio::fs::remove_dir_all(&sdir).await;
+        }
+        // Also clean up any leftover separate worktree (legacy path, in case it exists)
+        if let Some(wdir) = worktrees_dir {
+            let wt = wdir.join("sessions").join(id);
+            if wt.exists() {
+                let _ = tokio::fs::remove_dir_all(wt).await;
+            }
+        }
+        let _ = remove_from_session_index_in_dir(sessions_dir, id);
+    }
+
+    Ok(count)
+}
+
+pub fn load_protocol_sessions(base_dir: &Path) -> Result<Vec<ProtocolSession>> {
+    if !base_dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut sessions = Vec::new();
+    for entry in std::fs::read_dir(base_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        // New layout: each session is a subdirectory containing conversation.jsonl
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(session_id) = path.file_name().and_then(|v| v.to_str()) else {
+            continue;
+        };
+        // Skip non-UUID-looking names (e.g. stray dirs)
+        if session_id == "index.json" {
+            continue;
+        }
+        let jsonl = session_file_path(base_dir, session_id);
+        if !jsonl.exists() {
+            continue;
+        }
+        if let Some((session, _messages)) = load_protocol_session(base_dir, session_id)? {
+            sessions.push(session);
+        }
+    }
+
+    sessions.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+    Ok(sessions)
+}
+
+pub fn load_protocol_session(
+    base_dir: &Path,
+    session_id: &str,
+) -> Result<Option<(ProtocolSession, Vec<ProtocolChatMessage>)>> {
+    let path = session_file_path(base_dir, session_id);
+    if !path.exists() {
+        return Ok(None);
+    }
+
+    let entries = load_entries_from_path(&path)?;
+    let (session, messages) = protocol_session_from_entries(session_id, entries);
+    Ok(Some((session, messages)))
 }
 
 // =============================================================================
@@ -190,12 +509,23 @@ pub fn find_project_root(from: Option<&Path>) -> Option<PathBuf> {
 // Helpers
 // =============================================================================
 
-/// `~/.blazer/sessions/`
-pub fn blazer_sessions_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".blazer")
-        .join("sessions")
+/// Generates a sanitized workspace ID string from a path.
+/// E.g. `/home/user/my_app` -> `home-user-my_app`
+pub fn workspace_id_from_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    let slug: String = s
+        .chars()
+        .map(|c| match c {
+            'A'..='Z' => c.to_ascii_lowercase(),
+            'a'..='z' | '0'..='9' => c,
+            _ => '-',
+        })
+        .collect();
+    // Reduce multiple dashes
+    slug.split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 /// `~/.blazer/` root
@@ -205,7 +535,291 @@ pub fn blazer_dir() -> PathBuf {
         .join(".blazer")
 }
 
+/// `~/.blazer/workspaces/`
+pub fn blazer_workspaces_dir() -> PathBuf {
+    blazer_dir().join("workspaces")
+}
+
+/// Helper that computes the sessions_dir for a given project.
+/// `~/.blazer/workspaces/<workspace_id>/sessions/`
+pub fn blazer_sessions_dir_for_project(project_dir: &Path) -> PathBuf {
+    let ws_id = workspace_id_from_path(project_dir);
+    blazer_workspaces_dir().join(ws_id).join("sessions")
+}
+
 /// Current UTC timestamp in RFC 3339 format.
 pub fn now_ts() -> String {
     Utc::now().to_rfc3339()
+}
+
+/// Returns the directory path for a single session.
+/// Layout: `base_dir/<session_id>/`
+pub fn session_dir(base_dir: &Path, session_id: &str) -> PathBuf {
+    base_dir.join(session_id)
+}
+
+/// Returns the full path to a session's JSONL transcript file.
+/// Layout: `base_dir/<session_id>/conversation.jsonl`
+pub fn session_file_path(base_dir: &Path, session_id: &str) -> PathBuf {
+    session_dir(base_dir, session_id).join("conversation.jsonl")
+}
+
+/// Returns the assets directory for a session.
+/// Layout: `base_dir/<session_id>/assets/`
+pub fn session_assets_dir(base_dir: &Path, session_id: &str) -> PathBuf {
+    session_dir(base_dir, session_id).join("assets")
+}
+
+/// Returns the memory directory for a session.
+/// Layout: `base_dir/<session_id>/memory/`
+pub fn session_memory_dir(base_dir: &Path, session_id: &str) -> PathBuf {
+    session_dir(base_dir, session_id).join("memory")
+}
+
+/// One-time migration: moves any flat `<uuid>.jsonl` files in `base_dir`
+/// to the new `<uuid>/conversation.jsonl` layout.
+/// Safe to call on every startup — already-migrated sessions are skipped.
+pub fn migrate_flat_sessions(base_dir: &Path) -> anyhow::Result<usize> {
+    if !base_dir.exists() {
+        return Ok(0);
+    }
+    let mut migrated = 0usize;
+    for entry in std::fs::read_dir(base_dir)?.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        // Skip if already migrated (target dir already exists).
+        let target_dir = session_dir(base_dir, stem);
+        let target_file = session_file_path(base_dir, stem);
+        if target_file.exists() {
+            continue;
+        }
+        if let Err(e) =
+            std::fs::create_dir_all(&target_dir).and_then(|_| std::fs::rename(&path, &target_file))
+        {
+            eprintln!(
+                "[codex] migrate_flat_sessions: failed to migrate {} → {}: {}",
+                path.display(),
+                target_file.display(),
+                e
+            );
+        } else {
+            migrated += 1;
+        }
+    }
+    Ok(migrated)
+}
+
+fn load_entries_from_path(path: &Path) -> Result<Vec<SessionEntry>> {
+    let reader = BufReader::new(File::open(path)?);
+    let mut entries = Vec::new();
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(entry) = serde_json::from_str::<SessionEntry>(&line) {
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
+fn protocol_session_from_entries(
+    session_id: &str,
+    entries: Vec<SessionEntry>,
+) -> (ProtocolSession, Vec<ProtocolChatMessage>) {
+    let mut project_dir: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut preview: Option<String> = None;
+    let mut mode: Option<String> = None;
+    let mut created_at = Utc::now();
+    let mut updated_at = created_at;
+    let mut messages: Vec<ProtocolChatMessage> = Vec::new();
+
+    for entry in entries {
+        match entry {
+            SessionEntry::SessionStart {
+                project_dir: session_project_dir,
+                ts,
+                ..
+            } => {
+                project_dir = session_project_dir;
+                let parsed = parse_rfc3339_ts(&ts);
+                created_at = parsed;
+                updated_at = parsed;
+            }
+            SessionEntry::SessionMeta {
+                title: meta_title,
+                preview: meta_preview,
+                mode: meta_mode,
+                ts,
+            } => {
+                if meta_title
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+                {
+                    title = meta_title;
+                }
+                if meta_preview
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+                {
+                    preview = meta_preview;
+                }
+                if meta_mode
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+                {
+                    mode = meta_mode;
+                }
+                updated_at = parse_rfc3339_ts(&ts);
+            }
+            SessionEntry::User { content, ts } => {
+                updated_at = parse_rfc3339_ts(&ts);
+                messages.push(ProtocolChatMessage {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    role: MessageRole::User,
+                    content,
+                    thinking: None,
+                    tools: Vec::new(),
+                    timestamp: updated_at,
+                });
+            }
+            SessionEntry::Assistant { content, ts } => {
+                updated_at = parse_rfc3339_ts(&ts);
+                messages.push(ProtocolChatMessage {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    role: MessageRole::Assistant,
+                    content: sanitize_assistant_content(&content),
+                    thinking: None,
+                    tools: Vec::new(),
+                    timestamp: updated_at,
+                });
+            }
+            SessionEntry::ToolCall {
+                name,
+                args,
+                result,
+                ts,
+            } => {
+                updated_at = parse_rfc3339_ts(&ts);
+                if let Some(last_assistant) = messages
+                    .iter_mut()
+                    .rev()
+                    .find(|message| matches!(message.role, MessageRole::Assistant))
+                {
+                    last_assistant.tools.push(ToolExecution {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        tool_name: name,
+                        args,
+                        status: ToolStatus::Success { duration_ms: 0 },
+                        result: Some(ToolExecutionResult {
+                            success: true,
+                            output: result,
+                            error: None,
+                            metadata: ToolMetadata {
+                                duration_ms: 0,
+                                bytes_read: None,
+                                bytes_written: None,
+                                files_affected: Vec::new(),
+                            },
+                        }),
+                    });
+                }
+            }
+            SessionEntry::Attachment { .. } => {}
+            SessionEntry::Compaction { .. } => {}
+        }
+    }
+
+    let derived_title = title.unwrap_or_else(|| {
+        messages
+            .iter()
+            .find(|message| matches!(message.role, MessageRole::User))
+            .map(|message| truncate(&message.content, 60))
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "New conversation".to_string())
+    });
+
+    let derived_preview = preview.or_else(|| {
+        messages.iter().rev().find_map(|message| {
+            let snippet = truncate(&message.content, 120);
+            if snippet.is_empty() {
+                None
+            } else {
+                Some(snippet)
+            }
+        })
+    });
+
+    (
+        ProtocolSession {
+            id: session_id.to_string(),
+            name: derived_title,
+            preview: derived_preview,
+            mode: mode.unwrap_or_else(|| "chat".to_string()),
+            workspace: project_dir.unwrap_or_else(|| "server".to_string()),
+            created_at,
+            updated_at,
+            message_count: messages.len(),
+            ephemeral: false,
+        },
+        messages,
+    )
+}
+
+fn parse_rfc3339_ts(value: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(value)
+        .map(|ts| ts.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now())
+}
+
+fn sanitize_assistant_content(content: &str) -> String {
+    let without_think = strip_tag_blocks(content, "think");
+    let without_tools = strip_tag_blocks(&without_think, "tool_call");
+    without_tools.trim().to_string()
+}
+
+fn strip_tag_blocks(content: &str, tag: &str) -> String {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let mut output = content.to_string();
+
+    loop {
+        let Some(start) = output.find(&open) else {
+            break;
+        };
+        let search_from = start + open.len();
+        let Some(end_rel) = output[search_from..].find(&close) else {
+            output.truncate(start);
+            break;
+        };
+        let end = search_from + end_rel + close.len();
+        output.replace_range(start..end, "");
+    }
+
+    output
+}
+
+fn truncate(content: &str, max_chars: usize) -> String {
+    let normalized = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars {
+        return normalized;
+    }
+    format!(
+        "{}…",
+        normalized
+            .chars()
+            .take(max_chars)
+            .collect::<String>()
+            .trim()
+    )
 }

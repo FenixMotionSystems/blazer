@@ -15,7 +15,7 @@ impl SessionManager {
         // TODO: Initialize SQLite database
         // let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}", db_path.display())).await?;
         // TODO: Run migrations
-        
+
         Ok(Self {
             current_workspace: None,
         })

@@ -1,6 +1,17 @@
 <script lang="ts">
+  import { copyFor } from '$lib/i18n';
+  import { SUPPORTS_DIRECT_PROVIDER } from '$lib/runtime';
   import { app }                              from '$lib/stores/app.svelte';
-  import { conn, probeServer, persistConfig } from '$lib/stores/connection.svelte';
+  import {
+    DIRECT_PROVIDER_PRESETS,
+    applyDirectPreset,
+    conn,
+    isServerMode as isServerConnectionMode,
+    probeServer,
+    persistConfig,
+    refreshBackendModels,
+    updateBackendConfig,
+  } from '$lib/stores/connection.svelte';
   import type { ConnectionMode }              from '$lib/types';
 
   // Persist config to localStorage whenever any field changes
@@ -9,6 +20,7 @@
     void conn.config.mode;
     void conn.config.serverUrl;
     void conn.config.providerKind;
+    void conn.config.directBaseUrl;
     void conn.config.apiKey;
     void conn.config.model;
     persistConfig();
@@ -18,12 +30,18 @@
     app.mode = app.prevMode ?? 'chat';
   }
 
-  const MODES: { id: ConnectionMode; label: string; desc: string; icon: string }[] = [
-    { id: 'local',   label: 'Local server',   desc: 'localhost',            icon: '⬡' },
-    { id: 'remote',  label: 'Remote server',  desc: 'tunnel / VPN / LAN',   icon: '⬡' },
-    { id: 'direct',  label: 'Direct API',     desc: 'no server needed',     icon: '⬡' },
-    { id: 'offline', label: 'Offline',        desc: 'no LLM connection',    icon: '⬡' },
-  ];
+  const copy = $derived(copyFor(app.locale));
+
+  const MODES = $derived(
+    SUPPORTS_DIRECT_PROVIDER
+      ? [
+          { id: 'server' as ConnectionMode, label: copy.serverMode, desc: copy.serverModeDesc, icon: '⬡' },
+          { id: 'direct' as ConnectionMode, label: copy.directApi,  desc: copy.directModeDesc, icon: '⬡' },
+        ]
+      : [
+          { id: 'server' as ConnectionMode, label: copy.serverMode, desc: copy.serverModeDesc, icon: '⬡' },
+        ]
+  );
 
   const CAPS: { key: keyof import('$lib/types').ServerCapabilities; label: string }[] = [
     { key: 'chat',       label: 'Chat'          },
@@ -34,13 +52,121 @@
     { key: 'oracleCall', label: 'OracleCall'    },
   ];
 
-  const PROVIDERS = ['openrouter', 'anthropic', 'openai', 'llamacpp', 'ollama'];
-
   let showKey = $state(false);
+  let backendBusy = $state(false);
+  let backendMsg = $state('');
+  let backendMsgKind = $state<'idle' | 'ok' | 'error'>('idle');
+  let backendProviderDraft = $state('');
+  let backendModelDraft = $state('');
+  let backendBaseUrlDraft = $state('');
+  let backendEngineDraft = $state('');
+  let backendApiKeyDraft = $state('');
+  let backendApiKeyEnvDraft = $state('');
+  let backendSecretMode = $state<'keep' | 'inline' | 'env'>('keep');
+  let backendSyncedProviderId = $state('');
 
-  const isServerMode = $derived(
-    conn.config.mode === 'local' || conn.config.mode === 'remote'
+  const BACKEND_CUSTOM_MODEL = '__custom__';
+
+  const isServerMode = $derived(isServerConnectionMode(conn.config));
+
+  $effect(() => {
+    if (!SUPPORTS_DIRECT_PROVIDER && conn.config.mode !== 'server') {
+      conn.config.mode = 'server';
+    }
+  });
+
+  const selectedBackendProvider = $derived(
+    conn.backend?.providers.find((provider) => provider.id === backendProviderDraft)
+      ?? conn.backend?.providers.find((provider) => provider.id === conn.backend?.activeProviderId)
+      ?? null
   );
+
+  const selectedBackendModels = $derived(selectedBackendProvider?.models ?? []);
+
+  const backendModelPresetValue = $derived(
+    selectedBackendModels.includes(backendModelDraft) ? backendModelDraft : BACKEND_CUSTOM_MODEL
+  );
+
+  $effect(() => {
+    const activeProviderId = conn.backend?.activeProviderId;
+    if (!activeProviderId) return;
+    backendProviderDraft = activeProviderId;
+    backendModelDraft = conn.backend?.activeModel ?? '';
+    const activeProvider = conn.backend?.providers.find((provider) => provider.id === activeProviderId);
+    backendBaseUrlDraft = activeProvider?.baseUrl ?? '';
+    backendEngineDraft = activeProvider?.provider ?? '';
+    backendApiKeyDraft = '';
+    backendApiKeyEnvDraft = activeProvider?.apiKeyEnv ?? '';
+    backendSecretMode = activeProvider?.apiKeyEnv ? 'env' : 'keep';
+    backendMsg = '';
+    backendMsgKind = 'idle';
+    backendSyncedProviderId = activeProviderId;
+  });
+
+  $effect(() => {
+    const provider = selectedBackendProvider;
+    if (!provider) return;
+    if (backendSyncedProviderId === provider.id) return;
+
+    backendModelDraft = provider.activeModel ?? provider.models[0] ?? '';
+    backendBaseUrlDraft = provider.baseUrl ?? '';
+    backendEngineDraft = provider.provider ?? '';
+    backendApiKeyDraft = '';
+    backendApiKeyEnvDraft = provider.apiKeyEnv ?? '';
+    backendSecretMode = provider.apiKeyEnv ? 'env' : (provider.apiKeyConfigured ? 'keep' : 'keep');
+    backendMsg = '';
+    backendMsgKind = 'idle';
+    backendSyncedProviderId = provider.id;
+  });
+
+  function onBackendModelPresetChange(event: Event) {
+    const value = (event.currentTarget as HTMLSelectElement).value;
+    if (value === BACKEND_CUSTOM_MODEL) return;
+    backendModelDraft = value;
+  }
+
+  async function applyBackendSelection() {
+    if (!backendProviderDraft) return;
+    backendBusy = true;
+    backendMsg = '';
+    backendMsgKind = 'idle';
+    try {
+      await updateBackendConfig(backendProviderDraft, {
+        provider: backendEngineDraft,
+        baseUrl: backendBaseUrlDraft,
+        modelName: backendModelDraft,
+        apiKey: backendSecretMode === 'inline' ? backendApiKeyDraft : (backendSecretMode === 'env' ? '' : undefined),
+        apiKeyEnv: backendSecretMode === 'env' ? backendApiKeyEnvDraft : (backendSecretMode === 'inline' ? '' : undefined),
+      });
+      backendMsg = 'Backend actualizado';
+      backendMsgKind = 'ok';
+      backendApiKeyDraft = '';
+      if (backendSecretMode !== 'env') backendApiKeyEnvDraft = '';
+    } catch (error) {
+      backendMsg = (error as Error).message;
+      backendMsgKind = 'error';
+    } finally {
+      backendBusy = false;
+    }
+  }
+
+  async function refreshSelectedBackendModels() {
+    if (!backendProviderDraft) return;
+    backendBusy = true;
+    backendMsg = '';
+    backendMsgKind = 'idle';
+    try {
+      await refreshBackendModels(backendProviderDraft);
+      backendMsg = 'Modelos actualizados';
+      backendMsgKind = 'ok';
+      backendModelDraft = conn.backend?.providers.find((provider) => provider.id === backendProviderDraft)?.activeModel ?? backendModelDraft;
+    } catch (error) {
+      backendMsg = (error as Error).message;
+      backendMsgKind = 'error';
+    } finally {
+      backendBusy = false;
+    }
+  }
 </script>
 
 <div class="settings-view">
@@ -49,33 +175,46 @@
       <svg viewBox="0 0 16 16" fill="currentColor">
         <path fill-rule="evenodd" d="M15 8a.5.5 0 0 0-.5-.5H2.707l3.147-3.146a.5.5 0 1 0-.708-.708l-4 4a.5.5 0 0 0 0 .708l4 4a.5.5 0 0 0 .708-.708L2.707 8.5H14.5A.5.5 0 0 0 15 8"/>
       </svg>
-      Back
+      {copy.back}
     </button>
-    <h1 class="s-title">Settings</h1>
+    <h1 class="s-title">{copy.settings}</h1>
   </div>
 
   <div class="s-body">
 
     <!-- ── Connection ── -->
     <section class="card">
-      <div class="card-label">Connection</div>
+      <div class="card-label">{copy.connection}</div>
 
-      <div class="mode-grid">
-        {#each MODES as m}
-          <button
-            class="mode-card"
-            class:active={conn.config.mode === m.id}
-            onclick={() => { conn.config.mode = m.id; }}
-          >
-            <div class="mc-label">{m.label}</div>
-            <div class="mc-desc">{m.desc}</div>
-          </button>
-        {/each}
-      </div>
+      {#if SUPPORTS_DIRECT_PROVIDER}
+        <div class="mode-grid">
+          {#each MODES as m}
+            <button
+              class="mode-card"
+              class:active={(m.id === 'direct' && conn.config.mode === 'direct') || (m.id === 'server' && conn.config.mode !== 'direct')}
+              onclick={() => {
+                conn.config.mode = m.id === 'direct' ? 'direct' : 'server';
+                if (conn.config.mode === 'server' && !conn.config.serverUrl?.trim()) {
+                  conn.config.serverUrl = 'http://localhost:8080';
+                }
+              }}
+            >
+              <div class="mc-label">{m.label}</div>
+              <div class="mc-desc">{m.desc}</div>
+            </button>
+          {/each}
+        </div>
+      {:else}
+        <div class="hint-box">
+          {app.locale === 'en'
+            ? 'This browser build always talks to a server. Use Tauri later if you want direct provider mode on the local machine.'
+            : 'Esta build de navegador siempre habla con un server. Cuando llegue Tauri, ahí sí tendrá sentido el modo directo contra providers locales o remotos.'}
+        </div>
+      {/if}
 
       {#if isServerMode}
         <div class="field">
-          <label class="flabel" for="srv-url">Server URL</label>
+          <label class="flabel" for="srv-url">{copy.serverUrl}</label>
           <div class="input-row">
             <input
               id="srv-url"
@@ -88,7 +227,7 @@
               onclick={probeServer}
               disabled={conn.status === 'connecting'}
             >
-              {conn.status === 'connecting' ? '…' : 'Test'}
+              {conn.status === 'connecting' ? '…' : copy.test}
             </button>
           </div>
           <div
@@ -98,25 +237,47 @@
             class:s-busy={conn.status === 'connecting'}
           >
             {#if conn.status === 'idle'}        —
-            {:else if conn.status === 'connecting'} Connecting…
-            {:else if conn.status === 'connected'} Connected
+            {:else if conn.status === 'connecting'} {copy.connecting}
+            {:else if conn.status === 'connected'} {copy.connected}
             {:else if conn.status === 'error'}     {conn.statusMsg}
             {/if}
+          </div>
+          <div class="hint-box">
+            {app.locale === 'en'
+              ? 'Use the same mode for localhost, LAN, Tailscale, VPN, or any remote server URL.'
+              : 'Usa el mismo modo tanto para localhost como para LAN, Tailscale, VPN o cualquier URL remota del server.'}
           </div>
         </div>
       {/if}
 
-      {#if conn.config.mode === 'direct'}
+      {#if SUPPORTS_DIRECT_PROVIDER && conn.config.mode === 'direct'}
         <div class="field">
-          <label class="flabel" for="provider-sel">Provider</label>
-          <select id="provider-sel" class="finput" bind:value={conn.config.providerKind}>
-            {#each PROVIDERS as p}
-              <option value={p}>{p}</option>
+          <label class="flabel" for="provider-sel">{copy.providerId}</label>
+          <input
+            id="provider-sel"
+            class="finput"
+            bind:value={conn.config.providerKind}
+            placeholder="openrouter / openai / ollama / custom"
+          />
+          <div class="preset-row">
+            {#each DIRECT_PROVIDER_PRESETS as preset}
+              <button class="preset-btn" type="button" onclick={() => applyDirectPreset(preset.id)}>
+                {preset.label}
+              </button>
             {/each}
-          </select>
+          </div>
         </div>
         <div class="field">
-          <label class="flabel" for="api-key">API Key</label>
+          <label class="flabel" for="direct-base-url">{copy.endpointBaseUrl}</label>
+          <input
+            id="direct-base-url"
+            class="finput"
+            bind:value={conn.config.directBaseUrl}
+            placeholder="https://openrouter.ai/api/v1"
+          />
+        </div>
+        <div class="field">
+          <label class="flabel" for="api-key">{copy.apiKey}</label>
           <div class="input-row">
             <input
               id="api-key"
@@ -140,19 +301,226 @@
           </div>
         </div>
         <div class="field">
-          <label class="flabel" for="model-input">Model</label>
-          <input
-            id="model-input"
-            class="finput"
-            bind:value={conn.config.model}
-            placeholder="e.g. anthropic/claude-sonnet-4-6"
-          />
+          <label class="flabel" for="model-input">{copy.model}</label>
+          {#if conn.directModels.length > 0}
+            <select id="model-input" class="finput" bind:value={conn.config.model}>
+              {#each conn.directModels as model}
+                <option value={model}>{model}</option>
+              {/each}
+            </select>
+          {:else}
+            <input
+              id="model-input"
+              class="finput"
+              bind:value={conn.config.model}
+              placeholder="e.g. anthropic/claude-sonnet-4-6"
+            />
+          {/if}
+        </div>
+        <div class="input-row">
+          <button
+            class="test-btn"
+            onclick={probeServer}
+            disabled={conn.status === 'connecting'}
+          >
+            {conn.status === 'connecting' ? '…' : copy.testDirect}
+          </button>
+        </div>
+        <div
+          class="conn-status"
+          class:s-ok={conn.status === 'connected'}
+          class:s-err={conn.status === 'error'}
+          class:s-busy={conn.status === 'connecting'}
+        >
+          {#if conn.status === 'idle'}        {copy.configureDirect}
+          {:else if conn.status === 'connecting'} {copy.connecting}
+          {:else if conn.status === 'connected'} {copy.directReady}
+          {:else if conn.status === 'error'}     {conn.statusMsg}
+          {/if}
+        </div>
+        <div class="hint-box">
+          {copy.directStorageHint}
         </div>
       {/if}
     </section>
 
     <!-- ── Capabilities ── -->
     {#if isServerMode}
+      <section class="card">
+        <div class="card-label">Backend core</div>
+
+        {#if conn.backend}
+          <div class="field">
+            <label class="flabel" for="backend-provider">Provider activo</label>
+            <select id="backend-provider" class="finput" bind:value={backendProviderDraft}>
+              {#each conn.backend.providers as provider}
+                <option value={provider.id}>
+                  {provider.label} · {provider.source}
+                </option>
+              {/each}
+            </select>
+          </div>
+
+          <div class="field">
+            <label class="flabel" for="backend-model-preset">Modelo desde core</label>
+            {#if selectedBackendModels.length > 0}
+              <div class="select-wrap">
+                <select
+                  id="backend-model-preset"
+                  class="finput fselect"
+                  value={backendModelPresetValue}
+                  onchange={onBackendModelPresetChange}
+                >
+                  {#each selectedBackendModels as model}
+                    <option value={model}>{model}</option>
+                  {/each}
+                  <option value={BACKEND_CUSTOM_MODEL}>Custom / manual…</option>
+                </select>
+              </div>
+              <div class="hint-box">
+                Elige un modelo anunciado por el core o escribe uno manualmente abajo.
+              </div>
+            {/if}
+            <input
+              id="backend-model"
+              class="finput"
+              bind:value={backendModelDraft}
+              placeholder="google/gemma-4-26b-a4b-it:free"
+            />
+          </div>
+
+          <div class="field">
+            <label class="flabel" for="backend-engine">Engine / provider kind</label>
+            <input
+              id="backend-engine"
+              class="finput"
+              bind:value={backendEngineDraft}
+              placeholder="openai_compat / llamacpp / ollama"
+            />
+          </div>
+
+          <div class="field">
+            <label class="flabel" for="backend-base-url">Backend endpoint</label>
+            <input
+              id="backend-base-url"
+              class="finput"
+              bind:value={backendBaseUrlDraft}
+              placeholder="https://openrouter.ai/api/v1"
+            />
+          </div>
+
+          <div class="field">
+            <div class="flabel">Backend secret</div>
+            <div class="preset-row">
+              <button
+                class="preset-btn"
+                class:active-pill={backendSecretMode === 'keep'}
+                type="button"
+                onclick={() => backendSecretMode = 'keep'}
+              >
+                Keep current
+              </button>
+              <button
+                class="preset-btn"
+                class:active-pill={backendSecretMode === 'env'}
+                type="button"
+                onclick={() => backendSecretMode = 'env'}
+              >
+                Env var
+              </button>
+              <button
+                class="preset-btn"
+                class:active-pill={backendSecretMode === 'inline'}
+                type="button"
+                onclick={() => backendSecretMode = 'inline'}
+              >
+                Inline key
+              </button>
+            </div>
+            {#if backendSecretMode === 'env'}
+              <input
+                id="backend-api-key-env"
+                class="finput"
+                bind:value={backendApiKeyEnvDraft}
+                placeholder="OPENROUTER_API_KEY"
+              />
+              <div class="hint-box">{copy.serverSecretEnvHint}</div>
+            {:else if backendSecretMode === 'inline'}
+              <input
+                id="backend-api-key"
+                class="finput"
+                type="password"
+                bind:value={backendApiKeyDraft}
+                placeholder="•••••"
+              />
+              <div class="hint-box">{copy.serverSecretInlineHint}</div>
+            {:else}
+              <div class="hint-box">
+                {#if selectedBackendProvider?.apiKeyEnv}
+                  {copy.secretMasked} {app.locale === 'en' ? 'via env var' : 'desde env var'} <code>{selectedBackendProvider.apiKeyEnv}</code>.
+                {:else if selectedBackendProvider?.apiKeyConfigured}
+                  {copy.secretMasked} {app.locale === 'en' ? 'already configured for this provider.' : 'ya configurada para este provider.'}
+                {:else}
+                  {app.locale === 'en' ? 'No backend secret configured. Useful for local providers or public endpoints.' : 'No hay secreto configurado en el backend. Útil para providers locales o endpoints públicos.'}
+                {/if}
+              </div>
+            {/if}
+          </div>
+
+          {#if selectedBackendProvider}
+            <div class="backend-grid">
+              <div class="backend-chip">
+                <span class="chip-k">Endpoint</span>
+                <span class="chip-v">{selectedBackendProvider.baseUrl}</span>
+              </div>
+              <div class="backend-chip">
+                <span class="chip-k">Engine</span>
+                <span class="chip-v">{selectedBackendProvider.provider}</span>
+              </div>
+              <div class="backend-chip">
+                <span class="chip-k">Vision</span>
+                <span class="chip-v">{selectedBackendProvider.visionSupported ? 'Yes' : 'No'}</span>
+              </div>
+              <div class="backend-chip">
+                <span class="chip-k">Auth</span>
+                <span class="chip-v">{selectedBackendProvider.apiKeyConfigured ? 'Configured' : 'Local / none'}</span>
+              </div>
+              <div class="backend-chip">
+                <span class="chip-k">Outbound</span>
+                <span class="chip-v">{conn.backend.allowOutboundApi ? 'Enabled' : 'Local-first'}</span>
+              </div>
+            </div>
+          {/if}
+
+          <div class="input-row">
+            <button
+              class="test-btn"
+              onclick={refreshSelectedBackendModels}
+              disabled={backendBusy || !backendProviderDraft}
+            >
+              {backendBusy ? 'Refreshing…' : 'Refresh models'}
+            </button>
+            <button
+              class="test-btn"
+              onclick={applyBackendSelection}
+              disabled={backendBusy}
+            >
+              {backendBusy ? 'Applying…' : 'Apply backend'}
+            </button>
+          </div>
+
+          {#if backendMsg}
+            <div class="conn-status" class:s-ok={backendMsgKind === 'ok'} class:s-err={backendMsgKind === 'error'}>
+              {backendMsg}
+            </div>
+          {/if}
+        {:else}
+          <div class="conn-status">
+            Test the server first to load the providers exposed by the core.
+          </div>
+        {/if}
+      </section>
+
       <section class="card">
         <div class="card-label">Server capabilities</div>
         <div class="caps-grid">
@@ -262,6 +630,47 @@
 :root.light .finput { color-scheme: light; }
 .finput:focus { border-color: rgba(124,106,247,0.5); }
 .finput::placeholder { color: var(--text-3); }
+.select-wrap {
+  position: relative;
+}
+.select-wrap::after {
+  content: '▾';
+  position: absolute;
+  right: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-3);
+  pointer-events: none;
+  font-size: 12px;
+}
+.fselect {
+  padding-right: 30px;
+}
+.preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.preset-btn {
+  padding: 6px 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-2);
+  color: var(--text-2);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  font-size: 12px;
+  font-family: inherit;
+  transition: all 0.1s;
+}
+.preset-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.preset-btn.active-pill {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
 .input-row { display: flex; gap: 6px; }
 .test-btn {
   padding: 0 14px; background: var(--surface-2);
@@ -288,6 +697,15 @@
 .s-ok  { color: var(--green); }
 .s-err { color: var(--red); }
 .s-busy { color: var(--yellow); }
+.hint-box {
+  font-size: 11.5px;
+  color: var(--text-3);
+  line-height: 1.5;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  padding: 10px 12px;
+}
 
 /* Capabilities */
 .caps-grid {
@@ -306,6 +724,32 @@
 .cap-off .cap-dot { background: var(--text-3); }
 .cap-on  { color: var(--text-2); }
 .cap-off { color: var(--text-3); }
+
+.backend-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 6px;
+}
+.backend-chip {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+}
+.chip-k {
+  color: var(--text-3);
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.chip-v {
+  color: var(--text-2);
+  font-size: 12px;
+  word-break: break-word;
+}
 
 /* Model info */
 .model-row {

@@ -14,7 +14,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{anyhow, Context, Result};
 use async_openai::{
     config::OpenAIConfig,
     types::chat::{
@@ -53,13 +53,22 @@ impl ImageAttachment {
     /// Guess MIME type from the file extension.
     pub fn from_path(path: impl Into<String>) -> Self {
         let path = path.into();
-        let mime = match path.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
+        let mime = match path
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_lowercase()
+            .as_str()
+        {
             "jpg" | "jpeg" => "image/jpeg",
-            "webp"         => "image/webp",
-            "gif"          => "image/gif",
-            _              => "image/png",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            _ => "image/png",
         };
-        Self { path, mime_type: mime.into() }
+        Self {
+            path,
+            mime_type: mime.into(),
+        }
     }
 }
 
@@ -77,7 +86,11 @@ pub struct ChatMessage {
 impl ChatMessage {
     /// Create a plain text message.
     pub fn text(role: impl Into<String>, content: impl Into<String>) -> Self {
-        Self { role: role.into(), content: content.into(), images: vec![] }
+        Self {
+            role: role.into(),
+            content: content.into(),
+            images: vec![],
+        }
     }
 
     /// Create a user message that includes image attachments.
@@ -86,7 +99,11 @@ impl ChatMessage {
         content: impl Into<String>,
         images: Vec<ImageAttachment>,
     ) -> Self {
-        Self { role: role.into(), content: content.into(), images }
+        Self {
+            role: role.into(),
+            content: content.into(),
+            images,
+        }
     }
 }
 
@@ -110,13 +127,17 @@ pub struct LlmHealth {
 /// Events streamed from `LlmProvider::stream_completion`.
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
-    Token { content: String },
+    Token {
+        content: String,
+    },
     Done {
         tokens_predicted: usize,
         tokens_evaluated: usize,
         duration_ms: u64,
     },
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 // =============================================================================
@@ -147,6 +168,10 @@ pub struct ProviderConfig {
     /// LM Studio:  "http://localhost:1234"
     /// Ollama:     "http://localhost:11434"
     pub base_url: String,
+    /// Optional API key for remote OpenAI-compatible providers.
+    /// When omitted, a local placeholder is used to satisfy servers that
+    /// require a non-empty Authorization header.
+    pub api_key: Option<String>,
     /// Model name — required for all providers (used in the `model` field of the request).
     /// For llama.cpp with a single loaded model, any non-empty string works.
     pub model_name: Option<String>,
@@ -160,11 +185,53 @@ pub struct ProviderConfig {
     pub vision_supported: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct DirectProviderPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub base_url: &'static str,
+    pub default_model: &'static str,
+}
+
+pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
+    DirectProviderPreset {
+        id: "openrouter",
+        label: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+        default_model: "anthropic/claude-sonnet-4",
+    },
+    DirectProviderPreset {
+        id: "openai",
+        label: "OpenAI",
+        base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o-mini",
+    },
+    DirectProviderPreset {
+        id: "ollama",
+        label: "Ollama",
+        base_url: "http://localhost:11434",
+        default_model: "llama3.2",
+    },
+    DirectProviderPreset {
+        id: "lmstudio",
+        label: "LM Studio",
+        base_url: "http://localhost:1234",
+        default_model: "local-model",
+    },
+    DirectProviderPreset {
+        id: "llamacpp",
+        label: "llama.cpp",
+        base_url: "http://localhost:8081",
+        default_model: "local-model",
+    },
+];
+
 impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
             provider: ProviderKind::OpenAiCompat,
             base_url: "http://localhost:8081".into(),
+            api_key: None,
             model_name: None,
             temperature: 0.7,
             max_tokens: 4096,
@@ -173,6 +240,91 @@ impl Default for ProviderConfig {
             vision_supported: false,
         }
     }
+}
+
+pub fn direct_provider_preset(provider: &str) -> Option<&'static DirectProviderPreset> {
+    let normalized = provider.trim().to_lowercase();
+    let alias = match normalized.as_str() {
+        "llama.cpp" => "llamacpp",
+        other => other,
+    };
+
+    DIRECT_PROVIDER_PRESETS
+        .iter()
+        .find(|preset| preset.id == alias)
+}
+
+fn openai_compat_models_url(base_url: &str) -> Result<String> {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err(anyhow!("provider base_url cannot be empty"));
+    }
+
+    if base.ends_with("/v1") {
+        Ok(format!("{}/models", base))
+    } else {
+        Ok(format!("{}/v1/models", base))
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct OpenAiCompatModelsResponse {
+    #[serde(default)]
+    data: Vec<OpenAiCompatModelEntry>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct OpenAiCompatModelEntry {
+    id: String,
+}
+
+pub async fn fetch_openai_compat_models(config: &ProviderConfig) -> Result<Vec<String>> {
+    let url = openai_compat_models_url(&config.base_url)?;
+    let http = Client::new();
+    let mut request = http.get(&url);
+
+    if let Some(api_key) = config
+        .api_key
+        .as_ref()
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        request = request.bearer_auth(api_key);
+    }
+
+    let response = request
+        .send()
+        .await
+        .with_context(|| format!("failed to fetch models from {}", url))?;
+
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let snippet = body.chars().take(240).collect::<String>();
+        return Err(anyhow!(
+            "provider returned HTTP {}: {}",
+            status.as_u16(),
+            snippet
+        ));
+    }
+
+    let parsed: OpenAiCompatModelsResponse = serde_json::from_str(&body)
+        .with_context(|| format!("invalid /models response from {}", url))?;
+
+    let mut models = Vec::new();
+    for entry in parsed.data {
+        let id = entry.id.trim().to_string();
+        if id.is_empty() || models.iter().any(|current| current == &id) {
+            continue;
+        }
+        models.push(id);
+    }
+
+    if models.is_empty() {
+        return Err(anyhow!("provider returned no models"));
+    }
+
+    Ok(models)
 }
 
 // =============================================================================
@@ -221,9 +373,15 @@ impl OpenAiCompatClient {
             format!("{}/v1", base)
         };
 
+        let api_key = config
+            .api_key
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "blazer-local".into());
+
         let oai_cfg = OpenAIConfig::new()
             .with_api_base(api_base)
-            .with_api_key("blazer-local"); // non-empty required by some servers
+            .with_api_key(api_key);
 
         Self {
             config,
@@ -233,11 +391,40 @@ impl OpenAiCompatClient {
     }
 
     fn model(&self) -> String {
-        self.config.model_name.clone().unwrap_or_else(|| "local-model".into())
+        self.config
+            .model_name
+            .clone()
+            .unwrap_or_else(|| "local-model".into())
+    }
+
+    fn models_url(&self) -> String {
+        let base = self.config.base_url.trim_end_matches('/');
+        if base.ends_with("/v1") {
+            format!("{}/models", base)
+        } else {
+            format!("{}/v1/models", base)
+        }
+    }
+
+    fn normalize_stream_error(error: &str) -> String {
+        let lowered = error.to_ascii_lowercase();
+        if error.contains("invalid type: integer `429`")
+            || lowered.contains("429 too many requests")
+            || lowered.contains("status code 429")
+            || lowered.contains("http 429")
+            || lowered.contains("rate limit")
+        {
+            return "provider returned HTTP 429 (rate limited or quota exceeded)".into();
+        }
+
+        error.to_string()
     }
 
     /// Build the messages vec for async-openai from our provider-agnostic ChatInput.
-    fn build_messages(input: &ChatInput, vision_supported: bool) -> Vec<ChatCompletionRequestMessage> {
+    fn build_messages(
+        input: &ChatInput,
+        vision_supported: bool,
+    ) -> Vec<ChatCompletionRequestMessage> {
         let mut msgs: Vec<ChatCompletionRequestMessage> = Vec::new();
 
         if !input.system.is_empty() {
@@ -269,11 +456,12 @@ impl OpenAiCompatClient {
                             .map(ChatCompletionRequestMessage::User)
                     } else {
                         // Multimodal: text + image parts
-                        let mut parts: Vec<ChatCompletionRequestUserMessageContentPart> = vec![
-                            ChatCompletionRequestUserMessageContentPart::Text(
-                                ChatCompletionRequestMessageContentPartText { text: msg.content.clone() }
-                            ),
-                        ];
+                        let mut parts: Vec<ChatCompletionRequestUserMessageContentPart> =
+                            vec![ChatCompletionRequestUserMessageContentPart::Text(
+                                ChatCompletionRequestMessageContentPartText {
+                                    text: msg.content.clone(),
+                                },
+                            )];
                         for img in &msg.images {
                             if vision_supported {
                                 match std::fs::read(&img.path) {
@@ -286,18 +474,24 @@ impl OpenAiCompatClient {
                                         parts.push(
                                             ChatCompletionRequestUserMessageContentPart::ImageUrl(
                                                 ChatCompletionRequestMessageContentPartImage {
-                                                    image_url: ImageUrl { url: data_url, detail: None },
-                                                }
-                                            )
+                                                    image_url: ImageUrl {
+                                                        url: data_url,
+                                                        detail: None,
+                                                    },
+                                                },
+                                            ),
                                         );
                                     }
                                     Err(e) => {
                                         parts.push(
                                             ChatCompletionRequestUserMessageContentPart::Text(
                                                 ChatCompletionRequestMessageContentPartText {
-                                                    text: format!("[Image '{}' could not be read: {}]", img.path, e),
-                                                }
-                                            )
+                                                    text: format!(
+                                                        "[Image '{}' could not be read: {}]",
+                                                        img.path, e
+                                                    ),
+                                                },
+                                            ),
                                         );
                                     }
                                 }
@@ -336,19 +530,27 @@ impl LlmProvider for OpenAiCompatClient {
     fn health(&self) -> Pin<Box<dyn Future<Output = Result<LlmHealth>> + Send + '_>> {
         Box::pin(async move {
             // GET /v1/models — standard OpenAI-compat health probe
-            let base = self.config.base_url.trim_end_matches('/');
-            let url = if base.ends_with("/v1") {
-                format!("{}/models", base)
-            } else {
-                format!("{}/v1/models", base)
-            };
-            let resp = self.http.get(&url).send().await?;
+            let url = self.models_url();
+            let mut request = self.http.get(&url);
+            if let Some(api_key) = self
+                .config
+                .api_key
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+            {
+                request = request.bearer_auth(api_key);
+            }
+            let resp = request.send().await?;
             let status = if resp.status().is_success() {
                 "ok".into()
             } else {
                 format!("http_{}", resp.status().as_u16())
             };
-            Ok(LlmHealth { status, slots_idle: None, slots_processing: None })
+            Ok(LlmHealth {
+                status,
+                slots_idle: None,
+                slots_processing: None,
+            })
         })
     }
 
@@ -388,7 +590,12 @@ impl LlmProvider for OpenAiCompatClient {
                     .chat()
                     .create_stream(request)
                     .await
-                    .map_err(|e| format!("stream error: {e}"))?;
+                    .map_err(|e| {
+                        format!(
+                            "stream error: {}",
+                            Self::normalize_stream_error(&e.to_string())
+                        )
+                    })?;
 
                 loop {
                     tokio::select! {
@@ -418,7 +625,10 @@ impl LlmProvider for OpenAiCompatClient {
                                     }
                                 }
                             }
-                            Some(Err(e)) => return Err(format!("stream chunk error: {e}")),
+                            Some(Err(e)) => {
+                                let message = Self::normalize_stream_error(&e.to_string());
+                                return Err(format!("stream chunk error: {}", message));
+                            }
                             None => break, // stream ended normally
                         }
                     }

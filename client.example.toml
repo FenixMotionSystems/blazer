@@ -1,15 +1,26 @@
 # Codex Client Configuration Example
-# Copy to ~/.config/codex/client.toml and modify as needed
+# Copy to `codex-client.toml` in your project root or `~/.blazer/client.toml`.
 
 [connection]
-# WebSocket URL of the server
-# Replace with your server's IP if running on different machine
-server_url = "ws://localhost:8080"
+# `direct` = the app embeds the core and talks to the provider itself
+# `server` = the TUI sends chat requests to codex-server over /ws/chat
+# `offline` = disable LLM calls
+mode = "direct"
+server_url = "http://localhost:8080"
 
-# Reconnection settings
-auto_reconnect = true
-reconnect_delay_ms = 1000
-max_reconnect_attempts = 5
+# All providers currently use the same OpenAI-compatible `/v1/chat/completions` path.
+provider = "openai_compat"
+base_url = "${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}"
+model = "${OPENROUTER_MODEL:-arcee-ai/trinity-large-preview:free}"
+
+# Prefer env vars for secrets.
+api_key_env = "OPENROUTER_API_KEY"
+# api_key = "sk-or-v1-..."
+
+# Explicit env override still wins over TOML:
+# CODEX_LLM_ENDPOINT
+# CODEX_LLM_MODEL
+# CODEX_LLM_API_KEY
 
 [ui]
 # Theme file (from themes/ directory)
@@ -54,14 +65,14 @@ bash_allowed = [
     "ls", "cat", "echo", "pwd", "which",
     "grep", "find", "wc", "head", "tail",
     "git status", "git log", "git diff",
-    "cargo check", "cargo test", "npm test"
+    "cargo check", "cargo test", "bun test"
 ]
 
 # Commands that require approval
 bash_approval = [
     "rm", "mv", "cp", "mkdir",
     "git commit", "git push",
-    "cargo build", "npm install"
+    "cargo build", "bun install"
 ]
 
 # Never allowed

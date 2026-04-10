@@ -2,32 +2,324 @@ use anyhow::Result;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        State,
+        Json, Multipart, Path, Query, State,
     },
+    http::StatusCode,
     response::IntoResponse,
-    routing::get,
+    routing::{delete, get, post},
     Router,
 };
-use codex_common::{llm::LlmProvider, ClientMessage, ServerMessage};
-use codex_core::{AgentBuilder, AgentMessage};
+use codex_common::llm::{create_provider, ChatInput, ChatMessage as LlmChatMessage, StreamEvent};
+use codex_common::{
+    build_system_prompt_with_workspace, ClientMessage, ClientSurface, FimRequest, FimResponse,
+    PromptExecutionMode, PromptProfile, PromptWorkload, ServerMessage,
+};
+use codex_core::{
+    load_protocol_session, load_protocol_sessions, AgentBuilder, AgentMessage, SessionStore,
+};
 use futures::{SinkExt, StreamExt};
+use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, RwLock};
+use tokio_util::sync::CancellationToken;
 use tower_http::{
     cors::{Any, CorsLayer},
     services::{ServeDir, ServeFile},
 };
 use tracing::{info, warn};
 
+mod backend;
 mod config;
-mod llm;
+mod files;
+mod host_capabilities;
+mod mcp_config;
+mod sessions;
 
+use backend::{BackendManager, RefreshModelsRequest, SelectBackendRequest, UpdateBackendRequest};
 use config::Config;
+use files::{
+    attachment_context_note, ensure_session_workspace, list_session_files, load_session_file,
+    save_uploads,
+};
+use host_capabilities::{build_host_capabilities_manifest, build_host_capabilities_prompt_hint};
+use sessions::{
+    delete_session_handler, export_session_handler, import_session_handler, list_sessions_handler,
+};
+
+/// Returns the sessions base directory from config.
+pub(crate) fn sessions_dir(config: &Config) -> PathBuf {
+    PathBuf::from(&config.storage.sessions_dir)
+}
 
 #[derive(Clone)]
 struct AppState {
     config: Arc<Config>,
-    llm: Arc<dyn LlmProvider>,
+    backend: Arc<BackendManager>,
+    mcp_manager: Arc<RwLock<Option<Arc<codex_mcp::McpConnectionManager>>>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackendCompleteRequest {
+    system: String,
+    prompt: String,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    temperature: Option<f32>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackendCompleteResponse {
+    content: String,
+    provider_id: String,
+    model: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpOverviewResponse {
+    enabled: bool,
+    config_path: Option<String>,
+    servers: Vec<McpServerView>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpActionResponse {
+    enabled: bool,
+    config_path: Option<String>,
+    server: McpServerView,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpConfigPathResponse {
+    config_path: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct McpConfigUpsertRequest {
+    name: String,
+    server_type: String,
+    command: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<std::collections::HashMap<String, String>>,
+    url: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct McpConfigRemoveRequest {
+    name: String,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpServerView {
+    name: String,
+    status: String,
+    display: String,
+    connected: bool,
+    tool_count: usize,
+    resource_count: usize,
+    prompt_count: usize,
+    resources: Vec<String>,
+    prompts: Vec<String>,
+    last_error: Option<String>,
+    retry_in_secs: Option<u64>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpResourcesResponse {
+    enabled: bool,
+    resources: Vec<McpResourceView>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpResourceView {
+    server: String,
+    uri: String,
+    name: String,
+    description: Option<String>,
+    mime_type: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpPromptsResponse {
+    enabled: bool,
+    prompts: Vec<McpPromptView>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpPromptView {
+    server: String,
+    name: String,
+    description: Option<String>,
+    arguments: Vec<McpPromptArgumentView>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpPromptArgumentView {
+    name: String,
+    description: Option<String>,
+    required: bool,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct McpFilterQuery {
+    server: Option<String>,
+}
+
+fn normalize_inline_text(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_inline(value: &str, max_chars: usize) -> String {
+    let normalized = normalize_inline_text(value);
+    if normalized.chars().count() <= max_chars {
+        return normalized;
+    }
+    format!(
+        "{}…",
+        normalized
+            .chars()
+            .take(max_chars)
+            .collect::<String>()
+            .trim()
+    )
+}
+
+fn extract_meta_tag(raw: &str, tag: &str) -> Option<String> {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let start = raw.find(&open)?;
+    let content_start = start + open.len();
+    let end_rel = raw[content_start..].find(&close)?;
+    let end = content_start + end_rel;
+    let content = normalize_inline_text(&raw[content_start..end]);
+    if content.is_empty() {
+        None
+    } else {
+        Some(content)
+    }
+}
+
+fn fallback_session_title(first_user: &str) -> String {
+    let normalized = normalize_inline_text(first_user).to_lowercase();
+    let greetings = ["hola", "hello", "hi", "hey", "buenas"];
+    if greetings.iter().any(|greeting| {
+        normalized == *greeting || normalized.starts_with(&format!("{} ", greeting))
+    }) {
+        return "Saludo amistoso".to_string();
+    }
+    if normalized.starts_with("que es ")
+        || normalized.starts_with("qué es ")
+        || normalized.starts_with("what is ")
+    {
+        return "Consulta conceptual".to_string();
+    }
+    truncate_inline(first_user, 48)
+}
+
+fn metadata_needs_refresh(
+    session_name: &str,
+    session_preview: Option<&str>,
+    first_user: &str,
+) -> bool {
+    let normalized_name = normalize_inline_text(session_name).to_lowercase();
+    let raw_title = normalize_inline_text(&truncate_inline(first_user, 60)).to_lowercase();
+    normalized_name.is_empty()
+        || normalized_name == "new conversation"
+        || normalized_name == "nueva conversación"
+        || normalized_name == "nuevo chat"
+        || normalized_name == raw_title
+        || session_preview.unwrap_or("").trim().is_empty()
+}
+
+async fn complete_with_backend(
+    state: Arc<AppState>,
+    system: String,
+    prompt: String,
+    max_tokens: u32,
+    temperature: f32,
+) -> Result<String> {
+    let active = state.backend.active_provider_handle().await?;
+    let mut config = active.config.to_provider_config();
+    config.max_tokens = max_tokens;
+    config.temperature = temperature;
+    let provider = create_provider(config);
+    let mut rx = provider.stream_completion(
+        ChatInput {
+            system,
+            messages: vec![LlmChatMessage::text("user", prompt)],
+        },
+        CancellationToken::new(),
+    );
+    let mut content = String::new();
+
+    while let Some(event) = rx.recv().await {
+        match event {
+            StreamEvent::Token { content: chunk } => content.push_str(&chunk),
+            StreamEvent::Done { .. } => break,
+            StreamEvent::Error { message } => return Err(anyhow::anyhow!(message)),
+        }
+    }
+
+    Ok(content.trim().to_string())
+}
+
+async fn ensure_session_metadata(state: Arc<AppState>, session_id: String) -> Result<()> {
+    let dir = sessions_dir(&state.config);
+    let Some((session, messages)) = load_protocol_session(&dir, &session_id)? else {
+        return Ok(());
+    };
+
+    let first_user = messages
+        .iter()
+        .find(|message| matches!(message.role, codex_common::MessageRole::User))
+        .map(|message| message.content.trim())
+        .filter(|content| !content.is_empty());
+    let first_assistant = messages
+        .iter()
+        .find(|message| matches!(message.role, codex_common::MessageRole::Assistant))
+        .map(|message| message.content.trim())
+        .filter(|content| !content.is_empty());
+
+    let (Some(first_user), Some(first_assistant)) = (first_user, first_assistant) else {
+        return Ok(());
+    };
+
+    if !metadata_needs_refresh(&session.name, session.preview.as_deref(), first_user) {
+        return Ok(());
+    }
+
+    let system = "Generate chat session metadata. Return EXACTLY this XML and nothing else: <META><TITLE>2 to 6 words, useful and specific, never just a raw greeting like hola/hello</TITLE><SUMMARY>one-line summary, max 90 characters</SUMMARY></META>".to_string();
+    let prompt = format!(
+        "User asked:\n{}\n\nAssistant replied:\n{}",
+        truncate_inline(first_user, 500),
+        truncate_inline(first_assistant, 700),
+    );
+
+    let raw = complete_with_backend(state.clone(), system, prompt, 120, 0.2).await?;
+    let title = extract_meta_tag(&raw, "TITLE")
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| fallback_session_title(first_user));
+    let preview = extract_meta_tag(&raw, "SUMMARY")
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| truncate_inline(first_assistant, 90));
+
+    let mut store = SessionStore::new_in_dir(dir, &session_id)?;
+    store.append_metadata(Some(&title), Some(&preview), None)?;
+    Ok(())
 }
 
 #[tokio::main]
@@ -57,16 +349,64 @@ async fn main() -> Result<()> {
         },
     });
 
-    info!(
-        host = %config.server.host,
-        port = config.server.port,
-        provider = %config.llm.provider,
-        llm_url = %config.llm.base_url,
-        "Starting Codex Server"
-    );
+    let backend = Arc::new(BackendManager::new(&config)?);
+    if let Ok(active) = backend.active_provider_handle().await {
+        info!(
+            host = %config.server.host,
+            port = config.server.port,
+            provider_id = %active.id,
+            provider_kind = %active.config.provider,
+            llm_url = %active.config.base_url,
+            model = ?active.config.model_name,
+            "Starting Codex Server"
+        );
+    }
+    let mut mcp_manager = None;
+    if let Ok(Some(mcp_config)) = mcp_config::McpConfig::load_default() {
+        info!(
+            "Loading MCP config with {} servers",
+            mcp_config.mcp_servers.len()
+        );
+        let mgr = Arc::new(codex_mcp::McpConnectionManager::new(mcp_config.mcp_servers));
+        let mgr_c = Arc::clone(&mgr);
+        tokio::spawn(async move {
+            if let Err(e) = mgr_c.connect_all().await {
+                warn!("MCP servers initial connection failed: {}", e);
+            }
+        });
+        mcp_manager = Some(mgr);
+    }
 
-    let llm = llm::create_provider(config.llm.to_provider_config());
-    let state = AppState { config: config.clone(), llm };
+    let state = AppState {
+        config: config.clone(),
+        backend,
+        mcp_manager: Arc::new(RwLock::new(mcp_manager)),
+    };
+
+    // Background: migrate flat sessions + prune on startup.
+    {
+        let sess_dir = PathBuf::from(&config.storage.sessions_dir);
+        let wt_dir = PathBuf::from(&config.storage.worktrees_dir);
+        let policy = codex_core::SessionRetentionPolicy {
+            retention_days: config.storage.session_retention_days,
+            max_count: config.storage.session_max_count,
+            max_total_mb: config.storage.session_max_total_mb,
+        };
+        tokio::spawn(async move {
+            // One-time migration: flat <uuid>.jsonl → <uuid>/conversation.jsonl
+            match codex_core::migrate_flat_sessions(&sess_dir) {
+                Ok(n) if n > 0 => info!("Session migration: moved {} sessions to new layout", n),
+                Ok(_) => {}
+                Err(e) => warn!("Session migration failed: {}", e),
+            }
+            // Prune old sessions according to retention policy
+            match codex_core::prune_sessions(&sess_dir, Some(&wt_dir), &policy).await {
+                Ok(n) if n > 0 => info!("Session pruning: removed {} sessions", n),
+                Ok(_) => {}
+                Err(e) => warn!("Session pruning failed: {}", e),
+            }
+        });
+    }
 
     // CORS — allows the SvelteKit dev server (any origin) to call the API.
     // In production the web UI is served from the same origin, so CORS is a no-op.
@@ -76,13 +416,44 @@ async fn main() -> Result<()> {
         .allow_headers(Any);
 
     // SPA fallback: serve web/build/ at /, unknown paths → index.html
-    let web_dir = config.server.web_dir.clone().unwrap_or_else(|| "web/build".into());
+    let web_dir = config
+        .server
+        .web_dir
+        .clone()
+        .unwrap_or_else(|| "web/build".into());
     let serve_dir = ServeDir::new(&web_dir)
         .not_found_service(ServeFile::new(format!("{}/index.html", web_dir)));
 
     let app = Router::new()
         .route("/health", get(health_handler))
         .route("/api/capabilities", get(capabilities_handler))
+        .route("/api/backend", get(backend_handler))
+        .route("/api/backend/select", post(select_backend_handler))
+        .route("/api/backend/update", post(update_backend_handler))
+        .route("/api/backend/refresh-models", post(refresh_models_handler))
+        .route("/api/backend/complete", post(backend_complete_handler))
+        .route("/api/mcp", get(mcp_overview_handler))
+        .route("/api/mcp/config", get(mcp_config_path_handler))
+        .route("/api/mcp/config/upsert", post(mcp_config_upsert_handler))
+        .route("/api/mcp/config/remove", post(mcp_config_remove_handler))
+        .route("/api/mcp/connect/:name", post(mcp_connect_handler))
+        .route("/api/mcp/disconnect/:name", post(mcp_disconnect_handler))
+        .route("/api/mcp/restart/:name", post(mcp_restart_handler))
+        .route("/api/mcp/resources", get(mcp_resources_handler))
+        .route("/api/mcp/prompts", get(mcp_prompts_handler))
+        // Session management REST API
+        .route("/api/sessions", get(list_sessions_handler))
+        .route("/api/sessions/:id", delete(delete_session_handler))
+        .route("/api/sessions/:id/export", get(export_session_handler))
+        .route("/api/sessions/import", post(import_session_handler))
+        // Files
+        .route("/api/files/upload/:session_id", post(upload_files_handler))
+        .route("/api/files/:session_id", get(list_files_handler))
+        .route(
+            "/api/files/download/:session_id/:file_id",
+            get(download_file_handler),
+        )
+        .route("/api/fim", post(fim_handler))
         .route("/ws/chat", get(ws_chat_handler))
         .with_state(Arc::new(state))
         .layer(cors)
@@ -103,16 +474,31 @@ async fn main() -> Result<()> {
 // =============================================================================
 
 async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match state.llm.health().await {
+    let active = match state.backend.active_provider_handle().await {
+        Ok(active) => active,
+        Err(e) => {
+            return axum::Json(serde_json::json!({
+                "status": "error",
+                "error": e.to_string(),
+                "version": env!("CARGO_PKG_VERSION"),
+            }));
+        }
+    };
+
+    match active.client.health().await {
         Ok(h) => axum::Json(serde_json::json!({
             "status": "ok",
-            "provider": state.config.llm.provider,
+            "providerId": active.id,
+            "provider": active.config.provider,
+            "model": active.config.model_name,
             "llm": { "status": h.status, "slots_idle": h.slots_idle, "slots_processing": h.slots_processing },
             "version": env!("CARGO_PKG_VERSION"),
         })),
         Err(e) => axum::Json(serde_json::json!({
             "status": "degraded",
-            "provider": state.config.llm.provider,
+            "providerId": active.id,
+            "provider": active.config.provider,
+            "model": active.config.model_name,
             "error": e.to_string(),
             "version": env!("CARGO_PKG_VERSION"),
         })),
@@ -124,23 +510,932 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
 // =============================================================================
 
 async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let agent_model = state
+    let active = match state.backend.active_provider_handle().await {
+        Ok(active) => active,
+        Err(e) => {
+            return axum::Json(serde_json::json!({
+                "chat": false,
+                "coder": false,
+                "fim": false,
+                "vision": false,
+                "webSearch": false,
+                "oracleCall": false,
+                "agentModel": "Unavailable",
+                "error": e.to_string(),
+                "version": env!("CARGO_PKG_VERSION"),
+            }));
+        }
+    };
+
+    let agent_model = active
         .config
-        .llm
         .model_name
         .clone()
-        .unwrap_or_else(|| state.config.llm.provider.clone());
+        .unwrap_or_else(|| active.config.provider.clone());
 
     axum::Json(serde_json::json!({
         "chat":        true,
         "coder":       true,
-        "fim":         false,   // TODO: when FIM endpoint is configured
-        "vision":      false,   // TODO: when vision model is configured
-        "webSearch":   false,   // TODO: when allow_outbound_api = true
-        "oracleCall":  false,   // TODO: when oracle_provider is configured
+        "fim":         true,
+        "vision":      active.config.vision_supported,
+        "webSearch":   state.backend.allow_outbound_api(),
+        "oracleCall":  state.backend.allow_outbound_api(),
         "agentModel":  agent_model,
+        "fimModel":    active.config.model_name,
+        "providerId":  active.id,
+        "providerLabel": active.config.display_name(&active.id),
+        "assistantName": state.config.agent.assistant_name,
+        "defaultSurface": state.config.agent.default_surface.as_str(),
+        "defaultWorkload": state.config.agent.default_workload.as_str(),
+        "hostToolDiscovery": true,
+        "serverToolFamilies": ["workspace", "attachments", "artifacts", "memory", "policy"],
+        "attachments": {
+            "image": active.config.vision_supported,
+            "audio": false,
+            "video": false,
+            "document": true,
+            "code": true,
+        },
         "version":     env!("CARGO_PKG_VERSION"),
     }))
+}
+
+// =============================================================================
+// Backend config endpoints
+// =============================================================================
+
+async fn backend_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.backend.snapshot().await {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+async fn select_backend_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<SelectBackendRequest>,
+) -> impl IntoResponse {
+    match state.backend.select_backend(request).await {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+async fn refresh_models_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<RefreshModelsRequest>,
+) -> impl IntoResponse {
+    match state.backend.refresh_models(request).await {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+async fn update_backend_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<UpdateBackendRequest>,
+) -> impl IntoResponse {
+    match state.backend.update_backend(request).await {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+async fn backend_complete_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<BackendCompleteRequest>,
+) -> impl IntoResponse {
+    if request.prompt.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "prompt cannot be empty" })),
+        );
+    }
+
+    let active = match state.backend.active_provider_handle().await {
+        Ok(active) => active,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": e.to_string() })),
+            );
+        }
+    };
+
+    let mut config = active.config.to_provider_config();
+    if let Some(max_tokens) = request.max_tokens.filter(|value| *value > 0) {
+        config.max_tokens = max_tokens;
+    }
+    if let Some(temperature) = request.temperature {
+        config.temperature = temperature;
+    }
+
+    let provider = create_provider(config);
+    let provider_id = active.id.clone();
+    let model = active.config.model_name.clone();
+    let input = ChatInput {
+        system: request.system,
+        messages: vec![LlmChatMessage::text("user", request.prompt)],
+    };
+    let cancel = CancellationToken::new();
+    let mut rx = provider.stream_completion(input, cancel);
+    let mut content = String::new();
+
+    while let Some(event) = rx.recv().await {
+        match event {
+            StreamEvent::Token { content: chunk } => content.push_str(&chunk),
+            StreamEvent::Done { .. } => {
+                return (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!(BackendCompleteResponse {
+                        content,
+                        provider_id: provider_id.clone(),
+                        model: model.clone(),
+                    })),
+                );
+            }
+            StreamEvent::Error { message } => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    axum::Json(serde_json::json!({ "error": message })),
+                );
+            }
+        }
+    }
+
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!(BackendCompleteResponse {
+            content,
+            provider_id,
+            model,
+        })),
+    )
+}
+
+fn build_mcp_server_view(name: &str, manager: &codex_mcp::McpConnectionManager) -> McpServerView {
+    let status = manager
+        .server_status(name)
+        .unwrap_or(codex_mcp::McpServerStatus::Disconnected { last_error: None });
+    let display = status.display();
+    let (status_name, connected, last_error, retry_in_secs, fallback_tool_count) = match &status {
+        codex_mcp::McpServerStatus::Connected { tool_count } => {
+            ("connected".to_string(), true, None, None, *tool_count)
+        }
+        codex_mcp::McpServerStatus::Connecting => ("connecting".to_string(), false, None, None, 0),
+        codex_mcp::McpServerStatus::Disconnected { last_error } => (
+            "disconnected".to_string(),
+            false,
+            last_error.clone(),
+            None,
+            0,
+        ),
+        codex_mcp::McpServerStatus::Failed { error, retry_at } => (
+            "failed".to_string(),
+            false,
+            Some(error.clone()),
+            Some(
+                retry_at
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_secs(),
+            ),
+            0,
+        ),
+    };
+
+    let (tool_count, resource_count, prompt_count, mut resources, mut prompts) =
+        if let Some(client) = manager.client(name) {
+            (
+                client.tools.len(),
+                client.resources.len(),
+                client.prompts.len(),
+                client
+                    .resources
+                    .iter()
+                    .map(|resource| resource.name.clone())
+                    .collect::<Vec<_>>(),
+                client
+                    .prompts
+                    .iter()
+                    .map(|prompt| prompt.name.clone())
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            (fallback_tool_count, 0, 0, vec![], vec![])
+        };
+
+    resources.sort();
+    prompts.sort();
+
+    McpServerView {
+        name: name.to_string(),
+        status: status_name,
+        display,
+        connected,
+        tool_count,
+        resource_count,
+        prompt_count,
+        resources,
+        prompts,
+        last_error,
+        retry_in_secs,
+    }
+}
+
+async fn active_mcp_manager(
+    state: &AppState,
+) -> Option<Arc<codex_mcp::McpConnectionManager>> {
+    state.mcp_manager.read().await.clone()
+}
+
+async fn reload_mcp_manager_from_disk(
+    state: &AppState,
+) -> Result<Option<Arc<codex_mcp::McpConnectionManager>>> {
+    let previous = active_mcp_manager(state).await;
+    if let Some(manager) = previous {
+        let names = manager.server_names();
+        for name in names {
+            manager.disconnect(&name).await;
+        }
+    }
+
+    let next = match mcp_config::McpConfig::load_default()? {
+        Some(config) if !config.mcp_servers.is_empty() => {
+            let manager = Arc::new(codex_mcp::McpConnectionManager::new(config.mcp_servers));
+            if let Err(error) = manager.connect_all().await {
+                warn!("MCP reload connect_all failed: {}", error);
+            }
+            Some(manager)
+        }
+        _ => None,
+    };
+
+    *state.mcp_manager.write().await = next.clone();
+    Ok(next)
+}
+
+fn mcp_config_path_string() -> Option<String> {
+    mcp_config::McpConfig::default_path()
+        .ok()
+        .map(|path| path.display().to_string())
+}
+
+async fn mcp_overview_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let Some(manager) = active_mcp_manager(&state).await else {
+        return (
+            StatusCode::OK,
+            axum::Json(serde_json::json!(McpOverviewResponse {
+                enabled: false,
+                config_path: mcp_config_path_string(),
+                servers: vec![],
+            })),
+        );
+    };
+
+    let mut names = manager.server_names();
+    names.sort();
+    let servers = names
+        .iter()
+        .map(|name| build_mcp_server_view(name, manager))
+        .collect::<Vec<_>>();
+
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!(McpOverviewResponse {
+            enabled: true,
+            config_path: mcp_config_path_string(),
+            servers,
+        })),
+    )
+}
+
+async fn mcp_config_path_handler() -> impl IntoResponse {
+    match mcp_config::McpConfig::default_path() {
+        Ok(path) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!(McpConfigPathResponse {
+                config_path: path.display().to_string(),
+            })),
+        ),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        ),
+    }
+}
+
+async fn mcp_config_upsert_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<McpConfigUpsertRequest>,
+) -> impl IntoResponse {
+    let name = request.name.trim();
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "name cannot be empty" })),
+        );
+    }
+
+    let server_type = request.server_type.trim().to_lowercase();
+    if !matches!(server_type.as_str(), "stdio" | "http" | "sse") {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(
+                serde_json::json!({ "error": "server_type must be stdio, http or sse" }),
+            ),
+        );
+    }
+
+    let command = request.command.map(|value| value.trim().to_string());
+    let url = request.url.map(|value| value.trim().to_string());
+    match server_type.as_str() {
+        "stdio" if command.as_deref().unwrap_or("").is_empty() => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "error": "stdio MCP servers require a command"
+                })),
+            );
+        }
+        "http" | "sse" if url.as_deref().unwrap_or("").is_empty() => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "error": "http/sse MCP servers require a url"
+                })),
+            );
+        }
+        _ => {}
+    }
+
+    let mut config = match mcp_config::McpConfig::load_or_default() {
+        Ok(config) => config,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": error.to_string() })),
+            );
+        }
+    };
+
+    config.mcp_servers.insert(
+        name.to_string(),
+        codex_mcp::McpServerConfig {
+            name: name.to_string(),
+            server_type,
+            url,
+            command,
+            args: request.args.unwrap_or_default(),
+            env: request.env.unwrap_or_default(),
+        },
+    );
+
+    let config_path = match config.save_default() {
+        Ok(path) => path.display().to_string(),
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": error.to_string() })),
+            );
+        }
+    };
+
+    match reload_mcp_manager_from_disk(&state).await {
+        Ok(Some(manager)) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!(McpActionResponse {
+                enabled: true,
+                config_path: Some(config_path),
+                server: build_mcp_server_view(name, &manager),
+            })),
+        ),
+        Ok(None) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "enabled": false,
+                "configPath": config_path,
+                "message": format!("MCP '{}' guardado, pero no quedó ningún manager activo", name)
+            })),
+        ),
+        Err(error) => (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        ),
+    }
+}
+
+async fn mcp_config_remove_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<McpConfigRemoveRequest>,
+) -> impl IntoResponse {
+    let name = request.name.trim();
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "name cannot be empty" })),
+        );
+    }
+
+    let mut config = match mcp_config::McpConfig::load_or_default() {
+        Ok(config) => config,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": error.to_string() })),
+            );
+        }
+    };
+
+    if config.mcp_servers.remove(name).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": format!("Unknown MCP server: {}", name) })),
+        );
+    }
+
+    let config_path = match config.save_default() {
+        Ok(path) => path.display().to_string(),
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": error.to_string() })),
+            );
+        }
+    };
+
+    match reload_mcp_manager_from_disk(&state).await {
+        Ok(_) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "ok": true,
+                "enabled": active_mcp_manager(&state).await.is_some(),
+                "configPath": config_path,
+                "removed": name,
+            })),
+        ),
+        Err(error) => (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        ),
+    }
+}
+
+async fn mcp_connect_handler(
+    Path(name): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let Some(manager) = active_mcp_manager(&state).await else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "MCP no configurado en este server" })),
+        );
+    };
+
+    let name = name.trim();
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "server name cannot be empty" })),
+        );
+    }
+
+    match manager.connect(name).await {
+        Ok(()) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!(McpActionResponse {
+                enabled: true,
+                config_path: mcp_config_path_string(),
+                server: build_mcp_server_view(name, manager),
+            })),
+        ),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        ),
+    }
+}
+
+async fn mcp_disconnect_handler(
+    Path(name): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let Some(manager) = active_mcp_manager(&state).await else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "MCP no configurado en este server" })),
+        );
+    };
+
+    let name = name.trim();
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "server name cannot be empty" })),
+        );
+    }
+    if manager.server_status(name).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": format!("Unknown MCP server: {}", name) })),
+        );
+    }
+
+    manager.disconnect(name).await;
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!(McpActionResponse {
+            enabled: true,
+            config_path: mcp_config_path_string(),
+            server: build_mcp_server_view(name, manager),
+        })),
+    )
+}
+
+async fn mcp_restart_handler(
+    Path(name): Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let Some(manager) = active_mcp_manager(&state).await else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "MCP no configurado en este server" })),
+        );
+    };
+
+    let name = name.trim();
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "server name cannot be empty" })),
+        );
+    }
+
+    match manager.restart(name).await {
+        Ok(()) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!(McpActionResponse {
+                enabled: true,
+                config_path: mcp_config_path_string(),
+                server: build_mcp_server_view(name, manager),
+            })),
+        ),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        ),
+    }
+}
+
+async fn mcp_resources_handler(
+    Query(query): Query<McpFilterQuery>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let Some(manager) = active_mcp_manager(&state).await else {
+        return (
+            StatusCode::OK,
+            axum::Json(serde_json::json!(McpResourcesResponse {
+                enabled: false,
+                resources: vec![],
+            })),
+        );
+    };
+
+    let server_filter = query
+        .server
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    if let Some(server_name) = server_filter {
+        if manager.server_status(server_name).is_none() {
+            return (
+                StatusCode::NOT_FOUND,
+                axum::Json(
+                    serde_json::json!({ "error": format!("Unknown MCP server: {}", server_name) }),
+                ),
+            );
+        }
+    }
+
+    let mut server_names = match server_filter {
+        Some(server_name) => vec![server_name.to_string()],
+        None => manager.server_names(),
+    };
+    server_names.sort();
+
+    let mut resources = Vec::new();
+    for server_name in server_names {
+        let Some(client) = manager.client(&server_name) else {
+            continue;
+        };
+
+        let entries = match client.list_resources().await {
+            Ok(entries) => entries,
+            Err(error) => {
+                warn!(
+                    server = %server_name,
+                    error = %error,
+                    "Failed to refresh MCP resources; using cached catalog"
+                );
+                client.resources.clone()
+            }
+        };
+
+        for resource in entries {
+            resources.push(McpResourceView {
+                server: server_name.clone(),
+                uri: resource.uri,
+                name: resource.name,
+                description: resource.description,
+                mime_type: resource.mime_type,
+            });
+        }
+    }
+
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!(McpResourcesResponse {
+            enabled: true,
+            resources,
+        })),
+    )
+}
+
+async fn mcp_prompts_handler(
+    Query(query): Query<McpFilterQuery>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let Some(manager) = active_mcp_manager(&state).await else {
+        return (
+            StatusCode::OK,
+            axum::Json(serde_json::json!(McpPromptsResponse {
+                enabled: false,
+                prompts: vec![],
+            })),
+        );
+    };
+
+    let server_filter = query
+        .server
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    if let Some(server_name) = server_filter {
+        if manager.server_status(server_name).is_none() {
+            return (
+                StatusCode::NOT_FOUND,
+                axum::Json(
+                    serde_json::json!({ "error": format!("Unknown MCP server: {}", server_name) }),
+                ),
+            );
+        }
+    }
+
+    let mut server_names = match server_filter {
+        Some(server_name) => vec![server_name.to_string()],
+        None => manager.server_names(),
+    };
+    server_names.sort();
+
+    let mut prompts = Vec::new();
+    for server_name in server_names {
+        let Some(client) = manager.client(&server_name) else {
+            continue;
+        };
+
+        let entries = match client.list_prompts().await {
+            Ok(entries) => entries,
+            Err(error) => {
+                warn!(
+                    server = %server_name,
+                    error = %error,
+                    "Failed to refresh MCP prompts; using cached catalog"
+                );
+                client.prompts.clone()
+            }
+        };
+
+        for prompt in entries {
+            prompts.push(McpPromptView {
+                server: server_name.clone(),
+                name: prompt.name,
+                description: prompt.description,
+                arguments: prompt
+                    .arguments
+                    .into_iter()
+                    .map(|argument| McpPromptArgumentView {
+                        name: argument.name,
+                        description: argument.description,
+                        required: argument.required,
+                    })
+                    .collect(),
+            });
+        }
+    }
+
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!(McpPromptsResponse {
+            enabled: true,
+            prompts,
+        })),
+    )
+}
+
+async fn fim_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<FimRequest>,
+) -> impl IntoResponse {
+    if request.prefix.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "prefix cannot be empty" })),
+        );
+    }
+
+    let active = match state.backend.active_provider_handle().await {
+        Ok(active) => active,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": e.to_string() })),
+            );
+        }
+    };
+
+    let mut cfg = active.config.clone();
+    if let Some(model) = request
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        cfg.model_name = Some(model.to_string());
+        if !cfg.models.iter().any(|current| current == model) {
+            cfg.models.insert(0, model.to_string());
+        }
+    }
+    if let Some(max_tokens) = request.max_tokens.filter(|value| *value > 0) {
+        cfg.max_tokens = max_tokens;
+    }
+    if let Some(temperature) = request.temperature {
+        cfg.temperature = temperature;
+    }
+    if !request.stop.is_empty() {
+        cfg.stop_sequences = request.stop.clone();
+    }
+
+    let provider = create_provider(cfg.to_provider_config());
+    let suffix = request.suffix.unwrap_or_default();
+    let prompt = prompt_for(
+        &state.config,
+        request
+            .surface
+            .unwrap_or(state.config.agent.default_surface),
+        PromptWorkload::Fim,
+        PromptExecutionMode::Server,
+    );
+    let input = ChatInput {
+        system: prompt,
+        messages: vec![LlmChatMessage::text(
+            "user",
+            format!(
+                "<PREFIX>\n{}\n</PREFIX>\n<SUFFIX>\n{}\n</SUFFIX>\nReturn only the missing continuation.",
+                request.prefix, suffix
+            ),
+        )],
+    };
+
+    let mut rx = provider.stream_completion(input, CancellationToken::new());
+    let mut completion = String::new();
+    let mut duration_ms = 0u64;
+    let mut tokens_used = 0usize;
+
+    while let Some(event) = rx.recv().await {
+        match event {
+            StreamEvent::Token { content } => completion.push_str(&content),
+            StreamEvent::Done {
+                tokens_predicted,
+                duration_ms: dur,
+                ..
+            } => {
+                tokens_used = tokens_predicted;
+                duration_ms = dur;
+                break;
+            }
+            StreamEvent::Error { message } => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    axum::Json(serde_json::json!({ "error": message })),
+                );
+            }
+        }
+    }
+
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!(FimResponse {
+            completion,
+            provider_id: active.id,
+            model: cfg
+                .model_name
+                .clone()
+                .unwrap_or_else(|| cfg.provider.clone()),
+            duration_ms,
+            tokens_used,
+        })),
+    )
+}
+
+async fn upload_files_handler(
+    axum::extract::Path(session_id): axum::extract::Path<String>,
+    State(state): State<Arc<AppState>>,
+    multipart: Multipart,
+) -> impl IntoResponse {
+    let session_id = session_id.trim().to_string();
+    if session_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "session_id cannot be empty" })),
+        );
+    }
+
+    let worktrees_dir = PathBuf::from(&state.config.storage.worktrees_dir);
+    match save_uploads(&worktrees_dir, &session_id, multipart).await {
+        Ok(result) => {
+            if let Ok(mut store) =
+                SessionStore::new_in_dir(sessions_dir(&state.config), &session_id)
+            {
+                let _ = ensure_session_workspace(&worktrees_dir, &session_id).await;
+                for file in &result.files {
+                    let _ = store.append(&codex_core::SessionEntry::Attachment {
+                        file_id: file.id.clone(),
+                        original_name: file.original_name.clone(),
+                        stored_path: file.absolute_path.clone(),
+                        mime_type: file.mime_type.clone(),
+                        kind: file.kind.clone(),
+                        size_bytes: file.size_bytes,
+                        preview: file.text_preview.clone(),
+                        ts: chrono::Utc::now().to_rfc3339(),
+                    });
+                }
+            }
+            (StatusCode::OK, axum::Json(serde_json::json!(result)))
+        }
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        ),
+    }
+}
+
+async fn list_files_handler(
+    axum::extract::Path(session_id): axum::extract::Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let worktrees_dir = PathBuf::from(&state.config.storage.worktrees_dir);
+    match list_session_files(&worktrees_dir, session_id.trim()).await {
+        Ok(files) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({ "files": files })),
+        ),
+        Err(error) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        ),
+    }
+}
+
+async fn download_file_handler(
+    axum::extract::Path((session_id, file_id)): axum::extract::Path<(String, String)>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let worktrees_dir = PathBuf::from(&state.config.storage.worktrees_dir);
+    match load_session_file(&worktrees_dir, session_id.trim(), file_id.trim()).await {
+        Ok(record) => match tokio::fs::read(&record.absolute_path).await {
+            Ok(bytes) => {
+                let headers = [
+                    ("content-type", record.mime_type.as_str()),
+                    (
+                        "content-disposition",
+                        &format!("attachment; filename=\"{}\"", record.original_name),
+                    ),
+                ];
+                (StatusCode::OK, headers, bytes).into_response()
+            }
+            Err(error) => (
+                StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({ "error": error.to_string() })),
+            )
+                .into_response(),
+        },
+        Err(error) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 // =============================================================================
@@ -158,7 +1453,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let (mut sender, mut receiver) = socket.split();
     info!("New WebSocket connection on /ws/chat");
 
-    let welcome = ServerMessage::Connected { server_version: env!("CARGO_PKG_VERSION").to_string() };
+    let welcome = ServerMessage::Connected {
+        server_version: env!("CARGO_PKG_VERSION").to_string(),
+    };
     if let Ok(json) = serde_json::to_string(&welcome) {
         if let Err(e) = sender.send(Message::Text(json)).await {
             warn!("Failed to send welcome: {}", e);
@@ -166,17 +1463,35 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
         }
     }
 
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+
+    // Spawn a dedicated task to forward channel messages to the actual WebSocket sender
+    tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if let Err(e) = sender.send(msg).await {
+                warn!("WebSocket send error: {}", e);
+                break;
+            }
+        }
+    });
+
     while let Some(msg) = receiver.next().await {
         match msg {
             Ok(Message::Text(text)) => {
                 if let Ok(client_msg) = serde_json::from_str::<ClientMessage>(&text) {
-                    if let Err(e) = handle_client_message(client_msg, &mut sender, &state).await {
+                    if let Err(e) = handle_client_message(client_msg, tx.clone(), &state).await {
                         warn!("Error handling message: {}", e);
                     }
                 }
             }
-            Ok(Message::Close(_)) => { info!("Client disconnected"); break; }
-            Err(e) => { warn!("WebSocket error: {}", e); break; }
+            Ok(Message::Close(_)) => {
+                info!("Client disconnected");
+                break;
+            }
+            Err(e) => {
+                warn!("WebSocket error: {}", e);
+                break;
+            }
             _ => {}
         }
     }
@@ -184,32 +1499,189 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 
 async fn handle_client_message(
     msg: ClientMessage,
-    sender: &mut futures::stream::SplitSink<WebSocket, Message>,
+    tx: tokio::sync::mpsc::UnboundedSender<Message>,
     state: &Arc<AppState>,
 ) -> Result<()> {
     match msg {
         ClientMessage::Ping => {
-            sender.send(Message::Text(serde_json::to_string(&ServerMessage::Pong)?)).await?;
+            let _ = tx.send(Message::Text(serde_json::to_string(&ServerMessage::Pong)?));
         }
 
-        ClientMessage::Message { content, session_id, .. } => {
-            info!("Received message session_id={:?}", session_id);
+        ClientMessage::ListSessions => {
+            let sessions = load_protocol_sessions(&sessions_dir(&state.config))?;
+            let _ = tx.send(Message::Text(serde_json::to_string(
+                &ServerMessage::SessionList { sessions },
+            )?));
+        }
+
+        ClientMessage::LoadSession { id } => {
+            match load_protocol_session(&sessions_dir(&state.config), &id)? {
+                Some((session, messages)) => {
+                    let _ = tx.send(Message::Text(serde_json::to_string(
+                        &ServerMessage::SessionLoaded { session, messages },
+                    )?));
+                }
+                None => {
+                    let _ = tx.send(Message::Text(serde_json::to_string(
+                        &ServerMessage::Error {
+                            message: format!("Session '{}' not found", id),
+                        },
+                    )?));
+                }
+            }
+        }
+
+        ClientMessage::CreateSession { name, mode } => {
+            let dir = sessions_dir(&state.config);
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let mut store = SessionStore::new_in_dir(&dir, &session_id)?;
+            let normalized_name = name.trim();
+            let normalized_mode = mode.trim();
+            let _ = store.append_metadata(
+                (!normalized_name.is_empty()).then_some(normalized_name),
+                None,
+                (!normalized_mode.is_empty()).then_some(normalized_mode),
+            );
+            if let Some((session, _messages)) = load_protocol_session(&dir, &session_id)? {
+                let _ = tx.send(Message::Text(serde_json::to_string(
+                    &ServerMessage::SessionCreated { session },
+                )?));
+            }
+        }
+
+        ClientMessage::UpdateSessionMetadata { id, title, preview } => {
+            let dir = sessions_dir(&state.config);
+            let path = codex_core::session_file_path(&dir, &id);
+            if !path.exists() {
+                let _ = tx.send(Message::Text(serde_json::to_string(
+                    &ServerMessage::Error {
+                        message: format!("Session '{}' not found", id),
+                    },
+                )?));
+                return Ok(());
+            }
+
+            let mut store = SessionStore::new_in_dir(&dir, &id)?;
+            store.append_metadata(title.as_deref(), preview.as_deref(), None)?;
+
+            if let Some((session, _)) = load_protocol_session(&dir, &id)? {
+                let _ = tx.send(Message::Text(serde_json::to_string(
+                    &ServerMessage::SessionUpdated { session },
+                )?));
+            }
+        }
+
+        ClientMessage::DeleteSession { id } => {
+            let dir = sessions_dir(&state.config);
+            // New layout: delete the entire session directory
+            let sess_dir = codex_core::session_dir(&dir, &id);
+            if sess_dir.exists() {
+                if let Err(e) = std::fs::remove_dir_all(&sess_dir) {
+                    warn!("Failed to delete session dir {}: {}", sess_dir.display(), e);
+                }
+            }
+            // Legacy: also remove any flat .jsonl if migrated partially
+            let legacy_path = dir.join(format!("{}.jsonl", &id));
+            if legacy_path.exists() {
+                let _ = std::fs::remove_file(&legacy_path);
+            }
+            // Legacy: worktree from old separate worktrees_dir
+            let wt = PathBuf::from(&state.config.storage.worktrees_dir)
+                .join("sessions")
+                .join(&id);
+            if wt.exists() {
+                let _ = std::fs::remove_dir_all(&wt);
+            }
+            // Remove from index
+            let _ = codex_core::remove_from_session_index_in_dir(&dir, &id);
+            // Propagate deletion success (idempotent)
+            let _ = tx.send(Message::Text(serde_json::to_string(
+                &ServerMessage::SessionDeleted { id },
+            )?));
+        }
+
+        ClientMessage::Message {
+            content,
+            session_id,
+            surface,
+            workload,
+            attachments,
+        } => {
+            let resolved_surface = surface.unwrap_or(state.config.agent.default_surface);
+            let resolved_workload = workload.unwrap_or(state.config.agent.default_workload);
+            info!(
+                "Received message session_id={:?} surface={} workload={}",
+                session_id,
+                resolved_surface.as_str(),
+                resolved_workload.as_str()
+            );
 
             let (agent_tx, mut agent_rx) = mpsc::channel::<AgentMessage>(64);
-            let provider = Arc::clone(&state.llm);
-            let system_prompt = state
-                .config
-                .agent
-                .system_prompt
-                .clone()
-                .unwrap_or_else(|| "You are a helpful coding assistant.".into());
+            let active_backend = state.backend.active_provider_handle().await?;
+            let provider = Arc::clone(&active_backend.client);
+            let system_prompt = prompt_for(
+                &state.config,
+                resolved_surface,
+                resolved_workload,
+                PromptExecutionMode::Server,
+            );
+            let session_store_dir = sessions_dir(&state.config);
+            let worktrees_dir = PathBuf::from(&state.config.storage.worktrees_dir);
+            let session_id = session_id
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            let host_capabilities_manifest = build_host_capabilities_manifest(
+                &state.config,
+                &active_backend,
+                resolved_surface,
+                resolved_workload,
+                session_id.as_deref(),
+            );
+            let host_capabilities_prompt_hint =
+                build_host_capabilities_prompt_hint(&host_capabilities_manifest);
+            let host_capabilities_manifest =
+                serde_json::to_string_pretty(&host_capabilities_manifest)
+                    .unwrap_or_else(|_| "{}".to_string());
+            let agent_session_id = session_id.clone();
+            if let Some(ref sid) = session_id {
+                let session_mode = if matches!(resolved_workload, PromptWorkload::Autonomous) {
+                    "coder"
+                } else {
+                    "chat"
+                };
+                if let Ok(mut store) = SessionStore::new_in_dir(sessions_dir(&state.config), sid) {
+                    let _ = store.append_metadata(None, None, Some(session_mode));
+                }
+            }
+            let content = if let Some(ref sid) = session_id {
+                if let Ok(Some(note)) =
+                    attachment_context_note(&worktrees_dir, sid, &attachments).await
+                {
+                    format!("{}\n\n[Attachment context]\n{}", content, note)
+                } else {
+                    content
+                }
+            } else {
+                content
+            };
 
             // Agent loop runs in its own task
+            let mcp_manager = state.mcp_manager.clone();
             tokio::spawn(async move {
                 let mut builder = AgentBuilder::new()
                     .main_provider(provider)
+                    .context_window_tokens(active_backend.config.context_size as usize)
+                    .session_store_dir(session_store_dir)
+                    .tool_runtime_hint(host_capabilities_prompt_hint)
+                    .host_capabilities_manifest(host_capabilities_manifest)
                     .system_prompt(system_prompt);
-                if let Some(sid) = session_id {
+
+                if let Some(mgr) = mcp_manager.read().await.clone() {
+                    builder = builder.mcp_executor(mgr.clone());
+                    builder = builder.with_hook(Arc::new(codex_mcp::McpDetectionHook::new(mgr)));
+                }
+
+                if let Some(sid) = agent_session_id {
                     builder = builder.session_id(sid);
                 }
                 match builder.build(agent_tx) {
@@ -231,21 +1703,27 @@ async fn handle_client_message(
                     AgentMessage::ThinkingChunk(text) => {
                         Some(ServerMessage::Thinking { content: text })
                     }
-                    AgentMessage::ToolRequest { tool_id, tool_name, args, requires_approval } => {
-                        Some(ServerMessage::ToolRequest {
-                            id: tool_id,
-                            name: tool_name,
-                            args,
-                            requires_approval,
-                        })
-                    }
+                    AgentMessage::ToolRequest {
+                        tool_id,
+                        tool_name,
+                        args,
+                        requires_approval,
+                    } => Some(ServerMessage::ToolRequest {
+                        id: tool_id,
+                        name: tool_name,
+                        args,
+                        requires_approval,
+                    }),
                     AgentMessage::ToolCompleted { tool_id, result } => {
                         Some(ServerMessage::ToolResult {
                             id: tool_id,
                             output: result.output,
                         })
                     }
-                    AgentMessage::ResponseComplete { tokens_used, duration_ms } => {
+                    AgentMessage::ResponseComplete {
+                        tokens_used,
+                        duration_ms,
+                    } => {
                         let tps = if duration_ms > 0 {
                             tokens_used as f32 / (duration_ms as f32 / 1000.0)
                         } else {
@@ -263,11 +1741,35 @@ async fn handle_client_message(
                 };
 
                 if let Some(m) = server_msg {
-                    let is_terminal = matches!(
-                        m,
-                        ServerMessage::Done { .. } | ServerMessage::Error { .. }
-                    );
-                    sender.send(Message::Text(serde_json::to_string(&m)?)).await?;
+                    let should_refresh_session_metadata =
+                        matches!(m, ServerMessage::Done { .. }) && session_id.is_some();
+                    let is_terminal =
+                        matches!(m, ServerMessage::Done { .. } | ServerMessage::Error { .. });
+                    let _ = tx.send(Message::Text(serde_json::to_string(&m)?));
+                    if should_refresh_session_metadata {
+                        let state_c = Arc::clone(state);
+                        let session_id_c = session_id.clone().unwrap_or_default();
+                        let tx_c = tx.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) =
+                                ensure_session_metadata(state_c.clone(), session_id_c.clone()).await
+                            {
+                                warn!("Failed to refresh session metadata: {}", error);
+                            } else {
+                                if let Ok(Some((session, _))) = load_protocol_session(
+                                    &sessions_dir(&state_c.config),
+                                    &session_id_c,
+                                ) {
+                                    let _ = tx_c.send(Message::Text(
+                                        serde_json::to_string(&ServerMessage::SessionUpdated {
+                                            session,
+                                        })
+                                        .unwrap_or_default(),
+                                    ));
+                                }
+                            }
+                        });
+                    }
                     if is_terminal {
                         break;
                     }
@@ -275,7 +1777,26 @@ async fn handle_client_message(
             }
         }
 
-        _ => { warn!("Unhandled client message type"); }
+        _ => {
+            warn!("Unhandled client message type");
+        }
     }
     Ok(())
+}
+
+fn prompt_for(
+    config: &Config,
+    surface: ClientSurface,
+    workload: PromptWorkload,
+    execution_mode: PromptExecutionMode,
+) -> String {
+    let profile = PromptProfile {
+        assistant_name: config.agent.assistant_name.clone(),
+        surface,
+        workload,
+        execution_mode,
+        additional_instructions: config.agent.system_prompt.clone(),
+    };
+    let cwd = std::env::current_dir().ok();
+    build_system_prompt_with_workspace(&profile, cwd.as_deref())
 }

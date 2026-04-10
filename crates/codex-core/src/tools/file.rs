@@ -11,16 +11,19 @@ use tokio::fs;
 ///   `[Lines 1-100 of 847 total — use offset/limit to read other ranges]`
 /// so the model knows the file size and whether more content exists.
 pub async fn read_file(args: &Value) -> anyhow::Result<String> {
-    let path = args.get("path")
+    let path = args
+        .get("path")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'path' argument"))?;
 
-    let offset = args.get("offset")
+    let offset = args
+        .get("offset")
         .and_then(|v| v.as_u64())
         .map(|v| v.max(1) as usize)
         .unwrap_or(1);
 
-    let limit = args.get("limit")
+    let limit = args
+        .get("limit")
         .and_then(|v| v.as_u64())
         .map(|v| v as usize);
 
@@ -32,7 +35,7 @@ pub async fn read_file(args: &Value) -> anyhow::Result<String> {
     let start = (offset - 1).min(total);
     let end = match limit {
         Some(lim) => (start + lim).min(total),
-        None      => total,
+        None => total,
     };
 
     let selected = &total_lines[start..end];
@@ -43,7 +46,9 @@ pub async fn read_file(args: &Value) -> anyhow::Result<String> {
     } else {
         format!(
             "[Lines {}-{} of {} total — use offset/limit to read other ranges]\n",
-            start + 1, end, total
+            start + 1,
+            end,
+            total
         )
     };
 
@@ -52,56 +57,64 @@ pub async fn read_file(args: &Value) -> anyhow::Result<String> {
 
 /// Write content to a file
 pub async fn write_file(args: &Value) -> anyhow::Result<String> {
-    let path = args.get("path")
+    let path = args
+        .get("path")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'path' argument"))?;
-    
-    let content = args.get("content")
+
+    let content = args
+        .get("content")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'content' argument"))?;
-    
-    let create_dirs = args.get("create_dirs")
+
+    let create_dirs = args
+        .get("create_dirs")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    
+
     if create_dirs {
         if let Some(parent) = Path::new(path).parent() {
             fs::create_dir_all(parent).await?;
         }
     }
-    
+
     fs::write(path, content).await?;
     Ok(format!("File written: {}", path))
 }
 
 /// Edit a file with precise changes
 pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
-    let path = args.get("path")
+    let path = args
+        .get("path")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'path' argument"))?;
-    
-    let edits = args.get("edits")
+
+    let edits = args
+        .get("edits")
         .and_then(|v| v.as_array())
         .ok_or_else(|| anyhow::anyhow!("Missing 'edits' argument"))?;
-    
+
     let content = fs::read_to_string(path).await?;
     let lines: Vec<&str> = content.lines().collect();
     let mut new_lines = lines.clone();
-    
+
     // Apply edits in reverse order to preserve line numbers
     for edit in edits.iter().rev() {
-        let start_line = edit.get("start_line")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| anyhow::anyhow!("Missing 'start_line'"))? as usize;
-        
-        let end_line = edit.get("end_line")
+        let start_line =
+            edit.get("start_line")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| anyhow::anyhow!("Missing 'start_line'"))? as usize;
+
+        let end_line = edit
+            .get("end_line")
             .and_then(|v| v.as_u64())
             .ok_or_else(|| anyhow::anyhow!("Missing 'end_line'"))? as usize;
-        
-        let new_content = edit.get("new_content")
+
+        let new_content = edit
+            .get("new_content")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("Missing 'new_content'"))?;
-        
+
         // Remove old lines
         new_lines.drain(start_line..=end_line);
         // Insert new content
@@ -110,7 +123,7 @@ pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
             new_lines.insert(start_line + i, line);
         }
     }
-    
+
     let new_content = new_lines.join("\n");
     fs::write(path, new_content).await?;
 
@@ -120,9 +133,7 @@ pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
 /// List directory contents with metadata.
 /// Returns a formatted table: name, type, size, last modified.
 pub async fn list_dir(args: &Value) -> anyhow::Result<String> {
-    let path = args.get("path")
-        .and_then(|v| v.as_str())
-        .unwrap_or(".");
+    let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
 
     let mut entries = fs::read_dir(path).await?;
     let mut rows: Vec<(bool, String, u64, String)> = Vec::new(); // (is_dir, name, size, modified)
@@ -132,7 +143,8 @@ pub async fn list_dir(args: &Value) -> anyhow::Result<String> {
         let name = entry.file_name().to_string_lossy().to_string();
         let is_dir = meta.is_dir();
         let size = if is_dir { 0 } else { meta.len() };
-        let modified = meta.modified()
+        let modified = meta
+            .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| {
@@ -159,7 +171,11 @@ pub async fn list_dir(args: &Value) -> anyhow::Result<String> {
     let mut out = format!("{}:\n", path);
     for (is_dir, name, size, modified) in &rows {
         if *is_dir {
-            out.push_str(&format!("  {:<40} [dir]   {}\n", format!("{}/", name), modified));
+            out.push_str(&format!(
+                "  {:<40} [dir]   {}\n",
+                format!("{}/", name),
+                modified
+            ));
         } else {
             let size_str = format_size(*size);
             out.push_str(&format!("  {:<40} {:>8}   {}\n", name, size_str, modified));
@@ -170,10 +186,12 @@ pub async fn list_dir(args: &Value) -> anyhow::Result<String> {
 
 /// Move or rename a file or directory.
 pub async fn move_file(args: &Value) -> anyhow::Result<String> {
-    let from = args.get("from")
+    let from = args
+        .get("from")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'from' argument"))?;
-    let to = args.get("to")
+    let to = args
+        .get("to")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'to' argument"))?;
 
@@ -190,10 +208,12 @@ pub async fn move_file(args: &Value) -> anyhow::Result<String> {
 
 /// Copy a file to a new path.
 pub async fn copy_file(args: &Value) -> anyhow::Result<String> {
-    let from = args.get("from")
+    let from = args
+        .get("from")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'from' argument"))?;
-    let to = args.get("to")
+    let to = args
+        .get("to")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'to' argument"))?;
 

@@ -10,7 +10,7 @@ pub struct ToolCallRequest {
 /// Parses Hermes-style tool calls from model output.
 ///
 /// Format expected:
-/// <tool_call>{"name": "ReadFile", "arguments": {"path": "src/main.rs"}}</tool_call>
+/// <tool_call>{"name": "read_file", "arguments": {"path": "src/main.rs"}}</tool_call>
 pub fn parse_tool_calls(text: &str) -> Vec<ToolCallRequest> {
     let mut calls = Vec::new();
     let mut remaining = text;
@@ -26,7 +26,10 @@ pub fn parse_tool_calls(text: &str) -> Vec<ToolCallRequest> {
                     .cloned()
                     .unwrap_or(serde_json::Value::Object(Default::default()));
                 if !name.is_empty() {
-                    calls.push(ToolCallRequest { name, arguments: args });
+                    calls.push(ToolCallRequest {
+                        name,
+                        arguments: args,
+                    });
                 }
             }
             remaining = &after_open[end + "</tool_call>".len()..];
@@ -39,30 +42,19 @@ pub fn parse_tool_calls(text: &str) -> Vec<ToolCallRequest> {
 
 /// Maps a tool name string to a ToolType variant.
 pub fn tool_type_from_name(name: &str) -> Option<ToolType> {
-    match name {
-        "ReadFile"      => Some(ToolType::ReadFile),
-        "WriteFile"     => Some(ToolType::WriteFile),
-        "EditFile"      => Some(ToolType::EditFile),
-        "ListDir"       => Some(ToolType::ListDir),
-        "MoveFile"      => Some(ToolType::MoveFile),
-        "CopyFile"      => Some(ToolType::CopyFile),
-        "Grep"          => Some(ToolType::Grep),
-        "Glob"          => Some(ToolType::Glob),
-        "Bash"          => Some(ToolType::Bash),
-        "Git"           => Some(ToolType::Git),
-        "WebFetch"      => Some(ToolType::WebFetch),
-        "WebSearch"     => Some(ToolType::WebSearch),
-        "ImageAnalysis" => Some(ToolType::ImageAnalysis),
-        "SubAgent"      => Some(ToolType::SubAgent),
-        _               => None,
-    }
+    ToolType::from_name(name)
 }
 
 /// Returns true if the tool is read-only (safe to auto-approve without user confirmation).
 pub fn is_read_only(tool: &ToolType) -> bool {
     matches!(
         tool,
-        ToolType::ReadFile | ToolType::ListDir | ToolType::Grep | ToolType::Glob
-            | ToolType::WebFetch | ToolType::WebSearch
+        ToolType::ReadFile
+            | ToolType::ListDir
+            | ToolType::Grep
+            | ToolType::Glob
+            | ToolType::WebFetch
+            | ToolType::WebSearch
+            | ToolType::HostCapabilities
     )
 }

@@ -67,9 +67,12 @@ sglang / lemonade
 | External provider | Core → any OpenAI-compat endpoint directly | Chat + tools. No FIM routing, no OracleCall from server |
 | blazer-server | Core → codex-server → llama.cpp | Full: 31B agent + FIM + vision + OracleCall + blazer-remote |
 
-### Multi-model routing (planned — Phase 2)
+### Multi-provider routing (baseline implemented)
 
-Multiple `Arc<dyn LlmProvider>` instances, each pointing to a different endpoint:
+`codex-server` can now load several named provider presets and switch the active
+one at runtime through `/api/backend` + `/api/backend/select`.
+
+Multiple `Arc<dyn LlmProvider>` instances can point to different endpoints:
 
 ```toml
 [agent]
@@ -90,8 +93,9 @@ base_url  = "http://localhost:8082"   # Gemma 3n e2b (vision)
 model_name = "gemma-3n-e2b"
 ```
 
-Each entry creates an `Arc<dyn LlmProvider>` via `create_provider()`. Routing happens at
-the `ToolExecutor` and `FimProvider` level — the `LlmProvider` trait stays provider-agnostic.
+Each entry creates an `Arc<dyn LlmProvider>` via `create_provider()`. The current
+implementation switches the main agent provider at runtime; dedicated FIM/vision/oracle
+routing is still the next step.
 
 ### `allow_outbound_api` toggle (server-side)
 | Value | Behaviour |
@@ -134,6 +138,7 @@ ScalePad UI (SvelteKit in webview)
 ```
 
 Config is shared: TUI and ScalePad both read `~/.blazer/config.toml`.
+`codex-server` and `codex-client` now also auto-load `.env.local`, `.env`, and `~/.blazer/codex.env`, plus `${VAR}` / `${VAR:-fallback}` placeholders inside TOML strings.
 Tools always execute on the machine where the core runs (dev PC for TUI/ScalePad).
 
 ---
@@ -187,13 +192,30 @@ File: `crates/codex-core/src/session.rs`
 
 ## Configuration
 
-### Per-app (each app loads its own TOML)
+### Per-app (each app loads its own config)
 ```
-~/.blazer/tui.toml          ← blaze TUI
-codex-server.toml           ← codex-server (already implemented)
+codex-client.toml           ← blaze TUI (project local)
+~/.blazer/client.toml       ← blaze TUI (global fallback)
+~/.blazer/tui.toml          ← legacy TUI fallback
+codex-server.toml           ← codex-server
 ```
 
 Tauri/native apps build `CoreConfig` from their own settings store — no TOML needed.
+
+Recommended mental model:
+
+- `direct`: the app embeds the core and talks to the provider itself
+- `server`: the app talks to `codex-server`, and the server owns provider routing
+- `offline`: no provider
+
+Shared rule for future embedders like Hypr-Link:
+
+- model/provider selection should exist at the app level for `direct`
+- server URL plus backend provider selection should exist for `server`
+- API keys may live inline for local-only app configs, but `api_key_env` stays the preferred path for server-owned secrets
+- workloads such as `agent`, `fim`, and `vision` should eventually reuse the same route shape even if today only `agent` is fully wired
+
+This is the same split we want for future Hypr-Link integration, where `agent` and `fim` may point at different workloads/providers.
 
 ### codex-server.toml structure
 ```toml
@@ -215,18 +237,24 @@ vision_supported = false    # true only for GLM-4V, Gemma3n, Qwen-VL, etc.
 [agent]
 max_iterations = 50
 auto_approve_read_only = true
-system_prompt = "You are a helpful coding assistant."  # optional override
+assistant_name = "Blazer"
+default_surface = "web"
+default_workload = "chat"
+system_prompt = "Extra host instructions appended after the generated prompt profile."
 
 [storage]
 sessions_dir = "./data/sessions"
 worktrees_dir = "./data/worktrees"
 ```
 
-### Server REST config endpoints (TODO — not yet implemented)
+### Server REST config endpoints
 ```
-GET  /config      → current server config (no secrets)
-PATCH /config     → update at runtime (allow_outbound_api, etc.)
 GET  /health      → status + capabilities: ["agent", "fim", "vision"]
+GET  /api/backend → current backend/provider state (no secrets)
+POST /api/backend/select { providerId, modelName? }
+POST /api/backend/refresh-models { providerId }
+POST /api/backend/update { providerId, provider?, baseUrl?, modelName?, apiKey?, apiKeyEnv? }
+POST /api/fim { prefix, suffix?, surface?, model?, maxTokens?, temperature?, stop[] }
 ```
 
 ---
@@ -236,6 +264,20 @@ GET  /health      → status + capabilities: ["agent", "fim", "vision"]
 - **ThinkingChunk** = `<think>...</think>` tokens. Internal model reasoning. Collapsible in UI. Only on reasoning models (DeepSeek-R1, Qwen3, April, etc.).
 - **ResponseChunk** = text the model deliberately outputs before tool calls. Always visible. e.g. "I need to read this file first:"
 - Streaming parser must detect `<think>` tags and route accordingly (TODO).
+
+---
+
+## Prompt Profiles
+
+The server no longer needs to rely on a single flat `system_prompt`. The prompt stack is now:
+
+1. base identity
+2. execution mode (`server` vs `direct`)
+3. client surface (`web`, `tui`, `tauri`, `hypr_link`, `blazer_remote`)
+4. workload (`chat`, `coding`, `autonomous`, `fim`)
+5. optional host-specific append-only instructions from config
+
+`WS /ws/chat` accepts optional `surface` and `workload` fields on each `message` payload so different embedded apps can share the same backend while still getting surface-specific behavior.
 
 ---
 
@@ -435,10 +477,11 @@ web/
 
 ```bash
 # Dev — hot reload, /api + /ws proxied → localhost:8080
-cd web && pnpm run dev         # → http://localhost:5173
+cd web && bun install
+cd web && bun run dev         # → http://localhost:5173
 
 # Production build → web/build/  (served by blazer-server via ServeDir)
-cd web && pnpm run build
+cd web && bun run build
 ```
 
 ### Server integration contract (ready to implement in Rust)
@@ -455,7 +498,7 @@ cd web && pnpm run build
 **Chat WebSocket** `WS /ws/chat` — web UI fully implements this contract:
 ```
 // Client → Server
-{ "type": "message",                "content": "…", "session_id": "…", "attachments": [] }
+{ "type": "message",                "content": "…", "session_id": "…", "attachments": [], "surface": "web", "workload": "chat" }
 { "type": "approve_tool_execution", "id": "…" }
 { "type": "reject_tool_execution",  "id": "…" }
 

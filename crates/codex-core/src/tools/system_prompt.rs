@@ -1,62 +1,51 @@
 use super::bash::environment_info;
+use codex_common::ToolType;
 
 /// Returns the full tool + environment block to prepend to every system prompt.
 ///
 /// Teaches the model the <tool_call> format, lists all available tools,
 /// and injects OS/shell context so commands are generated correctly.
-pub fn build_tool_definitions() -> String {
+pub fn build_tool_definitions(runtime_hint: Option<&str>) -> String {
     let env = environment_info();
-    format!(r#"## Environment
+    let today = chrono::Local::now().format("%Y-%m-%d");
+    let tools = ToolType::all()
+        .iter()
+        .map(ToolType::prompt_description)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let runtime_hint_block = runtime_hint
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| format!("\n## Host Runtime Hints\n{}\n", value))
+        .unwrap_or_default();
+
+    format!(
+        r#"## Runtime Context
+Current local date: {today}
+
+## Environment
 {env}
+{runtime_hint_block}
 
 ## Tools
 
 You have access to the following tools. To call a tool, output EXACTLY this format
 (the JSON must be on one line, no extra text before or after the tag):
 
-<tool_call>{{"name": "ToolName", "arguments": {{"arg1": "value1"}}}}</tool_call>
+<tool_call>{{"name": "read_file", "arguments": {{"path": "src/main.rs"}}}}</tool_call>
 
 After a tool call you will receive the result and can continue reasoning.
 When you are done and have no more tool calls to make, respond normally without any `<tool_call>` tags.
 
-### ReadFile
-Read the full content of a file.
-Arguments: `{{"path": "string"}}`
+Available tools in this runtime:
+{tools}
 
-### WriteFile
-Write content to a file (creates or overwrites).
-Arguments: `{{"path": "string", "content": "string"}}`
-
-### EditFile
-Replace an exact string in a file (first occurrence only).
-Arguments: `{{"path": "string", "old_string": "string", "new_string": "string"}}`
-
-### ListDir
-List directory contents (name, type, size, modified). Prefer this over Bash ls/Get-ChildItem.
-Arguments: `{{"path": "string (optional, defaults to .)"}}`
-
-### MoveFile
-Move or rename a file or directory. Creates parent dirs automatically.
-Arguments: `{{"from": "string", "to": "string"}}`
-
-### CopyFile
-Copy a file to a new path. Creates parent dirs automatically.
-Arguments: `{{"from": "string", "to": "string"}}`
-
-### Grep
-Search file contents with a regex pattern.
-Arguments: `{{"pattern": "string", "path": "string (optional, file or dir)"}}`
-
-### Glob
-Find files matching a glob pattern.
-Arguments: `{{"pattern": "string", "path": "string (optional)"}}`
-
-### Bash
-Execute a shell command using the detected shell above.
-Arguments: `{{"command": "string"}}`
-
-### Git
-Execute a git command (e.g. status, diff, log, add, commit).
-Arguments: `{{"command": "string"}}`
-"#)
+## Tooling rules
+- Use only the tools listed above.
+- Prefer project-aware tools over Bash when a dedicated tool exists.
+- If the task depends on host/server features like attachments, artifacts, memory files, or workspace layout, call `host_capabilities` instead of guessing.
+- If a tool is missing, say so plainly instead of pretending it exists.
+- Base your next action on the actual runtime context above (date, shell, environment, available tools).
+"#
+    )
 }

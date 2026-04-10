@@ -1,6 +1,14 @@
-import type { ChatMessage } from '$lib/types';
-import { app } from './app.svelte';
-import { conn } from './connection.svelte';
+import type { Attachment, ChatMessage } from '$lib/types';
+import {
+  app,
+  hydrateServerChatSession,
+  replaceChatSessions,
+  removeChatSession,
+  setChatSessionMetadata,
+  updateActiveChatSession,
+} from './app.svelte';
+import { conn, directBaseUrl, isServerMode as isServerConnectionMode, openAiCompatUrl } from './connection.svelte';
+import { buildPromptProfile } from '$lib/promptProfiles';
 
 export type WsStatus = 'idle' | 'connecting' | 'connected' | 'error' | 'closed';
 
@@ -9,11 +17,312 @@ export const ws = $state({
 });
 
 let _socket: WebSocket | null = null;
+const _labelingSessions = new Set<string>();
+let _pendingInitialSessionLoad = false;
 // Tracks whether the current stream is inside a <think>…</think> block.
 // Reset on every new user message so it never leaks between turns.
 let _inThinking = false;
 
+function defaultSessionTitle(): string {
+  return app.locale === 'en' ? 'New conversation' : 'Nueva conversación';
+}
+
+function normalizeWhitespace(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+function truncate(text: string, maxChars: number): string {
+  const normalized = normalizeWhitespace(text);
+  if (normalized.length <= maxChars) return normalized;
+  return `${normalized.slice(0, maxChars).trim()}…`;
+}
+
+function rollingContextSummary(omitted: ChatMessage[]): { role: 'assistant'; content: string } | null {
+  if (omitted.length === 0) return null;
+
+  const header = app.locale === 'en'
+    ? `[Rolling context summary: ${omitted.length} earlier messages compressed in-place]`
+    : `[Resumen dinámico de contexto: ${omitted.length} mensajes anteriores comprimidos en la misma sesión]`;
+  const lines = [header];
+
+  for (const message of omitted.slice(-6)) {
+    const snippet = truncate(message.content, 160);
+    if (!snippet) continue;
+    const role = message.role === 'assistant'
+      ? (app.locale === 'en' ? 'assistant' : 'asistente')
+      : (app.locale === 'en' ? 'user' : 'usuario');
+    lines.push(`- ${role}: ${snippet}`);
+  }
+
+  return {
+    role: 'assistant',
+    content: lines.join('\n'),
+  };
+}
+
+function windowedHistory(messages: ChatMessage[], assistantIdToExclude?: string): Array<{ role: 'user' | 'assistant'; content: string }> {
+  const conversation = messages
+    .filter((message) => message.role === 'user' || message.role === 'assistant')
+    .filter((message) => message.id !== assistantIdToExclude)
+    .filter((message) => normalizeWhitespace(message.content).length > 0);
+
+  const keepRecent = 10;
+  const maxChars = 12_000;
+  const recentStart = Math.max(0, conversation.length - keepRecent);
+  const recent = conversation.slice(recentStart);
+  let consumed = recent.reduce((sum, message) => sum + normalizeWhitespace(message.content).length, 0);
+  const included = new Set(recent.map((message) => message.id));
+
+  for (let index = recentStart - 1; index >= 0; index -= 1) {
+    const candidate = conversation[index];
+    const size = normalizeWhitespace(candidate.content).length;
+    if (consumed + size > maxChars) continue;
+    included.add(candidate.id);
+    consumed += size;
+  }
+
+  const omitted = conversation.filter((message) => !included.has(message.id));
+  const result: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  const summary = rollingContextSummary(omitted);
+  if (summary) result.push(summary);
+
+  for (const message of conversation) {
+    if (!included.has(message.id)) continue;
+    result.push({
+      role: message.role,
+      content: message.content,
+    });
+  }
+
+  return result;
+}
+
+function extractTag(raw: string, tag: string): string {
+  const match = raw.match(new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, 'i'));
+  return normalizeWhitespace(match?.[1] ?? '');
+}
+
+type WireToolStatus =
+  | 'pending'
+  | 'awaiting_approval'
+  | { running?: { percent?: number; elapsed_ms?: number } }
+  | { success?: { duration_ms?: number } }
+  | { error?: { message?: string } }
+  | 'rejected';
+
+interface WireToolResult {
+  success?: boolean;
+  output?: string;
+  error?: string | null;
+}
+
+interface WireToolCall {
+  id: string;
+  tool_name: string;
+  args: unknown;
+  status: WireToolStatus;
+  result?: WireToolResult | null;
+}
+
+interface WireSession {
+  id: string;
+  name: string;
+  preview?: string | null;
+  mode: string;
+  workspace: string;
+  created_at: string;
+  updated_at: string;
+  message_count: number;
+  ephemeral?: boolean;
+}
+
+interface WireChatMessage {
+  id: string;
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+  thinking?: string | null;
+  tools?: WireToolCall[];
+  timestamp: string;
+}
+
+function formatClock(timestamp: string): string {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return now();
+  return date.toLocaleTimeString(app.locale === 'en' ? 'en-US' : 'es-ES', {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function mapWireSession(session: WireSession) {
+  return {
+    id: session.id,
+    title: session.name,
+    preview: session.preview ?? '',
+    lastAt: formatClock(session.updated_at),
+  };
+}
+
+function mapWireToolStatus(status: WireToolStatus): 'running' | 'done' | 'error' {
+  if (status === 'pending' || status === 'awaiting_approval') return 'running';
+  if (status === 'rejected') return 'error';
+  if (typeof status === 'object' && status !== null) {
+    if ('error' in status) return 'error';
+    if ('success' in status) return 'done';
+    return 'running';
+  }
+  return 'running';
+}
+
+function mapWireMessages(messages: WireChatMessage[]): ChatMessage[] {
+  return messages
+    .filter((message) => message.role === 'user' || message.role === 'assistant')
+    .map((message) => ({
+      id: message.id,
+      role: message.role,
+      content: message.content,
+      timestamp: formatClock(message.timestamp),
+      thinkingContent: message.thinking ?? undefined,
+      isThinking: Boolean(message.thinking && message.thinking.trim().length > 0),
+      done: true,
+      toolCalls: (message.tools ?? []).map((tool) => ({
+        id: tool.id,
+        name: tool.tool_name,
+        args: JSON.stringify(tool.args),
+        status: mapWireToolStatus(tool.status),
+        output: tool.result?.output,
+      })),
+    }));
+}
+
+function sendSocketMessage(payload: Record<string, unknown>): void {
+  if (_socket?.readyState !== WebSocket.OPEN) return;
+  _socket.send(JSON.stringify(payload));
+}
+
+export function requestSessionList(): void {
+  sendSocketMessage({ type: 'list_sessions' });
+}
+
+export function requestLoadSession(id: string): void {
+  if (!id.trim()) return;
+  sendSocketMessage({ type: 'load_session', id });
+}
+
+export function requestDeleteSession(id: string): void {
+  if (!id.trim()) return;
+  sendSocketMessage({ type: 'delete_session', id });
+}
+
+function updateServerSessionMetadata(id: string, title?: string, preview?: string): void {
+  if (!isServerConnectionMode(conn.config)) return;
+  sendSocketMessage({
+    type: 'update_session_metadata',
+    id,
+    title,
+    preview,
+  });
+}
+
+async function runMetadataCompletion(system: string, prompt: string): Promise<string> {
+  if (conn.config.mode === 'direct') {
+    const baseUrl = directBaseUrl();
+    const model = conn.config.model?.trim();
+    const apiKey = conn.config.apiKey?.trim();
+    if (!baseUrl || !model) throw new Error('Direct provider is not configured');
+
+    const headers: HeadersInit = { 'content-type': 'application/json' };
+    if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+
+    const response = await fetch(openAiCompatUrl(baseUrl, '/chat/completions'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model,
+        stream: false,
+        temperature: 0.2,
+        max_tokens: 120,
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: prompt },
+        ],
+      }),
+    });
+
+    if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
+    const body = await response.json() as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    return body.choices?.[0]?.message?.content?.trim() ?? '';
+  }
+
+  const response = await fetch(`${conn.config.serverUrl.replace(/\/$/, '')}/api/backend/complete`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      system,
+      prompt,
+      maxTokens: 120,
+      temperature: 0.2,
+    }),
+  });
+
+  if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
+  const body = await response.json() as { content?: string };
+  return body.content?.trim() ?? '';
+}
+
+async function maybeGenerateSessionMetadata(sessionId: string | null): Promise<void> {
+  if (!sessionId || _labelingSessions.has(sessionId)) return;
+
+  const session = app.chatSessions.find((entry) => entry.id === sessionId);
+  const messages = sessionId === app.activeChatId ? app.messages : (app.chatMessages[sessionId] ?? []);
+  const firstUser = messages.find((message) => message.role === 'user' && normalizeWhitespace(message.content).length > 0);
+  const firstAssistant = messages.find((message) => message.role === 'assistant' && normalizeWhitespace(message.content).length > 0);
+  if (!firstUser || !firstAssistant) return;
+
+  const rawFallbackTitle = truncate(firstUser.content, 60);
+  const shouldRetitle = !session
+    || !session.title
+    || session.title === defaultSessionTitle()
+    || session.title === rawFallbackTitle;
+  const shouldResummarize = !session?.preview || session.preview === truncate(firstAssistant.content, 120);
+  if (!shouldRetitle && !shouldResummarize) return;
+
+  _labelingSessions.add(sessionId);
+  try {
+    const system = app.locale === 'en'
+      ? 'You generate chat metadata. Return EXACTLY this XML and nothing else: <META><TITLE>short chat title, 2 to 6 words, no quotes</TITLE><SUMMARY>one-line summary, max 90 characters</SUMMARY></META>'
+      : 'Generas metadatos de conversación. Devuelve EXACTAMENTE este XML y nada más: <META><TITLE>título corto del chat, 2 a 6 palabras, sin comillas</TITLE><SUMMARY>resumen de una sola línea, máximo 90 caracteres</SUMMARY></META>';
+    const prompt = app.locale === 'en'
+      ? `User asked:\n${truncate(firstUser.content, 500)}\n\nAssistant replied:\n${truncate(firstAssistant.content, 700)}`
+      : `El usuario preguntó:\n${truncate(firstUser.content, 500)}\n\nEl asistente respondió:\n${truncate(firstAssistant.content, 700)}`;
+
+    const raw = await runMetadataCompletion(system, prompt);
+    const title = extractTag(raw, 'TITLE');
+    const summary = extractTag(raw, 'SUMMARY');
+
+    setChatSessionMetadata(sessionId, {
+      title: title || rawFallbackTitle || defaultSessionTitle(),
+      preview: summary || truncate(firstAssistant.content, 120),
+    });
+    updateServerSessionMetadata(
+      sessionId,
+      title || rawFallbackTitle || defaultSessionTitle(),
+      summary || truncate(firstAssistant.content, 120),
+    );
+  } catch {
+    // Session metadata is best-effort only.
+  } finally {
+    _labelingSessions.delete(sessionId);
+  }
+}
+
 export function connectWs(): void {
+  if (!isServerConnectionMode(conn.config)) {
+    disconnectWs();
+    return;
+  }
   if (_socket?.readyState === WebSocket.OPEN) return;
 
   const url = conn.config.serverUrl
@@ -23,7 +332,11 @@ export function connectWs(): void {
   ws.status = 'connecting';
   _socket = new WebSocket(url);
 
-  _socket.onopen  = () => { ws.status = 'connected'; };
+  _socket.onopen  = () => {
+    ws.status = 'connected';
+    _pendingInitialSessionLoad = true;
+    requestSessionList();
+  };
   _socket.onclose = () => { ws.status = 'closed'; _socket = null; };
   _socket.onerror = () => { ws.status = 'error'; };
   _socket.onmessage = (ev: MessageEvent) => {
@@ -38,7 +351,11 @@ export function disconnectWs(): void {
   ws.status = 'idle';
 }
 
-export function sendChatMessage(content: string, attachments: unknown[] = []): void {
+export function sendChatMessage(content: string, attachments: Attachment[] = []): void {
+  if (conn.config.mode === 'direct') {
+    void sendDirectChatMessage(content, attachments);
+    return;
+  }
   if (_socket?.readyState !== WebSocket.OPEN) {
     // Not connected — optimistically add user message but flag error
     addUserMessage(content, attachments);
@@ -47,26 +364,159 @@ export function sendChatMessage(content: string, attachments: unknown[] = []): v
   }
   _inThinking = false; // reset thinking state for new turn
   addUserMessage(content, attachments);
+  updateActiveChatSession();
   _socket.send(JSON.stringify({
     type:       'message',
     content,
     session_id: app.activeChatId ?? '',
     attachments,
+    surface:    'web',
+    workload:   app.mode === 'coder' ? 'autonomous' : 'chat',
+    ephemeral:  app.incognito,
   }));
   app.isGenerating = true;
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────
 
-function addUserMessage(content: string, attachments: unknown[]) {
+function addUserMessage(content: string, attachments: Attachment[]) {
   app.messages.push({
     id:        crypto.randomUUID(),
     role:      'user',
     content,
     timestamp: now(),
     // attachments cast — caller is responsible for shape
-    attachments: attachments.length ? (attachments as ChatMessage['attachments']) : undefined,
+    attachments: attachments.length ? attachments : undefined,
   } satisfies ChatMessage);
+}
+
+function addAssistantMessage(): ChatMessage {
+  const message: ChatMessage = {
+    id: crypto.randomUUID(),
+    role: 'assistant',
+    content: '',
+    timestamp: now(),
+  };
+  app.messages.push(message);
+  return message;
+}
+
+function finalizeConversationSession(): void {
+  updateActiveChatSession();
+}
+
+async function sendDirectChatMessage(content: string, attachments: Attachment[]): Promise<void> {
+  const baseUrl = directBaseUrl();
+  const model = conn.config.model?.trim();
+  const apiKey = conn.config.apiKey?.trim();
+
+  addUserMessage(content, attachments);
+  updateActiveChatSession();
+
+  const assistant = addAssistantMessage();
+  app.isGenerating = true;
+
+  if (!baseUrl || !model) {
+    assistant.content = 'Configura endpoint y modelo para usar el modo directo.';
+    assistant.done = true;
+    app.isGenerating = false;
+    finalizeConversationSession();
+    return;
+  }
+
+  const history = app.messages
+    .filter((message) => message.role === 'user' || message.role === 'assistant');
+  const historyWindow = windowedHistory(history, assistant.id);
+  const systemPrompt = buildPromptProfile({
+    assistantName: 'Blazer',
+    surface: 'web',
+    workload: app.mode === 'coder' ? 'autonomous' : 'chat',
+    executionMode: 'direct',
+  });
+
+  if (attachments.length > 0) {
+    assistant.thinkingContent = 'Adjuntos visibles en UI, pero el modo directo web todavia no los envia al provider.';
+    assistant.isThinking = true;
+  }
+
+  try {
+    const headers: HeadersInit = {
+      'content-type': 'application/json',
+    };
+    if (apiKey) {
+      headers.authorization = `Bearer ${apiKey}`;
+    }
+
+    const response = await fetch(openAiCompatUrl(baseUrl, '/chat/completions'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model,
+        stream: true,
+        messages: [{ role: 'system', content: systemPrompt }, ...historyWindow],
+      }),
+    });
+
+    if (!response.ok) {
+      const body = await response.text();
+      throw new Error(body || `HTTP ${response.status}`);
+    }
+
+    const reader = response.body?.getReader();
+    if (!reader) throw new Error('Streaming no disponible en esta respuesta');
+
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done });
+
+      let newlineIndex = buffer.indexOf('\n');
+      while (newlineIndex !== -1) {
+        const line = buffer.slice(0, newlineIndex).trim();
+        buffer = buffer.slice(newlineIndex + 1);
+
+        if (line.startsWith('data:')) {
+          const payload = line.slice(5).trim();
+          if (payload === '[DONE]') {
+            buffer = '';
+            break;
+          }
+          if (payload) {
+            try {
+              const parsed = JSON.parse(payload) as {
+                choices?: Array<{
+                  delta?: { content?: string };
+                  message?: { content?: string };
+                }>;
+              };
+              const chunk = parsed.choices?.[0]?.delta?.content ?? parsed.choices?.[0]?.message?.content ?? '';
+              if (chunk) assistant.content += chunk;
+            } catch {
+              // Ignore keep-alive lines or provider-specific envelopes.
+            }
+          }
+        }
+
+        newlineIndex = buffer.indexOf('\n');
+      }
+
+      if (done) break;
+    }
+
+    assistant.done = true;
+  } catch (error) {
+    const message = (error as Error).message || 'No se pudo completar la llamada directa.';
+    assistant.content = assistant.content
+      ? `${assistant.content}\n\n[Direct mode error] ${message}`
+      : `[Direct mode error] ${message}`;
+    assistant.done = true;
+  } finally {
+    app.isGenerating = false;
+    finalizeConversationSession();
+    void maybeGenerateSessionMetadata(app.activeChatId);
+  }
 }
 
 function handleMessage(msg: Record<string, unknown>): void {
@@ -114,22 +564,65 @@ function handleMessage(msg: Record<string, unknown>): void {
       const last = app.messages.at(-1);
       if (last?.role === 'assistant') last.done = true;
       app.isGenerating = false;
-      // Update session title from first exchange if new session
-      if (app.chatSessions.length === 0 || !app.activeChatId) {
-        const id = crypto.randomUUID();
-        const firstUser = app.messages.find(m => m.role === 'user');
-        app.chatSessions.unshift({
-          id,
-          title:  firstUser?.content.slice(0, 60) ?? 'New conversation',
-          lastAt: 'now',
-        });
-        app.activeChatId = id;
+      updateActiveChatSession();
+      void maybeGenerateSessionMetadata(app.activeChatId);
+      break;
+    }
+
+    case 'session_list': {
+      const sessions = Array.isArray(msg.sessions)
+        ? (msg.sessions as WireSession[]).map(mapWireSession)
+        : [];
+      replaceChatSessions(sessions);
+      if (
+        _pendingInitialSessionLoad
+        && app.activeChatId
+        && sessions.some((session) => session.id === app.activeChatId)
+      ) {
+        requestLoadSession(app.activeChatId);
+      }
+      _pendingInitialSessionLoad = false;
+      break;
+    }
+
+    case 'session_loaded': {
+      const session = msg.session as WireSession | undefined;
+      const messages = Array.isArray(msg.messages) ? msg.messages as WireChatMessage[] : [];
+      if (!session) break;
+      hydrateServerChatSession(mapWireSession(session), mapWireMessages(messages));
+      break;
+    }
+
+    case 'session_created': {
+      const session = msg.session as WireSession | undefined;
+      if (!session) break;
+      replaceChatSessions([
+        mapWireSession(session),
+        ...app.chatSessions.filter((entry) => entry.id !== session.id),
+      ]);
+      break;
+    }
+
+    case 'session_updated': {
+      const session = msg.session as WireSession | undefined;
+      if (!session) break;
+      setChatSessionMetadata(session.id, {
+        title: session.name,
+        preview: session.preview ?? '',
+      });
+      break;
+    }
+
+    case 'session_deleted': {
+      if (typeof msg.id === 'string') {
+        removeChatSession(msg.id);
       }
       break;
     }
 
     case 'error': {
       app.isGenerating = false;
+      updateActiveChatSession();
       break;
     }
   }

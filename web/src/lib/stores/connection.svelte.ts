@@ -1,8 +1,16 @@
-import type { ServerCapabilities, ConnectionConfig } from '$lib/types';
+import type { BackendState, ServerCapabilities, ConnectionConfig } from '$lib/types';
+import { SUPPORTS_DIRECT_PROVIDER } from '$lib/runtime';
 
 export type ConnStatus = 'idle' | 'connecting' | 'connected' | 'error';
 
 const STORAGE_KEY = 'blazer_conn_config';
+
+export interface DirectProviderPreset {
+  id: string;
+  label: string;
+  baseUrl: string;
+  defaultModel: string;
+}
 
 const DISCONNECTED_CAPS: ServerCapabilities = {
   chat: false, coder: false, fim: false,
@@ -10,16 +18,62 @@ const DISCONNECTED_CAPS: ServerCapabilities = {
   agentModel: '—',
 };
 
+export const DIRECT_PROVIDER_PRESETS: DirectProviderPreset[] = [
+  {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    defaultModel: 'google/gemma-4-26b-a4b-it:free',
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI',
+    baseUrl: 'https://api.openai.com/v1',
+    defaultModel: 'gpt-4o-mini',
+  },
+  {
+    id: 'ollama',
+    label: 'Ollama',
+    baseUrl: 'http://localhost:11434',
+    defaultModel: 'llama3.2',
+  },
+  {
+    id: 'lmstudio',
+    label: 'LM Studio',
+    baseUrl: 'http://localhost:1234',
+    defaultModel: 'local-model',
+  },
+  {
+    id: 'llamacpp',
+    label: 'llama.cpp',
+    baseUrl: 'http://localhost:8081',
+    defaultModel: 'local-model',
+  },
+];
+
 const DEFAULT_CONFIG: ConnectionConfig = {
-  mode:      'local',
+  mode:      'server',
   serverUrl: 'http://localhost:8080',
+  providerKind: 'openrouter',
+  directBaseUrl: 'https://openrouter.ai/api/v1',
 };
+
+function normalizeConnectionMode(mode?: string): ConnectionConfig['mode'] {
+  if (!SUPPORTS_DIRECT_PROVIDER) return 'server';
+  return mode === 'direct' ? 'direct' : 'server';
+}
 
 function loadConfig(): ConnectionConfig {
   if (typeof localStorage === 'undefined') return { ...DEFAULT_CONFIG };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? (JSON.parse(raw) as ConnectionConfig) : { ...DEFAULT_CONFIG };
+    if (!raw) return { ...DEFAULT_CONFIG };
+    const parsed = JSON.parse(raw) as ConnectionConfig;
+    return {
+      ...DEFAULT_CONFIG,
+      ...parsed,
+      mode: normalizeConnectionMode(parsed.mode),
+    };
   } catch {
     return { ...DEFAULT_CONFIG };
   }
@@ -28,6 +82,8 @@ function loadConfig(): ConnectionConfig {
 export const conn = $state({
   config:    loadConfig(),
   caps:      { ...DISCONNECTED_CAPS } as ServerCapabilities,
+  backend:   null as BackendState | null,
+  directModels: [] as string[],
   status:    'idle' as ConnStatus,
   statusMsg: '',
 });
@@ -38,11 +94,215 @@ export function persistConfig(): void {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(conn.config));
 }
 
-export async function probeServer(): Promise<void> {
-  if (conn.config.mode === 'offline') {
-    conn.status = 'idle';
-    conn.caps = { ...DISCONNECTED_CAPS };
+function normalizeUrl(value: string): string {
+  return value.trim().replace(/\/$/, '');
+}
+
+function normalizeOpenAiCompatBaseUrl(value: string): string {
+  return normalizeUrl(value)
+    .replace(/\/chat\/completions$/, '')
+    .replace(/\/models$/, '');
+}
+
+function directPresetById(providerKind?: string): DirectProviderPreset | undefined {
+  return DIRECT_PROVIDER_PRESETS.find((preset) => preset.id === providerKind?.trim().toLowerCase());
+}
+
+export function directBaseUrl(config: ConnectionConfig = conn.config): string {
+  if (!SUPPORTS_DIRECT_PROVIDER) return '';
+  const configured = config.directBaseUrl?.trim();
+  if (configured) return normalizeOpenAiCompatBaseUrl(configured);
+
+  const preset = directPresetById(config.providerKind);
+  return preset ? normalizeOpenAiCompatBaseUrl(preset.baseUrl) : '';
+}
+
+export function isServerMode(config: ConnectionConfig = conn.config): boolean {
+  return normalizeConnectionMode(config.mode) !== 'direct';
+}
+
+export async function refreshDirectModels(): Promise<string[]> {
+  if (!SUPPORTS_DIRECT_PROVIDER) {
+    throw new Error('Direct provider mode is disabled in the browser build');
+  }
+  const baseUrl = directBaseUrl();
+  if (!baseUrl) throw new Error('Configure a direct endpoint first');
+
+  const headers: HeadersInit = {};
+  if (conn.config.apiKey?.trim()) {
+    headers.authorization = `Bearer ${conn.config.apiKey.trim()}`;
+  }
+
+  const res = await fetch(openAiCompatUrl(baseUrl, '/models'), {
+    headers,
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const body = await res.json() as { data?: Array<{ id?: string }> };
+  conn.directModels = (body.data ?? [])
+    .map((entry) => entry.id?.trim() ?? '')
+    .filter((id, index, all) => id.length > 0 && all.indexOf(id) === index);
+  return conn.directModels;
+}
+
+export function openAiCompatUrl(baseUrl: string, path: '/chat/completions' | '/models'): string {
+  const normalized = normalizeOpenAiCompatBaseUrl(baseUrl);
+  if (!normalized) return '';
+  if (normalized.endsWith('/v1')) return `${normalized}${path}`;
+  return `${normalized}/v1${path}`;
+}
+
+export function applyDirectPreset(presetId: string): void {
+  if (!SUPPORTS_DIRECT_PROVIDER) return;
+  const preset = directPresetById(presetId);
+  conn.config.providerKind = presetId;
+  if (!preset) return;
+
+  conn.config.directBaseUrl = preset.baseUrl;
+  if (!conn.config.model?.trim()) {
+    conn.config.model = preset.defaultModel;
+  }
+}
+
+function serverBaseUrl(): string | null {
+  if (!isServerMode()) return null;
+  return normalizeUrl(conn.config.serverUrl);
+}
+
+export async function fetchBackendState(): Promise<void> {
+  const baseUrl = serverBaseUrl();
+  if (!baseUrl) {
+    conn.backend = null;
     return;
+  }
+
+  try {
+    const res = await fetch(`${baseUrl}/api/backend`, { signal: AbortSignal.timeout(5000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json() as BackendState & { error?: string };
+    if (data.error) throw new Error(data.error);
+    conn.backend = data;
+  } catch {
+    conn.backend = null;
+  }
+}
+
+export async function selectBackend(providerId: string, modelName?: string): Promise<void> {
+  const baseUrl = serverBaseUrl();
+  if (!baseUrl) return;
+
+  const res = await fetch(`${baseUrl}/api/backend/select`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      providerId,
+      modelName: modelName?.trim() ? modelName.trim() : undefined,
+    }),
+    signal: AbortSignal.timeout(5000),
+  });
+
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json() as BackendState & { error?: string };
+  if (data.error) throw new Error(data.error);
+  conn.backend = data;
+  await probeServer();
+}
+
+export async function refreshBackendModels(providerId: string): Promise<void> {
+  const baseUrl = serverBaseUrl();
+  if (!baseUrl) return;
+
+  const res = await fetch(`${baseUrl}/api/backend/refresh-models`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ providerId }),
+    signal: AbortSignal.timeout(15000),
+  });
+
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json() as BackendState & { error?: string };
+  if (data.error) throw new Error(data.error);
+  conn.backend = data;
+  await probeServer();
+}
+
+export async function updateBackendConfig(
+  providerId: string,
+  patch: {
+    provider?: string;
+    baseUrl?: string;
+    modelName?: string;
+    apiKey?: string;
+    apiKeyEnv?: string;
+  },
+): Promise<void> {
+  const baseUrl = serverBaseUrl();
+  if (!baseUrl) return;
+
+  const payload: Record<string, string> = {
+    providerId,
+  };
+  if (patch.provider?.trim()) payload.provider = patch.provider.trim();
+  if (patch.baseUrl?.trim()) payload.baseUrl = patch.baseUrl.trim();
+  if (patch.modelName?.trim()) payload.modelName = patch.modelName.trim();
+  if (patch.apiKey !== undefined) payload.apiKey = patch.apiKey;
+  if (patch.apiKeyEnv !== undefined) payload.apiKeyEnv = patch.apiKeyEnv;
+
+  const res = await fetch(`${baseUrl}/api/backend/update`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(10000),
+  });
+
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json() as BackendState & { error?: string };
+  if (data.error) throw new Error(data.error);
+  conn.backend = data;
+  await probeServer();
+}
+
+export async function probeServer(): Promise<void> {
+  if (conn.config.mode === 'direct') {
+    if (!SUPPORTS_DIRECT_PROVIDER) {
+      conn.config.mode = 'server';
+      persistConfig();
+      await probeServer();
+      return;
+    }
+    conn.status = 'connecting';
+    conn.statusMsg = '';
+    conn.backend = null;
+    conn.directModels = [];
+
+    const baseUrl = directBaseUrl();
+    const model = conn.config.model?.trim();
+    if (!baseUrl || !model) {
+      conn.caps = { ...DISCONNECTED_CAPS };
+      conn.status = 'error';
+      conn.statusMsg = 'Configura endpoint y modelo para el modo directo';
+      return;
+    }
+
+    try {
+      await refreshDirectModels();
+
+      conn.caps = {
+        chat: true, coder: false, fim: false,
+        vision: false, webSearch: false, oracleCall: false,
+        agentModel: model,
+        providerId: conn.config.providerKind?.trim() || 'direct',
+        providerLabel: conn.config.providerKind?.trim() || 'Direct API',
+      };
+      conn.status = 'connected';
+      return;
+    } catch (e) {
+      conn.caps = { ...DISCONNECTED_CAPS };
+      conn.directModels = [];
+      conn.status = 'error';
+      conn.statusMsg = (e as Error).message;
+      return;
+    }
   }
 
   conn.status    = 'connecting';
@@ -59,6 +319,7 @@ export async function probeServer(): Promise<void> {
       vision: false, webSearch: false, oracleCall: false,
       agentModel: conn.config.model ?? '—',
     };
+    conn.backend = null;
     conn.status = 'connected';
     return;
   }
@@ -69,8 +330,12 @@ export async function probeServer(): Promise<void> {
     const data = await res.json() as ServerCapabilities;
     conn.caps   = data;
     conn.status = 'connected';
+    conn.directModels = [];
+    await fetchBackendState();
   } catch (e) {
     conn.caps      = { ...DISCONNECTED_CAPS };
+    conn.backend   = null;
+    conn.directModels = [];
     conn.status    = 'error';
     conn.statusMsg = (e as Error).message;
   }

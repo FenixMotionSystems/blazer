@@ -1,4 +1,7 @@
 import type { Mode, ChatSession, CoderJob, ChatMessage } from '$lib/types';
+import { APP_HOST } from '$lib/runtime';
+
+export type Locale = 'es' | 'en';
 
 export type ModalPayload =
   | { type: 'img';  name: string }
@@ -7,17 +10,80 @@ export type ModalPayload =
   | { type: 'code'; name: string; content?: string }
   | null;
 
+interface PersistedChatSession extends ChatSession {
+  messages: ChatMessage[];
+}
+
+const CHAT_STORAGE_KEY = 'blazer_chat_sessions_v1';
+const ACTIVE_CHAT_STORAGE_KEY = 'blazer_active_chat_id_v1';
+const LOCALE_STORAGE_KEY = 'blazer_locale_v1';
+const SERVER_BACKED_CHAT_STATE = APP_HOST === 'web';
+
+function cloneMessages(messages: ChatMessage[]): ChatMessage[] {
+  return JSON.parse(JSON.stringify(messages)) as ChatMessage[];
+}
+
+function loadPersistedChatSessions(): PersistedChatSession[] {
+  if (SERVER_BACKED_CHAT_STATE) return [];
+  if (typeof localStorage === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(CHAT_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as PersistedChatSession[];
+    return parsed.filter((session) => typeof session.id === 'string' && Array.isArray(session.messages));
+  } catch {
+    return [];
+  }
+}
+
+function loadLocale(): Locale {
+  if (typeof localStorage === 'undefined') return 'es';
+  const value = localStorage.getItem(LOCALE_STORAGE_KEY);
+  return value === 'en' ? 'en' : 'es';
+}
+
+function loadActiveChatId(records: PersistedChatSession[]): string | null {
+  if (typeof localStorage === 'undefined') return records[0]?.id ?? null;
+  const stored = localStorage.getItem(ACTIVE_CHAT_STORAGE_KEY);
+  if (stored && records.some((record) => record.id === stored)) return stored;
+  return records[0]?.id ?? null;
+}
+
+function seedSessions(records: PersistedChatSession[]): ChatSession[] {
+  return records.map(({ messages: _messages, ...summary }) => summary);
+}
+
+function seedMessagesMap(records: PersistedChatSession[]): Record<string, ChatMessage[]> {
+  return records.reduce<Record<string, ChatMessage[]>>((acc, session) => {
+    acc[session.id] = cloneMessages(session.messages);
+    return acc;
+  }, {});
+}
+
+const persistedSessions = loadPersistedChatSessions();
+const persistedMessages = seedMessagesMap(persistedSessions);
+const initialActiveChatId = loadActiveChatId(persistedSessions);
+
 // Single reactive object — property mutation works fine from any component
 export const app = $state({
   mode:     'chat' as Mode,
   prevMode: null   as Mode | null,
   theme:    'dark' as 'dark' | 'light',
+  locale:   loadLocale() as Locale,
+
+  // UI
+  sidebarWidth: 260,
+  sidebarOpen: true,
 
   // Chat
-  activeChatId:  null as string | null,
-  chatSessions:  [] as ChatSession[],
-  messages:      [] as ChatMessage[],
+  activeChatId:  initialActiveChatId,
+  chatSessions:  seedSessions(persistedSessions),
+  chatMessages:  persistedMessages,
+  chatSearchQuery: '',
+  chatSearchFocusNonce: 0,
+  messages:      initialActiveChatId ? cloneMessages(persistedMessages[initialActiveChatId] ?? []) : [],
   isGenerating:  false,
+  incognito:     false,
 
   // Coder
   coderState:  'idle' as 'idle' | 'running',
@@ -30,3 +96,201 @@ export const app = $state({
 
   modal: null as ModalPayload,
 });
+
+function persistLocale(): void {
+  if (typeof localStorage === 'undefined') return;
+  localStorage.setItem(LOCALE_STORAGE_KEY, app.locale);
+}
+
+function persistActiveChatId(): void {
+  if (typeof localStorage === 'undefined') return;
+  if (app.activeChatId) {
+    localStorage.setItem(ACTIVE_CHAT_STORAGE_KEY, app.activeChatId);
+  } else {
+    localStorage.removeItem(ACTIVE_CHAT_STORAGE_KEY);
+  }
+}
+
+function persistChatSessions(): void {
+  if (SERVER_BACKED_CHAT_STATE) {
+    persistActiveChatId();
+    return;
+  }
+  if (typeof localStorage === 'undefined') return;
+
+  const records: PersistedChatSession[] = app.chatSessions.map((session) => ({
+    ...session,
+    messages: cloneMessages(
+      session.id === app.activeChatId
+        ? app.messages
+        : (app.chatMessages[session.id] ?? [])
+    ),
+  }));
+
+  localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(records));
+  persistActiveChatId();
+}
+
+function buildSessionSummary(id: string, messages: ChatMessage[], existing?: ChatSession): ChatSession {
+  const firstUser = messages.find((message) => message.role === 'user');
+  const lastMeaningful = [...messages]
+    .reverse()
+    .find((message) => message.content.trim().length > 0 || message.thinkingContent?.trim().length);
+
+  const title = firstUser?.content.trim().slice(0, 60)
+    || existing?.title
+    || (app.locale === 'en' ? 'New conversation' : 'Nueva conversación');
+  const preview = lastMeaningful?.content.trim().slice(0, 120)
+    || firstUser?.content.trim().slice(0, 120)
+    || existing?.preview
+    || '';
+  const lastAt = lastMeaningful?.timestamp || existing?.lastAt || now();
+
+  return { id, title, preview, lastAt };
+}
+
+export function updateActiveChatSession(): void {
+  const meaningfulMessages = app.messages.filter(
+    (message) =>
+      message.role === 'user'
+      || message.role === 'assistant'
+      || (message.content?.trim().length ?? 0) > 0
+  );
+
+  if (meaningfulMessages.length === 0) {
+    if (app.activeChatId) {
+      delete app.chatMessages[app.activeChatId];
+      app.chatSessions = app.chatSessions.filter((session) => session.id !== app.activeChatId);
+      app.activeChatId = null;
+      persistChatSessions();
+    }
+    return;
+  }
+
+  const sessionId = app.activeChatId ?? crypto.randomUUID();
+  const existing = app.chatSessions.find((session) => session.id === sessionId);
+  const summary = buildSessionSummary(sessionId, meaningfulMessages, existing);
+
+  app.activeChatId = sessionId;
+  app.chatMessages[sessionId] = cloneMessages(app.messages);
+  app.chatSessions = [
+    summary,
+    ...app.chatSessions.filter((session) => session.id !== sessionId),
+  ];
+
+  persistChatSessions();
+}
+
+export function setChatSessionMetadata(
+  id: string,
+  patch: { title?: string; preview?: string },
+): void {
+  const existing = app.chatSessions.find((session) => session.id === id);
+  if (!existing) return;
+
+  const updated: ChatSession = {
+    ...existing,
+    title: patch.title?.trim() || existing.title,
+    preview: patch.preview?.trim() || existing.preview,
+    lastAt: now(),
+  };
+
+  app.chatSessions = [
+    updated,
+    ...app.chatSessions.filter((session) => session.id !== id),
+  ];
+
+  persistChatSessions();
+}
+
+export function replaceChatSessions(sessions: ChatSession[]): void {
+  const currentActiveSummary = app.activeChatId
+    ? app.chatSessions.find((session) => session.id === app.activeChatId)
+    : undefined;
+
+  const nextSessions = [...sessions];
+  if (
+    currentActiveSummary
+    && !nextSessions.some((session) => session.id === currentActiveSummary.id)
+    && app.messages.length > 0
+  ) {
+    nextSessions.unshift(currentActiveSummary);
+  }
+
+  app.chatSessions = nextSessions;
+  if (app.activeChatId && !app.chatSessions.some((session) => session.id === app.activeChatId)) {
+    app.activeChatId = null;
+    app.messages = [];
+  }
+  persistChatSessions();
+}
+
+export function removeChatSession(id: string): void {
+  delete app.chatMessages[id];
+  app.chatSessions = app.chatSessions.filter((session) => session.id !== id);
+  if (app.activeChatId === id) {
+    app.activeChatId = null;
+    app.messages = [];
+  }
+  persistChatSessions();
+}
+
+export function hydrateServerChatSession(session: ChatSession, messages: ChatMessage[]): void {
+  if (SERVER_BACKED_CHAT_STATE) {
+    for (const id of Object.keys(app.chatMessages)) {
+      if (id !== session.id) delete app.chatMessages[id];
+    }
+  }
+
+  app.chatMessages[session.id] = cloneMessages(messages);
+  app.messages = cloneMessages(messages);
+  app.activeChatId = session.id;
+  app.chatSessions = [
+    session,
+    ...app.chatSessions.filter((entry) => entry.id !== session.id),
+  ];
+  app.isGenerating = false;
+  app.mode = 'chat';
+  persistActiveChatId();
+}
+
+export function loadChatSession(id: string): void {
+  if (app.activeChatId !== id) {
+    updateActiveChatSession();
+  }
+
+  const messages = app.chatMessages[id];
+  if (!messages) return;
+
+  app.activeChatId = id;
+  app.messages = cloneMessages(messages);
+  app.isGenerating = false;
+  app.mode = 'chat';
+  persistActiveChatId();
+}
+
+export function startNewChat(): void {
+  updateActiveChatSession();
+  app.messages = [];
+  app.activeChatId = null;
+  app.isGenerating = false;
+  app.mode = 'chat';
+  persistActiveChatId();
+}
+
+export function requestChatSearchFocus(): void {
+  app.mode = 'chat';
+  app.chatSearchFocusNonce += 1;
+}
+
+export function toggleLocale(): void {
+  app.locale = app.locale === 'es' ? 'en' : 'es';
+  persistLocale();
+}
+
+function now(): string {
+  return new Date().toLocaleTimeString(app.locale === 'en' ? 'en-US' : 'es-ES', {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}

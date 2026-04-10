@@ -1,0 +1,458 @@
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Context, Result};
+use axum::extract::multipart::Field;
+use axum::extract::Multipart;
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use chrono::Utc;
+use codex_core::workspace_id_from_path;
+use serde::{Deserialize, Serialize};
+use tokio::fs;
+use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
+use zip::ZipArchive;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionFileKind {
+    Image,
+    Audio,
+    Video,
+    Pdf,
+    Docx,
+    Spreadsheet,
+    Presentation,
+    Markdown,
+    Code,
+    Text,
+    Binary,
+}
+
+impl SessionFileKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Audio => "audio",
+            Self::Video => "video",
+            Self::Pdf => "pdf",
+            Self::Docx => "docx",
+            Self::Spreadsheet => "spreadsheet",
+            Self::Presentation => "presentation",
+            Self::Markdown => "markdown",
+            Self::Code => "code",
+            Self::Text => "text",
+            Self::Binary => "binary",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFileRecord {
+    pub id: String,
+    pub session_id: String,
+    pub original_name: String,
+    pub stored_name: String,
+    pub relative_path: String,
+    pub absolute_path: String,
+    pub mime_type: String,
+    pub kind: String,
+    pub size_bytes: u64,
+    pub created_at: String,
+    pub text_preview: Option<String>,
+    pub parse_status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadResponse {
+    pub files: Vec<SessionFileRecord>,
+    pub workspace_id: String,
+    pub workspace_root: String,
+    pub workspace_dir: String,
+    pub attachments_dir: String,
+    pub artifacts_dir: String,
+    pub scratch_dir: String,
+    pub logs_dir: String,
+}
+
+pub fn current_workspace_id() -> String {
+    std::env::current_dir()
+        .ok()
+        .map(|path| workspace_id_from_path(&path))
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "server".to_string())
+}
+
+pub fn workspace_root_dir(base_dir: &Path) -> PathBuf {
+    base_dir.join("workspaces").join(current_workspace_id())
+}
+
+pub fn session_workspace_dir(base_dir: &Path, session_id: &str) -> PathBuf {
+    workspace_root_dir(base_dir).join("sessions").join(session_id)
+}
+
+pub fn attachments_dir(base_dir: &Path, session_id: &str) -> PathBuf {
+    session_workspace_dir(base_dir, session_id).join("attachments")
+}
+
+pub fn artifacts_dir(base_dir: &Path, session_id: &str) -> PathBuf {
+    session_workspace_dir(base_dir, session_id).join("artifacts")
+}
+
+pub fn scratch_dir(base_dir: &Path, session_id: &str) -> PathBuf {
+    session_workspace_dir(base_dir, session_id).join("scratch")
+}
+
+pub fn logs_dir(base_dir: &Path, session_id: &str) -> PathBuf {
+    session_workspace_dir(base_dir, session_id).join("logs")
+}
+
+pub fn workspace_memory_dir(base_dir: &Path) -> PathBuf {
+    workspace_root_dir(base_dir).join("memory")
+}
+
+pub async fn ensure_session_workspace(base_dir: &Path, session_id: &str) -> Result<PathBuf> {
+    let root = session_workspace_dir(base_dir, session_id);
+    fs::create_dir_all(root.join("attachments")).await?;
+    fs::create_dir_all(root.join("artifacts")).await?;
+    fs::create_dir_all(root.join("scratch")).await?;
+    fs::create_dir_all(root.join("logs")).await?;
+    fs::create_dir_all(workspace_memory_dir(base_dir)).await?;
+    Ok(root)
+}
+
+pub async fn save_uploads(
+    base_dir: &Path,
+    session_id: &str,
+    mut multipart: Multipart,
+) -> Result<UploadResponse> {
+    let workspace_dir = ensure_session_workspace(base_dir, session_id).await?;
+    let attach_dir = workspace_dir.join("attachments");
+    let mut files = Vec::new();
+
+    while let Some(field) = multipart.next_field().await? {
+        if field.name() != Some("file") {
+            continue;
+        }
+        files.push(save_field(&attach_dir, session_id, field).await?);
+    }
+
+    Ok(UploadResponse {
+        files,
+        workspace_id: current_workspace_id(),
+        workspace_root: workspace_root_dir(base_dir).display().to_string(),
+        workspace_dir: workspace_dir.display().to_string(),
+        attachments_dir: attach_dir.display().to_string(),
+        artifacts_dir: artifacts_dir(base_dir, session_id).display().to_string(),
+        scratch_dir: scratch_dir(base_dir, session_id).display().to_string(),
+        logs_dir: logs_dir(base_dir, session_id).display().to_string(),
+    })
+}
+
+pub async fn load_session_file(
+    base_dir: &Path,
+    session_id: &str,
+    file_id: &str,
+) -> Result<SessionFileRecord> {
+    let path = attachments_dir(base_dir, session_id).join(format!("{}.json", file_id));
+    let content = fs::read_to_string(&path)
+        .await
+        .with_context(|| format!("Attachment metadata not found: {}", path.display()))?;
+    Ok(serde_json::from_str(&content)?)
+}
+
+pub async fn list_session_files(
+    base_dir: &Path,
+    session_id: &str,
+) -> Result<Vec<SessionFileRecord>> {
+    let dir = attachments_dir(base_dir, session_id);
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut entries = fs::read_dir(&dir).await?;
+    let mut files = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("json") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).await?;
+        if let Ok(record) = serde_json::from_str::<SessionFileRecord>(&text) {
+            files.push(record);
+        }
+    }
+    files.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+    Ok(files)
+}
+
+pub async fn attachment_context_note(
+    base_dir: &Path,
+    session_id: &str,
+    attachment_ids: &[String],
+) -> Result<Option<String>> {
+    if attachment_ids.is_empty() {
+        return Ok(None);
+    }
+
+    let mut lines = vec![
+        "Attached files are available in the server workspace. Use ReadFile/Bash on the provided paths when needed.".to_string(),
+    ];
+
+    for attachment_id in attachment_ids {
+        let record = match load_session_file(base_dir, session_id, attachment_id).await {
+            Ok(record) => record,
+            Err(_) => continue,
+        };
+        lines.push(format!(
+            "- [{}] {} ({}, {}, {} bytes) at {}",
+            record.id,
+            record.original_name,
+            record.kind,
+            record.mime_type,
+            record.size_bytes,
+            record.absolute_path
+        ));
+        if let Some(preview) = record
+            .text_preview
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            lines.push(format!("  Preview: {}", preview));
+        } else {
+            lines.push(format!("  Parse status: {}", record.parse_status));
+        }
+    }
+
+    if lines.len() <= 1 {
+        return Ok(None);
+    }
+
+    Ok(Some(lines.join("\n")))
+}
+
+async fn save_field(
+    attachments_dir: &Path,
+    session_id: &str,
+    field: Field<'_>,
+) -> Result<SessionFileRecord> {
+    let original_name = field
+        .file_name()
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| "upload.bin".to_string());
+    let mime_type = field
+        .content_type()
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| guess_mime_type(&original_name).to_string());
+    let kind = classify_file_kind(&original_name, &mime_type);
+    let bytes = field.bytes().await?;
+    let file_id = Uuid::new_v4().to_string();
+    let stored_name = format!("{}-{}", file_id, sanitize_filename(&original_name));
+    let file_path = attachments_dir.join(&stored_name);
+
+    let mut file = fs::File::create(&file_path).await?;
+    file.write_all(&bytes).await?;
+    file.flush().await?;
+
+    let (text_preview, parse_status) = extract_preview(&bytes, &original_name, &mime_type, &kind);
+    let record = SessionFileRecord {
+        id: file_id.clone(),
+        session_id: session_id.to_string(),
+        original_name,
+        stored_name,
+        relative_path: format!(
+            "workspaces/{}/sessions/{}/attachments/{}",
+            current_workspace_id(),
+            session_id,
+            file_path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or_default()
+        ),
+        absolute_path: file_path.display().to_string(),
+        mime_type,
+        kind: kind.as_str().to_string(),
+        size_bytes: bytes.len() as u64,
+        created_at: Utc::now().to_rfc3339(),
+        text_preview,
+        parse_status,
+    };
+
+    let meta_path = attachments_dir.join(format!("{}.json", file_id));
+    fs::write(&meta_path, serde_json::to_string_pretty(&record)?).await?;
+    Ok(record)
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let mut sanitized = name
+        .chars()
+        .map(|ch| match ch {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '_' | '-' => ch,
+            _ => '_',
+        })
+        .collect::<String>();
+    if sanitized.is_empty() {
+        sanitized = "upload.bin".to_string();
+    }
+    sanitized
+}
+
+fn classify_file_kind(name: &str, mime_type: &str) -> SessionFileKind {
+    let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" => SessionFileKind::Image,
+        "mp3" | "wav" | "m4a" | "ogg" | "flac" => SessionFileKind::Audio,
+        "mp4" | "mov" | "avi" | "mkv" | "webm" => SessionFileKind::Video,
+        "pdf" => SessionFileKind::Pdf,
+        "docx" => SessionFileKind::Docx,
+        "xlsx" | "xls" | "csv" => SessionFileKind::Spreadsheet,
+        "pptx" | "ppt" => SessionFileKind::Presentation,
+        "md" => SessionFileKind::Markdown,
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "c" | "cpp" | "h" | "hpp"
+        | "json" | "toml" | "yaml" | "yml" | "xml" | "html" | "css" | "sql" | "sh" => {
+            SessionFileKind::Code
+        }
+        "txt" | "log" => SessionFileKind::Text,
+        _ if mime_type.starts_with("image/") => SessionFileKind::Image,
+        _ if mime_type.starts_with("audio/") => SessionFileKind::Audio,
+        _ if mime_type.starts_with("video/") => SessionFileKind::Video,
+        _ if mime_type.starts_with("text/") => SessionFileKind::Text,
+        _ => SessionFileKind::Binary,
+    }
+}
+
+fn guess_mime_type(name: &str) -> &'static str {
+    match name
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "md" => "text/markdown",
+        "txt" | "log" => "text/plain",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        _ => "application/octet-stream",
+    }
+}
+
+fn extract_preview(
+    bytes: &[u8],
+    name: &str,
+    mime_type: &str,
+    kind: &SessionFileKind,
+) -> (Option<String>, String) {
+    match kind {
+        SessionFileKind::Text
+        | SessionFileKind::Markdown
+        | SessionFileKind::Code
+        | SessionFileKind::Spreadsheet => match String::from_utf8(bytes.to_vec()) {
+            Ok(text) => (Some(truncate_preview(&text)), "parsed_text".to_string()),
+            Err(_) => (None, "binary_or_non_utf8".to_string()),
+        },
+        SessionFileKind::Docx => match extract_docx_preview(bytes) {
+            Ok(text) if !text.trim().is_empty() => {
+                (Some(truncate_preview(&text)), "parsed_docx".to_string())
+            }
+            Ok(_) => (None, "docx_empty".to_string()),
+            Err(_) => (None, "docx_parse_failed".to_string()),
+        },
+        SessionFileKind::Pdf => {
+            let hint = format!(
+                "PDF uploaded at {}. Backend PDF text extraction is not enabled yet; use workspace tools on the file path.",
+                name
+            );
+            (Some(hint), "pdf_stored_no_text_extract".to_string())
+        }
+        SessionFileKind::Image => (
+            Some(format!(
+                "Image uploaded ({}). Model vision support required for native understanding.",
+                mime_type
+            )),
+            "image_stored".to_string(),
+        ),
+        SessionFileKind::Audio => (
+            Some(
+                "Audio uploaded. Native transcription is not enabled yet in the backend."
+                    .to_string(),
+            ),
+            "audio_stored".to_string(),
+        ),
+        SessionFileKind::Video => (
+            Some(
+                "Video uploaded. Native video parsing is not enabled yet in the backend."
+                    .to_string(),
+            ),
+            "video_stored".to_string(),
+        ),
+        SessionFileKind::Presentation => (
+            Some(
+                "Presentation uploaded. Slide text extraction is not enabled yet in the backend."
+                    .to_string(),
+            ),
+            "presentation_stored".to_string(),
+        ),
+        SessionFileKind::Binary => {
+            let b64_head = B64.encode(&bytes[..bytes.len().min(96)]);
+            (
+                Some(format!("Binary file uploaded. Base64 head: {}", b64_head)),
+                "binary_stored".to_string(),
+            )
+        }
+    }
+}
+
+fn extract_docx_preview(bytes: &[u8]) -> Result<String> {
+    let reader = std::io::Cursor::new(bytes);
+    let mut archive = ZipArchive::new(reader)?;
+    let mut document = archive.by_name("word/document.xml")?;
+    let mut xml = String::new();
+    document.read_to_string(&mut xml)?;
+    Ok(strip_xml_tags(&xml))
+}
+
+fn strip_xml_tags(xml: &str) -> String {
+    let mut text = String::with_capacity(xml.len());
+    let mut in_tag = false;
+    for ch in xml.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                text.push(' ');
+            }
+            _ if !in_tag => text.push(ch),
+            _ => {}
+        }
+    }
+    html_entity_decode(&text)
+}
+
+fn html_entity_decode(value: &str) -> String {
+    value
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn truncate_preview(text: &str) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= 400 {
+        return normalized;
+    }
+    format!(
+        "{}…",
+        normalized.chars().take(400).collect::<String>().trim()
+    )
+}

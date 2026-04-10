@@ -1,5 +1,9 @@
 <script lang="ts">
+  import { fly } from 'svelte/transition';
   import type { AttachType, Attachment } from '$lib/types';
+  import { copyFor } from '$lib/i18n';
+  import { app, updateActiveChatSession } from '$lib/stores/app.svelte';
+  import { conn } from '$lib/stores/connection.svelte';
 
   interface Props {
     onAttach: (att: Attachment) => void;
@@ -34,9 +38,91 @@
     },
   ];
 
+  const filteredCategories = $derived.by(() => {
+    return categories.map(cat => {
+      // If we don't have vision, remove image and audio types
+      if (!conn.caps.vision) {
+        return {
+          ...cat,
+          items: cat.items.filter(item => item.type !== 'img' && item.type !== 'aud')
+        };
+      }
+      return cat;
+    }).filter(cat => cat.items.length > 0);
+  });
+
+  const copy = $derived(copyFor(app.locale));
+
+  function mapExtToAccept(type: string) {
+    if (type === 'img') return 'image/*,video/*';
+    if (type === 'aud') return 'audio/*';
+    if (type === 'pdf') return '.pdf';
+    if (type === 'doc') return '.doc,.docx';
+    if (type === 'xls') return '.xls,.xlsx';
+    if (type === 'ppt') return '.ppt,.pptx';
+    if (type === 'md')  return '.md';
+    return '*/*';
+  }
+
+  function formatBytes(bytes: number) {
+    if (bytes === 0) return '0 B';
+    const k = 1024, sizes = ['B', 'KB', 'MB', 'GB'], i = Math.floor(Math.log(bytes) / Math.log(k));
+    return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
+  }
+
   function pick(item: typeof categories[0]['items'][0]) {
-    onAttach({ type: item.type, name: `example.${item.ext.split(' ')[0].replace('.', '')}` });
     open = false;
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    input.accept = mapExtToAccept(item.type);
+    input.onchange = async (e) => {
+      const files = (e.target as HTMLInputElement).files;
+      if (!files || files.length === 0) return;
+
+      if (!app.activeChatId) updateActiveChatSession();
+      const sessionId = app.activeChatId;
+      if (!sessionId) return;
+
+      const formData = new FormData();
+      for (let i = 0; i < files.length; i++) {
+        formData.append('file', files[i]);
+      }
+
+      try {
+        const res = await fetch(`${conn.config.serverUrl.replace(/\/$/, '')}/api/files/upload/${sessionId}`, {
+          method: 'POST',
+          body: formData
+        });
+        if (!res.ok) throw new Error('Upload failed');
+        const data = await res.json();
+        for (const f of data.files) {
+          onAttach({
+            type: classifyToAttachType(f.kind),
+            name: f.originalName ?? f.original_name ?? 'upload',
+            size: formatBytes(f.sizeBytes ?? f.size_bytes ?? 0)
+          });
+        }
+      } catch (err) {
+        console.error('File upload err:', err);
+      }
+    };
+    input.click();
+  }
+
+  function classifyToAttachType(backendKind: string): AttachType {
+    const k = (backendKind || '').toLowerCase();
+    switch (k) {
+      case 'image': return 'img';
+      case 'audio': return 'aud';
+      case 'pdf': return 'pdf';
+      case 'docx': return 'doc';
+      case 'spreadsheet': return 'xls';
+      case 'presentation': return 'ppt';
+      case 'markdown': return 'md';
+      case 'code': return 'code';
+      default: return 'code';
+    }
   }
 
   function toggle(e: MouseEvent) {
@@ -55,15 +141,15 @@
     <svg viewBox="0 0 16 16" fill="currentColor">
       <path d="M4.5 3a2.5 2.5 0 0 1 5 0v9a1.5 1.5 0 0 1-3 0V5a.5.5 0 0 1 1 0v7a.5.5 0 0 0 1 0V3a1.5 1.5 0 1 0-3 0v9a2.5 2.5 0 0 0 5 0V5a.5.5 0 0 1 1 0v7a3.5 3.5 0 1 1-7 0z"/>
     </svg>
-    Attach
+    {copy.attach}
     <svg viewBox="0 0 16 16" fill="currentColor" class="arr" style:transform={open ? 'rotate(180deg)' : ''}>
       <path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/>
     </svg>
   </button>
 
   {#if open}
-    <div class="popover" onclick={(e) => e.stopPropagation()}>
-      {#each categories as cat, ci}
+    <div class="popover" transition:fly={{ y: 10, duration: 200 }} onclick={(e) => e.stopPropagation()}>
+      {#each filteredCategories as cat, ci}
         {#if ci > 0}<div class="sep"></div>{/if}
         <div class="cat-label">{cat.label}</div>
         {#each cat.items as item}
@@ -96,41 +182,38 @@
 
 .popover {
   position: absolute;
-  bottom: calc(100% + 8px); left: 0;
-  background: var(--surface-2);
-  border: 1px solid var(--border-2);
-  border-radius: var(--r);
-  padding: 6px; width: 240px;
-  box-shadow: 0 8px 32px rgba(0,0,0,0.5);
+  bottom: calc(100% + 10px); left: 0;
+  background: rgba(30, 30, 34, 0.75);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 14px;
+  padding: 8px; width: 240px;
+  box-shadow: 0 14px 44px rgba(0,0,0,0.5), 0 0 0 1px rgba(124,106,247,0.1);
   z-index: 100;
-  animation: popIn 0.12s ease;
-}
-
-@keyframes popIn {
-  from { opacity: 0; transform: translateY(5px); }
-  to   { opacity: 1; transform: translateY(0); }
 }
 
 .cat-label {
   font-size: 10px; font-weight: 600; letter-spacing: 0.07em;
   text-transform: uppercase; color: var(--text-3);
-  padding: 4px 8px 3px;
+  padding: 6px 10px 4px;
 }
-.sep { height: 1px; background: var(--border); margin: 4px 0; }
+.sep { height: 1px; background: rgba(255,255,255,0.05); margin: 6px 4px; }
 
 .pop-item {
-  display: flex; align-items: center; gap: 9px;
-  padding: 7px 9px; border-radius: 6px; cursor: pointer;
-  transition: background 0.1s; color: var(--text-2); font-size: 12.5px;
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 10px; border-radius: 8px; cursor: pointer;
+  transition: all 0.15s ease; color: var(--text-2); font-size: 12.5px;
   width: 100%; background: transparent; border: none; text-align: left;
   font-family: inherit;
 }
-.pop-item:hover { background: var(--surface-3); color: var(--text); }
+.pop-item:hover { background: rgba(255,255,255,0.06); color: var(--text); transform: translateX(2px); }
 
 .pop-icon {
-  width: 26px; height: 26px; border-radius: 6px;
+  width: 28px; height: 28px; border-radius: 8px;
   display: flex; align-items: center; justify-content: center;
-  font-size: 12px; font-family: var(--font); flex-shrink: 0;
+  font-size: 13px; font-family: var(--font); flex-shrink: 0;
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,0.1);
 }
 .pop-ext {
   font-size: 10.5px; color: var(--text-3); margin-left: auto;

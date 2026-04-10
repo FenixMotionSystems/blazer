@@ -23,33 +23,62 @@ impl Default for BashConfig {
         Self {
             // Auto-approved (safe, read-only)
             allowed_commands: vec![
-                "ls".into(), "cat".into(), "echo".into(),
-                "pwd".into(), "which".into(), "file".into(),
-                "grep".into(), "find".into(), "wc".into(),
-                "head".into(), "tail".into(), "less".into(),
-                "git status".into(), "git log".into(), "git diff".into(),
-                "cargo check".into(), "cargo test".into(),
+                "ls".into(),
+                "cat".into(),
+                "echo".into(),
+                "pwd".into(),
+                "which".into(),
+                "file".into(),
+                "grep".into(),
+                "find".into(),
+                "wc".into(),
+                "head".into(),
+                "tail".into(),
+                "less".into(),
+                "git status".into(),
+                "git log".into(),
+                "git diff".into(),
+                "cargo check".into(),
+                "cargo test".into(),
+                "bun test".into(),
+                "bun run lint".into(),
                 "npm test".into(),
             ],
-            
+
             // Require user approval (potentially modifying)
             requires_approval: vec![
-                "rm".into(), "mv".into(), "cp".into(),
-                "mkdir".into(), "touch".into(), "chmod".into(),
-                "git commit".into(), "git push".into(), "git pull".into(),
-                "cargo build".into(), "cargo run".into(),
-                "npm install".into(), "npm uninstall".into(),
-                "curl".into(), "wget".into(),
+                "rm".into(),
+                "mv".into(),
+                "cp".into(),
+                "mkdir".into(),
+                "touch".into(),
+                "chmod".into(),
+                "git commit".into(),
+                "git push".into(),
+                "git pull".into(),
+                "cargo build".into(),
+                "cargo run".into(),
+                "bun install".into(),
+                "bun remove".into(),
+                "bun run build".into(),
+                "npm install".into(),
+                "npm uninstall".into(),
+                "curl".into(),
+                "wget".into(),
             ],
-            
+
             // Never allowed
             forbidden_commands: vec![
-                "sudo".into(), "su".into(),
-                "dd".into(), "mkfs".into(),
-                "reboot".into(), "shutdown".into(),
-                "kill".into(), "killall".into(),
+                "sudo".into(),
+                "su".into(),
+                "dd".into(),
+                "mkfs".into(),
+                "reboot".into(),
+                "shutdown".into(),
+                "kill".into(),
+                "killall".into(),
             ],
-            
+
             timeout_seconds: 30,
         }
     }
@@ -67,20 +96,28 @@ impl BashConfig {
     /// Check the permission level for a command
     pub fn check_permission(&self, command: &str) -> BashPermission {
         // Check forbidden first
-        if self.forbidden_commands.iter().any(|c| command.starts_with(c)) {
+        if self
+            .forbidden_commands
+            .iter()
+            .any(|c| command.starts_with(c))
+        {
             return BashPermission::Forbidden;
         }
-        
+
         // Check requires approval
-        if self.requires_approval.iter().any(|c| command.starts_with(c)) {
+        if self
+            .requires_approval
+            .iter()
+            .any(|c| command.starts_with(c))
+        {
             return BashPermission::RequiresApproval;
         }
-        
+
         // Check allowed
         if self.allowed_commands.iter().any(|c| command.starts_with(c)) {
             return BashPermission::Allowed;
         }
-        
+
         // Default: requires approval
         BashPermission::RequiresApproval
     }
@@ -140,10 +177,10 @@ impl ShellKind {
     /// Human-readable name for the system prompt.
     pub fn name(&self) -> &'static str {
         match self {
-            ShellKind::Pwsh       => "PowerShell 7 (pwsh)",
+            ShellKind::Pwsh => "PowerShell 7 (pwsh)",
             ShellKind::PowerShell => "Windows PowerShell 5",
-            ShellKind::Bash       => "bash",
-            ShellKind::Cmd        => "cmd",
+            ShellKind::Bash => "bash",
+            ShellKind::Cmd => "cmd",
         }
     }
 
@@ -185,7 +222,8 @@ pub fn environment_info() -> String {
 
 /// Execute a bash command
 pub async fn execute(args: &serde_json::Value, timeout_seconds: u64) -> anyhow::Result<String> {
-    let command = args.get("command")
+    let command = args
+        .get("command")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'command' argument"))?;
 
@@ -194,23 +232,27 @@ pub async fn execute(args: &serde_json::Value, timeout_seconds: u64) -> anyhow::
 
 /// Execute a git command
 pub async fn execute_git(args: &serde_json::Value, timeout_seconds: u64) -> anyhow::Result<String> {
-    let subcommand = args.get("subcommand")
+    let subcommand = args
+        .get("subcommand")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'subcommand' argument"))?;
-    
-    let args_vec: Vec<String> = args.get("args")
+
+    let args_vec: Vec<String> = args
+        .get("args")
         .and_then(|v| v.as_array())
-        .map(|arr| arr.iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
-    
+
     let mut cmd = Command::new("git");
     cmd.arg(subcommand);
     cmd.args(&args_vec);
-    
+
     let output = timeout(Duration::from_secs(timeout_seconds), cmd.output()).await??;
-    
+
     let raw = if output.status.success() {
         String::from_utf8_lossy(&output.stdout).to_string()
     } else {
@@ -224,10 +266,26 @@ pub async fn execute_git(args: &serde_json::Value, timeout_seconds: u64) -> anyh
 /// Execute a shell command with timeout
 async fn execute_with_timeout(command: &str, timeout_seconds: u64) -> anyhow::Result<String> {
     let mut cmd = match ShellKind::detect() {
-        ShellKind::Pwsh       => { let mut c = Command::new("pwsh");        c.args(["-NoProfile", "-NonInteractive", "-Command", command]); c }
-        ShellKind::PowerShell => { let mut c = Command::new("powershell");   c.args(["-NoProfile", "-NonInteractive", "-Command", command]); c }
-        ShellKind::Bash       => { let mut c = Command::new("bash");         c.args(["-c", command]); c }
-        ShellKind::Cmd        => { let mut c = Command::new("cmd");          c.args(["/C", command]); c }
+        ShellKind::Pwsh => {
+            let mut c = Command::new("pwsh");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+            c
+        }
+        ShellKind::PowerShell => {
+            let mut c = Command::new("powershell");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+            c
+        }
+        ShellKind::Bash => {
+            let mut c = Command::new("bash");
+            c.args(["-c", command]);
+            c
+        }
+        ShellKind::Cmd => {
+            let mut c = Command::new("cmd");
+            c.args(["/C", command]);
+            c
+        }
     };
 
     let output = timeout(Duration::from_secs(timeout_seconds), cmd.output()).await??;
@@ -247,9 +305,9 @@ async fn execute_with_timeout(command: &str, timeout_seconds: u64) -> anyhow::Re
         let code = output.status.code().unwrap_or(-1);
         let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
             (false, false) => format!("stdout:\n{stdout}\nstderr:\n{stderr}"),
-            (false, true)  => stdout,
-            (true,  false) => stderr,
-            (true,  true)  => String::new(),
+            (false, true) => stdout,
+            (true, false) => stderr,
+            (true, true) => String::new(),
         };
         format!("[exit code {code}]\n{combined}")
     };
@@ -293,8 +351,8 @@ async fn truncate_if_long(output: String) -> anyhow::Result<String> {
 
 /// Generates a unique path under ~/.blazer/tmp/ for storing command output.
 fn blazer_tmp_path() -> anyhow::Result<PathBuf> {
-    let home = dirs::home_dir()
-        .ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?;
+    let home =
+        dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?;
     let id = uuid::Uuid::new_v4();
     Ok(home.join(".blazer").join("tmp").join(format!("{id}.txt")))
 }
@@ -307,8 +365,14 @@ mod tests {
     fn test_bash_config_defaults() {
         let config = BashConfig::default();
         assert_eq!(config.check_permission("ls"), BashPermission::Allowed);
-        assert_eq!(config.check_permission("rm file.txt"), BashPermission::RequiresApproval);
-        assert_eq!(config.check_permission("sudo apt-get update"), BashPermission::Forbidden);
+        assert_eq!(
+            config.check_permission("rm file.txt"),
+            BashPermission::RequiresApproval
+        );
+        assert_eq!(
+            config.check_permission("sudo apt-get update"),
+            BashPermission::Forbidden
+        );
     }
 
     #[test]
@@ -319,10 +383,22 @@ mod tests {
             forbidden_commands: vec!["rm".into()],
             timeout_seconds: 10,
         };
-        
-        assert_eq!(config.check_permission("echo hello"), BashPermission::Allowed);
-        assert_eq!(config.check_permission("cat file.txt"), BashPermission::RequiresApproval);
-        assert_eq!(config.check_permission("rm -rf /"), BashPermission::Forbidden);
-        assert_eq!(config.check_permission("unknown"), BashPermission::RequiresApproval);
+
+        assert_eq!(
+            config.check_permission("echo hello"),
+            BashPermission::Allowed
+        );
+        assert_eq!(
+            config.check_permission("cat file.txt"),
+            BashPermission::RequiresApproval
+        );
+        assert_eq!(
+            config.check_permission("rm -rf /"),
+            BashPermission::Forbidden
+        );
+        assert_eq!(
+            config.check_permission("unknown"),
+            BashPermission::RequiresApproval
+        );
     }
 }

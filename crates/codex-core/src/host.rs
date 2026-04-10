@@ -4,9 +4,9 @@
 //! implements this trait to receive events and provide responses.
 
 use crate::diff::DiffResult;
-use crate::tools::{ToolType, ToolExecutionResult};
+use crate::tools::{ToolExecutionResult, ToolType};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use serde::{Serialize, Deserialize};
 
 /// Events emitted by the agent to the host
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,16 +61,10 @@ pub enum HostCommand {
     },
 
     /// User approved/rejected a tool
-    ToolApproval {
-        id: String,
-        approved: bool,
-    },
+    ToolApproval { id: String, approved: bool },
 
     /// User accepted/rejected a diff proposal
-    DiffDecision {
-        proposal_id: String,
-        accepted: bool,
-    },
+    DiffDecision { proposal_id: String, accepted: bool },
 
     /// Context update from editor
     ContextUpdate {

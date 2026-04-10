@@ -1,0 +1,373 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+const MAX_FILE_SIZE_BYTES: u64 = 40 * 1024;
+const MAX_INCLUDE_DEPTH: usize = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MemoryScope {
+    Managed,
+    User,
+    Project,
+    Local,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemoryFrontmatter {
+    pub memory_type: Option<String>,
+    pub priority: Option<u32>,
+    pub scope: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryFileInfo {
+    pub path: PathBuf,
+    pub scope: MemoryScope,
+    pub content: String,
+    pub frontmatter: MemoryFrontmatter,
+}
+
+pub fn build_memory_prompt(anchor: Option<&Path>) -> String {
+    let files = load_all_memory_files(anchor);
+    if files.is_empty() {
+        return String::new();
+    }
+
+    let mut lines = vec![
+        "Memory files are available in this runtime. Treat the list below as an index and read the file you need on demand instead of assuming its full contents.".to_string(),
+    ];
+
+    for file in files {
+        lines.push(format!(
+            "- [{}] {} — {}",
+            memory_scope_label(file.scope),
+            memory_title(&file),
+            file.path.display()
+        ));
+    }
+
+    lines.join("\n")
+}
+
+pub fn load_all_memory_files(anchor: Option<&Path>) -> Vec<MemoryFileInfo> {
+    load_all_memory_files_from(anchor, home_dir().as_deref())
+}
+
+fn load_all_memory_files_from(anchor: Option<&Path>, home: Option<&Path>) -> Vec<MemoryFileInfo> {
+    let project_root = find_project_root(anchor).or_else(|| anchor.map(Path::to_path_buf));
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(home) = home {
+        for dir in [home.join(".blazer").join("rules")] {
+            push_markdown_dir(&mut files, &mut seen, &dir, MemoryScope::Managed);
+        }
+
+        for candidate in [
+            home.join(".blazer").join("AGENTS.md"),
+            home.join(".blazer").join("CLAUDE.md"),
+        ] {
+            push_memory_file(&mut files, &mut seen, &candidate, MemoryScope::User);
+        }
+    }
+
+    if let Some(project_root) = project_root.as_deref() {
+        for candidate in [
+            project_root.join("AGENTS.md"),
+            project_root.join("CLAUDE.md"),
+        ] {
+            push_memory_file(&mut files, &mut seen, &candidate, MemoryScope::Project);
+        }
+
+        for candidate in [
+            project_root.join(".blazer").join("AGENTS.md"),
+            project_root.join(".blazer").join("CLAUDE.md"),
+        ] {
+            push_memory_file(&mut files, &mut seen, &candidate, MemoryScope::Local);
+        }
+    }
+
+    files
+}
+
+fn push_markdown_dir(
+    files: &mut Vec<MemoryFileInfo>,
+    seen: &mut HashSet<PathBuf>,
+    dir: &Path,
+    scope: MemoryScope,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        })
+        .collect::<Vec<_>>();
+    paths.sort();
+    for path in paths {
+        push_memory_file(files, seen, &path, scope);
+    }
+}
+
+fn push_memory_file(
+    files: &mut Vec<MemoryFileInfo>,
+    seen: &mut HashSet<PathBuf>,
+    path: &Path,
+    scope: MemoryScope,
+) {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if !seen.insert(canonical) {
+        return;
+    }
+    if let Some(file) = load_memory_file(path, scope) {
+        files.push(file);
+    }
+}
+
+fn memory_scope_label(scope: MemoryScope) -> &'static str {
+    match scope {
+        MemoryScope::Managed => "managed",
+        MemoryScope::User => "user",
+        MemoryScope::Project => "project",
+        MemoryScope::Local => "local",
+    }
+}
+
+fn memory_title(file: &MemoryFileInfo) -> String {
+    file.content
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            trimmed
+                .strip_prefix("# ")
+                .or_else(|| trimmed.strip_prefix("## "))
+                .or_else(|| trimmed.strip_prefix("### "))
+                .map(|title| title.trim().to_string())
+                .filter(|title| !title.is_empty())
+        })
+        .unwrap_or_else(|| {
+            file.path
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .unwrap_or("memory")
+                .replace(['_', '-'], " ")
+        })
+}
+
+fn load_memory_file(path: &Path, scope: MemoryScope) -> Option<MemoryFileInfo> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if metadata.len() > MAX_FILE_SIZE_BYTES {
+        return None;
+    }
+
+    let raw = std::fs::read_to_string(path).ok()?;
+    let (frontmatter, body) = parse_frontmatter(&raw);
+    let mut visited = HashSet::new();
+    visited.insert(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+    let content = expand_includes(
+        body,
+        path.parent().unwrap_or_else(|| Path::new(".")),
+        &mut visited,
+        0,
+    );
+
+    Some(MemoryFileInfo {
+        path: path.to_path_buf(),
+        scope,
+        content,
+        frontmatter,
+    })
+}
+
+fn parse_frontmatter(content: &str) -> (MemoryFrontmatter, &str) {
+    if !content.starts_with("---") {
+        return (MemoryFrontmatter::default(), content);
+    }
+
+    let after_first = &content[3..];
+    let Some(end) = after_first.find("\n---") else {
+        return (MemoryFrontmatter::default(), content);
+    };
+
+    let yaml = after_first[..end].trim();
+    let body = &after_first[end + 4..];
+    let mut frontmatter = MemoryFrontmatter::default();
+    for line in yaml.lines() {
+        let line = line.trim();
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim().to_string();
+        match key.trim() {
+            "memory_type" => frontmatter.memory_type = Some(value),
+            "priority" => frontmatter.priority = value.parse().ok(),
+            "scope" => frontmatter.scope = Some(value),
+            _ => {}
+        }
+    }
+
+    (frontmatter, body.trim_start_matches('\n'))
+}
+
+fn expand_includes(
+    content: &str,
+    base_dir: &Path,
+    visited: &mut HashSet<PathBuf>,
+    depth: usize,
+) -> String {
+    if depth >= MAX_INCLUDE_DEPTH {
+        return content.to_string();
+    }
+
+    let mut result = String::with_capacity(content.len());
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let Some(include_target) = trimmed.strip_prefix("@include ") else {
+            result.push_str(line);
+            result.push('\n');
+            continue;
+        };
+
+        let include_path = resolve_include_path(include_target.trim(), base_dir);
+        let canonical = include_path
+            .canonicalize()
+            .unwrap_or_else(|_| include_path.clone());
+        if !visited.insert(canonical) {
+            result.push_str(&format!(
+                "<!-- circular @include {} skipped -->\n",
+                include_target.trim()
+            ));
+            continue;
+        }
+
+        match std::fs::metadata(&include_path) {
+            Ok(metadata) if metadata.len() <= MAX_FILE_SIZE_BYTES => {
+                match std::fs::read_to_string(&include_path) {
+                    Ok(included) => {
+                        let expanded = expand_includes(
+                            &included,
+                            include_path.parent().unwrap_or(base_dir),
+                            visited,
+                            depth + 1,
+                        );
+                        result.push_str(&expanded);
+                        if !expanded.ends_with('\n') {
+                            result.push('\n');
+                        }
+                    }
+                    Err(_) => {
+                        result.push_str(&format!(
+                            "<!-- @include {} not found -->\n",
+                            include_target.trim()
+                        ));
+                    }
+                }
+            }
+            Ok(_) => {
+                result.push_str(&format!(
+                    "<!-- @include {} exceeds 40KB limit -->\n",
+                    include_target.trim()
+                ));
+            }
+            Err(_) => {
+                result.push_str(&format!(
+                    "<!-- @include {} not found -->\n",
+                    include_target.trim()
+                ));
+            }
+        }
+    }
+
+    result
+}
+
+fn resolve_include_path(include_target: &str, base_dir: &Path) -> PathBuf {
+    if let Some(rest) = include_target.strip_prefix("~/") {
+        if let Some(home) = home_dir() {
+            return home.join(rest);
+        }
+    }
+
+    let path = Path::new(include_target);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base_dir.join(path)
+    }
+}
+
+fn find_project_root(anchor: Option<&Path>) -> Option<PathBuf> {
+    let start = anchor?;
+    for ancestor in start.ancestors() {
+        if ancestor.join(".blazer").join("config.toml").exists() {
+            return Some(ancestor.to_path_buf());
+        }
+        if ancestor.join(".git").exists() {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_frontmatter_strips_metadata() {
+        let content = "---\nmemory_type: project\npriority: 5\nscope: local\n---\nHello";
+        let (frontmatter, body) = parse_frontmatter(content);
+        assert_eq!(frontmatter.memory_type.as_deref(), Some("project"));
+        assert_eq!(frontmatter.priority, Some(5));
+        assert_eq!(frontmatter.scope.as_deref(), Some("local"));
+        assert_eq!(body.trim(), "Hello");
+    }
+
+    #[test]
+    fn build_memory_prompt_loads_layered_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(home.join(".blazer").join("rules")).unwrap();
+        std::fs::create_dir_all(project.join(".blazer")).unwrap();
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+
+        std::fs::write(
+            home.join(".blazer").join("rules").join("00-base.md"),
+            "managed",
+        )
+        .unwrap();
+        std::fs::write(home.join(".blazer").join("AGENTS.md"), "user").unwrap();
+        std::fs::write(project.join("CLAUDE.md"), "project").unwrap();
+        std::fs::write(project.join(".blazer").join("AGENTS.md"), "local").unwrap();
+
+        let files = load_all_memory_files_from(Some(&project), Some(&home));
+        let combined = files
+            .iter()
+            .map(|file| file.content.trim().to_string())
+            .collect::<Vec<_>>();
+
+        assert_eq!(combined, vec!["managed", "user", "project", "local"]);
+    }
+
+    #[test]
+    fn expand_includes_supports_relative_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("extra.md"), "nested").unwrap();
+        let mut visited = HashSet::new();
+        let result = expand_includes("@include extra.md\nbody\n", root, &mut visited, 0);
+        assert!(result.contains("nested"));
+        assert!(result.contains("body"));
+    }
+}

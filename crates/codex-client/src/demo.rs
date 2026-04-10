@@ -7,7 +7,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, BorderType, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Paragraph, Wrap},
     Terminal,
 };
 use std::time::Duration;
@@ -47,15 +47,21 @@ impl DemoApp {
 
         if input.to_lowercase().contains("example") {
             self.messages.push("".to_string());
-            self.messages.push("Assistant: I'll help you with that!".to_string());
+            self.messages
+                .push("Assistant: I'll help you with that!".to_string());
             self.messages.push("".to_string());
-            self.messages.push("[🔧 read_file] Reading src/main.rs... ✓ 450ms".to_string());
+            self.messages
+                .push("[🔧 read_file] Reading src/main.rs... ✓ 450ms".to_string());
             self.messages.push("".to_string());
-            self.messages.push("I can see your main function. Let me suggest improvements...".to_string());
+            self.messages
+                .push("I can see your main function. Let me suggest improvements...".to_string());
         } else {
             self.messages.push("".to_string());
-            self.messages.push(format!("Assistant: You said: \"{}\"", input));
-            self.messages.push("In the full version, I would analyze and respond intelligently.".to_string());
+            self.messages
+                .push(format!("Assistant: You said: \"{}\"", input));
+            self.messages.push(
+                "In the full version, I would analyze and respond intelligently.".to_string(),
+            );
         }
 
         // Keep only last 20 messages
@@ -73,22 +79,26 @@ pub async fn run_demo<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Length(3),     // Top bar
-                    Constraint::Min(0),        // Chat area
-                    Constraint::Length(5),     // Input area
-                    Constraint::Length(1),     // Bottom status
+                    Constraint::Length(3), // Top bar
+                    Constraint::Min(0),    // Chat area
+                    Constraint::Length(5), // Input area
+                    Constraint::Length(1), // Bottom status
                 ])
                 .split(f.size());
 
             // Top bar
             let top_text = "CODEX • Demo Mode • Press Ctrl+C to quit";
             let top_bar = Paragraph::new(top_text)
-                .style(Style::default()
-                    .fg(app.theme.primary)
-                    .add_modifier(Modifier::BOLD))
-                .block(Block::default()
-                    .borders(Borders::BOTTOM)
-                    .border_style(Style::default().fg(app.theme.primary)));
+                .style(
+                    Style::default()
+                        .fg(app.theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                )
+                .block(
+                    Block::default()
+                        .borders(Borders::BOTTOM)
+                        .border_style(Style::default().fg(app.theme.primary)),
+                );
             f.render_widget(top_bar, chunks[0]);
 
             // Chat area
@@ -100,9 +110,11 @@ pub async fn run_demo<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
 
             let chat = Paragraph::new(chat_text)
                 .style(Style::default().fg(app.theme.fg))
-                .block(Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(app.theme.bg_alt)))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(app.theme.bg_alt)),
+                )
                 .wrap(Wrap { trim: false });
             f.render_widget(chat, chunks[1]);
 
@@ -113,14 +125,21 @@ pub async fn run_demo<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                 .border_style(Style::default().fg(app.theme.primary))
                 .title(Span::styled(
                     " Type your message ",
-                    Style::default().fg(app.theme.primary).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(app.theme.primary)
+                        .add_modifier(Modifier::BOLD),
                 ));
 
             let input_area = input_block.inner(chunks[2]);
             f.render_widget(input_block, chunks[2]);
 
             let input_text = Paragraph::new(Line::from(vec![
-                Span::styled("▸ ", Style::default().fg(app.theme.primary).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    "▸ ",
+                    Style::default()
+                        .fg(app.theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw(&app.input),
                 Span::styled("│", Style::default().fg(app.theme.primary)),
             ]))
@@ -130,8 +149,7 @@ pub async fn run_demo<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
 
             // Bottom status
             let status_text = "● Demo Mode • Type 'example' to see mock conversation";
-            let status = Paragraph::new(status_text)
-                .style(Style::default().fg(app.theme.info));
+            let status = Paragraph::new(status_text).style(Style::default().fg(app.theme.info));
             f.render_widget(status, chunks[3]);
         })?;
 

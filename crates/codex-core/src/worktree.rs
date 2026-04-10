@@ -29,10 +29,7 @@ pub enum WorktreeError {
     /// Git executable could not be found or failed to start.
     GitExec(String),
     /// Git command ran but returned a non-zero exit code.
-    GitFailed {
-        args: Vec<String>,
-        stderr: String,
-    },
+    GitFailed { args: Vec<String>, stderr: String },
 }
 
 impl From<std::io::Error> for WorktreeError {
@@ -315,10 +312,7 @@ impl WorktreeManager {
 
     /// Push the worktree branch to `origin` with tracking set up.
     pub fn push(&self, worktree: &Worktree) -> Result<String, WorktreeError> {
-        run_git(
-            &worktree.path,
-            &["push", "-u", "origin", &worktree.branch],
-        )
+        run_git(&worktree.path, &["push", "-u", "origin", &worktree.branch])
     }
 
     /// Return the full diff between `origin/<base_branch>` and HEAD.
@@ -443,10 +437,7 @@ branch refs/heads/main
         let result = parse_worktree_list(output).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].path, PathBuf::from("/home/user/project"));
-        assert_eq!(
-            result[0].head,
-            "abc1234567890abcdef1234567890abcdef123456"
-        );
+        assert_eq!(result[0].head, "abc1234567890abcdef1234567890abcdef123456");
         assert_eq!(result[0].branch.as_deref(), Some("main"));
     }
 
@@ -483,10 +474,7 @@ detached
         let result = parse_worktree_list(output).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].branch, None);
-        assert_eq!(
-            result[0].head,
-            "1111111111111111111111111111111111111111"
-        );
+        assert_eq!(result[0].head, "1111111111111111111111111111111111111111");
     }
 
     #[test]

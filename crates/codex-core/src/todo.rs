@@ -319,11 +319,7 @@ impl TodoList {
         ));
 
         // Active items (pending + in_progress) shown in full
-        for item in self
-            .items
-            .iter()
-            .filter(|i| i.status != TodoStatus::Done)
-        {
+        for item in self.items.iter().filter(|i| i.status != TodoStatus::Done) {
             let priority_tag = format!("[{:<4}]", item.priority.to_string());
             lines.push(format!(
                 "{} #{}: {} ({})",

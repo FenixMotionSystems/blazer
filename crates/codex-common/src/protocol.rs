@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::prompting::{ClientSurface, PromptWorkload};
+
 /// Messages sent from client (web UI / TUI) to server
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -14,6 +16,16 @@ pub enum ClientMessage {
         id: String,
     },
     ListSessions,
+    UpdateSessionMetadata {
+        id: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        preview: Option<String>,
+    },
+    DeleteSession {
+        id: String,
+    },
 
     // Chat — web UI sends { "type": "message", "content": "...", "session_id": "...", "attachments": [] }
     Message {
@@ -21,6 +33,10 @@ pub enum ClientMessage {
         session_id: Option<String>,
         #[serde(default)]
         attachments: Vec<String>,
+        #[serde(default)]
+        surface: Option<ClientSurface>,
+        #[serde(default)]
+        workload: Option<PromptWorkload>,
     },
 
     // Commands (/mode, /clear, etc)
@@ -62,6 +78,12 @@ pub enum ServerMessage {
     },
     SessionList {
         sessions: Vec<Session>,
+    },
+    SessionUpdated {
+        session: Session,
+    },
+    SessionDeleted {
+        id: String,
     },
 
     // Streaming response — { "type": "chunk", "content": "..." }
@@ -117,11 +139,15 @@ pub enum ServerMessage {
 pub struct Session {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub preview: Option<String>,
     pub mode: String,
     pub workspace: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
     pub message_count: usize,
+    #[serde(default)]
+    pub ephemeral: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -184,11 +210,13 @@ impl Session {
         Self {
             id: Uuid::new_v4().to_string(),
             name,
+            preview: None,
             mode,
             workspace,
             created_at: now,
             updated_at: now,
             message_count: 0,
+            ephemeral: false,
         }
     }
 }

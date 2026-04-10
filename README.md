@@ -62,6 +62,16 @@ cargo build --release
 # - codex (client, run on your PC)
 ```
 
+### Web UI Tooling
+
+The SvelteKit frontend now uses Bun as the default package manager:
+
+```bash
+cd web
+bun install
+bun run dev
+```
+
 ## Quick Start
 
 ### 1. Start the Server (GPU Machine)
@@ -149,35 +159,130 @@ cargo build --release --features demo
 Create `~/.config/codex/server.toml`:
 
 ```toml
-[llm]
-provider = "ollama"  # or "lmstudio"
-base_url = "http://localhost:11434"
-model = "april-v1.6"
-temperature = 0.2
-max_tokens = 4096
-
 [server]
 host = "0.0.0.0"
 port = 8080
+
+# Legacy single-provider mode still works:
+[llm]
+provider = "ollama"  # or "llamacpp" / "openai_compat"
+base_url = "http://localhost:11434"
+model_name = "april-v1.6"
+temperature = 0.2
+max_tokens = 4096
+top_p = 0.95
 ```
+
+For multi-provider server mode, define named presets and let the UI switch the active one:
+
+```toml
+[backend]
+active_provider = "${CODEX_ACTIVE_PROVIDER:-p100-local}"
+allow_outbound_api = true
+
+[providers.p100-local]
+label = "P100 local"
+provider = "llamacpp"
+source = "lan"
+base_url = "http://192.168.1.50:8081"
+model_name = "qwen-coder-32b"
+models = ["qwen-coder-32b", "qwen-coder-14b"]
+temperature = 0.2
+max_tokens = 8192
+top_p = 0.95
+context_size = 32768
+stop_sequences = ["<|im_end|>"]
+
+[providers.openrouter]
+label = "OpenRouter"
+provider = "openai_compat"
+source = "cloud"
+base_url = "${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}"
+api_key_env = "OPENROUTER_API_KEY"
+model_name = "${OPENROUTER_MODEL:-google/gemma-4-26b-a4b-it:free}"
+models = ["google/gemma-4-26b-a4b-it:free", "arcee-ai/trinity-large-preview:free", "anthropic/claude-sonnet-4", "openai/gpt-4o-mini"]
+temperature = 0.2
+max_tokens = 8192
+top_p = 0.95
+context_size = 32768
+stop_sequences = []
+
+[agent]
+assistant_name = "Blazer"
+default_surface = "web"
+default_workload = "chat"
+# system_prompt = "Extra host instructions appended after the generated prompt profile."
+```
+
+`codex-server` and the TUI now auto-load secrets from `.env.local`, `.env`, or `~/.blazer/codex.env`. A practical setup is:
+
+```bash
+cat > .env.local <<'EOF'
+OPENROUTER_API_KEY=your_key_here
+OPENROUTER_MODEL=google/gemma-4-26b-a4b-it:free
+CODEX_ACTIVE_PROVIDER=openrouter
+EOF
+```
+
+That keeps the API key out of the TOML while still allowing `${VAR}` or `${VAR:-fallback}` placeholders in config strings.
 
 ### Client Config
 
-Create `~/.config/codex/client.toml`:
+Create `codex-client.toml` in the project root or `~/.blazer/client.toml`:
 
 ```toml
 [connection]
-server_url = "ws://192.168.1.100:8080"
-
-[ui]
-theme = "default"  # themes/default.toml
-
-[modes]
-default = "rust_embedded"
-
-[workspace]
-max_context_tokens = 16384
+mode = "direct"
+provider = "openai_compat"
+base_url = "${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}"
+model = "${OPENROUTER_MODEL:-google/gemma-4-26b-a4b-it:free}"
+api_key_env = "OPENROUTER_API_KEY"
 ```
+
+`codex-client` resolves config in this order:
+
+1. `CODEX_LLM_ENDPOINT` + `CODEX_LLM_MODEL` + optional `CODEX_LLM_API_KEY`
+2. `codex-client.toml` / `~/.blazer/client.toml`
+3. `~/.blazer/tui.toml`
+4. `codex-server.toml`
+
+The web UI now follows the same product split:
+
+- `Local server` / `Remote server`: app -> codex-server -> provider
+- `Direct API`: app -> provider directly with manual endpoint, API key, and model
+
+In `server` mode, the settings screen can now update the active backend at runtime:
+
+- switch provider / endpoint / model without restarting the server
+- refresh the provider's real `/v1/models` catalog
+- keep the secret inline for the current runtime or point the server at an env var like `OPENROUTER_API_KEY`
+
+For direct mode in the browser, the API key is stored in localStorage on that machine. Use server mode when you want provider credentials to stay off the browser.
+
+Prompting now follows the same split. The active system prompt is composed from `assistant_name + surface + workload + execution_mode`, so `web`, `tui`, `tauri`, `hypr-link`, `blazer-remote`, and `fim` can diverge cleanly without hand-maintaining one giant prompt. The contract and future direction live in [PROMPTING.md](/home/user/proyectos/codex/PROMPTING.md).
+
+The TUI now mirrors that direct-mode flow with:
+
+- `/model <id>`
+- `/provider <preset|custom>`
+- `/provider api-key <token>`
+- `/provider api-key-env <ENV_VAR>`
+- `/provider models`
+- `/server <http://host:8080>` to switch the TUI into server mode
+- `/server direct` to switch the TUI back to direct mode
+
+If `codex-client.toml` exists in the project root, the TUI reads it automatically. A local project config can now point the TUI straight at `codex-server`:
+
+```toml
+[connection]
+mode = "server"
+server_url = "http://localhost:8080"
+provider = "openrouter"
+```
+
+## Claurst Reference
+
+`claurst/` is now cloned inside this repo as a permanent reference. The current shortlist of ports worth bringing over lives in [CLAURST_PORTING.md](./CLAURST_PORTING.md).
 
 ## Agent Modes
 

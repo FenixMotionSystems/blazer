@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { copyFor } from '$lib/i18n';
   import AttachPopover      from '$lib/components/ui/AttachPopover.svelte';
   import { sendChatMessage } from '$lib/stores/ws.svelte';
+  import { app, requestChatSearchFocus } from '$lib/stores/app.svelte';
   import type { Attachment } from '$lib/types';
 
   let text = $state('');
@@ -44,22 +46,23 @@
     img: '🖼', pdf: '📄', aud: '🎤', doc: '📝',
     xls: '📊', ppt: '📋', code: '💻', md: '📋',
   };
+
+  const copy = $derived(copyFor(app.locale));
 </script>
 
 <div class="input-zone">
-  <div class="input-card">
+  <div class="input-card" class:incognito={app.incognito}>
     <!-- Toolbar -->
     <div class="toolbar">
       <AttachPopover onAttach={addAttachment} />
-
-      <div class="sep"></div>
-
-      <button class="tool-btn">
-        <svg viewBox="0 0 16 16" fill="currentColor">
-          <path d="M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001q.044.06.098.115l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85a1 1 0 0 0-.115-.099zM12 6.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0"/>
-        </svg>
-        Search
-      </button>
+      {#if app.incognito}
+        <div class="inco-indicator">
+          <svg viewBox="0 0 16 16" fill="currentColor">
+            <path d="M7.5 1A5.5 5.5 0 0 0 2 6.5C2 9.5 4.5 12 7.5 12s5.5-2.5 5.5-5.5A5.5 5.5 0 0 0 7.5 1zm3.7.8a4.5 4.5 0 1 1-7.4 0 4.5 4.5 0 0 1 7.4 0zM8 8.5a.5.5 0 0 1-1 0V4a.5.5 0 0 1 1 0v4.5zM7.5 10a.5.5 0 1 1 0-1 .5.5 0 0 1 0 1z"/>
+          </svg>
+          {copy.incognito}
+        </div>
+      {/if}
     </div>
 
     <!-- Pending attachments -->
@@ -81,16 +84,16 @@
         bind:value={text}
         oninput={autoGrow}
         onkeydown={onKeydown}
-        placeholder="Ask anything…"
+        placeholder={copy.askAnything}
         rows={1}
       ></textarea>
-      <button class="send-btn" onclick={send} disabled={!text.trim() && !pending.length}>
+      <button class="send-btn" aria-label="Send" onclick={send} disabled={!text.trim() && !pending.length}>
         <svg viewBox="0 0 16 16" fill="white">
           <path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11"/>
         </svg>
       </button>
     </div>
-    <div class="hint">Enter to send · Shift+Enter for new line</div>
+    <div class="hint">{copy.sendHint}</div>
   </div>
 </div>
 
@@ -101,12 +104,28 @@
 }
 
 .input-card {
+  position: relative;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 14px;
-  transition: border-color 0.15s;
+  transition: all 0.15s;
 }
 .input-card:focus-within { border-color: rgba(124,106,247,0.45); }
+.input-card.incognito {
+  border-color: rgba(155,135,255,0.4);
+  background: rgba(155,135,255,0.03);
+  box-shadow: 0 0 15px rgba(155,135,255,0.05);
+}
+
+.inco-indicator {
+  margin-left: auto;
+  display: flex; align-items: center; gap: 4px;
+  padding: 3px 8px; border-radius: 4px;
+  background: rgba(155,135,255,0.1);
+  color: #a78bfa; font-size: 10px; font-weight: 700;
+  text-transform: uppercase; letter-spacing: 0.5px;
+}
+.inco-indicator svg { width: 10px; height: 10px; }
 
 .toolbar {
   display: flex; align-items: center; gap: 4px;
@@ -122,6 +141,7 @@
 }
 .tool-btn svg { width: 12px; height: 12px; }
 .tool-btn:hover { background: var(--surface-2); color: var(--text-2); }
+.tool-btn.active { color: var(--accent); background: rgba(124,106,247,0.15); }
 
 .pending-atts {
   display: flex; flex-wrap: wrap; gap: 5px;

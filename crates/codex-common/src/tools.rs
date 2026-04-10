@@ -93,6 +93,14 @@ pub enum ToolType {
     /// Read the current todo list state (read-only).
     TodoRead,
 
+    // --- Model Context Protocol ---
+    /// Call an external tool provided by an MCP server.
+    McpCall,
+
+    /// Inspect the current host/runtime capabilities such as workspaces,
+    /// attachment parsing, artifact generation directories, and memory index.
+    HostCapabilities,
+
     // --- Backward compatibility alias ---
     /// Legacy alias for Grep. Will be removed in future.
     #[serde(alias = "search")]
@@ -124,6 +132,8 @@ impl ToolType {
             Self::TodoComplete => "todo_complete",
             Self::TodoReorder => "todo_reorder",
             Self::TodoRead => "todo_read",
+            Self::McpCall => "mcp_call",
+            Self::HostCapabilities => "host_capabilities",
             Self::Search => "grep", // Legacy → maps to grep
         }
     }
@@ -132,10 +142,10 @@ impl ToolType {
     /// Used when parsing LLM output that references tools by name.
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
-            "read_file" | "read" | "Read" => Some(Self::ReadFile),
-            "write_file" | "write" | "Write" => Some(Self::WriteFile),
-            "edit_file" | "edit" | "Edit" => Some(Self::EditFile),
-            "list_dir" | "ls" | "ListDir" => Some(Self::ListDir),
+            "read_file" | "read" | "Read" | "ReadFile" => Some(Self::ReadFile),
+            "write_file" | "write" | "Write" | "WriteFile" => Some(Self::WriteFile),
+            "edit_file" | "edit" | "Edit" | "EditFile" => Some(Self::EditFile),
+            "list_dir" | "ls" | "ListDir" | "ListDirectory" => Some(Self::ListDir),
             "move_file" | "mv" | "rename" | "MoveFile" => Some(Self::MoveFile),
             "copy_file" | "cp" | "CopyFile" => Some(Self::CopyFile),
             "grep" | "search" | "Grep" | "Search" => Some(Self::Grep),
@@ -154,6 +164,11 @@ impl ToolType {
             "todo_complete" | "TodoComplete" => Some(Self::TodoComplete),
             "todo_reorder" | "TodoReorder" => Some(Self::TodoReorder),
             "todo_read" | "TodoRead" | "todo" | "Todo" => Some(Self::TodoRead),
+            "mcp_call" | "McpCall" | "mcp" => Some(Self::McpCall),
+            "host_capabilities"
+            | "HostCapabilities"
+            | "server_capabilities"
+            | "ServerCapabilities" => Some(Self::HostCapabilities),
             _ => None,
         }
     }
@@ -162,7 +177,9 @@ impl ToolType {
         match self {
             Self::ReadFile => "Read file contents with optional offset/limit for large files",
             Self::WriteFile => "Create or overwrite a file with full content",
-            Self::EditFile => "Edit a file with precise string replacements (old_string → new_string)",
+            Self::EditFile => {
+                "Edit a file with precise string replacements (old_string → new_string)"
+            }
             Self::ListDir => "List directory contents with name, size, modified date, and type",
             Self::MoveFile => "Move or rename a file or directory (src → dst)",
             Self::CopyFile => "Copy a file to a new path (creates or overwrites destination)",
@@ -172,7 +189,9 @@ impl ToolType {
             Self::Git => "Execute git operations (status, diff, log, commit, etc.)",
             Self::WebFetch => "Fetch a URL and process its content (client-side)",
             Self::WebSearch => "Search the web and return results (client-side)",
-            Self::ImageAnalysis => "Analyze an image using a vision model with a descriptive prompt",
+            Self::ImageAnalysis => {
+                "Analyze an image using a vision model with a descriptive prompt"
+            }
             Self::SubAgent => "Spawn a specialized sub-agent for a focused task",
             Self::Lsp => "Query LSP for code intelligence (hover, definitions, references)",
             Self::Search => "Search file contents (legacy alias for grep)",
@@ -183,6 +202,12 @@ impl ToolType {
             Self::TodoComplete => "Mark specific items as completed",
             Self::TodoReorder => "Reorganize todo items by providing a new ordering of IDs",
             Self::TodoRead => "Read the current todo list state",
+            Self::McpCall => {
+                "Execute a tool provided by an active Model Context Protocol (MCP) server"
+            }
+            Self::HostCapabilities => {
+                "Inspect host/runtime capabilities such as workspace layout, attachments, artifacts, memory, and multimodal support"
+            }
         }
     }
 
@@ -210,6 +235,8 @@ impl ToolType {
             Self::TodoComplete => "✅",
             Self::TodoReorder => "✅",
             Self::TodoRead => "✅",
+            Self::McpCall => "🔌",
+            Self::HostCapabilities => "🧭",
             Self::Search => "🔍", // Legacy alias
         }
     }
@@ -220,18 +247,35 @@ impl ToolType {
 
     /// Read-only tools that never modify state. Safe to auto-execute.
     pub fn is_read_only(&self) -> bool {
-        matches!(self,
-            Self::ReadFile | Self::ListDir | Self::Grep | Self::Glob |
-            Self::Lsp | Self::Search | Self::WebFetch | Self::WebSearch |
-            Self::ImageAnalysis | Self::AskUser | Self::TodoRead
+        matches!(
+            self,
+            Self::ReadFile
+                | Self::ListDir
+                | Self::Grep
+                | Self::Glob
+                | Self::Lsp
+                | Self::Search
+                | Self::WebFetch
+                | Self::WebSearch
+                | Self::ImageAnalysis
+                | Self::AskUser
+                | Self::TodoRead
+                | Self::HostCapabilities
         )
     }
 
     /// Tools that can modify or destroy files/state.
     pub fn is_destructive(&self) -> bool {
-        matches!(self,
-            Self::WriteFile | Self::EditFile | Self::MoveFile | Self::CopyFile |
-            Self::Bash | Self::Git | Self::SubAgent
+        matches!(
+            self,
+            Self::WriteFile
+                | Self::EditFile
+                | Self::MoveFile
+                | Self::CopyFile
+                | Self::Bash
+                | Self::Git
+                | Self::SubAgent
+                | Self::McpCall // Depending on the MCP server, this might be destructive, err on side of caution
         )
     }
 
@@ -269,6 +313,9 @@ impl ToolType {
             Self::TodoDelete,
             Self::TodoComplete,
             Self::TodoReorder,
+            Self::TodoRead,
+            Self::HostCapabilities,
+            Self::McpCall,
         ]
     }
 
@@ -610,6 +657,37 @@ impl ToolType {
                 "required": []
             }),
 
+            Self::McpCall => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "server_name": {
+                        "type": "string",
+                        "description": "Name of the MCP server to route to"
+                    },
+                    "tool_name": {
+                        "type": "string",
+                        "description": "Name of the tool on the MCP server to call"
+                    },
+                    "arguments": {
+                        "type": "object",
+                        "description": "JSON arguments matching the tool schema"
+                    }
+                },
+                "required": ["server_name", "tool_name"]
+            }),
+
+            Self::HostCapabilities => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "topic": {
+                        "type": "string",
+                        "description": "Optional section to inspect: all, workspace, attachments, artifacts, memory, multimodal, backend, policy",
+                        "default": "all"
+                    }
+                },
+                "required": []
+            }),
+
             Self::ListDir => serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -645,7 +723,9 @@ impl ToolType {
             Self::ReadFile => "path: str, offset?: int, limit?: int",
             Self::WriteFile => "path: str, content: str",
             Self::EditFile => "path: str, old_string: str, new_string: str, replace_all?: bool",
-            Self::Grep | Self::Search => "pattern: str, path?: str, glob?: str, case_sensitive?: bool",
+            Self::Grep | Self::Search => {
+                "pattern: str, path?: str, glob?: str, case_sensitive?: bool"
+            }
             Self::Glob => "pattern: str, path?: str",
             Self::Bash => "command: str, timeout_ms?: int, description?: str",
             Self::Git => "subcommand: str, args?: [str]",
@@ -661,6 +741,8 @@ impl ToolType {
             Self::TodoComplete => "item_ids: [int]",
             Self::TodoReorder => "order: [int]",
             Self::TodoRead => "(no params)",
+            Self::McpCall => "server_name: str, tool_name: str, arguments?: object",
+            Self::HostCapabilities => "topic?: str",
             Self::ListDir => "path?: str",
             Self::MoveFile => "from: str, to: str",
             Self::CopyFile => "from: str, to: str",
@@ -687,67 +769,135 @@ impl Default for BashConfig {
             // Auto-approved: read-only, safe commands
             allowed_commands: vec![
                 // File inspection
-                "ls".into(), "dir".into(), "cat".into(), "type".into(),
-                "echo".into(), "pwd".into(), "cd".into(),
-                "which".into(), "where".into(), "file".into(),
-                "wc".into(), "head".into(), "tail".into(),
-                "stat".into(), "du".into(), "df".into(),
+                "ls".into(),
+                "dir".into(),
+                "cat".into(),
+                "type".into(),
+                "echo".into(),
+                "pwd".into(),
+                "cd".into(),
+                "which".into(),
+                "where".into(),
+                "file".into(),
+                "wc".into(),
+                "head".into(),
+                "tail".into(),
+                "stat".into(),
+                "du".into(),
+                "df".into(),
                 // Search
-                "grep".into(), "rg".into(), "find".into(), "fd".into(),
+                "grep".into(),
+                "rg".into(),
+                "find".into(),
+                "fd".into(),
                 // Git read-only
-                "git status".into(), "git log".into(), "git diff".into(),
-                "git show".into(), "git branch".into(), "git remote".into(),
+                "git status".into(),
+                "git log".into(),
+                "git diff".into(),
+                "git show".into(),
+                "git branch".into(),
+                "git remote".into(),
                 "git stash list".into(),
                 // Build/check (non-destructive)
-                "cargo check".into(), "cargo test".into(), "cargo clippy".into(),
+                "cargo check".into(),
+                "cargo test".into(),
+                "cargo clippy".into(),
                 "cargo fmt -- --check".into(),
-                "npm test".into(), "npm run lint".into(),
-                "python -m pytest".into(), "go test".into(),
+                "bun test".into(),
+                "bun run lint".into(),
+                "bun x tsc --noEmit".into(),
+                "npm test".into(),
+                "npm run lint".into(),
+                "python -m pytest".into(),
+                "go test".into(),
                 // Info
-                "node --version".into(), "rustc --version".into(),
-                "python --version".into(), "go version".into(),
+                "node --version".into(),
+                "rustc --version".into(),
+                "python --version".into(),
+                "go version".into(),
             ],
 
             // Require user approval: modifying but common
             requires_approval: vec![
                 // File operations
-                "rm".into(), "del".into(), "mv".into(), "move".into(),
-                "cp".into(), "copy".into(), "mkdir".into(), "touch".into(),
-                "chmod".into(), "chown".into(), "rename".into(),
+                "rm".into(),
+                "del".into(),
+                "mv".into(),
+                "move".into(),
+                "cp".into(),
+                "copy".into(),
+                "mkdir".into(),
+                "touch".into(),
+                "chmod".into(),
+                "chown".into(),
+                "rename".into(),
                 // Git write operations
-                "git commit".into(), "git push".into(), "git pull".into(),
-                "git merge".into(), "git rebase".into(), "git reset".into(),
-                "git checkout".into(), "git stash".into(), "git tag".into(),
+                "git commit".into(),
+                "git push".into(),
+                "git pull".into(),
+                "git merge".into(),
+                "git rebase".into(),
+                "git reset".into(),
+                "git checkout".into(),
+                "git stash".into(),
+                "git tag".into(),
                 "git cherry-pick".into(),
                 // Build/run
-                "cargo build".into(), "cargo run".into(), "cargo install".into(),
-                "cargo add".into(), "cargo remove".into(),
-                "npm install".into(), "npm uninstall".into(), "npm run build".into(),
-                "pip install".into(), "pip uninstall".into(),
+                "cargo build".into(),
+                "cargo run".into(),
+                "cargo install".into(),
+                "cargo add".into(),
+                "cargo remove".into(),
+                "bun install".into(),
+                "bun remove".into(),
+                "bun run build".into(),
+                "npm install".into(),
+                "npm uninstall".into(),
+                "npm run build".into(),
+                "pip install".into(),
+                "pip uninstall".into(),
                 // Network
-                "curl".into(), "wget".into(), "ssh".into(), "scp".into(),
+                "curl".into(),
+                "wget".into(),
+                "ssh".into(),
+                "scp".into(),
                 // Docker
-                "docker".into(), "docker-compose".into(),
+                "docker".into(),
+                "docker-compose".into(),
             ],
 
             // NEVER allowed: destructive system commands
             forbidden_commands: vec![
                 // Privilege escalation
-                "sudo".into(), "su".into(), "runas".into(),
+                "sudo".into(),
+                "su".into(),
+                "runas".into(),
                 // Disk destruction
-                "dd".into(), "mkfs".into(), "fdisk".into(),
-                "format".into(), "diskpart".into(),
+                "dd".into(),
+                "mkfs".into(),
+                "fdisk".into(),
+                "format".into(),
+                "diskpart".into(),
                 // System control
-                "reboot".into(), "shutdown".into(), "halt".into(),
-                "systemctl".into(), "service".into(),
+                "reboot".into(),
+                "shutdown".into(),
+                "halt".into(),
+                "systemctl".into(),
+                "service".into(),
                 // Process killing (use with caution)
-                "kill -9".into(), "killall".into(), "taskkill /f".into(),
+                "kill -9".into(),
+                "killall".into(),
+                "taskkill /f".into(),
                 // Dangerous git
-                "git push --force main".into(), "git push --force master".into(),
-                "git push -f main".into(), "git push -f master".into(),
+                "git push --force main".into(),
+                "git push --force master".into(),
+                "git push -f main".into(),
+                "git push -f master".into(),
                 // Fork bombs / recursive destruction
                 ":(){ :|:& };:".into(),
-                "rm -rf /".into(), "rm -rf ~".into(), "rm -rf /*".into(),
+                "rm -rf /".into(),
+                "rm -rf ~".into(),
+                "rm -rf /*".into(),
                 "del /s /q C:\\".into(),
             ],
 
@@ -807,7 +957,6 @@ pub struct SecurityRules {
     // -------------------------------------------------------------------------
     // Network access rules (WebFetch / WebSearch)
     // -------------------------------------------------------------------------
-
     /// Domains that are always auto-approved for WebFetch (read-only GET).
     /// Applied in both local and remote modes.
     /// Subdomains are included: "docs.rs" matches "docs.rs/tokio/latest".
@@ -838,9 +987,9 @@ impl SecurityRules {
         let Some(domain) = Self::domain_of(url) else {
             return false;
         };
-        self.web_allowed_domains.iter().any(|allowed| {
-            domain == allowed.as_str() || domain.ends_with(&format!(".{}", allowed))
-        })
+        self.web_allowed_domains
+            .iter()
+            .any(|allowed| domain == allowed.as_str() || domain.ends_with(&format!(".{}", allowed)))
     }
 
     /// Evaluate network permission for a WebFetch/WebSearch call.
@@ -882,20 +1031,33 @@ impl Default for SecurityRules {
         Self {
             blocked_paths: vec![
                 // Unix system paths
-                "/boot".into(), "/sys".into(), "/proc".into(),
-                "/dev".into(), "/etc/passwd".into(), "/etc/shadow".into(),
+                "/boot".into(),
+                "/sys".into(),
+                "/proc".into(),
+                "/dev".into(),
+                "/etc/passwd".into(),
+                "/etc/shadow".into(),
                 // Windows system paths
-                "C:\\Windows".into(), "C:\\Program Files".into(),
+                "C:\\Windows".into(),
+                "C:\\Program Files".into(),
                 "C:\\Program Files (x86)".into(),
                 // Server own paths (model files, config, data)
-                "/server".into(), "/models".into(),
+                "/server".into(),
+                "/models".into(),
                 // Version control internals
-                ".git/objects".into(), ".git/refs".into(), ".git/HEAD".into(),
-                ".git/config".into(), ".git/hooks".into(),
+                ".git/objects".into(),
+                ".git/refs".into(),
+                ".git/HEAD".into(),
+                ".git/config".into(),
+                ".git/hooks".into(),
                 // Secrets / credentials
-                ".env".into(), ".env.local".into(), ".env.production".into(),
-                "credentials.json".into(), "secrets.yaml".into(),
-                "id_rsa".into(), "id_ed25519".into(),
+                ".env".into(),
+                ".env.local".into(),
+                ".env.production".into(),
+                "credentials.json".into(),
+                "secrets.yaml".into(),
+                "id_rsa".into(),
+                "id_ed25519".into(),
                 ".ssh/".into(),
                 // Shadow snapshot repo (agent must not tamper with its own history)
                 ".codex/snapshots/".into(),
@@ -903,10 +1065,19 @@ impl Default for SecurityRules {
                 ".codex/worktrees/".into(),
             ],
             blocked_commands: vec![
-                "sudo".into(), "su".into(), "runas".into(),
-                "dd".into(), "mkfs".into(), "fdisk".into(), "format".into(),
-                "reboot".into(), "shutdown".into(), "halt".into(),
-                "rm -rf /".into(), "rm -rf /*".into(), "rm -rf ~".into(),
+                "sudo".into(),
+                "su".into(),
+                "runas".into(),
+                "dd".into(),
+                "mkfs".into(),
+                "fdisk".into(),
+                "format".into(),
+                "reboot".into(),
+                "shutdown".into(),
+                "halt".into(),
+                "rm -rf /".into(),
+                "rm -rf /*".into(),
+                "rm -rf ~".into(),
                 "del /s /q C:\\".into(),
                 ":(){ :|:& };:".into(),
             ],
@@ -951,13 +1122,17 @@ impl SecurityRules {
     /// Check if a bash command is blocked by security rules
     pub fn is_command_blocked(&self, command: &str) -> bool {
         let cmd = command.trim();
-        self.blocked_commands.iter().any(|blocked| cmd.starts_with(blocked))
+        self.blocked_commands
+            .iter()
+            .any(|blocked| cmd.starts_with(blocked))
     }
 
     /// Check if a git operation is blocked
     pub fn is_git_op_blocked(&self, subcommand: &str, args: &[String]) -> bool {
         let full = format!("{} {}", subcommand, args.join(" "));
-        self.blocked_git_ops.iter().any(|blocked| full.contains(blocked))
+        self.blocked_git_ops
+            .iter()
+            .any(|blocked| full.contains(blocked))
     }
 }
 
@@ -995,17 +1170,30 @@ impl AppToolConfig {
         Self {
             app_id: "tui".into(),
             enabled_tools: vec![
-                ToolType::ReadFile, ToolType::WriteFile, ToolType::EditFile,
-                ToolType::Grep, ToolType::Glob,
-                ToolType::Bash, ToolType::Git,
-                ToolType::WebFetch, ToolType::WebSearch,
-                ToolType::SubAgent, ToolType::Lsp,
-                ToolType::TodoCreate, ToolType::TodoEdit, ToolType::TodoDelete,
-                ToolType::TodoComplete, ToolType::TodoReorder, ToolType::TodoRead,
+                ToolType::ReadFile,
+                ToolType::WriteFile,
+                ToolType::EditFile,
+                ToolType::Grep,
+                ToolType::Glob,
+                ToolType::Bash,
+                ToolType::Git,
+                ToolType::WebFetch,
+                ToolType::WebSearch,
+                ToolType::SubAgent,
+                ToolType::Lsp,
+                ToolType::TodoCreate,
+                ToolType::TodoEdit,
+                ToolType::TodoDelete,
+                ToolType::TodoComplete,
+                ToolType::TodoReorder,
+                ToolType::TodoRead,
             ],
             auto_approve: vec![
-                ToolType::ReadFile, ToolType::Grep, ToolType::Glob,
-                ToolType::Lsp, ToolType::TodoRead,
+                ToolType::ReadFile,
+                ToolType::Grep,
+                ToolType::Glob,
+                ToolType::Lsp,
+                ToolType::TodoRead,
             ],
             settings: AppSettings {
                 edits_block_until_reviewed: true,
@@ -1023,18 +1211,31 @@ impl AppToolConfig {
         Self {
             app_id: "editor".into(),
             enabled_tools: vec![
-                ToolType::ReadFile, ToolType::WriteFile, ToolType::EditFile,
-                ToolType::Grep, ToolType::Glob,
-                ToolType::Bash, ToolType::Git,
-                ToolType::WebFetch, ToolType::WebSearch,
-                ToolType::SubAgent, ToolType::Lsp,
-                ToolType::TodoCreate, ToolType::TodoEdit, ToolType::TodoDelete,
-                ToolType::TodoComplete, ToolType::TodoReorder, ToolType::TodoRead,
+                ToolType::ReadFile,
+                ToolType::WriteFile,
+                ToolType::EditFile,
+                ToolType::Grep,
+                ToolType::Glob,
+                ToolType::Bash,
+                ToolType::Git,
+                ToolType::WebFetch,
+                ToolType::WebSearch,
+                ToolType::SubAgent,
+                ToolType::Lsp,
+                ToolType::TodoCreate,
+                ToolType::TodoEdit,
+                ToolType::TodoDelete,
+                ToolType::TodoComplete,
+                ToolType::TodoReorder,
+                ToolType::TodoRead,
                 // Editor-specific tools would go here (EditorControl, etc.)
             ],
             auto_approve: vec![
-                ToolType::ReadFile, ToolType::Grep, ToolType::Glob,
-                ToolType::Lsp, ToolType::EditFile, // Editor auto-applies edits
+                ToolType::ReadFile,
+                ToolType::Grep,
+                ToolType::Glob,
+                ToolType::Lsp,
+                ToolType::EditFile, // Editor auto-applies edits
                 ToolType::TodoRead,
             ],
             settings: AppSettings {
@@ -1053,17 +1254,27 @@ impl AppToolConfig {
         Self {
             app_id: "web_ui".into(),
             enabled_tools: vec![
-                ToolType::ReadFile, ToolType::Grep, ToolType::Glob,
-                ToolType::WebFetch, ToolType::WebSearch,
+                ToolType::ReadFile,
+                ToolType::Grep,
+                ToolType::Glob,
+                ToolType::WebFetch,
+                ToolType::WebSearch,
                 ToolType::ImageAnalysis,
                 ToolType::Lsp,
-                ToolType::TodoCreate, ToolType::TodoEdit, ToolType::TodoDelete,
-                ToolType::TodoComplete, ToolType::TodoReorder, ToolType::TodoRead,
+                ToolType::TodoCreate,
+                ToolType::TodoEdit,
+                ToolType::TodoDelete,
+                ToolType::TodoComplete,
+                ToolType::TodoReorder,
+                ToolType::TodoRead,
                 // NO: WriteFile, EditFile, Bash, Git (security)
             ],
             auto_approve: vec![
-                ToolType::ReadFile, ToolType::Grep, ToolType::Glob,
-                ToolType::Lsp, ToolType::TodoRead,
+                ToolType::ReadFile,
+                ToolType::Grep,
+                ToolType::Glob,
+                ToolType::Lsp,
+                ToolType::TodoRead,
             ],
             settings: AppSettings {
                 edits_block_until_reviewed: false,
@@ -1086,18 +1297,31 @@ impl AppToolConfig {
         Self {
             app_id: "codex_remote".into(),
             enabled_tools: vec![
-                ToolType::ReadFile, ToolType::WriteFile, ToolType::EditFile,
-                ToolType::Grep, ToolType::Glob,
-                ToolType::Bash, ToolType::Git,
-                ToolType::WebFetch, ToolType::WebSearch,
-                ToolType::SubAgent, ToolType::Lsp,
-                ToolType::TodoCreate, ToolType::TodoEdit, ToolType::TodoDelete,
-                ToolType::TodoComplete, ToolType::TodoReorder, ToolType::TodoRead,
+                ToolType::ReadFile,
+                ToolType::WriteFile,
+                ToolType::EditFile,
+                ToolType::Grep,
+                ToolType::Glob,
+                ToolType::Bash,
+                ToolType::Git,
+                ToolType::WebFetch,
+                ToolType::WebSearch,
+                ToolType::SubAgent,
+                ToolType::Lsp,
+                ToolType::TodoCreate,
+                ToolType::TodoEdit,
+                ToolType::TodoDelete,
+                ToolType::TodoComplete,
+                ToolType::TodoReorder,
+                ToolType::TodoRead,
                 // NO: AskUser (nobody to ask), ImageAnalysis (no vision in remote)
             ],
             auto_approve: vec![
-                ToolType::ReadFile, ToolType::Grep, ToolType::Glob,
-                ToolType::Lsp, ToolType::TodoRead,
+                ToolType::ReadFile,
+                ToolType::Grep,
+                ToolType::Glob,
+                ToolType::Lsp,
+                ToolType::TodoRead,
                 // WebFetch/WebSearch: auto-approve handled by SecurityRules domain check
                 // Write/Edit/Bash/Git: always require approval (or go through plan flow)
             ],
@@ -1165,7 +1389,11 @@ pub enum PermissionResult {
 
 impl PermissionEvaluator {
     pub fn new(security: SecurityRules, app: AppToolConfig, project: ProjectToolConfig) -> Self {
-        Self { security, app, project }
+        Self {
+            security,
+            app,
+            project,
+        }
     }
 
     /// Evaluate whether a tool can execute with the given arguments.
@@ -1176,9 +1404,7 @@ impl PermissionEvaluator {
         // Check path-based security
         if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
             if self.security.is_path_blocked(path) {
-                return PermissionResult::Blocked(
-                    format!("Security: path '{}' is blocked", path)
-                );
+                return PermissionResult::Blocked(format!("Security: path '{}' is blocked", path));
             }
         }
 
@@ -1186,9 +1412,10 @@ impl PermissionEvaluator {
         if *tool == ToolType::Bash {
             if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
                 if self.security.is_command_blocked(cmd) {
-                    return PermissionResult::Blocked(
-                        format!("Security: command '{}' is blocked", cmd)
-                    );
+                    return PermissionResult::Blocked(format!(
+                        "Security: command '{}' is blocked",
+                        cmd
+                    ));
                 }
             }
         }
@@ -1196,14 +1423,20 @@ impl PermissionEvaluator {
         // Check git operation security
         if *tool == ToolType::Git {
             if let Some(subcmd) = args.get("subcommand").and_then(|v| v.as_str()) {
-                let git_args: Vec<String> = args.get("args")
+                let git_args: Vec<String> = args
+                    .get("args")
                     .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 if self.security.is_git_op_blocked(subcmd, &git_args) {
-                    return PermissionResult::Blocked(
-                        format!("Security: git {} is blocked", subcmd)
-                    );
+                    return PermissionResult::Blocked(format!(
+                        "Security: git {} is blocked",
+                        subcmd
+                    ));
                 }
             }
         }
@@ -1211,10 +1444,10 @@ impl PermissionEvaluator {
         // Check write size
         if let Some(content) = args.get("content").and_then(|v| v.as_str()) {
             if content.len() as u64 > self.security.max_write_size_bytes {
-                return PermissionResult::Blocked(
-                    format!("Security: content exceeds max write size ({}MB)",
-                        self.security.max_write_size_bytes / 1024 / 1024)
-                );
+                return PermissionResult::Blocked(format!(
+                    "Security: content exceeds max write size ({}MB)",
+                    self.security.max_write_size_bytes / 1024 / 1024
+                ));
             }
         }
 
@@ -1223,9 +1456,11 @@ impl PermissionEvaluator {
         if let Some(result) = self.security.evaluate_network(tool, args) {
             // Still check that the app has the tool enabled before auto-approving
             if !self.app.is_tool_enabled(tool) {
-                return PermissionResult::Blocked(
-                    format!("App '{}': tool '{}' not enabled", self.app.app_id, tool.name())
-                );
+                return PermissionResult::Blocked(format!(
+                    "App '{}': tool '{}' not enabled",
+                    self.app.app_id,
+                    tool.name()
+                ));
             }
             return result;
         }
@@ -1233,25 +1468,32 @@ impl PermissionEvaluator {
         // === Level 2: Application (per-client) ===
 
         if !self.app.is_tool_enabled(tool) {
-            return PermissionResult::Blocked(
-                format!("App '{}': tool '{}' not enabled", self.app.app_id, tool.name())
-            );
+            return PermissionResult::Blocked(format!(
+                "App '{}': tool '{}' not enabled",
+                self.app.app_id,
+                tool.name()
+            ));
         }
 
         // === Level 3: Project (per-workspace) ===
 
         if self.project.disabled_tools.contains(tool) {
-            return PermissionResult::Blocked(
-                format!("Project '{}': tool '{}' disabled", self.project.project_id, tool.name())
-            );
+            return PermissionResult::Blocked(format!(
+                "Project '{}': tool '{}' disabled",
+                self.project.project_id,
+                tool.name()
+            ));
         }
 
         // Check project-specific blocked paths
         if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
-            if self.project.blocked_paths.iter().any(|bp| path.contains(bp)) {
-                return PermissionResult::Blocked(
-                    format!("Project: path '{}' blocked", path)
-                );
+            if self
+                .project
+                .blocked_paths
+                .iter()
+                .any(|bp| path.contains(bp))
+            {
+                return PermissionResult::Blocked(format!("Project: path '{}' blocked", path));
             }
         }
 
@@ -1311,7 +1553,8 @@ impl ToolPermissions {
             if let Some(command) = args.get("command").and_then(|v| v.as_str()) {
                 let base_cmd = command.split_whitespace().next().unwrap_or("");
                 if self.bash_rules.auto_execute.contains(&base_cmd.to_string())
-                   || self.bash_rules.auto_execute.contains(&command.to_string()) {
+                    || self.bash_rules.auto_execute.contains(&command.to_string())
+                {
                     return false;
                 }
                 return true;

@@ -93,10 +93,7 @@ pub struct OutputContract {
 impl Default for OutputContract {
     fn default() -> Self {
         Self {
-            required_tags: vec![
-                "DIFF".into(),
-                "SUMMARY".into(),
-            ],
+            required_tags: vec!["DIFF".into(), "SUMMARY".into()],
             format_instructions: concat!(
                 "Responde EXCLUSIVAMENTE dentro de un tag <SUBAGENT_PAYLOAD>.\n",
                 "Dentro, incluye:\n",
@@ -107,7 +104,8 @@ impl Default for OutputContract {
                 "  <ERRORS>Errores pendientes si STATUS != SUCCESS</ERRORS>\n",
                 "NO saludes, NO des explicaciones fuera de estos tags.\n",
                 "NO repitas el código completo, solo los cambios."
-            ).into(),
+            )
+            .into(),
         }
     }
 }
@@ -162,10 +160,7 @@ impl SubAgentTask {
         let mut prompt = String::with_capacity(4096);
 
         // === Role ===
-        prompt.push_str(&format!(
-            "ROLE: Eres un {}.\n\n",
-            self.mission.role
-        ));
+        prompt.push_str(&format!("ROLE: Eres un {}.\n\n", self.mission.role));
 
         // === Task ===
         prompt.push_str(&format!(
@@ -174,19 +169,13 @@ impl SubAgentTask {
         ));
 
         // === Goal ===
-        prompt.push_str(&format!(
-            "GOAL: {}\n\n",
-            self.mission.goal
-        ));
+        prompt.push_str(&format!("GOAL: {}\n\n", self.mission.goal));
 
         // === Context: Input Files ===
         if !self.context.input_files.is_empty() {
             prompt.push_str("CONTEXT (archivos que puedes leer y modificar):\n");
             for file in &self.context.input_files {
-                prompt.push_str(&format!(
-                    "\n--- {} ---\n{}\n",
-                    file.path, file.content
-                ));
+                prompt.push_str(&format!("\n--- {} ---\n{}\n", file.path, file.content));
             }
             prompt.push('\n');
         }
@@ -267,7 +256,10 @@ impl SubAgentTask {
                 role: role.into(),
                 action: instruction.into(),
                 target: file_path.into(),
-                goal: format!("Editar {} cumpliendo la instrucción. Código debe compilar.", file_path),
+                goal: format!(
+                    "Editar {} cumpliendo la instrucción. Código debe compilar.",
+                    file_path
+                ),
             },
             context: SubAgentContext {
                 input_files: vec![ContextFile {
@@ -312,7 +304,8 @@ impl SubAgentTask {
                     "  <STATUS>SUCCESS | FAILED</STATUS>\n",
                     "  <SUMMARY>Resumen 1 línea</SUMMARY>\n",
                     "  <ERRORS>Errores con archivo:línea (vacío si SUCCESS)</ERRORS>\n",
-                ).into(),
+                )
+                .into(),
             },
             max_iterations: 1, // Build verify doesn't iterate
         }
@@ -357,7 +350,8 @@ impl SubAgentTask {
                     "  <SUMMARY>Resumen ultra-denso de la conversación</SUMMARY>\n",
                     "  <PENDING>Tareas pendientes identificadas</PENDING>\n",
                     "  <FILES>Archivos mencionados/modificados</FILES>\n",
-                ).into(),
+                )
+                .into(),
             },
             max_iterations: 1,
         }
@@ -450,7 +444,10 @@ pub struct SubAgentAttempt {
 
 impl SubAgentTracker {
     pub fn record(&mut self, task_summary: String, result: SubAgentResult) {
-        self.attempts.push(SubAgentAttempt { task_summary, result });
+        self.attempts.push(SubAgentAttempt {
+            task_summary,
+            result,
+        });
     }
 
     /// Check if we should escalate (try direct edit instead of sub-agent).
@@ -464,7 +461,10 @@ impl SubAgentTracker {
         }
 
         // Count consecutive failures
-        let recent_failures = self.attempts.iter().rev()
+        let recent_failures = self
+            .attempts
+            .iter()
+            .rev()
             .take_while(|a| a.result.status == SubAgentStatus::Failed)
             .count();
 
@@ -474,7 +474,10 @@ impl SubAgentTracker {
 
         // Check for same error repeating
         if self.attempts.len() >= 3 {
-            let last_3: Vec<&str> = self.attempts.iter().rev()
+            let last_3: Vec<&str> = self
+                .attempts
+                .iter()
+                .rev()
                 .take(3)
                 .filter_map(|a| a.result.reports.first().map(|r| r.message.as_str()))
                 .collect();
@@ -571,10 +574,7 @@ impl PlanSubAgent {
         if !self.context.input_files.is_empty() {
             prompt.push_str("FILES TO ANALYZE:\n");
             for file in &self.context.input_files {
-                prompt.push_str(&format!(
-                    "\n--- {} ---\n{}\n",
-                    file.path, file.content
-                ));
+                prompt.push_str(&format!("\n--- {} ---\n{}\n", file.path, file.content));
             }
             prompt.push('\n');
         }

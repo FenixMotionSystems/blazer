@@ -1,6 +1,11 @@
 <script lang="ts">
-  import { app }  from '$lib/stores/app.svelte';
-  import { conn } from '$lib/stores/connection.svelte';
+  import { copyFor } from '$lib/i18n';
+  import { APP_HOST } from '$lib/runtime';
+  import { app, loadChatSession, startNewChat, toggleLocale, removeChatSession }  from '$lib/stores/app.svelte';
+  import { conn, isServerMode as isServerConnectionMode } from '$lib/stores/connection.svelte';
+  import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte';
+
+  let searchInput = $state<HTMLInputElement | null>(null);
 
   const statusDot: Record<string, string> = {
     running: 'dot-accent',
@@ -9,9 +14,10 @@
   };
 
   // Coder available unless server explicitly reports it can't (only when connected)
+  const copy = $derived(copyFor(app.locale));
+
   const coderAvailable = $derived(
-    conn.config.mode !== 'direct' &&
-    conn.config.mode !== 'offline' &&
+    isServerConnectionMode(conn.config) &&
     (conn.status !== 'connected' || conn.caps.coder)
   );
 
@@ -22,21 +28,106 @@
 
   // Connection status label for footer
   const connLabel = $derived(() => {
-    if (conn.config.mode === 'offline') return 'Offline';
-    if (conn.config.mode === 'direct')  return conn.config.providerKind ?? 'Direct API';
+    if (!isServerConnectionMode(conn.config))  return conn.config.providerKind?.trim() || 'Direct API';
     if (conn.status === 'connected')    return conn.caps.agentModel !== '—' ? conn.caps.agentModel : 'Connected';
     if (conn.status === 'error')        return 'Connection error';
     if (conn.status === 'connecting')   return 'Connecting…';
     return conn.config.serverUrl.replace('http://', '').replace('https://', '');
   });
+
+  const filteredChatSessions = $derived.by(() => {
+    const query = app.chatSearchQuery.trim();
+    if (!query) return app.chatSessions;
+
+    const regex = parseSessionRegex(query);
+    return app.chatSessions.filter((session) => {
+      const haystack = `${session.title}\n${session.preview ?? ''}`.toLowerCase();
+      return regex ? regex.test(haystack) : haystack.includes(query.toLowerCase());
+    });
+  });
+
+  $effect(() => {
+    void app.chatSearchFocusNonce;
+    if (app.mode !== 'chat') return;
+    searchInput?.focus();
+    searchInput?.select();
+  });
+
+  function parseSessionRegex(query: string): RegExp | null {
+    if (!query.startsWith('/')) return null;
+    const lastSlash = query.lastIndexOf('/');
+    if (lastSlash <= 0) return null;
+
+    try {
+      const pattern = query.slice(1, lastSlash);
+      const flags = query.slice(lastSlash + 1) || 'i';
+      return new RegExp(pattern, flags);
+    } catch {
+      return null;
+    }
+  }
+
+  function openSession(id: string) {
+    if (APP_HOST === 'web' && isServerConnectionMode(conn.config)) {
+      requestLoadSession(id);
+      return;
+    }
+    loadChatSession(id);
+  }
+
+  function newChat() {
+    startNewChat();
+  }
+
+  function deleteSession(id: string, e: Event) {
+    e.stopPropagation();
+    if (confirm(app.locale === 'en' ? 'Delete this chat forever?' : '¿Borrar este chat para siempre?')) {
+      if (APP_HOST === 'web' && isServerConnectionMode(conn.config)) {
+        requestDeleteSession(id);
+      }
+      removeChatSession(id); // optimistic update
+    }
+  }
+
+  let isResizing = $state(false);
+  let startX = $state(0);
+  let startW = $state(0);
+
+  function onMouseDown(e: MouseEvent) {
+    isResizing = true;
+    startX = e.clientX;
+    startW = app.sidebarWidth;
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+    document.body.style.userSelect = 'none';
+  }
+
+  function onMouseMove(e: MouseEvent) {
+    if (!isResizing) return;
+    const diff = e.clientX - startX;
+    app.sidebarWidth = Math.max(160, Math.min(600, startW + diff));
+  }
+
+  function onMouseUp() {
+    isResizing = false;
+    window.removeEventListener('mousemove', onMouseMove);
+    window.removeEventListener('mouseup', onMouseUp);
+    document.body.style.userSelect = '';
+  }
 </script>
 
-<aside class="sidebar">
+{#if app.sidebarOpen}
+<aside class="sidebar" style="--sidebar-w: {app.sidebarWidth}px">
   <!-- Brand -->
   <div class="sidebar-top">
     <div class="brand">
       <div class="brand-icon">B</div>
       <div class="brand-name">blazer<em>coder</em></div>
+      <button class="gear-btn sidebar-close" aria-label="Close Sidebar" title="Close Sidebar" onclick={() => app.sidebarOpen = false}>
+        <svg viewBox="0 0 16 16" fill="currentColor">
+          <path fill-rule="evenodd" d="M2 3.5a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5z"/>
+        </svg>
+      </button>
     </div>
 
     <!-- Mode switcher -->
@@ -49,7 +140,7 @@
         <svg viewBox="0 0 16 16" fill="currentColor">
           <path d="M2.678 11.894a1 1 0 0 1 .287.801 10.97 10.97 0 0 1-.398 2c1.395-.323 2.247-.697 2.634-.893a1 1 0 0 1 .71-.074A8.06 8.06 0 0 0 8 14c3.996 0 7-2.807 7-6 0-3.192-3.004-6-7-6S1 4.808 1 8c0 1.468.617 2.83 1.678 3.894z"/>
         </svg>
-        Chat
+        {copy.chat}
       </button>
       <button
         class="mode-tab"
@@ -62,7 +153,7 @@
         <svg viewBox="0 0 16 16" fill="currentColor">
           <path d="M5.854 4.854a.5.5 0 1 0-.708-.708l-3.5 3.5a.5.5 0 0 0 0 .708l3.5 3.5a.5.5 0 0 0 .708-.708L2.707 8l3.147-3.146zm4.292 0a.5.5 0 0 1 .708-.708l3.5 3.5a.5.5 0 0 1 0 .708l-3.5 3.5a.5.5 0 0 1-.708-.708L13.293 8l-3.147-3.146z"/>
         </svg>
-        Coder
+        {copy.coder}
         {#if !coderAvailable}
           <svg class="lock-icon" viewBox="0 0 16 16" fill="currentColor">
             <path d="M8 1a2 2 0 0 1 2 2v4H6V3a2 2 0 0 1 2-2m3 6V3a3 3 0 0 0-6 0v4a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2"/>
@@ -75,38 +166,51 @@
   <!-- Chat sessions -->
   {#if app.mode === 'chat'}
     <div class="sessions-panel">
-      <div class="panel-actions">
-        <div class="search-bar">
-          <svg viewBox="0 0 16 16" fill="currentColor">
-            <path d="M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001q.044.06.098.115l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85a1 1 0 0 0-.115-.099zM12 6.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0"/>
-          </svg>
-          <input type="text" placeholder="Search chats…" />
-        </div>
-        <button class="new-btn" onclick={() => {
-          app.messages = [];
-          app.activeChatId = null;
-          app.isGenerating = false;
-        }}>
+        <div class="panel-actions">
+          <div class="search-bar">
+            <svg viewBox="0 0 16 16" fill="currentColor">
+              <path d="M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001q.044.06.098.115l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85a1 1 0 0 0-.115-.099zM12 6.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0"/>
+            </svg>
+          <input
+            bind:this={searchInput}
+            bind:value={app.chatSearchQuery}
+            type="text"
+            placeholder={copy.searchChats}
+            title={copy.sessionSearchHint}
+          />
+          </div>
+        <button class="new-btn" onclick={newChat}>
           <svg viewBox="0 0 16 16" fill="currentColor">
             <path d="M8 4a.5.5 0 0 1 .5.5v3h3a.5.5 0 0 1 0 1h-3v3a.5.5 0 0 1-1 0v-3h-3a.5.5 0 0 1 0-1h3v-3A.5.5 0 0 1 8 4z"/>
           </svg>
-          New chat
+          {copy.newChat}
         </button>
       </div>
 
       <div class="sessions-list">
-        {#if app.chatSessions.length > 0}
-          <div class="list-label">Recent</div>
-          {#each app.chatSessions as sess (sess.id)}
-            <button
+        {#if filteredChatSessions.length > 0}
+          <div class="list-label">{copy.recent}</div>
+          {#each filteredChatSessions as sess (sess.id)}
+            <!-- svelte-ignore a11y_click_events_have_key_events -->
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div
               class="sess-item"
               class:active={app.activeChatId === sess.id}
-              onclick={() => app.activeChatId = sess.id}
+              onclick={() => openSession(sess.id)}
             >
               <span class="sess-dot dot-dim"></span>
               <span class="sess-title">{sess.title}</span>
               <span class="sess-time">{sess.lastAt}</span>
-            </button>
+              {#if sess.preview}
+                <span class="sess-preview">{sess.preview}</span>
+              {/if}
+              <button class="sess-del" onclick={(e) => deleteSession(sess.id, e)} title="Delete chat">
+                <svg viewBox="0 0 16 16" fill="currentColor">
+                  <path d="M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm2.5 0a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0V6z"/>
+                  <path fill-rule="evenodd" d="M14.5 3a1 1 0 0 1-1 1H13v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4h-.5a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1H6a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1h3.5a1 1 0 0 1 1 1v1zM4.118 4 4 4.059V13a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V4.059L11.882 4H4.118zM2.5 3V2h11v1h-11z"/>
+                </svg>
+              </button>
+            </div>
           {/each}
         {:else}
           <div class="empty-state">
@@ -115,7 +219,7 @@
                 <path d="M2.678 11.894a1 1 0 0 1 .287.801 10.97 10.97 0 0 1-.398 2c1.395-.323 2.247-.697 2.634-.893a1 1 0 0 1 .71-.074A8.06 8.06 0 0 0 8 14c3.996 0 7-2.807 7-6 0-3.192-3.004-6-7-6S1 4.808 1 8c0 1.468.617 2.83 1.678 3.894z"/>
               </svg>
             </div>
-            <span>No conversations yet</span>
+            <span>{app.chatSearchQuery.trim() ? copy.noSearchMatches : copy.noConversations}</span>
           </div>
         {/if}
       </div>
@@ -129,13 +233,13 @@
           <svg viewBox="0 0 16 16" fill="currentColor">
             <path d="M8 4a.5.5 0 0 1 .5.5v3h3a.5.5 0 0 1 0 1h-3v3a.5.5 0 0 1-1 0v-3h-3a.5.5 0 0 1 0-1h3v-3A.5.5 0 0 1 8 4z"/>
           </svg>
-          New job
+          {copy.newJob}
         </button>
       </div>
 
       <div class="sessions-list">
         {#if app.coderJobs.length > 0}
-          <div class="list-label">Jobs</div>
+          <div class="list-label">{copy.jobs}</div>
           {#each app.coderJobs as job (job.id)}
             <button
               class="coder-job"
@@ -158,7 +262,7 @@
                 <path d="M5.854 4.854a.5.5 0 1 0-.708-.708l-3.5 3.5a.5.5 0 0 0 0 .708l3.5 3.5a.5.5 0 0 0 .708-.708L2.707 8l3.147-3.146zm4.292 0a.5.5 0 0 1 .708-.708l3.5 3.5a.5.5 0 0 1 0 .708l-3.5 3.5a.5.5 0 0 1-.708-.708L13.293 8l-3.147-3.146z"/>
               </svg>
             </div>
-            <span>No agent jobs yet</span>
+            <span>{copy.noAgentJobs}</span>
           </div>
         {/if}
       </div>
@@ -169,14 +273,14 @@
   <div class="sidebar-footer">
     <div class="user-ava">{app.githubUser?.[0]?.toUpperCase() ?? 'U'}</div>
     <div class="user-info">
-      <div class="user-name">{app.githubUser ?? 'Local user'}</div>
+      <div class="user-name">{app.githubUser ?? copy.localUser}</div>
       <div class="user-sub">{connLabel()}</div>
     </div>
     <!-- Theme toggle (sun / moon) -->
     <button
       class="gear-btn"
       aria-label="Toggle theme"
-      title={app.theme === 'dark' ? 'Light mode' : 'Dark mode'}
+      title={copy.toggleTheme}
       onclick={() => app.theme = app.theme === 'dark' ? 'light' : 'dark'}
     >
       {#if app.theme === 'dark'}
@@ -190,9 +294,17 @@
       {/if}
     </button>
     <button
+      class="gear-btn locale-btn"
+      aria-label={copy.toggleLocale}
+      title={copy.toggleLocale}
+      onclick={toggleLocale}
+    >
+      {app.locale.toUpperCase()}
+    </button>
+    <button
       class="gear-btn"
       class:active={app.mode === 'settings'}
-      aria-label="Settings"
+      aria-label={copy.settings}
       onclick={openSettings}
     >
       <svg viewBox="0 0 16 16" fill="currentColor">
@@ -200,7 +312,10 @@
       </svg>
     </button>
   </div>
+  
+  <div class="resize-handle" onmousedown={onMouseDown} role="separator" aria-orientation="vertical" tabindex="-1"></div>
 </aside>
+{/if}
 
 <style>
 .sidebar {
@@ -211,11 +326,24 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  position: relative;
+}
+
+.resize-handle {
+  position: absolute;
+  top: 0; right: 0; bottom: 0;
+  width: 5px; cursor: col-resize;
+  background: transparent;
+  z-index: 10;
+}
+.resize-handle:hover {
+  background: rgba(124,106,247,0.2);
 }
 
 /* Brand */
 .sidebar-top { padding: 13px 12px 10px; flex-shrink: 0; }
 .brand { display: flex; align-items: center; gap: 8px; margin-bottom: 11px; padding: 0 2px; }
+.sidebar-close { margin-left: auto; width: 24px; height: 24px; display: flex; justify-content: center; align-items: center; }
 .brand-icon {
   width: 25px; height: 25px;
   background: linear-gradient(135deg, var(--accent), #c4b5fd);
@@ -296,23 +424,57 @@
 
 /* Chat session item */
 .sess-item {
-  display: flex; align-items: center; gap: 7px;
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas:
+    "dot title time"
+    ". preview preview";
+  align-items: center; gap: 5px 7px;
   padding: 6px 8px; border-radius: var(--r-sm);
   cursor: pointer; transition: background 0.1s;
-  width: 100%; background: transparent; border: none; text-align: left;
+  width: 100%; background: transparent; text-align: left;
 }
 .sess-item:hover { background: var(--surface-2); }
 .sess-item.active { background: var(--surface-2); }
 .sess-dot {
+  grid-area: dot;
   width: 5px; height: 5px; border-radius: 50%; flex-shrink: 0;
 }
 .dot-dim    { background: var(--text-3); }
 .dot-accent { background: var(--accent); box-shadow: 0 0 5px rgba(124,106,247,0.5); animation: pulse 1.8s infinite; }
 .dot-green  { background: var(--green); }
 .dot-red    { background: var(--red); }
-.sess-title { font-size: 12.5px; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text-2); }
+.sess-title {
+  grid-area: title;
+  font-size: 12.5px; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text-2);
+}
 .sess-item.active .sess-title { color: var(--text); }
-.sess-time { font-size: 10.5px; color: var(--text-3); flex-shrink: 0; }
+.sess-time { grid-area: time; font-size: 10.5px; color: var(--text-3); flex-shrink: 0; }
+.sess-preview {
+  grid-area: preview;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-3);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  padding-right: 18px; /* Room for trash icon */
+}
+
+/* Delete button */
+.sess-del {
+  position: absolute; right: 8px; bottom: 6px;
+  width: 20px; height: 20px;
+  background: transparent; border: none; color: var(--text-3);
+  border-radius: 4px; cursor: pointer; opacity: 0;
+  display: flex; align-items: center; justify-content: center;
+  transition: all 0.15s;
+}
+.sess-del svg { width: 11px; height: 11px; }
+.sess-item:hover .sess-del { opacity: 1; }
+.sess-del:hover { background: rgba(248,113,113,0.15); color: var(--red); }
+
 
 /* Coder job item */
 .coder-job {
@@ -355,6 +517,13 @@
 .gear-btn:hover { color: var(--text-2); }
 .gear-btn.active { color: var(--accent); }
 .gear-btn svg { width: 13px; height: 13px; }
+.locale-btn {
+  min-width: 30px;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
 
 /* Disabled coder tab */
 .mode-tab.disabled { opacity: .38; cursor: not-allowed; }

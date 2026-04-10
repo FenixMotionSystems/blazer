@@ -1,6 +1,6 @@
 use serde_json::Value;
-use walkdir::WalkDir;
 use std::process::Command;
+use walkdir::WalkDir;
 
 /// Search for text in files using ripgrep.
 ///
@@ -10,7 +10,8 @@ use std::process::Command;
 ///   file_pattern — glob filter passed to rg --glob (optional, e.g. "*.rs")
 ///   case_sensitive — bool, default false
 pub async fn search(args: &Value) -> anyhow::Result<String> {
-    let pattern = args.get("pattern")
+    let pattern = args
+        .get("pattern")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'pattern' argument"))?;
 
@@ -19,7 +20,8 @@ pub async fn search(args: &Value) -> anyhow::Result<String> {
 
     let file_pattern = args.get("file_pattern").and_then(|v| v.as_str());
 
-    let case_sensitive = args.get("case_sensitive")
+    let case_sensitive = args
+        .get("case_sensitive")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
@@ -57,7 +59,11 @@ async fn search_with_rg(
 
     if output.status.success() {
         let out = String::from_utf8_lossy(&output.stdout).to_string();
-        if out.is_empty() { Ok("No matches found".to_string()) } else { Ok(out) }
+        if out.is_empty() {
+            Ok("No matches found".to_string())
+        } else {
+            Ok(out)
+        }
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.trim().is_empty() {
@@ -70,13 +76,12 @@ async fn search_with_rg(
 
 /// Find files by glob pattern using walkdir
 pub async fn glob_files(args: &Value) -> anyhow::Result<String> {
-    let pattern = args.get("pattern")
+    let pattern = args
+        .get("pattern")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'pattern' argument"))?;
 
-    let base_path = args.get("path")
-        .and_then(|v| v.as_str())
-        .unwrap_or(".");
+    let base_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
 
     let glob_pattern = glob::Pattern::new(pattern)
         .map_err(|e| anyhow::anyhow!("Invalid glob pattern '{}': {}", pattern, e))?;
@@ -107,26 +112,27 @@ pub async fn glob_files(args: &Value) -> anyhow::Result<String> {
 
 /// Search using walkdir as fallback when ripgrep is not available
 pub async fn search_fallback(args: &Value) -> anyhow::Result<String> {
-    let pattern = args.get("pattern")
+    let pattern = args
+        .get("pattern")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'pattern' argument"))?;
-    
-    let file_pattern = args.get("file_pattern")
-        .and_then(|v| v.as_str());
-    
-    let case_sensitive = args.get("case_sensitive")
+
+    let file_pattern = args.get("file_pattern").and_then(|v| v.as_str());
+
+    let case_sensitive = args
+        .get("case_sensitive")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    
+
     let mut results = Vec::new();
-    
+
     for entry in WalkDir::new(".")
         .into_iter()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file())
     {
         let path = entry.path();
-        
+
         // Check file pattern if specified
         if let Some(pat) = file_pattern {
             if let Some(filename) = path.file_name().and_then(|n| n.to_str()) {
@@ -135,7 +141,7 @@ pub async fn search_fallback(args: &Value) -> anyhow::Result<String> {
                 }
             }
         }
-        
+
         // Search in file content
         if let Ok(content) = std::fs::read_to_string(path) {
             for (line_num, line) in content.lines().enumerate() {
@@ -149,19 +155,14 @@ pub async fn search_fallback(args: &Value) -> anyhow::Result<String> {
                 } else {
                     pattern.to_lowercase()
                 };
-                
+
                 if search_line.contains(&search_pattern) {
-                    results.push(format!(
-                        "{}:{}:{}",
-                        path.display(),
-                        line_num + 1,
-                        line
-                    ));
+                    results.push(format!("{}:{}:{}", path.display(), line_num + 1, line));
                 }
             }
         }
     }
-    
+
     if results.is_empty() {
         Ok("No matches found".to_string())
     } else {

@@ -1,41 +1,75 @@
 # Codex Server Configuration Example
-# Copy to ~/.config/codex/server.toml and modify as needed
-
-[llm]
-# LLM provider: "ollama" or "lmstudio"
-provider = "ollama"
-
-# Base URL for the LLM API
-base_url = "http://localhost:11434"
-
-# Model name (e.g., april-v1.6, glm-4.7b-flash-reap)
-model = "april-v1.6"
-
-# Temperature (0.0 = deterministic, 1.0 = creative)
-temperature = 0.2
-
-# Maximum tokens to generate
-max_tokens = 4096
-
-# Top-p sampling
-top_p = 0.9
+#
+# Backward compatible:
+# - keep using a single `[llm]` block, or
+# - expose several presets under `[providers.*]` and choose the active one
 
 [server]
-# Host to bind to (0.0.0.0 for all interfaces)
 host = "0.0.0.0"
-
-# Port to listen on
 port = 8080
+web_dir = "web/build"
 
-# Enable request logging
-log_requests = true
+[backend]
+active_provider = "${CODEX_ACTIVE_PROVIDER:-p100-local}"
+allow_outbound_api = true
 
-[context]
-# Maximum context window size
-max_tokens = 16384
+[providers.p100-local]
+label = "P100 local"
+provider = "llamacpp"
+source = "lan"
+base_url = "http://192.168.1.50:8081"
+model_name = "qwen-coder-32b"
+models = ["qwen-coder-32b", "qwen-coder-14b"]
+temperature = 0.2
+max_tokens = 8192
+top_p = 0.95
+context_size = 32768
+stop_sequences = ["<|im_end|>"]
 
-# Repository map token budget (% of max)
-repo_map_percent = 15
+[providers.openrouter]
+label = "OpenRouter"
+provider = "openai_compat"
+source = "cloud"
+base_url = "${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}"
+api_key_env = "OPENROUTER_API_KEY"
+model_name = "${OPENROUTER_MODEL:-google/gemma-4-26b-a4b-it:free}"
+models = [
+  "google/gemma-4-26b-a4b-it:free",
+  "anthropic/claude-sonnet-4",
+  "arcee-ai/trinity-large-preview:free",
+  "openai/gpt-4o-mini",
+  "google/gemini-2.5-flash",
+]
+temperature = 0.2
+max_tokens = 8192
+top_p = 0.95
+context_size = 32768
+stop_sequences = []
 
-# Compression threshold (start compressing old messages after N)
-compress_after = 20
+[providers.minimax]
+label = "MiniMax"
+provider = "openai_compat"
+source = "cloud"
+base_url = "https://api.minimax.chat/v1"
+api_key_env = "MINIMAX_API_KEY"
+model_name = "MiniMax-M1"
+models = ["MiniMax-M1"]
+temperature = 0.2
+max_tokens = 8192
+top_p = 0.95
+context_size = 32768
+stop_sequences = []
+
+[storage]
+sessions_dir = "./data/sessions"
+shadow_git_dir = "./data/shadow-git"
+worktrees_dir = "./data/worktrees"
+
+[agent]
+max_iterations = 50
+tool_timeout_seconds = 30
+auto_approve_read_only = true
+assistant_name = "Blazer"
+default_surface = "web"
+default_workload = "chat"
+# system_prompt = "Extra host instructions appended after the generated prompt profile."

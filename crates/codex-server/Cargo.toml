@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 codex-common = { path = "../codex-common" }
 codex-core   = { path = "../codex-core" }
+codex-mcp    = { path = "../codex-mcp" }
 
 # Async runtime
 tokio.workspace = true
@@ -37,7 +38,14 @@ anyhow.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+base64.workspace = true
 
 # Logging
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zip = "2.2"
+
+# Archive (session export/import)
+tar = "0.4"
+flate2 = "1.0"
+zstd = "0.13.3"

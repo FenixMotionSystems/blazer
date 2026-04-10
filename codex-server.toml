@@ -1,27 +1,56 @@
 # Codex Server Configuration
 #
-# TEST SETUP (LM Studio on Windows, server on Ubuntu or same machine):
-#   provider = "openai_compat"
-#   base_url = "http://192.168.1.X:1234"   ← replace X with your main PC LAN IP
-#   model_name = "april-v1.6-15b"          ← or whatever model is loaded in LM Studio
+# Secrets are loaded automatically from:
+#   1. ./.env.local
+#   2. ./.env
+#   3. ~/.blazer/codex.env
 #
-# PRODUCTION (llama.cpp direct on same machine):
-#   provider = "llamacpp"
-#   base_url = "http://localhost:8081"
+# Supported placeholder syntax inside TOML strings:
+#   "${VAR}"              -> env value or empty string
+#   "${VAR:-fallback}"    -> env value or fallback
+#
+# This keeps API keys out of git while letting the same config drive
+# codex-server and the TUI.
 
 [server]
 host = "0.0.0.0"
 port = 8080
 # Serve the SvelteKit SPA from this directory.
-# Run `pnpm run build` in web/ first. Remove or comment to skip static serving.
+# Run `bun run build` in web/ first. Remove or comment to skip static serving.
 web_dir = "web/build"
 
-[llm]
-# OpenAI-compat for LM Studio / Ollama test. Change to "llamacpp" for production.
+[backend]
+active_provider = "${CODEX_ACTIVE_PROVIDER:-openrouter}"
+allow_outbound_api = true
+
+[providers.openrouter]
+label = "OpenRouter"
 provider = "openai_compat"
-base_url = "http://192.0.2.13:1234"    # ← replace X with your LAN IP
-model_name = "qwen3-8b-claude-4.5-opus-high-reasoning-distill"          # ← match whatever is loaded in LM Studio
-context_size = 16384
+source = "cloud"
+base_url = "${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}"
+api_key_env = "OPENROUTER_API_KEY"
+model_name = "${OPENROUTER_MODEL:-arcee-ai/trinity-large-preview:free}"
+models = [
+  "arcee-ai/trinity-large-preview:free",
+  "google/gemma-4-26b-a4b-it:free",
+  "anthropic/claude-sonnet-4",
+  "openai/gpt-4o-mini",
+  "google/gemini-2.5-flash",
+]
+context_size = 32768
+temperature = 0.2
+max_tokens = 8192
+top_p = 0.95
+stop_sequences = []
+
+[providers.p100-local]
+label = "P100 local"
+provider = "llamacpp"
+source = "lan"
+base_url = "${P100_BASE_URL:-http://192.168.1.50:8081}"
+model_name = "${P100_MODEL:-qwen-coder-32b}"
+models = ["qwen-coder-32b", "qwen-coder-14b"]
+context_size = 32768
 temperature = 0.2
 max_tokens = 8192
 top_p = 0.95
@@ -36,3 +65,7 @@ worktrees_dir = "./data/worktrees"
 max_iterations = 50
 tool_timeout_seconds = 30
 auto_approve_read_only = true
+assistant_name = "Blazer"
+default_surface = "web"
+default_workload = "chat"
+# system_prompt = "Extra host instructions appended after the generated prompt profile."

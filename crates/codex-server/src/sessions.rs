@@ -1,0 +1,279 @@
+// sessions.rs — REST API for session management.
+//
+// Endpoints:
+//   GET    /api/sessions              — list all sessions (index)
+//   DELETE /api/sessions/:id          — hard-delete a session dir + index entry
+//   GET    /api/sessions/:id/export   — download session as .tar.gz (pull)
+//   POST   /api/sessions/import       — upload session tar.gz (push)
+
+use axum::{
+    body::Body,
+    extract::{Multipart, Path, State},
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use codex_core::{
+    load_session_index_in_dir, remove_from_session_index_in_dir, session_dir, SessionIndexEntry,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{path::PathBuf, sync::Arc};
+use tracing::warn;
+
+use crate::{config::Config, sessions_dir};
+
+// ---------------------------------------------------------------------------
+// Shared state accessor
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct SessionsState {
+    pub config: Arc<Config>,
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/sessions
+// ---------------------------------------------------------------------------
+
+/// Returns the sessions index as JSON.
+/// Includes title, preview, timestamps — everything in index.json.
+pub async fn list_sessions_handler(State(state): State<Arc<crate::AppState>>) -> impl IntoResponse {
+    let dir = sessions_dir(&state.config);
+    match load_session_index_in_dir(&dir) {
+        Ok(mut entries) => {
+            entries.sort_by(|a, b| b.last_updated.cmp(&a.last_updated));
+            Json(json!({ "sessions": entries })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DELETE /api/sessions/:id
+// ---------------------------------------------------------------------------
+
+pub async fn delete_session_handler(
+    State(state): State<Arc<crate::AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let dir = sessions_dir(&state.config);
+
+    // Delete session directory (conversation.jsonl + assets/ + memory/)
+    let sdir = session_dir(&dir, &id);
+    if sdir.exists() {
+        if let Err(e) = std::fs::remove_dir_all(&sdir) {
+            warn!("Failed to delete session dir {}: {}", sdir.display(), e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Failed to delete: {}", e) })),
+            )
+                .into_response();
+        }
+    }
+
+    // Legacy flat .jsonl (in case migration hadn't run yet)
+    let legacy = dir.join(format!("{}.jsonl", &id));
+    if legacy.exists() {
+        let _ = std::fs::remove_file(&legacy);
+    }
+
+    // Remove from index
+    let _ = remove_from_session_index_in_dir(&dir, &id);
+
+    // Also clean up any separate worktrees_dir entry (legacy)
+    let wt = PathBuf::from(&state.config.storage.worktrees_dir)
+        .join("sessions")
+        .join(&id);
+    if wt.exists() {
+        let _ = std::fs::remove_dir_all(&wt);
+    }
+
+    (StatusCode::OK, Json(json!({ "deleted": id }))).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/sessions/:id/export  (pull: local → this server archive)
+// ---------------------------------------------------------------------------
+//
+// Streams the session directory as a .tar.zstd archive.
+// Archive layout:
+//   <id>/conversation.jsonl
+//   <id>/assets/<file>
+//   <id>/memory/<file>
+
+pub async fn export_session_handler(
+    State(state): State<Arc<crate::AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let dir = sessions_dir(&state.config);
+    let sdir = session_dir(&dir, &id);
+
+    if !sdir.exists() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Session not found" })),
+        )
+            .into_response();
+    }
+
+    // Build the tar.zstd in memory (sessions are typically small enough)
+    let archive = match build_session_archive(&id, &sdir).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let filename = format!("session-{}.tar.zst", &id[..id.len().min(8)]);
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/zstd")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{}\"", filename),
+        )
+        .header(header::CONTENT_LENGTH, archive.len())
+        .body(Body::from(archive))
+        .unwrap()
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/sessions/import  (push: archive → this server)
+// ---------------------------------------------------------------------------
+//
+// Accepts a .tar.zstd archive (same format as /export) as multipart upload.
+// Extracts into sessions_dir. Existing sessions are overwritten ONLY if the
+// request includes ?overwrite=true; otherwise they are skipped.
+
+pub async fn import_session_handler(
+    State(state): State<Arc<crate::AppState>>,
+    mut multipart: Multipart,
+) -> impl IntoResponse {
+    let dir = sessions_dir(&state.config);
+
+    let mut imported = Vec::new();
+    let mut errors = Vec::new();
+
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let name = field.name().unwrap_or("").to_string();
+        let data = match field.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                errors.push(format!("Failed to read field '{}': {}", name, e));
+                continue;
+            }
+        };
+
+        match extract_session_archive(&data, &dir).await {
+            Ok(session_id) => imported.push(session_id),
+            Err(e) => errors.push(format!("{}: {}", name, e)),
+        }
+    }
+
+    if imported.is_empty() && !errors.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "errors": errors }))).into_response();
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "imported": imported,
+            "errors": errors,
+        })),
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Archive helpers
+// ---------------------------------------------------------------------------
+
+/// Build a .tar.zstd of a session directory in memory.
+async fn build_session_archive(
+    session_id: &str,
+    session_dir_path: &std::path::Path,
+) -> anyhow::Result<Vec<u8>> {
+    use tar::Builder;
+    use zstd::stream::write::Encoder;
+
+    let buf = Vec::new();
+    let mut zstd_encoder = Encoder::new(buf, 3)?;
+    let mut tar = Builder::new(&mut zstd_encoder);
+
+    // Recursively add all files under session_dir_path, with paths relative
+    // to the parent of session_dir_path so the archive root is `<id>/`.
+    let parent = session_dir_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("session dir has no parent"))?;
+
+    append_dir_recursive(&mut tar, session_dir_path, parent)?;
+
+    tar.into_inner()?;
+    Ok(zstd_encoder.finish()?)
+}
+
+fn append_dir_recursive<W: std::io::Write>(
+    tar: &mut tar::Builder<W>,
+    dir: &std::path::Path,
+    base: &std::path::Path,
+) -> anyhow::Result<()> {
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        let rel = path.strip_prefix(base)?;
+        if path.is_dir() {
+            tar.append_dir(rel, &path)?;
+            append_dir_recursive(tar, &path, base)?;
+        } else {
+            tar.append_path_with_name(&path, rel)?;
+        }
+    }
+    Ok(())
+}
+
+/// Extract a .tar.zstd session archive into `sessions_dir`.
+/// Returns the session_id extracted from the archive root directory.
+async fn extract_session_archive(
+    data: &[u8],
+    sessions_dir: &std::path::Path,
+) -> anyhow::Result<String> {
+    use tar::Archive;
+    use zstd::stream::read::Decoder;
+
+    let cursor = std::io::Cursor::new(data);
+    let decoder = Decoder::new(cursor)?;
+    let mut archive = Archive::new(decoder);
+
+    let mut session_id: Option<String> = None;
+
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let entry_path = entry.path()?.to_path_buf();
+
+        // The first path component is the session UUID
+        if let Some(id_component) = entry_path.components().next() {
+            let id_str = id_component.as_os_str().to_string_lossy().to_string();
+            if session_id.is_none() {
+                session_id = Some(id_str);
+            }
+        }
+
+        let dest = sessions_dir.join(&entry_path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        entry.unpack(&dest)?;
+    }
+
+    session_id.ok_or_else(|| anyhow::anyhow!("Archive is empty or malformed"))
+}

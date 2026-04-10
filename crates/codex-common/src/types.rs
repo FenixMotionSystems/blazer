@@ -1,5 +1,6 @@
-use serde::{Deserialize, Serialize};
 use crate::tools::ToolType;
+use crate::ClientSurface;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentMode {
@@ -18,9 +19,9 @@ pub struct AgentMode {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextStrategy {
-    Minimal,      // Only active files
-    Smart,        // AST-based selection  
-    Aggressive,   // Maximum context
+    Minimal,    // Only active files
+    Smart,      // AST-based selection
+    Aggressive, // Maximum context
 }
 
 impl AgentMode {
@@ -97,11 +98,7 @@ impl AgentMode {
             temperature: 0.4,
             max_tokens: 8192,
             top_p: 0.95,
-            tools: vec![
-                ToolType::ReadFile,
-                ToolType::Search,
-                ToolType::Git,
-            ],
+            tools: vec![ToolType::ReadFile, ToolType::Search, ToolType::Git],
             auto_approve_tools: vec![ToolType::ReadFile, ToolType::Search, ToolType::Git],
             context_strategy: ContextStrategy::Aggressive,
         }
@@ -129,4 +126,32 @@ impl Default for AgentConfig {
             max_context_tokens: 16384,
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FimRequest {
+    pub prefix: String,
+    #[serde(default)]
+    pub suffix: Option<String>,
+    #[serde(default)]
+    pub surface: Option<ClientSurface>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub stop: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FimResponse {
+    pub completion: String,
+    pub provider_id: String,
+    pub model: String,
+    pub duration_ms: u64,
+    pub tokens_used: usize,
 }
