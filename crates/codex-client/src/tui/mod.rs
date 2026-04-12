@@ -1,14 +1,23 @@
 // TUI components - widgets, themes, layouts
 
+pub mod messages;
 pub mod theme;
 
+use crate::tui::messages::{
+    display_width, looks_like_markdown_path, preview_text_block, render_markdown_prefixed,
+    truncate_display_text, visual_height_of, wrap_char_ranges, wrap_plain_text,
+};
 use crate::tui::theme::Theme;
 use anyhow::Result;
 use codex_common::llm::{
-    create_provider, direct_provider_preset, fetch_openai_compat_models, ChatInput,
+    create_provider, fetch_openai_compat_models, resolve_direct_provider, ChatInput,
     ChatMessage as LlmChatMessage, ProviderConfig, ProviderKind, StreamEvent,
 };
 use codex_common::ClientSurface;
+use codex_common::{
+    auth_lookup_namespaces, remove_provider_credential, resolve_provider_api_key,
+    store_provider_api_key,
+};
 use codex_common::{
     build_system_prompt_with_workspace, ChatMessage, ClientMessage, MessageRole,
     PromptExecutionMode, PromptProfile, PromptWorkload, ServerMessage, Session, ToolExecution,
@@ -16,8 +25,10 @@ use codex_common::{
 };
 use codex_common::{expand_env_placeholders, load_dotenv_for_path};
 use codex_core::{
-    estimate_conversation_tokens, now_ts, parse_compaction_output, AgentBuilder, AgentMessage,
-    SessionEntry, SessionStore, ToolResult as CoreToolResult, COMPACTION_PROMPT,
+    build_away_summary, estimate_conversation_tokens,
+    load_protocol_session as load_local_protocol_session, now_ts, parse_compaction_output,
+    AgentBuilder, AgentMessage, PermissionMode, SessionEntry, SessionIndexEntry, SessionStore,
+    ToolResult as CoreToolResult, WorkspaceChangeHook, AWAY_SUMMARY_PREFIX, COMPACTION_PROMPT,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use futures::{SinkExt, StreamExt};
@@ -33,6 +44,7 @@ use regex::RegexBuilder;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 use tokio_util::sync::CancellationToken;
@@ -62,10 +74,10 @@ const RAIN_CHARS: &[char] = &[
 const COMMANDS: &[(&str, &str, &str)] = &[
     ("clear", "c", "Limpiar el chat"),
     ("new", "n", "Crear una sesión nueva"),
-    ("sessions", "ls", "Listar sesiones guardadas"),
+    ("sessions", "ls", "Abrir selector de sesiones guardadas"),
     ("compact", "cmp", "Compactar y saltar a una nueva sesión"),
     ("mcp", "mcp", "Ver y gestionar MCP del server"),
-    ("mode", "m", "Cambiar modo (plan / auto / question)"),
+    ("mode", "m", "Cambiar modo (question / edit / auto / plan)"),
     ("model", "lm", "Cambiar modelo LLM en caliente"),
     ("provider", "p", "Configurar provider directo"),
     ("server", "srv", "Guardar URL del server para apps remotas"),
@@ -73,8 +85,44 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("help", "h", "Mostrar comandos disponibles"),
 ];
 
+fn resolve_command_token(token: &str) -> Option<&'static str> {
+    let token = token.trim();
+    if !token.starts_with('/') {
+        return None;
+    }
+
+    let command = &token[1..];
+    if command.is_empty() {
+        return None;
+    }
+
+    COMMANDS.iter().find_map(|(name, short, _)| {
+        if command == *name || command == *short {
+            Some(*name)
+        } else {
+            None
+        }
+    })
+}
+
+fn slash_menu_query(input: &str) -> Option<&str> {
+    let trimmed = input.trim_start();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+
+    let rest = &trimmed[1..];
+    if rest.chars().any(char::is_whitespace) {
+        return None;
+    }
+
+    Some(rest)
+}
+
 const AUTO_COMPACT_THRESHOLD_PCT: f32 = 0.82;
 const DEFAULT_MAX_CONTEXT_TOKENS: usize = 16_384;
+const READ_ONLY_TOOL_PREVIEW_LINES: usize = 32;
+const GENERIC_TOOL_PREVIEW_LINES: usize = 8;
 const COMPACTION_RESPONSE_MAX_TOKENS: u32 = 1_800;
 
 fn normalize_inline_text(value: &str) -> String {
@@ -83,17 +131,10 @@ fn normalize_inline_text(value: &str) -> String {
 
 fn truncate_inline(value: &str, max_chars: usize) -> String {
     let normalized = normalize_inline_text(value);
-    if normalized.chars().count() <= max_chars {
+    if display_width(&normalized) <= max_chars {
         return normalized;
     }
-    format!(
-        "{}…",
-        normalized
-            .chars()
-            .take(max_chars)
-            .collect::<String>()
-            .trim()
-    )
+    truncate_display_text(&normalized, max_chars)
 }
 
 /// Application state
@@ -163,6 +204,10 @@ pub struct App {
     // Tool IDs that the user explicitly denied (ignore their ToolCompleted)
     denied_tool_ids: HashSet<String>,
 
+    // Tool metadata kept for the active turn so progress/completion events can
+    // recover even if the placeholder card arrives out of order.
+    active_tool_catalog: BTreeMap<String, ToolStub>,
+
     // Exit confirmation: set on first Ctrl+C, exit on second within 2 s
     exit_prompt_until: Option<Instant>,
 
@@ -201,6 +246,9 @@ pub struct App {
 enum AppModal {
     Tool(ToolModal),
     ModelPicker(ModelPickerModal),
+    SessionPicker(SessionPickerModal),
+    McpActionPicker(McpActionPickerModal),
+    McpRegistryPicker(McpRegistryPickerModal),
 }
 
 #[derive(Clone)]
@@ -223,6 +271,58 @@ struct ModelPickerModal {
     title: String,
     subtitle: String,
     all_models: Vec<String>,
+    filtered_indices: Vec<usize>,
+    filter: String,
+    regex_error: Option<String>,
+    selected: usize,
+    scroll: usize,
+}
+
+#[derive(Clone)]
+struct SessionPickerModal {
+    title: String,
+    subtitle: String,
+    entries: Vec<SessionIndexEntry>,
+    filtered_indices: Vec<usize>,
+    filter: String,
+    regex_error: Option<String>,
+    selected: usize,
+    scroll: usize,
+}
+
+#[derive(Clone)]
+struct McpActionPickerModal {
+    title: String,
+    subtitle: String,
+    items: Vec<McpActionPickerItem>,
+    filtered_indices: Vec<usize>,
+    filter: String,
+    regex_error: Option<String>,
+    selected: usize,
+    scroll: usize,
+}
+
+#[derive(Clone)]
+struct McpActionPickerItem {
+    label: String,
+    detail: String,
+    action: McpActionPickerKind,
+}
+
+#[derive(Clone)]
+enum McpActionPickerKind {
+    ShowStatus,
+    OpenRegistry,
+    Reload,
+    ShowConfigFile,
+    PrefillCommand(String),
+}
+
+#[derive(Clone)]
+struct McpRegistryPickerModal {
+    title: String,
+    subtitle: String,
+    entries: Vec<ServerMcpRegistryEntryView>,
     filtered_indices: Vec<usize>,
     filter: String,
     regex_error: Option<String>,
@@ -312,6 +412,7 @@ struct CodexServerTomlLlm {
 #[derive(serde::Deserialize)]
 struct CodexServerTomlBackend {
     active_provider: Option<String>,
+    auth_namespace: Option<String>,
 }
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
@@ -324,6 +425,7 @@ struct CodexClientToml {
 struct CodexClientTomlConnection {
     mode: Option<String>,
     provider: Option<String>,
+    auth_namespace: Option<String>,
     server_url: Option<String>,
     base_url: Option<String>,
     model: Option<String>,
@@ -439,6 +541,22 @@ struct ServerMcpPromptsView {
 
 #[derive(Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ServerMcpRegistryView {
+    entries: Vec<ServerMcpRegistryEntryView>,
+}
+
+#[derive(Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ServerMcpRegistryEntryView {
+    name: String,
+    description: String,
+    homepage: String,
+    install_command: Option<String>,
+    categories: Vec<String>,
+}
+
+#[derive(Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ServerMcpPromptView {
     server: String,
     name: String,
@@ -467,6 +585,12 @@ struct StreamingResponse {
     tool_results: Vec<ToolExecution>,
     #[allow(dead_code)]
     partial_tool: Option<String>,
+}
+
+#[derive(Clone)]
+struct ToolStub {
+    tool_name: String,
+    args: serde_json::Value,
 }
 
 impl Default for App {
@@ -501,6 +625,7 @@ impl Default for App {
             file_index: vec![],
             agent_rx: None,
             denied_tool_ids: HashSet::new(),
+            active_tool_catalog: BTreeMap::new(),
             exit_prompt_until: None,
             queued_messages: std::collections::VecDeque::new(),
             pending_submit: false,
@@ -597,6 +722,7 @@ impl App {
                         if let Ok(history) = std::fs::read_to_string(history_path) {
                             if let Ok(msgs) = serde_json::from_str::<Vec<ChatMessage>>(&history) {
                                 self.messages = msgs;
+                                self.inject_away_summary_if_needed();
                                 return;
                             }
                         }
@@ -609,6 +735,7 @@ impl App {
             if let Ok(content) = std::fs::read_to_string(dir.join("history.json")) {
                 if let Ok(msgs) = serde_json::from_str::<Vec<ChatMessage>>(&content) {
                     self.messages = msgs;
+                    self.inject_away_summary_if_needed();
                 }
             }
         }
@@ -625,7 +752,16 @@ impl App {
                 }
             }
             if let Some(history_path) = Self::project_session_history_path(&session.id) {
-                if let Ok(json) = serde_json::to_string_pretty(&self.messages) {
+                let persisted_messages = self
+                    .messages
+                    .iter()
+                    .filter(|message| {
+                        !matches!(message.role, MessageRole::System)
+                            || !message.content.starts_with(AWAY_SUMMARY_PREFIX)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if let Ok(json) = serde_json::to_string_pretty(&persisted_messages) {
                     let _ = std::fs::write(history_path, json);
                 }
             }
@@ -686,7 +822,12 @@ impl App {
         }
     }
 
-    fn resolve_api_key(api_key: Option<String>, api_key_env: Option<String>) -> Option<String> {
+    fn resolve_api_key(
+        provider_id: Option<&str>,
+        auth_namespace: Option<&str>,
+        api_key: Option<String>,
+        api_key_env: Option<String>,
+    ) -> Option<String> {
         api_key
             .map(|value| expand_env_placeholders(&value))
             .filter(|value| !value.trim().is_empty())
@@ -696,6 +837,12 @@ impl App {
                     .filter(|name| !name.trim().is_empty())
                     .and_then(|name| std::env::var(&name).ok())
                     .filter(|value| !value.trim().is_empty())
+            })
+            .or_else(|| {
+                provider_id.and_then(|provider_id| {
+                    let namespaces = auth_lookup_namespaces(auth_namespace.or(Some("tui")));
+                    resolve_provider_api_key(&namespaces, provider_id)
+                })
             })
     }
 
@@ -725,7 +872,7 @@ impl App {
         Some(ResolvedLlmConfig {
             endpoint,
             model,
-            api_key: Self::resolve_api_key(llm.api_key, llm.api_key_env),
+            api_key: Self::resolve_api_key(None, Some("tui"), llm.api_key, llm.api_key_env),
         })
     }
 
@@ -776,7 +923,16 @@ impl App {
         Some(ResolvedLlmConfig {
             endpoint,
             model,
-            api_key: Self::resolve_api_key(provider.api_key.clone(), provider.api_key_env.clone()),
+            api_key: Self::resolve_api_key(
+                Some(&active_id),
+                config
+                    .backend
+                    .as_ref()
+                    .and_then(|backend| backend.auth_namespace.as_deref())
+                    .or(Some("server")),
+                provider.api_key.clone(),
+                provider.api_key_env.clone(),
+            ),
         })
     }
 
@@ -796,13 +952,26 @@ impl App {
             return None;
         }
 
-        let _provider = connection
+        let provider_id = connection
             .provider
-            .unwrap_or_else(|| "openai_compat".to_string());
-        let endpoint = expand_env_placeholders(&connection.base_url?)
-            .trim()
-            .to_string();
-        let model = expand_env_placeholders(&connection.model.or(connection.model_name)?)
+            .map(|value| value.trim().to_lowercase())
+            .filter(|value| !value.is_empty());
+        let catalog_entry = provider_id
+            .as_deref()
+            .and_then(|provider| resolve_direct_provider(path.parent(), provider));
+        let endpoint = expand_env_placeholders(
+            &connection
+                .base_url
+                .or_else(|| catalog_entry.as_ref().map(|entry| entry.base_url.clone()))?,
+        )
+        .trim()
+        .to_string();
+        let model =
+            expand_env_placeholders(&connection.model.or(connection.model_name).or_else(|| {
+                catalog_entry
+                    .as_ref()
+                    .and_then(|entry| entry.default_model.clone())
+            })?)
             .trim()
             .to_string();
 
@@ -813,7 +982,14 @@ impl App {
         Some(ResolvedLlmConfig {
             endpoint,
             model,
-            api_key: Self::resolve_api_key(connection.api_key, connection.api_key_env),
+            api_key: Self::resolve_api_key(
+                provider_id.as_deref(),
+                connection.auth_namespace.as_deref().or(Some("tui")),
+                connection.api_key,
+                connection
+                    .api_key_env
+                    .or_else(|| catalog_entry.and_then(|entry| entry.api_key_env)),
+            ),
         })
     }
 
@@ -901,7 +1077,8 @@ impl App {
             .connection
             .unwrap_or_else(|| CodexClientTomlConnection {
                 mode: Some("direct".into()),
-                provider: Some("openai_compat".into()),
+                provider: Some("custom".into()),
+                auth_namespace: Some("tui".into()),
                 server_url: Some("http://localhost:8080".into()),
                 ..CodexClientTomlConnection::default()
             }))
@@ -1247,6 +1424,29 @@ impl App {
         serde_json::from_value::<ServerMcpConfigPathView>(value).map_err(|e| e.to_string())
     }
 
+    async fn fetch_server_mcp_registry(
+        server_url: &str,
+    ) -> std::result::Result<ServerMcpRegistryView, String> {
+        let base = Self::server_http_base_url(server_url);
+        let res = reqwest::Client::new()
+            .get(format!("{}/api/mcp/registry", base))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = res.status();
+        let value = res
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+            return Err(error.to_string());
+        }
+        if !status.is_success() {
+            return Err(format!("HTTP {}", status));
+        }
+        serde_json::from_value::<ServerMcpRegistryView>(value).map_err(|e| e.to_string())
+    }
+
     async fn upsert_server_mcp_config(
         server_url: &str,
         payload: serde_json::Value,
@@ -1355,7 +1555,7 @@ impl App {
         if !overview.enabled {
             return match overview.config_path {
                 Some(path) => format!(
-                    "Este server no tiene MCP configurado todavía.\nConfig MCP: {}\n\nUsa /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n   o /mcp add http <name> <url>\n   o /mcp add sse <name> <url>\nDespués puedes aplicar cambios con /mcp reload.",
+                    "Este server no tiene MCP configurado todavía.\nConfig MCP: {}\n\nAbre /mcp o /mcp add para usar el picker.\nTambién puedes usar /mcp registry, /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...], /mcp add http <name> <url> o /mcp add sse <name> <url>.\nDespués puedes aplicar cambios con /mcp reload.",
                     path
                 ),
                 None => "Este server no tiene MCP configurado.".to_string(),
@@ -1397,7 +1597,7 @@ impl App {
             }
         }
         lines.push(
-            "\nUsa /mcp add|remove|reload|file, /mcp connect|disconnect|restart <server>, /mcp resources [server] o /mcp prompts [server]."
+            "\nUsa /mcp para abrir el hub, /mcp registry para plantillas, /mcp add|remove|reload|file, /mcp connect|disconnect|restart <server>, /mcp resources [server] o /mcp prompts [server]."
                 .to_string(),
         );
         lines.join("\n")
@@ -1524,12 +1724,14 @@ impl App {
         let server_url = Self::resolved_server_url();
 
         match parts.get(1).copied() {
-            None | Some("status") => match Self::fetch_server_mcp_overview(&server_url).await {
+            None => self.open_mcp_action_picker(false),
+            Some("status") => match Self::fetch_server_mcp_overview(&server_url).await {
                 Ok(overview) => Self::format_mcp_overview(overview),
                 Err(error) => format!("No se pudo leer MCP del server: {}", error),
             },
             Some("help") => "Sintaxis MCP:\n\
                 /mcp\n\
+                /mcp registry\n\
                 /mcp file\n\
                 /mcp reload\n\
                 /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n\
@@ -1550,10 +1752,12 @@ impl App {
                 ),
                 Err(error) => format!("No se pudo resolver la ruta de config MCP: {}", error),
             },
+            Some("registry") => self.open_mcp_registry_picker().await,
             Some("reload") => match Self::reload_server_mcp_overview(&server_url).await {
                 Ok(overview) => Self::format_mcp_overview(overview),
                 Err(error) => format!("No se pudo recargar la config MCP: {}", error),
             },
+            Some("add") if parts.get(2).is_none() => self.open_mcp_action_picker(true),
             Some("add") => match parts.get(2).copied() {
                 Some("stdio") => match (parts.get(3).copied(), parts.get(4).copied()) {
                     (Some(name), Some(command))
@@ -1663,7 +1867,7 @@ impl App {
                 }
             }
             Some(other) => format!(
-                "Subcomando MCP '{}' inválido. Opciones: /mcp, /mcp file, /mcp reload, /mcp add ..., /mcp remove <name>, /mcp connect <server>, /mcp disconnect <server>, /mcp restart <server>, /mcp resources [server], /mcp prompts [server]",
+                "Subcomando MCP '{}' inválido. Opciones: /mcp, /mcp registry, /mcp file, /mcp reload, /mcp add ..., /mcp remove <name>, /mcp connect <server>, /mcp disconnect <server>, /mcp restart <server>, /mcp resources [server], /mcp prompts [server]",
                 other
             ),
         }
@@ -1686,23 +1890,23 @@ impl App {
         }
     }
 
-    fn context_meter_text(&self) -> String {
+    fn context_usage_text(&self) -> String {
         let used = self.estimated_context_tokens(None);
         let max_context = self.resolved_max_context_tokens().max(1);
         let threshold = ((max_context as f32) * AUTO_COMPACT_THRESHOLD_PCT) as usize;
-        let window_pct = ((used as f32 / max_context as f32) * 100.0).round() as usize;
         let auto_pct = if threshold == 0 {
             0
         } else {
             ((used as f32 / threshold as f32) * 100.0).round() as usize
         };
+        format!("{}/{} tok · auto {}%", used, max_context, auto_pct.min(999))
+    }
+
+    fn context_meter_text(&self) -> String {
         format!(
-            "{} · {}/{} tok · {}% ventana · {}% auto",
+            "{} · {}",
             self.active_model_provider_label(),
-            used,
-            max_context,
-            window_pct.min(999),
-            auto_pct.min(999)
+            self.context_usage_text()
         )
     }
 
@@ -1775,6 +1979,23 @@ impl App {
             timestamp: chrono::Local::now().into(),
         });
     }
+
+    fn inject_away_summary_if_needed(&mut self) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+
+        self.messages.retain(|message| {
+            !matches!(message.role, MessageRole::System)
+                || !message.content.starts_with(AWAY_SUMMARY_PREFIX)
+        });
+
+        let Some(summary) = build_away_summary(session, &self.messages, chrono::Utc::now()) else {
+            return;
+        };
+
+        self.push_system_message(summary);
+    }
 }
 
 /// Returns a human-readable relative time string for an RFC3339 timestamp.
@@ -1838,6 +2059,7 @@ impl App {
         self.command_menu_selected = None;
         self.mention_popup_selected = None;
         self.denied_tool_ids.clear();
+        self.active_tool_catalog.clear();
         self.collapsed_thinking.clear();
         self.collapsed_tools.clear();
         self.session_approved.clear();
@@ -1875,7 +2097,7 @@ impl App {
     }
 
     fn refresh_command_menu(&mut self) {
-        if !self.input.starts_with('/') {
+        if slash_menu_query(&self.input).is_none() {
             self.command_menu_selected = None;
             return;
         }
@@ -2159,6 +2381,498 @@ impl App {
         self.close_modal();
         let message = self.set_model_for_current_connection(&model);
         self.push_system_message(message);
+        true
+    }
+
+    fn local_sessions_dir() -> PathBuf {
+        codex_core::blazer_sessions_dir_for_project(
+            &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        )
+    }
+
+    fn open_session_picker(&mut self) -> String {
+        let sessions_dir = Self::local_sessions_dir();
+        match codex_core::load_session_index_in_dir(&sessions_dir) {
+            Ok(mut entries) => {
+                entries.sort_by(|a, b| b.last_updated.cmp(&a.last_updated));
+                if entries.is_empty() {
+                    return "No hay sesiones guardadas. Usa /new para crear una.".into();
+                }
+
+                let selected = self
+                    .session
+                    .as_ref()
+                    .and_then(|session| entries.iter().position(|entry| entry.id == session.id))
+                    .unwrap_or(0);
+
+                self.modal = Some(AppModal::SessionPicker(SessionPickerModal {
+                    title: "Sesiones".into(),
+                    subtitle: format!("{} guardadas para este proyecto", entries.len()),
+                    filtered_indices: (0..entries.len()).collect(),
+                    entries,
+                    filter: String::new(),
+                    regex_error: None,
+                    selected,
+                    scroll: 0,
+                }));
+                self.modal_scroll = 0;
+                String::new()
+            }
+            Err(error) => format!("No se pudieron leer las sesiones: {}", error),
+        }
+    }
+
+    fn refilter_session_picker(modal: &mut SessionPickerModal) {
+        let filter = modal.filter.trim();
+        modal.regex_error = None;
+
+        if filter.is_empty() {
+            modal.filtered_indices = (0..modal.entries.len()).collect();
+        } else {
+            let regexes = filter
+                .split_whitespace()
+                .map(|fragment| RegexBuilder::new(fragment).case_insensitive(true).build())
+                .collect::<std::result::Result<Vec<_>, _>>();
+
+            match regexes {
+                Ok(regexes) => {
+                    modal.filtered_indices = modal
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| {
+                            let haystack = format!(
+                                "{} {} {} {}",
+                                entry.title.as_deref().unwrap_or(""),
+                                entry.preview.as_deref().unwrap_or(""),
+                                entry.id,
+                                entry.project_dir.as_deref().unwrap_or("")
+                            );
+                            regexes.iter().all(|regex| regex.is_match(&haystack))
+                        })
+                        .map(|(idx, _)| idx)
+                        .collect();
+                }
+                Err(error) => {
+                    modal.filtered_indices.clear();
+                    modal.regex_error = Some(error.to_string());
+                }
+            }
+        }
+
+        if modal.filtered_indices.is_empty() {
+            modal.selected = 0;
+            modal.scroll = 0;
+        } else {
+            modal.selected = modal.selected.min(modal.filtered_indices.len() - 1);
+            modal.scroll = modal.scroll.min(modal.selected);
+        }
+    }
+
+    fn update_session_picker_filter(&mut self, push: Option<char>, backspace: bool) -> bool {
+        let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+
+        if let Some(ch) = push {
+            modal.filter.push(ch);
+        } else if backspace {
+            modal.filter.pop();
+        }
+
+        Self::refilter_session_picker(modal);
+        true
+    }
+
+    fn move_session_picker_selection(&mut self, delta: isize) -> bool {
+        let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        if modal.filtered_indices.is_empty() {
+            return true;
+        }
+
+        let len = modal.filtered_indices.len() as isize;
+        let current = modal.selected as isize;
+        modal.selected = (current + delta).clamp(0, len - 1) as usize;
+        true
+    }
+
+    fn load_session_from_picker_entry(&mut self, entry: &SessionIndexEntry) -> Result<String> {
+        let sessions_dir = Self::local_sessions_dir();
+        let Some((session, messages)) = load_local_protocol_session(&sessions_dir, &entry.id)?
+        else {
+            anyhow::bail!("No se pudo cargar la sesión '{}'", entry.id);
+        };
+
+        self.reset_runtime_state();
+        self.mode = session.mode.clone();
+        self.session = Some(session);
+        self.messages = messages;
+        self.inject_away_summary_if_needed();
+        self.save_history();
+
+        Ok(format!(
+            "Sesión cargada: {}",
+            entry.title.as_deref().unwrap_or("Sin título")
+        ))
+    }
+
+    fn current_session_picker_entry(&self) -> Option<SessionIndexEntry> {
+        let Some(AppModal::SessionPicker(modal)) = self.modal.as_ref() else {
+            return None;
+        };
+        let idx = *modal.filtered_indices.get(modal.selected)?;
+        modal.entries.get(idx).cloned()
+    }
+
+    async fn confirm_session_picker(&mut self) -> bool {
+        let Some(entry) = self.current_session_picker_entry() else {
+            return false;
+        };
+
+        self.close_modal();
+        match self.load_session_from_picker_entry(&entry) {
+            Ok(message) => self.push_system_message(message),
+            Err(error) => self.push_system_message(format!(
+                "No se pudo abrir la sesión '{}': {}",
+                entry.id, error
+            )),
+        }
+        true
+    }
+
+    fn open_mcp_action_picker(&mut self, add_only: bool) -> String {
+        let mut items = Vec::new();
+        if add_only {
+            items.push(McpActionPickerItem {
+                label: "Registry".into(),
+                detail: "Elegir un MCP conocido y pre-rellenar el comando".into(),
+                action: McpActionPickerKind::OpenRegistry,
+            });
+        } else {
+            items.push(McpActionPickerItem {
+                label: "Status".into(),
+                detail: "Ver MCPs conectados, resources y prompts".into(),
+                action: McpActionPickerKind::ShowStatus,
+            });
+            items.push(McpActionPickerItem {
+                label: "Registry".into(),
+                detail: "Explorar MCPs conocidos y preparar el alta".into(),
+                action: McpActionPickerKind::OpenRegistry,
+            });
+            items.push(McpActionPickerItem {
+                label: "Reload".into(),
+                detail: "Recargar ~/.blazer/mcp.json sin reiniciar el server".into(),
+                action: McpActionPickerKind::Reload,
+            });
+            items.push(McpActionPickerItem {
+                label: "Config file".into(),
+                detail: "Ver la ruta del JSON persistente".into(),
+                action: McpActionPickerKind::ShowConfigFile,
+            });
+        }
+
+        items.push(McpActionPickerItem {
+            label: "Add stdio".into(),
+            detail: "Configurar un MCP local basado en comando".into(),
+            action: McpActionPickerKind::PrefillCommand("/mcp add stdio ".into()),
+        });
+        items.push(McpActionPickerItem {
+            label: "Add http".into(),
+            detail: "Configurar un MCP remoto por HTTP".into(),
+            action: McpActionPickerKind::PrefillCommand("/mcp add http ".into()),
+        });
+        items.push(McpActionPickerItem {
+            label: "Add sse".into(),
+            detail: "Configurar un MCP remoto por SSE".into(),
+            action: McpActionPickerKind::PrefillCommand("/mcp add sse ".into()),
+        });
+
+        self.modal = Some(AppModal::McpActionPicker(McpActionPickerModal {
+            title: if add_only {
+                "Añadir MCP".into()
+            } else {
+                "MCP".into()
+            },
+            subtitle: if add_only {
+                "Elige cómo quieres dar de alta el servidor".into()
+            } else {
+                format!("Server {}", Self::resolved_server_url())
+            },
+            filtered_indices: (0..items.len()).collect(),
+            items,
+            filter: String::new(),
+            regex_error: None,
+            selected: 0,
+            scroll: 0,
+        }));
+        self.modal_scroll = 0;
+        String::new()
+    }
+
+    fn refilter_mcp_action_picker(modal: &mut McpActionPickerModal) {
+        let filter = modal.filter.trim();
+        modal.regex_error = None;
+
+        if filter.is_empty() {
+            modal.filtered_indices = (0..modal.items.len()).collect();
+        } else {
+            let regexes = filter
+                .split_whitespace()
+                .map(|fragment| RegexBuilder::new(fragment).case_insensitive(true).build())
+                .collect::<std::result::Result<Vec<_>, _>>();
+
+            match regexes {
+                Ok(regexes) => {
+                    modal.filtered_indices = modal
+                        .items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, item)| {
+                            let haystack = format!("{} {}", item.label, item.detail);
+                            regexes.iter().all(|regex| regex.is_match(&haystack))
+                        })
+                        .map(|(idx, _)| idx)
+                        .collect();
+                }
+                Err(error) => {
+                    modal.filtered_indices.clear();
+                    modal.regex_error = Some(error.to_string());
+                }
+            }
+        }
+
+        if modal.filtered_indices.is_empty() {
+            modal.selected = 0;
+            modal.scroll = 0;
+        } else {
+            modal.selected = modal.selected.min(modal.filtered_indices.len() - 1);
+            modal.scroll = modal.scroll.min(modal.selected);
+        }
+    }
+
+    fn refilter_mcp_registry_picker(modal: &mut McpRegistryPickerModal) {
+        let filter = modal.filter.trim();
+        modal.regex_error = None;
+
+        if filter.is_empty() {
+            modal.filtered_indices = (0..modal.entries.len()).collect();
+        } else {
+            let regexes = filter
+                .split_whitespace()
+                .map(|fragment| RegexBuilder::new(fragment).case_insensitive(true).build())
+                .collect::<std::result::Result<Vec<_>, _>>();
+
+            match regexes {
+                Ok(regexes) => {
+                    modal.filtered_indices = modal
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| {
+                            let haystack = format!(
+                                "{} {} {} {}",
+                                entry.name,
+                                entry.description,
+                                entry.homepage,
+                                entry.categories.join(" ")
+                            );
+                            regexes.iter().all(|regex| regex.is_match(&haystack))
+                        })
+                        .map(|(idx, _)| idx)
+                        .collect();
+                }
+                Err(error) => {
+                    modal.filtered_indices.clear();
+                    modal.regex_error = Some(error.to_string());
+                }
+            }
+        }
+
+        if modal.filtered_indices.is_empty() {
+            modal.selected = 0;
+            modal.scroll = 0;
+        } else {
+            modal.selected = modal.selected.min(modal.filtered_indices.len() - 1);
+            modal.scroll = modal.scroll.min(modal.selected);
+        }
+    }
+
+    fn update_mcp_picker_filter(&mut self, push: Option<char>, backspace: bool) -> bool {
+        match self.modal.as_mut() {
+            Some(AppModal::McpActionPicker(modal)) => {
+                if let Some(ch) = push {
+                    modal.filter.push(ch);
+                } else if backspace {
+                    modal.filter.pop();
+                }
+                Self::refilter_mcp_action_picker(modal);
+                true
+            }
+            Some(AppModal::McpRegistryPicker(modal)) => {
+                if let Some(ch) = push {
+                    modal.filter.push(ch);
+                } else if backspace {
+                    modal.filter.pop();
+                }
+                Self::refilter_mcp_registry_picker(modal);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn move_mcp_picker_selection(&mut self, delta: isize) -> bool {
+        match self.modal.as_mut() {
+            Some(AppModal::McpActionPicker(modal)) => {
+                if modal.filtered_indices.is_empty() {
+                    return true;
+                }
+                let len = modal.filtered_indices.len() as isize;
+                let current = modal.selected as isize;
+                modal.selected = (current + delta).clamp(0, len - 1) as usize;
+                true
+            }
+            Some(AppModal::McpRegistryPicker(modal)) => {
+                if modal.filtered_indices.is_empty() {
+                    return true;
+                }
+                let len = modal.filtered_indices.len() as isize;
+                let current = modal.selected as isize;
+                modal.selected = (current + delta).clamp(0, len - 1) as usize;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    async fn open_mcp_registry_picker(&mut self) -> String {
+        let server_url = Self::resolved_server_url();
+        match Self::fetch_server_mcp_registry(&server_url).await {
+            Ok(registry) => {
+                if registry.entries.is_empty() {
+                    return "El registry MCP no devolvió servidores.".into();
+                }
+                let total = registry.entries.len();
+                self.modal = Some(AppModal::McpRegistryPicker(McpRegistryPickerModal {
+                    title: "Registry MCP".into(),
+                    subtitle: format!("{} entradas oficiales", total),
+                    filtered_indices: (0..total).collect(),
+                    entries: registry.entries,
+                    filter: String::new(),
+                    regex_error: None,
+                    selected: 0,
+                    scroll: 0,
+                }));
+                self.modal_scroll = 0;
+                String::new()
+            }
+            Err(error) => format!("No se pudo leer el registry MCP: {}", error),
+        }
+    }
+
+    fn prefill_input(&mut self, value: String) {
+        self.input = value;
+        self.input_cursor = self.input.len();
+        self.command_menu_selected = None;
+        self.mention_popup_selected = None;
+    }
+
+    fn suggested_command_for_registry_entry(entry: &ServerMcpRegistryEntryView) -> Option<String> {
+        let install = entry.install_command.as_deref()?.trim();
+        if install.is_empty() {
+            return None;
+        }
+
+        let mut command = format!("/mcp add stdio {} {}", entry.name, install);
+        if entry.name == "filesystem" {
+            if let Ok(cwd) = std::env::current_dir() {
+                command.push(' ');
+                command.push_str(&cwd.display().to_string());
+            }
+        }
+        Some(command)
+    }
+
+    async fn confirm_mcp_action_picker(&mut self) -> bool {
+        let Some(action) = (match self.modal.as_ref() {
+            Some(AppModal::McpActionPicker(modal)) => modal
+                .filtered_indices
+                .get(modal.selected)
+                .and_then(|idx| modal.items.get(*idx))
+                .map(|item| item.action.clone()),
+            _ => None,
+        }) else {
+            return false;
+        };
+
+        match action {
+            McpActionPickerKind::ShowStatus => {
+                self.close_modal();
+                let message = self.handle_mcp_command_async("/mcp status").await;
+                if !message.trim().is_empty() {
+                    self.push_system_message(message);
+                }
+            }
+            McpActionPickerKind::OpenRegistry => {
+                let message = self.open_mcp_registry_picker().await;
+                if !message.trim().is_empty() {
+                    self.close_modal();
+                    self.push_system_message(message);
+                }
+            }
+            McpActionPickerKind::Reload => {
+                self.close_modal();
+                let message = self.handle_mcp_command_async("/mcp reload").await;
+                if !message.trim().is_empty() {
+                    self.push_system_message(message);
+                }
+            }
+            McpActionPickerKind::ShowConfigFile => {
+                self.close_modal();
+                let message = self.handle_mcp_command_async("/mcp file").await;
+                if !message.trim().is_empty() {
+                    self.push_system_message(message);
+                }
+            }
+            McpActionPickerKind::PrefillCommand(template) => {
+                self.close_modal();
+                self.prefill_input(template);
+                self.push_system_message(
+                    "Plantilla MCP preparada. Completa nombre/comando/url y pulsa Enter.",
+                );
+            }
+        }
+
+        true
+    }
+
+    async fn confirm_mcp_registry_picker(&mut self) -> bool {
+        let Some(entry) = (match self.modal.as_ref() {
+            Some(AppModal::McpRegistryPicker(modal)) => modal
+                .filtered_indices
+                .get(modal.selected)
+                .and_then(|idx| modal.entries.get(*idx))
+                .cloned(),
+            _ => None,
+        }) else {
+            return false;
+        };
+
+        self.close_modal();
+        if let Some(command) = Self::suggested_command_for_registry_entry(&entry) {
+            self.prefill_input(command);
+            self.push_system_message(format!(
+                "Plantilla MCP preparada para '{}'. Ajusta args/env si hace falta y pulsa Enter.",
+                entry.name
+            ));
+        } else {
+            self.push_system_message(format!(
+                "El registry no trae un comando instalable para '{}'. Usa /mcp add manualmente.",
+                entry.name
+            ));
+        }
         true
     }
 
@@ -2524,7 +3238,9 @@ impl App {
             },
             "/mcp" => {
                 let message = self.handle_mcp_command_async(cmd).await;
-                self.push_system_message(message);
+                if !message.trim().is_empty() {
+                    self.push_system_message(message);
+                }
             }
             _ => self.handle_command(cmd),
         }
@@ -2558,6 +3274,7 @@ impl App {
             .await
             .map_err(|e| format!("No se pudo enviar el mensaje al server: {}", e))?;
 
+        let mut saw_terminal = false;
         while let Some(frame) = socket.next().await {
             let message = frame.map_err(|e| format!("WS error: {}", e))?;
             let text = match message {
@@ -2577,7 +3294,17 @@ impl App {
                 | ServerMessage::SessionList { .. }
                 | ServerMessage::SessionUpdated { .. }
                 | ServerMessage::SessionDeleted { .. }
-                | ServerMessage::ModeChanged { .. } => None,
+                | ServerMessage::ModeChanged { .. }
+                | ServerMessage::UserMessageInjected { .. }
+                | ServerMessage::CoderJobStarted { .. }
+                | ServerMessage::CoderJobProgress { .. }
+                | ServerMessage::CoderJobDone { .. }
+                | ServerMessage::CoderJobError { .. }
+                | ServerMessage::GithubDeviceCode { .. }
+                | ServerMessage::GithubAuthed { .. }
+                | ServerMessage::GithubLogout { .. }
+                | ServerMessage::GithubAccountList { .. }
+                | ServerMessage::RepoList { .. } => None,
                 ServerMessage::Chunk { content } => Some(AgentMessage::ResponseChunk(content)),
                 ServerMessage::Thinking { content } => Some(AgentMessage::ThinkingChunk(content)),
                 ServerMessage::ToolRequest {
@@ -2612,11 +3339,17 @@ impl App {
                     tokens_used,
                     duration_ms,
                     ..
-                } => Some(AgentMessage::ResponseComplete {
-                    tokens_used,
-                    duration_ms,
-                }),
-                ServerMessage::Error { message } => Some(AgentMessage::Error { message }),
+                } => {
+                    saw_terminal = true;
+                    Some(AgentMessage::ResponseComplete {
+                        tokens_used,
+                        duration_ms,
+                    })
+                }
+                ServerMessage::Error { message } => {
+                    saw_terminal = true;
+                    Some(AgentMessage::Error { message })
+                }
             };
 
             if let Some(agent_msg) = mapped {
@@ -2631,6 +3364,15 @@ impl App {
                     break;
                 }
             }
+        }
+
+        if !saw_terminal {
+            let _ = tx
+                .send(AgentMessage::ResponseComplete {
+                    tokens_used: 0,
+                    duration_ms: 0,
+                })
+                .await;
         }
 
         Ok(())
@@ -2669,7 +3411,8 @@ impl App {
             CodexClientToml {
                 connection: Some(CodexClientTomlConnection {
                     mode: Some("direct".into()),
-                    provider: Some("openai_compat".into()),
+                    provider: Some("custom".into()),
+                    auth_namespace: Some("tui".into()),
                     server_url: Some("http://localhost:8080".into()),
                     base_url: current.as_ref().map(|cfg| cfg.endpoint.clone()),
                     model: current.as_ref().map(|cfg| cfg.model.clone()),
@@ -2892,10 +3635,9 @@ impl App {
 
     /// Indices into COMMANDS that match the current input prefix (after `/`)
     fn filtered_commands(&self) -> Vec<usize> {
-        if !self.input.starts_with('/') {
+        let Some(prefix) = slash_menu_query(&self.input) else {
             return vec![];
-        }
-        let prefix = &self.input[1..];
+        };
         COMMANDS
             .iter()
             .enumerate()
@@ -3146,7 +3888,8 @@ impl App {
         self.input.clear();
         self.input_cursor = 0;
 
-        if user_input.starts_with('/') {
+        let first_token = user_input.split_whitespace().next().unwrap_or_default();
+        if resolve_command_token(first_token).is_some() {
             self.execute_or_queue_command(user_input);
             return;
         }
@@ -3231,14 +3974,38 @@ impl App {
                     &Self::current_prompt_profile(connection_mode.as_str()),
                     cwd.as_deref(),
                 );
-                let builder = AgentBuilder::new()
+                let permission_mode = match self.mode.as_str() {
+                    "auto" => PermissionMode::BypassPermissions,
+                    "plan" => PermissionMode::Plan,
+                    "edit" => PermissionMode::AcceptEdits,
+                    _ => PermissionMode::Default,
+                };
+                let workspace_dir = cwd
+                    .as_deref()
+                    .and_then(|path| {
+                        codex_core::find_project_root(Some(path))
+                            .or_else(|| Some(path.to_path_buf()))
+                    })
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                let session_store_dir = codex_core::blazer_sessions_dir_for_project(&workspace_dir);
+                let mut builder = AgentBuilder::new()
                     .main_provider(provider)
                     .system_prompt(system_prompt)
-                    .session_id(session_id)
-                    .session_store_dir(codex_core::blazer_sessions_dir_for_project(
-                        &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-                    ))
-                    .with_auto_approve_read_only(true);
+                    .session_id(session_id.clone())
+                    .session_store_dir(session_store_dir.clone())
+                    .workspace_dir(workspace_dir)
+                    .with_auto_approve_read_only(true)
+                    .permission_mode(permission_mode)
+                    .with_hook(Arc::new(WorkspaceChangeHook::new(
+                        session_store_dir,
+                        session_id.clone(),
+                    )));
+                builder = match self.mode.as_str() {
+                    "auto" => builder.use_builtin_agent("build"),
+                    "plan" => builder.use_builtin_agent("plan"),
+                    "edit" => builder.permission_mode(PermissionMode::AcceptEdits),
+                    _ => builder,
+                };
                 match builder.build(tx) {
                     Ok(mut agent) => {
                         let input = user_input.clone();
@@ -3280,36 +4047,35 @@ impl App {
             } => {
                 let needs_approval = if self.session_approved.contains(&tool_name) {
                     false
-                } else {
-                    match self.mode.as_str() {
-                        "auto" => false,
-                        "plan" => matches!(tool_name.as_str(), "edit_file" | "write_file" | "bash"),
-                        _ => {
-                            if let Some(perms) = &self.permissions {
-                                let tt = ToolType::from_name(&tool_name).unwrap_or(ToolType::Bash);
-                                perms.should_approve(&tt, &args)
-                            } else {
-                                requires_approval
-                            }
-                        }
+                } else if self.mode == "question" {
+                    if let Some(perms) = &self.permissions {
+                        let tt = ToolType::from_name(&tool_name).unwrap_or(ToolType::Bash);
+                        perms.should_approve(&tt, &args)
+                    } else {
+                        requires_approval
                     }
+                } else {
+                    requires_approval
                 };
 
-                if let Some(ref mut stream) = self.streaming_response {
-                    stream.tool_results.push(ToolExecution {
-                        id: tool_id.clone(),
+                self.active_tool_catalog.insert(
+                    tool_id.clone(),
+                    ToolStub {
                         tool_name: tool_name.clone(),
                         args: args.clone(),
-                        status: if needs_approval {
-                            ToolStatus::AwaitingApproval
-                        } else {
-                            ToolStatus::Running {
-                                percent: 0,
-                                elapsed_ms: 0,
-                            }
-                        },
-                        result: None,
-                    });
+                    },
+                );
+
+                if let Some(ref mut stream) = self.streaming_response {
+                    let tool = Self::ensure_tool_entry(stream, &tool_id, &tool_name, args.clone());
+                    tool.status = if needs_approval {
+                        ToolStatus::AwaitingApproval
+                    } else {
+                        ToolStatus::Running {
+                            percent: 0,
+                            elapsed_ms: 0,
+                        }
+                    };
                 }
 
                 if needs_approval {
@@ -3328,16 +4094,16 @@ impl App {
                 tool_id, percent, ..
             } => {
                 if let Some(ref mut stream) = self.streaming_response {
-                    if let Some(tool) = stream.tool_results.iter_mut().find(|t| t.id == tool_id) {
-                        let elapsed = match &tool.status {
-                            ToolStatus::Running { elapsed_ms, .. } => *elapsed_ms,
-                            _ => 0,
-                        };
-                        tool.status = ToolStatus::Running {
-                            percent,
-                            elapsed_ms: elapsed,
-                        };
-                    }
+                    let fallback = self.active_tool_catalog.get(&tool_id).cloned();
+                    let tool = Self::ensure_tool_entry_from_stub(stream, &tool_id, fallback);
+                    let elapsed = match &tool.status {
+                        ToolStatus::Running { elapsed_ms, .. } => *elapsed_ms,
+                        _ => 0,
+                    };
+                    tool.status = ToolStatus::Running {
+                        percent,
+                        elapsed_ms: elapsed,
+                    };
                 }
             }
             AgentMessage::ToolCompleted { tool_id, result } => {
@@ -3352,21 +4118,22 @@ impl App {
                     }
                 };
                 if let Some(ref mut stream) = self.streaming_response {
-                    if let Some(tool) = stream.tool_results.iter_mut().find(|t| t.id == tool_id) {
-                        tool.status = status;
-                        tool.result = Some(ToolExecutionResult {
-                            success: result.success,
-                            output: result.output,
-                            error: result.error,
-                            metadata: ToolMetadata {
-                                duration_ms: 0,
-                                bytes_read: None,
-                                bytes_written: None,
-                                files_affected: vec![],
-                            },
-                        });
-                    }
+                    let fallback = self.active_tool_catalog.get(&tool_id).cloned();
+                    let tool = Self::ensure_tool_entry_from_stub(stream, &tool_id, fallback);
+                    tool.status = status;
+                    tool.result = Some(ToolExecutionResult {
+                        success: result.success,
+                        output: result.output,
+                        error: result.error,
+                        metadata: ToolMetadata {
+                            duration_ms: 0,
+                            bytes_read: None,
+                            bytes_written: None,
+                            files_affected: vec![],
+                        },
+                    });
                 }
+                self.active_tool_catalog.remove(&tool_id);
             }
             AgentMessage::ResponseComplete { .. } => {
                 self.agent_rx = None;
@@ -3389,7 +4156,23 @@ impl App {
 
     /// Move the current streaming_response into messages list.
     fn finalize_streaming_message(&mut self) {
-        if let Some(stream) = self.streaming_response.take() {
+        if let Some(mut stream) = self.streaming_response.take() {
+            if stream.content.trim().is_empty() && !stream.tool_results.is_empty() {
+                stream.content = Self::summarize_tool_activity(&stream.tool_results);
+            }
+            let has_visible_payload = !stream.content.trim().is_empty()
+                || stream.thinking.chars().any(|ch| !ch.is_whitespace())
+                || !stream.tool_results.is_empty();
+
+            if !has_visible_payload {
+                self.push_system_message(
+                    "El modelo no devolvió texto ni herramientas visibles para este mensaje.",
+                );
+                self.scroll_to_bottom();
+                self.save_history();
+                return;
+            }
+
             let id = uuid::Uuid::new_v4().to_string();
             self.collapsed_thinking.insert(id.clone());
             for tool in &stream.tool_results {
@@ -3410,8 +4193,81 @@ impl App {
                 timestamp: chrono::Local::now().into(),
             });
         }
+        self.active_tool_catalog.clear();
         self.scroll_to_bottom();
         self.save_history();
+    }
+
+    fn ensure_tool_entry<'a>(
+        stream: &'a mut StreamingResponse,
+        tool_id: &str,
+        tool_name: &str,
+        args: serde_json::Value,
+    ) -> &'a mut ToolExecution {
+        if let Some(index) = stream
+            .tool_results
+            .iter()
+            .position(|tool| tool.id == tool_id)
+        {
+            return &mut stream.tool_results[index];
+        }
+        stream.tool_results.push(ToolExecution {
+            id: tool_id.to_string(),
+            tool_name: tool_name.to_string(),
+            args,
+            status: ToolStatus::Pending,
+            result: None,
+        });
+        let index = stream.tool_results.len().saturating_sub(1);
+        &mut stream.tool_results[index]
+    }
+
+    fn ensure_tool_entry_from_stub<'a>(
+        stream: &'a mut StreamingResponse,
+        tool_id: &str,
+        fallback: Option<ToolStub>,
+    ) -> &'a mut ToolExecution {
+        if let Some(index) = stream
+            .tool_results
+            .iter()
+            .position(|tool| tool.id == tool_id)
+        {
+            return &mut stream.tool_results[index];
+        }
+        let (tool_name, args) = fallback
+            .map(|stub| (stub.tool_name, stub.args))
+            .unwrap_or_else(|| ("tool".to_string(), serde_json::json!({})));
+        stream.tool_results.push(ToolExecution {
+            id: tool_id.to_string(),
+            tool_name,
+            args,
+            status: ToolStatus::Pending,
+            result: None,
+        });
+        let index = stream.tool_results.len().saturating_sub(1);
+        &mut stream.tool_results[index]
+    }
+
+    fn summarize_tool_activity(tool_results: &[ToolExecution]) -> String {
+        let mut parts = Vec::new();
+        for tool in tool_results.iter().take(4) {
+            let status = match &tool.status {
+                ToolStatus::Success { .. } => "ok",
+                ToolStatus::Error { .. } => "error",
+                ToolStatus::AwaitingApproval => "approval",
+                ToolStatus::Rejected => "rejected",
+                ToolStatus::Running { .. } => "running",
+                ToolStatus::Pending => "pending",
+            };
+            parts.push(format!("{} ({})", tool.tool_name, status));
+        }
+
+        let mut summary = String::from("Actividad de herramientas:\n- ");
+        summary.push_str(&parts.join("\n- "));
+        if tool_results.len() > 4 {
+            summary.push_str(&format!("\n- … {} más", tool_results.len() - 4));
+        }
+        summary
     }
 
     fn handle_command(&mut self, cmd: &str) {
@@ -3430,11 +4286,12 @@ impl App {
             }
             "/mode" | "/m" => {
                 let msg = match parts.get(1) {
-                    Some(&"plan") | Some(&"auto") | Some(&"question") => {
+                    Some(&"plan") | Some(&"auto") | Some(&"edit") | Some(&"question") => {
                         let icons = [
-                            ("plan", "📋 lecturas automáticas, edits con confirmación"),
-                            ("auto", "⚡ todo automático"),
                             ("question", "❓ según tool_permissions"),
+                            ("edit", "✍ ediciones automáticas, bash con confirmación"),
+                            ("auto", "⚡ bypass permissions"),
+                            ("plan", "📋 solo lectura y planificación"),
                         ];
                         let new_mode = parts[1];
                         self.mode = new_mode.to_string();
@@ -3446,11 +4303,11 @@ impl App {
                         format!("Modo activado: {}  —  {}", new_mode, desc)
                     }
                     Some(other) => format!(
-                        "Modo '{}' inválido. Opciones: plan | auto | question",
+                        "Modo '{}' inválido. Opciones: question | edit | auto | plan",
                         other
                     ),
                     None => format!(
-                        "Modo actual: {}. Opciones: /mode plan | /mode auto | /mode question",
+                        "Modo actual: {}. Opciones: /mode question | /mode edit | /mode auto | /mode plan",
                         self.mode
                     ),
                 };
@@ -3599,6 +4456,10 @@ impl App {
                     (_, None) => match Self::load_client_toml_for_write() {
                         Ok((path, config)) => {
                             let connection = config.connection.unwrap_or_default();
+                            let auth_namespace = connection
+                                .auth_namespace
+                                .clone()
+                                .unwrap_or_else(|| "tui".into());
                             let api_key_status = if connection
                                 .api_key
                                 .as_deref()
@@ -3607,6 +4468,18 @@ impl App {
                                 .is_some()
                             {
                                 "inline".to_string()
+                            } else if connection
+                                .provider
+                                .as_deref()
+                                .and_then(|provider_id| {
+                                    resolve_provider_api_key(
+                                        &auth_lookup_namespaces(Some(auth_namespace.as_str())),
+                                        provider_id,
+                                    )
+                                })
+                                .is_some()
+                            {
+                                format!("auth-store:{}", auth_namespace)
                             } else {
                                 connection.api_key_env.unwrap_or_else(|| "none".into())
                             };
@@ -3617,26 +4490,29 @@ impl App {
                                  endpoint: {}\n\
                                  model: {}\n\
                                  api_key: {}\n\
+                                 auth_namespace: {}\n\
                                  server_url: {}\n\
                                  file: {}\n\n\
                                  Ejemplos:\n\
                                  /provider openrouter\n\
+                                 /provider minimax\n\
+                                 /provider custom-provider\n\
                                  /provider endpoint https://openrouter.ai/api/v1\n\
                                  /provider api-key sk-...\n\
+                                 /provider api-key clear\n\
                                  /provider api-key-env OPENROUTER_API_KEY\n\
                                  /provider models\n\
                                  /provider remote openrouter sk-...\n\
                                  /provider local ollama",
                                 connection.mode.unwrap_or_else(|| "direct".into()),
-                                connection
-                                    .provider
-                                    .unwrap_or_else(|| "openai_compat".into()),
+                                connection.provider.unwrap_or_else(|| "custom".into()),
                                 connection.base_url.unwrap_or_else(|| "—".into()),
                                 connection
                                     .model
                                     .or(connection.model_name)
                                     .unwrap_or_else(|| "—".into()),
                                 api_key_status,
+                                auth_namespace,
                                 connection.server_url.unwrap_or_else(|| "—".into()),
                                 path.display()
                             )
@@ -3702,16 +4578,77 @@ impl App {
                         if api_key.trim().is_empty() {
                             "Usa /provider api-key <token>".to_string()
                         } else {
-                            match self.update_client_connection(|connection| {
-                                connection.mode = Some("direct".into());
-                                connection.api_key = Some(api_key.trim().to_string());
-                                connection.api_key_env = None;
-                            }) {
-                                Ok(path) => {
-                                    format!("API key guardada inline en {}", path)
-                                }
+                            match Self::current_client_connection() {
                                 Err(error) => {
-                                    format!("No se pudo guardar la API key: {}", error)
+                                    format!("No se pudo leer la config actual: {}", error)
+                                }
+                                Ok(connection) => {
+                                    if let Some(provider_id) = connection
+                                        .provider
+                                        .clone()
+                                        .filter(|value| !value.trim().is_empty())
+                                    {
+                                        let auth_namespace = connection
+                                            .auth_namespace
+                                            .clone()
+                                            .unwrap_or_else(|| "tui".into());
+                                        let result = if matches!(
+                                            api_key.trim().to_lowercase().as_str(),
+                                            "clear" | "none" | "remove"
+                                        ) {
+                                            remove_provider_credential(
+                                                &auth_namespace,
+                                                &provider_id,
+                                            )
+                                        } else {
+                                            store_provider_api_key(
+                                                &auth_namespace,
+                                                &provider_id,
+                                                api_key.trim(),
+                                            )
+                                        };
+
+                                        match result {
+                                            Ok(auth_path) => {
+                                                match self.update_client_connection(|connection| {
+                                                    connection.mode = Some("direct".into());
+                                                    connection.api_key = None;
+                                                    connection.api_key_env = None;
+                                                }) {
+                                                    Ok(config_path) => {
+                                                        if matches!(
+                                                            api_key.trim().to_lowercase().as_str(),
+                                                            "clear" | "none" | "remove"
+                                                        ) {
+                                                            format!(
+                                                        "Credencial eliminada de {} para {}. Config actualizada en {}",
+                                                        auth_path.display(),
+                                                        provider_id,
+                                                        config_path
+                                                    )
+                                                        } else {
+                                                            format!(
+                                                        "API key guardada en {} bajo {}:{} y activada desde {}",
+                                                        auth_path.display(),
+                                                        auth_namespace,
+                                                        provider_id,
+                                                        config_path
+                                                    )
+                                                        }
+                                                    }
+                                                    Err(error) => {
+                                                        format!("La credencial se guardó en {}, pero no se pudo actualizar la config: {}", auth_path.display(), error)
+                                                    }
+                                                }
+                                            }
+                                            Err(error) => {
+                                                format!("No se pudo guardar la API key: {}", error)
+                                            }
+                                        }
+                                    } else {
+                                        "Configura primero /provider <id> antes de guardar la API key."
+                                            .to_string()
+                                    }
                                 }
                             }
                         }
@@ -3740,31 +4677,45 @@ impl App {
                             if !provider.trim().is_empty() && !api_key.trim().is_empty() =>
                         {
                             let provider_trimmed = provider.trim().to_string();
-                            let preset = direct_provider_preset(&provider_trimmed);
-                            match self.update_client_connection(|connection| {
-                                connection.mode = Some("direct".into());
-                                connection.provider = Some(provider_trimmed.clone());
-                                connection.api_key = Some(api_key.trim().to_string());
-                                connection.api_key_env = None;
-                                if let Some(preset) = preset {
-                                    connection.base_url = Some(preset.base_url.into());
-                                    if connection
-                                        .model
-                                        .as_deref()
-                                        .map(str::trim)
-                                        .filter(|value| !value.is_empty())
-                                        .is_none()
-                                    {
-                                        connection.model = Some(preset.default_model.into());
-                                        connection.model_name = None;
+                            let catalog = std::env::current_dir().ok().and_then(|cwd| {
+                                resolve_direct_provider(Some(&cwd), &provider_trimmed)
+                            });
+                            let auth_namespace = Self::current_client_connection()
+                                .ok()
+                                .and_then(|connection| connection.auth_namespace)
+                                .unwrap_or_else(|| "tui".into());
+                            match store_provider_api_key(&auth_namespace, &provider_trimmed, api_key.trim()) {
+                                Ok(auth_path) => match self.update_client_connection(|connection| {
+                                    connection.mode = Some("direct".into());
+                                    connection.provider = Some(provider_trimmed.clone());
+                                    connection.api_key = None;
+                                    connection.api_key_env = None;
+                                    if let Some(entry) = catalog {
+                                        connection.base_url = Some(entry.base_url);
+                                        if connection
+                                            .model
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|value| !value.is_empty())
+                                            .is_none()
+                                        {
+                                            connection.model = entry.default_model;
+                                            connection.model_name = None;
+                                        }
                                     }
-                                }
-                            }) {
-                                Ok(path) => format!(
-                                    "Provider remoto {} guardado en {}",
-                                    provider.trim(),
-                                    path
-                                ),
+                                }) {
+                                    Ok(config_path) => format!(
+                                        "Provider remoto {} guardado en {} y credencial almacenada en {} bajo {}:{}",
+                                        provider.trim(),
+                                        config_path,
+                                        auth_path.display(),
+                                        auth_namespace,
+                                        provider_trimmed
+                                    ),
+                                    Err(error) => {
+                                        format!("La credencial se guardó en {}, pero no se pudo actualizar la config: {}", auth_path.display(), error)
+                                    }
+                                },
                                 Err(error) => {
                                     format!("No se pudo guardar provider remoto: {}", error)
                                 }
@@ -3775,13 +4726,15 @@ impl App {
                     (_, Some("local")) => match parts.get(2) {
                         Some(provider) if !provider.trim().is_empty() => {
                             let provider_trimmed = provider.trim().to_string();
-                            let preset = direct_provider_preset(&provider_trimmed);
+                            let catalog = std::env::current_dir().ok().and_then(|cwd| {
+                                resolve_direct_provider(Some(&cwd), &provider_trimmed)
+                            });
                             match self.update_client_connection(|connection| {
                                 connection.mode = Some("direct".into());
                                 connection.provider = Some(provider_trimmed.clone());
                                 connection.api_key = None;
-                                if let Some(preset) = preset {
-                                    connection.base_url = Some(preset.base_url.into());
+                                if let Some(entry) = catalog {
+                                    connection.base_url = Some(entry.base_url);
                                     if connection
                                         .model
                                         .as_deref()
@@ -3789,7 +4742,7 @@ impl App {
                                         .filter(|value| !value.is_empty())
                                         .is_none()
                                     {
-                                        connection.model = Some(preset.default_model.into());
+                                        connection.model = entry.default_model;
                                         connection.model_name = None;
                                     }
                                 }
@@ -3808,12 +4761,29 @@ impl App {
                     },
                     (_, Some(provider_name)) => {
                         let provider_trimmed = provider_name.trim().to_string();
-                        let preset = direct_provider_preset(&provider_trimmed);
+                        let catalog = std::env::current_dir()
+                            .ok()
+                            .and_then(|cwd| resolve_direct_provider(Some(&cwd), &provider_trimmed));
                         match self.update_client_connection(|connection| {
                             connection.mode = Some("direct".into());
                             connection.provider = Some(provider_trimmed.clone());
-                            if let Some(preset) = preset {
-                                connection.base_url = Some(preset.base_url.into());
+                            if let Some(entry) = catalog {
+                                connection.base_url = Some(entry.base_url);
+                                if connection
+                                    .api_key
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|value| !value.is_empty())
+                                    .is_none()
+                                    && connection
+                                        .api_key_env
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|value| !value.is_empty())
+                                        .is_none()
+                                {
+                                    connection.api_key_env = entry.api_key_env;
+                                }
                                 if connection
                                     .model
                                     .as_deref()
@@ -3821,7 +4791,7 @@ impl App {
                                     .filter(|value| !value.is_empty())
                                     .is_none()
                                 {
-                                    connection.model = Some(preset.default_model.into());
+                                    connection.model = entry.default_model;
                                     connection.model_name = None;
                                 }
                             }
@@ -3924,96 +4894,22 @@ impl App {
                 self.show_thinking = !self.show_thinking;
             }
             "/sessions" | "/ls" => {
-                let filter = parts.get(1).copied().unwrap_or("");
-                let sessions_dir = codex_core::blazer_sessions_dir_for_project(
-                    &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-                );
-                let msg = match codex_core::load_session_index_in_dir(&sessions_dir) {
-                    Ok(mut entries) => {
-                        // Sort newest first
-                        entries.sort_by(|a, b| b.last_updated.cmp(&a.last_updated));
-
-                        // Apply optional filter
-                        if !filter.is_empty() {
-                            let f = filter.to_lowercase();
-                            entries.retain(|e| {
-                                e.title
-                                    .as_deref()
-                                    .map_or(false, |t| t.to_lowercase().contains(&f))
-                                    || e.id.contains(&f)
-                                    || e.project_dir
-                                        .as_deref()
-                                        .map_or(false, |p| p.to_lowercase().contains(&f))
-                            });
-                        }
-
-                        if entries.is_empty() {
-                            if filter.is_empty() {
-                                "No hay sesiones guardadas. Usa /new para crear una.".to_string()
-                            } else {
-                                format!("No hay sesiones que coincidan con '{}'.", filter)
-                            }
-                        } else {
-                            let max = entries.len().min(20);
-                            let mut lines =
-                                vec!["─── Sesiones guardadas ─────────────────────────────"
-                                    .to_string()];
-                            for (i, entry) in entries.iter().take(max).enumerate() {
-                                // Human-readable age
-                                let age = humanize_age(&entry.last_updated);
-                                let title = entry
-                                    .title
-                                    .as_deref()
-                                    .or_else(|| entry.preview.as_deref())
-                                    .unwrap_or("Sin título");
-                                let short_id = &entry.id[..entry.id.len().min(8)];
-                                // Highlight active session
-                                let marker =
-                                    if self.session.as_ref().map(|s| &s.id) == Some(&entry.id) {
-                                        "▶"
-                                    } else {
-                                        " "
-                                    };
-                                lines.push(format!(
-                                    "  {}{}  {}  {}  ({})",
-                                    marker,
-                                    i + 1,
-                                    age,
-                                    title,
-                                    short_id
-                                ));
-                            }
-                            if entries.len() > max {
-                                lines.push(format!("  … y {} más", entries.len() - max));
-                            }
-                            lines.push(
-                                "─────────────────────────────────────────────────────".to_string(),
-                            );
-                            lines.join("\n")
-                        }
-                    }
-                    Err(e) => format!("Error leyendo el índice de sesiones: {}", e),
-                };
-                self.messages.push(ChatMessage {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    role: MessageRole::System,
-                    content: msg,
-                    thinking: None,
-                    tools: vec![],
-                    timestamp: chrono::Local::now().into(),
-                });
+                let message = self.open_session_picker();
+                if !message.trim().is_empty() {
+                    self.push_system_message(message);
+                }
             }
             "/help" | "/h" | "/?" => {
                 self.messages.push(ChatMessage {
                     id: uuid::Uuid::new_v4().to_string(),
                     role: MessageRole::System,
                     content: format!(
-                        "Comandos:\n\
+                         "Comandos:\n\
                          /clear /c      — Limpiar chat (reinicia la sesión)\n\
                          /new /n        — Crear una sesión nueva\n\
-                         /sessions /ls  — Listar sesiones guardadas\n\
+                         /sessions /ls  — Abrir selector de sesiones guardadas\n\
                          /compact /cmp  — Compactar historial y saltar de sesión\n\
-                         /mcp ...       — Ver, configurar y recargar MCP del server\n\
+                         /mcp ...       — Hub MCP con picker, registry y acciones del server\n\
                          /mode <modo>   — Cambiar modo (actual: {})\n\
                          /model <id>    — Cambiar modelo LLM en caliente\n\
                          /provider ...  — Configurar provider directo\n\
@@ -4022,9 +4918,10 @@ impl App {
                          /thinking /t   — Toggle pensamiento\n\
                          /help /h /?    — Este mensaje\n\n\
                          Modos:\n\
-                         plan           — Solo lectura automática, edits con confirmación\n\
-                         auto           — Todo automático\n\
-                         question       — Según tool_permissions.json\n\n\
+                         question       — Según tool_permissions.json\n\
+                         edit           — Ediciones automáticas, comandos peligrosos con confirmación\n\
+                         auto           — Bypass permissions\n\
+                         plan           — Solo lectura y planificación\n\n\
                          Atajos:\n\
                          Ctrl+C         — Salir\n\
                          Esc            — Cerrar modal / menu / cancelar approval\n\
@@ -4049,6 +4946,13 @@ impl App {
     fn scroll_up(&mut self) {
         if matches!(self.modal, Some(AppModal::ModelPicker(_))) {
             self.move_model_picker_selection(-1);
+        } else if matches!(self.modal, Some(AppModal::SessionPicker(_))) {
+            self.move_session_picker_selection(-1);
+        } else if matches!(
+            self.modal,
+            Some(AppModal::McpActionPicker(_)) | Some(AppModal::McpRegistryPicker(_))
+        ) {
+            self.move_mcp_picker_selection(-1);
         } else if self.modal.is_some() {
             self.modal_scroll = self.modal_scroll.saturating_sub(3);
         } else {
@@ -4059,6 +4963,13 @@ impl App {
     fn scroll_down(&mut self) {
         if matches!(self.modal, Some(AppModal::ModelPicker(_))) {
             self.move_model_picker_selection(1);
+        } else if matches!(self.modal, Some(AppModal::SessionPicker(_))) {
+            self.move_session_picker_selection(1);
+        } else if matches!(
+            self.modal,
+            Some(AppModal::McpActionPicker(_)) | Some(AppModal::McpRegistryPicker(_))
+        ) {
+            self.move_mcp_picker_selection(1);
         } else if self.modal.is_some() {
             self.modal_scroll = self.modal_scroll.saturating_add(3);
         } else {
@@ -4177,44 +5088,6 @@ fn try_copy_to_clipboard(text: &str) -> bool {
     }
 
     false
-}
-
-fn wrap_plain_text(text: &str, width: usize) -> Vec<String> {
-    if width == 0 {
-        return vec![String::new()];
-    }
-
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut current_len = 0usize;
-
-    for ch in text.chars() {
-        if ch == '\n' {
-            out.push(current);
-            current = String::new();
-            current_len = 0;
-            continue;
-        }
-
-        current.push(ch);
-        current_len += 1;
-
-        if current_len >= width {
-            out.push(current);
-            current = String::new();
-            current_len = 0;
-        }
-    }
-
-    if current.is_empty() {
-        if out.is_empty() {
-            out.push(String::new());
-        }
-    } else {
-        out.push(current);
-    }
-
-    out
 }
 
 /// Compact unified diff for inline display in tool cards.
@@ -4469,6 +5342,15 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                 if app.confirm_model_picker().await {
                                     continue;
                                 }
+                                if app.confirm_session_picker().await {
+                                    continue;
+                                }
+                                if app.confirm_mcp_action_picker().await {
+                                    continue;
+                                }
+                                if app.confirm_mcp_registry_picker().await {
+                                    continue;
+                                }
                             } else if app.startup_complete {
                                 if app.mention_popup_selected.is_some() {
                                     app.accept_mention();
@@ -4520,6 +5402,12 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                         (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                             if app.startup_complete {
                                 if app.update_model_picker_filter(Some(c), false) {
+                                    continue;
+                                }
+                                if app.update_session_picker_filter(Some(c), false) {
+                                    continue;
+                                }
+                                if app.update_mcp_picker_filter(Some(c), false) {
                                     continue;
                                 }
                             }
@@ -4607,6 +5495,12 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                             if app.update_model_picker_filter(None, true) {
                                 continue;
                             }
+                            if app.update_session_picker_filter(None, true) {
+                                continue;
+                            }
+                            if app.update_mcp_picker_filter(None, true) {
+                                continue;
+                            }
                             if app.modal.is_none() && app.deny_input.is_some() {
                                 if app.deny_input_cursor > 0 {
                                     if let Some(ref mut di) = app.deny_input {
@@ -4662,7 +5556,34 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                 app.input_cursor = prev_char_boundary(&app.input, app.input_cursor);
                             }
                         }
-                        (KeyCode::Tab, _) => {
+                        (KeyCode::Tab, modifiers) => {
+                            if app.move_model_picker_selection(
+                                if modifiers.contains(KeyModifiers::SHIFT) {
+                                    -1
+                                } else {
+                                    1
+                                },
+                            ) {
+                                continue;
+                            }
+                            if app.move_session_picker_selection(
+                                if modifiers.contains(KeyModifiers::SHIFT) {
+                                    -1
+                                } else {
+                                    1
+                                },
+                            ) {
+                                continue;
+                            }
+                            if app.move_mcp_picker_selection(
+                                if modifiers.contains(KeyModifiers::SHIFT) {
+                                    -1
+                                } else {
+                                    1
+                                },
+                            ) {
+                                continue;
+                            }
                             // Complete selected slash command into the input field (keeps args editable)
                             if let Some(sel) = app.command_menu_selected {
                                 let filtered = app.filtered_commands();
@@ -4696,6 +5617,10 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                         }
                         (KeyCode::Up, _) | (KeyCode::PageUp, _) => {
                             if app.move_model_picker_selection(-1) {
+                                continue;
+                            } else if app.move_session_picker_selection(-1) {
+                                continue;
+                            } else if app.move_mcp_picker_selection(-1) {
                                 continue;
                             } else if app.mention_popup_selected.is_some() {
                                 let mentions = app.filtered_mentions();
@@ -4731,6 +5656,10 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                         }
                         (KeyCode::Down, _) | (KeyCode::PageDown, _) => {
                             if app.move_model_picker_selection(1) {
+                                continue;
+                            } else if app.move_session_picker_selection(1) {
+                                continue;
+                            } else if app.move_mcp_picker_selection(1) {
                                 continue;
                             } else if app.mention_popup_selected.is_some() {
                                 let mentions = app.filtered_mentions();
@@ -4848,6 +5777,12 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         render_tool_modal(f, app, tool_modal, &theme);
     } else if matches!(app.modal.as_ref(), Some(AppModal::ModelPicker(_))) {
         render_model_picker_modal(f, app, &theme);
+    } else if matches!(app.modal.as_ref(), Some(AppModal::SessionPicker(_))) {
+        render_session_picker_modal(f, app, &theme);
+    } else if matches!(app.modal.as_ref(), Some(AppModal::McpActionPicker(_))) {
+        render_mcp_action_picker_modal(f, app, &theme);
+    } else if matches!(app.modal.as_ref(), Some(AppModal::McpRegistryPicker(_))) {
+        render_mcp_registry_picker_modal(f, app, &theme);
     }
 }
 
@@ -5034,12 +5969,14 @@ fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Theme) 
         Span::raw("  "),
         Span::styled(
             match app.mode.as_str() {
+                "edit" => "✍ edit",
                 "auto" => "⚡ auto",
                 "plan" => "📋 plan",
                 "question" => "❓ question",
                 _ => &app.mode,
             },
             Style::default().fg(match app.mode.as_str() {
+                "edit" => theme.primary,
                 "auto" => theme.success,
                 "plan" => theme.accent,
                 _ => theme.warning,
@@ -5049,25 +5986,31 @@ fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Theme) 
         Span::styled(&time_str, Style::default().fg(theme.fg_dim)),
     ]);
 
+    let right_text = if area.width >= 110 {
+        app.context_meter_text()
+    } else {
+        app.context_usage_text()
+    };
+    let sections = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .split(area);
+
     f.render_widget(
-        Paragraph::new(title).block(
-            Block::default()
-                .borders(Borders::BOTTOM)
-                .border_style(Style::default().fg(theme.bg_alt)),
-        ),
+        Block::default()
+            .borders(Borders::BOTTOM)
+            .border_style(Style::default().fg(theme.bg_alt)),
         area,
     );
-}
-
-/// How many terminal rows a ratatui Line actually occupies (accounting for wrapping).
-/// Used to keep `current_y` aligned with real screen positions for click regions.
-fn visual_height_of(line: &Line, width: usize) -> u16 {
-    let len: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
-    if len == 0 || width == 0 {
-        1
-    } else {
-        ((len + width - 1) / width).max(1) as u16
-    }
+    f.render_widget(Paragraph::new(title), sections[0]);
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate_inline(&right_text, sections[1].width.saturating_sub(1) as usize),
+            Style::default().fg(theme.fg_dim),
+        )))
+        .alignment(Alignment::Right),
+        sections[1],
+    );
 }
 
 fn push_wrapped_prefixed_lines(
@@ -5079,7 +6022,7 @@ fn push_wrapped_prefixed_lines(
     text_style: Style,
     width: usize,
 ) {
-    let prefix_width = prefix.chars().count();
+    let prefix_width = display_width(prefix);
     let available = width.saturating_sub(prefix_width).max(1);
     let wrapped = wrap_plain_text(text, available);
 
@@ -5336,7 +6279,7 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
             let diff_x_offset: u16 = if !is_read_only {
                 header_spans[..header_spans.len() - 1]
                     .iter()
-                    .map(|s| s.content.chars().count() as u16)
+                    .map(|s| display_width(s.content.as_ref()) as u16)
                     .sum::<u16>()
                     + 2 // the "  " before "[diff]"
             } else {
@@ -5348,7 +6291,12 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
             // Clickable regions at actual character positions (not hardcoded to right edge)
             let screen_y = current_y as i32 - app.scroll_offset as i32;
             if screen_y >= 0 && (screen_y as u16) < inner.height {
-                if !is_read_only {
+                if is_read_only {
+                    app.clickable_regions.push(ClickableRegion {
+                        rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
+                        action: ClickAction::OpenToolModal(tool.clone()),
+                    });
+                } else {
                     // Toggle region: everything before "  [diff]"
                     let toggle_width = diff_x_offset.saturating_sub(2);
                     app.clickable_regions.push(ClickableRegion {
@@ -5373,15 +6321,49 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
 
             // Inline content
             if is_read_only {
-                // ReadFile: always show content inline (no toggle)
                 if let Some(result) = &tool.result {
-                    for line in result.output.lines() {
-                        let l = Line::from(vec![
+                    let preview = preview_text_block(&result.output, READ_ONLY_TOOL_PREVIEW_LINES);
+                    if looks_like_markdown_path(path) {
+                        for rendered_line in render_markdown_prefixed(
+                            &preview.visible_text,
+                            inner.width as usize,
+                            "  │ ",
+                            Style::default().fg(theme.bg_alt),
+                            Style::default().fg(theme.fg_dim),
+                            theme,
+                        ) {
+                            current_y += visual_height_of(&rendered_line, inner.width as usize);
+                            lines.push(rendered_line);
+                        }
+                    } else {
+                        for line in preview.visible_text.lines() {
+                            push_wrapped_prefixed_lines(
+                                &mut lines,
+                                &mut current_y,
+                                "  │ ",
+                                Style::default().fg(theme.bg_alt),
+                                line,
+                                Style::default().fg(theme.fg_dim),
+                                inner.width as usize,
+                            );
+                        }
+                    }
+
+                    if preview.hidden_lines() > 0 {
+                        let hint_line = Line::from(vec![
                             Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
-                            Span::styled(line, Style::default().fg(theme.fg_dim)),
+                            Span::styled(
+                                format!(
+                                    "vista previa: {} de {} líneas · click en la herramienta para abrir completo",
+                                    preview.shown_lines, preview.total_lines
+                                ),
+                                Style::default()
+                                    .fg(theme.fg_dim)
+                                    .add_modifier(Modifier::ITALIC),
+                            ),
                         ]);
-                        current_y += visual_height_of(&l, inner.width as usize);
-                        lines.push(l);
+                        current_y += visual_height_of(&hint_line, inner.width as usize);
+                        lines.push(hint_line);
                     }
                 }
             } else if !is_collapsed {
@@ -5454,19 +6436,30 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
                     }
                 } else if let Some(result) = &tool.result {
                     // Other tools: generic output preview (Bash, Search, etc.)
-                    let output_preview: Vec<&str> = result.output.lines().take(5).collect();
-                    for line in &output_preview {
-                        let l = Line::from(vec![
-                            Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
-                            Span::styled(*line, Style::default().fg(theme.fg_dim)),
-                        ]);
-                        current_y += visual_height_of(&l, inner.width as usize);
-                        lines.push(l);
+                    let preview = preview_text_block(&result.output, GENERIC_TOOL_PREVIEW_LINES);
+                    for line in preview.visible_text.lines() {
+                        push_wrapped_prefixed_lines(
+                            &mut lines,
+                            &mut current_y,
+                            "  │ ",
+                            Style::default().fg(theme.bg_alt),
+                            line,
+                            Style::default().fg(theme.fg_dim),
+                            inner.width as usize,
+                        );
                     }
-                    if result.output.lines().count() > 5 {
+                    if preview.hidden_lines() > 0 {
                         let l = Line::from(vec![
                             Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
-                            Span::styled("...", Style::default().fg(theme.fg_dim)),
+                            Span::styled(
+                                format!(
+                                    "... {} línea(s) más · click [diff] para ver completo",
+                                    preview.hidden_lines()
+                                ),
+                                Style::default()
+                                    .fg(theme.fg_dim)
+                                    .add_modifier(Modifier::ITALIC),
+                            ),
                         ]);
                         current_y += visual_height_of(&l, inner.width as usize);
                         lines.push(l);
@@ -5475,71 +6468,37 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
             }
         }
 
-        // Message content — left bar for AI, indent for user.
-        // AI lines are pre-split at (width-2) chars so ▌ appears on every terminal row.
-        // Basic markdown: ``` fences are rendered as visual separators instead of raw text.
-        let mut in_code_block = false;
-        for raw_line in msg.content.lines() {
-            // Toggle and render markdown code fences
-            if raw_line.starts_with("```") {
-                in_code_block = !in_code_block;
-                if is_assistant {
-                    let lang = raw_line.trim_start_matches('`').trim();
-                    let fence = if in_code_block {
-                        if lang.is_empty() {
-                            "── code ──────────────────────".to_string()
-                        } else {
-                            format!("── {} ──────────────────────", lang)
-                        }
-                    } else {
-                        "──────────────────────────────".to_string()
-                    };
-                    lines.push(Line::from(vec![
-                        Span::styled("▌ ", Style::default().fg(theme.accent)),
-                        Span::styled(fence, Style::default().fg(theme.fg_dim)),
-                    ]));
-                    current_y += 1;
-                }
-                continue;
-            }
-
-            let text_fg = if in_code_block {
-                theme.fg_dim
-            } else {
-                theme.fg
-            };
-
-            if is_assistant {
-                push_wrapped_prefixed_lines(
-                    &mut lines,
-                    &mut current_y,
-                    "▌ ",
-                    Style::default().fg(theme.accent),
-                    raw_line,
-                    Style::default().fg(text_fg),
-                    inner.width as usize,
-                );
-            } else if is_user {
-                push_wrapped_prefixed_lines(
-                    &mut lines,
-                    &mut current_y,
-                    "  ",
-                    Style::default(),
-                    raw_line,
-                    Style::default().fg(theme.fg),
-                    inner.width as usize,
-                );
-            } else {
-                push_wrapped_prefixed_lines(
-                    &mut lines,
-                    &mut current_y,
-                    "",
-                    Style::default(),
-                    raw_line,
-                    Style::default().fg(theme.fg_dim),
-                    inner.width as usize,
-                );
-            }
+        let rendered_body = if is_assistant {
+            render_markdown_prefixed(
+                &msg.content,
+                inner.width as usize,
+                "▌ ",
+                Style::default().fg(theme.accent),
+                Style::default().fg(theme.fg),
+                theme,
+            )
+        } else if is_user {
+            render_markdown_prefixed(
+                &msg.content,
+                inner.width as usize,
+                "  ",
+                Style::default(),
+                Style::default().fg(theme.fg),
+                theme,
+            )
+        } else {
+            render_markdown_prefixed(
+                &msg.content,
+                inner.width as usize,
+                "",
+                Style::default(),
+                Style::default().fg(theme.fg_dim),
+                theme,
+            )
+        };
+        for rendered_line in rendered_body {
+            current_y += visual_height_of(&rendered_line, inner.width as usize);
+            lines.push(rendered_line);
         }
     }
 
@@ -5582,68 +6541,41 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
                 ]));
                 current_y += 1;
                 // Remaining thinking lines (multi-line, word-wrapped)
-                let think_available = (inner.width as usize).saturating_sub(4).max(1);
                 for raw in stream.thinking.lines() {
-                    let chars: Vec<char> = raw.chars().collect();
-                    if chars.is_empty() {
+                    if raw.is_empty() {
                         lines.push(Line::from(Span::styled(
                             "▌ ",
                             Style::default().fg(theme.accent),
                         )));
                         current_y += 1;
                     } else {
-                        let mut start = 0;
-                        while start < chars.len() {
-                            let end = (start + think_available).min(chars.len());
-                            let chunk: String = chars[start..end].iter().collect();
-                            lines.push(Line::from(vec![
-                                Span::styled("▌ ", Style::default().fg(theme.accent)),
-                                Span::styled(
-                                    chunk,
-                                    Style::default()
-                                        .fg(theme.thinking_text)
-                                        .add_modifier(Modifier::ITALIC),
-                                ),
-                            ]));
-                            current_y += 1;
-                            start = end;
-                        }
+                        push_wrapped_prefixed_lines(
+                            &mut lines,
+                            &mut current_y,
+                            "▌ ",
+                            Style::default().fg(theme.accent),
+                            raw,
+                            Style::default()
+                                .fg(theme.thinking_text)
+                                .add_modifier(Modifier::ITALIC),
+                            inner.width as usize,
+                        );
                     }
                 }
             }
 
             let content = &stream.content;
-            let stream_available = (inner.width as usize).saturating_sub(2).max(1);
-
             let push_stream_lines = |lines: &mut Vec<Line>, current_y: &mut u16, text: &str| {
-                let available = stream_available;
-                let mut in_code = false;
-                for raw in text.lines() {
-                    if raw.starts_with("```") {
-                        in_code = !in_code;
-                        continue;
-                    }
-                    let fg = if in_code { theme.fg_dim } else { theme.fg };
-                    let chars: Vec<char> = raw.chars().collect();
-                    if chars.is_empty() {
-                        lines.push(Line::from(Span::styled(
-                            "▌ ",
-                            Style::default().fg(theme.accent),
-                        )));
-                        *current_y += 1;
-                    } else {
-                        let mut start = 0;
-                        while start < chars.len() {
-                            let end = (start + available).min(chars.len());
-                            let chunk: String = chars[start..end].iter().collect();
-                            lines.push(Line::from(vec![
-                                Span::styled("▌ ", Style::default().fg(theme.accent)),
-                                Span::styled(chunk, Style::default().fg(fg)),
-                            ]));
-                            *current_y += 1;
-                            start = end;
-                        }
-                    }
+                for rendered_line in render_markdown_prefixed(
+                    text,
+                    inner.width as usize,
+                    "▌ ",
+                    Style::default().fg(theme.accent),
+                    Style::default().fg(theme.fg),
+                    theme,
+                ) {
+                    *current_y += visual_height_of(&rendered_line, inner.width as usize);
+                    lines.push(rendered_line);
                 }
             };
 
@@ -5785,18 +6717,7 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
     let line_width = inner.width as usize;
     let total_visual_lines: usize = lines
         .iter()
-        .map(|line| {
-            let line_len = line
-                .spans
-                .iter()
-                .map(|s| s.content.chars().count())
-                .sum::<usize>();
-            if line_len == 0 {
-                1
-            } else {
-                (line_len + line_width - 1) / line_width
-            }
-        })
+        .map(|line| visual_height_of(line, line_width) as usize)
         .sum();
 
     let visible_height = inner.height as usize;
@@ -5825,12 +6746,7 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
         let target = app.scroll_offset.saturating_sub(30);
         let mut found = false;
         for (i, line) in lines.iter().enumerate() {
-            let len: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
-            let vl = if len == 0 {
-                1
-            } else {
-                (len + line_width - 1) / line_width
-            };
+            let vl = visual_height_of(line, line_width) as usize;
             if vis_sum >= target {
                 start_idx = i;
                 vis_at_start = vis_sum;
@@ -5950,10 +6866,9 @@ fn render_input_area(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Them
     }
 
     let mut wrapped: Vec<Line> = Vec::new();
-    let mut idx = 0usize;
+    let display_chars: Vec<char> = styled_chars.iter().map(|(ch, _)| *ch).collect();
     let mut first = true;
-    while idx < styled_chars.len() {
-        let end = (idx + available).min(styled_chars.len());
+    for (start, end) in wrap_char_ranges(&display_chars, available) {
         let mut spans = vec![Span::styled(
             if first { prefix_first } else { prefix_next },
             Style::default().fg(theme.primary),
@@ -5961,7 +6876,7 @@ fn render_input_area(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Them
         let mut current_style: Option<Style> = None;
         let mut current_text = String::new();
 
-        for (ch, style) in &styled_chars[idx..end] {
+        for (ch, style) in &styled_chars[start..end] {
             match current_style {
                 Some(active) if active == *style => current_text.push(*ch),
                 Some(active) => {
@@ -5981,7 +6896,6 @@ fn render_input_area(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Them
         }
 
         wrapped.push(Line::from(spans));
-        idx = end;
         first = false;
     }
 
@@ -6017,23 +6931,9 @@ fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Them
         return;
     }
 
-    let llm_status = Some(app.context_meter_text());
-
     let (icon, text, color) = match &app.status {
         AppStatus::Starting => ("◐", "Starting".to_string(), theme.warning),
-        AppStatus::Ready => (
-            "◉",
-            if llm_status.is_some() {
-                "Listo".to_string()
-            } else {
-                "LLM no configurado — crea codex-client.toml o ~/.blazer/client.toml".to_string()
-            },
-            if llm_status.is_some() {
-                theme.success
-            } else {
-                theme.warning
-            },
-        ),
+        AppStatus::Ready => ("◉", "Listo".to_string(), theme.success),
         AppStatus::Generating => {
             // Show context-aware status based on what tool is active (opencode pattern)
             let ctx = if let Some(ref stream) = app.streaming_response {
@@ -6068,19 +6968,22 @@ fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Them
 
     // Show queued count if messages are waiting
     let queue_hint = if !app.queued_messages.is_empty() {
-        format!(" │ {} en cola", app.queued_messages.len())
+        format!(" · {} en cola", app.queued_messages.len())
     } else {
         String::new()
+    };
+
+    let shortcuts = if matches!(app.status, AppStatus::WaitingApproval) {
+        "↑↓ navegar · Enter confirmar · 1/2/3 atajo · Esc cancelar".to_string()
+    } else {
+        "Ctrl+C copia selección · Ctrl+C×2 salir · Ctrl+Backspace/Delete palabra · Tab completa"
+            .to_string()
     };
 
     let status = Line::from(vec![
         Span::styled(format!(" {} {} ", icon, text), Style::default().fg(color)),
         Span::styled(
-            format!(
-                "│ {} │ Ctrl+C copia selección / Ctrl+C×2 salir │ Ctrl+Backspace/Delete palabra │ Tab completa{}",
-                app.context_meter_text(),
-                queue_hint
-            ),
+            format!("│ {}{}", shortcuts, queue_hint),
             Style::default().fg(theme.fg_dim),
         ),
     ]);
@@ -6514,6 +7417,457 @@ fn render_model_picker_modal(f: &mut ratatui::Frame, app: &mut App, theme: &Them
         .alignment(Alignment::Center),
         footer,
     );
+}
+
+fn render_session_picker_modal(f: &mut ratatui::Frame, app: &mut App, theme: &Theme) {
+    let Some(AppModal::SessionPicker(modal)) = app.modal.as_mut() else {
+        return;
+    };
+
+    let area = f.size();
+    let modal_width = (area.width as f32 * 0.7) as u16;
+    let modal_height = (area.height as f32 * 0.58) as u16;
+    let modal_x = (area.width - modal_width) / 2;
+    let modal_y = (area.height - modal_height) / 2;
+    let modal_area = Rect::new(modal_x, modal_y, modal_width, modal_height);
+
+    f.render_widget(Clear, modal_area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.primary))
+        .title(Span::styled(
+            format!(" {} ", modal.title),
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .style(Style::default().bg(theme.bg));
+
+    let inner = block.inner(modal_area);
+    f.render_widget(block, modal_area);
+
+    let header = Rect::new(inner.x, inner.y, inner.width, 4);
+    let header_lines = vec![
+        Line::from(vec![
+            Span::styled("Contexto: ", Style::default().fg(theme.fg_dim)),
+            Span::styled(&modal.subtitle, Style::default().fg(theme.fg)),
+        ]),
+        Line::from(Span::styled(
+            "↑↓ o Tab navegar │ Enter abrir │ Esc cerrar",
+            Style::default().fg(theme.fg_dim),
+        )),
+        Line::from(vec![
+            Span::styled("Filtro regex: ", Style::default().fg(theme.fg_dim)),
+            Span::styled(
+                if modal.filter.is_empty() {
+                    ".*"
+                } else {
+                    modal.filter.as_str()
+                },
+                Style::default().fg(theme.accent),
+            ),
+        ]),
+        Line::from(Span::styled(
+            modal
+                .regex_error
+                .as_deref()
+                .unwrap_or("Busca por título, preview, id o ruta del proyecto."),
+            Style::default().fg(if modal.regex_error.is_some() {
+                theme.error
+            } else {
+                theme.fg_dim
+            }),
+        )),
+    ];
+    f.render_widget(Paragraph::new(header_lines), header);
+
+    let body = Rect::new(
+        inner.x,
+        inner.y + 4,
+        inner.width,
+        inner.height.saturating_sub(7),
+    );
+
+    let visible_rows = body.height.max(1) as usize;
+    if !modal.filtered_indices.is_empty() {
+        if modal.selected < modal.scroll {
+            modal.scroll = modal.selected;
+        } else if modal.selected >= modal.scroll + visible_rows {
+            modal.scroll = modal.selected + 1 - visible_rows;
+        }
+    } else {
+        modal.scroll = 0;
+    }
+
+    let mut lines = Vec::new();
+    if modal.filtered_indices.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " Sin coincidencias para el filtro actual ",
+            Style::default().fg(theme.fg_dim),
+        )));
+    } else {
+        for (visible_idx, &entry_idx) in modal
+            .filtered_indices
+            .iter()
+            .enumerate()
+            .skip(modal.scroll)
+            .take(visible_rows)
+        {
+            let entry = &modal.entries[entry_idx];
+            let title = entry
+                .title
+                .as_deref()
+                .or(entry.preview.as_deref())
+                .unwrap_or("Sin título");
+            let age = humanize_age(&entry.last_updated);
+            let short_id = &entry.id[..entry.id.len().min(8)];
+            let label = format!("{}  {}  ({})", age, title, short_id);
+            let is_selected = visible_idx == modal.selected;
+            let style = if is_selected {
+                Style::default().fg(theme.bg).bg(theme.primary)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(if is_selected { " ● " } else { " ○ " }, style),
+                Span::styled(truncate_inline(&label, body.width as usize), style),
+            ]));
+        }
+    }
+
+    f.render_widget(Paragraph::new(lines), body);
+
+    let detail_area = Rect::new(inner.x, inner.y + inner.height - 3, inner.width, 2);
+    let detail_lines = if let Some(entry) = modal
+        .filtered_indices
+        .get(modal.selected)
+        .and_then(|idx| modal.entries.get(*idx))
+    {
+        vec![
+            Line::from(Span::styled(
+                truncate_inline(
+                    entry
+                        .preview
+                        .as_deref()
+                        .filter(|value| !value.trim().is_empty())
+                        .unwrap_or("Sin preview todavía."),
+                    inner.width as usize,
+                ),
+                Style::default().fg(theme.fg),
+            )),
+            Line::from(Span::styled(
+                truncate_inline(
+                    entry.project_dir.as_deref().unwrap_or("Proyecto actual"),
+                    inner.width as usize,
+                ),
+                Style::default().fg(theme.fg_dim),
+            )),
+        ]
+    } else {
+        vec![Line::from(Span::styled(
+            "No hay sesiones visibles.",
+            Style::default().fg(theme.fg_dim),
+        ))]
+    };
+    f.render_widget(Paragraph::new(detail_lines), detail_area);
+}
+
+fn render_mcp_action_picker_modal(f: &mut ratatui::Frame, app: &mut App, theme: &Theme) {
+    let Some(AppModal::McpActionPicker(modal)) = app.modal.as_mut() else {
+        return;
+    };
+
+    let area = f.size();
+    let modal_width = (area.width as f32 * 0.58) as u16;
+    let modal_height = (area.height as f32 * 0.48) as u16;
+    let modal_x = (area.width - modal_width) / 2;
+    let modal_y = (area.height - modal_height) / 2;
+    let modal_area = Rect::new(modal_x, modal_y, modal_width, modal_height);
+
+    f.render_widget(Clear, modal_area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.primary))
+        .title(Span::styled(
+            format!(" {} ", modal.title),
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .style(Style::default().bg(theme.bg));
+
+    let inner = block.inner(modal_area);
+    f.render_widget(block, modal_area);
+
+    let header = Rect::new(inner.x, inner.y, inner.width, 4);
+    let header_lines = vec![
+        Line::from(vec![
+            Span::styled("Contexto: ", Style::default().fg(theme.fg_dim)),
+            Span::styled(&modal.subtitle, Style::default().fg(theme.fg)),
+        ]),
+        Line::from(Span::styled(
+            "↑↓ o Tab navegar │ Enter aplicar │ Esc cerrar",
+            Style::default().fg(theme.fg_dim),
+        )),
+        Line::from(vec![
+            Span::styled("Filtro regex: ", Style::default().fg(theme.fg_dim)),
+            Span::styled(
+                if modal.filter.is_empty() {
+                    ".*"
+                } else {
+                    modal.filter.as_str()
+                },
+                Style::default().fg(theme.accent),
+            ),
+        ]),
+        Line::from(Span::styled(
+            modal.regex_error.as_deref().unwrap_or(
+                "Puedes reducir el listado escribiendo varias regex separadas por espacios.",
+            ),
+            Style::default().fg(if modal.regex_error.is_some() {
+                theme.error
+            } else {
+                theme.fg_dim
+            }),
+        )),
+    ];
+    f.render_widget(Paragraph::new(header_lines), header);
+
+    let body = Rect::new(
+        inner.x,
+        inner.y + 4,
+        inner.width,
+        inner.height.saturating_sub(7),
+    );
+
+    let visible_rows = body.height.max(1) as usize;
+    if !modal.filtered_indices.is_empty() {
+        if modal.selected < modal.scroll {
+            modal.scroll = modal.selected;
+        } else if modal.selected >= modal.scroll + visible_rows {
+            modal.scroll = modal.selected + 1 - visible_rows;
+        }
+    } else {
+        modal.scroll = 0;
+    }
+
+    let mut lines = Vec::new();
+    if modal.filtered_indices.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " Sin coincidencias para el filtro actual ",
+            Style::default().fg(theme.fg_dim),
+        )));
+    } else {
+        for (visible_idx, &item_idx) in modal
+            .filtered_indices
+            .iter()
+            .enumerate()
+            .skip(modal.scroll)
+            .take(visible_rows)
+        {
+            let item = &modal.items[item_idx];
+            let is_selected = visible_idx == modal.selected;
+            let style = if is_selected {
+                Style::default().fg(theme.bg).bg(theme.primary)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(if is_selected { " ● " } else { " ○ " }, style),
+                Span::styled(
+                    truncate_inline(
+                        &format!("{} — {}", item.label, item.detail),
+                        body.width as usize,
+                    ),
+                    style,
+                ),
+            ]));
+        }
+    }
+
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
+
+    let detail_area = Rect::new(inner.x, inner.y + inner.height - 3, inner.width, 2);
+    let detail_lines = if let Some(item) = modal
+        .filtered_indices
+        .get(modal.selected)
+        .and_then(|idx| modal.items.get(*idx))
+    {
+        vec![
+            Line::from(Span::styled(
+                truncate_inline(&item.detail, inner.width as usize),
+                Style::default().fg(theme.fg),
+            )),
+            Line::from(Span::styled(
+                format!("{} opciones visibles", modal.filtered_indices.len()),
+                Style::default().fg(theme.fg_dim),
+            )),
+        ]
+    } else {
+        vec![Line::from(Span::styled(
+            "No hay acciones visibles.",
+            Style::default().fg(theme.fg_dim),
+        ))]
+    };
+    f.render_widget(Paragraph::new(detail_lines), detail_area);
+}
+
+fn render_mcp_registry_picker_modal(f: &mut ratatui::Frame, app: &mut App, theme: &Theme) {
+    let Some(AppModal::McpRegistryPicker(modal)) = app.modal.as_mut() else {
+        return;
+    };
+
+    let area = f.size();
+    let modal_width = (area.width as f32 * 0.72) as u16;
+    let modal_height = (area.height as f32 * 0.62) as u16;
+    let modal_x = (area.width - modal_width) / 2;
+    let modal_y = (area.height - modal_height) / 2;
+    let modal_area = Rect::new(modal_x, modal_y, modal_width, modal_height);
+
+    f.render_widget(Clear, modal_area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.primary))
+        .title(Span::styled(
+            format!(" {} ", modal.title),
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .style(Style::default().bg(theme.bg));
+
+    let inner = block.inner(modal_area);
+    f.render_widget(block, modal_area);
+
+    let header = Rect::new(inner.x, inner.y, inner.width, 4);
+    let header_lines = vec![
+        Line::from(vec![
+            Span::styled("Fuente: ", Style::default().fg(theme.fg_dim)),
+            Span::styled(&modal.subtitle, Style::default().fg(theme.fg)),
+        ]),
+        Line::from(Span::styled(
+            "↑↓ o Tab navegar │ Enter preparar comando │ Esc cerrar",
+            Style::default().fg(theme.fg_dim),
+        )),
+        Line::from(vec![
+            Span::styled("Filtro regex: ", Style::default().fg(theme.fg_dim)),
+            Span::styled(
+                if modal.filter.is_empty() {
+                    ".*"
+                } else {
+                    modal.filter.as_str()
+                },
+                Style::default().fg(theme.accent),
+            ),
+        ]),
+        Line::from(Span::styled(
+            modal
+                .regex_error
+                .as_deref()
+                .unwrap_or("Busca por nombre, categoría o descripción."),
+            Style::default().fg(if modal.regex_error.is_some() {
+                theme.error
+            } else {
+                theme.fg_dim
+            }),
+        )),
+    ];
+    f.render_widget(Paragraph::new(header_lines), header);
+
+    let body = Rect::new(
+        inner.x,
+        inner.y + 4,
+        inner.width,
+        inner.height.saturating_sub(7),
+    );
+
+    let visible_rows = body.height.max(1) as usize;
+    if !modal.filtered_indices.is_empty() {
+        if modal.selected < modal.scroll {
+            modal.scroll = modal.selected;
+        } else if modal.selected >= modal.scroll + visible_rows {
+            modal.scroll = modal.selected + 1 - visible_rows;
+        }
+    } else {
+        modal.scroll = 0;
+    }
+
+    let mut lines = Vec::new();
+    if modal.filtered_indices.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " Sin coincidencias para el filtro actual ",
+            Style::default().fg(theme.fg_dim),
+        )));
+    } else {
+        for (visible_idx, &entry_idx) in modal
+            .filtered_indices
+            .iter()
+            .enumerate()
+            .skip(modal.scroll)
+            .take(visible_rows)
+        {
+            let entry = &modal.entries[entry_idx];
+            let is_selected = visible_idx == modal.selected;
+            let style = if is_selected {
+                Style::default().fg(theme.bg).bg(theme.primary)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            let categories = if entry.categories.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", entry.categories.join(", "))
+            };
+            lines.push(Line::from(vec![
+                Span::styled(if is_selected { " ● " } else { " ○ " }, style),
+                Span::styled(
+                    truncate_inline(
+                        &format!("{}{} — {}", entry.name, categories, entry.description),
+                        body.width as usize,
+                    ),
+                    style,
+                ),
+            ]));
+        }
+    }
+
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
+
+    let detail_area = Rect::new(inner.x, inner.y + inner.height - 3, inner.width, 2);
+    let detail_lines = if let Some(entry) = modal
+        .filtered_indices
+        .get(modal.selected)
+        .and_then(|idx| modal.entries.get(*idx))
+    {
+        vec![
+            Line::from(Span::styled(
+                truncate_inline(&entry.homepage, inner.width as usize),
+                Style::default().fg(theme.fg),
+            )),
+            Line::from(Span::styled(
+                truncate_inline(
+                    entry
+                        .install_command
+                        .as_deref()
+                        .unwrap_or("Sin comando instalable sugerido."),
+                    inner.width as usize,
+                ),
+                Style::default().fg(theme.fg_dim),
+            )),
+        ]
+    } else {
+        vec![Line::from(Span::styled(
+            "No hay MCPs visibles.",
+            Style::default().fg(theme.fg_dim),
+        ))]
+    };
+    f.render_widget(Paragraph::new(detail_lines), detail_area);
 }
 
 fn render_diff_column(

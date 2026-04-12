@@ -96,6 +96,8 @@ impl SessionStore {
         // Also pre-create asset and memory subdirs.
         let _ = std::fs::create_dir_all(session_assets_dir(&dir, session_id));
         let _ = std::fs::create_dir_all(session_memory_dir(&dir, session_id));
+        let _ = std::fs::create_dir_all(session_state_dir(&dir, session_id));
+        let _ = std::fs::create_dir_all(session_plans_dir(&dir, session_id));
 
         let path = session_file_path(&dir, session_id);
         let is_new = !path.exists()
@@ -181,7 +183,7 @@ impl SessionStore {
         }
 
         // Keep index in sync with title/preview changes.
-        if (title.is_some() || preview.is_some()) {
+        if title.is_some() || preview.is_some() {
             if let Some(dir) = self.path.parent() {
                 let _ = update_session_index_in_dir(
                     dir,
@@ -398,12 +400,11 @@ pub async fn prune_sessions(
             if to_delete.contains(&entry.id) {
                 continue;
             }
-            let jsonl_bytes = std::fs::metadata(session_file_path(sessions_dir, &entry.id))
-                .map_or(0, |m| m.len());
+            let session_dir_bytes = dir_size(&session_dir(sessions_dir, &entry.id));
             let wt_bytes = worktrees_dir
                 .map(|d| dir_size(&d.join("sessions").join(&entry.id)))
                 .unwrap_or(0);
-            let session_bytes = jsonl_bytes + wt_bytes;
+            let session_bytes = session_dir_bytes + wt_bytes;
 
             if total + session_bytes > max_bytes {
                 to_delete.insert(entry.id.clone());
@@ -574,6 +575,24 @@ pub fn session_assets_dir(base_dir: &Path, session_id: &str) -> PathBuf {
 /// Layout: `base_dir/<session_id>/memory/`
 pub fn session_memory_dir(base_dir: &Path, session_id: &str) -> PathBuf {
     session_dir(base_dir, session_id).join("memory")
+}
+
+/// Returns the state directory for a session.
+/// Layout: `base_dir/<session_id>/state/`
+pub fn session_state_dir(base_dir: &Path, session_id: &str) -> PathBuf {
+    session_dir(base_dir, session_id).join("state")
+}
+
+/// Returns the todo persistence path for a session.
+/// Layout: `base_dir/<session_id>/state/todos.json`
+pub fn session_todos_path(base_dir: &Path, session_id: &str) -> PathBuf {
+    session_state_dir(base_dir, session_id).join("todos.json")
+}
+
+/// Returns the plans directory for a session.
+/// Layout: `base_dir/<session_id>/state/plans/`
+pub fn session_plans_dir(base_dir: &Path, session_id: &str) -> PathBuf {
+    session_state_dir(base_dir, session_id).join("plans")
 }
 
 /// One-time migration: moves any flat `<uuid>.jsonl` files in `base_dir`

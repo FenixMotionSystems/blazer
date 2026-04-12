@@ -244,12 +244,30 @@
 
 /* PR card */
 .pr-card {
-  margin: 10px; padding: 12px 14px;
-  background: rgba(74,222,128,0.05);
-  border: 1px solid rgba(74,222,128,0.2);
-  border-radius: var(--r); flex-shrink: 0;
+  margin: 16px; padding: 16px;
+  background: rgba(74, 222, 128, 0.04);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(74, 222, 128, 0.15);
+  border-radius: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: 0 8px 24px rgba(74, 222, 128, 0.08);
 }
-.pr-title { font-size: 12.5px; color: var(--green); margin-bottom: 6px; }
-.pr-link { font-size: 12px; color: var(--blue); text-decoration: none; }
-.pr-link:hover { text-decoration: underline; }
+.pr-title { 
+  font-size: 13px; font-weight: 600; color: var(--green); 
+  display: flex; align-items: center; gap: 6px;
+}
+.pr-link { 
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 8px 12px; border-radius: 8px;
+  background: color-mix(in srgb, var(--green) 15%, transparent);
+  color: var(--green); font-size: 12.5px; font-weight: 500;
+  text-decoration: none; transition: all 0.2s ease;
+  border: 1px solid rgba(74, 222, 128, 0.2);
+}
+.pr-link:hover { 
+  background: var(--green); color: black;
+  transform: translateY(-1px);
+}
 </style>

@@ -1,4 +1,5 @@
-use serde_json::Value;
+use codex_common::tools::ToolType;
+use serde_json::{json, Value};
 use std::process::Command;
 use walkdir::WalkDir;
 
@@ -18,7 +19,10 @@ pub async fn search(args: &Value) -> anyhow::Result<String> {
     // "path" restricts the search to a specific file or directory
     let path = args.get("path").and_then(|v| v.as_str());
 
-    let file_pattern = args.get("file_pattern").and_then(|v| v.as_str());
+    let file_pattern = args
+        .get("glob")
+        .and_then(|v| v.as_str())
+        .or_else(|| args.get("file_pattern").and_then(|v| v.as_str()));
 
     let case_sensitive = args
         .get("case_sensitive")
@@ -117,7 +121,12 @@ pub async fn search_fallback(args: &Value) -> anyhow::Result<String> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'pattern' argument"))?;
 
-    let file_pattern = args.get("file_pattern").and_then(|v| v.as_str());
+    let file_pattern = args
+        .get("glob")
+        .and_then(|v| v.as_str())
+        .or_else(|| args.get("file_pattern").and_then(|v| v.as_str()));
+
+    let base_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
 
     let case_sensitive = args
         .get("case_sensitive")
@@ -126,7 +135,7 @@ pub async fn search_fallback(args: &Value) -> anyhow::Result<String> {
 
     let mut results = Vec::new();
 
-    for entry in WalkDir::new(".")
+    for entry in WalkDir::new(base_path)
         .into_iter()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file())
@@ -168,4 +177,237 @@ pub async fn search_fallback(args: &Value) -> anyhow::Result<String> {
     } else {
         Ok(results.join("\n"))
     }
+}
+
+#[derive(Clone)]
+struct ToolSearchEntry {
+    tool: ToolType,
+    keywords: &'static [&'static str],
+}
+
+const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
+    ToolSearchEntry {
+        tool: ToolType::ReadFile,
+        keywords: &["file", "read", "content", "cat", "inspect"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::WriteFile,
+        keywords: &["file", "write", "create", "save", "overwrite"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::EditFile,
+        keywords: &["edit", "replace", "patch", "modify", "file"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::ListDir,
+        keywords: &["ls", "list", "directory", "tree", "files"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::MoveFile,
+        keywords: &["move", "rename", "mv", "path"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::CopyFile,
+        keywords: &["copy", "duplicate", "cp", "file"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::Grep,
+        keywords: &["grep", "regex", "search", "content", "match"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::Glob,
+        keywords: &["glob", "find", "pattern", "files", "paths"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::Bash,
+        keywords: &["shell", "bash", "command", "run", "terminal"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::Git,
+        keywords: &["git", "branch", "commit", "diff", "pr"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::WebFetch,
+        keywords: &["web", "fetch", "url", "page", "http", "docs"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::WebSearch,
+        keywords: &["web", "search", "internet", "research", "current"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::ImageAnalysis,
+        keywords: &["image", "vision", "screenshot", "analyze"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::SubAgent,
+        keywords: &["agent", "delegate", "parallel", "worker"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::Lsp,
+        keywords: &["lsp", "hover", "definition", "references", "diagnostics"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::AskUser,
+        keywords: &["ask", "user", "question", "clarify", "choice"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::TodoCreate,
+        keywords: &["todo", "task", "plan", "checklist", "create"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::TodoEdit,
+        keywords: &["todo", "task", "update", "status", "priority"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::TodoDelete,
+        keywords: &["todo", "task", "delete", "remove"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::TodoComplete,
+        keywords: &["todo", "task", "complete", "done"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::TodoReorder,
+        keywords: &["todo", "task", "reorder", "plan"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::TodoRead,
+        keywords: &["todo", "task", "list", "read"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::McpCall,
+        keywords: &["mcp", "tool", "external", "server"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::HostCapabilities,
+        keywords: &[
+            "host",
+            "capabilities",
+            "workspace",
+            "attachments",
+            "artifacts",
+        ],
+    },
+    ToolSearchEntry {
+        tool: ToolType::ToolSearch,
+        keywords: &["tool", "search", "schema", "discover", "capabilities"],
+    },
+];
+
+fn render_tool_summary(tool: ToolType, include_schema: bool) -> Value {
+    let mut item = json!({
+        "name": tool.name(),
+        "description": tool.description(),
+        "guidance": tool.guidance(),
+        "read_only": tool.is_read_only(),
+        "destructive": tool.is_destructive(),
+        "network": tool.is_network(),
+    });
+
+    if include_schema {
+        item["parameters"] = tool.parameters_schema();
+    }
+
+    item
+}
+
+pub async fn tool_search(args: &Value) -> anyhow::Result<String> {
+    let query = args
+        .get("query")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Missing 'query' argument"))?;
+
+    let max_results = args
+        .get("max_results")
+        .and_then(|v| v.as_u64())
+        .map(|value| value as usize)
+        .unwrap_or(5)
+        .clamp(1, 20);
+
+    let include_schema = args
+        .get("include_schema")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    if let Some(selection) = query.strip_prefix("select:") {
+        let names = selection
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>();
+
+        let mut matches = Vec::new();
+        for requested in names {
+            if let Some(tool) = ToolType::from_name(requested) {
+                matches.push(render_tool_summary(tool, include_schema));
+            }
+        }
+
+        if matches.is_empty() {
+            return Ok(json!({
+                "query": query,
+                "matches": [],
+                "message": "No matching tools found. Try a broader keyword search or a canonical tool name."
+            })
+            .to_string());
+        }
+
+        return Ok(serde_json::to_string_pretty(&json!({
+            "query": query,
+            "matches": matches
+        }))?);
+    }
+
+    let terms = query
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+
+    let mut scored = TOOL_SEARCH_CATALOG
+        .iter()
+        .filter_map(|entry| {
+            let mut score = 0usize;
+            let name = entry.tool.name().to_lowercase();
+            let description = entry.tool.description().to_lowercase();
+
+            for term in &terms {
+                if name == *term {
+                    score += 30;
+                } else if name.contains(term) {
+                    score += 12;
+                }
+
+                if description.contains(term) {
+                    score += 5;
+                }
+
+                for keyword in entry.keywords {
+                    if *keyword == term {
+                        score += 10;
+                    } else if keyword.contains(term) {
+                        score += 4;
+                    }
+                }
+            }
+
+            (score > 0).then_some((score, entry.tool.clone()))
+        })
+        .collect::<Vec<_>>();
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name().cmp(b.1.name())));
+    scored.truncate(max_results);
+
+    let matches = scored
+        .into_iter()
+        .map(|(_, tool)| render_tool_summary(tool, include_schema))
+        .collect::<Vec<_>>();
+
+    Ok(serde_json::to_string_pretty(&json!({
+        "query": query,
+        "matches": matches,
+        "hint": "Use select:tool_name to request exact tool details, or call host_capabilities(topic) for runtime-specific server information."
+    }))?)
 }

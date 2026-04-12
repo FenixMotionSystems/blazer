@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // =============================================================================
@@ -276,6 +277,46 @@ impl TodoList {
     /// Read the current list of items.
     pub fn read(&self) -> &[TodoItem] {
         &self.items
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn load_from_path(path: &Path) -> anyhow::Result<Self> {
+        if !path.exists() {
+            return Ok(Self::new());
+        }
+
+        let raw = std::fs::read_to_string(path)?;
+        let list = serde_json::from_str::<Self>(&raw).unwrap_or_else(|_| Self::new());
+        Ok(list)
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let serialized = serde_json::to_string_pretty(self)?;
+        std::fs::write(path, serialized)?;
+        Ok(())
+    }
+
+    pub fn render_for_humans(&self) -> String {
+        if self.items.is_empty() {
+            return "TODO LIST: (empty)".into();
+        }
+
+        self.items
+            .iter()
+            .map(|item| {
+                format!(
+                    "[{}] [{}] #{} {}",
+                    item.status, item.priority, item.id, item.title
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     // -------------------------------------------------------------------------

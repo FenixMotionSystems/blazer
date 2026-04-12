@@ -1,7 +1,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use axum::extract::multipart::Field;
 use axum::extract::Multipart;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -89,10 +89,12 @@ pub fn workspace_root_dir(base_dir: &Path) -> PathBuf {
     base_dir.join("workspaces").join(current_workspace_id())
 }
 
+pub fn workspace_sessions_dir(base_dir: &Path) -> PathBuf {
+    workspace_root_dir(base_dir).join("sessions")
+}
+
 pub fn session_workspace_dir(base_dir: &Path, session_id: &str) -> PathBuf {
-    workspace_root_dir(base_dir)
-        .join("sessions")
-        .join(session_id)
+    workspace_sessions_dir(base_dir).join(session_id)
 }
 
 pub fn attachments_dir(base_dir: &Path, session_id: &str) -> PathBuf {
@@ -109,6 +111,10 @@ pub fn scratch_dir(base_dir: &Path, session_id: &str) -> PathBuf {
 
 pub fn logs_dir(base_dir: &Path, session_id: &str) -> PathBuf {
     session_workspace_dir(base_dir, session_id).join("logs")
+}
+
+pub fn repo_worktree_dir(base_dir: &Path, session_id: &str) -> PathBuf {
+    session_workspace_dir(base_dir, session_id).join("repo")
 }
 
 pub fn workspace_memory_dir(base_dir: &Path) -> PathBuf {
@@ -151,6 +157,98 @@ pub async fn save_uploads(
         scratch_dir: scratch_dir(base_dir, session_id).display().to_string(),
         logs_dir: logs_dir(base_dir, session_id).display().to_string(),
     })
+}
+
+pub async fn save_base64_uploads(
+    base_dir: &Path,
+    session_id: &str,
+    attachments: Vec<String>,
+) -> Result<UploadResponse> {
+    let workspace_dir = ensure_session_workspace(base_dir, session_id).await?;
+    let attach_dir = workspace_dir.join("attachments");
+    let mut files = Vec::new();
+
+    for data_url in attachments {
+        files.push(save_base64_item(&attach_dir, session_id, &data_url).await?);
+    }
+
+    Ok(UploadResponse {
+        files,
+        workspace_id: current_workspace_id(),
+        workspace_root: workspace_root_dir(base_dir).display().to_string(),
+        workspace_dir: workspace_dir.display().to_string(),
+        attachments_dir: attach_dir.display().to_string(),
+        artifacts_dir: artifacts_dir(base_dir, session_id).display().to_string(),
+        scratch_dir: scratch_dir(base_dir, session_id).display().to_string(),
+        logs_dir: logs_dir(base_dir, session_id).display().to_string(),
+    })
+}
+
+async fn save_base64_item(
+    attachments_dir: &Path,
+    session_id: &str,
+    data_url: &str,
+) -> Result<SessionFileRecord> {
+    // Expected format: "data:<mime>;name=<filename>;base64,<data>"
+    // Simplified regex-less parsing:
+    let parts: Vec<&str> = data_url.splitn(2, ',').collect();
+    if parts.len() < 2 {
+        return Err(anyhow::anyhow!("Invalid data URL format"));
+    }
+
+    let header = parts[0];
+    let base64_data = parts[1];
+
+    let mime_type = header
+        .split(';')
+        .find(|s| s.starts_with("data:"))
+        .map(|s| &s[5..])
+        .unwrap_or("application/octet-stream");
+
+    let original_name = header
+        .split(';')
+        .find(|s| s.starts_with("name="))
+        .map(|s| &s[5..])
+        .unwrap_or("upload.bin")
+        .to_string();
+
+    let bytes = B64.decode(base64_data)?;
+    let kind = classify_file_kind(&original_name, mime_type);
+    let file_id = Uuid::new_v4().to_string();
+    let stored_name = format!("{}-{}", file_id, sanitize_filename(&original_name));
+    let file_path = attachments_dir.join(&stored_name);
+
+    let mut file = fs::File::create(&file_path).await?;
+    file.write_all(&bytes).await?;
+    file.flush().await?;
+
+    let (text_preview, parse_status) = extract_preview(&bytes, &original_name, mime_type, &kind);
+    let record = SessionFileRecord {
+        id: file_id.clone(),
+        session_id: session_id.to_string(),
+        original_name,
+        stored_name,
+        relative_path: format!(
+            "workspaces/{}/sessions/{}/attachments/{}",
+            current_workspace_id(),
+            session_id,
+            file_path
+                .file_name()
+                .and_then(|v| v.to_str())
+                .unwrap_or_default()
+        ),
+        absolute_path: file_path.display().to_string(),
+        mime_type: mime_type.to_string(),
+        kind: kind.as_str().to_string(),
+        size_bytes: bytes.len() as u64,
+        created_at: Utc::now().to_rfc3339(),
+        text_preview,
+        parse_status,
+    };
+
+    let meta_path = attachments_dir.join(format!("{}.json", file_id));
+    fs::write(&meta_path, serde_json::to_string_pretty(&record)?).await?;
+    Ok(record)
 }
 
 pub async fn load_session_file(
@@ -368,13 +466,18 @@ fn extract_preview(
             Ok(_) => (None, "docx_empty".to_string()),
             Err(_) => (None, "docx_parse_failed".to_string()),
         },
-        SessionFileKind::Pdf => {
-            let hint = format!(
-                "PDF uploaded at {}. Backend PDF text extraction is not enabled yet; use workspace tools on the file path.",
-                name
-            );
-            (Some(hint), "pdf_stored_no_text_extract".to_string())
-        }
+        SessionFileKind::Pdf => match pdf_extract::extract_text_from_mem(bytes) {
+            Ok(text) if !text.trim().is_empty() => {
+                (Some(truncate_preview(&text)), "parsed_pdf".to_string())
+            }
+            _ => (
+                Some(format!(
+                    "PDF stored at {}. Text extraction failed or empty; use workspace tools.",
+                    name
+                )),
+                "pdf_stored".to_string(),
+            ),
+        },
         SessionFileKind::Image => (
             Some(format!(
                 "Image uploaded ({}). Model vision support required for native understanding.",

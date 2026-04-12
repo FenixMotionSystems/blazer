@@ -13,24 +13,12 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use codex_core::{
-    load_session_index_in_dir, remove_from_session_index_in_dir, session_dir, SessionIndexEntry,
-};
-use serde::{Deserialize, Serialize};
+use codex_core::{load_session_index_in_dir, remove_from_session_index_in_dir, session_dir};
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
 use tracing::warn;
 
-use crate::{config::Config, sessions_dir};
-
-// ---------------------------------------------------------------------------
-// Shared state accessor
-// ---------------------------------------------------------------------------
-
-#[derive(Clone)]
-pub struct SessionsState {
-    pub config: Arc<Config>,
-}
+use crate::{legacy_sessions_dir, sessions_dir};
 
 // ---------------------------------------------------------------------------
 // GET /api/sessions
@@ -84,6 +72,19 @@ pub async fn delete_session_handler(
 
     // Remove from index
     let _ = remove_from_session_index_in_dir(&dir, &id);
+
+    let legacy_dir = legacy_sessions_dir(&state.config);
+    if legacy_dir != dir {
+        let legacy_session_dir = session_dir(&legacy_dir, &id);
+        if legacy_session_dir.exists() {
+            let _ = std::fs::remove_dir_all(&legacy_session_dir);
+        }
+        let legacy_flat = legacy_dir.join(format!("{}.jsonl", &id));
+        if legacy_flat.exists() {
+            let _ = std::fs::remove_file(&legacy_flat);
+        }
+        let _ = remove_from_session_index_in_dir(&legacy_dir, &id);
+    }
 
     // Also clean up any separate worktrees_dir entry (legacy)
     let wt = PathBuf::from(&state.config.storage.worktrees_dir)
@@ -201,7 +202,7 @@ pub async fn import_session_handler(
 
 /// Build a .tar.zstd of a session directory in memory.
 async fn build_session_archive(
-    session_id: &str,
+    _session_id: &str,
     session_dir_path: &std::path::Path,
 ) -> anyhow::Result<Vec<u8>> {
     use tar::Builder;

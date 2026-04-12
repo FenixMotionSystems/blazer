@@ -55,6 +55,7 @@ pub fn is_read_only(tool: &ToolType) -> bool {
             | ToolType::Glob
             | ToolType::WebFetch
             | ToolType::WebSearch
+            | ToolType::ToolSearch
             | ToolType::HostCapabilities
     )
 }

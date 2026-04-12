@@ -1,0 +1,43 @@
+{
+  "providers": [
+    {
+      "id": "openrouter",
+      "label": "OpenRouter",
+      "source": "cloud",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "defaultModel": "google/gemma-4-26b-a4b-it:free",
+      "models": [
+        "google/gemma-4-26b-a4b-it:free",
+        "arcee-ai/trinity-large-preview:free"
+      ],
+      "apiKeyEnv": "OPENROUTER_API_KEY",
+      "contextSize": 32768,
+      "provider": "openai_compat"
+    },
+    {
+      "id": "minimax",
+      "label": "MiniMax",
+      "source": "cloud",
+      "baseUrl": "https://api.minimax.io/v1",
+      "defaultModel": "MiniMax-M1",
+      "apiKeyEnv": "MINIMAX_API_KEY",
+      "provider": "openai_compat"
+    },
+    {
+      "id": "ollama",
+      "label": "Ollama",
+      "source": "local",
+      "baseUrl": "http://localhost:11434",
+      "defaultModel": "llama3.2",
+      "provider": "openai_compat"
+    },
+    {
+      "id": "lmstudio",
+      "label": "LM Studio",
+      "source": "local",
+      "baseUrl": "http://localhost:1234",
+      "defaultModel": "local-model",
+      "provider": "openai_compat"
+    }
+  ]
+}

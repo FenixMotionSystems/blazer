@@ -1,16 +1,39 @@
-<script lang="ts">
-  import { app } from '$lib/stores/app.svelte';
+  import { app, fetchGithubAccounts, fetchGithubRepos } from '$lib/stores/app.svelte';
+  import { sendSocketMessage } from '$lib/stores/ws.svelte';
+  import { onMount } from 'svelte';
 
   let repo   = $state(app.githubRepos[0] ?? '');
   let branch = $state('main');
   let prompt = $state('');
 
+  onMount(() => {
+    fetchGithubAccounts();
+  });
+
   function launch() {
     if (!prompt.trim()) return;
-    // TODO: POST to /api/coder/jobs
-    app.coderState = 'running';
-    app.activeJobId = app.coderJobs[0]?.id ?? null;
+    sendSocketMessage({
+      type: 'launch_coder_job',
+      session_id: app.activeChatId ?? crypto.randomUUID(),
+      repo,
+      base_branch: branch,
+      prompt
+    });
   }
+
+  function connectGitHub() {
+    sendSocketMessage({ type: 'github_connect' });
+  }
+
+  function pickAccount(login: string) {
+    fetchGithubRepos(login);
+  }
+
+  $effect(() => {
+    if (app.githubRepos.length > 0 && !repo) {
+      repo = app.githubRepos[0];
+    }
+  });
 </script>
 
 <div class="job-form">
@@ -25,18 +48,22 @@
       </svg>
     </div>
     <div class="gh-info">
-      {#if app.githubUser}
-        <b>@{app.githubUser}</b>
-        <span>GitHub linked · repos synced</span>
+      {#if app.githubAccounts.length > 0}
+        <b>@{app.githubAccounts[0].login}</b>
+        <span>GitHub linked · {app.githubRepos.length} repos available</span>
       {:else}
         <b>GitHub account</b>
         <span>Link to browse repos and push on your behalf</span>
       {/if}
     </div>
-    {#if app.githubUser}
-      <span class="gh-badge linked">✓ Linked</span>
+    {#if app.githubAccounts.length > 0}
+      {#if app.githubRepos.length === 0}
+        <button class="gh-badge connect" onclick={() => pickAccount(app.githubAccounts[0].login)}>Sync repos</button>
+      {:else}
+        <span class="gh-badge linked">✓ Linked</span>
+      {/if}
     {:else}
-      <button class="gh-badge connect">Connect GitHub</button>
+      <button class="gh-badge connect" onclick={connectGitHub}>Connect GitHub</button>
     {/if}
   </div>
 

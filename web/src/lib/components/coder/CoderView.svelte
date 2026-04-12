@@ -5,6 +5,7 @@
   import JobForm    from './JobForm.svelte';
   import Pipeline   from './Pipeline.svelte';
   import AgentLog   from './AgentLog.svelte';
+  import GithubModal from './GithubModal.svelte';
 
   const activeJob = $derived(
     app.coderJobs.find(j => j.id === app.activeJobId) ?? null
@@ -46,6 +47,8 @@
       <AgentLog job={activeJob} />
     </div>
   {/if}
+
+  <GithubModal />
 </div>
 
 <style>

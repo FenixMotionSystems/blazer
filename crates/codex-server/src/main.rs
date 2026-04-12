@@ -1,7 +1,7 @@
 use anyhow::Result;
 use axum::{
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
         Json, Multipart, Path, Query, State,
     },
     http::StatusCode,
@@ -12,10 +12,11 @@ use axum::{
 use codex_common::llm::{create_provider, ChatInput, ChatMessage as LlmChatMessage, StreamEvent};
 use codex_common::{
     build_system_prompt_with_workspace, ClientMessage, ClientSurface, FimRequest, FimResponse,
-    PromptExecutionMode, PromptProfile, PromptWorkload, ServerMessage,
+    PromptExecutionMode, PromptProfile, PromptWorkload, ServerMessage, ToolType,
 };
 use codex_core::{
-    load_protocol_session, load_protocol_sessions, AgentBuilder, AgentMessage, SessionStore,
+    find_project_root, load_protocol_session, load_protocol_sessions, run_git, AgentBuilder,
+    AgentMessage, SessionStore, WorkspaceChangeHook, Worktree, WorktreeManager, WorktreeStatus,
 };
 use futures::{SinkExt, StreamExt};
 use std::path::PathBuf;
@@ -26,20 +27,23 @@ use tower_http::{
     cors::{Any, CorsLayer},
     services::{ServeDir, ServeFile},
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 mod backend;
+mod coder;
 mod config;
 mod files;
+mod github;
 mod host_capabilities;
 mod mcp_config;
 mod sessions;
 
 use backend::{BackendManager, RefreshModelsRequest, SelectBackendRequest, UpdateBackendRequest};
+use codex_mcp::McpDetectionHook;
 use config::Config;
 use files::{
     attachment_context_note, ensure_session_workspace, list_session_files, load_session_file,
-    save_uploads,
+    repo_worktree_dir, save_base64_uploads, save_uploads, workspace_sessions_dir,
 };
 use host_capabilities::{build_host_capabilities_manifest, build_host_capabilities_prompt_hint};
 use sessions::{
@@ -48,14 +52,35 @@ use sessions::{
 
 /// Returns the sessions base directory from config.
 pub(crate) fn sessions_dir(config: &Config) -> PathBuf {
+    sessions_dir_for_surface(config, None)
+}
+
+pub(crate) fn sessions_dir_for_surface(config: &Config, surface: Option<ClientSurface>) -> PathBuf {
+    let surface = surface.unwrap_or(config.agent.default_surface);
+    workspace_sessions_dir(&PathBuf::from(&config.storage.worktrees_dir)).join(surface.as_str())
+}
+
+pub(crate) fn legacy_sessions_dir(config: &Config) -> PathBuf {
     PathBuf::from(&config.storage.sessions_dir)
 }
 
 #[derive(Clone)]
-struct AppState {
-    config: Arc<Config>,
-    backend: Arc<BackendManager>,
-    mcp_manager: Arc<RwLock<Option<Arc<codex_mcp::McpConnectionManager>>>>,
+pub struct AppState {
+    pub config: Arc<Config>,
+    pub backend: Arc<BackendManager>,
+    pub mcp_manager: Arc<RwLock<Option<Arc<codex_mcp::McpConnectionManager>>>>,
+    pub github: Arc<RwLock<github::GithubState>>,
+    pub coder_manager: Arc<coder::CoderManager>,
+    pub injection_channels:
+        Arc<RwLock<std::collections::HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>>>,
+}
+
+#[derive(Clone, Debug)]
+struct AutonomousRepoContext {
+    project_root: PathBuf,
+    repo_dir: PathBuf,
+    base_ref: String,
+    branch: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -174,10 +199,50 @@ struct McpPromptArgumentView {
     required: bool,
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpRegistryResponse {
+    entries: Vec<McpRegistryEntryView>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpRegistryEntryView {
+    name: String,
+    description: String,
+    homepage: String,
+    install_command: Option<String>,
+    categories: Vec<String>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct McpRegistryQuery {
+    query: Option<String>,
+}
+
 #[derive(serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct McpFilterQuery {
     server: Option<String>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ToolSchemaQuery {
+    provider: Option<String>,
+    model: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolCatalogItemView {
+    id: String,
+    description: String,
+    parameters: serde_json::Value,
+    guidance: serde_json::Value,
+    read_only: bool,
+    destructive: bool,
+    network: bool,
 }
 
 fn normalize_inline_text(value: &str) -> String {
@@ -246,6 +311,176 @@ fn metadata_needs_refresh(
         || session_preview.unwrap_or("").trim().is_empty()
 }
 
+fn copy_dir_recursive(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)?.flatten() {
+        let source_path = entry.path();
+        let target_path = to.join(entry.file_name());
+        if source_path.is_dir() {
+            copy_dir_recursive(&source_path, &target_path)?;
+        } else {
+            std::fs::copy(&source_path, &target_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn move_dir_with_fallback(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            copy_dir_recursive(from, to)?;
+            std::fs::remove_dir_all(from)?;
+            Ok(())
+        }
+    }
+}
+
+fn current_project_root() -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    find_project_root(Some(&cwd))
+}
+
+fn is_git_repo(path: &std::path::Path) -> bool {
+    run_git(path, &["rev-parse", "--is-inside-work-tree"]).is_ok()
+}
+
+fn git_branch(path: &std::path::Path) -> Option<String> {
+    run_git(path, &["branch", "--show-current"])
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+async fn ensure_autonomous_repo_context(
+    config: &Config,
+    session_id: &str,
+    task_description: &str,
+) -> Result<Option<AutonomousRepoContext>> {
+    let Some(project_root) = current_project_root() else {
+        return Ok(None);
+    };
+    if !is_git_repo(&project_root) {
+        return Ok(None);
+    }
+
+    let storage_root = PathBuf::from(&config.storage.worktrees_dir);
+    let _ = ensure_session_workspace(&storage_root, session_id).await?;
+    let repo_dir = repo_worktree_dir(&storage_root, session_id);
+
+    if is_git_repo(&repo_dir) {
+        let base_ref = git_branch(&project_root).unwrap_or_else(|| "HEAD".to_string());
+        let branch = git_branch(&repo_dir);
+        return Ok(Some(AutonomousRepoContext {
+            project_root,
+            repo_dir,
+            base_ref,
+            branch,
+        }));
+    }
+
+    if repo_dir.exists() {
+        let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+
+    let manager = WorktreeManager::new(&project_root);
+    let base_ref = manager
+        .current_branch()?
+        .unwrap_or_else(|| "HEAD".to_string());
+    let worktree = manager.create_at_path(session_id, task_description, &base_ref, &repo_dir)?;
+
+    Ok(Some(AutonomousRepoContext {
+        project_root,
+        repo_dir,
+        base_ref,
+        branch: Some(worktree.branch),
+    }))
+}
+
+fn cleanup_autonomous_repo_context(config: &Config, session_id: &str) {
+    let Some(project_root) = current_project_root() else {
+        return;
+    };
+    if !is_git_repo(&project_root) {
+        return;
+    }
+
+    let storage_root = PathBuf::from(&config.storage.worktrees_dir);
+    let repo_dir = repo_worktree_dir(&storage_root, session_id);
+    if !repo_dir.exists() || !is_git_repo(&repo_dir) {
+        return;
+    }
+
+    let branch = git_branch(&repo_dir).unwrap_or_else(|| format!("codex/{}", session_id));
+    let manager = WorktreeManager::new(&project_root);
+    let worktree = Worktree {
+        branch: branch.clone(),
+        base_branch: "HEAD".to_string(),
+        path: repo_dir.clone(),
+        session_id: session_id.to_string(),
+        task_description: "autonomous session cleanup".to_string(),
+        status: WorktreeStatus::Active,
+        created_at: 0,
+    };
+
+    if let Err(error) = manager.remove(&worktree) {
+        warn!(
+            "Failed to remove session worktree {}: {}",
+            repo_dir.display(),
+            error
+        );
+    }
+    let _ = run_git(&project_root, &["branch", "-D", &branch]);
+}
+
+fn migrate_sessions_base_dir(
+    legacy_dir: &std::path::Path,
+    target_dir: &std::path::Path,
+) -> Result<usize> {
+    if legacy_dir == target_dir || !legacy_dir.exists() {
+        return Ok(0);
+    }
+
+    std::fs::create_dir_all(target_dir)?;
+    let mut migrated = 0usize;
+
+    let _ = codex_core::migrate_flat_sessions(legacy_dir);
+
+    for entry in std::fs::read_dir(legacy_dir)?.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy().to_string();
+
+        if name == "index.json" {
+            let target_index = target_dir.join("index.json");
+            if !target_index.exists() {
+                let _ = std::fs::copy(&path, &target_index);
+            }
+            continue;
+        }
+
+        if !path.is_dir() {
+            continue;
+        }
+
+        let Some(session_id) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let target_session_dir = codex_core::session_dir(target_dir, session_id);
+        if target_session_dir.exists() {
+            continue;
+        }
+        if !codex_core::session_file_path(legacy_dir, session_id).exists() {
+            continue;
+        }
+
+        move_dir_with_fallback(&path, &target_session_dir)?;
+        migrated += 1;
+    }
+
+    Ok(migrated)
+}
+
 async fn complete_with_backend(
     state: Arc<AppState>,
     system: String,
@@ -278,8 +513,12 @@ async fn complete_with_backend(
     Ok(content.trim().to_string())
 }
 
-async fn ensure_session_metadata(state: Arc<AppState>, session_id: String) -> Result<()> {
-    let dir = sessions_dir(&state.config);
+async fn ensure_session_metadata(
+    state: Arc<AppState>,
+    session_id: String,
+    surface: ClientSurface,
+) -> Result<()> {
+    let dir = sessions_dir_for_surface(&state.config, Some(surface));
     let Some((session, messages)) = load_protocol_session(&dir, &session_id)? else {
         return Ok(());
     };
@@ -382,18 +621,37 @@ async fn main() -> Result<()> {
         config: config.clone(),
         backend,
         mcp_manager: Arc::new(RwLock::new(mcp_manager)),
+        github: Arc::new(RwLock::new(github::GithubState::new(
+            dirs::home_dir()
+                .unwrap_or_default()
+                .join(".blazer/github_accounts.json"),
+        ))),
+        coder_manager: Arc::new(coder::CoderManager::new()),
+        injection_channels: Arc::new(RwLock::new(std::collections::HashMap::new())),
     };
 
     // Background: migrate flat sessions + prune on startup.
     {
-        let sess_dir = PathBuf::from(&config.storage.sessions_dir);
-        let wt_dir = PathBuf::from(&config.storage.worktrees_dir);
+        let sess_dir = sessions_dir(&config);
+        let legacy_dir = legacy_sessions_dir(&config);
         let policy = codex_core::SessionRetentionPolicy {
             retention_days: config.storage.session_retention_days,
             max_count: config.storage.session_max_count,
             max_total_mb: config.storage.session_max_total_mb,
         };
         tokio::spawn(async move {
+            if legacy_dir != sess_dir {
+                match migrate_sessions_base_dir(&legacy_dir, &sess_dir) {
+                    Ok(n) if n > 0 => info!(
+                        "Session migration: moved {} workspace sessions into {}",
+                        n,
+                        sess_dir.display()
+                    ),
+                    Ok(_) => {}
+                    Err(e) => warn!("Session base-dir migration failed: {}", e),
+                }
+            }
+
             // One-time migration: flat <uuid>.jsonl → <uuid>/conversation.jsonl
             match codex_core::migrate_flat_sessions(&sess_dir) {
                 Ok(n) if n > 0 => info!("Session migration: moved {} sessions to new layout", n),
@@ -401,7 +659,7 @@ async fn main() -> Result<()> {
                 Err(e) => warn!("Session migration failed: {}", e),
             }
             // Prune old sessions according to retention policy
-            match codex_core::prune_sessions(&sess_dir, Some(&wt_dir), &policy).await {
+            match codex_core::prune_sessions(&sess_dir, None, &policy).await {
                 Ok(n) if n > 0 => info!("Session pruning: removed {} sessions", n),
                 Ok(_) => {}
                 Err(e) => warn!("Session pruning failed: {}", e),
@@ -433,10 +691,13 @@ async fn main() -> Result<()> {
         .route("/api/backend/update", post(update_backend_handler))
         .route("/api/backend/refresh-models", post(refresh_models_handler))
         .route("/api/backend/complete", post(backend_complete_handler))
+        .route("/api/tools", get(tools_handler))
+        .route("/api/tools/schema", get(tool_schema_handler))
         .route("/api/mcp", get(mcp_overview_handler))
         .route("/api/mcp/config", get(mcp_config_path_handler))
         .route("/api/mcp/config/upsert", post(mcp_config_upsert_handler))
         .route("/api/mcp/config/remove", post(mcp_config_remove_handler))
+        .route("/api/mcp/registry", get(mcp_registry_handler))
         .route("/api/mcp/reload", post(mcp_reload_handler))
         .route("/api/mcp/connect/:name", post(mcp_connect_handler))
         .route("/api/mcp/disconnect/:name", post(mcp_disconnect_handler))
@@ -456,6 +717,15 @@ async fn main() -> Result<()> {
             get(download_file_handler),
         )
         .route("/api/fim", post(fim_handler))
+        // GitHub
+        .route("/api/github/accounts", get(list_github_accounts_handler))
+        .route("/api/github/connect", post(connect_github_handler))
+        .route("/api/github/disconnect", post(disconnect_github_handler))
+        .route("/api/github/repos/:login", get(list_github_repos_handler))
+        // Coder
+        .route("/api/coder/jobs", get(list_coder_jobs_handler))
+        .route("/api/coder/jobs/:id", get(get_coder_job_handler))
+        .route("/api/coder/jobs/:id/cancel", post(cancel_coder_job_handler))
         .route("/ws/chat", get(ws_chat_handler))
         .with_state(Arc::new(state))
         .layer(cors)
@@ -559,6 +829,72 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
             "code": true,
         },
         "version":     env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+async fn available_server_tools(state: &AppState) -> Vec<ToolType> {
+    let active = state.backend.active_provider_handle().await.ok();
+    let vision_supported = active
+        .as_ref()
+        .map(|provider| provider.config.vision_supported)
+        .unwrap_or(false);
+    let allow_outbound_api = state.backend.allow_outbound_api();
+    let has_mcp = active_mcp_manager(state)
+        .await
+        .map(|manager| !manager.server_names().is_empty())
+        .unwrap_or(false);
+
+    ToolType::all()
+        .iter()
+        .filter(|tool| match *tool {
+            ToolType::ImageAnalysis => vision_supported,
+            ToolType::WebFetch | ToolType::WebSearch => allow_outbound_api,
+            ToolType::McpCall => has_mcp,
+            _ => true,
+        })
+        .cloned()
+        .collect()
+}
+
+async fn tools_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let tools = available_server_tools(&state).await;
+    axum::Json(serde_json::json!({
+        "tools": tools.iter().map(ToolType::name).collect::<Vec<_>>()
+    }))
+}
+
+async fn tool_schema_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ToolSchemaQuery>,
+) -> impl IntoResponse {
+    let tools = available_server_tools(&state).await;
+    let active = state.backend.active_provider_handle().await.ok();
+    let provider = query
+        .provider
+        .or_else(|| active.as_ref().map(|value| value.id.clone()));
+    let model = query.model.or_else(|| {
+        active
+            .as_ref()
+            .and_then(|value| value.config.model_name.clone())
+    });
+
+    let items = tools
+        .into_iter()
+        .map(|tool| ToolCatalogItemView {
+            id: tool.name().to_string(),
+            description: tool.description().to_string(),
+            parameters: tool.parameters_schema(),
+            guidance: tool.guidance(),
+            read_only: tool.is_read_only(),
+            destructive: tool.is_destructive(),
+            network: tool.is_network(),
+        })
+        .collect::<Vec<_>>();
+
+    axum::Json(serde_json::json!({
+        "provider": provider,
+        "model": model,
+        "tools": items,
     }))
 }
 
@@ -838,6 +1174,39 @@ async fn mcp_config_path_handler() -> impl IntoResponse {
             axum::Json(serde_json::json!({ "error": error.to_string() })),
         ),
     }
+}
+
+async fn mcp_registry_handler(Query(query): Query<McpRegistryQuery>) -> impl IntoResponse {
+    let filter = query
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let entries = match filter {
+        Some(filter) => codex_mcp::registry::search_registry(filter),
+        None => codex_mcp::registry::OFFICIAL_SERVERS
+            .iter()
+            .collect::<Vec<_>>(),
+    }
+    .into_iter()
+    .map(|entry| McpRegistryEntryView {
+        name: entry.name.to_string(),
+        description: entry.description.to_string(),
+        homepage: entry.homepage.to_string(),
+        install_command: entry.install_command.map(str::to_string),
+        categories: entry
+            .categories
+            .iter()
+            .map(|value| value.to_string())
+            .collect(),
+    })
+    .collect::<Vec<_>>();
+
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!(McpRegistryResponse { entries })),
+    )
 }
 
 async fn mcp_config_upsert_handler(
@@ -1350,6 +1719,7 @@ async fn fim_handler(
             .unwrap_or(state.config.agent.default_surface),
         PromptWorkload::Fim,
         PromptExecutionMode::Server,
+        None,
     );
     let input = ChatInput {
         system: prompt,
@@ -1512,19 +1882,24 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
         server_version: env!("CARGO_PKG_VERSION").to_string(),
     };
     if let Ok(json) = serde_json::to_string(&welcome) {
-        if let Err(e) = sender.send(Message::Text(json)).await {
+        if let Err(e) = sender.send(WsMessage::Text(json)).await {
             warn!("Failed to send welcome: {}", e);
             return;
         }
     }
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
 
     // Spawn a dedicated task to forward channel messages to the actual WebSocket sender
     tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             if let Err(e) = sender.send(msg).await {
-                warn!("WebSocket send error: {}", e);
+                let error_text = e.to_string();
+                if error_text.contains("closed connection") {
+                    debug!("WebSocket sender already closed: {}", error_text);
+                } else {
+                    warn!("WebSocket send error: {}", error_text);
+                }
                 break;
             }
         }
@@ -1532,19 +1907,26 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 
     while let Some(msg) = receiver.next().await {
         match msg {
-            Ok(Message::Text(text)) => {
+            Ok(WsMessage::Text(text)) => {
                 if let Ok(client_msg) = serde_json::from_str::<ClientMessage>(&text) {
-                    if let Err(e) = handle_client_message(client_msg, tx.clone(), &state).await {
+                    if let Err(e) = handle_client_message(&state, client_msg, &tx).await {
                         warn!("Error handling message: {}", e);
                     }
                 }
             }
-            Ok(Message::Close(_)) => {
+            Ok(WsMessage::Close(_)) => {
                 info!("Client disconnected");
                 break;
             }
             Err(e) => {
-                warn!("WebSocket error: {}", e);
+                let error_text = e.to_string();
+                if error_text.contains("Connection reset without closing handshake")
+                    || error_text.contains("Connection reset by peer")
+                {
+                    debug!("WebSocket closed abruptly by client: {}", error_text);
+                } else {
+                    warn!("WebSocket error: {}", error_text);
+                }
                 break;
             }
             _ => {}
@@ -1552,32 +1934,53 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     }
 }
 
+fn prompt_for(
+    config: &Config,
+    surface: ClientSurface,
+    workload: PromptWorkload,
+    execution_mode: PromptExecutionMode,
+    workspace_root: Option<&std::path::Path>,
+) -> String {
+    let profile = PromptProfile {
+        assistant_name: config.agent.assistant_name.clone(),
+        surface,
+        workload,
+        execution_mode,
+        additional_instructions: config.agent.system_prompt.clone(),
+    };
+    let cwd = std::env::current_dir().ok();
+    build_system_prompt_with_workspace(&profile, workspace_root.or(cwd.as_deref()))
+}
+
 async fn handle_client_message(
-    msg: ClientMessage,
-    tx: tokio::sync::mpsc::UnboundedSender<Message>,
     state: &Arc<AppState>,
+    msg: ClientMessage,
+    tx: &tokio::sync::mpsc::UnboundedSender<WsMessage>,
 ) -> Result<()> {
     match msg {
         ClientMessage::Ping => {
-            let _ = tx.send(Message::Text(serde_json::to_string(&ServerMessage::Pong)?));
+            let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                &ServerMessage::Pong,
+            )?));
         }
 
-        ClientMessage::ListSessions => {
-            let sessions = load_protocol_sessions(&sessions_dir(&state.config))?;
-            let _ = tx.send(Message::Text(serde_json::to_string(
+        ClientMessage::ListSessions { surface } => {
+            let sessions =
+                load_protocol_sessions(&sessions_dir_for_surface(&state.config, surface))?;
+            let _ = tx.send(WsMessage::Text(serde_json::to_string(
                 &ServerMessage::SessionList { sessions },
             )?));
         }
 
-        ClientMessage::LoadSession { id } => {
-            match load_protocol_session(&sessions_dir(&state.config), &id)? {
+        ClientMessage::LoadSession { id, surface } => {
+            match load_protocol_session(&sessions_dir_for_surface(&state.config, surface), &id)? {
                 Some((session, messages)) => {
-                    let _ = tx.send(Message::Text(serde_json::to_string(
+                    let _ = tx.send(WsMessage::Text(serde_json::to_string(
                         &ServerMessage::SessionLoaded { session, messages },
                     )?));
                 }
                 None => {
-                    let _ = tx.send(Message::Text(serde_json::to_string(
+                    let _ = tx.send(WsMessage::Text(serde_json::to_string(
                         &ServerMessage::Error {
                             message: format!("Session '{}' not found", id),
                         },
@@ -1586,8 +1989,12 @@ async fn handle_client_message(
             }
         }
 
-        ClientMessage::CreateSession { name, mode } => {
-            let dir = sessions_dir(&state.config);
+        ClientMessage::CreateSession {
+            name,
+            mode,
+            surface,
+        } => {
+            let dir = sessions_dir_for_surface(&state.config, surface);
             let session_id = uuid::Uuid::new_v4().to_string();
             let mut store = SessionStore::new_in_dir(&dir, &session_id)?;
             let normalized_name = name.trim();
@@ -1598,17 +2005,22 @@ async fn handle_client_message(
                 (!normalized_mode.is_empty()).then_some(normalized_mode),
             );
             if let Some((session, _messages)) = load_protocol_session(&dir, &session_id)? {
-                let _ = tx.send(Message::Text(serde_json::to_string(
+                let _ = tx.send(WsMessage::Text(serde_json::to_string(
                     &ServerMessage::SessionCreated { session },
                 )?));
             }
         }
 
-        ClientMessage::UpdateSessionMetadata { id, title, preview } => {
-            let dir = sessions_dir(&state.config);
+        ClientMessage::UpdateSessionMetadata {
+            id,
+            title,
+            preview,
+            surface,
+        } => {
+            let dir = sessions_dir_for_surface(&state.config, surface);
             let path = codex_core::session_file_path(&dir, &id);
             if !path.exists() {
-                let _ = tx.send(Message::Text(serde_json::to_string(
+                let _ = tx.send(WsMessage::Text(serde_json::to_string(
                     &ServerMessage::Error {
                         message: format!("Session '{}' not found", id),
                     },
@@ -1620,39 +2032,192 @@ async fn handle_client_message(
             store.append_metadata(title.as_deref(), preview.as_deref(), None)?;
 
             if let Some((session, _)) = load_protocol_session(&dir, &id)? {
-                let _ = tx.send(Message::Text(serde_json::to_string(
+                let _ = tx.send(WsMessage::Text(serde_json::to_string(
                     &ServerMessage::SessionUpdated { session },
                 )?));
             }
         }
 
-        ClientMessage::DeleteSession { id } => {
-            let dir = sessions_dir(&state.config);
-            // New layout: delete the entire session directory
+        ClientMessage::DeleteSession { id, surface } => {
+            let dir = sessions_dir_for_surface(&state.config, surface);
+            cleanup_autonomous_repo_context(&state.config, &id);
             let sess_dir = codex_core::session_dir(&dir, &id);
             if sess_dir.exists() {
-                if let Err(e) = std::fs::remove_dir_all(&sess_dir) {
-                    warn!("Failed to delete session dir {}: {}", sess_dir.display(), e);
-                }
+                let _ = std::fs::remove_dir_all(&sess_dir);
             }
-            // Legacy: also remove any flat .jsonl if migrated partially
-            let legacy_path = dir.join(format!("{}.jsonl", &id));
-            if legacy_path.exists() {
-                let _ = std::fs::remove_file(&legacy_path);
-            }
-            // Legacy: worktree from old separate worktrees_dir
-            let wt = PathBuf::from(&state.config.storage.worktrees_dir)
-                .join("sessions")
-                .join(&id);
-            if wt.exists() {
-                let _ = std::fs::remove_dir_all(&wt);
-            }
-            // Remove from index
             let _ = codex_core::remove_from_session_index_in_dir(&dir, &id);
-            // Propagate deletion success (idempotent)
-            let _ = tx.send(Message::Text(serde_json::to_string(
+            let _ = tx.send(WsMessage::Text(serde_json::to_string(
                 &ServerMessage::SessionDeleted { id },
             )?));
+        }
+
+        ClientMessage::InjectUserMessage {
+            session_id,
+            content,
+        } => {
+            let channels = state.injection_channels.read().await;
+            if let Some(ch) = channels.get(&session_id) {
+                if let Err(e) = ch.send(content.clone()) {
+                    warn!("Failed to send injection: {}", e);
+                    let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                        &ServerMessage::Error {
+                            message: "Agent session ended or channel closed".into(),
+                        },
+                    )?));
+                } else {
+                    let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                        &ServerMessage::UserMessageInjected {
+                            session_id,
+                            content,
+                        },
+                    )?));
+                }
+            } else {
+                let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                    &ServerMessage::Error {
+                        message: "No active agent found for this session".into(),
+                    },
+                )?));
+            }
+        }
+
+        ClientMessage::GitHubConnect => match github::initiate_device_flow().await {
+            Ok(res) => {
+                let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                    &ServerMessage::GithubDeviceCode {
+                        user_code: res.user_code,
+                        verification_uri: res.verification_uri,
+                        expires_in: res.expires_in,
+                    },
+                )?));
+
+                let state_c = Arc::clone(state);
+                let tx_c = tx.clone();
+                tokio::spawn(async move {
+                    match github::poll_for_token(&res.device_code, res.interval).await {
+                        Ok(token_res) => {
+                            if let Some(token) = token_res.access_token {
+                                if let Ok(user) = github::fetch_user(&token).await {
+                                    let creds = github::GithubCredentials {
+                                        login: user.login.clone(),
+                                        avatar_url: user.avatar_url,
+                                        access_token: token,
+                                        scopes: token_res.scope.unwrap_or_default(),
+                                        stored_at: chrono::Utc::now(),
+                                    };
+                                    let _ = state_c.github.write().await.add_account(creds);
+                                    let _ = tx_c.send(WsMessage::Text(
+                                        serde_json::to_string(&ServerMessage::GithubAuthed {
+                                            login: user.login,
+                                        })
+                                        .unwrap(),
+                                    ));
+                                }
+                            }
+                        }
+                        Err(e) => warn!("GitHub OAuth polling failed: {}", e),
+                    }
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                    &ServerMessage::Error {
+                        message: e.to_string(),
+                    },
+                )?));
+            }
+        },
+
+        ClientMessage::GitHubDisconnect { login } => {
+            let _ = state.github.write().await.remove_account(&login);
+            let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                &ServerMessage::GithubLogout { login },
+            )?));
+        }
+
+        ClientMessage::GitHubListRepos { login } => {
+            let github = state.github.read().await;
+            if let Some(creds) = github.accounts.get(&login) {
+                match github::fetch_user_repos(&creds.access_token).await {
+                    Ok(repos) => {
+                        let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                            &ServerMessage::RepoList { login, repos },
+                        )?));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                            &ServerMessage::Error {
+                                message: e.to_string(),
+                            },
+                        )?));
+                    }
+                }
+            }
+        }
+
+        ClientMessage::LaunchCoderJob {
+            session_id,
+            repo,
+            base_branch,
+            prompt,
+            ..
+        } => {
+            let github = state.github.read().await;
+            let token = github
+                .accounts
+                .values()
+                .next()
+                .map(|c| c.access_token.clone());
+            if let Some(token) = token {
+                match coder::launch_coder_job(
+                    Arc::clone(state),
+                    session_id.clone(),
+                    repo,
+                    base_branch,
+                    prompt,
+                    token,
+                )
+                .await
+                {
+                    Ok(job_id) => {
+                        let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                            &ServerMessage::CoderJobStarted {
+                                session_id,
+                                job_id,
+                                branch: "unknown".into(),
+                            },
+                        )?));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                            &ServerMessage::Error {
+                                message: e.to_string(),
+                            },
+                        )?));
+                    }
+                }
+            } else {
+                let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                    &ServerMessage::Error {
+                        message: "No GitHub account connected".into(),
+                    },
+                )?));
+            }
+        }
+
+        ClientMessage::CancelCoderJob { session_id } => {
+            let jobs = state.coder_manager.jobs.read().await;
+            let job_id = jobs
+                .values()
+                .find(|j| j.session_id == session_id)
+                .map(|j| j.id.clone());
+            drop(jobs);
+            if let Some(id) = job_id {
+                let mut jobs = state.coder_manager.jobs.write().await;
+                if let Some(j) = jobs.get_mut(&id) {
+                    j.status = coder::CoderJobStatus::Cancelled;
+                }
+            }
         }
 
         ClientMessage::Message {
@@ -1664,99 +2229,168 @@ async fn handle_client_message(
         } => {
             let resolved_surface = surface.unwrap_or(state.config.agent.default_surface);
             let resolved_workload = workload.unwrap_or(state.config.agent.default_workload);
-            info!(
-                "Received message session_id={:?} surface={} workload={}",
-                session_id,
-                resolved_surface.as_str(),
-                resolved_workload.as_str()
-            );
 
             let (agent_tx, mut agent_rx) = mpsc::channel::<AgentMessage>(64);
             let active_backend = state.backend.active_provider_handle().await?;
             let provider = Arc::clone(&active_backend.client);
-            let system_prompt = prompt_for(
-                &state.config,
-                resolved_surface,
-                resolved_workload,
-                PromptExecutionMode::Server,
-            );
-            let session_store_dir = sessions_dir(&state.config);
-            let worktrees_dir = PathBuf::from(&state.config.storage.worktrees_dir);
-            let session_id = session_id
+            let session_store_dir = sessions_dir_for_surface(&state.config, Some(resolved_surface));
+            let worktrees_root = PathBuf::from(&state.config.storage.worktrees_dir);
+
+            let mut agent_session_id = session_id
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty());
-            let host_capabilities_manifest = build_host_capabilities_manifest(
-                &state.config,
-                &active_backend,
-                resolved_surface,
-                resolved_workload,
-                session_id.as_deref(),
-            );
-            let host_capabilities_prompt_hint =
-                build_host_capabilities_prompt_hint(&host_capabilities_manifest);
-            let host_capabilities_manifest =
-                serde_json::to_string_pretty(&host_capabilities_manifest)
-                    .unwrap_or_else(|_| "{}".to_string());
-            let agent_session_id = session_id.clone();
-            if let Some(ref sid) = session_id {
+
+            if agent_session_id.is_none() {
+                let generated = uuid::Uuid::new_v4().to_string();
                 let session_mode = if matches!(resolved_workload, PromptWorkload::Autonomous) {
                     "coder"
                 } else {
                     "chat"
                 };
-                if let Ok(mut store) = SessionStore::new_in_dir(sessions_dir(&state.config), sid) {
-                    let _ = store.append_metadata(None, None, Some(session_mode));
+                let mut store = SessionStore::new_in_dir(&session_store_dir, &generated)?;
+                let _ = store.append_metadata(None, None, Some(session_mode));
+                if let Some((session, _)) = load_protocol_session(&session_store_dir, &generated)? {
+                    let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                        &ServerMessage::SessionCreated { session },
+                    )?));
+                }
+                agent_session_id = Some(generated);
+            }
+
+            let session_id = agent_session_id.unwrap();
+            let mut store = SessionStore::new_in_dir(&session_store_dir, &session_id)?;
+            let session_worktree_dir = worktrees_root.join("sessions").join(&session_id);
+            if !session_worktree_dir.exists() {
+                let _ = std::fs::create_dir_all(&session_worktree_dir);
+            }
+
+            let mut attachment_ids = Vec::new();
+            if !attachments.is_empty() {
+                let upload_res =
+                    save_base64_uploads(&worktrees_root, &session_id, attachments).await?;
+                for att in upload_res.files {
+                    attachment_ids.push(att.id.clone());
+                    let _ = store.append(&codex_core::SessionEntry::Attachment {
+                        file_id: att.id,
+                        original_name: att.original_name,
+                        stored_path: att.absolute_path,
+                        mime_type: att.mime_type,
+                        kind: att.kind,
+                        size_bytes: att.size_bytes,
+                        preview: att.text_preview,
+                        ts: chrono::Utc::now().to_rfc3339(),
+                    });
                 }
             }
-            let content = if let Some(ref sid) = session_id {
-                if let Ok(Some(note)) =
-                    attachment_context_note(&worktrees_dir, sid, &attachments).await
-                {
-                    format!("{}\n\n[Attachment context]\n{}", content, note)
-                } else {
-                    content
-                }
+
+            let autonomous_repo_context = if matches!(resolved_workload, PromptWorkload::Autonomous)
+            {
+                ensure_autonomous_repo_context(&state.config, &session_id, &content).await?
             } else {
-                content
+                None
             };
 
-            // Agent loop runs in its own task
-            let mcp_manager = state.mcp_manager.clone();
+            let system_prompt = prompt_for(
+                &state.config,
+                resolved_surface,
+                resolved_workload,
+                PromptExecutionMode::Server,
+                autonomous_repo_context
+                    .as_ref()
+                    .map(|ctx| ctx.repo_dir.as_path()),
+            );
+
+            let host_capabilities_manifest = build_host_capabilities_manifest(
+                &state.config,
+                &active_backend,
+                resolved_surface,
+                resolved_workload,
+                Some(&session_id),
+            );
+            let host_capabilities_prompt_hint =
+                build_host_capabilities_prompt_hint(&host_capabilities_manifest);
+            let host_manifest_str = serde_json::to_string_pretty(&host_capabilities_manifest)?;
+
+            let (injection_tx, injection_rx) = mpsc::unbounded_channel::<String>();
+            state
+                .injection_channels
+                .write()
+                .await
+                .insert(session_id.clone(), injection_tx);
+            let workspace_dir = autonomous_repo_context
+                .as_ref()
+                .map(|ctx| ctx.repo_dir.clone())
+                .or_else(current_project_root);
+
+            let mut builder = AgentBuilder::new()
+                .main_provider(provider)
+                .context_window_tokens(active_backend.config.context_size as usize)
+                .session_store_dir(session_store_dir.clone())
+                .tool_runtime_hint(host_capabilities_prompt_hint)
+                .host_capabilities_manifest(host_manifest_str)
+                .system_prompt(system_prompt)
+                .session_id(session_id.clone())
+                .injection_receiver(injection_rx);
+            if let Some(workspace_dir) = workspace_dir {
+                builder = builder.workspace_dir(workspace_dir).with_hook(Arc::new(
+                    WorkspaceChangeHook::new(session_store_dir.clone(), session_id.clone()),
+                ));
+            }
+
+            if matches!(resolved_workload, PromptWorkload::Autonomous) {
+                builder = builder.use_builtin_agent("coder");
+            }
+            if let Some(mgr) = state.mcp_manager.read().await.clone() {
+                builder = builder.mcp_executor(mgr.clone());
+                builder = builder.with_hook(Arc::new(McpDetectionHook::new(mgr)));
+            }
+
+            let agent = builder.build(agent_tx)?;
+            let _ = store.append(&codex_core::SessionEntry::User {
+                content: content.clone(),
+                ts: chrono::Utc::now().to_rfc3339(),
+            });
+
+            let mut full_content = content;
+            if !attachment_ids.is_empty() {
+                if let Some(note) =
+                    attachment_context_note(&worktrees_root, &session_id, &attachment_ids).await?
+                {
+                    full_content = format!("{}\n\n{}", full_content, note);
+                }
+            }
+
             tokio::spawn(async move {
-                let mut builder = AgentBuilder::new()
-                    .main_provider(provider)
-                    .context_window_tokens(active_backend.config.context_size as usize)
-                    .session_store_dir(session_store_dir)
-                    .tool_runtime_hint(host_capabilities_prompt_hint)
-                    .host_capabilities_manifest(host_capabilities_manifest)
-                    .system_prompt(system_prompt);
-
-                if let Some(mgr) = mcp_manager.read().await.clone() {
-                    builder = builder.mcp_executor(mgr.clone());
-                    builder = builder.with_hook(Arc::new(codex_mcp::McpDetectionHook::new(mgr)));
-                }
-
-                if let Some(sid) = agent_session_id {
-                    builder = builder.session_id(sid);
-                }
-                match builder.build(agent_tx) {
-                    Ok(mut agent) => {
-                        if let Err(e) = agent.run_autonomous_loop(content).await {
-                            tracing::error!("Agent error: {}", e);
-                        }
-                    }
-                    Err(e) => tracing::error!("Failed to build agent: {}", e),
+                let mut agent = agent;
+                if let Err(e) = agent.run_autonomous_loop(full_content).await {
+                    warn!("Agent execution failed: {}", e);
                 }
             });
 
-            // Forward AgentMessages → ServerMessages → WS until terminal event
+            let state_c = Arc::clone(state);
+            let session_id_c = session_id.clone();
+            let tx_c = tx.clone();
+
             while let Some(agent_msg) = agent_rx.recv().await {
-                let server_msg: Option<ServerMessage> = match agent_msg {
-                    AgentMessage::ResponseChunk(text) => {
-                        Some(ServerMessage::Chunk { content: text })
+                let server_msg = match agent_msg {
+                    AgentMessage::ResponseChunk(content) => Some(ServerMessage::Chunk { content }),
+                    AgentMessage::ThinkingChunk(content) => {
+                        Some(ServerMessage::Thinking { content })
                     }
-                    AgentMessage::ThinkingChunk(text) => {
-                        Some(ServerMessage::Thinking { content: text })
+                    AgentMessage::ResponseComplete {
+                        tokens_used,
+                        duration_ms,
+                    } => {
+                        let tps = if duration_ms > 0 {
+                            tokens_used as f32 / (duration_ms as f32 / 1000.0)
+                        } else {
+                            0.0
+                        };
+                        Some(ServerMessage::Done {
+                            tokens_used,
+                            duration_ms,
+                            tokens_per_sec: tps,
+                        })
                     }
                     AgentMessage::ToolRequest {
                         tool_id,
@@ -1775,53 +2409,40 @@ async fn handle_client_message(
                             output: result.output,
                         })
                     }
-                    AgentMessage::ResponseComplete {
-                        tokens_used,
-                        duration_ms,
-                    } => {
-                        let tps = if duration_ms > 0 {
-                            tokens_used as f32 / (duration_ms as f32 / 1000.0)
-                        } else {
-                            0.0
-                        };
-                        Some(ServerMessage::Done {
-                            tokens_used,
-                            duration_ms,
-                            tokens_per_sec: tps,
-                        })
-                    }
                     AgentMessage::Error { message } => Some(ServerMessage::Error { message }),
-                    // StateChanged, ToolProgress — not forwarded to web UI yet
                     _ => None,
                 };
 
                 if let Some(m) = server_msg {
-                    let should_refresh_session_metadata =
-                        matches!(m, ServerMessage::Done { .. }) && session_id.is_some();
+                    let should_refresh_session_metadata = matches!(m, ServerMessage::Done { .. });
                     let is_terminal =
                         matches!(m, ServerMessage::Done { .. } | ServerMessage::Error { .. });
-                    let _ = tx.send(Message::Text(serde_json::to_string(&m)?));
+                    let _ = tx_c.send(WsMessage::Text(serde_json::to_string(&m)?));
+
                     if should_refresh_session_metadata {
-                        let state_c = Arc::clone(state);
-                        let session_id_c = session_id.clone().unwrap_or_default();
-                        let tx_c = tx.clone();
+                        let inner_state = state_c.clone();
+                        let inner_sid = session_id_c.clone();
+                        let inner_tx = tx_c.clone();
                         tokio::spawn(async move {
-                            if let Err(error) =
-                                ensure_session_metadata(state_c.clone(), session_id_c.clone()).await
-                            {
-                                warn!("Failed to refresh session metadata: {}", error);
-                            } else {
-                                if let Ok(Some((session, _))) = load_protocol_session(
-                                    &sessions_dir(&state_c.config),
-                                    &session_id_c,
-                                ) {
-                                    let _ = tx_c.send(Message::Text(
-                                        serde_json::to_string(&ServerMessage::SessionUpdated {
-                                            session,
-                                        })
-                                        .unwrap_or_default(),
-                                    ));
-                                }
+                            let _ = ensure_session_metadata(
+                                inner_state.clone(),
+                                inner_sid.clone(),
+                                resolved_surface,
+                            )
+                            .await;
+                            if let Ok(Some((session, _))) = load_protocol_session(
+                                &sessions_dir_for_surface(
+                                    &inner_state.config,
+                                    Some(resolved_surface),
+                                ),
+                                &inner_sid,
+                            ) {
+                                let _ = inner_tx.send(WsMessage::Text(
+                                    serde_json::to_string(&ServerMessage::SessionUpdated {
+                                        session,
+                                    })
+                                    .unwrap_or_default(),
+                                ));
                             }
                         });
                     }
@@ -1830,6 +2451,7 @@ async fn handle_client_message(
                     }
                 }
             }
+            state.injection_channels.write().await.remove(&session_id);
         }
 
         _ => {
@@ -1838,20 +2460,136 @@ async fn handle_client_message(
     }
     Ok(())
 }
+// GitHub REST Handlers
+// =============================================================================
 
-fn prompt_for(
-    config: &Config,
-    surface: ClientSurface,
-    workload: PromptWorkload,
-    execution_mode: PromptExecutionMode,
-) -> String {
-    let profile = PromptProfile {
-        assistant_name: config.agent.assistant_name.clone(),
-        surface,
-        workload,
-        execution_mode,
-        additional_instructions: config.agent.system_prompt.clone(),
+async fn list_github_accounts_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let accounts = state.github.read().await.list_accounts();
+    let views: Vec<codex_common::GithubAccountView> = accounts
+        .into_iter()
+        .map(|a| codex_common::GithubAccountView {
+            login: a.login,
+            avatar_url: a.avatar_url,
+        })
+        .collect();
+    axum::Json(serde_json::json!({ "accounts": views })).into_response()
+}
+
+async fn connect_github_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match github::initiate_device_flow().await {
+        Ok(res) => {
+            let state_c = Arc::clone(&state);
+            let device_code = res.device_code.clone();
+            let interval = res.interval;
+
+            // Spawn polling task
+            tokio::spawn(async move {
+                match github::poll_for_token(&device_code, interval).await {
+                    Ok(token_res) => {
+                        if let Some(token) = token_res.access_token {
+                            if let Ok(user) = github::fetch_user(&token).await {
+                                let creds = github::GithubCredentials {
+                                    login: user.login.clone(),
+                                    avatar_url: user.avatar_url,
+                                    access_token: token,
+                                    scopes: token_res.scope.unwrap_or_default(),
+                                    stored_at: chrono::Utc::now(),
+                                };
+                                let _ = state_c.github.write().await.add_account(creds);
+                            }
+                        }
+                    }
+                    Err(e) => warn!("GitHub OAuth polling failed: {}", e),
+                }
+            });
+
+            axum::Json(serde_json::json!({
+                "user_code": res.user_code,
+                "verification_uri": res.verification_uri,
+                "expires_in": res.expires_in
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct DisconnectRequest {
+    login: String,
+}
+
+async fn disconnect_github_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DisconnectRequest>,
+) -> impl IntoResponse {
+    match state.github.write().await.remove_account(&req.login) {
+        Ok(_) => StatusCode::OK.into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_github_repos_handler(
+    axum::extract::Path(login): axum::extract::Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let github = state.github.read().await;
+    let Some(creds) = github.accounts.get(&login) else {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": "Account not found" })),
+        )
+            .into_response();
     };
-    let cwd = std::env::current_dir().ok();
-    build_system_prompt_with_workspace(&profile, cwd.as_deref())
+
+    match github::fetch_user_repos(&creds.access_token).await {
+        Ok(repos) => axum::Json(serde_json::json!({ "repos": repos })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// =============================================================================
+// Coder REST Handlers
+// =============================================================================
+
+async fn list_coder_jobs_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let jobs = state.coder_manager.jobs.read().await;
+    let list: Vec<_> = jobs.values().cloned().collect();
+    axum::Json(serde_json::json!({ "jobs": list }))
+}
+
+async fn get_coder_job_handler(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let jobs = state.coder_manager.jobs.read().await;
+    match jobs.get(&id) {
+        Some(job) => axum::Json(serde_json::json!(job)).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn cancel_coder_job_handler(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let mut jobs = state.coder_manager.jobs.write().await;
+    if let Some(job) = jobs.get_mut(&id) {
+        job.status = coder::CoderJobStatus::Cancelled;
+        StatusCode::OK.into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
 }

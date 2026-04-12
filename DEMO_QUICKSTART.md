@@ -109,7 +109,7 @@ Si te gusta la UI y quieres el sistema completo:
 
 1. Lee `WINDOWS.md` para setup completo
 2. Lee `README.md` para entender la arquitectura
-3. Lee `TODO.md` para ver qué falta por implementar
+3. Lee `docs/roadmaps/TODO.md` para ver qué falta por implementar
 
 ## Modificar el Demo
 

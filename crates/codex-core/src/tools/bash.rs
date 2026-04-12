@@ -227,7 +227,15 @@ pub async fn execute(args: &serde_json::Value, timeout_seconds: u64) -> anyhow::
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'command' argument"))?;
 
-    execute_with_timeout(command, timeout_seconds).await
+    let cwd = args.get("cwd").and_then(|v| v.as_str()).map(PathBuf::from);
+
+    let timeout_seconds = args
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .map(|ms| ((ms.clamp(1_000, 600_000) + 999) / 1000).max(1))
+        .unwrap_or(timeout_seconds);
+
+    execute_with_timeout(command, cwd.as_deref(), timeout_seconds).await
 }
 
 /// Execute a git command
@@ -251,6 +259,16 @@ pub async fn execute_git(args: &serde_json::Value, timeout_seconds: u64) -> anyh
     cmd.arg(subcommand);
     cmd.args(&args_vec);
 
+    if let Some(cwd) = args.get("cwd").and_then(|v| v.as_str()) {
+        cmd.current_dir(cwd);
+    }
+
+    let timeout_seconds = args
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .map(|ms| ((ms.clamp(1_000, 600_000) + 999) / 1000).max(1))
+        .unwrap_or(timeout_seconds);
+
     let output = timeout(Duration::from_secs(timeout_seconds), cmd.output()).await??;
 
     let raw = if output.status.success() {
@@ -264,7 +282,11 @@ pub async fn execute_git(args: &serde_json::Value, timeout_seconds: u64) -> anyh
 }
 
 /// Execute a shell command with timeout
-async fn execute_with_timeout(command: &str, timeout_seconds: u64) -> anyhow::Result<String> {
+async fn execute_with_timeout(
+    command: &str,
+    cwd: Option<&std::path::Path>,
+    timeout_seconds: u64,
+) -> anyhow::Result<String> {
     let mut cmd = match ShellKind::detect() {
         ShellKind::Pwsh => {
             let mut c = Command::new("pwsh");
@@ -287,6 +309,10 @@ async fn execute_with_timeout(command: &str, timeout_seconds: u64) -> anyhow::Re
             c
         }
     };
+
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
+    }
 
     let output = timeout(Duration::from_secs(timeout_seconds), cmd.output()).await??;
 

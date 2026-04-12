@@ -1,0 +1,301 @@
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio::sync::RwLock;
+use tracing::{info, warn};
+
+use codex_common::{PromptExecutionMode, PromptWorkload};
+use codex_core::{AgentBuilder, WorkspaceChangeHook};
+
+use crate::host_capabilities::{
+    build_host_capabilities_manifest, build_host_capabilities_prompt_hint,
+};
+use crate::{build_system_prompt_with_workspace, AppState};
+use crate::{github, mcp_config};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CoderJob {
+    pub id: String,
+    pub session_id: String,
+    pub repo: String,
+    pub base_branch: String,
+    pub agent_branch: String,
+    pub status: CoderJobStatus,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CoderJobStatus {
+    Cloning,
+    Running,
+    Done { pr_url: Option<String> },
+    Error { message: String },
+    Cancelled,
+}
+
+pub struct CoderManager {
+    pub jobs: RwLock<std::collections::HashMap<String, CoderJob>>,
+}
+
+impl CoderManager {
+    pub fn new() -> Self {
+        Self {
+            jobs: RwLock::new(std::collections::HashMap::new()),
+        }
+    }
+}
+
+pub async fn launch_coder_job(
+    state: Arc<AppState>,
+    session_id: String,
+    repo: String,
+    base_branch: String,
+    prompt: String,
+    token: String,
+) -> Result<String> {
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let agent_branch = format!("blazer-auto-{}", job_id.chars().take(8).collect::<String>());
+
+    let job = CoderJob {
+        id: job_id.clone(),
+        session_id: session_id.clone(),
+        repo: repo.clone(),
+        base_branch: base_branch.clone(),
+        agent_branch: agent_branch.clone(),
+        status: CoderJobStatus::Cloning,
+        created_at: Utc::now(),
+    };
+
+    state
+        .coder_manager
+        .jobs
+        .write()
+        .await
+        .insert(job_id.clone(), job);
+
+    let state_c = Arc::clone(&state);
+    let job_id_c = job_id.clone();
+    let session_id_c = session_id;
+    let repo_c = repo;
+    let base_branch_c = base_branch;
+    let agent_branch_c = agent_branch;
+    let prompt_c = prompt;
+    let token_c = token;
+
+    tokio::spawn(async move {
+        if let Err(e) = run_coder_job_pipeline(
+            state_c.clone(),
+            session_id_c,
+            job_id_c.clone(),
+            repo_c,
+            base_branch_c,
+            agent_branch_c,
+            prompt_c,
+            token_c,
+        )
+        .await
+        {
+            warn!("Coder job {} failed: {}", job_id_c, e);
+            let mut w = state_c.coder_manager.jobs.write().await;
+            if let Some(j) = w.get_mut(&job_id_c) {
+                j.status = CoderJobStatus::Error {
+                    message: e.to_string(),
+                };
+            }
+        }
+    });
+
+    Ok(job_id)
+}
+
+async fn run_coder_job_pipeline(
+    state: Arc<AppState>,
+    session_id: String,
+    job_id: String,
+    repo: String,
+    base_branch: String,
+    agent_branch: String,
+    prompt: String,
+    token: String,
+) -> Result<()> {
+    info!("Starting Coder Job: {} -> {}", repo, agent_branch);
+
+    let storage_root = PathBuf::from(&state.config.storage.worktrees_dir);
+    let repo_dir = storage_root.join("coder").join(&job_id);
+
+    // 1. Clone repository
+    let auth_url = format!("https://{}@github.com/{}.git", token, repo);
+    let clone_status = Command::new("git")
+        .args([
+            "clone",
+            "--depth",
+            "1",
+            "-b",
+            &base_branch,
+            &auth_url,
+            repo_dir.to_str().unwrap(),
+        ])
+        .status()?;
+
+    if !clone_status.success() {
+        anyhow::bail!("Failed to clone repository. Check branch name or permissions.");
+    }
+
+    // 2. Create the working branch
+    let checkout_status = Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["checkout", "-b", &agent_branch])
+        .status()?;
+
+    if !checkout_status.success() {
+        anyhow::bail!("Failed to create agent branch");
+    }
+
+    // Mark as running
+    {
+        let mut w = state.coder_manager.jobs.write().await;
+        if let Some(j) = w.get_mut(&job_id) {
+            j.status = CoderJobStatus::Running;
+        }
+    }
+
+    let active_backend = state.backend.active_provider_handle().await?;
+    let provider = Arc::clone(&active_backend.client);
+
+    let surface = codex_common::ClientSurface::Web;
+    let workload = PromptWorkload::Autonomous;
+
+    let profile = codex_common::PromptProfile {
+        assistant_name: state.config.agent.assistant_name.clone(),
+        surface,
+        workload,
+        execution_mode: PromptExecutionMode::Server,
+        additional_instructions: state.config.agent.system_prompt.clone(),
+    };
+    let system_prompt = build_system_prompt_with_workspace(&profile, Some(repo_dir.as_path()));
+
+    let host_capabilities_manifest = build_host_capabilities_manifest(
+        &state.config,
+        &active_backend,
+        surface,
+        workload,
+        Some(&session_id),
+    );
+    let host_capabilities_prompt_hint =
+        build_host_capabilities_prompt_hint(&host_capabilities_manifest);
+    let host_manifest_str = serde_json::to_string_pretty(&host_capabilities_manifest)
+        .unwrap_or_else(|_| "{}".to_string());
+
+    let session_store_dir = crate::sessions_dir_for_surface(&state.config, Some(surface));
+
+    let (agent_tx, mut agent_rx) = mpsc::channel(64);
+
+    let mut builder = AgentBuilder::new()
+        .main_provider(provider)
+        .context_window_tokens(active_backend.config.context_size as usize)
+        .session_store_dir(session_store_dir.clone())
+        .workspace_dir(repo_dir.clone())
+        .tool_runtime_hint(host_capabilities_prompt_hint)
+        .host_capabilities_manifest(host_manifest_str)
+        .system_prompt(system_prompt)
+        .use_builtin_agent("build")
+        .session_id(session_id.clone())
+        .with_hook(Arc::new(WorkspaceChangeHook::new(
+            session_store_dir,
+            session_id.clone(),
+        )));
+
+    if let Some(mgr) = state.mcp_manager.read().await.clone() {
+        builder = builder.mcp_executor(mgr.clone());
+        builder = builder.with_hook(Arc::new(codex_mcp::McpDetectionHook::new(mgr)));
+    }
+
+    let repo_dir_clone = repo_dir.clone();
+    let repo_c2 = repo.clone();
+    let agent_branch_c2 = agent_branch.clone();
+    let prompt_c2 = prompt.clone();
+
+    tokio::spawn(async move {
+        match builder.build(agent_tx) {
+            Ok(mut agent) => {
+                let context = format!("[Autonomous task on {} branch {}]\n{}\n\nUse your bash tools to edit code in {} and finish by pushing.", repo_c2, agent_branch_c2, prompt_c2, repo_dir_clone.display());
+                if let Err(e) = agent.run_autonomous_loop(context).await {
+                    warn!("Agent loop failed: {}", e);
+                }
+            }
+            Err(e) => warn!("Failed to build agent: {}", e),
+        }
+    });
+
+    // Wait for done
+    while let Some(msg) = agent_rx.recv().await {
+        if matches!(msg, codex_core::AgentMessage::ResponseComplete { .. }) {
+            break;
+        }
+        if matches!(msg, codex_core::AgentMessage::Error { .. }) {
+            anyhow::bail!("Agent encountered an error.");
+        }
+    }
+
+    // Git commit and push
+    Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["add", "."])
+        .status()?;
+
+    Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["commit", "-m", &format!("blazer: completed job {}", job_id)])
+        .status()?;
+
+    let push_status = Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["push", "-u", "origin", &agent_branch])
+        .status()?;
+
+    if !push_status.success() {
+        anyhow::bail!("Failed to push branch to origin.");
+    }
+
+    // Create real Pull Request
+    let pr_title = format!("blazer: completed job {}", job_id);
+    let pr_body = format!(
+        "Autonomous coding job results for session `{}`.\n\nPrompt: `{}`",
+        session_id, prompt
+    );
+
+    let pr_url = github::create_pull_request(
+        &token,
+        &repo,
+        &pr_title,
+        &pr_body,
+        &agent_branch,
+        &base_branch,
+    )
+    .await
+    .unwrap_or_else(|e| {
+        warn!(
+            "Failed to create real PR: {}. Falling back to compare URL.",
+            e
+        );
+        format!(
+            "https://github.com/{}/compare/{}...{}",
+            repo, base_branch, agent_branch
+        )
+    });
+
+    {
+        let mut w = state.coder_manager.jobs.write().await;
+        if let Some(j) = w.get_mut(&job_id) {
+            j.status = CoderJobStatus::Done {
+                pr_url: Some(pr_url),
+            };
+        }
+    }
+    Ok(())
+}

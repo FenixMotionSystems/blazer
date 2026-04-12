@@ -211,7 +211,7 @@
     {#if app.messages.length === 0}
       <div class="empty-chat">
         <div class="empty-logo">⚡</div>
-        <h2 class="empty-h">blazer<em>coder</em></h2>
+        <h2 class="empty-h">blazer<em></em></h2>
         <p class="empty-sub">
           {#if app.locale === 'en'}
             Ask anything or describe a task.

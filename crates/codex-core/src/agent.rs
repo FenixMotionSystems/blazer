@@ -13,11 +13,13 @@ use crate::compaction::{
 };
 use crate::hooks::AgentHook;
 use crate::protocol::{AgentMessage, HostMessage, ToolResult};
-use crate::session::{now_ts, SessionEntry, SessionStore};
+use crate::session::{now_ts, session_plans_dir, session_todos_path, SessionEntry, SessionStore};
+use crate::todo::{TodoItem, TodoList, TodoPriority, TodoStatus};
 use crate::tools::{
     build_tool_definitions, is_read_only, parse_tool_calls, tool_type_from_name, ToolExecution,
     ToolExecutor, ToolType,
 };
+use crate::{builtin_agent_definition, AgentDefinition, PermissionMode};
 use async_trait::async_trait;
 // =============================================================================
 // Agent
@@ -44,10 +46,15 @@ pub struct Agent {
     history: Vec<ChatMessage>,
     system_prompt: String, // per-app, set at construction
     tool_runtime_hint: Option<String>,
+    workspace_dir: Option<PathBuf>,
     session: SessionStore,
+    permission_mode: PermissionMode,
+    agent_definition: Option<AgentDefinition>,
 
     // Todo list
-    todo_list: Vec<TodoItem>,
+    todo_list: TodoList,
+    todo_path: PathBuf,
+    plans_dir: PathBuf,
 
     // Compaction
     compaction_config: CompactionConfig,
@@ -55,9 +62,13 @@ pub struct Agent {
 
     // Hooks
     hooks: Vec<Arc<dyn AgentHook>>,
+    pending_system_reminders: Vec<String>,
 
     // Cancellation
     cancel: CancellationToken,
+
+    // Mid-session message injection
+    injection_rx: Option<mpsc::UnboundedReceiver<String>>,
 }
 
 #[async_trait]
@@ -97,6 +108,7 @@ pub struct AgentConfig {
     pub tool_timeout_seconds: u64,
     pub auto_approve_read_only: bool,
     pub ask_user_tool_enabled: bool,
+    pub permission_mode: PermissionMode,
 }
 
 impl Default for AgentConfig {
@@ -106,6 +118,7 @@ impl Default for AgentConfig {
             tool_timeout_seconds: 30,
             auto_approve_read_only: true,
             ask_user_tool_enabled: true,
+            permission_mode: PermissionMode::Default,
         }
     }
 }
@@ -145,21 +158,6 @@ pub enum AgentEvent {
     TodoListUpdated(Vec<TodoItem>),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct TodoItem {
-    pub id: u32,
-    pub title: String,
-    pub status: TodoStatus,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum TodoStatus {
-    NotStarted,
-    InProgress,
-    Completed,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AskUserResponse {
     pub question: String,
@@ -174,6 +172,235 @@ pub struct AskUserResponse {
 impl Agent {
     pub fn state(&self) -> &AgentState {
         &self.state
+    }
+
+    fn allows_tool_without_host_approval(&self, tool_type: &ToolType) -> bool {
+        match self.permission_mode {
+            PermissionMode::BypassPermissions => true,
+            PermissionMode::AcceptEdits => matches!(
+                tool_type,
+                ToolType::ReadFile
+                    | ToolType::ListDir
+                    | ToolType::Grep
+                    | ToolType::Glob
+                    | ToolType::Search
+                    | ToolType::Lsp
+                    | ToolType::TodoCreate
+                    | ToolType::TodoEdit
+                    | ToolType::TodoDelete
+                    | ToolType::TodoComplete
+                    | ToolType::TodoReorder
+                    | ToolType::TodoRead
+                    | ToolType::WriteFile
+                    | ToolType::EditFile
+                    | ToolType::MoveFile
+                    | ToolType::CopyFile
+                    | ToolType::HostCapabilities
+                    | ToolType::ToolSearch
+            ),
+            PermissionMode::Plan => matches!(
+                tool_type,
+                ToolType::ReadFile
+                    | ToolType::ListDir
+                    | ToolType::Grep
+                    | ToolType::Glob
+                    | ToolType::Search
+                    | ToolType::Lsp
+                    | ToolType::TodoRead
+                    | ToolType::HostCapabilities
+                    | ToolType::ToolSearch
+                    | ToolType::AskUser
+            ),
+            PermissionMode::Default => {
+                self.config.auto_approve_read_only && is_read_only(tool_type)
+            }
+        }
+    }
+
+    fn blocked_tool_reason(&self, tool_type: &ToolType, tool_name: &str) -> Option<String> {
+        match self.permission_mode {
+            PermissionMode::Plan if !self.allows_tool_without_host_approval(tool_type) => Some(
+                format!(
+                    "Tool '{}' is blocked in plan mode. Stay read-only and focus on analysis/planning.",
+                    tool_name
+                ),
+            ),
+            _ => None,
+        }
+    }
+
+    fn tool_requires_approval(&self, tool_type: &ToolType) -> bool {
+        !self.allows_tool_without_host_approval(tool_type)
+    }
+
+    fn persist_todos(&self) -> anyhow::Result<()> {
+        self.todo_list.save_to_path(&self.todo_path)
+    }
+
+    fn persist_plan_markdown(
+        &self,
+        title: &str,
+        request: &str,
+        body: &str,
+    ) -> anyhow::Result<PathBuf> {
+        std::fs::create_dir_all(&self.plans_dir)?;
+        let slug = title
+            .chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_lowercase();
+        let safe_slug = if slug.is_empty() { "plan" } else { &slug };
+        let filename = format!(
+            "{}_{}.md",
+            chrono::Utc::now().format("%Y%m%d-%H%M%S"),
+            safe_slug
+        );
+        let path = self.plans_dir.join(filename);
+        let mut markdown = String::new();
+        markdown.push_str("# ");
+        markdown.push_str(title);
+        markdown.push_str("\n\n");
+        markdown.push_str("- Created: ");
+        markdown.push_str(&chrono::Utc::now().to_rfc3339());
+        markdown.push('\n');
+        markdown.push_str("- Permission mode: ");
+        markdown.push_str(self.permission_mode.as_str());
+        markdown.push('\n');
+        if let Some(definition) = &self.agent_definition {
+            markdown.push_str("- Agent profile: ");
+            markdown.push_str(&definition.name);
+            markdown.push('\n');
+        }
+        markdown.push_str("\n## Request\n\n");
+        markdown.push_str(request.trim());
+        markdown.push_str("\n\n## Plan\n\n");
+        markdown.push_str(body.trim());
+        markdown.push('\n');
+        std::fs::write(&path, markdown)?;
+        Ok(path)
+    }
+
+    fn render_todo_tool_output(&self, summary: &str) -> String {
+        if self.todo_list.is_empty() {
+            summary.to_string()
+        } else {
+            format!("{}\n\n{}", summary, self.todo_list.render_for_humans())
+        }
+    }
+
+    fn execute_todo_tool(
+        &mut self,
+        tool_type: ToolType,
+        args: &serde_json::Value,
+    ) -> anyhow::Result<String> {
+        let output = match tool_type {
+            ToolType::TodoCreate => {
+                let items = args
+                    .get("items")
+                    .and_then(|value| value.as_array())
+                    .ok_or_else(|| anyhow::anyhow!("todo_create requires an 'items' array"))?;
+                let mut created = Vec::new();
+                for item in items {
+                    let title = item
+                        .get("title")
+                        .and_then(|value| value.as_str())
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| anyhow::anyhow!("todo_create item missing title"))?;
+                    let priority = item
+                        .get("priority")
+                        .and_then(|value| value.as_str())
+                        .and_then(TodoPriority::from_str_loose)
+                        .unwrap_or(TodoPriority::Medium);
+                    let created_item = self.todo_list.create(title.to_string(), priority);
+                    created.push(format!("#{} {}", created_item.id, created_item.title));
+                }
+                self.persist_todos()?;
+                self.render_todo_tool_output(&format!("Created {} todo item(s).", created.len()))
+            }
+            ToolType::TodoEdit => {
+                let item_id = args
+                    .get("item_id")
+                    .and_then(|value| value.as_u64())
+                    .ok_or_else(|| anyhow::anyhow!("todo_edit requires item_id"))?
+                    as u32;
+                let title = args
+                    .get("title")
+                    .and_then(|value| value.as_str())
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty());
+                let priority = args
+                    .get("priority")
+                    .and_then(|value| value.as_str())
+                    .and_then(TodoPriority::from_str_loose);
+                let status = args
+                    .get("status")
+                    .and_then(|value| value.as_str())
+                    .and_then(TodoStatus::from_str_loose);
+                let updated_id = self
+                    .todo_list
+                    .edit(item_id, title, priority, status)
+                    .map_err(anyhow::Error::msg)?
+                    .id;
+                self.persist_todos()?;
+                self.render_todo_tool_output(&format!("Updated todo #{}.", updated_id))
+            }
+            ToolType::TodoDelete => {
+                let item_ids = args
+                    .get("item_ids")
+                    .and_then(|value| value.as_array())
+                    .ok_or_else(|| anyhow::anyhow!("todo_delete requires item_ids"))?
+                    .iter()
+                    .filter_map(|value| value.as_u64().map(|id| id as u32))
+                    .collect::<Vec<_>>();
+                let deleted = self
+                    .todo_list
+                    .delete(&item_ids)
+                    .map_err(anyhow::Error::msg)?;
+                self.persist_todos()?;
+                self.render_todo_tool_output(&format!("Deleted {} todo item(s).", deleted.len()))
+            }
+            ToolType::TodoComplete => {
+                let item_ids = args
+                    .get("item_ids")
+                    .and_then(|value| value.as_array())
+                    .ok_or_else(|| anyhow::anyhow!("todo_complete requires item_ids"))?
+                    .iter()
+                    .filter_map(|value| value.as_u64().map(|id| id as u32))
+                    .collect::<Vec<_>>();
+                let completed = self
+                    .todo_list
+                    .complete(&item_ids)
+                    .map_err(anyhow::Error::msg)?;
+                self.persist_todos()?;
+                self.render_todo_tool_output(&format!(
+                    "Completed {} todo item(s).",
+                    completed.len()
+                ))
+            }
+            ToolType::TodoReorder => {
+                let order = args
+                    .get("order")
+                    .and_then(|value| value.as_array())
+                    .ok_or_else(|| anyhow::anyhow!("todo_reorder requires order"))?
+                    .iter()
+                    .filter_map(|value| value.as_u64().map(|id| id as u32))
+                    .collect::<Vec<_>>();
+                self.todo_list.reorder(&order).map_err(anyhow::Error::msg)?;
+                self.persist_todos()?;
+                self.render_todo_tool_output("Reordered todo list.")
+            }
+            ToolType::TodoRead => self.todo_list.render_for_humans(),
+            _ => {
+                return Err(anyhow::anyhow!(
+                    "Unsupported todo tool {}",
+                    tool_type.name()
+                ))
+            }
+        };
+
+        Ok(output)
     }
 
     async fn set_state(&mut self, new_state: AgentState) -> anyhow::Result<()> {
@@ -205,14 +432,25 @@ impl Agent {
         let mut total_duration_ms: u64 = 0;
 
         for _iter in 0..max_iter {
+            // Check for injected user messages
+            if let Some(ref mut rx) = self.injection_rx {
+                while let Ok(injected) = rx.try_recv() {
+                    let ts = now_ts();
+                    let _ = self.session.append(&SessionEntry::User {
+                        content: format!("[Injected] {}", injected),
+                        ts,
+                    });
+                    self.history.push(ChatMessage::text(
+                        "user",
+                        format!("[Injected mid-session] {}", injected),
+                    ));
+                    tracing::info!("Injected user message into active agent turn");
+                }
+            }
+
             // Run pre-turn hooks
-            let mut dynamic_reminders = Vec::new();
-            let ws_dir = self
-                .session
-                .path()
-                .parent()
-                .and_then(|p| p.parent())
-                .and_then(|p| p.parent());
+            let mut dynamic_reminders = std::mem::take(&mut self.pending_system_reminders);
+            let ws_dir = self.workspace_dir.as_deref();
             for hook in &self.hooks {
                 if let Ok(Some(rem)) = hook.pre_turn(ws_dir) {
                     dynamic_reminders.push(rem);
@@ -297,6 +535,18 @@ impl Agent {
             // 5. Parse tool calls
             let tool_calls = parse_tool_calls(&full_response);
             if tool_calls.is_empty() {
+                if self.permission_mode == PermissionMode::Plan
+                    && !full_response.trim().is_empty()
+                    && !user_input.trim().is_empty()
+                {
+                    let title = self
+                        .agent_definition
+                        .as_ref()
+                        .map(|definition| format!("{} plan", definition.name))
+                        .unwrap_or_else(|| "plan".to_string());
+                    let _ = self.persist_plan_markdown(&title, &user_input, &full_response);
+                }
+                self.capture_post_model_turn_reminders().await;
                 self.check_and_trigger_compaction().await?;
                 // No more tool calls → agent loop is truly done
                 let _ = self
@@ -325,8 +575,24 @@ impl Agent {
                     }
                 };
 
-                let requires_approval =
-                    !self.config.auto_approve_read_only || !is_read_only(&tool_type);
+                if let Some(reason) = self.blocked_tool_reason(&tool_type, &call.name) {
+                    let _ = self
+                        .event_tx
+                        .send(AgentMessage::ToolCompleted {
+                            tool_id: tool_id.clone(),
+                            result: ToolResult {
+                                success: false,
+                                output: String::new(),
+                                error: Some(reason.clone()),
+                            },
+                        })
+                        .await;
+                    tool_results_block
+                        .push_str(&format!("[Tool: {}]\nError: {}\n\n", call.name, reason));
+                    continue;
+                }
+
+                let requires_approval = self.tool_requires_approval(&tool_type);
 
                 // Notify host of tool request
                 let _ = self
@@ -353,7 +619,20 @@ impl Agent {
                 }
 
                 // Execute (no pause-for-approval in Phase 1; host receives ToolRequest for UI only)
-                let result_str = if tool_type == ToolType::McpCall {
+                let result_str = if matches!(
+                    tool_type,
+                    ToolType::TodoCreate
+                        | ToolType::TodoEdit
+                        | ToolType::TodoDelete
+                        | ToolType::TodoComplete
+                        | ToolType::TodoReorder
+                        | ToolType::TodoRead
+                ) {
+                    match self.execute_todo_tool(tool_type.clone(), &call.arguments) {
+                        Ok(res) => res,
+                        Err(error) => format!("Error: {}", error),
+                    }
+                } else if tool_type == ToolType::McpCall {
                     if let Some(mcp) = &self.mcp_executor {
                         let server_name = call
                             .arguments
@@ -380,6 +659,44 @@ impl Agent {
                         }
                     } else {
                         "Error: MCP is not configured for this agent run.".to_string()
+                    }
+                } else if tool_type == ToolType::SubAgent {
+                    let role = call
+                        .arguments
+                        .get("role")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("build");
+                    let task = call
+                        .arguments
+                        .get("task")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("");
+                    let builtin = builtin_agent_definition(role);
+                    let persisted = self.persist_plan_markdown(
+                        &format!("subagent-{}", role),
+                        task,
+                        &match builtin {
+                            Some(definition) => format!(
+                                "Resolved built-in agent definition '{}'.\n\nDescription: {}\nPermission mode: {}\n\nSystem prompt:\n{}",
+                                definition.name,
+                                definition.description,
+                                definition.permission_mode.as_str(),
+                                definition.system_prompt
+                            ),
+                            None => format!(
+                                "Requested ad-hoc sub-agent role '{}'.\nTask: {}\n\nNested execution is not wired yet in codex-core, but the task spec was captured for follow-up.",
+                                role,
+                                task
+                            ),
+                        },
+                    );
+                    match persisted {
+                        Ok(path) => format!(
+                            "Sub-agent task captured for '{}'. Saved draft to {}.\nNested execution will be the next core slice.",
+                            role,
+                            path.display()
+                        ),
+                        Err(error) => format!("Error: {}", error),
                     }
                 } else {
                     match self
@@ -430,16 +747,7 @@ impl Agent {
             self.check_and_trigger_compaction().await?;
 
             // 9. Post model turn hook
-            let session_id_str = self
-                .session
-                .path()
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            for hook in &self.hooks {
-                let _ = hook.post_model_turn(&session_id_str);
-            }
+            self.capture_post_model_turn_reminders().await;
         }
 
         // Max iterations reached
@@ -623,12 +931,25 @@ impl Agent {
     }
 
     pub async fn update_todo_list(&mut self, new_list: Vec<TodoItem>) -> anyhow::Result<()> {
-        self.todo_list = new_list;
+        let mut todo_list = TodoList::new();
+        for item in new_list {
+            let created_id = todo_list.create(item.title, item.priority).id;
+            let _ = todo_list.edit(created_id, None, None, Some(item.status));
+        }
+        self.todo_list = todo_list;
+        self.persist_todos()?;
         Ok(())
     }
 
-    pub async fn start_planning(&mut self, _user_message: String) -> anyhow::Result<()> {
+    pub async fn start_planning(&mut self, user_message: String) -> anyhow::Result<()> {
         self.set_state(AgentState::Planning).await?;
+        let title = self
+            .agent_definition
+            .as_ref()
+            .map(|definition| format!("{} draft", definition.name))
+            .unwrap_or_else(|| "planning draft".to_string());
+        let body = "Planning session started. Waiting for a concrete plan to be persisted.";
+        let _ = self.persist_plan_markdown(&title, &user_message, body);
         Ok(())
     }
 
@@ -645,61 +966,84 @@ impl Agent {
         Ok(())
     }
 
-    pub async fn execute_plan(&mut self, _plan: String) -> anyhow::Result<()> {
+    pub async fn execute_plan(&mut self, plan: String) -> anyhow::Result<()> {
+        let title = self
+            .agent_definition
+            .as_ref()
+            .map(|definition| format!("{} execution", definition.name))
+            .unwrap_or_else(|| "plan execution".to_string());
+        let _ = self.persist_plan_markdown(&title, "Approved plan", &plan);
         self.set_state(AgentState::ExecutingPlan).await?;
         Ok(())
     }
 
     pub async fn handle_todo_update(&mut self, args: serde_json::Value) -> anyhow::Result<String> {
-        if let Some(action) = args.get("action").and_then(|v| v.as_str()) {
-            match action {
-                "add" => {
-                    let title = args
-                        .get("title")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Untitled task");
-                    let id = (self.todo_list.len() + 1) as u32;
-                    self.todo_list.push(TodoItem {
-                        id,
-                        title: title.to_string(),
-                        status: TodoStatus::NotStarted,
-                    });
+        let tool_type = match args.get("action").and_then(|value| value.as_str()) {
+            Some("add") => ToolType::TodoCreate,
+            Some("update_status") | Some("edit") => ToolType::TodoEdit,
+            Some("replace_all") => ToolType::TodoRead,
+            Some(other) => {
+                return Err(anyhow::anyhow!("Invalid TodoList action: {}", other));
+            }
+            None => ToolType::TodoRead,
+        };
+
+        if matches!(tool_type, ToolType::TodoRead)
+            && args.get("action").and_then(|value| value.as_str()) == Some("replace_all")
+        {
+            let items = args
+                .get("items")
+                .and_then(|value| value.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut list = TodoList::new();
+            for item in items {
+                let title = item
+                    .get("title")
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("Task");
+                let priority = item
+                    .get("priority")
+                    .and_then(|value| value.as_str())
+                    .and_then(TodoPriority::from_str_loose)
+                    .unwrap_or(TodoPriority::Medium);
+                let status = item
+                    .get("status")
+                    .and_then(|value| value.as_str())
+                    .and_then(TodoStatus::from_str_loose)
+                    .unwrap_or(TodoStatus::Pending);
+                let id = list.create(title.to_string(), priority).id;
+                let _ = list.edit(id, None, None, Some(status));
+            }
+            self.todo_list = list;
+            self.persist_todos()?;
+            return Ok(self.render_todo_tool_output("Replaced todo list."));
+        }
+
+        self.execute_todo_tool(tool_type, &args)
+    }
+
+    async fn capture_post_model_turn_reminders(&mut self) {
+        let session_id_str = self
+            .session
+            .path()
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        for hook in &self.hooks {
+            if let Ok(result) = hook.post_model_turn(&session_id_str) {
+                if let Some(reminder) = result
+                    .system_reminder
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                {
+                    self.pending_system_reminders.push(reminder);
                 }
-                "update_status" => {
-                    let id = args.get("id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                    let status = args
-                        .get("status")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("not-started");
-                    if let Some(item) = self.todo_list.iter_mut().find(|i| i.id == id) {
-                        item.status = match status {
-                            "completed" => TodoStatus::Completed,
-                            "in-progress" => TodoStatus::InProgress,
-                            _ => TodoStatus::NotStarted,
-                        };
-                    }
-                }
-                "replace_all" => {
-                    if let Some(items) = args.get("items").and_then(|v| v.as_array()) {
-                        let mut new_list = Vec::new();
-                        for (idx, item_val) in items.iter().enumerate() {
-                            let title = item_val
-                                .get("title")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("Task");
-                            new_list.push(TodoItem {
-                                id: (idx + 1) as u32,
-                                title: title.to_string(),
-                                status: TodoStatus::NotStarted,
-                            });
-                        }
-                        self.todo_list = new_list;
-                    }
-                }
-                _ => return Err(anyhow::anyhow!("Invalid TodoList action: {}", action)),
             }
         }
-        Ok("Todo list updated".to_string())
     }
 }
 
@@ -852,12 +1196,15 @@ pub struct AgentBuilder {
     oracle_provider: Option<Arc<dyn LlmProvider>>,
     system_prompt: String,
     tool_runtime_hint: Option<String>,
+    workspace_dir: Option<PathBuf>,
     host_capabilities_manifest: Option<String>,
     session_id: Option<String>,
     session_store_dir: Option<PathBuf>,
     compaction_config: CompactionConfig,
     hooks: Vec<Arc<dyn AgentHook>>,
     mcp_executor: Option<Arc<dyn McpToolExecutor>>,
+    agent_definition: Option<AgentDefinition>,
+    injection_rx: Option<mpsc::UnboundedReceiver<String>>,
 }
 
 impl AgentBuilder {
@@ -868,13 +1215,21 @@ impl AgentBuilder {
             oracle_provider: None,
             system_prompt: "You are a helpful coding assistant.".into(),
             tool_runtime_hint: None,
+            workspace_dir: None,
             host_capabilities_manifest: None,
             session_id: None,
             session_store_dir: None,
             compaction_config: CompactionConfig::default(),
             hooks: Vec::new(),
             mcp_executor: None,
+            agent_definition: None,
+            injection_rx: None,
         }
+    }
+
+    pub fn injection_receiver(mut self, rx: mpsc::UnboundedReceiver<String>) -> Self {
+        self.injection_rx = Some(rx);
+        self
     }
 
     pub fn main_provider(mut self, p: Arc<dyn LlmProvider>) -> Self {
@@ -894,6 +1249,11 @@ impl AgentBuilder {
 
     pub fn tool_runtime_hint(mut self, hint: String) -> Self {
         self.tool_runtime_hint = Some(hint);
+        self
+    }
+
+    pub fn workspace_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.workspace_dir = Some(dir.into());
         self
     }
 
@@ -924,6 +1284,27 @@ impl AgentBuilder {
         self
     }
 
+    pub fn permission_mode(mut self, mode: PermissionMode) -> Self {
+        self.config.permission_mode = mode;
+        self
+    }
+
+    pub fn agent_definition(mut self, definition: AgentDefinition) -> Self {
+        self.config.permission_mode = definition.permission_mode.clone();
+        if let Some(max_iterations) = definition.max_iterations {
+            self.config.max_iterations = max_iterations;
+        }
+        self.agent_definition = Some(definition);
+        self
+    }
+
+    pub fn use_builtin_agent(mut self, name: &str) -> Self {
+        if let Some(definition) = builtin_agent_definition(name) {
+            self = self.agent_definition(definition);
+        }
+        self
+    }
+
     pub fn with_hook(mut self, hook: Arc<dyn AgentHook>) -> Self {
         self.hooks.push(hook);
         self
@@ -935,23 +1316,40 @@ impl AgentBuilder {
     }
 
     pub fn build(self, event_tx: mpsc::Sender<AgentMessage>) -> anyhow::Result<Agent> {
-        let main_provider = self
-            .main_provider
-            .ok_or_else(|| anyhow::anyhow!("main_provider is required"))?;
+        let AgentBuilder {
+            config,
+            main_provider,
+            oracle_provider,
+            system_prompt,
+            tool_runtime_hint,
+            workspace_dir,
+            host_capabilities_manifest,
+            session_id,
+            session_store_dir,
+            compaction_config,
+            hooks,
+            mcp_executor,
+            agent_definition,
+            injection_rx,
+        } = self;
+        let main_provider =
+            main_provider.ok_or_else(|| anyhow::anyhow!("main_provider is required"))?;
 
-        let sid = self
-            .session_id
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let sid = session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
-        let session = match self.session_store_dir {
-            Some(dir) => SessionStore::new_in_dir(dir, &sid)?,
+        let base_dir = match session_store_dir {
+            Some(dir) => dir,
             None => {
                 return Err(anyhow::anyhow!(
                     "session_store_dir is required (use workspace session dir)"
                 ))
             }
         };
-        let tool_timeout = self.config.tool_timeout_seconds;
+        let todo_path = session_todos_path(&base_dir, &sid);
+        let plans_dir = session_plans_dir(&base_dir, &sid);
+        std::fs::create_dir_all(&plans_dir)?;
+        let session = SessionStore::new_in_dir(&base_dir, &sid)?;
+        let tool_timeout = config.tool_timeout_seconds;
         let history = session
             .load()?
             .into_iter()
@@ -976,27 +1374,45 @@ impl AgentBuilder {
                 .map(|message| (message.role.clone(), message.content.clone()))
                 .collect::<Vec<_>>(),
         );
+        let todo_list = TodoList::load_from_path(&todo_path).unwrap_or_default();
+        let permission_mode = agent_definition
+            .as_ref()
+            .map(|definition| definition.permission_mode.clone())
+            .unwrap_or_else(|| config.permission_mode.clone());
+        let system_prompt = match &agent_definition {
+            Some(definition) if !definition.system_prompt.trim().is_empty() => {
+                format!("{}\n\n{}", definition.system_prompt.trim(), system_prompt)
+            }
+            _ => system_prompt,
+        };
 
         Ok(Agent {
-            config: self.config,
+            config,
             state: AgentState::Idle,
             main_provider,
-            oracle_provider: self.oracle_provider,
+            oracle_provider,
             tool_executor: ToolExecutor::new_with_host_capabilities(
                 tool_timeout,
-                self.host_capabilities_manifest,
+                host_capabilities_manifest,
             ),
-            mcp_executor: self.mcp_executor,
+            mcp_executor,
             event_tx,
             history,
-            system_prompt: self.system_prompt,
-            tool_runtime_hint: self.tool_runtime_hint,
+            system_prompt,
+            tool_runtime_hint,
+            workspace_dir,
             session,
-            todo_list: Vec::new(),
-            compaction_config: self.compaction_config,
+            permission_mode,
+            agent_definition,
+            todo_list,
+            todo_path,
+            plans_dir,
+            compaction_config,
             current_tokens,
-            hooks: self.hooks,
+            hooks,
+            pending_system_reminders: Vec::new(),
             cancel: CancellationToken::new(),
+            injection_rx,
         })
     }
 }
@@ -1013,20 +1429,7 @@ impl Agent {
             return None;
         }
 
-        let lines = self
-            .todo_list
-            .iter()
-            .map(|item| {
-                let status = match item.status {
-                    TodoStatus::NotStarted => "not-started",
-                    TodoStatus::InProgress => "in-progress",
-                    TodoStatus::Completed => "completed",
-                };
-                format!("- [{}] {}", status, item.title)
-            })
-            .collect::<Vec<_>>();
-
-        Some(lines.join("\n"))
+        Some(self.todo_list.summary_for_compaction())
     }
 
     fn history_message_tokens(message: &ChatMessage) -> usize {

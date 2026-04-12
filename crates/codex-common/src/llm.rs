@@ -10,6 +10,7 @@
 //! Use `create_provider(config)` to get an `Arc<dyn LlmProvider>` at runtime.
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
@@ -29,6 +30,7 @@ use async_openai::{
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures::StreamExt;
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -185,12 +187,54 @@ pub struct ProviderConfig {
     pub vision_supported: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct DirectProviderPreset {
     pub id: &'static str,
     pub label: &'static str,
     pub base_url: &'static str,
     pub default_model: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectProviderCatalogEntry {
+    pub id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub base_url: String,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub context_size: Option<u32>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub stop_sequences: Vec<String>,
+    #[serde(default)]
+    pub vision_supported: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum DirectProviderCatalogFile {
+    Wrapped {
+        providers: Vec<DirectProviderCatalogEntry>,
+    },
+    List(Vec<DirectProviderCatalogEntry>),
 }
 
 pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
@@ -199,6 +243,12 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
         label: "OpenRouter",
         base_url: "https://openrouter.ai/api/v1",
         default_model: "anthropic/claude-sonnet-4",
+    },
+    DirectProviderPreset {
+        id: "minimax",
+        label: "MiniMax",
+        base_url: "https://api.minimax.io/v1",
+        default_model: "MiniMax-M1",
     },
     DirectProviderPreset {
         id: "openai",
@@ -225,6 +275,197 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
         default_model: "local-model",
     },
 ];
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn provider_catalog_paths(anchor: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+
+    if let Some(explicit) = std::env::var_os("CODEX_PROVIDERS_FILE")
+        .or_else(|| std::env::var_os("BLAZER_PROVIDERS_FILE"))
+        .map(PathBuf::from)
+    {
+        paths.push(explicit);
+    }
+
+    if let Some(home) = home_dir() {
+        paths.push(home.join(".blazer").join("providers.json"));
+    }
+
+    if let Some(anchor) = anchor {
+        let mut current = if anchor.is_dir() {
+            anchor.to_path_buf()
+        } else {
+            anchor.parent().unwrap_or(anchor).to_path_buf()
+        };
+        loop {
+            paths.push(current.join(".blazer").join("providers.json"));
+            paths.push(current.join("codex-providers.json"));
+            if !current.pop() {
+                break;
+            }
+        }
+    }
+
+    paths
+}
+
+fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
+    DIRECT_PROVIDER_PRESETS
+        .iter()
+        .map(|preset| DirectProviderCatalogEntry {
+            id: preset.id.to_string(),
+            label: Some(preset.label.to_string()),
+            base_url: preset.base_url.to_string(),
+            default_model: Some(preset.default_model.to_string()),
+            models: vec![preset.default_model.to_string()],
+            api_key_env: None,
+            api_key: None,
+            provider: Some("openai_compat".to_string()),
+            source: None,
+            context_size: None,
+            temperature: None,
+            max_tokens: None,
+            top_p: None,
+            stop_sequences: Vec::new(),
+            vision_supported: None,
+        })
+        .collect()
+}
+
+fn normalize_direct_provider_entry(
+    mut entry: DirectProviderCatalogEntry,
+) -> Option<DirectProviderCatalogEntry> {
+    entry.id = entry.id.trim().to_lowercase();
+    entry.base_url = crate::expand_env_placeholders(&entry.base_url)
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    entry.label = entry
+        .label
+        .take()
+        .map(|value| crate::expand_env_placeholders(&value))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    entry.default_model = entry
+        .default_model
+        .take()
+        .map(|value| crate::expand_env_placeholders(&value))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    entry.models = entry
+        .models
+        .iter()
+        .map(|value| crate::expand_env_placeholders(value))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect();
+    entry.api_key_env = entry
+        .api_key_env
+        .take()
+        .map(|value| crate::expand_env_placeholders(&value))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    entry.api_key = entry
+        .api_key
+        .take()
+        .map(|value| crate::expand_env_placeholders(&value))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    entry.provider = entry
+        .provider
+        .take()
+        .map(|value| crate::expand_env_placeholders(&value))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    entry.source = entry
+        .source
+        .take()
+        .map(|value| crate::expand_env_placeholders(&value))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    entry.stop_sequences = entry
+        .stop_sequences
+        .iter()
+        .map(|value| crate::expand_env_placeholders(value))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect();
+
+    if entry.id.is_empty() || entry.base_url.is_empty() {
+        return None;
+    }
+
+    if let Some(default_model) = entry.default_model.clone() {
+        if !entry.models.iter().any(|value| value == &default_model) {
+            entry.models.insert(0, default_model);
+        }
+    }
+
+    Some(entry)
+}
+
+fn parse_provider_catalog_file(path: &Path) -> Vec<DirectProviderCatalogEntry> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let parsed: Result<DirectProviderCatalogFile, _> = serde_json::from_str(&content);
+    let entries = match parsed {
+        Ok(DirectProviderCatalogFile::Wrapped { providers }) => providers,
+        Ok(DirectProviderCatalogFile::List(entries)) => entries,
+        Err(error) => {
+            warn!(
+                "Failed to parse provider catalog {}: {}",
+                path.display(),
+                error
+            );
+            Vec::new()
+        }
+    };
+
+    entries
+        .into_iter()
+        .filter_map(normalize_direct_provider_entry)
+        .collect()
+}
+
+pub fn load_direct_provider_catalog(anchor: Option<&Path>) -> Vec<DirectProviderCatalogEntry> {
+    let mut merged = std::collections::BTreeMap::new();
+
+    for seed in seed_direct_provider_catalog() {
+        merged.insert(seed.id.clone(), seed);
+    }
+
+    for path in provider_catalog_paths(anchor) {
+        if !path.is_file() {
+            continue;
+        }
+        for entry in parse_provider_catalog_file(&path) {
+            merged.insert(entry.id.clone(), entry);
+        }
+    }
+
+    merged.into_values().collect()
+}
+
+pub fn resolve_direct_provider(
+    anchor: Option<&Path>,
+    provider: &str,
+) -> Option<DirectProviderCatalogEntry> {
+    let normalized = provider.trim().to_lowercase();
+    let alias = match normalized.as_str() {
+        "llama.cpp" => "llamacpp",
+        other => other,
+    };
+
+    load_direct_provider_catalog(anchor)
+        .into_iter()
+        .find(|entry| entry.id == alias)
+}
 
 impl Default for ProviderConfig {
     fn default() -> Self {

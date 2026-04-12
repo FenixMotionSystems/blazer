@@ -7,14 +7,19 @@
 # `offline` = disable LLM calls
 mode = "direct"
 server_url = "http://localhost:8080"
+auth_namespace = "tui"
 
-# All providers currently use the same OpenAI-compatible `/v1/chat/completions` path.
-provider = "openai_compat"
-base_url = "${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}"
-model = "${OPENROUTER_MODEL:-arcee-ai/trinity-large-preview:free}"
+# Provider IDs are resolved from `.blazer/providers.json`, `codex-providers.json`,
+# or `CODEX_PROVIDERS_FILE`. See `codex-providers.example.json`.
+provider = "openrouter"
 
-# Prefer env vars for secrets.
-api_key_env = "OPENROUTER_API_KEY"
+# Optional overrides. If omitted, the provider catalog supplies base_url/default_model.
+# base_url = "${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}"
+# model = "${OPENROUTER_MODEL:-google/gemma-4-26b-a4b-it:free}"
+
+# Prefer env vars or the auth store for secrets.
+# Resolution order: api_key -> api_key_env -> auth.json namespace -> shared
+# api_key_env = "OPENROUTER_API_KEY"
 # api_key = "sk-or-v1-..."
 
 # Explicit env override still wins over TOML:

@@ -12,6 +12,7 @@ web_dir = "web/build"
 [backend]
 active_provider = "${CODEX_ACTIVE_PROVIDER:-p100-local}"
 allow_outbound_api = true
+auth_namespace = "server"
 
 [providers.p100-local]
 label = "P100 local"
@@ -31,6 +32,10 @@ label = "OpenRouter"
 provider = "openai_compat"
 source = "cloud"
 base_url = "${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}"
+# Secrets may come from:
+# 1. api_key
+# 2. api_key_env
+# 3. ~/.blazer/auth.json namespace `server`
 api_key_env = "OPENROUTER_API_KEY"
 model_name = "${OPENROUTER_MODEL:-google/gemma-4-26b-a4b-it:free}"
 models = [
@@ -50,9 +55,9 @@ stop_sequences = []
 label = "MiniMax"
 provider = "openai_compat"
 source = "cloud"
-base_url = "https://api.minimax.chat/v1"
+base_url = "${MINIMAX_BASE_URL:-https://api.minimax.io/v1}"
 api_key_env = "MINIMAX_API_KEY"
-model_name = "MiniMax-M1"
+model_name = "${MINIMAX_MODEL:-MiniMax-M1}"
 models = ["MiniMax-M1"]
 temperature = 0.2
 max_tokens = 8192

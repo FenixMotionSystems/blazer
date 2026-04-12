@@ -48,6 +48,8 @@ thiserror.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 regex.workspace = true
+unicode-segmentation = "1.12"
+unicode-width = "0.2"
 
 # Fuzzy search
 nucleo.workspace = true

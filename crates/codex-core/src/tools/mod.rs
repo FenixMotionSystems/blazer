@@ -15,12 +15,14 @@ pub mod file;
 pub mod parser;
 pub mod search;
 pub mod system_prompt;
+pub mod web;
 
 pub use bash::*;
 pub use file::*;
 pub use parser::*;
 pub use search::*;
 pub use system_prompt::*;
+pub use web::*;
 
 // =============================================================================
 // Tool Executor — Routes tool calls to implementations
@@ -53,6 +55,22 @@ impl ToolExecutor {
         }
     }
 
+    fn outbound_api_allowed(&self) -> bool {
+        let Some(manifest) = self.host_capabilities_manifest.as_deref() else {
+            return true;
+        };
+
+        serde_json::from_str::<serde_json::Value>(manifest)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("backend")
+                    .and_then(|backend| backend.get("allowOutboundApi"))
+                    .and_then(|value| value.as_bool())
+            })
+            .unwrap_or(true)
+    }
+
     pub async fn execute(
         &self,
         tool: ToolType,
@@ -74,14 +92,31 @@ impl ToolExecutor {
 
             // Glob: find files by pattern
             ToolType::Glob => search::glob_files(&args).await,
+            ToolType::ToolSearch => search::tool_search(&args).await,
 
             // Terminal
             ToolType::Bash => bash::execute(&args, self.timeout_seconds).await,
             ToolType::Git => bash::execute_git(&args, self.timeout_seconds).await,
 
-            // Network tools — delegated to client via host trait
-            ToolType::WebFetch => Err(anyhow::anyhow!("WebFetch must be executed by the client")),
-            ToolType::WebSearch => Err(anyhow::anyhow!("WebSearch must be executed by the client")),
+            // Network tools — executed locally when the runtime allows outbound access
+            ToolType::WebFetch => {
+                if self.outbound_api_allowed() {
+                    web::web_fetch(&args).await
+                } else {
+                    Err(anyhow::anyhow!(
+                        "WebFetch is disabled in this runtime because outbound API/network tools are not allowed"
+                    ))
+                }
+            }
+            ToolType::WebSearch => {
+                if self.outbound_api_allowed() {
+                    web::web_search(&args).await
+                } else {
+                    Err(anyhow::anyhow!(
+                        "WebSearch is disabled in this runtime because outbound API/network tools are not allowed"
+                    ))
+                }
+            }
 
             // Vision — delegated to server (loads vision model on-demand)
             ToolType::ImageAnalysis => Err(anyhow::anyhow!(
@@ -119,7 +154,7 @@ impl ToolExecutor {
                                     } else {
                                         serde_json::to_string_pretty(&serde_json::json!({
                                             "error": format!("unknown host capability topic '{}'", topic),
-                                            "available_topics": ["all", "summary", "workspace", "attachments", "artifacts", "tool_profiles", "memory", "multimodal", "backend", "policy", "mcp"]
+                                            "available_topics": ["all", "summary", "runtime", "backend", "workspace", "storage", "attachments", "artifacts", "tools", "tool_profiles", "memory", "multimodal", "limits", "git", "policy", "mcp"]
                                         }))?
                                     }
                                 }

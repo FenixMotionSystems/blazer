@@ -48,8 +48,14 @@ export interface BackendState {
   providers:           BackendProvider[];
 }
 
-export type CoderJobStatus = 'running' | 'done' | 'failed';
-export type StepStatus     = 'done' | 'running' | 'pending';
+export type CoderJobStatus =
+  | 'cloning'
+  | 'running'
+  | { type: 'done'; pr_url?: string }
+  | { type: 'error'; message: string }
+  | 'cancelled';
+
+export type StepStatus = 'done' | 'running' | 'pending';
 
 export type AttachType = 'img' | 'pdf' | 'aud' | 'doc' | 'xls' | 'ppt' | 'code' | 'md';
 
@@ -60,60 +66,53 @@ export interface Attachment {
 }
 
 export interface ToolCall {
-  id?:                string;   // WS correlation id
-  name:               string;
-  args:               string;
-  status:             'running' | 'done' | 'error';
-  output?:            string;
-  requires_approval?: boolean;  // if true, show approve/deny buttons
+  id?: string; // WS correlation id
+  name: string;
+  args: string;
+  status: 'running' | 'done' | 'error';
+  output?: string;
+  requires_approval?: boolean; // if true, show approve/deny buttons
 }
 
 export interface ChatMessage {
-  id:               string;
-  role:             'user' | 'assistant';
-  content:          string;
-  timestamp:        string;
-  attachments?:     Attachment[];
-  toolCalls?:       ToolCall[];
-  isThinking?:      boolean;
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  timestamp: string;
+  attachments?: Attachment[];
+  toolCalls?: ToolCall[];
+  isThinking?: boolean;
   thinkingContent?: string;
-  done?:            boolean;  // streaming complete
+  done?: boolean; // streaming complete
 }
 
 export interface ChatSession {
-  id:       string;
-  title:    string;
-  lastAt:   string;
+  id: string;
+  title: string;
+  lastAt: string;
   preview?: string;
+  mode?: string;
+}
+
+export interface GitHubAccount {
+  login: string;
+  avatar_url?: string;
 }
 
 export interface PipelineStep {
-  id:        number;
-  name:      string;
-  status:    StepStatus;
+  id: number;
+  name: string;
+  status: StepStatus;
   duration?: string;
-  detail?:   string;
-  log?:      string[];
-  diffs?:    { file: string; add: number; del: number }[];
-}
-
-export interface AgentMessage {
-  id:         string;
-  stepId?:    number;
-  content:    string;
-  timestamp:  string;
-  isWarning?: boolean;
+  detail?: string;
 }
 
 export interface CoderJob {
-  id:            string;
-  repo:          string;
-  branch:        string;
-  coderBranch:   string;
-  task:          string;
-  status:        CoderJobStatus;
-  createdAt:     string;
-  steps:         PipelineStep[];
-  agentMessages: AgentMessage[];
-  prUrl?:        string;
+  id: string;
+  session_id: string;
+  repo: string;
+  base_branch: string;
+  agent_branch: string;
+  status: CoderJobStatus;
+  created_at: string;
 }

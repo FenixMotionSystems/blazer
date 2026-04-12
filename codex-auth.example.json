@@ -1,0 +1,26 @@
+{
+  "namespaces": {
+    "server": {
+      "openrouter": {
+        "type": "api_key",
+        "key": "sk-or-v1-..."
+      },
+      "minimax": {
+        "type": "api_key",
+        "key": "mm-..."
+      }
+    },
+    "tui": {
+      "openrouter": {
+        "type": "api_key",
+        "key": "sk-or-v1-..."
+      }
+    },
+    "shared": {
+      "lmstudio": {
+        "type": "api_key",
+        "key": "not-needed-for-local-providers"
+      }
+    }
+  }
+}

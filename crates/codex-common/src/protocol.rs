@@ -11,20 +11,31 @@ pub enum ClientMessage {
     CreateSession {
         name: String,
         mode: String,
+        #[serde(default)]
+        surface: Option<ClientSurface>,
     },
     LoadSession {
         id: String,
+        #[serde(default)]
+        surface: Option<ClientSurface>,
     },
-    ListSessions,
+    ListSessions {
+        #[serde(default)]
+        surface: Option<ClientSurface>,
+    },
     UpdateSessionMetadata {
         id: String,
         #[serde(default)]
         title: Option<String>,
         #[serde(default)]
         preview: Option<String>,
+        #[serde(default)]
+        surface: Option<ClientSurface>,
     },
     DeleteSession {
         id: String,
+        #[serde(default)]
+        surface: Option<ClientSurface>,
     },
 
     // Chat — web UI sends { "type": "message", "content": "...", "session_id": "...", "attachments": [] }
@@ -37,6 +48,13 @@ pub enum ClientMessage {
         surface: Option<ClientSurface>,
         #[serde(default)]
         workload: Option<PromptWorkload>,
+    },
+
+    /// Inject a user message into an already-running agent session.
+    /// The server drains this into the next tool-result context window turn.
+    InjectUserMessage {
+        session_id: String,
+        content: String,
     },
 
     // Commands (/mode, /clear, etc)
@@ -52,6 +70,34 @@ pub enum ClientMessage {
     },
     RejectToolExecution {
         id: String,
+    },
+
+    // Coder job lifecycle
+    /// Launch an autonomous coder agent job against a GitHub repo.
+    LaunchCoderJob {
+        session_id: String,
+        /// "owner/repo" format
+        repo: String,
+        base_branch: String,
+        prompt: String,
+        #[serde(default)]
+        attachment_ids: Vec<String>,
+    },
+    /// Cancel a running coder job.
+    CancelCoderJob {
+        session_id: String,
+    },
+
+    // GitHub OAuth (Device Flow)
+    /// Initiate GitHub Device Flow — server returns GithubDeviceCode.
+    GitHubConnect,
+    /// Disconnect / remove a stored GitHub account.
+    GitHubDisconnect {
+        login: String,
+    },
+    /// List repos for a stored account.
+    GitHubListRepos {
+        login: String,
     },
 
     // Heartbeat
@@ -133,6 +179,70 @@ pub enum ServerMessage {
     Error {
         message: String,
     },
+
+    // ─── Mid-session injection ───────────────────────────────────────────────
+    /// Confirmation that the user's injected message was queued for the agent.
+    UserMessageInjected {
+        session_id: String,
+        content: String,
+    },
+
+    // ─── Coder job lifecycle ─────────────────────────────────────────────────
+    /// Agent has created the branch and started working.
+    CoderJobStarted {
+        session_id: String,
+        job_id: String,
+        branch: String,
+    },
+    /// Incremental progress event (step description).
+    CoderJobProgress {
+        session_id: String,
+        step: String,
+        message: String,
+    },
+    /// Job finished. pr_url is None if auto-PR was skipped/failed.
+    CoderJobDone {
+        session_id: String,
+        pr_url: Option<String>,
+        branch: String,
+    },
+    /// Job failed or was cancelled.
+    CoderJobError {
+        session_id: String,
+        message: String,
+    },
+
+    // ─── GitHub OAuth (Device Flow) ──────────────────────────────────────────
+    /// Server has obtained a device code; client shows the code + URL to the user.
+    GithubDeviceCode {
+        user_code: String,
+        verification_uri: String,
+        expires_in: u64,
+    },
+    /// GitHub has confirmed the user authenticated.
+    GithubAuthed {
+        login: String,
+    },
+    /// A GitHub account was removed from the server.
+    GithubLogout {
+        login: String,
+    },
+    /// List of available GitHub accounts stored on the server.
+    GithubAccountList {
+        accounts: Vec<GithubAccountView>,
+    },
+    /// List of repos for an account.
+    RepoList {
+        login: String,
+        repos: Vec<String>,
+    },
+}
+
+/// Lightweight view of a stored GitHub account sent to the UI.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GithubAccountView {
+    pub login: String,
+    pub avatar_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

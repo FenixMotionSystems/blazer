@@ -181,12 +181,13 @@ run_autonomous_loop(user_input)
 
 File: `crates/codex-core/src/session.rs`
 
-- Path: `~/.blazer/sessions/{uuid}.jsonl`
-- Append-only, one JSON line per entry
-- Entry types: `user`, `assistant`, `tool_call`, `compaction`
-- Sessions are **provider-agnostic** — no provider name stored
-- `blazer-remote` sessions: `~/.blazer/remote/{uuid}.jsonl` on whichever machine runs the server
-- Git commits = real persistence for remote; JSONL = audit log for web UI inspection
+- Session transcript format: append-only JSONL
+- Current layout: each session lives in its own directory with `conversation.jsonl`
+- Core/project layout: `~/.blazer/workspaces/<workspace_id>/sessions/<session_id>/conversation.jsonl`
+- Server/web layout: `<worktrees_dir>/workspaces/<workspace_id>/sessions/<surface>/<session_id>/conversation.jsonl`
+- Entry types include `user`, `assistant`, `tool_call`, `compaction`, `attachment`
+- Sessions stay provider-agnostic; provider selection is runtime/backend state, not session identity
+- Session folders can also hold attachments, artifacts, scratch data, and logs next to the transcript
 
 ---
 
@@ -211,8 +212,11 @@ Recommended mental model:
 Shared rule for future embedders like Hypr-Link:
 
 - model/provider selection should exist at the app level for `direct`
+- direct provider catalogs should be app-local and data-driven (`.blazer/providers.json`, `codex-providers.json`, or app-native settings storage)
+- server provider routing should be data-driven too: shared provider catalog plus optional TOML overrides
 - server URL plus backend provider selection should exist for `server`
 - API keys may live inline for local-only app configs, but `api_key_env` stays the preferred path for server-owned secrets
+- credentials should be resolved from a separate auth store (`~/.blazer/auth.json`) with per-app namespaces like `server`, `tui`, and `shared`
 - workloads such as `agent`, `fim`, and `vision` should eventually reuse the same route shape even if today only `agent` is fully wired
 
 This is the same split we want for future Hypr-Link integration, where `agent` and `fim` may point at different workloads/providers.
@@ -246,6 +250,25 @@ system_prompt = "Extra host instructions appended after the generated prompt pro
 sessions_dir = "./data/sessions"
 worktrees_dir = "./data/worktrees"
 ```
+
+### Credential Store
+
+Blazer keeps provider configuration separate from secrets:
+
+- provider catalogs: `.blazer/providers.json`, `codex-providers.json`, or app-native settings
+- server provider overrides: `[providers.<id>]` in `codex-server.toml`
+- credentials: `~/.blazer/auth.json` by default
+
+Auth store lookup order:
+
+- direct/native app: `api_key` -> `api_key_env` -> auth store namespace -> `shared`
+- server: `api_key` -> `api_key_env` -> auth store namespace -> `shared`
+
+Default namespaces:
+
+- `tui` for `codex-client`
+- `server` for `codex-server`
+- `shared` as cross-app fallback
 
 ### Server REST config endpoints
 ```

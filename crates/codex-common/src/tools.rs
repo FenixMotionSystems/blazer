@@ -50,13 +50,13 @@ pub enum ToolType {
     /// Read ops (status/log/diff) are safe; write ops (commit/push) need approval.
     Git,
 
-    // --- Internet (executed on client side) ---
+    // --- Internet ---
     /// Fetch a URL and process its content.
-    /// The client executes the fetch; server never touches the internet.
+    /// Executed by the current runtime when outbound network access is allowed.
     WebFetch,
 
     /// Search the web and return results.
-    /// Client-side execution, model processes results.
+    /// Executed by the current runtime when outbound network access is allowed.
     WebSearch,
 
     // --- Vision ---
@@ -101,6 +101,10 @@ pub enum ToolType {
     /// attachment parsing, artifact generation directories, and memory index.
     HostCapabilities,
 
+    /// Search available tools by name, keyword, or exact selection.
+    /// Lets the model discover capabilities without loading every detail up front.
+    ToolSearch,
+
     // --- Backward compatibility alias ---
     /// Legacy alias for Grep. Will be removed in future.
     #[serde(alias = "search")]
@@ -134,6 +138,7 @@ impl ToolType {
             Self::TodoRead => "todo_read",
             Self::McpCall => "mcp_call",
             Self::HostCapabilities => "host_capabilities",
+            Self::ToolSearch => "tool_search",
             Self::Search => "grep", // Legacy → maps to grep
         }
     }
@@ -169,6 +174,7 @@ impl ToolType {
             | "HostCapabilities"
             | "server_capabilities"
             | "ServerCapabilities" => Some(Self::HostCapabilities),
+            "tool_search" | "ToolSearch" | "tools" | "search_tools" => Some(Self::ToolSearch),
             _ => None,
         }
     }
@@ -187,8 +193,8 @@ impl ToolType {
             Self::Glob => "Find files by glob pattern (e.g., '**/*.rs', 'src/**/*.ts')",
             Self::Bash => "Execute a shell command with configurable timeout",
             Self::Git => "Execute git operations (status, diff, log, commit, etc.)",
-            Self::WebFetch => "Fetch a URL and process its content (client-side)",
-            Self::WebSearch => "Search the web and return results (client-side)",
+            Self::WebFetch => "Fetch a URL and return cleaned page content in text, markdown, or html form",
+            Self::WebSearch => "Search the web and return structured results with titles, URLs, and snippets",
             Self::ImageAnalysis => {
                 "Analyze an image using a vision model with a descriptive prompt"
             }
@@ -207,6 +213,9 @@ impl ToolType {
             }
             Self::HostCapabilities => {
                 "Inspect host/runtime capabilities such as workspace layout, attachments, artifacts, memory, multimodal support, and MCP setup"
+            }
+            Self::ToolSearch => {
+                "Search available tools by name or keyword and return matching descriptions or schemas"
             }
         }
     }
@@ -237,6 +246,7 @@ impl ToolType {
             Self::TodoRead => "✅",
             Self::McpCall => "🔌",
             Self::HostCapabilities => "🧭",
+            Self::ToolSearch => "🧰",
             Self::Search => "🔍", // Legacy alias
         }
     }
@@ -261,6 +271,7 @@ impl ToolType {
                 | Self::AskUser
                 | Self::TodoRead
                 | Self::HostCapabilities
+                | Self::ToolSearch
         )
     }
 
@@ -279,7 +290,7 @@ impl ToolType {
         )
     }
 
-    /// Tools that require network access (executed on client side).
+    /// Tools that require network access.
     pub fn is_network(&self) -> bool {
         matches!(self, Self::WebFetch | Self::WebSearch | Self::ImageAnalysis)
     }
@@ -315,6 +326,7 @@ impl ToolType {
             Self::TodoReorder,
             Self::TodoRead,
             Self::HostCapabilities,
+            Self::ToolSearch,
             Self::McpCall,
         ]
     }
@@ -436,6 +448,10 @@ impl ToolType {
                         "type": "string",
                         "description": "Shell command to execute. Use && for sequential, ; for independent."
                     },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Optional working directory for the command. Useful for session worktrees, scratch dirs, or artifacts."
+                    },
                     "timeout_ms": {
                         "type": "integer",
                         "description": "Timeout in milliseconds (max 600000). Default 120000.",
@@ -460,6 +476,15 @@ impl ToolType {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Additional arguments for the git command"
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Optional repository or worktree directory where git should run"
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "description": "Timeout in milliseconds (max 600000). Default 120000.",
+                        "default": 120000
                     }
                 },
                 "required": ["subcommand"]
@@ -470,14 +495,29 @@ impl ToolType {
                 "properties": {
                     "url": {
                         "type": "string",
-                        "description": "URL to fetch (will be upgraded to HTTPS)"
+                        "description": "URL to fetch (http:// or https://)"
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["text", "markdown", "html"],
+                        "description": "Preferred output format for fetched content",
+                        "default": "markdown"
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "description": "Timeout in milliseconds (default 30000, max 120000)"
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Maximum number of characters to return after extraction",
+                        "default": 16000
                     },
                     "prompt": {
                         "type": "string",
-                        "description": "What information to extract from the page content"
+                        "description": "Optional hint about what information matters most on the page"
                     }
                 },
-                "required": ["url", "prompt"]
+                "required": ["url"]
             }),
 
             Self::WebSearch => serde_json::json!({
@@ -491,6 +531,10 @@ impl ToolType {
                         "type": "integer",
                         "description": "Maximum number of results to return",
                         "default": 5
+                    },
+                    "provider": {
+                        "type": "string",
+                        "description": "Optional search backend hint such as brave or auto"
                     }
                 },
                 "required": ["query"]
@@ -681,11 +725,32 @@ impl ToolType {
                 "properties": {
                     "topic": {
                         "type": "string",
-                        "description": "Optional section to inspect: all, workspace, attachments, artifacts, memory, multimodal, backend, policy, mcp",
+                        "description": "Optional section to inspect: all, summary, runtime, backend, workspace, storage, attachments, artifacts, tools, tool_profiles, memory, multimodal, limits, policy, git, mcp",
                         "default": "all"
                     }
                 },
                 "required": []
+            }),
+
+            Self::ToolSearch => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search query. Use 'select:tool_name' for exact selection, or plain keywords for fuzzy search."
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "description": "Maximum number of results to return",
+                        "default": 5
+                    },
+                    "include_schema": {
+                        "type": "boolean",
+                        "description": "Include JSON parameter schemas for matching tools",
+                        "default": false
+                    }
+                },
+                "required": ["query"]
             }),
 
             Self::ListDir => serde_json::json!({
@@ -716,6 +781,143 @@ impl ToolType {
         }
     }
 
+    /// Rich guidance for tool discovery UIs or `tool_search`.
+    pub fn guidance(&self) -> serde_json::Value {
+        match self {
+            Self::ReadFile => serde_json::json!({
+                "summary": "Read files or generated artifacts without changing them.",
+                "whenToUse": [
+                    "Inspect source files, configs, logs, or generated outputs.",
+                    "Read large files incrementally with offset/limit instead of loading everything at once."
+                ],
+                "avoidWhen": [
+                    "You only need regex matches; use grep instead.",
+                    "You need to list directories first; use list_dir or glob."
+                ],
+                "examples": [
+                    { "path": "src/main.rs", "offset": 1, "limit": 200 }
+                ]
+            }),
+            Self::ListDir => serde_json::json!({
+                "summary": "Inspect directory contents before editing or generating files.",
+                "whenToUse": [
+                    "Discover attachments, artifacts, scratch outputs, or project structure."
+                ],
+                "avoidWhen": [
+                    "You already know the exact file path."
+                ],
+                "examples": [
+                    { "path": "." }
+                ]
+            }),
+            Self::Grep => serde_json::json!({
+                "summary": "Search file contents with regex.",
+                "whenToUse": [
+                    "Find symbols, error strings, config keys, or TODOs across a project."
+                ],
+                "avoidWhen": [
+                    "You need filename matching instead of content matching; use glob."
+                ],
+                "examples": [
+                    { "pattern": "TODO|FIXME", "path": "src" }
+                ]
+            }),
+            Self::Bash => serde_json::json!({
+                "summary": "Run shell commands, optionally inside a specific session worktree or scratch directory.",
+                "whenToUse": [
+                    "Build, test, inspect tools, convert files, or run scripts.",
+                    "Use cwd to target a session repo, artifacts directory, or scratch area."
+                ],
+                "avoidWhen": [
+                    "A dedicated file or git tool would be safer and simpler."
+                ],
+                "examples": [
+                    { "command": "cargo check", "cwd": "/abs/path/to/repo" },
+                    { "command": "python3 script.py", "cwd": "/abs/path/to/scratch", "timeout_ms": 120000 }
+                ]
+            }),
+            Self::Git => serde_json::json!({
+                "summary": "Run git operations in the current repo or an autonomous session worktree.",
+                "whenToUse": [
+                    "Status, diff, branch, add, commit, or inspect changed files in an isolated branch."
+                ],
+                "avoidWhen": [
+                    "You need GitHub issue/PR metadata; prefer MCP/GitHub integrations when available."
+                ],
+                "examples": [
+                    { "subcommand": "status", "cwd": "/abs/path/to/session/repo" },
+                    { "subcommand": "commit", "args": ["-m", "Implement feature"], "cwd": "/abs/path/to/session/repo" }
+                ]
+            }),
+            Self::WebFetch => serde_json::json!({
+                "summary": "Fetch and clean a web page for research or documentation lookup.",
+                "whenToUse": [
+                    "Read docs, specs, blog posts, changelogs, or API references."
+                ],
+                "avoidWhen": [
+                    "You need search results first; use web_search."
+                ],
+                "examples": [
+                    { "url": "https://example.com/docs", "format": "markdown", "max_chars": 12000 }
+                ]
+            }),
+            Self::WebSearch => serde_json::json!({
+                "summary": "Search the web and return structured results.",
+                "whenToUse": [
+                    "Research current docs, packages, product pages, or troubleshooting references."
+                ],
+                "avoidWhen": [
+                    "You already have the exact page URL; use web_fetch."
+                ],
+                "examples": [
+                    { "query": "MiniMax OpenAI compatible API base URL", "max_results": 5 }
+                ]
+            }),
+            Self::McpCall => serde_json::json!({
+                "summary": "Call a tool exposed by an MCP server configured on this host.",
+                "whenToUse": [
+                    "Bridge into GitHub, browsers, DBs, or other external systems that the host has already wired."
+                ],
+                "avoidWhen": [
+                    "You have not confirmed the MCP server/tool exists; inspect host_capabilities or tool_search first."
+                ],
+                "examples": []
+            }),
+            Self::HostCapabilities => serde_json::json!({
+                "summary": "Inspect runtime capabilities that depend on this exact server, session, model, and surface.",
+                "whenToUse": [
+                    "Check workspace layout, repo worktree, attachments, artifacts, memory, multimodality, MCP, or backend limits."
+                ],
+                "avoidWhen": [
+                    "You only need a generic tool schema; use tool_search or /api/tools/schema."
+                ],
+                "examples": [
+                    { "topic": "workspace" },
+                    { "topic": "git" }
+                ]
+            }),
+            Self::ToolSearch => serde_json::json!({
+                "summary": "Discover tools by keyword or request exact schema/details for named tools.",
+                "whenToUse": [
+                    "You know the job to do but not the exact tool name or arguments yet."
+                ],
+                "avoidWhen": [
+                    "You already know the exact tool and schema."
+                ],
+                "examples": [
+                    { "query": "git branch commit pr", "max_results": 5 },
+                    { "query": "select:git,web_fetch", "include_schema": true }
+                ]
+            }),
+            _ => serde_json::json!({
+                "summary": self.description(),
+                "whenToUse": [],
+                "avoidWhen": [],
+                "examples": []
+            }),
+        }
+    }
+
     /// Generate the tool description for injection into the LLM system prompt.
     /// Format: tool_name(param1: type, param2: type) — description
     pub fn prompt_description(&self) -> String {
@@ -729,8 +931,10 @@ impl ToolType {
             Self::Glob => "pattern: str, path?: str",
             Self::Bash => "command: str, timeout_ms?: int, description?: str",
             Self::Git => "subcommand: str, args?: [str]",
-            Self::WebFetch => "url: str, prompt: str",
-            Self::WebSearch => "query: str, max_results?: int",
+            Self::WebFetch => {
+                "url: str, format?: str, timeout_ms?: int, max_chars?: int, prompt?: str"
+            }
+            Self::WebSearch => "query: str, max_results?: int, provider?: str",
             Self::ImageAnalysis => "image_path: str, prompt: str",
             Self::SubAgent => "role: str, task: str, context_files?: [str], constraints?: [str]",
             Self::Lsp => "action: str, path: str, line?: int, column?: int",
@@ -743,6 +947,7 @@ impl ToolType {
             Self::TodoRead => "(no params)",
             Self::McpCall => "server_name: str, tool_name: str, arguments?: object",
             Self::HostCapabilities => "topic?: str",
+            Self::ToolSearch => "query: str, max_results?: int, include_schema?: bool",
             Self::ListDir => "path?: str",
             Self::MoveFile => "from: str, to: str",
             Self::CopyFile => "from: str, to: str",
@@ -1179,6 +1384,8 @@ impl AppToolConfig {
                 ToolType::Git,
                 ToolType::WebFetch,
                 ToolType::WebSearch,
+                ToolType::HostCapabilities,
+                ToolType::ToolSearch,
                 ToolType::SubAgent,
                 ToolType::Lsp,
                 ToolType::TodoCreate,
@@ -1194,6 +1401,8 @@ impl AppToolConfig {
                 ToolType::Glob,
                 ToolType::Lsp,
                 ToolType::TodoRead,
+                ToolType::HostCapabilities,
+                ToolType::ToolSearch,
             ],
             settings: AppSettings {
                 edits_block_until_reviewed: true,
@@ -1220,6 +1429,8 @@ impl AppToolConfig {
                 ToolType::Git,
                 ToolType::WebFetch,
                 ToolType::WebSearch,
+                ToolType::HostCapabilities,
+                ToolType::ToolSearch,
                 ToolType::SubAgent,
                 ToolType::Lsp,
                 ToolType::TodoCreate,
@@ -1237,6 +1448,8 @@ impl AppToolConfig {
                 ToolType::Lsp,
                 ToolType::EditFile, // Editor auto-applies edits
                 ToolType::TodoRead,
+                ToolType::HostCapabilities,
+                ToolType::ToolSearch,
             ],
             settings: AppSettings {
                 edits_block_until_reviewed: false,
@@ -1260,6 +1473,8 @@ impl AppToolConfig {
                 ToolType::WebFetch,
                 ToolType::WebSearch,
                 ToolType::ImageAnalysis,
+                ToolType::HostCapabilities,
+                ToolType::ToolSearch,
                 ToolType::Lsp,
                 ToolType::TodoCreate,
                 ToolType::TodoEdit,
@@ -1275,6 +1490,8 @@ impl AppToolConfig {
                 ToolType::Glob,
                 ToolType::Lsp,
                 ToolType::TodoRead,
+                ToolType::HostCapabilities,
+                ToolType::ToolSearch,
             ],
             settings: AppSettings {
                 edits_block_until_reviewed: false,
@@ -1306,6 +1523,8 @@ impl AppToolConfig {
                 ToolType::Git,
                 ToolType::WebFetch,
                 ToolType::WebSearch,
+                ToolType::HostCapabilities,
+                ToolType::ToolSearch,
                 ToolType::SubAgent,
                 ToolType::Lsp,
                 ToolType::TodoCreate,
@@ -1322,6 +1541,8 @@ impl AppToolConfig {
                 ToolType::Glob,
                 ToolType::Lsp,
                 ToolType::TodoRead,
+                ToolType::HostCapabilities,
+                ToolType::ToolSearch,
                 // WebFetch/WebSearch: auto-approve handled by SecurityRules domain check
                 // Write/Edit/Bash/Git: always require approval (or go through plan flow)
             ],

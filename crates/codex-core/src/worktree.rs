@@ -234,6 +234,21 @@ pub struct WorktreeManager {
 }
 
 impl WorktreeManager {
+    fn branch_name_for_task(task_description: &str, session_id: &str, suffix: bool) -> String {
+        let slug = slugify(task_description);
+        let slug = if slug.is_empty() {
+            "task".to_string()
+        } else {
+            slug
+        };
+        if suffix {
+            let short = session_id.chars().take(8).collect::<String>();
+            format!("codex/{slug}-{short}")
+        } else {
+            format!("codex/{slug}")
+        }
+    }
+
     /// Create a new manager rooted at `repo_path`.
     ///
     /// Worktrees will be placed under `<repo_path>/.codex/worktrees/`.
@@ -260,7 +275,12 @@ impl WorktreeManager {
         base_branch: &str,
     ) -> Result<Worktree, WorktreeError> {
         let slug = slugify(task_description);
-        let branch_name = format!("codex/{slug}");
+        let slug = if slug.is_empty() {
+            "task".to_string()
+        } else {
+            slug
+        };
+        let branch_name = Self::branch_name_for_task(task_description, session_id, false);
         let wt_path = self.worktrees_dir.join(&slug);
 
         // Ensure parent directory exists.
@@ -292,6 +312,67 @@ impl WorktreeManager {
         Ok(Worktree {
             branch: branch_name,
             base_branch: base_branch.to_string(),
+            path: wt_path,
+            session_id: session_id.to_string(),
+            task_description: task_description.to_string(),
+            status: WorktreeStatus::Active,
+            created_at,
+        })
+    }
+
+    /// Return the current branch name for the repository, or `None` when HEAD
+    /// is detached.
+    pub fn current_branch(&self) -> Result<Option<String>, WorktreeError> {
+        let branch = run_git(&self.repo_path, &["branch", "--show-current"])?;
+        let branch = branch.trim();
+        if branch.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(branch.to_string()))
+        }
+    }
+
+    /// Create a new worktree at an explicit target path, typically under a
+    /// session workspace managed by the server.
+    ///
+    /// Unlike [`Self::create`], this does not fetch from `origin`; it uses the
+    /// provided `base_ref` directly so local-only repositories and detached HEAD
+    /// states still work.
+    pub fn create_at_path(
+        &self,
+        session_id: &str,
+        task_description: &str,
+        base_ref: &str,
+        target_path: impl AsRef<Path>,
+    ) -> Result<Worktree, WorktreeError> {
+        let branch_name = Self::branch_name_for_task(task_description, session_id, true);
+        let wt_path = target_path.as_ref().to_path_buf();
+
+        if let Some(parent) = wt_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let wt_path_str = wt_path.to_string_lossy().to_string();
+        run_git(
+            &self.repo_path,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &branch_name,
+                &wt_path_str,
+                base_ref,
+            ],
+        )?;
+
+        let created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        Ok(Worktree {
+            branch: branch_name,
+            base_branch: base_ref.to_string(),
             path: wt_path,
             session_id: session_id.to_string(),
             task_description: task_description.to_string(),

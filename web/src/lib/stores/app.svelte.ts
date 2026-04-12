@@ -90,8 +90,9 @@ export const app = $state({
   activeJobId: null   as string | null,
   coderJobs:   [] as CoderJob[],
 
-  // GitHub
-  githubUser:  null as string | null,
+  // GitHub / Connections
+  githubAccounts: [] as GitHubAccount[],
+  githubDeviceCode: null as { user_code: string; verification_uri: string; expires_in: number } | null,
   githubRepos: [] as string[],
 
   modal: null as ModalPayload,
@@ -204,6 +205,11 @@ export function setChatSessionMetadata(
 }
 
 export function replaceChatSessions(sessions: ChatSession[]): void {
+  if (SERVER_BACKED_CHAT_STATE) {
+    app.chatSessions = [...sessions];
+    return;
+  }
+
   const currentActiveSummary = app.activeChatId
     ? app.chatSessions.find((session) => session.id === app.activeChatId)
     : undefined;
@@ -286,6 +292,24 @@ export function requestChatSearchFocus(): void {
 export function toggleLocale(): void {
   app.locale = app.locale === 'es' ? 'en' : 'es';
   persistLocale();
+}
+
+export function fetchGithubAccounts(): void {
+  fetch('/api/github/accounts')
+    .then(r => r.json())
+    .then(data => { if (data.accounts) app.githubAccounts = data.accounts; });
+}
+
+export function fetchGithubRepos(login: string): void {
+  fetch(`/api/github/repos/${login}`)
+    .then(r => r.json())
+    .then(data => { if (data.repos) app.githubRepos = data.repos; });
+}
+
+export function fetchCoderJobs(): void {
+  fetch('/api/coder/jobs')
+    .then(r => r.json())
+    .then(data => { if (data.jobs) app.coderJobs = data.jobs; });
 }
 
 function now(): string {

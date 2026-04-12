@@ -1,10 +1,14 @@
 //! codex-server configuration (loaded from TOML).
 
 use anyhow::{Context, Result};
-use codex_common::{expand_env_placeholders, load_dotenv_for_path, ClientSurface, PromptWorkload};
+use codex_common::llm::load_direct_provider_catalog;
+use codex_common::{
+    auth_lookup_namespaces, expand_env_placeholders, load_dotenv_for_path, ClientSurface,
+    PromptWorkload,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Config {
@@ -25,6 +29,9 @@ pub struct Config {
 
     #[serde(default)]
     pub agent: AgentConfig,
+
+    #[serde(skip)]
+    config_dir: Option<PathBuf>,
 }
 
 // ---------------------------------------------------------------------------
@@ -190,6 +197,37 @@ impl LlmConfig {
             .map(|value| expand_env_placeholders(value))
             .collect();
     }
+
+    fn from_catalog_entry(
+        defaults: &LlmConfig,
+        entry: codex_common::llm::DirectProviderCatalogEntry,
+    ) -> Self {
+        let mut config = defaults.clone();
+        config.label = entry.label;
+        config.provider = entry
+            .provider
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "openai_compat".into());
+        config.source = entry
+            .source
+            .as_deref()
+            .and_then(ProviderSource::from_hint)
+            .unwrap_or_else(|| ProviderSource::infer_from_base_url(&entry.base_url));
+        config.base_url = entry.base_url;
+        config.model_name = entry.default_model;
+        config.models = entry.models;
+        config.api_key = entry.api_key;
+        config.api_key_env = entry.api_key_env;
+        config.context_size = entry.context_size.unwrap_or(defaults.context_size);
+        config.temperature = entry.temperature.unwrap_or(defaults.temperature);
+        config.max_tokens = entry.max_tokens.unwrap_or(defaults.max_tokens);
+        config.top_p = entry.top_p.unwrap_or(defaults.top_p);
+        if !entry.stop_sequences.is_empty() {
+            config.stop_sequences = entry.stop_sequences;
+        }
+        config.vision_supported = entry.vision_supported.unwrap_or(defaults.vision_supported);
+        config
+    }
 }
 
 impl Default for LlmConfig {
@@ -213,6 +251,53 @@ impl Default for LlmConfig {
     }
 }
 
+impl ProviderSource {
+    fn from_hint(value: &str) -> Option<Self> {
+        match value.trim().to_lowercase().as_str() {
+            "local" => Some(Self::Local),
+            "lan" => Some(Self::Lan),
+            "cloud" => Some(Self::Cloud),
+            _ => None,
+        }
+    }
+
+    fn infer_from_base_url(base_url: &str) -> Self {
+        let normalized = base_url.trim().to_lowercase();
+        if normalized.contains("://localhost")
+            || normalized.contains("://127.")
+            || normalized.contains("://[::1]")
+        {
+            return Self::Local;
+        }
+
+        let private_lan = [
+            "://10.",
+            "://192.168.",
+            "://172.16.",
+            "://172.17.",
+            "://172.18.",
+            "://172.19.",
+            "://172.20.",
+            "://172.21.",
+            "://172.22.",
+            "://172.23.",
+            "://172.24.",
+            "://172.25.",
+            "://172.26.",
+            "://172.27.",
+            "://172.28.",
+            "://172.29.",
+            "://172.30.",
+            "://172.31.",
+        ];
+        if private_lan.iter().any(|prefix| normalized.contains(prefix)) {
+            return Self::Lan;
+        }
+
+        Self::Cloud
+    }
+}
+
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -220,6 +305,9 @@ pub struct BackendConfig {
     /// Provider key from `[providers.<id>]`.
     #[serde(default)]
     pub active_provider: Option<String>,
+    /// Credential namespace used in `~/.blazer/auth.json`.
+    #[serde(default)]
+    pub auth_namespace: Option<String>,
     /// Enables cloud-only tools such as web/oracle escalation.
     #[serde(default)]
     pub allow_outbound_api: bool,
@@ -229,6 +317,7 @@ impl Default for BackendConfig {
     fn default() -> Self {
         Self {
             active_provider: None,
+            auth_namespace: Some("server".into()),
             allow_outbound_api: false,
         }
     }
@@ -324,6 +413,7 @@ impl Config {
         let text = std::fs::read_to_string(path.as_ref())
             .with_context(|| format!("reading config {:?}", path.as_ref()))?;
         let mut config: Self = toml::from_str(&text).context("parsing config TOML")?;
+        config.config_dir = path.as_ref().parent().map(Path::to_path_buf);
         config.resolve_env_placeholders();
         Ok(config)
     }
@@ -357,12 +447,25 @@ impl Config {
     }
 
     pub fn normalized_provider_configs(&self) -> BTreeMap<String, LlmConfig> {
-        if self.providers.is_empty() {
+        let mut providers = BTreeMap::new();
+
+        for entry in load_direct_provider_catalog(self.config_dir.as_deref()) {
+            providers.insert(
+                entry.id.clone(),
+                LlmConfig::from_catalog_entry(&self.llm, entry),
+            );
+        }
+
+        for (id, config) in &self.providers {
+            providers.insert(id.clone(), config.clone());
+        }
+
+        if providers.is_empty() {
             let mut providers = BTreeMap::new();
             providers.insert("default".into(), self.llm.clone());
             providers
         } else {
-            self.providers.clone()
+            providers
         }
     }
 
@@ -388,6 +491,10 @@ impl Config {
             .unwrap_or_else(|| "default".into())
     }
 
+    pub fn auth_namespaces(&self) -> Vec<String> {
+        auth_lookup_namespaces(self.backend.auth_namespace.as_deref().or(Some("server")))
+    }
+
     fn resolve_env_placeholders(&mut self) {
         self.server.host = expand_env_placeholders(&self.server.host);
         self.server.web_dir = self
@@ -402,6 +509,12 @@ impl Config {
         self.backend.active_provider = self
             .backend
             .active_provider
+            .take()
+            .map(|value| expand_env_placeholders(&value))
+            .filter(|value| !value.trim().is_empty());
+        self.backend.auth_namespace = self
+            .backend
+            .auth_namespace
             .take()
             .map(|value| expand_env_placeholders(&value))
             .filter(|value| !value.trim().is_empty());
@@ -439,6 +552,7 @@ impl Default for Config {
             providers: BTreeMap::new(),
             storage: StorageConfig::default(),
             agent: AgentConfig::default(),
+            config_dir: None,
         }
     }
 }

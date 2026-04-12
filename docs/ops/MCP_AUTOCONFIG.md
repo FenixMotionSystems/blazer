@@ -11,6 +11,7 @@ La configuración persistente vive en:
 ## Comandos recomendados
 
 - `/mcp`
+- `/mcp registry`
 - `/mcp file`
 - `/mcp reload`
 - `/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]`

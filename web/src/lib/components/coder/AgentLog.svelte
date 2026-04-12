@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { sendChatMessage } from '$lib/stores/ws.svelte';
   import type { CoderJob } from '$lib/types';
 
   interface Props { job: CoderJob }
@@ -10,6 +11,22 @@
       .replace(/`([^`]+)`/g, '<code>$1</code>')
       .replace(/\n\n/g, '</p><p>')
       .replace(/\n/g, '<br>');
+  }
+
+  let interventionText = $state('');
+  
+  function handleIntervene(e: KeyboardEvent) {
+    if (e.key === 'Enter' && interventionText.trim()) {
+      sendChatMessage(interventionText);
+      interventionText = '';
+    }
+  }
+
+  function submitIntervention() {
+    if (interventionText.trim()) {
+      sendChatMessage(interventionText);
+      interventionText = '';
+    }
   }
 </script>
 
@@ -52,6 +69,22 @@
       </div>
     {/if}
   </div>
+
+  {#if job.status === 'running'}
+    <div class="intervention-box">
+      <input 
+        type="text" 
+        placeholder="Guide the agent or ask for details..."
+        bind:value={interventionText}
+        onkeydown={handleIntervene}
+      />
+      <button onclick={submitIntervention} disabled={!interventionText.trim()}>
+        <svg viewBox="0 0 16 16" fill="currentColor">
+          <path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11ZM6.636 10.07l2.761 4.338L14.13 2.576 6.636 10.07Zm6.787-8.201L1.591 6.602l4.339 2.76 7.493-7.493Z"/>
+        </svg>
+      </button>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -147,4 +180,27 @@
   100% { box-shadow: 0 0 0 0   rgba(155,135,255,0),    0 0 6px rgba(155,135,255,0.7); }
 }
 @keyframes bounce { 0%,80%,100%{transform:translateY(0)} 40%{transform:translateY(-4px)} }
+
+.intervention-box {
+  padding: 12px 18px;
+  background: color-mix(in srgb, var(--surface) 60%, transparent);
+  backdrop-filter: blur(10px);
+  border-top: 1px solid var(--border);
+  display: flex; gap: 8px;
+}
+.intervention-box input {
+  flex: 1; background: var(--bg); border: 1px solid var(--border);
+  border-radius: 8px; padding: 7px 12px; font-size: 13px; color: var(--text);
+  font-family: inherit; transition: border-color 0.2s;
+}
+.intervention-box input:focus { outline: none; border-color: var(--accent); }
+.intervention-box button {
+  background: var(--accent); color: black; border: none;
+  border-radius: 8px; width: 32px; height: 32px;
+  display: flex; align-items: center; justify-content: center;
+  cursor: pointer; transition: all 0.2s; flex-shrink: 0;
+}
+.intervention-box button:disabled { opacity: .4; cursor: not-allowed; filter: grayscale(1); }
+.intervention-box button:hover:not(:disabled) { transform: translateY(-1px); filter: brightness(1.1); }
+.intervention-box button svg { width: 14px; height: 14px; }
 </style>

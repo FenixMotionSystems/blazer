@@ -1,12 +1,13 @@
 use std::path::PathBuf;
 
-use codex_common::{load_all_memory_files, ClientSurface, MemoryScope, PromptWorkload};
+use codex_common::{load_all_memory_files, ClientSurface, MemoryScope, PromptWorkload, ToolType};
+use codex_core::{find_project_root, run_git};
 use serde_json::{json, Value};
 
 use crate::backend::BackendProviderHandle;
 use crate::config::Config;
 use crate::files::{
-    artifacts_dir, attachments_dir, current_workspace_id, logs_dir, scratch_dir,
+    artifacts_dir, attachments_dir, current_workspace_id, logs_dir, repo_worktree_dir, scratch_dir,
     session_workspace_dir, workspace_memory_dir, workspace_root_dir,
 };
 use crate::mcp_config;
@@ -55,8 +56,152 @@ fn configured_mcp_servers() -> (Option<String>, Vec<String>) {
 }
 
 fn mcp_autoconfig_doc_path(cwd: Option<&PathBuf>) -> Option<String> {
-    let path = cwd?.join("MCP_AUTOCONFIG.md");
-    path.exists().then(|| path.display().to_string())
+    let cwd = cwd?;
+    ["docs/ops/MCP_AUTOCONFIG.md", "MCP_AUTOCONFIG.md"]
+        .into_iter()
+        .map(|relative| cwd.join(relative))
+        .find(|path| path.exists())
+        .map(|path| path.display().to_string())
+}
+
+fn git_info_json(project_root: Option<&PathBuf>, session_repo: Option<&PathBuf>) -> Value {
+    let project_branch = project_root
+        .and_then(|path| run_git(path, &["branch", "--show-current"]).ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+
+    let project_head = project_root
+        .and_then(|path| run_git(path, &["rev-parse", "--short", "HEAD"]).ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+
+    let session_repo_exists = session_repo
+        .map(|path| run_git(path, &["rev-parse", "--is-inside-work-tree"]).is_ok())
+        .unwrap_or(false);
+
+    let session_branch = session_repo
+        .filter(|_| session_repo_exists)
+        .and_then(|path| run_git(path, &["branch", "--show-current"]).ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+
+    let session_head = session_repo
+        .filter(|_| session_repo_exists)
+        .and_then(|path| run_git(path, &["rev-parse", "--short", "HEAD"]).ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+
+    json!({
+        "projectRoot": project_root.map(|path| path.display().to_string()),
+        "projectBranch": project_branch,
+        "projectHead": project_head,
+        "sessionRepoDir": session_repo.filter(|_| session_repo_exists).map(|path| path.display().to_string()),
+        "sessionRepoActive": session_repo_exists,
+        "sessionBranch": session_branch,
+        "sessionHead": session_head,
+        "notes": [
+            "Autonomous runs can use a dedicated git worktree inside the session workspace.",
+            "When a sessionRepoDir is present, prefer that repository root for edits, git status, commits, and experiments."
+        ]
+    })
+}
+
+fn available_host_tools_json(
+    allow_outbound_api: bool,
+    vision_supported: bool,
+    has_mcp: bool,
+) -> Vec<Value> {
+    let tools = [
+        ToolType::ReadFile,
+        ToolType::ListDir,
+        ToolType::Grep,
+        ToolType::Glob,
+        ToolType::Bash,
+        ToolType::Git,
+        ToolType::ToolSearch,
+        ToolType::HostCapabilities,
+        ToolType::WebFetch,
+        ToolType::WebSearch,
+        ToolType::ImageAnalysis,
+        ToolType::McpCall,
+    ];
+
+    tools
+        .into_iter()
+        .filter(|tool| match tool {
+            ToolType::WebFetch | ToolType::WebSearch => allow_outbound_api,
+            ToolType::ImageAnalysis => vision_supported,
+            ToolType::McpCall => has_mcp,
+            _ => true,
+        })
+        .map(|tool| {
+            let guidance = tool.guidance();
+            json!({
+                "id": tool.name(),
+                "summary": guidance.get("summary").cloned().unwrap_or_else(|| Value::String(tool.description().to_string())),
+                "whenToUse": guidance.get("whenToUse").cloned().unwrap_or_else(|| json!([])),
+                "avoidWhen": guidance.get("avoidWhen").cloned().unwrap_or_else(|| json!([])),
+                "examples": guidance.get("examples").cloned().unwrap_or_else(|| json!([])),
+                "schemaHint": tool.prompt_description(),
+            })
+        })
+        .collect()
+}
+
+fn tool_profiles_json() -> Value {
+    json!({
+        "summary": [
+            "docs_lab: inspect and convert document-style inputs",
+            "python_lab: script-driven analysis, reporting, and file generation",
+            "git_lab: isolated repo worktree for edits, commits, and experimentation",
+            "cad_lab: planned profile for STEP/STL/3MF/CAD workflows"
+        ],
+        "profiles": [
+            {
+                "id": "docs_lab",
+                "status": "available_now",
+                "purpose": "Document inspection, extraction, and conversion around uploaded files.",
+                "bestFor": ["pdf", "docx", "markdown", "text", "csv", "json"],
+                "outputAreas": ["artifacts", "scratch", "logs"],
+                "notes": [
+                    "Use attachment paths and scratch scripts for extraction or conversion work.",
+                    "PDF text extraction is still limited; the host can store PDFs and let tools/scripts inspect them."
+                ]
+            },
+            {
+                "id": "python_lab",
+                "status": "available_now",
+                "purpose": "Generate scripts, reports, structured data outputs, and artifacts.",
+                "bestFor": ["analysis", "report generation", "format conversion", "plots", "automation"],
+                "outputAreas": ["artifacts", "scratch", "logs"],
+                "notes": [
+                    "Prefer scratch for intermediate files and artifacts for user-facing outputs.",
+                    "Useful for turning uploaded structured data into reports or downloadable files."
+                ]
+            },
+            {
+                "id": "git_lab",
+                "status": "available_now",
+                "purpose": "Work on an isolated repo worktree tied to the current session.",
+                "bestFor": ["edits", "tests", "commits", "branch work", "autonomous coding tasks"],
+                "outputAreas": ["repo", "logs"],
+                "notes": [
+                    "When a session repo is present, prefer it over the project root for edits and git operations.",
+                    "This is isolation-by-worktree, not a VM."
+                ]
+            },
+            {
+                "id": "cad_lab",
+                "status": "planned",
+                "purpose": "Future STEP/STL/3MF/CAD generation and inspection workflows.",
+                "bestFor": ["step", "stl", "3mf", "cadquery", "freecad", "openscad"],
+                "outputAreas": ["artifacts", "scratch", "logs"],
+                "notes": [
+                    "Reserved for future CAD-specific toolchains or containerized profiles."
+                ]
+            }
+        ]
+    })
 }
 
 pub fn build_host_capabilities_manifest(
@@ -67,11 +212,15 @@ pub fn build_host_capabilities_manifest(
     session_id: Option<&str>,
 ) -> Value {
     let cwd = std::env::current_dir().ok();
+    let project_root = find_project_root(cwd.as_deref());
     let workspace_id = current_workspace_id();
     let (mcp_config_path, mcp_servers) = configured_mcp_servers();
+    let has_mcp = !mcp_servers.is_empty();
     let mcp_doc_path = mcp_autoconfig_doc_path(cwd.as_ref());
+    let storage_root = PathBuf::from(&config.storage.worktrees_dir);
+    let session_repo = session_id.map(|sid| repo_worktree_dir(&storage_root, sid));
+    let git = git_info_json(project_root.as_ref(), session_repo.as_ref());
     let workspace = session_id.map(|sid| {
-        let storage_root = PathBuf::from(&config.storage.worktrees_dir);
         let root = session_workspace_dir(&storage_root, sid);
         json!({
             "workspaceId": workspace_id,
@@ -79,17 +228,18 @@ pub fn build_host_capabilities_manifest(
             "sessionBound": true,
             "workspaceRoot": workspace_root_dir(&storage_root).display().to_string(),
             "root": root.display().to_string(),
+            "repoDir": repo_worktree_dir(&storage_root, sid).display().to_string(),
             "attachmentsDir": attachments_dir(&storage_root, sid).display().to_string(),
             "artifactsDir": artifacts_dir(&storage_root, sid).display().to_string(),
             "scratchDir": scratch_dir(&storage_root, sid).display().to_string(),
             "logsDir": logs_dir(&storage_root, sid).display().to_string(),
             "memoryDir": workspace_memory_dir(&storage_root).display().to_string(),
             "preferredGenerationDir": artifacts_dir(&storage_root, sid).display().to_string(),
-            "projectRoot": cwd.as_ref().map(|path| path.display().to_string()),
+            "projectRoot": project_root.as_ref().map(|path| path.display().to_string()),
         })
     });
 
-    let memory_files = load_all_memory_files(cwd.as_deref())
+    let memory_files = load_all_memory_files(project_root.as_deref().or(cwd.as_deref()))
         .into_iter()
         .map(|file| {
             json!({
@@ -101,6 +251,11 @@ pub fn build_host_capabilities_manifest(
             })
         })
         .collect::<Vec<_>>();
+    let tool_inventory = available_host_tools_json(
+        config.backend.allow_outbound_api,
+        backend.config.vision_supported,
+        has_mcp,
+    );
 
     json!({
         "schema": "blazer.host_capabilities/v1",
@@ -112,7 +267,8 @@ pub fn build_host_capabilities_manifest(
             "model": backend.config.model_name,
             "workspaceId": workspace_id,
             "hasSessionWorkspace": session_id.is_some(),
-            "callForDetails": "Call host_capabilities(topic) with one of: workspace, attachments, artifacts, memory, multimodal, backend, policy, tool_profiles, mcp"
+            "availableTopics": ["summary", "runtime", "backend", "workspace", "storage", "attachments", "artifacts", "tools", "tool_profiles", "memory", "multimodal", "limits", "policy", "git", "mcp"],
+            "callForDetails": "Call host_capabilities(topic) with one of: workspace, storage, attachments, artifacts, tools, tool_profiles, memory, multimodal, backend, limits, policy, git, mcp. Call tool_search(query) if you need exact tool names or schemas."
         },
         "runtime": {
             "executionMode": "server",
@@ -131,20 +287,50 @@ pub fn build_host_capabilities_manifest(
             "visionSupported": backend.config.vision_supported,
             "allowOutboundApi": config.backend.allow_outbound_api,
         },
+        "limits": {
+            "contextSize": backend.config.context_size,
+            "allowOutboundApi": config.backend.allow_outbound_api,
+            "visionSupported": backend.config.vision_supported,
+            "hardIsolation": false,
+            "notes": [
+                "The host uses per-session workspaces and optional repo worktrees, not VM-grade isolation.",
+                "Network/web tools depend on allowOutboundApi.",
+                "Large chats are expected to compact automatically rather than forcing a new session."
+            ]
+        },
         "workspace": workspace.unwrap_or_else(|| json!({
             "workspaceId": workspace_id,
             "sessionId": Value::Null,
             "sessionBound": false,
-            "workspaceRoot": workspace_root_dir(&PathBuf::from(&config.storage.worktrees_dir)).display().to_string(),
+            "workspaceRoot": workspace_root_dir(&storage_root).display().to_string(),
             "root": Value::Null,
+            "repoDir": Value::Null,
             "attachmentsDir": Value::Null,
             "artifactsDir": Value::Null,
             "scratchDir": Value::Null,
             "logsDir": Value::Null,
-            "memoryDir": workspace_memory_dir(&PathBuf::from(&config.storage.worktrees_dir)).display().to_string(),
+            "memoryDir": workspace_memory_dir(&storage_root).display().to_string(),
             "preferredGenerationDir": Value::Null,
-            "projectRoot": cwd.as_ref().map(|path| path.display().to_string()),
+            "projectRoot": project_root.as_ref().map(|path| path.display().to_string()),
         })),
+        "storage": {
+            "workspaceRoot": workspace_root_dir(&storage_root).display().to_string(),
+            "workspaceMemoryDir": workspace_memory_dir(&storage_root).display().to_string(),
+            "sessionLayout": {
+                "conversation": "conversation.jsonl",
+                "attachments": "session-local uploaded input files",
+                "artifacts": "user-facing generated output files",
+                "scratch": "throwaway intermediate files and experiments",
+                "logs": "execution traces, conversion notes, and diagnostics",
+                "repo": "isolated git worktree for autonomous coding when available"
+            },
+            "notes": [
+                "Attachments are the input side of a session; artifacts are the output side.",
+                "Scratch is the safe place for intermediate conversion steps, extracted files, temporary scripts, and experiments.",
+                "Workspace memory is shared across sessions for the same workspace."
+            ]
+        },
+        "git": git,
         "attachments": {
             "supported": {
                 "text": true,
@@ -185,22 +371,27 @@ pub fn build_host_capabilities_manifest(
         "artifacts": {
             "generationSupported": true,
             "downloadSupported": true,
+            "expectedUsage": [
+                "Place final user-facing files here.",
+                "Use scratch for temporary conversion steps, then promote only the final result to artifacts."
+            ],
             "notes": [
                 "Generate outputs inside the session artifacts directory when creating files for the user.",
                 "This host does not provide a VM or microVM yet; treat the session workspace as the preferred scratch area, not as hard isolation."
             ]
         },
-        "tool_profiles": {
-            "summary": [
-                "docs_lab: document inspection and conversion workflows",
-                "python_lab: script-driven data/report generation",
-                "cad_lab: reserved for future STEP/STL/3MF/CAD tooling",
-            ],
-            "notes": [
-                "Profiles are conceptual server environments; they are not isolated containers yet.",
-                "Today the host offers per-session workspace folders plus normal file and shell tools."
-            ]
+        "tools": {
+            "discovery": {
+                "preferred": "Call tool_search(query, include_schema=true) when you know the job but not the exact tool name or arguments.",
+                "fallback": "Call /api/tools/schema or inspect tool metadata if a client surface exposes it.",
+                "notes": [
+                    "Tool descriptions are intentionally concise; inspect guidance/examples when the task is ambiguous.",
+                    "Use host_capabilities first when the question is about the host, storage layout, or runtime limits instead of a single tool."
+                ]
+            },
+            "available": tool_inventory
         },
+        "tool_profiles": tool_profiles_json(),
         "mcp": {
             "supported": true,
             "configPath": mcp_config_path,
@@ -208,6 +399,7 @@ pub fn build_host_capabilities_manifest(
             "documentationPath": mcp_doc_path,
             "slashCommands": [
                 "/mcp",
+                "/mcp registry",
                 "/mcp file",
                 "/mcp reload",
                 "/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]",
@@ -231,7 +423,8 @@ pub fn build_host_capabilities_manifest(
             "hardIsolation": false,
             "notes": [
                 "Do not claim sandbox or VM isolation unless the host_capabilities manifest says so.",
-                "Prefer host_capabilities over assumptions whenever the task depends on uploads, artifacts, memory, multimodality, or server-only functions."
+                "Prefer host_capabilities over assumptions whenever the task depends on uploads, artifacts, memory, multimodality, or server-only functions.",
+                "Treat attachments as immutable inputs, artifacts as final outputs, and scratch as the place where you can freely experiment."
             ]
         }
     })
@@ -247,6 +440,15 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
         .get("attachmentsDir")
         .and_then(|value| value.as_str())
         .unwrap_or("not yet assigned");
+    let repo_dir = workspace
+        .get("repoDir")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty());
+    let session_branch = manifest
+        .get("git")
+        .and_then(|value| value.get("sessionBranch"))
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty());
     let provider = manifest
         .get("backend")
         .and_then(|value| value.get("providerLabel"))
@@ -276,9 +478,20 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
             mcp_servers.join(", ")
         )
     };
+    let git_hint = match (repo_dir, session_branch) {
+        (Some(repo_dir), Some(branch)) => format!(
+            "\nAutonomous repo worktree: {} (branch {}). Prefer this root for edits, git, and experiments.",
+            repo_dir, branch
+        ),
+        (Some(repo_dir), None) => format!(
+            "\nAutonomous repo worktree: {}. Prefer this root for edits, git, and experiments.",
+            repo_dir
+        ),
+        _ => String::new(),
+    };
 
     format!(
-        "This run is server-managed. If you need exact host details, call host_capabilities(topic?: str).\nActive backend: {} / {}.\nPreferred generated-file area: {}.\nUploaded inputs for this session live under: {}.\nDo not assume VM-grade isolation unless host_capabilities explicitly says so.{}",
-        provider, model, artifacts_dir, attachments_dir, mcp_hint
+        "This run is server-managed. If you need exact host details, call host_capabilities(topic?: str).\nActive backend: {} / {}.\nPreferred generated-file area: {}.\nUploaded inputs for this session live under: {}.\nUseful detail topics: tools, workspace, storage, attachments, artifacts, memory, git, mcp, policy.\nDo not assume VM-grade isolation unless host_capabilities explicitly says so.{}{}",
+        provider, model, artifacts_dir, attachments_dir, git_hint, mcp_hint
     )
 }

@@ -1,4 +1,4 @@
-use crate::build_memory_prompt;
+use crate::{build_memory_prompt, environment_info};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -136,6 +136,8 @@ pub fn build_system_prompt_with_workspace(
 
     sections.push(workload_prompt(profile.workload).to_string());
 
+    sections.push(format!("Execution environment:\n{}", environment_info()));
+
     let memory_prompt = build_memory_prompt(workspace_root);
     if !memory_prompt.trim().is_empty() {
         sections.push(format!("Project memory:\n{}", memory_prompt.trim()));
@@ -203,6 +205,8 @@ mod tests {
         assert!(prompt.contains("Surface: terminal UI."));
         assert!(prompt.contains("Workload: coding assistant."));
         assert!(prompt.contains("Execution mode: direct client-to-provider mode."));
+        assert!(prompt.contains("Execution environment:"));
+        assert!(prompt.contains("OS:"));
         assert!(prompt.contains("Be concise."));
     }
 

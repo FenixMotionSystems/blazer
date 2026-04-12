@@ -201,17 +201,17 @@ function sendSocketMessage(payload: Record<string, unknown>): void {
 }
 
 export function requestSessionList(): void {
-  sendSocketMessage({ type: 'list_sessions' });
+  sendSocketMessage({ type: 'list_sessions', surface: 'web' });
 }
 
 export function requestLoadSession(id: string): void {
   if (!id.trim()) return;
-  sendSocketMessage({ type: 'load_session', id });
+  sendSocketMessage({ type: 'load_session', id, surface: 'web' });
 }
 
 export function requestDeleteSession(id: string): void {
   if (!id.trim()) return;
-  sendSocketMessage({ type: 'delete_session', id });
+  sendSocketMessage({ type: 'delete_session', id, surface: 'web' });
 }
 
 function updateServerSessionMetadata(id: string, title?: string, preview?: string): void {
@@ -221,6 +221,7 @@ function updateServerSessionMetadata(id: string, title?: string, preview?: strin
     id,
     title,
     preview,
+    surface: 'web',
   });
 }
 
@@ -362,6 +363,18 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
     app.isGenerating = false;
     return;
   }
+
+  // If we are already generating/running an agent, send an injection message instead of starting a new turn.
+  if (app.isGenerating && app.activeChatId) {
+    addUserMessage(content, attachments);
+    _socket.send(JSON.stringify({
+       type: 'inject_user_message',
+       session_id: app.activeChatId,
+       content,
+    }));
+    return;
+  }
+
   _inThinking = false; // reset thinking state for new turn
   addUserMessage(content, attachments);
   updateActiveChatSession();
@@ -624,6 +637,76 @@ function handleMessage(msg: Record<string, unknown>): void {
       app.isGenerating = false;
       updateActiveChatSession();
       break;
+    }
+
+    // --- Mid-session injection ---
+    case 'user_message_injected': {
+       // Optionally show a confirmation in the message list
+       const last = app.messages.at(-1);
+       if (last && last.role === 'assistant') {
+          // Just a small visual hint or nothing, since agent will response to it.
+       }
+       break;
+    }
+
+    // --- Coder Job ---
+    case 'coder_job_started': {
+       const job = {
+          id: msg.job_id as string,
+          session_id: msg.session_id as string,
+          repo: '', // fill later
+          base_branch: '',
+          agent_branch: msg.branch as string,
+          status: 'running',
+          created_at: new Date().toISOString(),
+       } as any;
+       app.coderJobs = [job, ...app.coderJobs];
+       app.activeJobId = job.id;
+       app.coderState = 'running';
+       break;
+    }
+    case 'coder_job_progress': {
+       // Update UI with mini logs or step updates
+       break;
+    }
+    case 'coder_job_done': {
+       const job = app.coderJobs.find(j => j.id === (msg.id as string));
+       if (job) {
+          job.status = { type: 'done', pr_url: msg.pr_url as string };
+       }
+       if (app.activeJobId === msg.id) app.coderState = 'idle';
+       break;
+    }
+    case 'coder_job_error': {
+        const job = app.coderJobs.find(j => j.id === (msg.id as string));
+        if (job) {
+           job.status = { type: 'error', message: msg.message as string };
+        }
+        if (app.activeJobId === msg.id) app.coderState = 'idle';
+        break;
+    }
+
+    // --- GitHub ---
+    case 'github_device_code': {
+       app.githubDeviceCode = {
+          user_code: msg.user_code as string,
+          verification_uri: msg.verification_uri as string,
+          expires_in: msg.expires_in as number,
+       };
+       break;
+    }
+    case 'github_authed': {
+       app.githubDeviceCode = null;
+       fetchGithubAccounts();
+       break;
+    }
+    case 'github_account_list': {
+       app.githubAccounts = msg.accounts as any[];
+       break;
+    }
+    case 'repo_list': {
+       app.githubRepos = msg.repos as string[];
+       break;
     }
   }
 }

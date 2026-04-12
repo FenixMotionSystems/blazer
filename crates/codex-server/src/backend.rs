@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use codex_common::llm::{create_provider, fetch_openai_compat_models, LlmProvider};
+use codex_common::{remove_provider_credential, resolve_provider_api_key, store_provider_api_key};
 
 use crate::config::{Config, LlmConfig, ProviderSource};
 
@@ -82,13 +83,24 @@ pub struct BackendManager {
     providers: RwLock<BTreeMap<String, RuntimeProvider>>,
     active_provider_id: RwLock<String>,
     allow_outbound_api: bool,
+    auth_namespaces: Vec<String>,
+    auth_primary_namespace: String,
 }
 
 impl BackendManager {
     pub fn new(config: &Config) -> Result<Self> {
         let mut providers = BTreeMap::new();
+        let auth_namespaces = config.auth_namespaces();
+        let auth_primary_namespace = config
+            .backend
+            .auth_namespace
+            .clone()
+            .unwrap_or_else(|| "server".into());
         for (id, llm_config) in config.normalized_provider_configs() {
-            providers.insert(id, Self::build_runtime_provider(llm_config)?);
+            providers.insert(
+                id.clone(),
+                Self::build_runtime_provider(&id, llm_config, &auth_namespaces)?,
+            );
         }
 
         if providers.is_empty() {
@@ -99,10 +111,21 @@ impl BackendManager {
             providers: RwLock::new(providers),
             active_provider_id: RwLock::new(config.active_provider_id()),
             allow_outbound_api: config.backend.allow_outbound_api,
+            auth_namespaces,
+            auth_primary_namespace,
         })
     }
 
-    fn build_runtime_provider(config: LlmConfig) -> Result<RuntimeProvider> {
+    fn build_runtime_provider(
+        provider_id: &str,
+        mut config: LlmConfig,
+        auth_namespaces: &[String],
+    ) -> Result<RuntimeProvider> {
+        if config.resolved_api_key().is_none() {
+            if let Some(key) = resolve_provider_api_key(auth_namespaces, provider_id) {
+                config.api_key = Some(key);
+            }
+        }
         let client = create_provider(config.to_provider_config());
         Ok(RuntimeProvider { config, client })
     }
@@ -260,6 +283,15 @@ impl BackendManager {
 
             if let Some(api_key) = request.api_key {
                 let trimmed = api_key.trim().to_string();
+                if trimmed.is_empty() {
+                    let _ = remove_provider_credential(&self.auth_primary_namespace, &provider_id);
+                } else {
+                    let _ = store_provider_api_key(
+                        &self.auth_primary_namespace,
+                        &provider_id,
+                        &trimmed,
+                    );
+                }
                 runtime.config.api_key = (!trimmed.is_empty()).then_some(trimmed);
                 if runtime.config.api_key.is_some() {
                     runtime.config.api_key_env = None;
@@ -271,6 +303,16 @@ impl BackendManager {
                 runtime.config.api_key_env = (!trimmed.is_empty()).then_some(trimmed);
                 if runtime.config.api_key_env.is_some() {
                     runtime.config.api_key = None;
+                } else if let Some(key) =
+                    resolve_provider_api_key(&self.auth_namespaces, &provider_id)
+                {
+                    runtime.config.api_key = Some(key);
+                }
+            }
+
+            if runtime.config.resolved_api_key().is_none() {
+                if let Some(key) = resolve_provider_api_key(&self.auth_namespaces, &provider_id) {
+                    runtime.config.api_key = Some(key);
                 }
             }
 

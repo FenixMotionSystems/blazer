@@ -16,6 +16,7 @@ anyhow.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+tracing = "0.1"
 
 # Diff computation
 similar = "2.4"

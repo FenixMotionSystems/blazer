@@ -4,8 +4,8 @@ A beautiful, performant TUI-based AI coding agent optimized for local LLM deploy
 
 ## Project Status: 🛠️ Alpha / UI Mockup
 
-**Codex is currently in active development.** 
-The TUI is highly polished and feature-complete for visualization, but the LLM server and real tool execution are being implemented. 
+**Codex is currently in active development.**
+The TUI, server, and web UI are now all real codepaths, but the product is still evolving quickly and some deeper autonomous/tooling flows remain in progress.
 
 You can explore the interface using **Demo Mode**:
 ```bash
@@ -22,7 +22,7 @@ cargo build --release --features demo
 - 🔍 **Side-by-Side Diffs** - View file changes in a clear, dual-pane layout within your terminal
 - 🚀 **Client-Server Architecture** - Designed to run LLM on powerful GPU servers while interacting from any machine
 - 🔧 **Local Tool Execution** - All file operations happen on your client machine (security first)
-- 💾 **Session Management** - Persistent conversations scoped to your workspaces (SQLite)
+- 💾 **Session Management** - Persistent conversations scoped to workspaces and sessions (JSONL)
 - 🎯 **Multiple Modes** - Rust Embedded, TypeScript, Debug, Architect
 - 📁 **File Mentions** - @ autocomplete for file references
 - ⚡ **Command Palette** - / commands for quick actions
@@ -226,6 +226,8 @@ EOF
 
 That keeps the API key out of the TOML while still allowing `${VAR}` or `${VAR:-fallback}` placeholders in config strings.
 
+For long-lived setups, Blazer also supports a dedicated credential store in `~/.blazer/auth.json` (or `CODEX_AUTH_FILE` / `BLAZER_AUTH_FILE`). See [docs/ops/AUTH.md](./docs/ops/AUTH.md).
+
 ### Client Config
 
 Create `codex-client.toml` in the project root or `~/.blazer/client.toml`:
@@ -233,11 +235,44 @@ Create `codex-client.toml` in the project root or `~/.blazer/client.toml`:
 ```toml
 [connection]
 mode = "direct"
-provider = "openai_compat"
-base_url = "${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}"
-model = "${OPENROUTER_MODEL:-google/gemma-4-26b-a4b-it:free}"
-api_key_env = "OPENROUTER_API_KEY"
+provider = "openrouter"
+auth_namespace = "tui"
+# api_key_env = "OPENROUTER_API_KEY"
 ```
+
+Direct mode now resolves provider IDs from a catalog stack instead of forcing every app to hardcode a tiny preset list:
+
+1. built-in fallback seeds
+2. `~/.blazer/providers.json`
+3. nearest `.blazer/providers.json` in the project tree
+4. nearest `codex-providers.json` in the project tree
+5. `CODEX_PROVIDERS_FILE` / `BLAZER_PROVIDERS_FILE`
+
+Use [codex-providers.example.json](/home/user/proyectos/codex/codex-providers.example.json) as the template. If a provider entry defines `baseUrl`, `defaultModel`, `apiKeyEnv`, `source`, `contextSize`, or `visionSupported`, the TUI can inherit them from the catalog and `codex-client.toml` only needs `provider = "openrouter"` or `provider = "minimax"`.
+
+Credentials are resolved separately from the provider catalog. Direct/native apps use this order:
+
+1. inline `api_key`
+2. `api_key_env`
+3. auth store lookup in `auth_namespace`, then `shared`
+
+For the TUI, the default namespace is `tui`.
+
+`codex-server` now reads the same provider catalog stack too. The effective backend provider set is built like this:
+
+1. provider catalog entries from the stack above
+2. `[providers.<id>]` from `codex-server.toml` overriding matching IDs
+3. `[llm]` only as the final fallback when no providers exist anywhere
+
+That means you can run the server from a shared `codex-providers.json`, from a hand-written TOML, or from both at once.
+
+On the server side, credentials resolve like this:
+
+1. inline `api_key` in the active runtime/TOML provider
+2. `api_key_env`
+3. auth store lookup in `backend.auth_namespace`, then `shared`
+
+For `codex-server`, the default namespace is `server`.
 
 `codex-client` resolves config in this order:
 
@@ -246,10 +281,10 @@ api_key_env = "OPENROUTER_API_KEY"
 3. `~/.blazer/tui.toml`
 4. `codex-server.toml`
 
-The web UI now follows the same product split:
+The product split is now:
 
-- `Local server` / `Remote server`: app -> codex-server -> provider
-- `Direct API`: app -> provider directly with manual endpoint, API key, and model
+- browser web UI: app -> codex-server -> provider
+- embedded/native apps (`codex-client`, future Tauri, Hypr-Link): either `direct` or `server`
 
 In `server` mode, the settings screen can now update the active backend at runtime:
 
@@ -257,14 +292,21 @@ In `server` mode, the settings screen can now update the active backend at runti
 - refresh the provider's real `/v1/models` catalog
 - keep the secret inline for the current runtime or point the server at an env var like `OPENROUTER_API_KEY`
 
-For direct mode in the browser, the API key is stored in localStorage on that machine. Use server mode when you want provider credentials to stay off the browser.
+For browser deployments, keep provider credentials on the server side. `direct` is reserved for embedded/native apps that own their own local settings store.
+
+The practical split is:
+
+- provider catalog = what providers/models/endpoints exist
+- auth store = which secret belongs to which provider/app namespace
+
+That matches the pattern used by tools like Claurst and OpenCode: config and credentials are separate.
 
 Prompting now follows the same split. The active system prompt is composed from `assistant_name + surface + workload + execution_mode`, so `web`, `tui`, `tauri`, `hypr-link`, `blazer-remote`, and `fim` can diverge cleanly without hand-maintaining one giant prompt. The contract and future direction live in [PROMPTING.md](/home/user/proyectos/codex/PROMPTING.md).
 
 The TUI now mirrors that direct-mode flow with:
 
 - `/model <id>`
-- `/provider <preset|custom>`
+- `/provider <provider-id|custom>`
 - `/provider api-key <token>`
 - `/provider api-key-env <ENV_VAR>`
 - `/provider models`
@@ -282,7 +324,7 @@ provider = "openrouter"
 
 ## Claurst Reference
 
-`claurst/` is now cloned inside this repo as a permanent reference. The current shortlist of ports worth bringing over lives in [CLAURST_PORTING.md](./CLAURST_PORTING.md).
+`claurst/` is now cloned inside this repo as a permanent reference. The current shortlist of ports worth bringing over lives in [docs/porting/CLAURST_PORTING.md](./docs/porting/CLAURST_PORTING.md), and the file-by-file tracker lives in [docs/porting/to-migrate.md](./docs/porting/to-migrate.md).
 
 ## Agent Modes
 
