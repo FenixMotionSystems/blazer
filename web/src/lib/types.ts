@@ -19,6 +19,8 @@ export interface ServerCapabilities {
 export interface ConnectionConfig {
   mode:          ConnectionMode;
   serverUrl:     string;
+  serverProviderId?: string;
+  serverModel?:  string;
   providerKind?: string;
   directBaseUrl?: string;
   apiKey?:       string;
@@ -43,6 +45,7 @@ export interface BackendProvider {
 export interface BackendState {
   activeProviderId:    string;
   activeProviderLabel: string;
+  activeProviderKind?: string;
   activeModel?:        string;
   allowOutboundApi:    boolean;
   providers:           BackendProvider[];

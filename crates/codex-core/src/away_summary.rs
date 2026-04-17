@@ -4,6 +4,7 @@ use codex_common::{ChatMessage, MessageRole, Session};
 pub const AWAY_SUMMARY_PREFIX: &str = "Resumen al volver:";
 const DEFAULT_IDLE_THRESHOLD_MINUTES: i64 = 10;
 const RECENT_MESSAGE_WINDOW: usize = 12;
+const RECENT_SYSTEM_MESSAGE_WINDOW: usize = 16;
 
 pub fn build_away_summary(
     session: &Session,
@@ -31,11 +32,18 @@ pub fn build_away_summary(
 
     let task = infer_high_level_task(session, &recent)?;
     let next_step = infer_next_step(&recent)?;
+    let workspace_note = infer_recent_workspace_changes(messages);
 
-    Some(format!(
+    let mut summary = format!(
         "{AWAY_SUMMARY_PREFIX} {task} Llevabas fuera {idle}. {next_step}",
         idle = humanize_duration(idle_for)
-    ))
+    );
+    if let Some(workspace_note) = workspace_note {
+        summary.push(' ');
+        summary.push_str(&workspace_note);
+    }
+
+    Some(summary)
 }
 
 fn infer_high_level_task(session: &Session, recent: &[&ChatMessage]) -> Option<String> {
@@ -96,6 +104,72 @@ fn infer_next_step(recent: &[&ChatMessage]) -> Option<String> {
             }
         }
         MessageRole::System => None,
+    }
+}
+
+fn infer_recent_workspace_changes(messages: &[ChatMessage]) -> Option<String> {
+    let reminder = messages
+        .iter()
+        .filter(|message| matches!(message.role, MessageRole::System))
+        .filter(|message| message.content.contains("<workspace_changes>"))
+        .rev()
+        .take(RECENT_SYSTEM_MESSAGE_WINDOW)
+        .find_map(|message| parse_workspace_change_reminder(&message.content))?;
+
+    let mut parts = Vec::new();
+    if let Some(modified) = reminder.modified {
+        parts.push(format!("modificados {modified}"));
+    }
+    if let Some(added) = reminder.added {
+        parts.push(format!("añadidos {added}"));
+    }
+    if let Some(deleted) = reminder.deleted {
+        parts.push(format!("borrados {deleted}"));
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("Cambios externos recientes: {}.", parts.join("; ")))
+    }
+}
+
+#[derive(Default)]
+struct WorkspaceChangeReminder {
+    modified: Option<String>,
+    added: Option<String>,
+    deleted: Option<String>,
+}
+
+fn parse_workspace_change_reminder(content: &str) -> Option<WorkspaceChangeReminder> {
+    if !content.contains("<workspace_changes>") {
+        return None;
+    }
+
+    let mut reminder = WorkspaceChangeReminder::default();
+    for line in content.lines().map(str::trim) {
+        if let Some(value) = line.strip_prefix("- Modified: ") {
+            reminder.modified = normalize_workspace_change_value(value);
+        } else if let Some(value) = line.strip_prefix("- Added: ") {
+            reminder.added = normalize_workspace_change_value(value);
+        } else if let Some(value) = line.strip_prefix("- Deleted: ") {
+            reminder.deleted = normalize_workspace_change_value(value);
+        }
+    }
+
+    if reminder.modified.is_none() && reminder.added.is_none() && reminder.deleted.is_none() {
+        None
+    } else {
+        Some(reminder)
+    }
+}
+
+fn normalize_workspace_change_value(value: &str) -> Option<String> {
+    let trimmed = normalize_inline_text(value);
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
     }
 }
 
@@ -233,5 +307,31 @@ mod tests {
 
         let summary = build_away_summary(&session, &[assistant], now).unwrap();
         assert!(summary.contains("`read_file`"));
+    }
+
+    #[test]
+    fn mentions_recent_workspace_changes_when_present() {
+        let now = Utc.with_ymd_and_hms(2026, 4, 12, 18, 0, 0).unwrap();
+        let session = sample_session(now - Duration::minutes(30));
+        let messages = vec![
+            message(
+                MessageRole::User,
+                "quiero revisar el estado del proyecto",
+                session.updated_at - Duration::minutes(3),
+            ),
+            ChatMessage {
+                id: uuid::Uuid::new_v4().to_string(),
+                role: MessageRole::System,
+                content: "<workspace_changes>\n- Modified: crates/codex-client/src/tui/mod.rs, README.md\n- Added: docs/notes.md\nAdjust your reasoning to the updated workspace before acting again.\n</workspace_changes>".into(),
+                thinking: None,
+                tools: Vec::new(),
+                timestamp: session.updated_at,
+            },
+        ];
+
+        let summary = build_away_summary(&session, &messages, now).unwrap();
+        assert!(summary.contains("Cambios externos recientes"));
+        assert!(summary.contains("crates/codex-client/src/tui/mod.rs"));
+        assert!(summary.contains("docs/notes.md"));
     }
 }

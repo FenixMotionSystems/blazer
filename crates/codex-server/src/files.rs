@@ -64,6 +64,26 @@ pub struct SessionFileRecord {
     pub parse_status: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionArtifactRecord {
+    pub id: String,
+    pub session_id: String,
+    pub original_name: String,
+    pub stored_name: String,
+    pub relative_path: String,
+    pub absolute_path: String,
+    pub mime_type: String,
+    pub kind: String,
+    pub size_bytes: u64,
+    pub created_at: String,
+    pub text_preview: Option<String>,
+    pub parse_status: String,
+    pub label: Option<String>,
+    pub source_path: Option<String>,
+    pub publication_mode: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UploadResponse {
@@ -288,6 +308,120 @@ pub async fn list_session_files(
     Ok(files)
 }
 
+pub async fn publish_artifact(
+    base_dir: &Path,
+    session_id: &str,
+    source_path: &str,
+    label: Option<&str>,
+    move_source: bool,
+) -> Result<SessionArtifactRecord> {
+    let session_root = ensure_session_workspace(base_dir, session_id).await?;
+    let artifacts_root = artifacts_dir(base_dir, session_id);
+    let requested = source_path.trim();
+    if requested.is_empty() {
+        return Err(anyhow::anyhow!("source_path cannot be empty"));
+    }
+
+    let source_candidate = PathBuf::from(requested);
+    let source_path = if source_candidate.is_absolute() {
+        source_candidate
+    } else {
+        session_root.join(source_candidate)
+    };
+
+    let source_path = std::fs::canonicalize(&source_path)
+        .with_context(|| format!("Artifact source not found: {}", source_path.display()))?;
+    if !path_is_within(&source_path, &session_root) {
+        return Err(anyhow::anyhow!(
+            "artifact source must stay within the current session workspace"
+        ));
+    }
+    if source_path.is_dir() {
+        return Err(anyhow::anyhow!(
+            "artifact source must be a file, not a directory"
+        ));
+    }
+
+    let artifact_id = Uuid::new_v4().to_string();
+    let target_path = if path_is_within(&source_path, &artifacts_root) {
+        source_path.clone()
+    } else {
+        let target_name = build_artifact_filename(&artifact_id, &source_path, label);
+        let target = artifacts_root.join(target_name);
+        if move_source {
+            move_file_with_fallback(&source_path, &target).await?;
+        } else {
+            fs::copy(&source_path, &target).await?;
+        }
+        target
+    };
+
+    let publication_mode = if path_is_within(&source_path, &artifacts_root) {
+        "register"
+    } else if move_source {
+        "move"
+    } else {
+        "copy"
+    };
+
+    let record = build_artifact_record(
+        base_dir,
+        session_id,
+        &target_path,
+        Some(artifact_id),
+        label,
+        Some(source_path.display().to_string()),
+        publication_mode,
+    )
+    .await?;
+    persist_artifact_record(&target_path, &record).await?;
+    Ok(record)
+}
+
+pub async fn list_session_artifacts(
+    base_dir: &Path,
+    session_id: &str,
+) -> Result<Vec<SessionArtifactRecord>> {
+    let dir = artifacts_dir(base_dir, session_id);
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut artifact_paths = Vec::new();
+    collect_artifact_files(&dir, &mut artifact_paths)?;
+
+    let mut artifacts = Vec::new();
+    for path in artifact_paths {
+        let sidecar = artifact_sidecar_path(&path);
+        let record = if sidecar.exists() {
+            let text = fs::read_to_string(&sidecar).await?;
+            serde_json::from_str::<SessionArtifactRecord>(&text)?
+        } else {
+            let record =
+                build_artifact_record(base_dir, session_id, &path, None, None, None, "detected")
+                    .await?;
+            persist_artifact_record(&path, &record).await?;
+            record
+        };
+        artifacts.push(record);
+    }
+
+    artifacts.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+    Ok(artifacts)
+}
+
+pub async fn load_session_artifact(
+    base_dir: &Path,
+    session_id: &str,
+    artifact_id: &str,
+) -> Result<SessionArtifactRecord> {
+    let records = list_session_artifacts(base_dir, session_id).await?;
+    records
+        .into_iter()
+        .find(|record| record.id == artifact_id)
+        .ok_or_else(|| anyhow::anyhow!("Artifact metadata not found: {}", artifact_id))
+}
+
 pub async fn attachment_context_note(
     base_dir: &Path,
     session_id: &str,
@@ -331,6 +465,161 @@ pub async fn attachment_context_note(
     }
 
     Ok(Some(lines.join("\n")))
+}
+
+fn path_is_within(path: &Path, root: &Path) -> bool {
+    let normalized_path = normalize_path(path);
+    let normalized_root = normalize_path(root);
+    normalized_path.starts_with(&normalized_root)
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn build_artifact_filename(artifact_id: &str, source_path: &Path, label: Option<&str>) -> String {
+    let original_name = source_path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("artifact.bin");
+    let original_ext = source_path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    let mut base = label
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(sanitize_filename)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| sanitize_filename(original_name));
+    if !original_ext.is_empty() && !base.contains('.') {
+        base.push('.');
+        base.push_str(original_ext);
+    }
+    format!("{}-{}", artifact_id, base)
+}
+
+fn artifact_sidecar_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("artifact");
+    path.with_file_name(format!("{}.artifact.json", file_name))
+}
+
+async fn persist_artifact_record(path: &Path, record: &SessionArtifactRecord) -> Result<()> {
+    let meta_path = artifact_sidecar_path(path);
+    fs::write(&meta_path, serde_json::to_string_pretty(record)?).await?;
+    Ok(())
+}
+
+fn collect_artifact_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_artifact_files(&path, files)?;
+            continue;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("");
+        if file_name.ends_with(".artifact.json") {
+            continue;
+        }
+        files.push(path);
+    }
+    Ok(())
+}
+
+async fn move_file_with_fallback(from: &Path, to: &Path) -> Result<()> {
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent).await?;
+    }
+    match fs::rename(from, to).await {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(from, to).await?;
+            fs::remove_file(from).await?;
+            Ok(())
+        }
+    }
+}
+
+async fn build_artifact_record(
+    base_dir: &Path,
+    session_id: &str,
+    path: &Path,
+    preferred_id: Option<String>,
+    label: Option<&str>,
+    source_path: Option<String>,
+    publication_mode: &str,
+) -> Result<SessionArtifactRecord> {
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("artifact.bin")
+        .to_string();
+    let mime_type = guess_mime_type(&file_name).to_string();
+    let kind = classify_file_kind(&file_name, &mime_type);
+    let metadata = fs::metadata(path).await?;
+    let created_at = metadata
+        .modified()
+        .ok()
+        .map(chrono::DateTime::<Utc>::from)
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339();
+    let bytes = fs::read(path).await.unwrap_or_default();
+    let (text_preview, parse_status) = extract_preview(&bytes, &file_name, &mime_type, &kind);
+    let relative_path = path
+        .strip_prefix(workspace_root_dir(base_dir))
+        .ok()
+        .map(|value| format!("workspaces/{}/{}", current_workspace_id(), value.display()))
+        .unwrap_or_else(|| path.display().to_string());
+
+    let artifact_id = preferred_id
+        .or_else(|| {
+            path.file_name()
+                .and_then(|value| value.to_str())
+                .and_then(|value| value.split_once('-').map(|(prefix, _)| prefix.to_string()))
+                .filter(|value| Uuid::parse_str(value).is_ok())
+        })
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    Ok(SessionArtifactRecord {
+        id: artifact_id,
+        session_id: session_id.to_string(),
+        original_name: file_name.clone(),
+        stored_name: file_name,
+        relative_path,
+        absolute_path: path.display().to_string(),
+        mime_type,
+        kind: kind.as_str().to_string(),
+        size_bytes: metadata.len(),
+        created_at,
+        text_preview,
+        parse_status,
+        label: label
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned),
+        source_path,
+        publication_mode: publication_mode.to_string(),
+    })
 }
 
 async fn save_field(

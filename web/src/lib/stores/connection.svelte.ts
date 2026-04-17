@@ -4,6 +4,7 @@ import { SUPPORTS_DIRECT_PROVIDER } from '$lib/runtime';
 export type ConnStatus = 'idle' | 'connecting' | 'connected' | 'error';
 
 const STORAGE_KEY = 'blazer_conn_config';
+let _restoringServerSelection = false;
 
 export interface DirectProviderPreset {
   id: string;
@@ -54,6 +55,8 @@ export const DIRECT_PROVIDER_PRESETS: DirectProviderPreset[] = [
 const DEFAULT_CONFIG: ConnectionConfig = {
   mode:      'server',
   serverUrl: 'http://localhost:8080',
+  serverProviderId: undefined,
+  serverModel: undefined,
   providerKind: 'openrouter',
   directBaseUrl: 'https://openrouter.ai/api/v1',
 };
@@ -87,6 +90,46 @@ export const conn = $state({
   status:    'idle' as ConnStatus,
   statusMsg: '',
 });
+
+function persistServerSelectionFromBackend(data: BackendState | null): void {
+  if (!data) return;
+  conn.config.serverProviderId = data.activeProviderId?.trim() || undefined;
+  conn.config.serverModel = data.activeModel?.trim() || undefined;
+  persistConfig();
+}
+
+async function maybeRestorePreferredServerBackend(
+  snapshot: BackendState | null,
+): Promise<void> {
+  if (_restoringServerSelection) return;
+  if (!snapshot) return;
+
+  const preferredProviderId = conn.config.serverProviderId?.trim();
+  const preferredModel = conn.config.serverModel?.trim();
+  if (!preferredProviderId) {
+    persistServerSelectionFromBackend(snapshot);
+    return;
+  }
+
+  const providerExists = snapshot.providers.some((provider) => provider.id === preferredProviderId);
+  const providerDiffers = snapshot.activeProviderId !== preferredProviderId;
+  const modelDiffers = Boolean(
+    preferredModel
+      && snapshot.activeModel?.trim() !== preferredModel,
+  );
+
+  if (!providerExists || (!providerDiffers && !modelDiffers)) {
+    persistServerSelectionFromBackend(snapshot);
+    return;
+  }
+
+  _restoringServerSelection = true;
+  try {
+    await selectBackend(preferredProviderId, preferredModel);
+  } finally {
+    _restoringServerSelection = false;
+  }
+}
 
 /** Call after any config change to persist to localStorage. */
 export function persistConfig(): void {
@@ -182,6 +225,8 @@ export async function fetchBackendState(): Promise<void> {
     const data = await res.json() as BackendState & { error?: string };
     if (data.error) throw new Error(data.error);
     conn.backend = data;
+    persistServerSelectionFromBackend(data);
+    await maybeRestorePreferredServerBackend(data);
   } catch {
     conn.backend = null;
   }
@@ -205,6 +250,7 @@ export async function selectBackend(providerId: string, modelName?: string): Pro
   const data = await res.json() as BackendState & { error?: string };
   if (data.error) throw new Error(data.error);
   conn.backend = data;
+  persistServerSelectionFromBackend(data);
   await probeServer();
 }
 

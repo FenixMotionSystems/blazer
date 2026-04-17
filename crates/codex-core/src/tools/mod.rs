@@ -9,16 +9,20 @@ pub use codex_common::tools::{
 // Re-export execution types from codex-common protocol (also single source)
 pub use codex_common::protocol::{ToolExecution, ToolExecutionResult, ToolMetadata, ToolStatus};
 
+pub mod artifact;
 /// Tool implementations
 pub mod bash;
 pub mod file;
+pub mod image;
 pub mod parser;
 pub mod search;
 pub mod system_prompt;
 pub mod web;
+pub mod workspace;
 
 pub use bash::*;
 pub use file::*;
+pub use image::*;
 pub use parser::*;
 pub use search::*;
 pub use system_prompt::*;
@@ -33,6 +37,7 @@ pub struct ToolExecutor {
     timeout_seconds: u64,
     pending_approvals: HashMap<String, ToolExecution>,
     host_capabilities_manifest: Option<String>,
+    image_analysis_runtime: Option<image::ImageAnalysisRuntime>,
 }
 
 impl ToolExecutor {
@@ -41,17 +46,20 @@ impl ToolExecutor {
             timeout_seconds,
             pending_approvals: HashMap::new(),
             host_capabilities_manifest: None,
+            image_analysis_runtime: None,
         }
     }
 
     pub fn new_with_host_capabilities(
         timeout_seconds: u64,
         host_capabilities_manifest: Option<String>,
+        image_analysis_runtime: Option<image::ImageAnalysisRuntime>,
     ) -> Self {
         Self {
             timeout_seconds,
             pending_approvals: HashMap::new(),
             host_capabilities_manifest,
+            image_analysis_runtime,
         }
     }
 
@@ -97,6 +105,20 @@ impl ToolExecutor {
             // Terminal
             ToolType::Bash => bash::execute(&args, self.timeout_seconds).await,
             ToolType::Git => bash::execute_git(&args, self.timeout_seconds).await,
+            ToolType::WorkspaceExec => {
+                workspace::execute(
+                    &args,
+                    self.timeout_seconds,
+                    self.host_capabilities_manifest.as_deref(),
+                )
+                .await
+            }
+            ToolType::ArtifactList => {
+                artifact::list(&args, self.host_capabilities_manifest.as_deref()).await
+            }
+            ToolType::ArtifactPublish => {
+                artifact::publish(&args, self.host_capabilities_manifest.as_deref()).await
+            }
 
             // Network tools — executed locally when the runtime allows outbound access
             ToolType::WebFetch => {
@@ -118,10 +140,14 @@ impl ToolExecutor {
                 }
             }
 
-            // Vision — delegated to server (loads vision model on-demand)
-            ToolType::ImageAnalysis => Err(anyhow::anyhow!(
-                "ImageAnalysis must be executed by the server"
-            )),
+            ToolType::ImageAnalysis => {
+                image::analyze(
+                    &args,
+                    self.host_capabilities_manifest.as_deref(),
+                    self.image_analysis_runtime.as_ref(),
+                )
+                .await
+            }
 
             // Sub-agent — handled by agent orchestrator, not tool executor
             ToolType::SubAgent => Err(anyhow::anyhow!(

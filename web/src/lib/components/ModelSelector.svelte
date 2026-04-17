@@ -21,6 +21,21 @@
       : null
   );
 
+  function providerKindLabel(value?: string): string {
+    const normalized = value?.trim().toLowerCase() ?? '';
+    switch (normalized) {
+      case 'llamacpp': return 'llama.cpp';
+      case 'lmstudio': return 'LM Studio';
+      case 'ollama': return 'Ollama';
+      case 'openrouter': return 'OpenRouter';
+      case 'openai': return 'OpenAI';
+      case 'minimax': return 'MiniMax';
+      case 'openai_compat': return 'OpenAI-compatible';
+      case 'anthropic_compat': return 'Anthropic-compatible';
+      default: return value?.trim() || copy.serverMode;
+    }
+  }
+
   const currentModel = $derived.by(() => {
     if (isServerMode) {
       return conn.backend?.activeModel
@@ -32,8 +47,10 @@
 
   const providerLabel = $derived.by(() => {
     if (isServerMode) {
-      return activeProvider?.label
-        ?? conn.backend?.activeProviderLabel
+      return providerKindLabel(
+        activeProvider?.provider
+        ?? conn.backend?.activeProviderKind
+      )
         ?? conn.caps.providerLabel
         ?? copy.serverMode;
     }

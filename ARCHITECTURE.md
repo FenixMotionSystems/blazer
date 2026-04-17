@@ -188,6 +188,11 @@ File: `crates/codex-core/src/session.rs`
 - Entry types include `user`, `assistant`, `tool_call`, `compaction`, `attachment`
 - Sessions stay provider-agnostic; provider selection is runtime/backend state, not session identity
 - Session folders can also hold attachments, artifacts, scratch data, and logs next to the transcript
+- `workspace_exec` uses these folders explicitly:
+  - `attachments` = session inputs
+  - `scratch` = temporary working area
+  - `artifacts` = final downloadable outputs
+  - `logs` = execution records and stdout/stderr captures
 
 ---
 
@@ -207,7 +212,6 @@ Recommended mental model:
 
 - `direct`: the app embeds the core and talks to the provider itself
 - `server`: the app talks to `codex-server`, and the server owns provider routing
-- `offline`: no provider
 
 Shared rule for future embedders like Hypr-Link:
 
@@ -217,9 +221,9 @@ Shared rule for future embedders like Hypr-Link:
 - server URL plus backend provider selection should exist for `server`
 - API keys may live inline for local-only app configs, but `api_key_env` stays the preferred path for server-owned secrets
 - credentials should be resolved from a separate auth store (`~/.blazer/auth.json`) with per-app namespaces like `server`, `tui`, and `shared`
-- workloads such as `agent`, `fim`, and `vision` should eventually reuse the same route shape even if today only `agent` is fully wired
+- workloads such as `agent`, `fim`, and `vision` now share the same route shape in server mode, with fallbacks `vision -> fim -> agent`
 
-This is the same split we want for future Hypr-Link integration, where `agent` and `fim` may point at different workloads/providers.
+This is the same split we want for future Hypr-Link integration, where `agent`, `fim`, and `vision` may point at different workloads/providers.
 
 ### codex-server.toml structure
 ```toml
@@ -228,15 +232,24 @@ host = "0.0.0.0"
 port = 8080
 web_dir = "web/build"       # serves the SvelteKit SPA; omit to disable
 
-[llm]
-# All strings are aliases for the same OpenAiCompatClient → /v1/chat/completions
-provider = "openai_compat"  # llamacpp | openai_compat | lmstudio | ollama — all identical
+[backend]
+active_provider = "openrouter"  # agent/chat/coder route
+# fim_provider = "p100-local"   # optional FIM override
+# vision_provider = "p100-local-vision"  # optional image-analysis override
+
+[providers.openrouter]
+provider = "openai_compat"
+base_url = "https://openrouter.ai/api/v1"
+model_name = "google/gemma-4-26b-a4b-it:free"
+context_size = 32768
+vision_supported = true
+
+[providers.p100-local]
+provider = "llamacpp"
 base_url = "http://localhost:8081"
 model_name = "qwen3.5-27b"
 context_size = 32768
-temperature = 0.2
-max_tokens = 8192
-vision_supported = false    # true only for GLM-4V, Gemma3n, Qwen-VL, etc.
+vision_supported = false
 
 [agent]
 max_iterations = 50
@@ -250,6 +263,12 @@ system_prompt = "Extra host instructions appended after the generated prompt pro
 sessions_dir = "./data/sessions"
 worktrees_dir = "./data/worktrees"
 ```
+
+Routing fallback rules:
+
+- `agent` always uses `backend.active_provider`
+- `fim` uses `backend.fim_provider` when set, otherwise `active_provider`
+- `vision` uses `backend.vision_provider` when set, otherwise `fim_provider`, otherwise `active_provider`
 
 ### Credential Store
 
@@ -270,6 +289,35 @@ Default namespaces:
 - `server` for `codex-server`
 - `shared` as cross-app fallback
 
+### Session Workspace Execution
+
+The server now has a first real session-bound execution primitive:
+
+- tool: `workspace_exec`
+- default model:
+  - `docs_lab` -> scratch/docs-style work
+  - `python_lab` -> scratch/scripted analysis and generation
+  - `git_lab` -> isolated session repo worktree when available
+- logs are persisted per run
+- environment variables are sanitized before process launch
+
+This is intentionally described as a constrained process environment, not a VM and not a hard sandbox.
+
+Artifacts are now a first-class server entity too:
+
+- files written directly into `artifacts/` can be discovered automatically
+- scratch outputs can be promoted with `POST /api/artifacts/publish/:session_id`
+- every artifact gets sidecar metadata so web/TUI/Tauri can list and download outputs consistently
+- artifact downloads are exposed through `GET /api/artifacts/download/:session_id/:artifact_id`
+
+Multimodal image inspection is now a first-class server tool too:
+
+- tool: `image_analysis`
+- accepts either a session `file_id` or a workspace-local `image_path`
+- validates that the image stays inside the current session workspace
+- sends the image plus a focused prompt to the configured vision route
+- returns text observations back into the agent loop as a normal tool result
+
 ### Server REST config endpoints
 ```
 GET  /health      → status + capabilities: ["agent", "fim", "vision"]
@@ -277,6 +325,10 @@ GET  /api/backend → current backend/provider state (no secrets)
 POST /api/backend/select { providerId, modelName? }
 POST /api/backend/refresh-models { providerId }
 POST /api/backend/update { providerId, provider?, baseUrl?, modelName?, apiKey?, apiKeyEnv? }
+POST /api/backend/routes { activeProviderId?, fimProviderId?, visionProviderId? }
+GET  /api/artifacts/:session_id
+POST /api/artifacts/publish/:session_id { sourcePath, label?, moveSource? }
+GET  /api/artifacts/download/:session_id/:artifact_id
 POST /api/fim { prefix, suffix?, surface?, model?, maxTokens?, temperature?, stop[] }
 ```
 
@@ -530,7 +582,7 @@ cd web && bun run build
 { "type": "thinking",     "content": "…" }   ← <think> block, stored in thinkingContent
 { "type": "tool_request", "id": "…", "name": "ReadFile", "args": {…}, "requires_approval": true }
 { "type": "tool_result",  "id": "…", "output": "…" }
-{ "type": "done" }
+{ "type": "done",         "tokens_used": 123, "duration_ms": 456, "tokens_per_sec": 7.8, "estimated_context_tokens": 2048, "max_context_tokens": 32768, "compaction_trigger_tokens": 21401 }
 { "type": "error",        "message": "…" }
 ```
 Note: `codex-common/src/protocol.rs` `ServerMessage` already serializes to these exact `type` tags.

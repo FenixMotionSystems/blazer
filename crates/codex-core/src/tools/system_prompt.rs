@@ -1,18 +1,59 @@
 use super::bash::environment_info;
 use codex_common::ToolType;
 
+fn default_prompt_tools() -> Vec<ToolType> {
+    ToolType::all()
+        .iter()
+        .filter(|tool| !matches!(tool, ToolType::Lsp | ToolType::Search))
+        .cloned()
+        .collect()
+}
+
+pub fn prompt_tools_from_host_manifest(manifest: Option<&str>) -> Vec<ToolType> {
+    let Some(manifest) = manifest else {
+        return default_prompt_tools();
+    };
+
+    let parsed = serde_json::from_str::<serde_json::Value>(manifest)
+        .ok()
+        .and_then(|value| value.get("tools").cloned())
+        .and_then(|value| value.get("available").cloned())
+        .and_then(|value| value.as_array().cloned());
+
+    let mut tools = parsed
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|entry| {
+            entry
+                .get("id")
+                .and_then(|value| value.as_str())
+                .and_then(ToolType::from_name)
+        })
+        .collect::<Vec<_>>();
+
+    if tools.is_empty() {
+        tools = default_prompt_tools();
+    }
+
+    tools
+}
+
 /// Returns the full tool + environment block to prepend to every system prompt.
 ///
 /// Teaches the model the <tool_call> format, lists all available tools,
 /// and injects OS/shell context so commands are generated correctly.
-pub fn build_tool_definitions(runtime_hint: Option<&str>) -> String {
+pub fn build_tool_definitions(runtime_hint: Option<&str>, available_tools: &[ToolType]) -> String {
     let env = environment_info();
     let today = chrono::Local::now().format("%Y-%m-%d");
-    let tools = ToolType::all()
-        .iter()
-        .map(ToolType::prompt_description)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let tools = if available_tools.is_empty() {
+        default_prompt_tools()
+    } else {
+        available_tools.to_vec()
+    }
+    .iter()
+    .map(ToolType::prompt_description)
+    .collect::<Vec<_>>()
+    .join("\n");
     let runtime_hint_block = runtime_hint
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -46,6 +87,7 @@ Available tools in this runtime:
 - If the task depends on host/server features like attachments, artifacts, memory files, or workspace layout, call `host_capabilities` instead of guessing.
 - If a tool is missing, say so plainly instead of pretending it exists.
 - Base your next action on the actual runtime context above (date, shell, environment, available tools).
+- When this run is server-managed, filesystem, git, artifacts, workspace, and network tools operate on the server host/runtime, not on the user's local desktop unless the host explicitly says otherwise.
 "#
     )
 }

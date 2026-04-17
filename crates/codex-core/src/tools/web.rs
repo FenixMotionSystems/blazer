@@ -3,6 +3,9 @@ use serde_json::Value;
 const MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TIMEOUT_MS: u64 = 120_000;
+const BROWSER_UA: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
+const HONEST_UA: &str = "Blazer/0.1";
 
 fn outbound_url(args: &Value) -> anyhow::Result<reqwest::Url> {
     let url = args
@@ -49,6 +52,32 @@ fn truncate_chars(value: String, max_chars: usize) -> String {
     format!("{}…", value.chars().take(max_chars).collect::<String>())
 }
 
+fn fetch_accept_header(format: &str) -> &'static str {
+    match format {
+        "markdown" => {
+            "text/markdown;q=1.0, text/x-markdown;q=0.9, text/plain;q=0.8, text/html;q=0.7, */*;q=0.1"
+        }
+        "text" => "text/plain;q=1.0, text/markdown;q=0.9, text/html;q=0.8, */*;q=0.1",
+        "html" => "text/html;q=1.0, application/xhtml+xml;q=0.9, text/plain;q=0.8, text/markdown;q=0.7, */*;q=0.1",
+        _ => "text/html,application/xhtml+xml,text/markdown,text/plain,application/json;q=0.9,*/*;q=0.5",
+    }
+}
+
+async fn send_fetch_request(
+    client: &reqwest::Client,
+    url: &reqwest::Url,
+    format: &str,
+    user_agent: &str,
+) -> anyhow::Result<reqwest::Response> {
+    Ok(client
+        .get(url.clone())
+        .header(reqwest::header::USER_AGENT, user_agent)
+        .header(reqwest::header::ACCEPT, fetch_accept_header(format))
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .send()
+        .await?)
+}
+
 pub async fn web_fetch(args: &Value) -> anyhow::Result<String> {
     let url = outbound_url(args)?;
     let format = args
@@ -72,18 +101,18 @@ pub async fn web_fetch(args: &Value) -> anyhow::Result<String> {
         .timeout(std::time::Duration::from_millis(timeout_ms))
         .build()?;
 
-    let response = client
-        .get(url.clone())
-        .header(
-            reqwest::header::USER_AGENT,
-            "Blazer/0.1 (+https://localhost)",
-        )
-        .header(
-            reqwest::header::ACCEPT,
-            "text/html,application/xhtml+xml,text/markdown,text/plain,application/json;q=0.9,*/*;q=0.5",
-        )
-        .send()
-        .await?;
+    let initial = send_fetch_request(&client, &url, format, BROWSER_UA).await?;
+    let response = if initial.status() == reqwest::StatusCode::FORBIDDEN
+        && initial
+            .headers()
+            .get("cf-mitigated")
+            .and_then(|value| value.to_str().ok())
+            == Some("challenge")
+    {
+        send_fetch_request(&client, &url, format, HONEST_UA).await?
+    } else {
+        initial
+    };
 
     let status = response.status();
     if !status.is_success() {
@@ -100,6 +129,21 @@ pub async fn web_fetch(args: &Value) -> anyhow::Result<String> {
         .and_then(|value| value.to_str().ok())
         .unwrap_or("application/octet-stream")
         .to_string();
+
+    if let Some(content_length) = response
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        if content_length > MAX_RESPONSE_BYTES {
+            return Err(anyhow::anyhow!(
+                "web_fetch response too large ({} bytes, limit {} bytes)",
+                content_length,
+                MAX_RESPONSE_BYTES
+            ));
+        }
+    }
 
     let bytes = response.bytes().await?;
     if bytes.len() > MAX_RESPONSE_BYTES {
@@ -139,6 +183,74 @@ pub async fn web_fetch(args: &Value) -> anyhow::Result<String> {
     output.push_str("\n");
     output.push_str(&rendered);
     Ok(output)
+}
+
+async fn search_exa(query: &str, max_results: usize) -> anyhow::Result<String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(25_000))
+        .build()?;
+
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "web_search_exa",
+            "arguments": {
+                "query": query,
+                "type": "auto",
+                "numResults": max_results,
+                "livecrawl": "fallback",
+                "contextMaxCharacters": 12000
+            }
+        }
+    });
+
+    let response = client
+        .post("https://mcp.exa.ai/mcp")
+        .header(
+            reqwest::header::ACCEPT,
+            "application/json, text/event-stream",
+        )
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .json(&body)
+        .send()
+        .await?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(anyhow::anyhow!(
+            "Exa search returned HTTP {}: {}",
+            status.as_u16(),
+            body
+        ));
+    }
+
+    let text = response.text().await?;
+    for line in text.lines() {
+        if let Some(payload) = line.strip_prefix("data: ") {
+            let json: Value = serde_json::from_str(payload)?;
+            if let Some(result) = json
+                .get("result")
+                .and_then(|value| value.get("content"))
+                .and_then(|value| value.as_array())
+                .and_then(|items| items.first())
+                .and_then(|item| item.get("text"))
+                .and_then(|value| value.as_str())
+            {
+                return Ok(format!(
+                    "# WebSearch\n- Provider: exa\n- Query: {}\n\n{}",
+                    query, result
+                ));
+            }
+        }
+    }
+
+    Ok(format!(
+        "# WebSearch\n- Provider: exa\n- Query: {}\n\nNo search results found.",
+        query
+    ))
 }
 
 async fn search_brave(query: &str, max_results: usize, api_key: &str) -> anyhow::Result<String> {
@@ -295,11 +407,34 @@ pub async fn web_search(args: &Value) -> anyhow::Result<String> {
         .unwrap_or(5)
         .clamp(1, 10);
 
+    let provider = args
+        .get("provider")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_ascii_lowercase());
+
+    if provider.as_deref() == Some("exa") {
+        return search_exa(query, max_results).await;
+    }
+
     if let Ok(api_key) = std::env::var("BRAVE_SEARCH_API_KEY") {
         let api_key = api_key.trim();
         if !api_key.is_empty() {
             return search_brave(query, max_results, api_key).await;
         }
+    }
+
+    if provider.is_none() || provider.as_deref() == Some("auto") {
+        if let Ok(result) = search_exa(query, max_results).await {
+            return Ok(result);
+        }
+    }
+
+    if provider.as_deref() == Some("brave") {
+        return Err(anyhow::anyhow!(
+            "Brave search requested but BRAVE_SEARCH_API_KEY is not configured"
+        ));
     }
 
     search_duckduckgo(query, max_results).await

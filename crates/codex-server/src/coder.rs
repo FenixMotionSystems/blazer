@@ -164,7 +164,8 @@ async fn run_coder_job_pipeline(
         }
     }
 
-    let active_backend = state.backend.active_provider_handle().await?;
+    let backend_routes = state.backend.route_handles().await?;
+    let active_backend = backend_routes.agent.clone();
     let provider = Arc::clone(&active_backend.client);
 
     let surface = codex_common::ClientSurface::Web;
@@ -181,7 +182,7 @@ async fn run_coder_job_pipeline(
 
     let host_capabilities_manifest = build_host_capabilities_manifest(
         &state.config,
-        &active_backend,
+        &backend_routes,
         surface,
         workload,
         Some(&session_id),
@@ -209,6 +210,16 @@ async fn run_coder_job_pipeline(
             session_store_dir,
             session_id.clone(),
         )));
+    if backend_routes.vision.config.vision_supported {
+        builder = builder.image_analysis_runtime(codex_core::tools::image::ImageAnalysisRuntime {
+            provider: Arc::clone(&backend_routes.vision.client),
+            provider_label: backend_routes
+                .vision
+                .config
+                .display_name(&backend_routes.vision.id),
+            model_name: backend_routes.vision.config.model_name.clone(),
+        });
+    }
 
     if let Some(mgr) = state.mcp_manager.read().await.clone() {
         builder = builder.mcp_executor(mgr.clone());

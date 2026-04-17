@@ -50,6 +50,16 @@ pub enum ToolType {
     /// Read ops (status/log/diff) are safe; write ops (commit/push) need approval.
     Git,
 
+    /// Execute a command inside the current session workspace using a
+    /// constrained process environment and profile-aware default directories.
+    WorkspaceExec,
+
+    /// List published artifacts available in the current session workspace.
+    ArtifactList,
+
+    /// Promote or register a file as a user-facing artifact in the current session workspace.
+    ArtifactPublish,
+
     // --- Internet ---
     /// Fetch a URL and process its content.
     /// Executed by the current runtime when outbound network access is allowed.
@@ -124,6 +134,9 @@ impl ToolType {
             Self::Glob => "glob",
             Self::Bash => "bash",
             Self::Git => "git",
+            Self::WorkspaceExec => "workspace_exec",
+            Self::ArtifactList => "artifact_list",
+            Self::ArtifactPublish => "artifact_publish",
             Self::WebFetch => "web_fetch",
             Self::WebSearch => "web_search",
             Self::ImageAnalysis => "image_analysis",
@@ -157,6 +170,13 @@ impl ToolType {
             "glob" | "find" | "Glob" => Some(Self::Glob),
             "bash" | "shell" | "Bash" | "terminal" => Some(Self::Bash),
             "git" | "Git" => Some(Self::Git),
+            "workspace_exec" | "WorkspaceExec" | "workspace" | "sandbox_exec" => {
+                Some(Self::WorkspaceExec)
+            }
+            "artifact_list" | "ArtifactList" | "artifacts" => Some(Self::ArtifactList),
+            "artifact_publish" | "ArtifactPublish" | "publish_artifact" => {
+                Some(Self::ArtifactPublish)
+            }
             "web_fetch" | "fetch" | "WebFetch" => Some(Self::WebFetch),
             "web_search" | "WebSearch" => Some(Self::WebSearch),
             "image_analysis" | "vision" | "ImageAnalysis" => Some(Self::ImageAnalysis),
@@ -193,6 +213,15 @@ impl ToolType {
             Self::Glob => "Find files by glob pattern (e.g., '**/*.rs', 'src/**/*.ts')",
             Self::Bash => "Execute a shell command with configurable timeout",
             Self::Git => "Execute git operations (status, diff, log, commit, etc.)",
+            Self::WorkspaceExec => {
+                "Execute a command inside the current session workspace with profile-aware directories and persisted logs"
+            }
+            Self::ArtifactList => {
+                "List published artifacts for the current session workspace"
+            }
+            Self::ArtifactPublish => {
+                "Promote or register a file as a downloadable artifact in the current session workspace"
+            }
             Self::WebFetch => "Fetch a URL and return cleaned page content in text, markdown, or html form",
             Self::WebSearch => "Search the web and return structured results with titles, URLs, and snippets",
             Self::ImageAnalysis => {
@@ -232,6 +261,9 @@ impl ToolType {
             Self::Glob => "📂",
             Self::Bash => "⚡",
             Self::Git => "🔀",
+            Self::WorkspaceExec => "🧪",
+            Self::ArtifactList => "🗂",
+            Self::ArtifactPublish => "📤",
             Self::WebFetch => "🌐",
             Self::WebSearch => "🔎",
             Self::ImageAnalysis => "👁",
@@ -272,6 +304,7 @@ impl ToolType {
                 | Self::TodoRead
                 | Self::HostCapabilities
                 | Self::ToolSearch
+                | Self::ArtifactList
         )
     }
 
@@ -285,6 +318,8 @@ impl ToolType {
                 | Self::CopyFile
                 | Self::Bash
                 | Self::Git
+                | Self::WorkspaceExec
+                | Self::ArtifactPublish
                 | Self::SubAgent
                 | Self::McpCall // Depending on the MCP server, this might be destructive, err on side of caution
         )
@@ -313,6 +348,9 @@ impl ToolType {
             Self::Glob,
             Self::Bash,
             Self::Git,
+            Self::WorkspaceExec,
+            Self::ArtifactList,
+            Self::ArtifactPublish,
             Self::WebFetch,
             Self::WebSearch,
             Self::ImageAnalysis,
@@ -465,6 +503,31 @@ impl ToolType {
                 "required": ["command"]
             }),
 
+            Self::WorkspaceExec => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Shell command to execute inside the session workspace"
+                    },
+                    "profile": {
+                        "type": "string",
+                        "description": "Execution profile. Use general, docs_lab, python_lab, or git_lab.",
+                        "default": "general"
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Optional working directory. Relative paths resolve inside the session workspace. Absolute paths must stay within repo/scratch/artifacts."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "description": "Execution timeout in milliseconds",
+                        "default": 120000
+                    }
+                },
+                "required": ["command"]
+            }),
+
             Self::Git => serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -543,16 +606,20 @@ impl ToolType {
             Self::ImageAnalysis => serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "file_id": {
+                        "type": "string",
+                        "description": "Optional attachment file id for an uploaded image in the current session"
+                    },
                     "image_path": {
                         "type": "string",
-                        "description": "Path to the image file to analyze"
+                        "description": "Optional path to the image file to analyze. Relative paths resolve inside the current session workspace."
                     },
                     "prompt": {
                         "type": "string",
                         "description": "Detailed prompt describing what to look for in the image. Be specific about areas of interest."
                     }
                 },
-                "required": ["image_path", "prompt"]
+                "required": ["prompt"]
             }),
 
             Self::SubAgent => serde_json::json!({
@@ -778,6 +845,42 @@ impl ToolType {
                 },
                 "required": ["from", "to"]
             }),
+            Self::ArtifactList => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path_prefix": {
+                        "type": "string",
+                        "description": "Optional subpath inside the artifacts directory to filter by."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "description": "Optional artifact kind filter such as pdf, image, code, markdown, binary."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of artifacts to return. Defaults to 50."
+                    }
+                },
+                "required": []
+            }),
+            Self::ArtifactPublish => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "source_path": {
+                        "type": "string",
+                        "description": "Source file to publish. Relative paths resolve inside the current session workspace."
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Optional friendly label or filename hint for the published artifact."
+                    },
+                    "move_source": {
+                        "type": "boolean",
+                        "description": "Move the source into artifacts instead of copying it. Defaults to false."
+                    }
+                },
+                "required": ["source_path"]
+            }),
         }
     }
 
@@ -834,6 +937,52 @@ impl ToolType {
                 "examples": [
                     { "command": "cargo check", "cwd": "/abs/path/to/repo" },
                     { "command": "python3 script.py", "cwd": "/abs/path/to/scratch", "timeout_ms": 120000 }
+                ]
+            }),
+            Self::WorkspaceExec => serde_json::json!({
+                "summary": "Run a command inside the current session workspace with profile-aware directories, sanitized environment variables, and persisted logs.",
+                "whenToUse": [
+                    "You need to inspect or transform attachments, generate artifacts, run scripts, or experiment safely inside scratch/repo/artifacts.",
+                    "You want logs and output files written into the session workspace instead of leaking into random temp paths."
+                ],
+                "avoidWhen": [
+                    "A simple read, grep, or git status is enough; use the narrower tool.",
+                    "You do not know the workspace layout yet; call host_capabilities('workspace') or host_capabilities('storage') first."
+                ],
+                "examples": [
+                    { "command": "python3 analyze.py ../attachments/input.csv", "profile": "python_lab" },
+                    { "command": "cargo test", "profile": "git_lab" },
+                    { "command": "pandoc notes.md -o ../artifacts/report.pdf", "profile": "docs_lab" }
+                ]
+            }),
+            Self::ArtifactList => serde_json::json!({
+                "summary": "Inspect published artifacts that the user can download or preview.",
+                "whenToUse": [
+                    "You need to confirm what outputs already exist in the current session.",
+                    "You want artifact IDs, paths, labels, or previews before referencing an output."
+                ],
+                "avoidWhen": [
+                    "You are looking for uploaded inputs; inspect attachments instead.",
+                    "You already know the exact artifact path and only need its contents; use read_file."
+                ],
+                "examples": [
+                    { "limit": 20 },
+                    { "kind": "pdf", "path_prefix": "reports" }
+                ]
+            }),
+            Self::ArtifactPublish => serde_json::json!({
+                "summary": "Promote a final file into the user-facing artifacts area so clients can list and download it.",
+                "whenToUse": [
+                    "A conversion or generation step finished in scratch or repo and the final output should become visible to the user.",
+                    "You need a stable artifact record with label, MIME type, preview, and download metadata."
+                ],
+                "avoidWhen": [
+                    "The file is still temporary or intermediate; keep it in scratch.",
+                    "You have not verified the output yet."
+                ],
+                "examples": [
+                    { "source_path": "scratch/python_lab/job-123/report.pdf", "label": "analysis-report.pdf" },
+                    { "source_path": "artifacts/mockup.svg", "label": "landing-mockup.svg" }
                 ]
             }),
             Self::Git => serde_json::json!({
@@ -931,11 +1080,14 @@ impl ToolType {
             Self::Glob => "pattern: str, path?: str",
             Self::Bash => "command: str, timeout_ms?: int, description?: str",
             Self::Git => "subcommand: str, args?: [str]",
+            Self::WorkspaceExec => "command: str, profile?: str, cwd?: str, timeout_ms?: int",
+            Self::ArtifactList => "path_prefix?: str, kind?: str, limit?: int",
+            Self::ArtifactPublish => "source_path: str, label?: str, move_source?: bool",
             Self::WebFetch => {
                 "url: str, format?: str, timeout_ms?: int, max_chars?: int, prompt?: str"
             }
             Self::WebSearch => "query: str, max_results?: int, provider?: str",
-            Self::ImageAnalysis => "image_path: str, prompt: str",
+            Self::ImageAnalysis => "prompt: str, file_id?: str, image_path?: str",
             Self::SubAgent => "role: str, task: str, context_files?: [str], constraints?: [str]",
             Self::Lsp => "action: str, path: str, line?: int, column?: int",
             Self::AskUser => "question: str, options?: [str], allow_freeform?: bool",
@@ -1382,6 +1534,9 @@ impl AppToolConfig {
                 ToolType::Glob,
                 ToolType::Bash,
                 ToolType::Git,
+                ToolType::WorkspaceExec,
+                ToolType::ArtifactList,
+                ToolType::ArtifactPublish,
                 ToolType::WebFetch,
                 ToolType::WebSearch,
                 ToolType::HostCapabilities,
@@ -1401,6 +1556,7 @@ impl AppToolConfig {
                 ToolType::Glob,
                 ToolType::Lsp,
                 ToolType::TodoRead,
+                ToolType::ArtifactList,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
             ],
@@ -1427,6 +1583,9 @@ impl AppToolConfig {
                 ToolType::Glob,
                 ToolType::Bash,
                 ToolType::Git,
+                ToolType::WorkspaceExec,
+                ToolType::ArtifactList,
+                ToolType::ArtifactPublish,
                 ToolType::WebFetch,
                 ToolType::WebSearch,
                 ToolType::HostCapabilities,
@@ -1448,6 +1607,7 @@ impl AppToolConfig {
                 ToolType::Lsp,
                 ToolType::EditFile, // Editor auto-applies edits
                 ToolType::TodoRead,
+                ToolType::ArtifactList,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
             ],
@@ -1472,6 +1632,9 @@ impl AppToolConfig {
                 ToolType::Glob,
                 ToolType::WebFetch,
                 ToolType::WebSearch,
+                ToolType::WorkspaceExec,
+                ToolType::ArtifactList,
+                ToolType::ArtifactPublish,
                 ToolType::ImageAnalysis,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
@@ -1490,6 +1653,7 @@ impl AppToolConfig {
                 ToolType::Glob,
                 ToolType::Lsp,
                 ToolType::TodoRead,
+                ToolType::ArtifactList,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
             ],
@@ -1521,6 +1685,9 @@ impl AppToolConfig {
                 ToolType::Glob,
                 ToolType::Bash,
                 ToolType::Git,
+                ToolType::WorkspaceExec,
+                ToolType::ArtifactList,
+                ToolType::ArtifactPublish,
                 ToolType::WebFetch,
                 ToolType::WebSearch,
                 ToolType::HostCapabilities,
@@ -1541,6 +1708,7 @@ impl AppToolConfig {
                 ToolType::Glob,
                 ToolType::Lsp,
                 ToolType::TodoRead,
+                ToolType::ArtifactList,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
                 // WebFetch/WebSearch: auto-approve handled by SecurityRules domain check
@@ -1630,7 +1798,7 @@ impl PermissionEvaluator {
         }
 
         // Check bash command security
-        if *tool == ToolType::Bash {
+        if matches!(*tool, ToolType::Bash | ToolType::WorkspaceExec) {
             if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
                 if self.security.is_command_blocked(cmd) {
                     return PermissionResult::Blocked(format!(
@@ -1770,7 +1938,7 @@ impl ToolPermissions {
             return true;
         }
 
-        if *tool == ToolType::Bash {
+        if matches!(*tool, ToolType::Bash | ToolType::WorkspaceExec) {
             if let Some(command) = args.get("command").and_then(|v| v.as_str()) {
                 let base_cmd = command.split_whitespace().next().unwrap_or("");
                 if self.bash_rules.auto_execute.contains(&base_cmd.to_string())

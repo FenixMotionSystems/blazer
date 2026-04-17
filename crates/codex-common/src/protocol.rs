@@ -163,11 +163,14 @@ pub enum ServerMessage {
         message: String,
     },
 
-    // Generation complete — { "type": "done", "tokens_used": 123, "duration_ms": 456, "tokens_per_sec": 7.8 }
+    // Generation complete — { "type": "done", "tokens_used": 123, "duration_ms": 456, "tokens_per_sec": 7.8, "estimated_context_tokens": 2048, ... }
     Done {
         tokens_used: usize,
         duration_ms: u64,
         tokens_per_sec: f32,
+        estimated_context_tokens: usize,
+        max_context_tokens: usize,
+        compaction_trigger_tokens: usize,
     },
 
     // Mode changed

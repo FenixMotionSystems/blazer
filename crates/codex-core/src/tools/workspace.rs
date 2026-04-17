@@ -1,0 +1,439 @@
+use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use serde::Serialize;
+use serde_json::Value;
+use tokio::fs;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use tokio::time::{timeout, Duration};
+use uuid::Uuid;
+
+use super::bash::ShellKind;
+
+const MAX_TIMEOUT_MS: u64 = 900_000;
+
+#[derive(Debug, Clone)]
+struct WorkspaceManifest {
+    workspace_root: PathBuf,
+    repo_dir: Option<PathBuf>,
+    attachments_dir: PathBuf,
+    artifacts_dir: PathBuf,
+    scratch_dir: PathBuf,
+    logs_dir: PathBuf,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceExecRecord {
+    status: String,
+    sandbox_mode: String,
+    profile: String,
+    command: String,
+    cwd: String,
+    workspace_root: String,
+    repo_dir: Option<String>,
+    attachments_dir: String,
+    artifacts_dir: String,
+    scratch_dir: String,
+    logs_dir: String,
+    started_at: String,
+    duration_ms: u64,
+    exit_code: Option<i32>,
+    stdout_path: String,
+    stderr_path: String,
+    record_path: String,
+    stdout_preview: String,
+    stderr_preview: String,
+    notes: Vec<String>,
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn path_is_within(path: &Path, root: &Path) -> bool {
+    let normalized_path = normalize_path(path);
+    let normalized_root = normalize_path(root);
+    normalized_path.starts_with(&normalized_root)
+}
+
+fn preview_text(value: &str, max_chars: usize) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    let mut preview = value.chars().take(max_chars).collect::<String>();
+    if value.chars().count() > max_chars {
+        preview.push('…');
+    }
+    preview
+}
+
+fn parse_workspace_manifest(manifest: Option<&str>) -> Result<WorkspaceManifest> {
+    let manifest = manifest
+        .ok_or_else(|| anyhow::anyhow!("workspace_exec requires a host capabilities manifest"))?;
+    let value: Value =
+        serde_json::from_str(manifest).context("parsing host capabilities manifest")?;
+    let workspace = value
+        .get("workspace")
+        .ok_or_else(|| anyhow::anyhow!("host capabilities manifest is missing 'workspace'"))?;
+
+    let root = workspace
+        .get("root")
+        .and_then(|value| value.as_str())
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("workspace_exec requires a session-bound workspace root"))?;
+
+    let attachments_dir = workspace
+        .get("attachmentsDir")
+        .and_then(|value| value.as_str())
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("workspace manifest is missing attachmentsDir"))?;
+    let artifacts_dir = workspace
+        .get("artifactsDir")
+        .and_then(|value| value.as_str())
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("workspace manifest is missing artifactsDir"))?;
+    let scratch_dir = workspace
+        .get("scratchDir")
+        .and_then(|value| value.as_str())
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("workspace manifest is missing scratchDir"))?;
+    let logs_dir = workspace
+        .get("logsDir")
+        .and_then(|value| value.as_str())
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("workspace manifest is missing logsDir"))?;
+    let repo_dir = workspace
+        .get("repoDir")
+        .and_then(|value| value.as_str())
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty());
+
+    Ok(WorkspaceManifest {
+        workspace_root: root,
+        repo_dir,
+        attachments_dir,
+        artifacts_dir,
+        scratch_dir,
+        logs_dir,
+    })
+}
+
+fn blocked_workspace_command(command: &str) -> Option<&'static str> {
+    let lowered = command.trim_start().to_lowercase();
+    [
+        "sudo ", "sudo\t", "su ", "reboot", "shutdown", "poweroff", "mkfs", "dd ",
+    ]
+    .into_iter()
+    .find(|candidate| lowered == *candidate || lowered.starts_with(candidate))
+}
+
+async fn default_profile_dir(profile: &str, manifest: &WorkspaceManifest) -> Result<PathBuf> {
+    match profile {
+        "git_lab" => {
+            if let Some(repo_dir) = &manifest.repo_dir {
+                Ok(repo_dir.clone())
+            } else {
+                let dir = manifest
+                    .scratch_dir
+                    .join("git_lab")
+                    .join(Uuid::new_v4().to_string());
+                fs::create_dir_all(&dir).await?;
+                Ok(dir)
+            }
+        }
+        "docs_lab" | "python_lab" | "general" => {
+            let dir = manifest
+                .scratch_dir
+                .join(profile)
+                .join(Uuid::new_v4().to_string());
+            fs::create_dir_all(&dir).await?;
+            Ok(dir)
+        }
+        other => {
+            let dir = manifest
+                .scratch_dir
+                .join(other)
+                .join(Uuid::new_v4().to_string());
+            fs::create_dir_all(&dir).await?;
+            Ok(dir)
+        }
+    }
+}
+
+async fn resolve_cwd(
+    requested: Option<&str>,
+    profile: &str,
+    manifest: &WorkspaceManifest,
+) -> Result<PathBuf> {
+    let fallback = default_profile_dir(profile, manifest).await?;
+    let target = match requested.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(path) => {
+            let candidate = PathBuf::from(path);
+            if candidate.is_absolute() {
+                candidate
+            } else {
+                manifest.workspace_root.join(candidate)
+            }
+        }
+        None => fallback,
+    };
+
+    let allowed_roots = [
+        Some(manifest.artifacts_dir.clone()),
+        Some(manifest.scratch_dir.clone()),
+        manifest.repo_dir.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+
+    if !allowed_roots.iter().any(|root| {
+        path_is_within(&target, root.as_path()) || normalize_path(&target) == normalize_path(root)
+    }) {
+        return Err(anyhow::anyhow!(
+            "workspace_exec cwd must stay within repo, scratch, or artifacts directories"
+        ));
+    }
+
+    fs::create_dir_all(&target)
+        .await
+        .with_context(|| format!("creating workspace_exec directory {}", target.display()))?;
+
+    Ok(target)
+}
+
+fn build_workspace_command(command: &str) -> Command {
+    match ShellKind::detect() {
+        ShellKind::Pwsh => {
+            let mut cmd = Command::new("pwsh");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+            cmd
+        }
+        ShellKind::PowerShell => {
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+            cmd
+        }
+        ShellKind::Bash => {
+            let mut cmd = Command::new("bash");
+            cmd.args(["-lc", command]);
+            cmd
+        }
+        ShellKind::Cmd => {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", command]);
+            cmd
+        }
+    }
+}
+
+fn sanitized_path_value() -> String {
+    std::env::var("PATH")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into())
+}
+
+async fn write_log_file(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).await?;
+    }
+    let mut file = fs::File::create(path).await?;
+    file.write_all(content.as_bytes()).await?;
+    file.flush().await?;
+    Ok(())
+}
+
+pub async fn execute(args: &Value, timeout_seconds: u64, manifest: Option<&str>) -> Result<String> {
+    let command = args
+        .get("command")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Missing 'command' argument"))?;
+
+    if let Some(blocked) = blocked_workspace_command(command) {
+        return Err(anyhow::anyhow!(
+            "workspace_exec refuses command prefix '{}'",
+            blocked.trim()
+        ));
+    }
+
+    let profile = args
+        .get("profile")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("general")
+        .to_string();
+    let requested_cwd = args.get("cwd").and_then(|value| value.as_str());
+    let timeout_ms = args
+        .get("timeout_ms")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(timeout_seconds.saturating_mul(1000))
+        .clamp(
+            1_000,
+            MAX_TIMEOUT_MS.max(timeout_seconds.saturating_mul(1000)),
+        );
+
+    let manifest = parse_workspace_manifest(manifest)?;
+    let cwd = resolve_cwd(requested_cwd, &profile, &manifest).await?;
+
+    let scratch_home = manifest.scratch_dir.join(".home");
+    let scratch_tmp = manifest.scratch_dir.join(".tmp");
+    fs::create_dir_all(&scratch_home).await?;
+    fs::create_dir_all(&scratch_tmp).await?;
+    fs::create_dir_all(&manifest.logs_dir).await?;
+
+    let started_at = Utc::now().to_rfc3339();
+    let run_id = Uuid::new_v4().to_string();
+    let prefix = format!("{}-{}", Utc::now().format("%Y%m%dT%H%M%S"), run_id);
+    let stdout_path = manifest.logs_dir.join(format!("{}.stdout.log", prefix));
+    let stderr_path = manifest.logs_dir.join(format!("{}.stderr.log", prefix));
+    let record_path = manifest.logs_dir.join(format!("{}.json", prefix));
+
+    let mut cmd = build_workspace_command(command);
+    cmd.kill_on_drop(true);
+    cmd.current_dir(&cwd);
+    cmd.env_clear();
+    cmd.env("PATH", sanitized_path_value());
+    cmd.env(
+        "LANG",
+        std::env::var("LANG")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "C.UTF-8".into()),
+    );
+    cmd.env("HOME", &scratch_home);
+    cmd.env("TMPDIR", &scratch_tmp);
+    cmd.env("TMP", &scratch_tmp);
+    cmd.env("TEMP", &scratch_tmp);
+    cmd.env("BLAZER_WORKSPACE_ROOT", &manifest.workspace_root);
+    cmd.env("BLAZER_ATTACHMENTS_DIR", &manifest.attachments_dir);
+    cmd.env("BLAZER_ARTIFACTS_DIR", &manifest.artifacts_dir);
+    cmd.env("BLAZER_SCRATCH_DIR", &manifest.scratch_dir);
+    cmd.env("BLAZER_LOGS_DIR", &manifest.logs_dir);
+    cmd.env("BLAZER_WORKSPACE_EXEC_PROFILE", &profile);
+    if let Some(repo_dir) = &manifest.repo_dir {
+        cmd.env("BLAZER_REPO_DIR", repo_dir);
+    }
+
+    let started = Instant::now();
+    let output = timeout(Duration::from_millis(timeout_ms), cmd.output()).await;
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    let (status, exit_code, stdout, stderr, notes) = match output {
+        Ok(Ok(output)) => {
+            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            let exit_code = output.status.code();
+            let status = if output.status.success() {
+                "ok"
+            } else {
+                "failed"
+            };
+            let notes = vec![
+                "Attachments are inputs; prefer writing final user-facing outputs into artifacts.".to_string(),
+                "Use scratch for intermediate files, extraction work, conversions, or temporary scripts.".to_string(),
+            ];
+            (status.to_string(), exit_code, stdout, stderr, notes)
+        }
+        Ok(Err(error)) => {
+            let stderr = format!(
+                "workspace_exec failed to spawn or collect process output: {}",
+                error
+            );
+            (
+                "spawn_error".to_string(),
+                None,
+                String::new(),
+                stderr,
+                vec![
+                    "The process failed before completing; inspect stderrPreview for details."
+                        .to_string(),
+                ],
+            )
+        }
+        Err(_) => {
+            let stderr = format!(
+                "workspace_exec timed out after {} ms. The process was dropped with kill_on_drop enabled.",
+                timeout_ms
+            );
+            (
+                "timed_out".to_string(),
+                None,
+                String::new(),
+                stderr,
+                vec!["Consider a narrower command or a larger timeout_ms for long-running conversions.".to_string()],
+            )
+        }
+    };
+
+    write_log_file(&stdout_path, &stdout).await?;
+    write_log_file(&stderr_path, &stderr).await?;
+
+    let record = WorkspaceExecRecord {
+        status,
+        sandbox_mode: "process_workspace".into(),
+        profile,
+        command: command.to_string(),
+        cwd: cwd.display().to_string(),
+        workspace_root: manifest.workspace_root.display().to_string(),
+        repo_dir: manifest
+            .repo_dir
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        attachments_dir: manifest.attachments_dir.display().to_string(),
+        artifacts_dir: manifest.artifacts_dir.display().to_string(),
+        scratch_dir: manifest.scratch_dir.display().to_string(),
+        logs_dir: manifest.logs_dir.display().to_string(),
+        started_at,
+        duration_ms,
+        exit_code,
+        stdout_path: stdout_path.display().to_string(),
+        stderr_path: stderr_path.display().to_string(),
+        record_path: record_path.display().to_string(),
+        stdout_preview: preview_text(&stdout, 4000),
+        stderr_preview: preview_text(&stderr, 4000),
+        notes,
+    };
+
+    write_log_file(&record_path, &serde_json::to_string_pretty(&record)?).await?;
+    Ok(serde_json::to_string_pretty(&record)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocked_prefixes_are_detected() {
+        assert_eq!(blocked_workspace_command("sudo apt update"), Some("sudo "));
+        assert_eq!(blocked_workspace_command("reboot"), Some("reboot"));
+        assert!(blocked_workspace_command("python3 script.py").is_none());
+    }
+
+    #[test]
+    fn within_check_rejects_parent_escape() {
+        let root = PathBuf::from("/tmp/workspaces/root");
+        let ok = PathBuf::from("/tmp/workspaces/root/scratch/job");
+        let bad = PathBuf::from("/tmp/workspaces/root/scratch/../../etc");
+        assert!(path_is_within(&ok, &root));
+        assert!(!path_is_within(&bad, &root));
+    }
+}

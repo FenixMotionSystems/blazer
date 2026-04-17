@@ -18,6 +18,15 @@ pub struct BackendProviderHandle {
 }
 
 #[derive(Clone)]
+pub struct BackendRouteHandles {
+    pub agent: BackendProviderHandle,
+    pub fim: BackendProviderHandle,
+    pub vision: BackendProviderHandle,
+    pub configured_fim_provider_id: Option<String>,
+    pub configured_vision_provider_id: Option<String>,
+}
+
+#[derive(Clone)]
 struct RuntimeProvider {
     config: LlmConfig,
     client: Arc<dyn LlmProvider>,
@@ -41,11 +50,36 @@ pub struct BackendProviderView {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BackendRouteView {
+    pub route: String,
+    pub configured_provider_id: Option<String>,
+    pub provider_id: String,
+    pub provider_label: String,
+    pub provider_kind: String,
+    pub base_url: String,
+    pub model: Option<String>,
+    pub vision_supported: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackendRoutesView {
+    pub agent: BackendRouteView,
+    pub fim: BackendRouteView,
+    pub vision: BackendRouteView,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BackendStateView {
     pub active_provider_id: String,
     pub active_provider_label: String,
+    pub active_provider_kind: String,
     pub active_model: Option<String>,
     pub allow_outbound_api: bool,
+    pub configured_fim_provider_id: Option<String>,
+    pub configured_vision_provider_id: Option<String>,
+    pub routes: BackendRoutesView,
     pub providers: Vec<BackendProviderView>,
 }
 
@@ -79,9 +113,22 @@ pub struct UpdateBackendRequest {
     pub api_key_env: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateBackendRoutesRequest {
+    #[serde(default)]
+    pub active_provider_id: Option<String>,
+    #[serde(default)]
+    pub fim_provider_id: Option<String>,
+    #[serde(default)]
+    pub vision_provider_id: Option<String>,
+}
+
 pub struct BackendManager {
     providers: RwLock<BTreeMap<String, RuntimeProvider>>,
     active_provider_id: RwLock<String>,
+    fim_provider_id: RwLock<Option<String>>,
+    vision_provider_id: RwLock<Option<String>>,
     allow_outbound_api: bool,
     auth_namespaces: Vec<String>,
     auth_primary_namespace: String,
@@ -110,6 +157,8 @@ impl BackendManager {
         Ok(Self {
             providers: RwLock::new(providers),
             active_provider_id: RwLock::new(config.active_provider_id()),
+            fim_provider_id: RwLock::new(config.fim_provider_id()),
+            vision_provider_id: RwLock::new(config.vision_provider_id()),
             allow_outbound_api: config.backend.allow_outbound_api,
             auth_namespaces,
             auth_primary_namespace,
@@ -130,27 +179,80 @@ impl BackendManager {
         Ok(RuntimeProvider { config, client })
     }
 
-    pub async fn active_provider_handle(&self) -> Result<BackendProviderHandle> {
-        let active_id = self.active_provider_id.read().await.clone();
-        let providers = self.providers.read().await;
+    fn provider_handle_from_map(
+        providers: &BTreeMap<String, RuntimeProvider>,
+        provider_id: &str,
+    ) -> Result<BackendProviderHandle> {
         let provider = providers
-            .get(&active_id)
-            .ok_or_else(|| anyhow!("active provider '{}' not found", active_id))?;
+            .get(provider_id)
+            .ok_or_else(|| anyhow!("provider '{}' not found", provider_id))?;
 
         Ok(BackendProviderHandle {
-            id: active_id,
+            id: provider_id.to_string(),
             config: provider.config.clone(),
             client: Arc::clone(&provider.client),
         })
     }
 
-    pub async fn snapshot(&self) -> Result<BackendStateView> {
+    fn route_view(
+        route: &str,
+        configured_provider_id: Option<String>,
+        handle: &BackendProviderHandle,
+    ) -> BackendRouteView {
+        BackendRouteView {
+            route: route.to_string(),
+            configured_provider_id,
+            provider_id: handle.id.clone(),
+            provider_label: handle.config.display_name(&handle.id),
+            provider_kind: handle.config.provider.clone(),
+            base_url: handle.config.base_url.clone(),
+            model: handle.config.model_name.clone(),
+            vision_supported: handle.config.vision_supported,
+        }
+    }
+
+    pub async fn route_handles(&self) -> Result<BackendRouteHandles> {
         let active_id = self.active_provider_id.read().await.clone();
+        let configured_fim_provider_id = self.fim_provider_id.read().await.clone();
+        let configured_vision_provider_id = self.vision_provider_id.read().await.clone();
         let providers = self.providers.read().await;
 
-        let active = providers
-            .get(&active_id)
-            .ok_or_else(|| anyhow!("active provider '{}' not found", active_id))?;
+        let agent = Self::provider_handle_from_map(&providers, &active_id)?;
+        let resolved_fim_id = configured_fim_provider_id
+            .clone()
+            .unwrap_or_else(|| active_id.clone());
+        let fim = Self::provider_handle_from_map(&providers, &resolved_fim_id)?;
+        let resolved_vision_id = configured_vision_provider_id
+            .clone()
+            .or_else(|| configured_fim_provider_id.clone())
+            .unwrap_or_else(|| active_id.clone());
+        let vision = Self::provider_handle_from_map(&providers, &resolved_vision_id)?;
+
+        Ok(BackendRouteHandles {
+            agent,
+            fim,
+            vision,
+            configured_fim_provider_id,
+            configured_vision_provider_id,
+        })
+    }
+
+    pub async fn active_provider_handle(&self) -> Result<BackendProviderHandle> {
+        Ok(self.route_handles().await?.agent)
+    }
+
+    pub async fn fim_provider_handle(&self) -> Result<BackendProviderHandle> {
+        Ok(self.route_handles().await?.fim)
+    }
+
+    pub async fn vision_provider_handle(&self) -> Result<BackendProviderHandle> {
+        Ok(self.route_handles().await?.vision)
+    }
+
+    pub async fn snapshot(&self) -> Result<BackendStateView> {
+        let routes = self.route_handles().await?;
+        let active_id = routes.agent.id.clone();
+        let providers = self.providers.read().await;
 
         let views = providers
             .iter()
@@ -171,9 +273,25 @@ impl BackendManager {
 
         Ok(BackendStateView {
             active_provider_id: active_id.clone(),
-            active_provider_label: active.config.display_name(&active_id),
-            active_model: active.config.model_name.clone(),
+            active_provider_label: routes.agent.config.display_name(&active_id),
+            active_provider_kind: routes.agent.config.provider.clone(),
+            active_model: routes.agent.config.model_name.clone(),
             allow_outbound_api: self.allow_outbound_api,
+            configured_fim_provider_id: routes.configured_fim_provider_id.clone(),
+            configured_vision_provider_id: routes.configured_vision_provider_id.clone(),
+            routes: BackendRoutesView {
+                agent: Self::route_view("agent", None, &routes.agent),
+                fim: Self::route_view(
+                    "fim",
+                    routes.configured_fim_provider_id.clone(),
+                    &routes.fim,
+                ),
+                vision: Self::route_view(
+                    "vision",
+                    routes.configured_vision_provider_id.clone(),
+                    &routes.vision,
+                ),
+            },
             providers: views,
         })
     }
@@ -234,7 +352,15 @@ impl BackendManager {
                 .get_mut(&provider_id)
                 .ok_or_else(|| anyhow!("provider '{}' is not configured", provider_id))?;
 
-            runtime.config.models = dedupe_models(fetched_models);
+            // Merge: keep models already in config (from TOML) + add any new ones from the API.
+            // This way hardcoded fallbacks survive even if the API returns a narrow list.
+            let mut merged = runtime.config.models.clone();
+            for model in fetched_models {
+                if !merged.iter().any(|m| m == &model) {
+                    merged.push(model);
+                }
+            }
+            runtime.config.models = dedupe_models(merged);
         }
 
         self.snapshot().await
@@ -320,6 +446,69 @@ impl BackendManager {
         }
 
         *self.active_provider_id.write().await = provider_id;
+        self.snapshot().await
+    }
+
+    pub async fn update_routes(
+        &self,
+        request: UpdateBackendRoutesRequest,
+    ) -> Result<BackendStateView> {
+        let current_fim_provider_id = self.fim_provider_id.read().await.clone();
+        let current_vision_provider_id = self.vision_provider_id.read().await.clone();
+        let providers = self.providers.read().await;
+
+        let next_active_provider_id = match request.active_provider_id {
+            Some(value) => {
+                let trimmed = value.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err(anyhow!("active_provider_id cannot be empty"));
+                }
+                if !providers.contains_key(&trimmed) {
+                    return Err(anyhow!("provider '{}' is not configured", trimmed));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+
+        let next_fim_provider_id = match request.fim_provider_id {
+            Some(value) => {
+                let trimmed = value.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    if !providers.contains_key(&trimmed) {
+                        return Err(anyhow!("provider '{}' is not configured", trimmed));
+                    }
+                    Some(trimmed)
+                }
+            }
+            None => current_fim_provider_id,
+        };
+
+        let next_vision_provider_id = match request.vision_provider_id {
+            Some(value) => {
+                let trimmed = value.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    if !providers.contains_key(&trimmed) {
+                        return Err(anyhow!("provider '{}' is not configured", trimmed));
+                    }
+                    Some(trimmed)
+                }
+            }
+            None => current_vision_provider_id,
+        };
+
+        drop(providers);
+
+        if let Some(active_provider_id) = next_active_provider_id {
+            *self.active_provider_id.write().await = active_provider_id;
+        }
+        *self.fim_provider_id.write().await = next_fim_provider_id;
+        *self.vision_provider_id.write().await = next_vision_provider_id;
+
         self.snapshot().await
     }
 

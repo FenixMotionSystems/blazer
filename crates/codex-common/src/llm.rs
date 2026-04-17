@@ -1,11 +1,10 @@
 //! LLM provider abstraction.
 //!
-//! Single concrete implementation:
+//! Two concrete implementations:
 //!   - `OpenAiCompatClient` — OpenAI-compat `/v1/chat/completions` via async-openai.
 //!     Works with: llama.cpp (`--server`), LM Studio, Ollama, vLLM, SGLang, Lemonade, …
-//!
-//! All providers use the `/v1/chat/completions` endpoint — including llama.cpp, which
-//! has exposed it since mid-2023. The legacy `/completion` endpoint is no longer used.
+//!   - `AnthropicCompatClient` — Anthropic-compat `/v1/messages` via reqwest.
+//!     Works with: Anthropic, MiniMax (`/anthropic`), Ollama, LM Studio (anthropic mode), …
 //!
 //! Use `create_provider(config)` to get an `Arc<dyn LlmProvider>` at runtime.
 
@@ -146,18 +145,21 @@ pub enum StreamEvent {
 // Provider configuration
 // =============================================================================
 
-/// All backends use the OpenAI-compat `/v1/chat/completions` endpoint.
-/// `"llamacpp"` is accepted as an alias for historical configs — it maps to the same
-/// `OpenAiCompatClient` pointing at llama.cpp's `/v1` endpoint.
+/// Which wire protocol to use for a provider.
+/// `"anthropic_compat"` (and aliases) → `AnthropicCompatClient`; everything else →
+/// `OpenAiCompatClient`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderKind {
     OpenAiCompat,
+    AnthropicCompat,
 }
 
 impl ProviderKind {
-    pub fn from_str(_s: &str) -> Self {
-        // All known provider strings — including "llamacpp" — use the OpenAI-compat client.
-        Self::OpenAiCompat
+    pub fn from_str(s: &str) -> Self {
+        match s.to_lowercase().replace('-', "_").as_str() {
+            "anthropic_compat" | "anthropic" => Self::AnthropicCompat,
+            _ => Self::OpenAiCompat,
+        }
     }
 }
 
@@ -193,6 +195,7 @@ pub struct DirectProviderPreset {
     pub label: &'static str,
     pub base_url: &'static str,
     pub default_model: &'static str,
+    pub context_size: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,36 +246,42 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
         label: "OpenRouter",
         base_url: "https://openrouter.ai/api/v1",
         default_model: "anthropic/claude-sonnet-4",
+        context_size: None,
     },
     DirectProviderPreset {
         id: "minimax",
         label: "MiniMax",
         base_url: "https://api.minimax.io/v1",
-        default_model: "MiniMax-M1",
+        default_model: "MiniMax-M2.7",
+        context_size: Some(200_000),
     },
     DirectProviderPreset {
         id: "openai",
         label: "OpenAI",
         base_url: "https://api.openai.com/v1",
         default_model: "gpt-4o-mini",
+        context_size: None,
     },
     DirectProviderPreset {
         id: "ollama",
         label: "Ollama",
         base_url: "http://localhost:11434",
         default_model: "llama3.2",
+        context_size: None,
     },
     DirectProviderPreset {
         id: "lmstudio",
         label: "LM Studio",
         base_url: "http://localhost:1234",
         default_model: "local-model",
+        context_size: None,
     },
     DirectProviderPreset {
         id: "llamacpp",
         label: "llama.cpp",
         base_url: "http://localhost:8081",
         default_model: "local-model",
+        context_size: None,
     },
 ];
 
@@ -327,7 +336,7 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             api_key: None,
             provider: Some("openai_compat".to_string()),
             source: None,
-            context_size: None,
+            context_size: preset.context_size,
             temperature: None,
             max_tokens: None,
             top_p: None,
@@ -589,7 +598,10 @@ pub trait LlmProvider: Send + Sync {
 // =============================================================================
 
 pub fn create_provider(config: ProviderConfig) -> Arc<dyn LlmProvider> {
-    Arc::new(OpenAiCompatClient::new(config))
+    match config.provider {
+        ProviderKind::AnthropicCompat => Arc::new(AnthropicCompatClient::new(config)),
+        ProviderKind::OpenAiCompat => Arc::new(OpenAiCompatClient::new(config)),
+    }
 }
 
 // =============================================================================
@@ -893,6 +905,325 @@ impl LlmProvider for OpenAiCompatClient {
                     warn!("OpenAiCompat error: {}", msg);
                     let _ = tx.send(StreamEvent::Error { message: msg }).await;
                 }
+            }
+        });
+
+        rx
+    }
+}
+
+// =============================================================================
+// AnthropicCompatClient — /v1/messages via reqwest (SSE)
+// Supports: Anthropic, MiniMax (/anthropic), Ollama, LM Studio (anthropic mode), …
+//
+// Auth: sends both `x-api-key` and `Authorization: Bearer` so it works with
+// providers that expect either form (Anthropic uses x-api-key; MiniMax uses Bearer).
+// =============================================================================
+
+pub struct AnthropicCompatClient {
+    config: ProviderConfig,
+    http: Client,
+}
+
+// ── SSE response types ────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct AnthropicSseEvent {
+    #[serde(rename = "type")]
+    kind: String,
+    // content_block_start
+    index: Option<u32>,
+    content_block: Option<AnthropicContentBlockInfo>,
+    // content_block_delta
+    delta: Option<AnthropicDelta>,
+    // message_delta (usage)
+    usage: Option<AnthropicUsageInfo>,
+    // message_start → message.usage
+    message: Option<AnthropicMessageStart>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicContentBlockInfo {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+#[derive(Deserialize)]
+struct AnthropicDelta {
+    #[serde(rename = "type")]
+    kind: String,
+    text: Option<String>,
+    thinking: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicUsageInfo {
+    output_tokens: Option<u64>,
+    #[allow(dead_code)]
+    input_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicMessageStart {
+    usage: Option<AnthropicUsageInfo>,
+}
+
+// ── Request body types ────────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+struct AnthropicRequest<'a> {
+    model: &'a str,
+    max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system: Option<&'a str>,
+    messages: Vec<AnthropicMessage<'a>>,
+    temperature: f32,
+    stream: bool,
+}
+
+#[derive(Serialize)]
+struct AnthropicMessage<'a> {
+    role: &'a str,
+    content: &'a str,
+}
+
+// ── Implementation ────────────────────────────────────────────────────────────
+
+impl AnthropicCompatClient {
+    pub fn new(config: ProviderConfig) -> Self {
+        Self {
+            config,
+            http: Client::new(),
+        }
+    }
+
+    fn messages_url(&self) -> String {
+        let base = self.config.base_url.trim_end_matches('/');
+        if base.ends_with("/v1") {
+            format!("{}/messages", base)
+        } else {
+            format!("{}/v1/messages", base)
+        }
+    }
+
+    fn model(&self) -> String {
+        self.config
+            .model_name
+            .clone()
+            .unwrap_or_else(|| "claude-sonnet-4-5".into())
+    }
+}
+
+impl LlmProvider for AnthropicCompatClient {
+    fn health(&self) -> Pin<Box<dyn Future<Output = Result<LlmHealth>> + Send + '_>> {
+        Box::pin(async move {
+            Ok(LlmHealth {
+                status: "ok".into(),
+                slots_idle: None,
+                slots_processing: None,
+            })
+        })
+    }
+
+    fn stream_completion(
+        &self,
+        input: ChatInput,
+        cancel: CancellationToken,
+    ) -> mpsc::Receiver<StreamEvent> {
+        let (tx, rx) = mpsc::channel(64);
+
+        let url = self.messages_url();
+        let model = self.model();
+        let temperature = self.config.temperature;
+        let max_tokens = self.config.max_tokens;
+        let api_key = self.config.api_key.clone().unwrap_or_default();
+        let http = self.http.clone();
+
+        tokio::spawn(async move {
+            let start = Instant::now();
+
+            let system = if input.system.trim().is_empty() {
+                None
+            } else {
+                Some(input.system.as_str())
+            };
+
+            let messages: Vec<AnthropicMessage> = input
+                .messages
+                .iter()
+                .map(|m| AnthropicMessage {
+                    role: &m.role,
+                    content: &m.content,
+                })
+                .collect();
+
+            let body = AnthropicRequest {
+                model: &model,
+                max_tokens,
+                system,
+                messages,
+                temperature,
+                stream: true,
+            };
+
+            let res: Result<(), String> = async {
+                let mut req = http
+                    .post(&url)
+                    .header("anthropic-version", "2023-06-01")
+                    .header("content-type", "application/json");
+
+                if !api_key.trim().is_empty() {
+                    req = req
+                        .header("x-api-key", &api_key)
+                        .bearer_auth(&api_key);
+                }
+
+                let resp = req
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|e| format!("request error: {e}"))?;
+
+                if !resp.status().is_success() {
+                    let status = resp.status().as_u16();
+                    let body = resp.text().await.unwrap_or_default();
+                    let snippet: String = body.chars().take(300).collect();
+                    return Err(format!("HTTP {}: {}", status, snippet));
+                }
+
+                let mut stream = resp.bytes_stream();
+                // Buffer to accumulate partial lines across chunks.
+                let mut buf = String::new();
+                // Track open content blocks: index → "text" | "thinking"
+                let mut block_types: std::collections::HashMap<u32, String> =
+                    std::collections::HashMap::new();
+                let mut tok_out: u64 = 0;
+                let mut tok_in: u64 = 0;
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            debug!("anthropic-compat: cancelled");
+                            break;
+                        }
+                        chunk = stream.next() => {
+                            let bytes = match chunk {
+                                Some(Ok(b)) => b,
+                                Some(Err(e)) => return Err(format!("stream chunk error: {e}")),
+                                None => break,
+                            };
+
+                            buf.push_str(&String::from_utf8_lossy(&bytes));
+
+                            // Process all complete lines in the buffer.
+                            while let Some(nl) = buf.find('\n') {
+                                let line = buf[..nl].trim_end_matches('\r').to_string();
+                                buf = buf[nl + 1..].to_string();
+
+                                if !line.starts_with("data:") {
+                                    continue;
+                                }
+                                let data = line["data:".len()..].trim();
+                                if data == "[DONE]" {
+                                    break;
+                                }
+
+                                let event: AnthropicSseEvent = match serde_json::from_str(data) {
+                                    Ok(e) => e,
+                                    Err(_) => continue,
+                                };
+
+                                match event.kind.as_str() {
+                                    "message_start" => {
+                                        if let Some(msg) = event.message {
+                                            if let Some(u) = msg.usage {
+                                                tok_in = u.input_tokens.unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                    "content_block_start" => {
+                                        if let (Some(idx), Some(block)) =
+                                            (event.index, event.content_block)
+                                        {
+                                            block_types.insert(idx, block.kind.clone());
+                                            if block.kind == "thinking" {
+                                                let _ = tx
+                                                    .send(StreamEvent::Token {
+                                                        content: "<think>".into(),
+                                                    })
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                    "content_block_delta" => {
+                                        if let Some(delta) = event.delta {
+                                            match delta.kind.as_str() {
+                                                "text_delta" => {
+                                                    if let Some(text) = delta.text {
+                                                        if !text.is_empty() {
+                                                            let _ = tx
+                                                                .send(StreamEvent::Token {
+                                                                    content: text,
+                                                                })
+                                                                .await;
+                                                        }
+                                                    }
+                                                }
+                                                "thinking_delta" => {
+                                                    if let Some(text) = delta.thinking {
+                                                        if !text.is_empty() {
+                                                            let _ = tx
+                                                                .send(StreamEvent::Token {
+                                                                    content: text,
+                                                                })
+                                                                .await;
+                                                        }
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    "content_block_stop" => {
+                                        if let Some(idx) = event.index {
+                                            if block_types.get(&idx).map(|t| t == "thinking").unwrap_or(false) {
+                                                let _ = tx
+                                                    .send(StreamEvent::Token {
+                                                        content: "</think>".into(),
+                                                    })
+                                                    .await;
+                                            }
+                                            block_types.remove(&idx);
+                                        }
+                                    }
+                                    "message_delta" => {
+                                        if let Some(u) = event.usage {
+                                            tok_out = u.output_tokens.unwrap_or(0);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let dur = start.elapsed().as_millis() as u64;
+                let _ = tx
+                    .send(StreamEvent::Done {
+                        tokens_predicted: tok_out as usize,
+                        tokens_evaluated: tok_in as usize,
+                        duration_ms: dur,
+                    })
+                    .await;
+                Ok(())
+            }
+            .await;
+
+            if let Err(msg) = res {
+                warn!("AnthropicCompat error: {}", msg);
+                let _ = tx.send(StreamEvent::Error { message: msg }).await;
             }
         });
 

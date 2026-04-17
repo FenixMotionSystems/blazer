@@ -7,8 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
+use crate::diff::{compute_diff, diff_stats, DiffChange};
 use crate::hooks::{AgentHook, HookPostModelTurnResult, HookPreToolUseResult};
 use crate::session::session_state_dir;
+
+const MAX_TEXT_SNAPSHOT_BYTES: u64 = 64 * 1024;
+const MAX_TEXT_EXCERPT_CHARS: usize = 6000;
+const MAX_DIFF_HINTS: usize = 3;
+const MAX_DIFF_LINES_PER_HINT: usize = 8;
 
 pub struct WorkspaceChangeHook {
     snapshot_path: PathBuf,
@@ -30,6 +36,10 @@ struct WorkspaceSnapshot {
 struct FileFingerprint {
     len: u64,
     modified_ms: u128,
+    #[serde(default)]
+    text_excerpt: Option<String>,
+    #[serde(default)]
+    excerpt_complete: bool,
 }
 
 #[derive(Default)]
@@ -37,6 +47,12 @@ struct SnapshotDiff {
     added: Vec<String>,
     modified: Vec<String>,
     deleted: Vec<String>,
+    diff_hints: Vec<DiffHint>,
+}
+
+struct DiffHint {
+    summary: String,
+    lines: Vec<String>,
 }
 
 impl WorkspaceChangeHook {
@@ -220,11 +236,14 @@ fn capture_workspace_snapshot(root: &Path) -> Result<WorkspaceSnapshot> {
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map(|duration| duration.as_millis())
             .unwrap_or(0);
+        let (text_excerpt, excerpt_complete) = read_text_excerpt(path, metadata.len());
         files.insert(
             relative,
             FileFingerprint {
                 len: metadata.len(),
                 modified_ms,
+                text_excerpt,
+                excerpt_complete,
             },
         );
     }
@@ -261,7 +280,14 @@ fn diff_snapshots(previous: &WorkspaceSnapshot, current: &WorkspaceSnapshot) -> 
     for (path, fingerprint) in &current.files {
         match previous.files.get(path) {
             None => diff.added.push(path.clone()),
-            Some(previous_fp) if previous_fp != fingerprint => diff.modified.push(path.clone()),
+            Some(previous_fp) if previous_fp != fingerprint => {
+                diff.modified.push(path.clone());
+                if diff.diff_hints.len() < MAX_DIFF_HINTS {
+                    if let Some(hint) = build_diff_hint(path, previous_fp, fingerprint) {
+                        diff.diff_hints.push(hint);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -283,6 +309,7 @@ fn format_workspace_change_reminder(diff: SnapshotDiff) -> String {
     append_paths(&mut out, "Modified", &diff.modified);
     append_paths(&mut out, "Added", &diff.added);
     append_paths(&mut out, "Deleted", &diff.deleted);
+    append_diff_hints(&mut out, &diff.diff_hints);
     out.push_str("Adjust your reasoning to the updated workspace before acting again.\n");
     out.push_str("</workspace_changes>");
     out
@@ -303,6 +330,137 @@ fn append_paths(out: &mut String, label: &str, paths: &[String]) {
         out.push_str(&format!(" (+{} more)", paths.len() - limit));
     }
     out.push('\n');
+}
+
+fn append_diff_hints(out: &mut String, hints: &[DiffHint]) {
+    if hints.is_empty() {
+        return;
+    }
+
+    out.push_str("- Diff hints:\n");
+    for hint in hints {
+        out.push_str("  • ");
+        out.push_str(&hint.summary);
+        out.push('\n');
+        for line in &hint.lines {
+            out.push_str("    ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+}
+
+fn read_text_excerpt(path: &Path, len: u64) -> (Option<String>, bool) {
+    if len == 0 {
+        return (Some(String::new()), true);
+    }
+    if len > MAX_TEXT_SNAPSHOT_BYTES {
+        return (None, false);
+    }
+
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(_) => return (None, false),
+    };
+    if bytes.contains(&0) {
+        return (None, false);
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => return (None, false),
+    };
+
+    let mut excerpt = String::new();
+    let mut chars = text.chars();
+    let mut count = 0usize;
+    while count < MAX_TEXT_EXCERPT_CHARS {
+        let Some(ch) = chars.next() else {
+            return (Some(excerpt), true);
+        };
+        excerpt.push(ch);
+        count += 1;
+    }
+
+    if chars.next().is_some() {
+        (Some(excerpt), false)
+    } else {
+        (Some(excerpt), true)
+    }
+}
+
+fn build_diff_hint(
+    path: &str,
+    previous: &FileFingerprint,
+    current: &FileFingerprint,
+) -> Option<DiffHint> {
+    let old = previous.text_excerpt.as_deref()?;
+    let new = current.text_excerpt.as_deref()?;
+    if old == new {
+        return None;
+    }
+
+    let diff = compute_diff(old, new);
+    let stats = diff_stats(&diff);
+    if stats.total_changes() == 0 {
+        return None;
+    }
+
+    let mut lines = Vec::new();
+    for hunk in diff.hunks.iter().take(1) {
+        lines.push(format!("@@ -{} +{} @@", hunk.old_start, hunk.new_start));
+        let mut emitted = 0usize;
+        for change in &hunk.changes {
+            if emitted >= MAX_DIFF_LINES_PER_HINT {
+                break;
+            }
+            match change {
+                DiffChange::Equal(line) => {
+                    let trimmed = trim_diff_line(line);
+                    if !trimmed.is_empty() {
+                        lines.push(format!(" {}", trimmed));
+                        emitted += 1;
+                    }
+                }
+                DiffChange::Insert(line) => {
+                    let trimmed = trim_diff_line(line);
+                    if !trimmed.is_empty() {
+                        lines.push(format!("+{}", trimmed));
+                        emitted += 1;
+                    }
+                }
+                DiffChange::Delete(line) => {
+                    let trimmed = trim_diff_line(line);
+                    if !trimmed.is_empty() {
+                        lines.push(format!("-{}", trimmed));
+                        emitted += 1;
+                    }
+                }
+            }
+        }
+        break;
+    }
+
+    if lines.is_empty() {
+        return None;
+    }
+
+    let excerpt_note = if previous.excerpt_complete && current.excerpt_complete {
+        "texto"
+    } else {
+        "extracto de texto"
+    };
+    let summary = format!(
+        "{path}: +{} / -{} líneas en {}",
+        stats.insertions, stats.deletions, excerpt_note
+    );
+
+    Some(DiffHint { summary, lines })
+}
+
+fn trim_diff_line(line: &str) -> String {
+    line.trim_end_matches('\n')
+        .trim_end_matches('\r')
+        .to_string()
 }
 
 impl SnapshotDiff {
@@ -326,4 +484,73 @@ fn persist_snapshot(path: &Path, snapshot: &WorkspaceSnapshot) -> Result<()> {
     }
     fs::write(path, serde_json::to_string_pretty(snapshot)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fp(text: &str, complete: bool) -> FileFingerprint {
+        FileFingerprint {
+            len: text.len() as u64,
+            modified_ms: 1,
+            text_excerpt: Some(text.to_string()),
+            excerpt_complete: complete,
+        }
+    }
+
+    #[test]
+    fn reminder_includes_compact_diff_hints_for_modified_text_files() {
+        let previous = WorkspaceSnapshot {
+            files: BTreeMap::from([(
+                "src/main.rs".into(),
+                fp("fn main() {\n    println!(\"old\");\n}\n", true),
+            )]),
+        };
+        let current = WorkspaceSnapshot {
+            files: BTreeMap::from([(
+                "src/main.rs".into(),
+                fp("fn main() {\n    println!(\"new\");\n}\n", true),
+            )]),
+        };
+
+        let diff = diff_snapshots(&previous, &current);
+        let reminder = format_workspace_change_reminder(diff);
+        assert!(reminder.contains("- Modified: src/main.rs"));
+        assert!(reminder.contains("- Diff hints:"));
+        assert!(reminder.contains("src/main.rs: +1 / -1 líneas"));
+        assert!(reminder.contains("-    println!(\"old\");"));
+        assert!(reminder.contains("+    println!(\"new\");"));
+    }
+
+    #[test]
+    fn reminder_skips_diff_hints_for_non_text_changes() {
+        let previous = WorkspaceSnapshot {
+            files: BTreeMap::from([(
+                "image.bin".into(),
+                FileFingerprint {
+                    len: 8,
+                    modified_ms: 1,
+                    text_excerpt: None,
+                    excerpt_complete: false,
+                },
+            )]),
+        };
+        let current = WorkspaceSnapshot {
+            files: BTreeMap::from([(
+                "image.bin".into(),
+                FileFingerprint {
+                    len: 12,
+                    modified_ms: 2,
+                    text_excerpt: None,
+                    excerpt_complete: false,
+                },
+            )]),
+        };
+
+        let diff = diff_snapshots(&previous, &current);
+        let reminder = format_workspace_change_reminder(diff);
+        assert!(reminder.contains("- Modified: image.bin"));
+        assert!(!reminder.contains("- Diff hints:"));
+    }
 }

@@ -178,10 +178,13 @@ For multi-provider server mode, define named presets and let the UI switch the a
 ```toml
 [backend]
 active_provider = "${CODEX_ACTIVE_PROVIDER:-p100-local}"
+# Optional route overrides:
+# fim_provider = "${CODEX_FIM_PROVIDER:-openrouter}"
+# vision_provider = "${CODEX_VISION_PROVIDER:-openrouter}"
 allow_outbound_api = true
 
 [providers.p100-local]
-label = "P100 local"
+label = "llama.cpp LAN"
 provider = "llamacpp"
 source = "lan"
 base_url = "http://192.168.1.50:8081"
@@ -206,6 +209,15 @@ max_tokens = 8192
 top_p = 0.95
 context_size = 32768
 stop_sequences = []
+
+[providers.minimax]
+label = "MiniMax"
+provider = "openai_compat"
+source = "cloud"
+base_url = "${MINIMAX_BASE_URL:-https://api.minimax.io/v1}"
+api_key_env = "MINIMAX_API_KEY"
+model_name = "${MINIMAX_MODEL:-MiniMax-M2.7}"
+context_size = 200000
 
 [agent]
 assistant_name = "Blazer"
@@ -266,6 +278,20 @@ For the TUI, the default namespace is `tui`.
 
 That means you can run the server from a shared `codex-providers.json`, from a hand-written TOML, or from both at once.
 
+Server routing now has three channels:
+
+- `active_provider` = the main `agent/chat/coder` route
+- `fim_provider` = optional dedicated FIM route
+- `vision_provider` = optional dedicated image-analysis/vision route
+
+Fallbacks are intentionally simple:
+
+- if `fim_provider` is unset, FIM uses `active_provider`
+- if `vision_provider` is unset, vision uses `fim_provider`
+- if both are unset, vision also uses `active_provider`
+
+That lets you keep one backend for everything, route `fim + vision` together to a faster/smaller model, or split all three later without changing the prompt model.
+
 On the server side, credentials resolve like this:
 
 1. inline `api_key` in the active runtime/TOML provider
@@ -289,6 +315,7 @@ The product split is now:
 In `server` mode, the settings screen can now update the active backend at runtime:
 
 - switch provider / endpoint / model without restarting the server
+- switch the `agent`, `fim`, and `vision` routes independently when needed
 - refresh the provider's real `/v1/models` catalog
 - keep the secret inline for the current runtime or point the server at an env var like `OPENROUTER_API_KEY`
 
@@ -301,7 +328,27 @@ The practical split is:
 
 That matches the pattern used by tools like Claurst and OpenCode: config and credentials are separate.
 
+The server runtime also exposes a workspace-oriented execution path for autonomous or artifact-heavy tasks:
+
+- `workspace_exec` runs commands inside the current session workspace
+- default profiles like `docs_lab`, `python_lab`, and `git_lab` choose sensible working directories
+- outputs are expected to flow through `attachments` -> `scratch` -> `artifacts`
+- logs are persisted inside the session workspace
+- `host_capabilities(topic?)` and `tool_search(query, include_schema?)` keep tool discovery dynamic instead of inflating the base prompt
+- `web_fetch(url, format?, timeout?)` now uses browser-like headers, format-aware `Accept`, and a Cloudflare fallback pass inspired by OpenCode
+- `web_search(query, max_results?, provider?)` prefers Brave when `BRAVE_SEARCH_API_KEY` exists, otherwise tries Exa MCP, then falls back to DuckDuckGo instant answers
+- `image_analysis(prompt, file_id?|image_path?)` now works server-side against the configured vision route, so image attachments can be inspected without switching the main chat backend manually
+- the server now tracks artifacts explicitly:
+  - `GET /api/artifacts/:session_id`
+  - `POST /api/artifacts/publish/:session_id`
+  - `GET /api/artifacts/download/:session_id/:artifact_id`
+- this is a constrained process environment, not a VM or hard filesystem sandbox yet
+
 Prompting now follows the same split. The active system prompt is composed from `assistant_name + surface + workload + execution_mode`, so `web`, `tui`, `tauri`, `hypr-link`, `blazer-remote`, and `fim` can diverge cleanly without hand-maintaining one giant prompt. The contract and future direction live in [PROMPTING.md](/home/user/proyectos/codex/PROMPTING.md).
+
+One practical note about context windows: Blazer does not reliably learn token limits from `/v1/models`, because most OpenAI-compatible backends do not expose a trustworthy `context window` field there. In practice the active `context_size` comes from your provider catalog or TOML. For MiniMax, the examples and seeded catalog now default to `200000` so the server/TUI do not artificially clamp it to `32768`.
+
+When a server-backed turn finishes, the `done` event now carries context metrics too: `estimated_context_tokens`, `max_context_tokens`, and `compaction_trigger_tokens`. That keeps autocompaction decisions server-owned while giving any client enough data to render a token/context meter if it wants one.
 
 The TUI now mirrors that direct-mode flow with:
 

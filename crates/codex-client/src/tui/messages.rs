@@ -331,6 +331,26 @@ pub fn render_markdown_prefixed(
                 theme,
             ));
             chunks
+        } else if let Some((done, rest)) = parse_task_bullet(trimmed) {
+            let marker = if done { "✓ " } else { "○ " };
+            let marker_style = if done {
+                base_style.fg(theme.success).add_modifier(Modifier::BOLD)
+            } else {
+                base_style.fg(theme.fg_dim).add_modifier(Modifier::BOLD)
+            };
+            let content_style = if done {
+                base_style
+                    .fg(theme.fg_dim)
+                    .add_modifier(Modifier::CROSSED_OUT)
+            } else {
+                base_style
+            };
+            let mut chunks = vec![StyledChunk::new(
+                format!("{}{}", indent_text, marker),
+                marker_style,
+            )];
+            chunks.extend(parse_inline_chunks(rest, content_style, theme));
+            chunks
         } else if let Some(rest) = parse_unordered_bullet(trimmed) {
             let mut chunks = vec![StyledChunk::new(
                 format!("{}• ", indent_text),
@@ -630,17 +650,42 @@ fn parse_inline_chunks(text: &str, base_style: Style, theme: &Theme) -> Vec<Styl
     let mut remaining = text;
 
     while !remaining.is_empty() {
+        let bold_italic_pos = remaining.find("***");
         let bold_pos = remaining.find("**");
         let code_pos = remaining.find('`');
         let italic_pos = find_single_asterisk(remaining);
+        let strike_pos = remaining.find("~~");
         let link_pos = remaining
             .find('[')
             .and_then(|idx| parse_markdown_link(&remaining[idx..]).map(|_| idx));
 
-        match pick_inline_marker(bold_pos, code_pos, italic_pos, link_pos) {
+        match pick_inline_marker(
+            bold_italic_pos,
+            bold_pos,
+            code_pos,
+            italic_pos,
+            strike_pos,
+            link_pos,
+        ) {
             None => {
                 chunks.push(StyledChunk::new(remaining, base_style));
                 break;
+            }
+            Some((idx, InlineMarker::BoldItalic)) => {
+                if idx > 0 {
+                    chunks.push(StyledChunk::new(&remaining[..idx], base_style));
+                }
+                let after = &remaining[idx + 3..];
+                if let Some(end) = after.find("***") {
+                    chunks.push(StyledChunk::new(
+                        &after[..end],
+                        base_style.add_modifier(Modifier::BOLD | Modifier::ITALIC),
+                    ));
+                    remaining = &after[end + 3..];
+                } else {
+                    chunks.push(StyledChunk::new(&remaining[idx..], base_style));
+                    break;
+                }
             }
             Some((idx, InlineMarker::Bold)) => {
                 if idx > 0 {
@@ -690,6 +735,24 @@ fn parse_inline_chunks(text: &str, base_style: Style, theme: &Theme) -> Vec<Styl
                     break;
                 }
             }
+            Some((idx, InlineMarker::Strike)) => {
+                if idx > 0 {
+                    chunks.push(StyledChunk::new(&remaining[..idx], base_style));
+                }
+                let after = &remaining[idx + 2..];
+                if let Some(end) = after.find("~~") {
+                    chunks.push(StyledChunk::new(
+                        &after[..end],
+                        base_style
+                            .fg(theme.fg_dim)
+                            .add_modifier(Modifier::CROSSED_OUT),
+                    ));
+                    remaining = &after[end + 2..];
+                } else {
+                    chunks.push(StyledChunk::new(&remaining[idx..], base_style));
+                    break;
+                }
+            }
             Some((idx, InlineMarker::Link)) => {
                 if idx > 0 {
                     chunks.push(StyledChunk::new(&remaining[..idx], base_style));
@@ -726,19 +789,26 @@ fn parse_inline_chunks(text: &str, base_style: Style, theme: &Theme) -> Vec<Styl
 }
 
 enum InlineMarker {
+    BoldItalic,
     Bold,
     Code,
     Italic,
+    Strike,
     Link,
 }
 
 fn pick_inline_marker(
+    bold_italic_pos: Option<usize>,
     bold_pos: Option<usize>,
     code_pos: Option<usize>,
     italic_pos: Option<usize>,
+    strike_pos: Option<usize>,
     link_pos: Option<usize>,
 ) -> Option<(usize, InlineMarker)> {
     let mut candidates = Vec::new();
+    if let Some(idx) = bold_italic_pos {
+        candidates.push((idx, InlineMarker::BoldItalic));
+    }
     if let Some(idx) = bold_pos {
         candidates.push((idx, InlineMarker::Bold));
     }
@@ -748,6 +818,9 @@ fn pick_inline_marker(
     if let Some(idx) = italic_pos {
         candidates.push((idx, InlineMarker::Italic));
     }
+    if let Some(idx) = strike_pos {
+        candidates.push((idx, InlineMarker::Strike));
+    }
     if let Some(idx) = link_pos {
         candidates.push((idx, InlineMarker::Link));
     }
@@ -756,6 +829,20 @@ fn pick_inline_marker(
 
 fn parse_unordered_bullet(text: &str) -> Option<&str> {
     text.strip_prefix("- ").or_else(|| text.strip_prefix("* "))
+}
+
+fn parse_task_bullet(text: &str) -> Option<(bool, &str)> {
+    for marker in ["- [ ] ", "* [ ] "] {
+        if let Some(rest) = text.strip_prefix(marker) {
+            return Some((false, rest));
+        }
+    }
+    for marker in ["- [x] ", "- [X] ", "* [x] ", "* [X] "] {
+        if let Some(rest) = text.strip_prefix(marker) {
+            return Some((true, rest));
+        }
+    }
+    None
 }
 
 fn parse_ordered_bullet(text: &str) -> Option<(String, &str)> {
@@ -953,4 +1040,117 @@ fn make_table_border(widths: &[usize], left: char, join: char, right: char) -> S
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::style::Color;
+
+    fn theme() -> Theme {
+        Theme::default()
+    }
+
+    fn plain_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>()
+    }
+
+    #[test]
+    fn task_list_renders_checkbox_markers() {
+        let theme = theme();
+        let lines = render_markdown_prefixed(
+            "- [x] terminado\n- [ ] pendiente",
+            80,
+            "",
+            Style::default(),
+            Style::default().fg(Color::White),
+            &theme,
+        );
+
+        assert_eq!(plain_text(&lines[0]), "✓ terminado");
+        assert_eq!(plain_text(&lines[1]), "○ pendiente");
+    }
+
+    #[test]
+    fn strikethrough_is_rendered_with_crossed_out_modifier() {
+        let theme = theme();
+        let lines = render_markdown_prefixed(
+            "texto ~~tachado~~ final",
+            80,
+            "",
+            Style::default(),
+            Style::default().fg(Color::White),
+            &theme,
+        );
+
+        let crossed_out_span = lines[0]
+            .spans
+            .iter()
+            .find(|span| span.content.as_ref() == "tachado")
+            .expect("missing crossed-out span");
+        assert!(crossed_out_span
+            .style
+            .add_modifier
+            .contains(Modifier::CROSSED_OUT));
+    }
+
+    #[test]
+    fn bold_italic_is_rendered_with_both_modifiers() {
+        let theme = theme();
+        let lines = render_markdown_prefixed(
+            "texto ***mixto*** final",
+            80,
+            "",
+            Style::default(),
+            Style::default().fg(Color::White),
+            &theme,
+        );
+
+        let mixed_span = lines[0]
+            .spans
+            .iter()
+            .find(|span| span.content.as_ref() == "mixto")
+            .expect("missing bold+italic span");
+        assert!(mixed_span.style.add_modifier.contains(Modifier::BOLD));
+        assert!(mixed_span.style.add_modifier.contains(Modifier::ITALIC));
+    }
+
+    #[test]
+    fn markdown_links_render_label_and_url() {
+        let theme = theme();
+        let lines = render_markdown_prefixed(
+            "ver [README](https://example.com/readme)",
+            120,
+            "",
+            Style::default(),
+            Style::default().fg(Color::White),
+            &theme,
+        );
+
+        assert_eq!(
+            plain_text(&lines[0]),
+            "ver README (https://example.com/readme)"
+        );
+    }
+
+    #[test]
+    fn markdown_tables_render_box_drawing_preview() {
+        let theme = theme();
+        let lines = render_markdown_prefixed(
+            "| col | valor |\n| --- | --- |\n| a | 1 |",
+            120,
+            "",
+            Style::default(),
+            Style::default().fg(Color::White),
+            &theme,
+        );
+
+        assert!(plain_text(&lines[0]).starts_with('┌'));
+        assert!(plain_text(&lines[1]).contains("col"));
+        assert!(plain_text(&lines[3]).contains("a"));
+        assert!(plain_text(&lines[4]).starts_with('└'));
+    }
 }

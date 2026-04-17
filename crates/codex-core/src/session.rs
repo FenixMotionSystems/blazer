@@ -51,6 +51,21 @@ pub enum SessionEntry {
         preview: Option<String>,
         ts: String,
     },
+    Artifact {
+        artifact_id: String,
+        original_name: String,
+        stored_path: String,
+        mime_type: String,
+        kind: String,
+        size_bytes: u64,
+        #[serde(default)]
+        preview: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        publication_mode: Option<String>,
+        ts: String,
+    },
     SessionMeta {
         #[serde(default)]
         title: Option<String>,
@@ -184,15 +199,24 @@ impl SessionStore {
 
         // Keep index in sync with title/preview changes.
         if title.is_some() || preview.is_some() {
-            if let Some(dir) = self.path.parent() {
-                let _ = update_session_index_in_dir(
-                    dir,
-                    self.path.file_stem().and_then(|s| s.to_str()).unwrap_or(""),
-                    None,
-                    title.as_deref(),
-                    preview.as_deref(),
-                );
-            }
+            let session_id = self
+                .path
+                .parent()
+                .and_then(|dir| dir.file_name())
+                .and_then(|value| value.to_str())
+                .unwrap_or("");
+            let base_dir = self
+                .path
+                .parent()
+                .and_then(|dir| dir.parent())
+                .unwrap_or_else(|| Path::new("."));
+            let _ = update_session_index_in_dir(
+                base_dir,
+                session_id,
+                None,
+                title.as_deref(),
+                preview.as_deref(),
+            );
         }
 
         self.append(&SessionEntry::SessionMeta {
@@ -755,6 +779,7 @@ fn protocol_session_from_entries(
                 }
             }
             SessionEntry::Attachment { .. } => {}
+            SessionEntry::Artifact { .. } => {}
             SessionEntry::Compaction { .. } => {}
         }
     }

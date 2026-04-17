@@ -22,6 +22,10 @@ let _pendingInitialSessionLoad = false;
 // Tracks whether the current stream is inside a <think>…</think> block.
 // Reset on every new user message so it never leaks between turns.
 let _inThinking = false;
+// When the agent emits a tool request, the next streamed thinking/content should
+// start a fresh assistant message so reasoning after tools doesn't collapse into
+// the previous pre-tool block.
+let _needsAssistantRollover = false;
 
 function defaultSessionTitle(): string {
   return app.locale === 'en' ? 'New conversation' : 'Nueva conversación';
@@ -376,6 +380,7 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
   }
 
   _inThinking = false; // reset thinking state for new turn
+  _needsAssistantRollover = false;
   addUserMessage(content, attachments);
   updateActiveChatSession();
   _socket.send(JSON.stringify({
@@ -411,6 +416,15 @@ function addAssistantMessage(): ChatMessage {
     timestamp: now(),
   };
   app.messages.push(message);
+  return message;
+}
+
+function ensureAssistantStreamMessage(): ChatMessage {
+  let message = app.messages.at(-1);
+  if (!message || message.role !== 'assistant' || message.done || _needsAssistantRollover) {
+    message = addAssistantMessage();
+    _needsAssistantRollover = false;
+  }
   return message;
 }
 
@@ -541,31 +555,35 @@ function handleMessage(msg: Record<string, unknown>): void {
     }
 
     case 'thinking': {
-      const last = app.messages.at(-1);
-      if (last?.role === 'assistant') {
-        last.isThinking = true;
-        last.thinkingContent = (last.thinkingContent ?? '') + (msg.content as string);
-      }
+      const last = ensureAssistantStreamMessage();
+      last.isThinking = true;
+      last.thinkingContent = (last.thinkingContent ?? '') + (msg.content as string);
       break;
     }
 
     case 'tool_request': {
-      const last = app.messages.at(-1);
-      if (last?.role === 'assistant') {
-        (last.toolCalls ??= []).push({
-          id:                msg.id as string,
-          name:              msg.name as string,
-          args:              JSON.stringify(msg.args),
-          status:            'running',
-          requires_approval: (msg.requires_approval as boolean) ?? false,
-        });
+      let last = app.messages.at(-1);
+      if (!last || last.role !== 'assistant') {
+        last = addAssistantMessage();
       }
+      (last.toolCalls ??= []).push({
+        id:                msg.id as string,
+        name:              msg.name as string,
+        args:              JSON.stringify(msg.args),
+        status:            'running',
+        requires_approval: (msg.requires_approval as boolean) ?? false,
+      });
+      last.done = true;
+      _inThinking = false;
+      _needsAssistantRollover = true;
       break;
     }
 
     case 'tool_result': {
-      const last = app.messages.at(-1);
-      const tc = last?.toolCalls?.find(t => t.id === (msg.id as string));
+      const tc = [...app.messages]
+        .reverse()
+        .find((entry) => entry.role === 'assistant')
+        ?.toolCalls?.find(t => t.id === (msg.id as string));
       if (tc) {
         tc.status = msg.error ? 'error' : 'done';
         if (msg.output) tc.output = msg.output as string;
@@ -717,15 +735,7 @@ function handleMessage(msg: Record<string, unknown>): void {
 
 function routeChunk(raw: string): void {
   // Ensure there's an open assistant message to write into
-  let msg = app.messages.at(-1);
-  if (!msg || msg.role !== 'assistant' || msg.done) {
-    const newMsg: ChatMessage = {
-      id: crypto.randomUUID(), role: 'assistant',
-      content: '', timestamp: now(),
-    };
-    app.messages.push(newMsg);
-    msg = app.messages.at(-1)!;
-  }
+  let msg = ensureAssistantStreamMessage();
 
   let rest = raw;
   while (rest.length > 0) {

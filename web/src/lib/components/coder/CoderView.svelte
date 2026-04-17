@@ -13,8 +13,9 @@
 
   const coderHint = $derived.by(() => {
     if (isServerConnectionMode(conn.config)) {
-      return conn.backend?.activeProviderLabel
-        ? `Server routing via ${conn.backend.activeProviderLabel}`
+      const providerKind = conn.backend?.activeProviderKind?.trim();
+      return providerKind
+        ? `Server routing via ${providerKind}`
         : 'Server-managed autonomous coding';
     }
     return 'Direct provider mode';

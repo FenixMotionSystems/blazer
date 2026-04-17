@@ -21,6 +21,11 @@ web_dir = "web/build"
 
 [backend]
 active_provider = "${CODEX_ACTIVE_PROVIDER:-openrouter}"
+# Optional route overrides:
+# - FIM falls back to active_provider when unset.
+# - vision falls back to fim_provider, then active_provider.
+# fim_provider = "${CODEX_FIM_PROVIDER:-openrouter}"
+# vision_provider = "${CODEX_VISION_PROVIDER:-openrouter}"
 allow_outbound_api = true
 
 [providers.openrouter]
@@ -49,18 +54,24 @@ provider = "openai_compat"
 source = "cloud"
 base_url = "${MINIMAX_BASE_URL:-https://api.minimax.io/v1}"
 api_key_env = "MINIMAX_API_KEY"
-model_name = "${MINIMAX_MODEL:-MiniMax-M1}"
+model_name = "${MINIMAX_MODEL:-MiniMax-M2.7}"
 models = [
-  "MiniMax-M1",
+  "MiniMax-M2.7",
+  "MiniMax-M2.7-highspeed",
+  "MiniMax-M2.5",
+  "MiniMax-M2.5-highspeed",
+  "MiniMax-M2.1",
+  "MiniMax-M2.1-highspeed",
+  "MiniMax-M2",
 ]
-context_size = 32768
+context_size = 200000
 temperature = 0.2
 max_tokens = 8192
 top_p = 0.95
 stop_sequences = []
 
 [providers.p100-local]
-label = "P100 local"
+label = "llama.cpp LAN"
 provider = "llamacpp"
 source = "lan"
 base_url = "${P100_BASE_URL:-http://192.168.1.50:8081}"

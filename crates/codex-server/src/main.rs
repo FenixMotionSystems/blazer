@@ -38,12 +38,16 @@ mod host_capabilities;
 mod mcp_config;
 mod sessions;
 
-use backend::{BackendManager, RefreshModelsRequest, SelectBackendRequest, UpdateBackendRequest};
+use backend::{
+    BackendManager, RefreshModelsRequest, SelectBackendRequest, UpdateBackendRequest,
+    UpdateBackendRoutesRequest,
+};
 use codex_mcp::McpDetectionHook;
 use config::Config;
 use files::{
-    attachment_context_note, ensure_session_workspace, list_session_files, load_session_file,
-    repo_worktree_dir, save_base64_uploads, save_uploads, workspace_sessions_dir,
+    attachment_context_note, ensure_session_workspace, list_session_artifacts, list_session_files,
+    load_session_artifact, load_session_file, publish_artifact, repo_worktree_dir,
+    save_base64_uploads, save_uploads, workspace_sessions_dir,
 };
 use host_capabilities::{build_host_capabilities_manifest, build_host_capabilities_prompt_hint};
 use sessions::{
@@ -243,6 +247,16 @@ struct ToolCatalogItemView {
     read_only: bool,
     destructive: bool,
     network: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PublishArtifactRequest {
+    source_path: String,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    move_source: Option<bool>,
 }
 
 fn normalize_inline_text(value: &str) -> String {
@@ -689,6 +703,7 @@ async fn main() -> Result<()> {
         .route("/api/backend", get(backend_handler))
         .route("/api/backend/select", post(select_backend_handler))
         .route("/api/backend/update", post(update_backend_handler))
+        .route("/api/backend/routes", post(update_backend_routes_handler))
         .route("/api/backend/refresh-models", post(refresh_models_handler))
         .route("/api/backend/complete", post(backend_complete_handler))
         .route("/api/tools", get(tools_handler))
@@ -715,6 +730,15 @@ async fn main() -> Result<()> {
         .route(
             "/api/files/download/:session_id/:file_id",
             get(download_file_handler),
+        )
+        .route("/api/artifacts/:session_id", get(list_artifacts_handler))
+        .route(
+            "/api/artifacts/publish/:session_id",
+            post(publish_artifact_handler),
+        )
+        .route(
+            "/api/artifacts/download/:session_id/:artifact_id",
+            get(download_artifact_handler),
         )
         .route("/api/fim", post(fim_handler))
         // GitHub
@@ -782,8 +806,8 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
 // =============================================================================
 
 async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let active = match state.backend.active_provider_handle().await {
-        Ok(active) => active,
+    let routes = match state.backend.route_handles().await {
+        Ok(routes) => routes,
         Err(e) => {
             return axum::Json(serde_json::json!({
                 "chat": false,
@@ -798,43 +822,66 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
             }));
         }
     };
+    let active = routes.agent;
+    let fim = routes.fim;
+    let vision = routes.vision;
 
     let agent_model = active
         .config
         .model_name
         .clone()
         .unwrap_or_else(|| active.config.provider.clone());
+    let fim_model = fim
+        .config
+        .model_name
+        .clone()
+        .unwrap_or_else(|| fim.config.provider.clone());
+    let vision_model = vision
+        .config
+        .model_name
+        .clone()
+        .unwrap_or_else(|| vision.config.provider.clone());
 
     axum::Json(serde_json::json!({
         "chat":        true,
         "coder":       true,
         "fim":         true,
-        "vision":      active.config.vision_supported,
+        "vision":      vision.config.vision_supported,
         "webSearch":   state.backend.allow_outbound_api(),
         "oracleCall":  state.backend.allow_outbound_api(),
         "agentModel":  agent_model,
-        "fimModel":    active.config.model_name,
+        "fimModel":    fim_model,
+        "visionModel": vision_model,
         "providerId":  active.id,
         "providerLabel": active.config.display_name(&active.id),
+        "fimProviderId": fim.id,
+        "fimProviderLabel": fim.config.display_name(&fim.id),
+        "visionProviderId": vision.id,
+        "visionProviderLabel": vision.config.display_name(&vision.id),
         "assistantName": state.config.agent.assistant_name,
         "defaultSurface": state.config.agent.default_surface.as_str(),
         "defaultWorkload": state.config.agent.default_workload.as_str(),
         "hostToolDiscovery": true,
-        "serverToolFamilies": ["workspace", "attachments", "artifacts", "memory", "policy"],
+        "serverToolFamilies": ["workspace", "attachments", "artifacts", "execution", "memory", "policy"],
         "attachments": {
-            "image": active.config.vision_supported,
+            "image": vision.config.vision_supported,
             "audio": false,
             "video": false,
             "document": true,
             "code": true,
+        },
+        "artifacts": {
+            "list": true,
+            "publish": true,
+            "download": true,
         },
         "version":     env!("CARGO_PKG_VERSION"),
     }))
 }
 
 async fn available_server_tools(state: &AppState) -> Vec<ToolType> {
-    let active = state.backend.active_provider_handle().await.ok();
-    let vision_supported = active
+    let vision = state.backend.vision_provider_handle().await.ok();
+    let vision_supported = vision
         .as_ref()
         .map(|provider| provider.config.vision_supported)
         .unwrap_or(false);
@@ -844,16 +891,36 @@ async fn available_server_tools(state: &AppState) -> Vec<ToolType> {
         .map(|manager| !manager.server_names().is_empty())
         .unwrap_or(false);
 
-    ToolType::all()
-        .iter()
-        .filter(|tool| match *tool {
-            ToolType::ImageAnalysis => vision_supported,
-            ToolType::WebFetch | ToolType::WebSearch => allow_outbound_api,
-            ToolType::McpCall => has_mcp,
-            _ => true,
-        })
-        .cloned()
-        .collect()
+    [
+        ToolType::ReadFile,
+        ToolType::WriteFile,
+        ToolType::EditFile,
+        ToolType::ListDir,
+        ToolType::MoveFile,
+        ToolType::CopyFile,
+        ToolType::Grep,
+        ToolType::Glob,
+        ToolType::Bash,
+        ToolType::Git,
+        ToolType::WorkspaceExec,
+        ToolType::ArtifactList,
+        ToolType::ArtifactPublish,
+        ToolType::WebFetch,
+        ToolType::WebSearch,
+        ToolType::ImageAnalysis,
+        ToolType::HostCapabilities,
+        ToolType::ToolSearch,
+        ToolType::McpCall,
+    ]
+    .iter()
+    .filter(|tool| match *tool {
+        ToolType::ImageAnalysis => vision_supported,
+        ToolType::WebFetch | ToolType::WebSearch => allow_outbound_api,
+        ToolType::McpCall => has_mcp,
+        _ => true,
+    })
+    .cloned()
+    .collect()
 }
 
 async fn tools_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -934,6 +1001,16 @@ async fn update_backend_handler(
     Json(request): Json<UpdateBackendRequest>,
 ) -> impl IntoResponse {
     match state.backend.update_backend(request).await {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+async fn update_backend_routes_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<UpdateBackendRoutesRequest>,
+) -> impl IntoResponse {
+    match state.backend.update_routes(request).await {
         Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
         Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
     }
@@ -1678,8 +1755,8 @@ async fn fim_handler(
         );
     }
 
-    let active = match state.backend.active_provider_handle().await {
-        Ok(active) => active,
+    let fim_backend = match state.backend.fim_provider_handle().await {
+        Ok(fim_backend) => fim_backend,
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1688,7 +1765,7 @@ async fn fim_handler(
         }
     };
 
-    let mut cfg = active.config.clone();
+    let mut cfg = fim_backend.config.clone();
     if let Some(model) = request
         .model
         .as_deref()
@@ -1762,7 +1839,7 @@ async fn fim_handler(
         StatusCode::OK,
         axum::Json(serde_json::json!(FimResponse {
             completion,
-            provider_id: active.id,
+            provider_id: fim_backend.id,
             model: cfg
                 .model_name
                 .clone()
@@ -1838,6 +1915,104 @@ async fn download_file_handler(
 ) -> impl IntoResponse {
     let worktrees_dir = PathBuf::from(&state.config.storage.worktrees_dir);
     match load_session_file(&worktrees_dir, session_id.trim(), file_id.trim()).await {
+        Ok(record) => match tokio::fs::read(&record.absolute_path).await {
+            Ok(bytes) => {
+                let headers = [
+                    ("content-type", record.mime_type.as_str()),
+                    (
+                        "content-disposition",
+                        &format!("attachment; filename=\"{}\"", record.original_name),
+                    ),
+                ];
+                (StatusCode::OK, headers, bytes).into_response()
+            }
+            Err(error) => (
+                StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({ "error": error.to_string() })),
+            )
+                .into_response(),
+        },
+        Err(error) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_artifacts_handler(
+    axum::extract::Path(session_id): axum::extract::Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let worktrees_dir = PathBuf::from(&state.config.storage.worktrees_dir);
+    match list_session_artifacts(&worktrees_dir, session_id.trim()).await {
+        Ok(artifacts) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({ "artifacts": artifacts })),
+        ),
+        Err(error) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        ),
+    }
+}
+
+async fn publish_artifact_handler(
+    axum::extract::Path(session_id): axum::extract::Path<String>,
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<PublishArtifactRequest>,
+) -> impl IntoResponse {
+    let session_id = session_id.trim().to_string();
+    if session_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "session_id cannot be empty" })),
+        );
+    }
+
+    let worktrees_dir = PathBuf::from(&state.config.storage.worktrees_dir);
+    match publish_artifact(
+        &worktrees_dir,
+        &session_id,
+        &request.source_path,
+        request.label.as_deref(),
+        request.move_source.unwrap_or(false),
+    )
+    .await
+    {
+        Ok(record) => {
+            if let Ok(mut store) =
+                SessionStore::new_in_dir(sessions_dir(&state.config), &session_id)
+            {
+                let _ = ensure_session_workspace(&worktrees_dir, &session_id).await;
+                let _ = store.append(&codex_core::SessionEntry::Artifact {
+                    artifact_id: record.id.clone(),
+                    original_name: record.original_name.clone(),
+                    stored_path: record.absolute_path.clone(),
+                    mime_type: record.mime_type.clone(),
+                    kind: record.kind.clone(),
+                    size_bytes: record.size_bytes,
+                    preview: record.text_preview.clone(),
+                    label: record.label.clone(),
+                    publication_mode: Some(record.publication_mode.clone()),
+                    ts: chrono::Utc::now().to_rfc3339(),
+                });
+            }
+            (StatusCode::OK, axum::Json(serde_json::json!(record)))
+        }
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        ),
+    }
+}
+
+async fn download_artifact_handler(
+    axum::extract::Path((session_id, artifact_id)): axum::extract::Path<(String, String)>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let worktrees_dir = PathBuf::from(&state.config.storage.worktrees_dir);
+    match load_session_artifact(&worktrees_dir, session_id.trim(), artifact_id.trim()).await {
         Ok(record) => match tokio::fs::read(&record.absolute_path).await {
             Ok(bytes) => {
                 let headers = [
@@ -2231,7 +2406,8 @@ async fn handle_client_message(
             let resolved_workload = workload.unwrap_or(state.config.agent.default_workload);
 
             let (agent_tx, mut agent_rx) = mpsc::channel::<AgentMessage>(64);
-            let active_backend = state.backend.active_provider_handle().await?;
+            let backend_routes = state.backend.route_handles().await?;
+            let active_backend = backend_routes.agent.clone();
             let provider = Arc::clone(&active_backend.client);
             let session_store_dir = sessions_dir_for_surface(&state.config, Some(resolved_surface));
             let worktrees_root = PathBuf::from(&state.config.storage.worktrees_dir);
@@ -2302,7 +2478,7 @@ async fn handle_client_message(
 
             let host_capabilities_manifest = build_host_capabilities_manifest(
                 &state.config,
-                &active_backend,
+                &backend_routes,
                 resolved_surface,
                 resolved_workload,
                 Some(&session_id),
@@ -2331,6 +2507,18 @@ async fn handle_client_message(
                 .system_prompt(system_prompt)
                 .session_id(session_id.clone())
                 .injection_receiver(injection_rx);
+            if backend_routes.vision.config.vision_supported {
+                builder = builder.image_analysis_runtime(
+                    codex_core::tools::image::ImageAnalysisRuntime {
+                        provider: Arc::clone(&backend_routes.vision.client),
+                        provider_label: backend_routes
+                            .vision
+                            .config
+                            .display_name(&backend_routes.vision.id),
+                        model_name: backend_routes.vision.config.model_name.clone(),
+                    },
+                );
+            }
             if let Some(workspace_dir) = workspace_dir {
                 builder = builder.workspace_dir(workspace_dir).with_hook(Arc::new(
                     WorkspaceChangeHook::new(session_store_dir.clone(), session_id.clone()),
@@ -2380,6 +2568,9 @@ async fn handle_client_message(
                     AgentMessage::ResponseComplete {
                         tokens_used,
                         duration_ms,
+                        estimated_context_tokens,
+                        max_context_tokens,
+                        compaction_trigger_tokens,
                     } => {
                         let tps = if duration_ms > 0 {
                             tokens_used as f32 / (duration_ms as f32 / 1000.0)
@@ -2390,6 +2581,9 @@ async fn handle_client_message(
                             tokens_used,
                             duration_ms,
                             tokens_per_sec: tps,
+                            estimated_context_tokens,
+                            max_context_tokens,
+                            compaction_trigger_tokens,
                         })
                     }
                     AgentMessage::ToolRequest {

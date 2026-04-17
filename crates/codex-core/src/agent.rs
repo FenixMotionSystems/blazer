@@ -16,8 +16,8 @@ use crate::protocol::{AgentMessage, HostMessage, ToolResult};
 use crate::session::{now_ts, session_plans_dir, session_todos_path, SessionEntry, SessionStore};
 use crate::todo::{TodoItem, TodoList, TodoPriority, TodoStatus};
 use crate::tools::{
-    build_tool_definitions, is_read_only, parse_tool_calls, tool_type_from_name, ToolExecution,
-    ToolExecutor, ToolType,
+    build_tool_definitions, is_read_only, parse_tool_calls, prompt_tools_from_host_manifest,
+    tool_type_from_name, ToolExecution, ToolExecutor, ToolType,
 };
 use crate::{builtin_agent_definition, AgentDefinition, PermissionMode};
 use async_trait::async_trait;
@@ -46,6 +46,7 @@ pub struct Agent {
     history: Vec<ChatMessage>,
     system_prompt: String, // per-app, set at construction
     tool_runtime_hint: Option<String>,
+    prompt_tools: Vec<ToolType>,
     workspace_dir: Option<PathBuf>,
     session: SessionStore,
     permission_mode: PermissionMode,
@@ -460,7 +461,7 @@ impl Agent {
             // 2. Build ChatInput
             let mut system = format!(
                 "{}\n\n{}",
-                build_tool_definitions(self.tool_runtime_hint.as_deref()),
+                build_tool_definitions(self.tool_runtime_hint.as_deref(), &self.prompt_tools),
                 self.system_prompt
             );
             if !dynamic_reminders.is_empty() {
@@ -490,7 +491,9 @@ impl Agent {
                     StreamEvent::Token { content } => {
                         full_response.push_str(&content);
                         for msg in parser.feed(&content) {
-                            let _ = self.event_tx.send(msg).await;
+                            if self.event_tx.send(msg).await.is_err() {
+                                return Ok(());
+                            }
                         }
                     }
                     StreamEvent::Done {
@@ -500,7 +503,9 @@ impl Agent {
                     } => {
                         // Flush any buffered content (e.g. partial tag at end of stream)
                         for msg in parser.flush() {
-                            let _ = self.event_tx.send(msg).await;
+                            if self.event_tx.send(msg).await.is_err() {
+                                return Ok(());
+                            }
                         }
                         self.current_tokens += tokens_predicted;
                         total_tokens += tokens_predicted;
@@ -517,7 +522,9 @@ impl Agent {
                                 message: message.clone(),
                             })
                             .await;
-                        self.set_state(AgentState::Error { message }).await?;
+                        if let Err(e) = self.set_state(AgentState::Error { message }).await {
+                            tracing::warn!("Failed to set error state: {}", e);
+                        }
                         return Ok(());
                     }
                 }
@@ -554,6 +561,9 @@ impl Agent {
                     .send(AgentMessage::ResponseComplete {
                         tokens_used: total_tokens,
                         duration_ms: total_duration_ms,
+                        estimated_context_tokens: self.current_tokens,
+                        max_context_tokens: self.compaction_config.max_context_tokens,
+                        compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
                     })
                     .await;
                 self.set_state(AgentState::Idle).await?;
@@ -701,7 +711,7 @@ impl Agent {
                 } else {
                     match self
                         .tool_executor
-                        .execute(tool_type, call.arguments.clone())
+                        .execute(tool_type.clone(), call.arguments.clone())
                         .await
                     {
                         Ok(r) => r.output,
@@ -735,6 +745,66 @@ impl Agent {
                     result: result_str.clone(),
                     ts,
                 });
+                if tool_type == ToolType::ArtifactPublish {
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&result_str) {
+                        let artifact_id =
+                            value.get("id").and_then(|v| v.as_str()).map(str::to_string);
+                        let original_name = value
+                            .get("originalName")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        let stored_path = value
+                            .get("absolutePath")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        let mime_type = value
+                            .get("mimeType")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        let kind = value
+                            .get("kind")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        let size_bytes = value.get("sizeBytes").and_then(|v| v.as_u64());
+                        if let (
+                            Some(artifact_id),
+                            Some(original_name),
+                            Some(stored_path),
+                            Some(mime_type),
+                            Some(kind),
+                            Some(size_bytes),
+                        ) = (
+                            artifact_id,
+                            original_name,
+                            stored_path,
+                            mime_type,
+                            kind,
+                            size_bytes,
+                        ) {
+                            let _ = self.session.append(&SessionEntry::Artifact {
+                                artifact_id,
+                                original_name,
+                                stored_path,
+                                mime_type,
+                                kind,
+                                size_bytes,
+                                preview: value
+                                    .get("textPreview")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string),
+                                label: value
+                                    .get("label")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string),
+                                publication_mode: value
+                                    .get("publicationMode")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string),
+                                ts: now_ts(),
+                            });
+                        }
+                    }
+                }
 
                 tool_results_block.push_str(&format!("[Tool: {}]\n{}\n\n", call.name, result_str));
             }
@@ -1198,6 +1268,7 @@ pub struct AgentBuilder {
     tool_runtime_hint: Option<String>,
     workspace_dir: Option<PathBuf>,
     host_capabilities_manifest: Option<String>,
+    image_analysis_runtime: Option<crate::tools::image::ImageAnalysisRuntime>,
     session_id: Option<String>,
     session_store_dir: Option<PathBuf>,
     compaction_config: CompactionConfig,
@@ -1217,6 +1288,7 @@ impl AgentBuilder {
             tool_runtime_hint: None,
             workspace_dir: None,
             host_capabilities_manifest: None,
+            image_analysis_runtime: None,
             session_id: None,
             session_store_dir: None,
             compaction_config: CompactionConfig::default(),
@@ -1259,6 +1331,14 @@ impl AgentBuilder {
 
     pub fn host_capabilities_manifest(mut self, manifest: String) -> Self {
         self.host_capabilities_manifest = Some(manifest);
+        self
+    }
+
+    pub fn image_analysis_runtime(
+        mut self,
+        runtime: crate::tools::image::ImageAnalysisRuntime,
+    ) -> Self {
+        self.image_analysis_runtime = Some(runtime);
         self
     }
 
@@ -1324,6 +1404,7 @@ impl AgentBuilder {
             tool_runtime_hint,
             workspace_dir,
             host_capabilities_manifest,
+            image_analysis_runtime,
             session_id,
             session_store_dir,
             compaction_config,
@@ -1364,6 +1445,7 @@ impl AgentBuilder {
                 )),
                 SessionEntry::ToolCall { .. }
                 | SessionEntry::Attachment { .. }
+                | SessionEntry::Artifact { .. }
                 | SessionEntry::SessionStart { .. }
                 | SessionEntry::SessionMeta { .. } => None,
             })
@@ -1385,6 +1467,7 @@ impl AgentBuilder {
             }
             _ => system_prompt,
         };
+        let prompt_tools = prompt_tools_from_host_manifest(host_capabilities_manifest.as_deref());
 
         Ok(Agent {
             config,
@@ -1394,12 +1477,14 @@ impl AgentBuilder {
             tool_executor: ToolExecutor::new_with_host_capabilities(
                 tool_timeout,
                 host_capabilities_manifest,
+                image_analysis_runtime,
             ),
             mcp_executor,
             event_tx,
             history,
             system_prompt,
             tool_runtime_hint,
+            prompt_tools,
             workspace_dir,
             session,
             permission_mode,

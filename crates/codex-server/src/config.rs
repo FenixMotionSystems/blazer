@@ -305,6 +305,12 @@ pub struct BackendConfig {
     /// Provider key from `[providers.<id>]`.
     #[serde(default)]
     pub active_provider: Option<String>,
+    /// Optional dedicated provider key for FIM.
+    #[serde(default)]
+    pub fim_provider: Option<String>,
+    /// Optional dedicated provider key for vision/image analysis.
+    #[serde(default)]
+    pub vision_provider: Option<String>,
     /// Credential namespace used in `~/.blazer/auth.json`.
     #[serde(default)]
     pub auth_namespace: Option<String>,
@@ -317,6 +323,8 @@ impl Default for BackendConfig {
     fn default() -> Self {
         Self {
             active_provider: None,
+            fim_provider: None,
+            vision_provider: None,
             auth_namespace: Some("server".into()),
             allow_outbound_api: false,
         }
@@ -471,12 +479,7 @@ impl Config {
 
     pub fn active_provider_id(&self) -> String {
         let providers = self.normalized_provider_configs();
-        if let Some(id) = self
-            .backend
-            .active_provider
-            .clone()
-            .filter(|value| providers.contains_key(value))
-        {
+        if let Some(id) = self.resolve_provider_id(self.backend.active_provider.as_deref()) {
             return id;
         }
 
@@ -491,8 +494,25 @@ impl Config {
             .unwrap_or_else(|| "default".into())
     }
 
+    pub fn fim_provider_id(&self) -> Option<String> {
+        self.resolve_provider_id(self.backend.fim_provider.as_deref())
+    }
+
+    pub fn vision_provider_id(&self) -> Option<String> {
+        self.resolve_provider_id(self.backend.vision_provider.as_deref())
+    }
+
     pub fn auth_namespaces(&self) -> Vec<String> {
         auth_lookup_namespaces(self.backend.auth_namespace.as_deref().or(Some("server")))
+    }
+
+    fn resolve_provider_id(&self, candidate: Option<&str>) -> Option<String> {
+        let providers = self.normalized_provider_configs();
+        candidate
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .filter(|value| providers.contains_key(*value))
+            .map(str::to_string)
     }
 
     fn resolve_env_placeholders(&mut self) {
@@ -509,6 +529,18 @@ impl Config {
         self.backend.active_provider = self
             .backend
             .active_provider
+            .take()
+            .map(|value| expand_env_placeholders(&value))
+            .filter(|value| !value.trim().is_empty());
+        self.backend.fim_provider = self
+            .backend
+            .fim_provider
+            .take()
+            .map(|value| expand_env_placeholders(&value))
+            .filter(|value| !value.trim().is_empty());
+        self.backend.vision_provider = self
+            .backend
+            .vision_provider
             .take()
             .map(|value| expand_env_placeholders(&value))
             .filter(|value| !value.trim().is_empty());

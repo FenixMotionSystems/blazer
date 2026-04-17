@@ -1,0 +1,503 @@
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::fs;
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+struct WorkspaceManifest {
+    workspace_root: PathBuf,
+    artifacts_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArtifactRecord {
+    id: String,
+    original_name: String,
+    stored_name: String,
+    relative_path: String,
+    absolute_path: String,
+    mime_type: String,
+    kind: String,
+    size_bytes: u64,
+    created_at: String,
+    text_preview: Option<String>,
+    parse_status: String,
+    label: Option<String>,
+    source_path: Option<String>,
+    publication_mode: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ArtifactListResponse {
+    count: usize,
+    artifacts_dir: String,
+    artifacts: Vec<ArtifactRecord>,
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn path_is_within(path: &Path, root: &Path) -> bool {
+    let normalized_path = normalize_path(path);
+    let normalized_root = normalize_path(root);
+    normalized_path.starts_with(&normalized_root)
+}
+
+fn parse_workspace_manifest(manifest: Option<&str>) -> Result<WorkspaceManifest> {
+    let manifest = manifest
+        .ok_or_else(|| anyhow::anyhow!("artifact tools require a host capabilities manifest"))?;
+    let value: Value =
+        serde_json::from_str(manifest).context("parsing host capabilities manifest")?;
+    let workspace = value
+        .get("workspace")
+        .ok_or_else(|| anyhow::anyhow!("host capabilities manifest is missing 'workspace'"))?;
+
+    let workspace_root = workspace
+        .get("root")
+        .and_then(|value| value.as_str())
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("artifact tools require a session-bound workspace root"))?;
+    let artifacts_dir = workspace
+        .get("artifactsDir")
+        .and_then(|value| value.as_str())
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("workspace manifest is missing artifactsDir"))?;
+
+    Ok(WorkspaceManifest {
+        workspace_root,
+        artifacts_dir,
+    })
+}
+
+pub async fn list(args: &Value, manifest: Option<&str>) -> Result<String> {
+    let manifest = parse_workspace_manifest(manifest)?;
+    fs::create_dir_all(&manifest.artifacts_dir).await?;
+
+    let path_prefix = args
+        .get("path_prefix")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let kind_filter = args
+        .get("kind")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_ascii_lowercase());
+    let limit = args
+        .get("limit")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(50)
+        .clamp(1, 200) as usize;
+
+    let target_dir = match path_prefix {
+        Some(prefix) => {
+            let candidate = if prefix.is_absolute() {
+                prefix
+            } else {
+                manifest.artifacts_dir.join(prefix)
+            };
+            let normalized = normalize_path(&candidate);
+            if !path_is_within(&normalized, &manifest.artifacts_dir) {
+                return Err(anyhow::anyhow!(
+                    "artifact_list path_prefix must stay within the artifacts directory"
+                ));
+            }
+            normalized
+        }
+        None => manifest.artifacts_dir.clone(),
+    };
+
+    let mut files = Vec::new();
+    collect_artifact_files(&target_dir, &mut files)?;
+    let mut artifacts = Vec::new();
+    for path in files {
+        let sidecar = artifact_sidecar_path(&path);
+        let record = if sidecar.exists() {
+            let text = fs::read_to_string(&sidecar).await?;
+            serde_json::from_str::<ArtifactRecord>(&text)?
+        } else {
+            let record =
+                build_artifact_record(&manifest, &path, None, None, None, "detected").await?;
+            persist_artifact_record(&path, &record).await?;
+            record
+        };
+        if let Some(filter) = &kind_filter {
+            if record.kind.to_ascii_lowercase() != *filter {
+                continue;
+            }
+        }
+        artifacts.push(record);
+    }
+
+    artifacts.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+    artifacts.truncate(limit);
+
+    Ok(serde_json::to_string_pretty(&ArtifactListResponse {
+        count: artifacts.len(),
+        artifacts_dir: manifest.artifacts_dir.display().to_string(),
+        artifacts,
+    })?)
+}
+
+pub async fn publish(args: &Value, manifest: Option<&str>) -> Result<String> {
+    let manifest = parse_workspace_manifest(manifest)?;
+    fs::create_dir_all(&manifest.artifacts_dir).await?;
+
+    let source_path = args
+        .get("source_path")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Missing 'source_path' argument"))?;
+    let label = args
+        .get("label")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let move_source = args
+        .get("move_source")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+
+    let source_candidate = PathBuf::from(source_path);
+    let source_path = if source_candidate.is_absolute() {
+        source_candidate
+    } else {
+        manifest.workspace_root.join(source_candidate)
+    };
+    let source_path = std::fs::canonicalize(&source_path)
+        .with_context(|| format!("Artifact source not found: {}", source_path.display()))?;
+    if !path_is_within(&source_path, &manifest.workspace_root) {
+        return Err(anyhow::anyhow!(
+            "artifact_publish source_path must stay within the current session workspace"
+        ));
+    }
+    if source_path.is_dir() {
+        return Err(anyhow::anyhow!(
+            "artifact_publish source_path must be a file, not a directory"
+        ));
+    }
+
+    let artifact_id = Uuid::new_v4().to_string();
+    let target_path = if path_is_within(&source_path, &manifest.artifacts_dir) {
+        source_path.clone()
+    } else {
+        let target_name = build_artifact_filename(&artifact_id, &source_path, label);
+        let target = manifest.artifacts_dir.join(target_name);
+        if move_source {
+            move_file_with_fallback(&source_path, &target).await?;
+        } else {
+            fs::copy(&source_path, &target).await?;
+        }
+        target
+    };
+
+    let publication_mode = if path_is_within(&source_path, &manifest.artifacts_dir) {
+        "register"
+    } else if move_source {
+        "move"
+    } else {
+        "copy"
+    };
+
+    let record = build_artifact_record(
+        &manifest,
+        &target_path,
+        Some(artifact_id),
+        label,
+        Some(source_path.display().to_string()),
+        publication_mode,
+    )
+    .await?;
+    persist_artifact_record(&target_path, &record).await?;
+    Ok(serde_json::to_string_pretty(&record)?)
+}
+
+fn artifact_sidecar_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("artifact");
+    path.with_file_name(format!("{}.artifact.json", file_name))
+}
+
+async fn persist_artifact_record(path: &Path, record: &ArtifactRecord) -> Result<()> {
+    let sidecar = artifact_sidecar_path(path);
+    fs::write(&sidecar, serde_json::to_string_pretty(record)?).await?;
+    Ok(())
+}
+
+fn collect_artifact_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_artifact_files(&path, files)?;
+            continue;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("");
+        if file_name.ends_with(".artifact.json") {
+            continue;
+        }
+        files.push(path);
+    }
+    Ok(())
+}
+
+fn build_artifact_filename(artifact_id: &str, source_path: &Path, label: Option<&str>) -> String {
+    let original_name = source_path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("artifact.bin");
+    let original_ext = source_path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    let mut base = label
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(sanitize_filename)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| sanitize_filename(original_name));
+    if !original_ext.is_empty() && !base.contains('.') {
+        base.push('.');
+        base.push_str(original_ext);
+    }
+    format!("{}-{}", artifact_id, base)
+}
+
+async fn move_file_with_fallback(from: &Path, to: &Path) -> Result<()> {
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent).await?;
+    }
+    match fs::rename(from, to).await {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(from, to).await?;
+            fs::remove_file(from).await?;
+            Ok(())
+        }
+    }
+}
+
+async fn build_artifact_record(
+    manifest: &WorkspaceManifest,
+    path: &Path,
+    preferred_id: Option<String>,
+    label: Option<&str>,
+    source_path: Option<String>,
+    publication_mode: &str,
+) -> Result<ArtifactRecord> {
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("artifact.bin")
+        .to_string();
+    let mime_type = guess_mime_type(&file_name).to_string();
+    let kind = classify_file_kind(&file_name, &mime_type);
+    let metadata = fs::metadata(path).await?;
+    let created_at = metadata
+        .modified()
+        .ok()
+        .map(chrono::DateTime::<Utc>::from)
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339();
+    let bytes = fs::read(path).await.unwrap_or_default();
+    let (text_preview, parse_status) = extract_preview(&bytes, &file_name, &mime_type, &kind);
+    let relative_path = path
+        .strip_prefix(&manifest.workspace_root)
+        .ok()
+        .map(|value| value.display().to_string())
+        .unwrap_or_else(|| path.display().to_string());
+    let artifact_id = preferred_id
+        .or_else(|| {
+            path.file_name()
+                .and_then(|value| value.to_str())
+                .and_then(|value| value.split_once('-').map(|(prefix, _)| prefix.to_string()))
+                .filter(|value| Uuid::parse_str(value).is_ok())
+        })
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    Ok(ArtifactRecord {
+        id: artifact_id,
+        original_name: file_name.clone(),
+        stored_name: file_name,
+        relative_path,
+        absolute_path: path.display().to_string(),
+        mime_type,
+        kind,
+        size_bytes: metadata.len(),
+        created_at,
+        text_preview,
+        parse_status,
+        label: label.map(ToOwned::to_owned),
+        source_path,
+        publication_mode: publication_mode.to_string(),
+    })
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let mut sanitized = name
+        .chars()
+        .map(|ch| match ch {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '_' | '-' => ch,
+            _ => '_',
+        })
+        .collect::<String>();
+    if sanitized.is_empty() {
+        sanitized = "artifact.bin".to_string();
+    }
+    sanitized
+}
+
+fn guess_mime_type(name: &str) -> &'static str {
+    match name
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "md" => "text/markdown",
+        "txt" | "log" => "text/plain",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "html" => "text/html",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        _ => "application/octet-stream",
+    }
+}
+
+fn classify_file_kind(name: &str, mime_type: &str) -> String {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" => "image",
+        "mp3" | "wav" | "m4a" | "ogg" | "flac" => "audio",
+        "mp4" | "mov" | "avi" | "mkv" | "webm" => "video",
+        "pdf" => "pdf",
+        "docx" => "docx",
+        "xlsx" | "xls" | "csv" => "spreadsheet",
+        "pptx" | "ppt" => "presentation",
+        "md" => "markdown",
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "c" | "cpp" | "h" | "hpp"
+        | "json" | "toml" | "yaml" | "yml" | "xml" | "html" | "css" | "sql" | "sh" => "code",
+        "txt" | "log" => "text",
+        _ if mime_type.starts_with("image/") => "image",
+        _ if mime_type.starts_with("audio/") => "audio",
+        _ if mime_type.starts_with("video/") => "video",
+        _ if mime_type.starts_with("text/") => "text",
+        _ => "binary",
+    }
+    .to_string()
+}
+
+fn extract_preview(
+    bytes: &[u8],
+    name: &str,
+    mime_type: &str,
+    kind: &str,
+) -> (Option<String>, String) {
+    match kind {
+        "text" | "markdown" | "code" | "spreadsheet" => match String::from_utf8(bytes.to_vec()) {
+            Ok(text) => (Some(truncate_preview(&text)), "parsed_text".to_string()),
+            Err(_) => (None, "binary_or_non_utf8".to_string()),
+        },
+        "pdf" => (
+            Some(format!(
+                "PDF artifact stored at {}. Use document tools or download it for full rendering.",
+                name
+            )),
+            "pdf_stored".to_string(),
+        ),
+        "image" => (
+            Some(format!(
+                "Image artifact stored ({}). Download or preview it through the client surface.",
+                mime_type
+            )),
+            "image_stored".to_string(),
+        ),
+        "audio" => (
+            Some("Audio artifact stored.".to_string()),
+            "audio_stored".to_string(),
+        ),
+        "video" => (
+            Some("Video artifact stored.".to_string()),
+            "video_stored".to_string(),
+        ),
+        "presentation" => (
+            Some("Presentation artifact stored.".to_string()),
+            "presentation_stored".to_string(),
+        ),
+        "docx" => (
+            Some("DOCX artifact stored.".to_string()),
+            "docx_stored".to_string(),
+        ),
+        _ => (
+            Some("Binary artifact stored.".to_string()),
+            "binary_stored".to_string(),
+        ),
+    }
+}
+
+fn truncate_preview(text: &str) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= 400 {
+        return normalized;
+    }
+    format!(
+        "{}…",
+        normalized.chars().take(400).collect::<String>().trim()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_within_rejects_escape() {
+        let root = PathBuf::from("/tmp/root");
+        assert!(path_is_within(
+            &PathBuf::from("/tmp/root/artifacts/x"),
+            &root
+        ));
+        assert!(!path_is_within(
+            &PathBuf::from("/tmp/root/../etc/passwd"),
+            &root
+        ));
+    }
+}

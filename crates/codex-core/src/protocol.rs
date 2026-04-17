@@ -64,6 +64,9 @@ pub enum AgentMessage {
     ResponseComplete {
         tokens_used: usize,
         duration_ms: u64,
+        estimated_context_tokens: usize,
+        max_context_tokens: usize,
+        compaction_trigger_tokens: usize,
     },
 
     /// Error occurred

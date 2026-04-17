@@ -1,17 +1,22 @@
 // TUI components - widgets, themes, layouts
 
+pub mod chrome;
 pub mod messages;
 pub mod theme;
+pub mod tools_ui;
 
+use crate::tui::chrome::{render_status_bar, render_top_bar};
 use crate::tui::messages::{
     display_width, looks_like_markdown_path, preview_text_block, render_markdown_prefixed,
     truncate_display_text, visual_height_of, wrap_char_ranges, wrap_plain_text,
 };
 use crate::tui::theme::Theme;
+use crate::tui::tools_ui::{render_tool_modal, DiffLine, DiffType, ToolModal};
 use anyhow::Result;
 use codex_common::llm::{
-    create_provider, fetch_openai_compat_models, resolve_direct_provider, ChatInput,
-    ChatMessage as LlmChatMessage, ProviderConfig, ProviderKind, StreamEvent,
+    create_provider, fetch_openai_compat_models, load_direct_provider_catalog,
+    resolve_direct_provider, ChatInput, ChatMessage as LlmChatMessage, ProviderConfig,
+    ProviderKind, StreamEvent,
 };
 use codex_common::ClientSurface;
 use codex_common::{
@@ -25,10 +30,12 @@ use codex_common::{
 };
 use codex_common::{expand_env_placeholders, load_dotenv_for_path};
 use codex_core::{
-    build_away_summary, estimate_conversation_tokens,
-    load_protocol_session as load_local_protocol_session, now_ts, parse_compaction_output,
-    AgentBuilder, AgentMessage, PermissionMode, SessionEntry, SessionIndexEntry, SessionStore,
+    build_away_summary, compute_context_window_metrics, estimate_context_window_tokens,
+    estimate_conversation_tokens, load_protocol_session as load_local_protocol_session, now_ts,
+    parse_compaction_output, AgentBuilder, AgentMessage, CommandPriority, CommandQueue,
+    PermissionMode, QueuedCommand, SessionEntry, SessionIndexEntry, SessionStore,
     ToolResult as CoreToolResult, WorkspaceChangeHook, AWAY_SUMMARY_PREFIX, COMPACTION_PROMPT,
+    DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use futures::{SinkExt, StreamExt};
@@ -79,7 +86,16 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("mcp", "mcp", "Ver y gestionar MCP del server"),
     ("mode", "m", "Cambiar modo (question / edit / auto / plan)"),
     ("model", "lm", "Cambiar modelo LLM en caliente"),
-    ("provider", "p", "Configurar provider directo"),
+    (
+        "provider",
+        "p",
+        "Abrir selector de providers y configuración",
+    ),
+    (
+        "apiformat",
+        "af",
+        "Cambiar formato de API (openai / anthropic)",
+    ),
     ("server", "srv", "Guardar URL del server para apps remotas"),
     ("thinking", "t", "Toggle bloque de pensamiento"),
     ("help", "h", "Mostrar comandos disponibles"),
@@ -119,7 +135,6 @@ fn slash_menu_query(input: &str) -> Option<&str> {
     Some(rest)
 }
 
-const AUTO_COMPACT_THRESHOLD_PCT: f32 = 0.82;
 const DEFAULT_MAX_CONTEXT_TOKENS: usize = 16_384;
 const READ_ONLY_TOOL_PREVIEW_LINES: usize = 32;
 const GENERIC_TOOL_PREVIEW_LINES: usize = 8;
@@ -135,6 +150,76 @@ fn truncate_inline(value: &str, max_chars: usize) -> String {
         return normalized;
     }
     truncate_display_text(&normalized, max_chars)
+}
+
+fn provider_kind_label(value: &str) -> &'static str {
+    match value.trim().to_lowercase().as_str() {
+        "llamacpp" => "llama.cpp",
+        "lmstudio" => "LM Studio",
+        "ollama" => "Ollama",
+        "openai_compat" => "OpenAI-compatible",
+        "anthropic_compat" => "Anthropic-compatible",
+        "openrouter" => "OpenRouter",
+        "openai" => "OpenAI",
+        "minimax" => "MiniMax",
+        _ => "Provider",
+    }
+}
+
+fn metadata_fallback_session_title(first_user: &str) -> String {
+    let normalized = normalize_inline_text(first_user).to_lowercase();
+    for greeting in [
+        "hola",
+        "hello",
+        "hi",
+        "buenas",
+        "buenos dias",
+        "buenas tardes",
+        "buenas noches",
+    ] {
+        if normalized == greeting || normalized.starts_with(&format!("{} ", greeting)) {
+            return "Saludo amistoso".to_string();
+        }
+    }
+    if normalized.starts_with("que es ")
+        || normalized.starts_with("qué es ")
+        || normalized.starts_with("what is ")
+    {
+        return "Consulta conceptual".to_string();
+    }
+    truncate_inline(first_user, 48)
+}
+
+fn metadata_needs_refresh(
+    session_name: &str,
+    session_preview: Option<&str>,
+    first_user: &str,
+) -> bool {
+    let normalized_name = normalize_inline_text(session_name).to_lowercase();
+    let raw_title = normalize_inline_text(&truncate_inline(first_user, 60)).to_lowercase();
+    normalized_name.is_empty()
+        || normalized_name == "new conversation"
+        || normalized_name == "nueva conversación"
+        || normalized_name == "nuevo chat"
+        || normalized_name == "blazer session"
+        || normalized_name.starts_with("blazer session ")
+        || normalized_name == raw_title
+        || session_preview.unwrap_or("").trim().is_empty()
+}
+
+fn extract_meta_tag(raw: &str, tag: &str) -> Option<String> {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let start = raw.find(&open)?;
+    let content_start = start + open.len();
+    let end_rel = raw[content_start..].find(&close)?;
+    let end = content_start + end_rel;
+    let content = normalize_inline_text(&raw[content_start..end]);
+    if content.is_empty() {
+        None
+    } else {
+        Some(content)
+    }
 }
 
 /// Application state
@@ -211,14 +296,11 @@ pub struct App {
     // Exit confirmation: set on first Ctrl+C, exit on second within 2 s
     exit_prompt_until: Option<Instant>,
 
-    // Messages queued while the model is generating; drained one-by-one on completion
-    queued_messages: std::collections::VecDeque<String>,
+    // Shared command queue for deferred user messages and slash commands.
+    command_queue: CommandQueue,
 
-    // Set to true when a queued message should be auto-submitted next loop iteration
-    pending_submit: bool,
-
-    // Async slash commands executed from the main loop
-    pending_command: Option<String>,
+    // Last usage reported by the backend/model for the completed response.
+    last_response_tokens_used: usize,
 
     // Cached backend state while running in server mode
     server_backend_state: Option<ServerBackendStateView>,
@@ -239,6 +321,7 @@ pub struct App {
     selection_text: String,
     pending_selection_copy: bool,
     mouse_dragged: bool,
+    mode_menu_selected: Option<usize>,
 }
 
 /// Modal for displaying tool details with diff view
@@ -246,24 +329,10 @@ pub struct App {
 enum AppModal {
     Tool(ToolModal),
     ModelPicker(ModelPickerModal),
+    ProviderPicker(ProviderPickerModal),
     SessionPicker(SessionPickerModal),
     McpActionPicker(McpActionPickerModal),
     McpRegistryPicker(McpRegistryPickerModal),
-}
-
-#[derive(Clone)]
-struct ToolModal {
-    tool_name: String,
-    tool_icon: String,
-    file_path: String,
-    status: String,
-    duration: String,
-    diff_lines: Vec<DiffLine>,
-    left_lines: Vec<DiffLine>,  // For side-by-side diff
-    right_lines: Vec<DiffLine>, // For side-by-side diff
-    output_lines: Vec<String>,
-    is_diff: bool,     // true for edit/write, false for read/bash/search
-    is_creation: bool, // true if it's a new file
 }
 
 #[derive(Clone)]
@@ -331,19 +400,42 @@ struct McpRegistryPickerModal {
 }
 
 #[derive(Clone)]
-struct DiffLine {
-    line_number: Option<usize>,
-    content: String,
-    diff_type: DiffType,
+struct ProviderPickerModal {
+    title: String,
+    subtitle: String,
+    entries: Vec<ProviderPickerEntry>,
+    filtered_indices: Vec<usize>,
+    filter: String,
+    regex_error: Option<String>,
+    selected: usize,
+    scroll: usize,
+    /// When Some, the modal is in "enter API key" mode for this provider.
+    api_key_step: Option<ApiKeyStep>,
 }
 
-#[derive(Clone, PartialEq)]
-enum DiffType {
-    Context, // Unchanged line
-    Added,   // Green +
-    Removed, // Red -
-    #[allow(dead_code)]
-    Header, // File header
+#[derive(Clone)]
+struct ApiKeyStep {
+    provider_id: String,
+    source: ProviderPickerSource,
+    input: String,
+    cursor: usize,
+}
+
+#[derive(Clone)]
+struct ProviderPickerEntry {
+    label: String,
+    detail: String,
+    provider_id: String,
+    current: bool,
+    source: ProviderPickerSource,
+    /// False when the provider is known to require an API key but none is configured.
+    api_key_configured: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProviderPickerSource {
+    Server,
+    Direct,
 }
 
 /// Info about scrollable area for click handling
@@ -368,6 +460,7 @@ enum ClickAction {
     ToggleTool(String),
     OpenToolModal(ToolExecution),
     SelectCommand(usize),
+    SelectMode(usize),
     SelectMention(usize),
     SelectApproval(usize),
 }
@@ -427,11 +520,15 @@ struct CodexClientTomlConnection {
     provider: Option<String>,
     auth_namespace: Option<String>,
     server_url: Option<String>,
+    server_provider: Option<String>,
+    server_model: Option<String>,
     base_url: Option<String>,
     model: Option<String>,
     model_name: Option<String>,
     api_key: Option<String>,
     api_key_env: Option<String>,
+    /// "openai" (default) | "anthropic"
+    api_format: Option<String>,
 }
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
@@ -456,6 +553,12 @@ struct ServerBackendProviderView {
     active_model: Option<String>,
     models: Vec<String>,
     context_size: Option<u32>,
+    #[serde(default = "default_true")]
+    api_key_configured: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, serde::Deserialize)]
@@ -463,6 +566,8 @@ struct ServerBackendProviderView {
 struct ServerBackendStateView {
     active_provider_id: String,
     active_provider_label: String,
+    #[serde(default)]
+    active_provider_kind: String,
     active_model: Option<String>,
     providers: Vec<ServerBackendProviderView>,
 }
@@ -603,6 +708,7 @@ impl Default for App {
             show_thinking: true,
             session: None,
             mode: "question".into(),
+            mode_menu_selected: None,
             status: AppStatus::Starting,
             theme: Theme::default(),
             pending_approvals: vec![],
@@ -627,9 +733,8 @@ impl Default for App {
             denied_tool_ids: HashSet::new(),
             active_tool_catalog: BTreeMap::new(),
             exit_prompt_until: None,
-            queued_messages: std::collections::VecDeque::new(),
-            pending_submit: false,
-            pending_command: None,
+            command_queue: CommandQueue::new(),
+            last_response_tokens_used: 0,
             server_backend_state: None,
             approval_selected: 0,
             deny_input: None,
@@ -690,6 +795,94 @@ impl App {
                 .count();
             session.updated_at = chrono::Utc::now();
         }
+    }
+
+    fn apply_local_session_metadata(&mut self, title: Option<String>, preview: Option<String>) {
+        let title = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let preview = preview
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+
+        if let Some(session) = self.session.as_mut() {
+            if let Some(title) = title.clone() {
+                session.name = title;
+            }
+            if preview.is_some() {
+                session.preview = preview.clone();
+            }
+            session.updated_at = chrono::Utc::now();
+        }
+
+        if let Some(session) = &self.session {
+            if let Ok(mut store) = SessionStore::new_for_project(
+                &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+                &session.id,
+            ) {
+                let _ = store.append_metadata(title.as_deref(), preview.as_deref(), None);
+            }
+        }
+    }
+
+    fn maybe_generate_local_session_metadata(&mut self) {
+        if Self::resolved_connection_mode() == "server" {
+            return;
+        }
+
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+
+        let first_user = self
+            .messages
+            .iter()
+            .find(|message| matches!(message.role, MessageRole::User))
+            .map(|message| message.content.trim().to_string())
+            .filter(|content| !content.is_empty());
+        let first_assistant = self
+            .messages
+            .iter()
+            .find(|message| matches!(message.role, MessageRole::Assistant))
+            .map(|message| message.content.trim().to_string())
+            .filter(|content| !content.is_empty());
+
+        let (Some(first_user), Some(first_assistant)) = (first_user, first_assistant) else {
+            return;
+        };
+
+        if !metadata_needs_refresh(&session.name, session.preview.as_deref(), &first_user) {
+            return;
+        }
+
+        let system = "Generate chat session metadata. Return EXACTLY this XML and nothing else: <META><TITLE>2 to 6 words, useful and specific, never just a raw greeting like hola/hello</TITLE><SUMMARY>one-line summary, max 90 characters</SUMMARY></META>".to_string();
+        let prompt = format!(
+            "User asked:\n{}\n\nAssistant replied:\n{}",
+            truncate_inline(&first_user, 500),
+            truncate_inline(&first_assistant, 700),
+        );
+
+        let raw = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(Self::backend_complete(system, prompt, 120))
+        });
+
+        let metadata_xml = raw.ok();
+        let title = metadata_xml
+            .as_deref()
+            .and_then(|value| extract_meta_tag(value, "TITLE"))
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| metadata_fallback_session_title(&first_user));
+        let preview = metadata_xml
+            .as_deref()
+            .and_then(|value| extract_meta_tag(value, "SUMMARY"))
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| truncate_inline(&first_assistant, 90));
+
+        self.apply_local_session_metadata(Some(title), Some(preview));
     }
 
     fn load_permissions(&mut self) {
@@ -1101,6 +1294,22 @@ impl App {
             .unwrap_or_else(|| "direct".into())
     }
 
+    fn resolved_api_format() -> String {
+        Self::current_client_connection()
+            .ok()
+            .and_then(|connection| connection.api_format)
+            .map(|f| f.trim().to_lowercase())
+            .filter(|f| matches!(f.as_str(), "openai" | "anthropic"))
+            .unwrap_or_else(|| "openai".into())
+    }
+
+    fn resolved_provider_kind() -> ProviderKind {
+        match Self::resolved_api_format().as_str() {
+            "anthropic" => ProviderKind::AnthropicCompat,
+            _ => ProviderKind::OpenAiCompat,
+        }
+    }
+
     fn resolved_server_url() -> String {
         Self::current_client_connection()
             .ok()
@@ -1108,6 +1317,53 @@ impl App {
             .map(|url| url.trim().trim_end_matches('/').to_string())
             .filter(|url| !url.is_empty())
             .unwrap_or_else(|| "http://localhost:8080".into())
+    }
+
+    fn preferred_server_provider_id() -> Option<String> {
+        Self::current_client_connection()
+            .ok()
+            .and_then(|connection| connection.server_provider)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+
+    fn preferred_server_model() -> Option<String> {
+        Self::current_client_connection()
+            .ok()
+            .and_then(|connection| connection.server_model)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+
+    fn remember_server_backend_selection(
+        &mut self,
+        provider_id: &str,
+        model_name: Option<&str>,
+    ) -> std::result::Result<(), String> {
+        let provider_id = provider_id.trim().to_string();
+        let model_name = model_name
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        self.update_client_connection(|connection| {
+            connection.server_provider = Some(provider_id);
+            connection.server_model = model_name;
+        })
+        .map(|_| ())
+    }
+
+    fn current_server_provider_kind(state: &ServerBackendStateView) -> String {
+        state
+            .providers
+            .iter()
+            .find(|provider| provider.id == state.active_provider_id)
+            .map(|provider| provider.provider.clone())
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| state.active_provider_kind.clone())
+    }
+
+    fn server_provider_display_name(state: &ServerBackendStateView) -> String {
+        provider_kind_label(&Self::current_server_provider_kind(state)).to_string()
     }
 
     fn server_chat_ws_url(server_url: &str) -> String {
@@ -1137,7 +1393,7 @@ impl App {
     fn active_provider_config() -> std::result::Result<ProviderConfig, String> {
         let llm = Self::llm_from_env()?;
         Ok(ProviderConfig {
-            provider: ProviderKind::OpenAiCompat,
+            provider: Self::resolved_provider_kind(),
             base_url: llm.endpoint,
             api_key: llm.api_key,
             model_name: Some(llm.model),
@@ -1265,8 +1521,44 @@ impl App {
     fn refresh_server_backend_state(
         &mut self,
     ) -> std::result::Result<ServerBackendStateView, String> {
-        let state = Self::fetch_server_backend_state(&Self::resolved_server_url())?;
+        if Self::resolved_connection_mode() != "server" {
+            self.clear_server_backend_cache();
+            return Err("modo directo activo".into());
+        }
+
+        let server_url = Self::resolved_server_url();
+        let mut state = Self::fetch_server_backend_state(&server_url)?;
+        if let Some(preferred_provider_id) = Self::preferred_server_provider_id() {
+            let preferred_model = Self::preferred_server_model();
+            let provider_exists = state
+                .providers
+                .iter()
+                .any(|provider| provider.id == preferred_provider_id);
+            let current_model = state
+                .providers
+                .iter()
+                .find(|provider| provider.id == state.active_provider_id)
+                .and_then(|provider| provider.active_model.clone())
+                .or_else(|| state.active_model.clone());
+            let provider_differs = state.active_provider_id != preferred_provider_id;
+            let model_differs = preferred_model
+                .as_deref()
+                .is_some_and(|model| current_model.as_deref() != Some(model));
+
+            if provider_exists && (provider_differs || model_differs) {
+                state = Self::select_server_backend(
+                    &server_url,
+                    &preferred_provider_id,
+                    preferred_model.as_deref(),
+                )?;
+            }
+        }
+
         self.update_server_backend_cache(state.clone());
+        let _ = self.remember_server_backend_selection(
+            &state.active_provider_id,
+            state.active_model.as_deref(),
+        );
         Ok(state)
     }
 
@@ -1878,7 +2170,7 @@ impl App {
             "server" => {
                 if let Some(state) = &self.server_backend_state {
                     let model = state.active_model.clone().unwrap_or_else(|| "—".into());
-                    format!("{} · {}", state.active_provider_label, model)
+                    format!("{} · {}", Self::server_provider_display_name(state), model)
                 } else {
                     "server · sincronizando".into()
                 }
@@ -1891,15 +2183,29 @@ impl App {
     }
 
     fn context_usage_text(&self) -> String {
-        let used = self.estimated_context_tokens(None);
-        let max_context = self.resolved_max_context_tokens().max(1);
-        let threshold = ((max_context as f32) * AUTO_COMPACT_THRESHOLD_PCT) as usize;
-        let auto_pct = if threshold == 0 {
-            0
+        let metrics = compute_context_window_metrics(
+            &self.session_entries_for_current_context(),
+            self.resolved_max_context_tokens(),
+            None,
+            DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+            Some(self.last_response_tokens_used),
+        );
+        if let Some(last_response_tokens_used) = metrics.last_response_tokens_used {
+            format!(
+                "~{}/{} ctx · +{} tok · auto {}%",
+                metrics.estimated_context_tokens,
+                metrics.max_context_tokens,
+                last_response_tokens_used,
+                metrics.auto_compact_percent_of_threshold.min(999)
+            )
         } else {
-            ((used as f32 / threshold as f32) * 100.0).round() as usize
-        };
-        format!("{}/{} tok · auto {}%", used, max_context, auto_pct.min(999))
+            format!(
+                "~{}/{} ctx · auto {}%",
+                metrics.estimated_context_tokens,
+                metrics.max_context_tokens,
+                metrics.auto_compact_percent_of_threshold.min(999)
+            )
+        }
     }
 
     fn context_meter_text(&self) -> String {
@@ -1954,6 +2260,17 @@ impl App {
                                 if let Some(size) = provider.context_size.filter(|value| *value > 0)
                                 {
                                     return size as usize;
+                                }
+
+                                let url = provider.base_url.as_deref().unwrap_or("").to_lowercase();
+                                let provider_kind =
+                                    provider.provider.as_deref().unwrap_or("").to_lowercase();
+                                if url.contains("anthropic")
+                                    || url.contains("minimax")
+                                    || provider_kind.contains("anthropic")
+                                    || provider_kind.contains("minimax")
+                                {
+                                    return 200_000;
                                 }
                             }
                         }
@@ -2048,12 +2365,11 @@ impl App {
     fn reset_runtime_state(&mut self) {
         self.messages.clear();
         self.scroll_offset = 0;
-        self.pending_submit = false;
-        self.pending_command = None;
         self.streaming_response = None;
         self.agent_rx = None;
         self.pending_approvals.clear();
-        self.queued_messages.clear();
+        self.command_queue.clear();
+        self.last_response_tokens_used = 0;
         self.modal = None;
         self.modal_scroll = 0;
         self.command_menu_selected = None;
@@ -2079,6 +2395,42 @@ impl App {
         self.selection_anchor = None;
         self.selection_focus = None;
         self.selection_text.clear();
+    }
+
+    fn queued_command_preview(&self) -> Option<String> {
+        let queued = self.command_queue.peek()?;
+        let summary = match queued {
+            QueuedCommand::SlashCommand(cmd) => format!("slash {}", cmd),
+            QueuedCommand::UserMessage(message) => message,
+        };
+        Some(truncate_inline(&summary, 120))
+    }
+
+    fn queue_next_command_into_input(&mut self) -> bool {
+        let Some(next) = self.command_queue.pop() else {
+            return false;
+        };
+
+        match next {
+            QueuedCommand::SlashCommand(cmd) | QueuedCommand::UserMessage(cmd) => {
+                self.prefill_input(cmd);
+            }
+        }
+        true
+    }
+
+    fn has_persisted_context_entries(entries: &[SessionEntry]) -> bool {
+        entries.iter().any(|entry| {
+            matches!(
+                entry,
+                SessionEntry::User { .. }
+                    | SessionEntry::Assistant { .. }
+                    | SessionEntry::Compaction { .. }
+                    | SessionEntry::ToolCall { .. }
+                    | SessionEntry::Attachment { .. }
+                    | SessionEntry::Artifact { .. }
+            )
+        })
     }
 
     fn start_new_session(&mut self, reason: Option<&str>) {
@@ -2113,10 +2465,39 @@ impl App {
 
     fn execute_or_queue_command(&mut self, cmd: String) {
         let command = cmd.split_whitespace().next().unwrap_or_default();
-        if matches!(command, "/compact" | "/cmp" | "/mcp") {
-            self.pending_command = Some(cmd);
+        if matches!(
+            self.status,
+            AppStatus::Generating | AppStatus::WaitingApproval
+        ) || matches!(command, "/compact" | "/cmp" | "/mcp")
+        {
+            let priority = if matches!(command, "/compact" | "/cmp") {
+                CommandPriority::High
+            } else {
+                CommandPriority::Normal
+            };
+            self.command_queue
+                .push(QueuedCommand::SlashCommand(cmd), priority);
         } else {
             self.handle_command(&cmd);
+        }
+    }
+
+    async fn process_next_queued_command(&mut self) {
+        if !matches!(self.status, AppStatus::Ready) || self.modal.is_some() {
+            return;
+        }
+
+        let Some(next) = self.command_queue.pop() else {
+            return;
+        };
+
+        match next {
+            QueuedCommand::SlashCommand(cmd) => self.handle_command_async(&cmd).await,
+            QueuedCommand::UserMessage(message) => {
+                self.input = message;
+                self.input_cursor = self.input.len();
+                self.handle_submit().await;
+            }
         }
     }
 
@@ -2195,7 +2576,7 @@ impl App {
                     .as_ref()
                     .map(|state| state.active_provider_id.clone())
                     .or_else(|| {
-                        Self::fetch_server_backend_state(&server_url)
+                        self.refresh_server_backend_state()
                             .ok()
                             .map(|state| state.active_provider_id)
                     });
@@ -2206,11 +2587,18 @@ impl App {
                         {
                             Ok(updated) => {
                                 self.update_server_backend_cache(updated.clone());
+                                let _ = self.remember_server_backend_selection(
+                                    &updated.active_provider_id,
+                                    updated.active_model.as_deref().or(Some(trimmed)),
+                                );
+                                let active_model = updated
+                                    .active_model
+                                    .clone()
+                                    .unwrap_or_else(|| trimmed.to_string());
                                 format!(
-                                    "Modelo activo en server: {}  ·  provider: {} ({})",
-                                    updated.active_model.unwrap_or_else(|| trimmed.to_string()),
-                                    updated.active_provider_id,
-                                    updated.active_provider_label
+                                    "Modelo activo en server: {}  ·  provider: {}",
+                                    active_model,
+                                    Self::server_provider_display_name(&updated)
                                 )
                             }
                             Err(error) => {
@@ -2262,6 +2650,24 @@ impl App {
         "Selector de modelos abierto. Usa ↑↓ y Enter para elegir, escribe para filtrar.".into()
     }
 
+    fn apply_mode_selection(&mut self, idx: usize) {
+        let modes = [
+            ("coder", "💻 Editor"),
+            ("auto", "⚡ Auto"),
+            ("plan", "📋 Plan"),
+            ("question", "💬 Chat"),
+        ];
+        if let Some(&(new_mode, _)) = modes.get(idx) {
+            self.mode = new_mode.to_string();
+            self.push_system_message(&format!("Modo cambiado a: {}", new_mode));
+        }
+        self.mode_menu_selected = None;
+    }
+
+    fn open_mode_picker(&mut self) {
+        self.mode_menu_selected = Some(0);
+    }
+
     fn open_model_picker(&mut self) -> String {
         match Self::resolved_connection_mode().as_str() {
             "server" => {
@@ -2271,7 +2677,7 @@ impl App {
                     .as_ref()
                     .map(|state| state.active_provider_id.clone())
                     .or_else(|| {
-                        Self::fetch_server_backend_state(&server_url)
+                        self.refresh_server_backend_state()
                             .ok()
                             .map(|state| state.active_provider_id)
                     });
@@ -2293,10 +2699,14 @@ impl App {
                                         .find(|provider| provider.id == state.active_provider_id)
                                     {
                                         self.open_model_picker_modal(
-                                            format!("Modelos de {}", provider.label),
                                             format!(
-                                                "Server {}  │  provider {}  │  lista cacheada",
-                                                server_url, provider.id
+                                                "Modelos de {}",
+                                                provider_kind_label(&provider.provider)
+                                            ),
+                                            format!(
+                                                "Server {}  │  {}  │  lista cacheada",
+                                                server_url,
+                                                provider_kind_label(&provider.provider)
                                             ),
                                             provider.models.clone(),
                                             state.active_model.clone(),
@@ -2324,8 +2734,12 @@ impl App {
                             .find(|provider| provider.id == state.active_provider_id)
                         {
                             self.open_model_picker_modal(
-                                format!("Modelos de {}", provider.label),
-                                format!("Server {}  │  provider {}", server_url, provider.id),
+                                format!("Modelos de {}", provider_kind_label(&provider.provider)),
+                                format!(
+                                    "Server {}  │  {}",
+                                    server_url,
+                                    provider_kind_label(&provider.provider)
+                                ),
                                 provider.models.clone(),
                                 state.active_model.clone(),
                             )
@@ -2382,6 +2796,343 @@ impl App {
         let message = self.set_model_for_current_connection(&model);
         self.push_system_message(message);
         true
+    }
+
+    fn open_provider_picker_modal(
+        &mut self,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        entries: Vec<ProviderPickerEntry>,
+    ) -> String {
+        if entries.is_empty() {
+            return "No hay providers disponibles para mostrar.".into();
+        }
+
+        let selected = entries.iter().position(|entry| entry.current).unwrap_or(0);
+        self.modal = Some(AppModal::ProviderPicker(ProviderPickerModal {
+            title: title.into(),
+            subtitle: subtitle.into(),
+            filtered_indices: (0..entries.len()).collect(),
+            entries,
+            filter: String::new(),
+            regex_error: None,
+            selected,
+            scroll: 0,
+            api_key_step: None,
+        }));
+        self.modal_scroll = 0;
+        String::new()
+    }
+
+    fn refilter_provider_picker(modal: &mut ProviderPickerModal) {
+        let filter = modal.filter.trim();
+        modal.regex_error = None;
+
+        if filter.is_empty() {
+            modal.filtered_indices = (0..modal.entries.len()).collect();
+        } else {
+            let regexes = filter
+                .split_whitespace()
+                .map(|fragment| RegexBuilder::new(fragment).case_insensitive(true).build())
+                .collect::<std::result::Result<Vec<_>, _>>();
+
+            match regexes {
+                Ok(regexes) => {
+                    modal.filtered_indices = modal
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| {
+                            let haystack =
+                                format!("{} {} {}", entry.label, entry.detail, entry.provider_id);
+                            regexes.iter().all(|regex| regex.is_match(&haystack))
+                        })
+                        .map(|(idx, _)| idx)
+                        .collect();
+                }
+                Err(error) => {
+                    modal.filtered_indices.clear();
+                    modal.regex_error = Some(error.to_string());
+                }
+            }
+        }
+
+        if modal.filtered_indices.is_empty() {
+            modal.selected = 0;
+            modal.scroll = 0;
+        } else {
+            modal.selected = modal.selected.min(modal.filtered_indices.len() - 1);
+            modal.scroll = modal.scroll.min(modal.selected);
+        }
+    }
+
+    fn update_provider_picker_filter(&mut self, push: Option<char>, backspace: bool) -> bool {
+        let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+
+        // When in API key step, route input to the key field instead of the filter.
+        if let Some(ref mut step) = modal.api_key_step {
+            if let Some(ch) = push {
+                step.input.insert(step.cursor, ch);
+                step.cursor += ch.len_utf8();
+            } else if backspace && step.cursor > 0 {
+                let new_cur = prev_char_boundary(&step.input, step.cursor);
+                step.input.remove(new_cur);
+                step.cursor = new_cur;
+            }
+            return true;
+        }
+
+        if let Some(ch) = push {
+            modal.filter.push(ch);
+        } else if backspace {
+            modal.filter.pop();
+        }
+
+        Self::refilter_provider_picker(modal);
+        true
+    }
+
+    fn move_provider_picker_selection(&mut self, delta: isize) -> bool {
+        let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        if modal.filtered_indices.is_empty() {
+            return true;
+        }
+
+        let len = modal.filtered_indices.len() as isize;
+        let current = modal.selected as isize;
+        modal.selected = (current + delta).clamp(0, len - 1) as usize;
+        true
+    }
+
+    fn current_provider_picker_entry(&self) -> Option<ProviderPickerEntry> {
+        let Some(AppModal::ProviderPicker(modal)) = self.modal.as_ref() else {
+            return None;
+        };
+        let idx = *modal.filtered_indices.get(modal.selected)?;
+        modal.entries.get(idx).cloned()
+    }
+
+    async fn confirm_provider_picker(&mut self) -> bool {
+        // If we're already in the API key step, confirm the key.
+        if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_ref() {
+            if modal.api_key_step.is_some() {
+                return self.confirm_api_key_step().await;
+            }
+        }
+
+        let Some(entry) = self.current_provider_picker_entry() else {
+            return false;
+        };
+
+        if !entry.api_key_configured {
+            // Provider needs a key — switch to API key input step instead of confirming.
+            if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() {
+                modal.api_key_step = Some(ApiKeyStep {
+                    provider_id: entry.provider_id.clone(),
+                    source: entry.source,
+                    input: String::new(),
+                    cursor: 0,
+                });
+            }
+            return true;
+        }
+
+        self.close_modal();
+        self.handle_command(&format!("/provider {}", entry.provider_id));
+        true
+    }
+
+    async fn confirm_api_key_step(&mut self) -> bool {
+        let step = match self.modal.as_mut() {
+            Some(AppModal::ProviderPicker(modal)) => modal.api_key_step.take(),
+            _ => None,
+        };
+        let Some(step) = step else {
+            return false;
+        };
+
+        let provider_id = step.provider_id.clone();
+        let api_key = step.input.trim().to_string();
+
+        if api_key.is_empty() {
+            // User pressed Enter on empty input — cancel, go back to list.
+            return true;
+        }
+
+        let msg = match step.source {
+            ProviderPickerSource::Server => {
+                let server_url = Self::resolved_server_url();
+                match Self::update_server_backend_api_key(&server_url, &provider_id, &api_key) {
+                    Ok(()) => {
+                        // Now select the provider.
+                        match Self::select_server_backend(&server_url, &provider_id, None) {
+                            Ok(updated) => {
+                                self.update_server_backend_cache(updated.clone());
+                                let _ = self.remember_server_backend_selection(
+                                    &updated.active_provider_id,
+                                    updated.active_model.as_deref(),
+                                );
+                                self.close_modal();
+                                format!(
+                                    "API key guardada y provider activo en server: {}\nModelo: {}",
+                                    Self::server_provider_display_name(&updated),
+                                    updated.active_model.unwrap_or_else(|| "—".into())
+                                )
+                            }
+                            Err(error) => {
+                                self.close_modal();
+                                format!(
+                                    "API key guardada pero no se pudo cambiar el provider: {}",
+                                    error
+                                )
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.close_modal();
+                        format!("No se pudo guardar la API key en el server: {}", error)
+                    }
+                }
+            }
+            ProviderPickerSource::Direct => {
+                let auth_namespace = Self::current_client_connection()
+                    .ok()
+                    .and_then(|c| c.auth_namespace)
+                    .unwrap_or_else(|| "tui".into());
+                match store_provider_api_key(&auth_namespace, &provider_id, &api_key) {
+                    Ok(_) => {
+                        self.close_modal();
+                        self.handle_command(&format!("/provider {}", provider_id));
+                        format!("API key guardada para {} y provider activado.", provider_id)
+                    }
+                    Err(error) => {
+                        self.close_modal();
+                        format!("No se pudo guardar la API key: {}", error)
+                    }
+                }
+            }
+        };
+
+        self.push_system_message(msg);
+        true
+    }
+
+    fn update_server_backend_api_key(
+        server_url: &str,
+        provider_id: &str,
+        api_key: &str,
+    ) -> std::result::Result<(), String> {
+        let base = Self::server_http_base_url(server_url);
+        let provider_id = provider_id.trim().to_string();
+        let api_key = api_key.trim().to_string();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let payload = serde_json::json!({
+                    "providerId": provider_id,
+                    "apiKey": api_key,
+                });
+                let res = reqwest::Client::new()
+                    .post(format!("{}/api/backend/update", base))
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !res.status().is_success() {
+                    return Err(format!("HTTP {}", res.status()));
+                }
+                let value = res
+                    .json::<serde_json::Value>()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+                    return Err(error.to_string());
+                }
+                Ok(())
+            })
+        })
+    }
+
+    fn open_provider_picker(&mut self) -> String {
+        match Self::resolved_connection_mode().as_str() {
+            "server" => {
+                let server_url = Self::resolved_server_url();
+                match self.refresh_server_backend_state() {
+                    Ok(state) => {
+                        let active = state.active_provider_id.clone();
+                        let entries = state
+                            .providers
+                            .iter()
+                            .map(|provider| ProviderPickerEntry {
+                                label: provider_kind_label(&provider.provider).to_string(),
+                                detail: format!(
+                                    "{} · {}",
+                                    provider
+                                        .active_model
+                                        .clone()
+                                        .unwrap_or_else(|| "sin modelo".into()),
+                                    provider.base_url
+                                ),
+                                provider_id: provider.id.clone(),
+                                current: provider.id == active,
+                                source: ProviderPickerSource::Server,
+                                api_key_configured: provider.api_key_configured,
+                            })
+                            .collect::<Vec<_>>();
+                        self.open_provider_picker_modal(
+                            "Providers",
+                            format!("Server {}", server_url),
+                            entries,
+                        )
+                    }
+                    Err(error) => format!("No se pudo leer el backend del server: {}", error),
+                }
+            }
+            _ => {
+                let cwd = std::env::current_dir().ok();
+                let current_provider = Self::current_client_connection()
+                    .ok()
+                    .and_then(|connection| connection.provider);
+                let auth_namespaces = auth_lookup_namespaces(Some("tui"));
+                let entries = load_direct_provider_catalog(cwd.as_deref())
+                    .into_iter()
+                    .map(|entry| {
+                        // Only flag as unconfigured when the catalog entry explicitly declares
+                        // an api_key_env (i.e., it's a cloud provider) but we can't resolve it.
+                        let api_key_configured = if let Some(ref k) = entry.api_key {
+                            !k.trim().is_empty()
+                        } else if let Some(ref env_var) = entry.api_key_env {
+                            std::env::var(env_var)
+                                .map(|v| !v.trim().is_empty())
+                                .unwrap_or(false)
+                                || resolve_provider_api_key(&auth_namespaces, &entry.id).is_some()
+                        } else {
+                            // No key info in catalog — assume local provider, no key needed
+                            resolve_provider_api_key(&auth_namespaces, &entry.id).is_some() || true
+                        };
+                        ProviderPickerEntry {
+                            label: entry.label.clone().unwrap_or_else(|| entry.id.clone()),
+                            detail: format!(
+                                "{} · {}",
+                                entry.base_url,
+                                entry
+                                    .default_model
+                                    .clone()
+                                    .unwrap_or_else(|| "sin modelo por defecto".into())
+                            ),
+                            current: current_provider.as_deref() == Some(entry.id.as_str()),
+                            provider_id: entry.id,
+                            source: ProviderPickerSource::Direct,
+                            api_key_configured,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                self.open_provider_picker_modal("Providers", "Modo directo", entries)
+            }
+        }
     }
 
     fn local_sessions_dir() -> PathBuf {
@@ -2883,7 +3634,7 @@ impl App {
                 &session.id,
             ) {
                 if let Ok(entries) = store.load() {
-                    if !entries.is_empty() {
+                    if Self::has_persisted_context_entries(&entries) {
                         return entries;
                     }
                 }
@@ -2906,39 +3657,21 @@ impl App {
             .collect()
     }
 
-    fn current_context_pairs(&self) -> Vec<(String, String)> {
-        self.session_entries_for_current_context()
-            .into_iter()
-            .filter_map(|entry| match entry {
-                SessionEntry::User { content, .. } => Some(("user".to_string(), content)),
-                SessionEntry::Assistant { content, .. } => Some(("assistant".to_string(), content)),
-                SessionEntry::Compaction { summary, .. } => Some((
-                    "user".to_string(),
-                    format!("[Session summary]\n{}", summary),
-                )),
-                SessionEntry::ToolCall { .. }
-                | SessionEntry::Attachment { .. }
-                | SessionEntry::SessionStart { .. }
-                | SessionEntry::SessionMeta { .. } => None,
-            })
-            .collect()
-    }
-
     fn estimated_context_tokens(&self, next_user_input: Option<&str>) -> usize {
-        let mut pairs = self.current_context_pairs();
-        if let Some(input) = next_user_input
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            pairs.push(("user".to_string(), input.to_string()));
-        }
-        estimate_conversation_tokens(&pairs)
+        estimate_context_window_tokens(&self.session_entries_for_current_context(), next_user_input)
     }
 
     fn should_auto_compact(&self, next_user_input: &str) -> Option<(usize, usize)> {
         let current_tokens = self.estimated_context_tokens(Some(next_user_input));
         let max_context_tokens = self.resolved_max_context_tokens();
-        let threshold = ((max_context_tokens as f32) * AUTO_COMPACT_THRESHOLD_PCT) as usize;
+        let threshold = compute_context_window_metrics(
+            &self.session_entries_for_current_context(),
+            max_context_tokens,
+            Some(next_user_input),
+            DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+            None,
+        )
+        .auto_compact_threshold_tokens;
         let enough_history = self
             .messages
             .iter()
@@ -3013,6 +3746,27 @@ impl App {
                         preview.as_deref().unwrap_or("")
                     ));
                 }
+                SessionEntry::Artifact {
+                    original_name,
+                    stored_path,
+                    kind,
+                    preview,
+                    label,
+                    publication_mode,
+                    ts,
+                    ..
+                } => {
+                    rendered.push_str(&format!(
+                        "ARTIFACT [{}] {} kind={} path={} label={:?} publication_mode={:?}\n{}\n\n",
+                        ts,
+                        original_name,
+                        kind,
+                        stored_path,
+                        label,
+                        publication_mode,
+                        preview.as_deref().unwrap_or("")
+                    ));
+                }
                 SessionEntry::Compaction {
                     summary,
                     part: existing_part,
@@ -3054,6 +3808,7 @@ impl App {
                     )),
                     SessionEntry::ToolCall { .. }
                     | SessionEntry::Attachment { .. }
+                    | SessionEntry::Artifact { .. }
                     | SessionEntry::SessionStart { .. }
                     | SessionEntry::SessionMeta { .. } => None,
                 })
@@ -3194,7 +3949,7 @@ impl App {
                 current_tokens.unwrap_or(original_tokens),
                 max_context_tokens,
                 threshold.unwrap_or_else(|| {
-                    ((max_context_tokens as f32) * AUTO_COMPACT_THRESHOLD_PCT) as usize
+                    ((max_context_tokens as f32) * DEFAULT_AUTO_COMPACT_THRESHOLD_PCT) as usize
                 }),
                 previous_session,
                 summary.to_system_message()
@@ -3338,12 +4093,18 @@ impl App {
                 ServerMessage::Done {
                     tokens_used,
                     duration_ms,
+                    estimated_context_tokens,
+                    max_context_tokens,
+                    compaction_trigger_tokens,
                     ..
                 } => {
                     saw_terminal = true;
                     Some(AgentMessage::ResponseComplete {
                         tokens_used,
                         duration_ms,
+                        estimated_context_tokens,
+                        max_context_tokens,
+                        compaction_trigger_tokens,
                     })
                 }
                 ServerMessage::Error { message } => {
@@ -3371,6 +4132,9 @@ impl App {
                 .send(AgentMessage::ResponseComplete {
                     tokens_used: 0,
                     duration_ms: 0,
+                    estimated_context_tokens: 0,
+                    max_context_tokens: 0,
+                    compaction_trigger_tokens: 0,
                 })
                 .await;
         }
@@ -3414,11 +4178,14 @@ impl App {
                     provider: Some("custom".into()),
                     auth_namespace: Some("tui".into()),
                     server_url: Some("http://localhost:8080".into()),
+                    server_provider: None,
+                    server_model: None,
                     base_url: current.as_ref().map(|cfg| cfg.endpoint.clone()),
                     model: current.as_ref().map(|cfg| cfg.model.clone()),
                     model_name: None,
                     api_key: None,
                     api_key_env: None,
+                    api_format: None,
                 }),
                 workspace: None,
             }
@@ -3490,10 +4257,9 @@ impl App {
         let (llm_info, status) = match connection_mode.as_str() {
             "server" => {
                 let server_url = Self::resolved_server_url();
-                match Self::fetch_server_backend_state(&server_url) {
+                match self.refresh_server_backend_state() {
                     Ok(state) => {
                         let active_model = state.active_model.clone().unwrap_or_else(|| "—".into());
-                        self.update_server_backend_cache(state);
                         (
                             format!("[server  {}  {}]", server_url, active_model),
                             AppStatus::Ready,
@@ -3804,6 +4570,23 @@ impl App {
             return;
         }
 
+        if self.mode_menu_selected.is_some() {
+            for region in &self.clickable_regions.clone() {
+                if let ClickAction::SelectMode(idx) = &region.action {
+                    if x >= region.rect.x
+                        && x < region.rect.x + region.rect.width
+                        && y >= region.rect.y
+                        && y < region.rect.y + region.rect.height
+                    {
+                        self.apply_mode_selection(*idx);
+                        return;
+                    }
+                }
+            }
+            self.mode_menu_selected = None;
+            return;
+        }
+
         // Check scrollbar clicks first
         if let Some(scroll_area) = self.scroll_area {
             let area = scroll_area.area;
@@ -3870,7 +4653,9 @@ impl App {
                     ClickAction::SelectApproval(opt) => {
                         self.pending_approval_click = Some(*opt);
                     }
-                    ClickAction::SelectCommand(_) | ClickAction::SelectMention(_) => {
+                    ClickAction::SelectCommand(_)
+                    | ClickAction::SelectMention(_)
+                    | ClickAction::SelectMode(_) => {
                         // Handled in their respective popup blocks above
                     }
                 }
@@ -3899,7 +4684,10 @@ impl App {
             self.status,
             AppStatus::Generating | AppStatus::WaitingApproval
         ) {
-            self.queued_messages.push_back(user_input);
+            self.command_queue.push(
+                QueuedCommand::UserMessage(user_input),
+                CommandPriority::Normal,
+            );
             return;
         }
         let connection_mode = Self::resolved_connection_mode();
@@ -3962,7 +4750,7 @@ impl App {
                 };
 
                 let config = ProviderConfig {
-                    provider: ProviderKind::OpenAiCompat,
+                    provider: Self::resolved_provider_kind(),
                     base_url: llm.endpoint,
                     api_key: llm.api_key,
                     model_name: Some(llm.model),
@@ -4135,15 +4923,11 @@ impl App {
                 }
                 self.active_tool_catalog.remove(&tool_id);
             }
-            AgentMessage::ResponseComplete { .. } => {
+            AgentMessage::ResponseComplete { tokens_used, .. } => {
+                self.last_response_tokens_used = tokens_used;
                 self.agent_rx = None;
                 self.finalize_streaming_message();
                 self.status = AppStatus::Ready;
-                if let Some(queued) = self.queued_messages.pop_front() {
-                    self.input = queued;
-                    self.input_cursor = self.input.len();
-                    self.pending_submit = true;
-                }
             }
             AgentMessage::Error { message } => {
                 self.agent_rx = None;
@@ -4195,6 +4979,8 @@ impl App {
         }
         self.active_tool_catalog.clear();
         self.scroll_to_bottom();
+        self.save_history();
+        self.maybe_generate_local_session_metadata();
         self.save_history();
     }
 
@@ -4282,7 +5068,10 @@ impl App {
                 self.start_new_session(Some("Sesión nueva lista."));
             }
             "/compact" | "/cmp" => {
-                self.pending_command = Some(cmd.to_string());
+                self.command_queue.push(
+                    QueuedCommand::SlashCommand(cmd.to_string()),
+                    CommandPriority::High,
+                );
             }
             "/mode" | "/m" => {
                 let msg = match parts.get(1) {
@@ -4311,14 +5100,16 @@ impl App {
                         self.mode
                     ),
                 };
-                self.messages.push(ChatMessage {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    role: MessageRole::System,
-                    content: msg,
-                    thinking: None,
-                    tools: vec![],
-                    timestamp: chrono::Local::now().into(),
-                });
+                if !msg.trim().is_empty() {
+                    self.messages.push(ChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::System,
+                        content: msg,
+                        thinking: None,
+                        tools: vec![],
+                        timestamp: chrono::Local::now().into(),
+                    });
+                }
             }
             "/model" | "/lm" => {
                 let msg = match parts.get(1) {
@@ -4332,54 +5123,7 @@ impl App {
             "/provider" | "/p" => {
                 let connection_mode = Self::resolved_connection_mode();
                 let msg = match (connection_mode.as_str(), parts.get(1).copied()) {
-                    ("server", None) => {
-                        let server_url = Self::resolved_server_url();
-                        match Self::fetch_server_backend_state(&server_url) {
-                            Ok(state) => {
-                                self.update_server_backend_cache(state.clone());
-                                let providers = state
-                                    .providers
-                                    .iter()
-                                    .map(|provider| {
-                                        let marker = if provider.id == state.active_provider_id {
-                                            "*"
-                                        } else {
-                                            " "
-                                        };
-                                        format!(
-                                            "{} {} ({}) — {} — {}",
-                                            marker,
-                                            provider.id,
-                                            provider.label,
-                                            provider.provider,
-                                            provider
-                                                .active_model
-                                                .clone()
-                                                .unwrap_or_else(|| "—".into())
-                                        )
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                let active_base_url = state
-                                    .providers
-                                    .iter()
-                                    .find(|provider| provider.id == state.active_provider_id)
-                                    .map(|provider| provider.base_url.clone())
-                                    .unwrap_or_else(|| "—".into());
-                                format!(
-                                    "Backend activo: {} ({})\nModelo: {}\nBase URL: {}\n\nProviders configurados:\n{}\n\nUsa /provider <id> para cambiar de provider o /provider models para listar modelos.",
-                                    state.active_provider_id,
-                                    state.active_provider_label,
-                                    state.active_model.unwrap_or_else(|| "—".into()),
-                                    active_base_url,
-                                    providers
-                                )
-                            }
-                            Err(error) => {
-                                format!("No se pudo leer el provider del server: {}", error)
-                            }
-                        }
-                    }
+                    ("server", None) => self.open_provider_picker(),
                     ("server", Some("models")) => {
                         let server_url = Self::resolved_server_url();
                         let active_provider_id = self
@@ -4387,7 +5131,7 @@ impl App {
                             .as_ref()
                             .map(|state| state.active_provider_id.clone())
                             .or_else(|| {
-                                Self::fetch_server_backend_state(&server_url)
+                                self.refresh_server_backend_state()
                                     .ok()
                                     .map(|state| state.active_provider_id)
                             });
@@ -4419,9 +5163,8 @@ impl App {
                                         String::new()
                                     };
                                     format!(
-                                        "Modelos anunciados por {} ({})\nBase URL: {}\n{}{}\n\nUsa /model <id> para activar uno.",
-                                        provider.id,
-                                        provider.label,
+                                        "Modelos anunciados por {}\nBase URL: {}\n{}{}\n\nUsa /model <id> para activar uno.",
+                                        provider_kind_label(&provider.provider),
                                         provider.base_url,
                                         preview,
                                         suffix
@@ -4441,10 +5184,13 @@ impl App {
                         match Self::select_server_backend(&server_url, provider_id.trim(), None) {
                             Ok(updated) => {
                                 self.update_server_backend_cache(updated.clone());
+                                let _ = self.remember_server_backend_selection(
+                                    &updated.active_provider_id,
+                                    updated.active_model.as_deref(),
+                                );
                                 format!(
-                                    "Provider activo en server: {} ({})\nModelo: {}",
-                                    updated.active_provider_id,
-                                    updated.active_provider_label,
+                                    "Provider activo en server: {}\nModelo: {}",
+                                    Self::server_provider_display_name(&updated),
                                     updated.active_model.unwrap_or_else(|| "—".into())
                                 )
                             }
@@ -4453,72 +5199,7 @@ impl App {
                             }
                         }
                     }
-                    (_, None) => match Self::load_client_toml_for_write() {
-                        Ok((path, config)) => {
-                            let connection = config.connection.unwrap_or_default();
-                            let auth_namespace = connection
-                                .auth_namespace
-                                .clone()
-                                .unwrap_or_else(|| "tui".into());
-                            let api_key_status = if connection
-                                .api_key
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|value| !value.is_empty())
-                                .is_some()
-                            {
-                                "inline".to_string()
-                            } else if connection
-                                .provider
-                                .as_deref()
-                                .and_then(|provider_id| {
-                                    resolve_provider_api_key(
-                                        &auth_lookup_namespaces(Some(auth_namespace.as_str())),
-                                        provider_id,
-                                    )
-                                })
-                                .is_some()
-                            {
-                                format!("auth-store:{}", auth_namespace)
-                            } else {
-                                connection.api_key_env.unwrap_or_else(|| "none".into())
-                            };
-                            format!(
-                                "Provider actual:\n\
-                                 mode: {}\n\
-                                 provider: {}\n\
-                                 endpoint: {}\n\
-                                 model: {}\n\
-                                 api_key: {}\n\
-                                 auth_namespace: {}\n\
-                                 server_url: {}\n\
-                                 file: {}\n\n\
-                                 Ejemplos:\n\
-                                 /provider openrouter\n\
-                                 /provider minimax\n\
-                                 /provider custom-provider\n\
-                                 /provider endpoint https://openrouter.ai/api/v1\n\
-                                 /provider api-key sk-...\n\
-                                 /provider api-key clear\n\
-                                 /provider api-key-env OPENROUTER_API_KEY\n\
-                                 /provider models\n\
-                                 /provider remote openrouter sk-...\n\
-                                 /provider local ollama",
-                                connection.mode.unwrap_or_else(|| "direct".into()),
-                                connection.provider.unwrap_or_else(|| "custom".into()),
-                                connection.base_url.unwrap_or_else(|| "—".into()),
-                                connection
-                                    .model
-                                    .or(connection.model_name)
-                                    .unwrap_or_else(|| "—".into()),
-                                api_key_status,
-                                auth_namespace,
-                                connection.server_url.unwrap_or_else(|| "—".into()),
-                                path.display()
-                            )
-                        }
-                        Err(error) => format!("No se pudo leer la config del provider: {}", error),
-                    },
+                    (_, None) => self.open_provider_picker(),
                     (_, Some("models")) => match Self::active_provider_config() {
                         Ok(provider_config) => {
                             match tokio::task::block_in_place(|| {
@@ -4814,6 +5495,33 @@ impl App {
                     timestamp: chrono::Local::now().into(),
                 });
             }
+            "/apiformat" | "/af" => {
+                let msg = match parts.get(1).copied() {
+                    Some(fmt) if matches!(fmt.to_lowercase().as_str(), "openai" | "anthropic") => {
+                        let fmt_lower = fmt.to_lowercase();
+                        match self.update_client_connection(|connection| {
+                            connection.api_format = Some(fmt_lower.clone());
+                        }) {
+                            Ok(path) => {
+                                format!("Formato de API: {}  —  guardado en {}", fmt_lower, path)
+                            }
+                            Err(error) => format!("No se pudo guardar el formato: {}", error),
+                        }
+                    }
+                    Some(other) => format!(
+                        "Formato '{}' desconocido. Opciones: openai | anthropic",
+                        other
+                    ),
+                    None => {
+                        let current = Self::resolved_api_format();
+                        format!(
+                            "Formato actual: {}  —  Usa /apiformat openai o /apiformat anthropic",
+                            current
+                        )
+                    }
+                };
+                self.push_system_message(msg);
+            }
             "/server" | "/srv" => {
                 let msg = match parts.get(1).copied() {
                     Some("direct") | Some("off") | Some("disable") => {
@@ -4822,6 +5530,14 @@ impl App {
                         }) {
                             Ok(path) => {
                                 self.clear_server_backend_cache();
+                                self.status = if Self::llm_from_env().is_ok() {
+                                    AppStatus::Ready
+                                } else {
+                                    AppStatus::Error(
+                                        "Crea codex-client.toml, ~/.blazer/client.toml o codex-server.toml"
+                                            .to_string(),
+                                    )
+                                };
                                 format!("Modo directo activado  —  guardado en {}", path)
                             }
                             Err(error) => format!("No se pudo cambiar a modo directo: {}", error),
@@ -4833,25 +5549,22 @@ impl App {
                             connection.server_url = Some(url.trim().to_string());
                         }) {
                             Ok(path) => {
-                                let refresh_note =
-                                    match Self::fetch_server_backend_state(url.trim()) {
-                                        Ok(state) => {
-                                            self.update_server_backend_cache(state.clone());
-                                            format!(
-                                                "\nBackend: {} ({})\nModelo: {}",
-                                                state.active_provider_id,
-                                                state.active_provider_label,
-                                                state.active_model.unwrap_or_else(|| "—".into())
-                                            )
-                                        }
-                                        Err(error) => {
-                                            self.clear_server_backend_cache();
-                                            format!(
-                                                "\nNo se pudo leer el backend ahora mismo: {}",
-                                                error
-                                            )
-                                        }
-                                    };
+                                let refresh_note = match self.refresh_server_backend_state() {
+                                    Ok(state) => {
+                                        format!(
+                                            "\nBackend: {}\nModelo: {}",
+                                            Self::server_provider_display_name(&state),
+                                            state.active_model.unwrap_or_else(|| "—".into())
+                                        )
+                                    }
+                                    Err(error) => {
+                                        self.clear_server_backend_cache();
+                                        format!(
+                                            "\nNo se pudo leer el backend ahora mismo: {}",
+                                            error
+                                        )
+                                    }
+                                };
                                 format!(
                                     "Modo server activado\nserver_url: {}\nconfig: {}\nWS chat: {}{}",
                                     url.trim(),
@@ -4912,7 +5625,8 @@ impl App {
                          /mcp ...       — Hub MCP con picker, registry y acciones del server\n\
                          /mode <modo>   — Cambiar modo (actual: {})\n\
                          /model <id>    — Cambiar modelo LLM en caliente\n\
-                         /provider ...  — Configurar provider directo\n\
+                         /provider      — Abrir selector de providers\n\
+                         /provider ...  — Configurar provider / credenciales\n\
                          /provider models — Listar modelos del provider activo\n\
                          /server <url>  — Guardar URL del codex-server\n\
                          /thinking /t   — Toggle pensamiento\n\
@@ -4943,9 +5657,29 @@ impl App {
         self.scroll_offset = usize::MAX;
     }
 
-    fn scroll_up(&mut self) {
+    fn line_scroll_step(&self) -> usize {
+        self.scroll_area
+            .map(|area| (area.visible_height / 4).clamp(3, 12))
+            .unwrap_or(4)
+    }
+
+    fn page_scroll_step(&self) -> usize {
+        self.scroll_area
+            .map(|area| area.visible_height.saturating_sub(2).clamp(6, 24))
+            .unwrap_or(12)
+    }
+
+    fn modal_scroll_step(&self) -> usize {
+        self.chat_area
+            .map(|area| (area.height as usize / 3).clamp(4, 16))
+            .unwrap_or(8)
+    }
+
+    fn scroll_up_by(&mut self, lines: usize) {
         if matches!(self.modal, Some(AppModal::ModelPicker(_))) {
             self.move_model_picker_selection(-1);
+        } else if matches!(self.modal, Some(AppModal::ProviderPicker(_))) {
+            self.move_provider_picker_selection(-1);
         } else if matches!(self.modal, Some(AppModal::SessionPicker(_))) {
             self.move_session_picker_selection(-1);
         } else if matches!(
@@ -4954,15 +5688,17 @@ impl App {
         ) {
             self.move_mcp_picker_selection(-1);
         } else if self.modal.is_some() {
-            self.modal_scroll = self.modal_scroll.saturating_sub(3);
+            self.modal_scroll = self.modal_scroll.saturating_sub(lines.max(1));
         } else {
-            self.scroll_offset = self.scroll_offset.saturating_sub(3);
+            self.scroll_offset = self.scroll_offset.saturating_sub(lines.max(1));
         }
     }
 
-    fn scroll_down(&mut self) {
+    fn scroll_down_by(&mut self, lines: usize) {
         if matches!(self.modal, Some(AppModal::ModelPicker(_))) {
             self.move_model_picker_selection(1);
+        } else if matches!(self.modal, Some(AppModal::ProviderPicker(_))) {
+            self.move_provider_picker_selection(1);
         } else if matches!(self.modal, Some(AppModal::SessionPicker(_))) {
             self.move_session_picker_selection(1);
         } else if matches!(
@@ -4971,10 +5707,28 @@ impl App {
         ) {
             self.move_mcp_picker_selection(1);
         } else if self.modal.is_some() {
-            self.modal_scroll = self.modal_scroll.saturating_add(3);
+            self.modal_scroll = self.modal_scroll.saturating_add(lines.max(1));
         } else {
-            self.scroll_offset = self.scroll_offset.saturating_add(3);
+            self.scroll_offset = self.scroll_offset.saturating_add(lines.max(1));
         }
+    }
+
+    fn scroll_up(&mut self) {
+        let step = if self.modal.is_some() {
+            self.modal_scroll_step()
+        } else {
+            self.line_scroll_step()
+        };
+        self.scroll_up_by(step);
+    }
+
+    fn scroll_down(&mut self) {
+        let step = if self.modal.is_some() {
+            self.modal_scroll_step()
+        } else {
+            self.line_scroll_step()
+        };
+        self.scroll_down_by(step);
     }
 }
 
@@ -5277,15 +6031,7 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
             }
         }
 
-        // Auto-submit queued message (set by MessageComplete drain)
-        if let Some(cmd) = app.pending_command.take() {
-            app.handle_command_async(&cmd).await;
-        }
-
-        if app.pending_submit {
-            app.pending_submit = false;
-            app.handle_submit().await;
-        }
+        app.process_next_queued_command().await;
 
         terminal.draw(|f| ui(f, &mut app))?;
 
@@ -5318,8 +6064,47 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                             // First Ctrl+C → open 2-second confirmation window
                             app.exit_prompt_until = Some(Instant::now() + Duration::from_secs(2));
                         }
+                        (KeyCode::Char('m'), modifiers)
+                            if modifiers.contains(KeyModifiers::CONTROL) && app.modal.is_none() =>
+                        {
+                            app.open_mode_picker();
+                        }
+                        (KeyCode::Char('t'), modifiers)
+                            if modifiers.contains(KeyModifiers::CONTROL)
+                                && modifiers.contains(KeyModifiers::SHIFT)
+                                && app.modal.is_none() =>
+                        {
+                            if !app.command_queue.is_empty() {
+                                app.command_queue.clear();
+                                app.push_system_message("Cola vaciada.");
+                            }
+                        }
+                        (KeyCode::Char('t'), modifiers)
+                            if modifiers.contains(KeyModifiers::CONTROL) && app.modal.is_none() =>
+                        {
+                            if app.queue_next_command_into_input() {
+                                app.push_system_message(
+                                    "Primer elemento de la cola recuperado en el input para editarlo.",
+                                );
+                            }
+                        }
                         (KeyCode::Esc, _) => {
-                            if app.modal.is_some() {
+                            if app.agent_rx.is_some()
+                                || app.status == AppStatus::Generating
+                                || app.status == AppStatus::WaitingApproval
+                            {
+                                app.agent_rx = None;
+                                app.pending_approvals.clear();
+                                app.status = AppStatus::Ready;
+                                app.streaming_response = None;
+                                app.deny_input = None;
+                                app.push_system_message("Generación cancelada por el usuario.");
+                            } else if let Some(AppModal::ProviderPicker(modal)) = app.modal.as_mut()
+                            {
+                                if modal.api_key_step.take().is_some() {
+                                    continue;
+                                }
+                            } else if app.modal.is_some() {
                                 app.close_modal();
                             } else if app.mention_popup_selected.is_some() {
                                 app.mention_popup_selected = None;
@@ -5327,11 +6112,8 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                 app.command_menu_selected = None;
                                 app.input.clear();
                                 app.input_cursor = 0;
-                            } else if app.deny_input.is_some() {
-                                // Cancel deny input → go back to option selection
-                                app.deny_input = None;
-                            } else if !app.pending_approvals.is_empty() {
-                                app.deny_pending_tool();
+                            } else if app.mode_menu_selected.is_some() {
+                                app.mode_menu_selected = None;
                             } else {
                                 app.input.clear();
                                 app.input_cursor = 0;
@@ -5340,6 +6122,9 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                         (KeyCode::Enter, KeyModifiers::NONE) => {
                             if app.modal.is_some() && app.startup_complete {
                                 if app.confirm_model_picker().await {
+                                    continue;
+                                }
+                                if app.confirm_provider_picker().await {
                                     continue;
                                 }
                                 if app.confirm_session_picker().await {
@@ -5363,6 +6148,8 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                     app.input.clear();
                                     app.input_cursor = 0;
                                     app.command_menu_selected = None;
+                                } else if let Some(selected) = app.mode_menu_selected {
+                                    app.apply_mode_selection(selected);
                                 } else if !app.pending_approvals.is_empty() {
                                     if app.deny_input.is_some() {
                                         // Submit deny with optional reason
@@ -5370,11 +6157,21 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                         app.deny_input_cursor = 0;
                                         app.deny_pending_tool();
                                         if !reason.is_empty() {
-                                            app.queued_messages.push_front(format!(
-                                                "No uses esa herramienta. {}",
-                                                reason
-                                            ));
+                                            app.command_queue.push(
+                                                QueuedCommand::UserMessage(format!(
+                                                    "No uses esa herramienta. {}",
+                                                    reason
+                                                )),
+                                                CommandPriority::High,
+                                            );
                                         }
+
+                                        // Abort current generation immediately so the queued rejection takes effect!
+                                        app.agent_rx = None;
+                                        app.streaming_response = None;
+                                        app.pending_approvals.clear();
+                                        app.status = AppStatus::Ready;
+                                        app.push_system_message("Generación detenida por rechazo de herramienta. Redirigiendo orden...");
                                     } else {
                                         match app.approval_selected {
                                             0 => {
@@ -5402,6 +6199,9 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                         (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                             if app.startup_complete {
                                 if app.update_model_picker_filter(Some(c), false) {
+                                    continue;
+                                }
+                                if app.update_provider_picker_filter(Some(c), false) {
                                     continue;
                                 }
                                 if app.update_session_picker_filter(Some(c), false) {
@@ -5495,6 +6295,9 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                             if app.update_model_picker_filter(None, true) {
                                 continue;
                             }
+                            if app.update_provider_picker_filter(None, true) {
+                                continue;
+                            }
                             if app.update_session_picker_filter(None, true) {
                                 continue;
                             }
@@ -5566,6 +6369,15 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                             ) {
                                 continue;
                             }
+                            if app.move_provider_picker_selection(
+                                if modifiers.contains(KeyModifiers::SHIFT) {
+                                    -1
+                                } else {
+                                    1
+                                },
+                            ) {
+                                continue;
+                            }
                             if app.move_session_picker_selection(
                                 if modifiers.contains(KeyModifiers::SHIFT) {
                                     -1
@@ -5615,8 +6427,10 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                 }
                             }
                         }
-                        (KeyCode::Up, _) | (KeyCode::PageUp, _) => {
+                        (KeyCode::Up, _) => {
                             if app.move_model_picker_selection(-1) {
+                                continue;
+                            } else if app.move_provider_picker_selection(-1) {
                                 continue;
                             } else if app.move_session_picker_selection(-1) {
                                 continue;
@@ -5642,6 +6456,9 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                         cur - 1
                                     });
                                 }
+                            } else if app.mode_menu_selected.is_some() {
+                                let cur = app.mode_menu_selected.unwrap_or(0);
+                                app.mode_menu_selected = Some(if cur == 0 { 3 } else { cur - 1 });
                             } else if !app.pending_approvals.is_empty() && app.deny_input.is_none()
                             {
                                 // Navigate approval options
@@ -5654,8 +6471,17 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                 app.scroll_up();
                             }
                         }
-                        (KeyCode::Down, _) | (KeyCode::PageDown, _) => {
+                        (KeyCode::PageUp, _) => {
+                            app.scroll_up_by(if app.modal.is_some() {
+                                app.modal_scroll_step().saturating_mul(2)
+                            } else {
+                                app.page_scroll_step()
+                            });
+                        }
+                        (KeyCode::Down, _) => {
                             if app.move_model_picker_selection(1) {
+                                continue;
+                            } else if app.move_provider_picker_selection(1) {
                                 continue;
                             } else if app.move_session_picker_selection(1) {
                                 continue;
@@ -5673,6 +6499,9 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                     let cur = app.command_menu_selected.unwrap_or(0);
                                     app.command_menu_selected = Some((cur + 1) % filtered.len());
                                 }
+                            } else if app.mode_menu_selected.is_some() {
+                                let cur = app.mode_menu_selected.unwrap_or(0);
+                                app.mode_menu_selected = Some((cur + 1) % 4);
                             } else if !app.pending_approvals.is_empty() && app.deny_input.is_none()
                             {
                                 // Navigate approval options
@@ -5680,6 +6509,13 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                             } else {
                                 app.scroll_down();
                             }
+                        }
+                        (KeyCode::PageDown, _) => {
+                            app.scroll_down_by(if app.modal.is_some() {
+                                app.modal_scroll_step().saturating_mul(2)
+                            } else {
+                                app.page_scroll_step()
+                            });
                         }
                         _ => {}
                     }
@@ -5749,12 +6585,14 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         return;
     }
 
+    let input_height = if app.command_queue.is_empty() { 4 } else { 5 };
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(2),
             Constraint::Min(0),
-            Constraint::Length(4),
+            Constraint::Length(input_height),
             Constraint::Length(1),
         ])
         .split(f.size());
@@ -5771,12 +6609,15 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
     // Popups (above input, below modal)
     render_command_menu(f, chunks[2], app, &theme);
     render_mention_popup(f, chunks[2], app, &theme);
+    render_mode_popup(f, chunks[2], app, &theme);
 
     // Render modal on top if open
     if let Some(AppModal::Tool(tool_modal)) = app.modal.as_ref() {
         render_tool_modal(f, app, tool_modal, &theme);
     } else if matches!(app.modal.as_ref(), Some(AppModal::ModelPicker(_))) {
         render_model_picker_modal(f, app, &theme);
+    } else if matches!(app.modal.as_ref(), Some(AppModal::ProviderPicker(_))) {
+        render_provider_picker_modal(f, app, &theme);
     } else if matches!(app.modal.as_ref(), Some(AppModal::SessionPicker(_))) {
         render_session_picker_modal(f, app, &theme);
     } else if matches!(app.modal.as_ref(), Some(AppModal::McpActionPicker(_))) {
@@ -5948,71 +6789,6 @@ fn render_startup(f: &mut ratatui::Frame, app: &App, theme: &Theme) {
     }
 }
 
-fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Theme) {
-    let session_name = app
-        .session
-        .as_ref()
-        .map(|s| s.name.as_str())
-        .unwrap_or("Sin sesion");
-    let time_str = chrono::Local::now().format("%H:%M").to_string();
-
-    let title = Line::from(vec![
-        Span::styled(
-            " BLAZER ",
-            Style::default()
-                .fg(theme.bg)
-                .bg(theme.primary)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  "),
-        Span::styled(session_name, Style::default().fg(theme.fg)),
-        Span::raw("  "),
-        Span::styled(
-            match app.mode.as_str() {
-                "edit" => "✍ edit",
-                "auto" => "⚡ auto",
-                "plan" => "📋 plan",
-                "question" => "❓ question",
-                _ => &app.mode,
-            },
-            Style::default().fg(match app.mode.as_str() {
-                "edit" => theme.primary,
-                "auto" => theme.success,
-                "plan" => theme.accent,
-                _ => theme.warning,
-            }),
-        ),
-        Span::raw("  "),
-        Span::styled(&time_str, Style::default().fg(theme.fg_dim)),
-    ]);
-
-    let right_text = if area.width >= 110 {
-        app.context_meter_text()
-    } else {
-        app.context_usage_text()
-    };
-    let sections = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-        .split(area);
-
-    f.render_widget(
-        Block::default()
-            .borders(Borders::BOTTOM)
-            .border_style(Style::default().fg(theme.bg_alt)),
-        area,
-    );
-    f.render_widget(Paragraph::new(title), sections[0]);
-    f.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            truncate_inline(&right_text, sections[1].width.saturating_sub(1) as usize),
-            Style::default().fg(theme.fg_dim),
-        )))
-        .alignment(Alignment::Right),
-        sections[1],
-    );
-}
-
 fn push_wrapped_prefixed_lines(
     lines: &mut Vec<Line>,
     current_y: &mut u16,
@@ -6119,6 +6895,25 @@ fn apply_selection_highlight(frame: &mut ratatui::Frame, app: &mut App, theme: &
         text.pop();
     }
     app.selection_text = text;
+}
+
+fn format_tool_args_summary(args: &serde_json::Value) -> String {
+    if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
+        cmd.to_string()
+    } else if let Some(query) = args.get("query").and_then(|v| v.as_str()) {
+        let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        if path.is_empty() {
+            query.to_string()
+        } else {
+            format!("\"{}\" in {}", query, path)
+        }
+    } else if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+        path.to_string()
+    } else if let Some(url) = args.get("url").and_then(|v| v.as_str()) {
+        url.to_string()
+    } else {
+        String::new()
+    }
 }
 
 fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &Theme) {
@@ -6232,7 +7027,8 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
         // Tools
         for tool in &msg.tools {
             let is_collapsed = app.collapsed_tools.contains(&tool.id);
-            let path = tool.args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let actual_path = tool.args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let path_or_summary = format_tool_args_summary(&tool.args);
             let is_read_only = tool.tool_name == "read_file";
             let tool_icon_str = ToolType::from_name(&tool.tool_name)
                 .map(|tt| tt.icon().to_string())
@@ -6258,7 +7054,7 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
                     Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(" "),
-                Span::styled(path, Style::default().fg(theme.fg_dim)),
+                Span::styled(path_or_summary, Style::default().fg(theme.fg_dim)),
                 Span::raw("  "),
                 Span::styled(status_icon, Style::default().fg(status_color)),
             ];
@@ -6323,7 +7119,7 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
             if is_read_only {
                 if let Some(result) = &tool.result {
                     let preview = preview_text_block(&result.output, READ_ONLY_TOOL_PREVIEW_LINES);
-                    if looks_like_markdown_path(path) {
+                    if looks_like_markdown_path(actual_path) {
                         for rendered_line in render_markdown_prefixed(
                             &preview.visible_text,
                             inner.width as usize,
@@ -6564,6 +7360,40 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
                 }
             }
 
+            for tool in &stream.tool_results {
+                let tool_icon_str = ToolType::from_name(&tool.tool_name)
+                    .map(|tt| tt.icon().to_string())
+                    .unwrap_or_else(|| "⚙".to_string());
+                let (status_icon, status_color) = match &tool.status {
+                    ToolStatus::Success { .. } => ("✓", theme.success),
+                    ToolStatus::Error { .. } => ("✗", theme.error),
+                    ToolStatus::Running { .. } => ("◐", theme.warning),
+                    ToolStatus::AwaitingApproval => ("?", theme.warning),
+                    ToolStatus::Rejected => ("✕", theme.error),
+                    ToolStatus::Pending => ("○", theme.fg_dim),
+                };
+                let tl = Line::from(vec![
+                    Span::styled("▌ ", Style::default().fg(theme.bg_alt)),
+                    Span::styled(
+                        format!("{} ", tool_icon_str),
+                        Style::default().fg(status_color),
+                    ),
+                    Span::styled(
+                        tool.tool_name.clone(),
+                        Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(
+                        format_tool_args_summary(&tool.args),
+                        Style::default().fg(theme.fg_dim),
+                    ),
+                    Span::raw("  "),
+                    Span::styled(status_icon, Style::default().fg(status_color)),
+                ]);
+                current_y += visual_height_of(&tl, inner.width as usize);
+                lines.push(tl);
+            }
+
             let content = &stream.content;
             let push_stream_lines = |lines: &mut Vec<Line>, current_y: &mut u16, text: &str| {
                 for rendered_line in render_markdown_prefixed(
@@ -6615,15 +7445,7 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
             let icon = ToolType::from_name(&a.tool_name)
                 .map(|t| t.icon().to_string())
                 .unwrap_or_else(|| "⚙".to_string());
-            (
-                a.tool_name.clone(),
-                icon,
-                a.args
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-            )
+            (a.tool_name.clone(), icon, format_tool_args_summary(&a.args))
         };
 
         lines.push(Line::from(""));
@@ -6737,46 +7559,10 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
         app.scroll_offset = app.scroll_offset.min(max_scroll);
     }
 
-    // ── Virtualización: solo renderizar líneas cercanas al viewport ──
-    const MAX_RENDER_LINES: usize = 70;
-    let (para_lines, para_scroll): (Vec<Line>, u16) = if lines.len() > MAX_RENDER_LINES {
-        let mut vis_sum = 0usize;
-        let mut start_idx = 0usize;
-        let mut vis_at_start = 0usize;
-        let target = app.scroll_offset.saturating_sub(30);
-        let mut found = false;
-        for (i, line) in lines.iter().enumerate() {
-            let vl = visual_height_of(line, line_width) as usize;
-            if vis_sum >= target {
-                start_idx = i;
-                vis_at_start = vis_sum;
-                found = true;
-                break;
-            }
-            vis_sum += vl;
-        }
-        if !found {
-            (lines, app.scroll_offset as u16)
-        } else {
-            let end_idx = (start_idx + MAX_RENDER_LINES).min(lines.len());
-            let ps = app.scroll_offset.saturating_sub(vis_at_start) as u16;
-            (
-                lines
-                    .into_iter()
-                    .skip(start_idx)
-                    .take(end_idx - start_idx)
-                    .collect(),
-                ps,
-            )
-        }
-    } else {
-        (lines, app.scroll_offset as u16)
-    };
-
     f.render_widget(
-        Paragraph::new(para_lines)
+        Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .scroll((para_scroll, 0)),
+            .scroll((app.scroll_offset.min(u16::MAX as usize) as u16, 0)),
         inner,
     );
 
@@ -6837,6 +7623,32 @@ fn render_input_area(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Them
     let inner = block.inner(area);
     f.render_widget(block, area);
 
+    let (queue_area, input_area) = if app.command_queue.is_empty() || inner.height <= 1 {
+        (None, inner)
+    } else {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        (Some(split[0]), split[1])
+    };
+
+    if let Some(queue_area) = queue_area {
+        let preview = app
+            .queued_command_preview()
+            .unwrap_or_else(|| "cola vacía".into());
+        let queue_line = Line::from(vec![
+            Span::styled("⏳ ", Style::default().fg(theme.warning)),
+            Span::styled("En cola: ", Style::default().fg(theme.warning)),
+            Span::styled(preview, Style::default().fg(theme.fg)),
+            Span::styled(
+                "  ·  Ctrl+Q editar  ·  Ctrl+Shift+Q vaciar",
+                Style::default().fg(theme.fg_dim),
+            ),
+        ]);
+        f.render_widget(Paragraph::new(queue_line), queue_area);
+    }
+
     let cursor_visible = app.frame_count % 20 < 15;
     let cursor_style = if cursor_visible {
         Style::default().fg(theme.bg).bg(theme.primary)
@@ -6846,7 +7658,7 @@ fn render_input_area(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Them
     let text_style = Style::default().fg(theme.fg);
     let prefix_first = "> ";
     let prefix_next = "  ";
-    let available = inner.width.saturating_sub(2).max(1) as usize;
+    let available = input_area.width.saturating_sub(2).max(1) as usize;
 
     let before = &app.input[..app.input_cursor];
     let cursor_char = app.input[app.input_cursor..].chars().next().unwrap_or(' ');
@@ -6906,89 +7718,10 @@ fn render_input_area(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Them
         ]));
     }
 
-    let visible_count = inner.height as usize;
+    let visible_count = input_area.height as usize;
     let start = wrapped.len().saturating_sub(visible_count);
     let visible = wrapped.into_iter().skip(start).collect::<Vec<_>>();
-    f.render_widget(Paragraph::new(visible), inner);
-}
-
-fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Theme) {
-    // Exit confirmation takes over the whole status bar
-    if app.exit_prompt_until.map_or(false, |t| Instant::now() < t) {
-        f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(
-                    " ⚠  Presiona Ctrl+C de nuevo para salir  ⚠ ",
-                    Style::default()
-                        .fg(theme.bg)
-                        .bg(theme.error)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("  (Esc para cancelar)", Style::default().fg(theme.fg_dim)),
-            ])),
-            area,
-        );
-        return;
-    }
-
-    let (icon, text, color) = match &app.status {
-        AppStatus::Starting => ("◐", "Starting".to_string(), theme.warning),
-        AppStatus::Ready => ("◉", "Listo".to_string(), theme.success),
-        AppStatus::Generating => {
-            // Show context-aware status based on what tool is active (opencode pattern)
-            let ctx = if let Some(ref stream) = app.streaming_response {
-                if let Some(last_tool) = stream.tool_results.last() {
-                    match last_tool.tool_name.as_str() {
-                        "read_file" => "Leyendo archivo...",
-                        "write_file" => "Escribiendo archivo...",
-                        "edit_file" => "Editando archivo...",
-                        "grep" | "glob" | "search" => "Buscando en el proyecto...",
-                        "bash" => "Ejecutando comando...",
-                        "git" => "Consultando git...",
-                        _ => "Procesando...",
-                    }
-                } else if !stream.thinking.is_empty() {
-                    "Razonando..."
-                } else {
-                    "Generando..."
-                }
-            } else {
-                "Generando..."
-            };
-            ("◐", ctx.to_string(), theme.accent)
-        }
-        AppStatus::WaitingApproval => (
-            "⚠",
-            "Pendiente: ↑↓ navegar  Enter confirmar  1/2/3 atajo  Esc cancelar".to_string(),
-            theme.warning,
-        ),
-        AppStatus::Error(m) => ("✗", m.clone(), theme.error),
-        _ => ("●", "Ready".to_string(), theme.success),
-    };
-
-    // Show queued count if messages are waiting
-    let queue_hint = if !app.queued_messages.is_empty() {
-        format!(" · {} en cola", app.queued_messages.len())
-    } else {
-        String::new()
-    };
-
-    let shortcuts = if matches!(app.status, AppStatus::WaitingApproval) {
-        "↑↓ navegar · Enter confirmar · 1/2/3 atajo · Esc cancelar".to_string()
-    } else {
-        "Ctrl+C copia selección · Ctrl+C×2 salir · Ctrl+Backspace/Delete palabra · Tab completa"
-            .to_string()
-    };
-
-    let status = Line::from(vec![
-        Span::styled(format!(" {} {} ", icon, text), Style::default().fg(color)),
-        Span::styled(
-            format!("│ {}{}", shortcuts, queue_hint),
-            Style::default().fg(theme.fg_dim),
-        ),
-    ]);
-
-    f.render_widget(Paragraph::new(status), area);
+    f.render_widget(Paragraph::new(visible), input_area);
 }
 
 /// Render the slash-command popup menu above the input area
@@ -7135,157 +7868,71 @@ fn render_mention_popup(f: &mut ratatui::Frame, input_area: Rect, app: &mut App,
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Render tool modal with diff view
-fn render_tool_modal(f: &mut ratatui::Frame, app: &App, modal: &ToolModal, theme: &Theme) {
-    let area = f.size();
+/// Render the mode selection drop-up above the status bar
+fn render_mode_popup(f: &mut ratatui::Frame, input_area: Rect, app: &mut App, theme: &Theme) {
+    if app.mode_menu_selected.is_none() {
+        return;
+    }
 
-    // Modal size: 80% of screen, centered
-    let modal_width = (area.width as f32 * 0.85) as u16;
-    let modal_height = (area.height as f32 * 0.8) as u16;
-    let modal_x = (area.width - modal_width) / 2;
-    let modal_y = (area.height - modal_height) / 2;
-    let modal_area = Rect::new(modal_x, modal_y, modal_width, modal_height);
+    let modes = [
+        ("coder", "💻 Editor  - Programación con herramientas"),
+        ("auto", "⚡ Auto    - Ejecución autónoma (sin preguntar)"),
+        ("plan", "📋 Plan    - Solo lectura y exploración"),
+        (
+            "question",
+            "💬 Chat    - Conversación pura sin herramientas",
+        ),
+    ];
 
-    // Clear background
-    f.render_widget(Clear, modal_area);
+    let menu_height = (modes.len() + 2) as u16;
+    let menu_width = 52u16.min(f.size().width);
 
-    // Modal border
-    let title = format!(" {} {} ", modal.tool_icon, modal.tool_name);
+    // Position it at the bottom left, above the mode indicator in status bar
+    // Since input_area is chunks[2], and status bar is chunks[3]
+    let menu_y = f.size().height.saturating_sub(menu_height + 1);
+    let menu_area = Rect::new(0, menu_y, menu_width, menu_height);
+
+    f.render_widget(Clear, menu_area);
+
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.primary))
+        .border_style(Style::default().fg(theme.accent))
         .title(Span::styled(
-            title,
+            " 🤖 Cambiar Modo ",
             Style::default()
-                .fg(theme.primary)
+                .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
-        ))
-        .title_alignment(Alignment::Left)
-        .style(Style::default().bg(theme.bg));
+        ));
+    let inner = block.inner(menu_area);
+    f.render_widget(block, menu_area);
 
-    let inner = block.inner(modal_area);
-    f.render_widget(block, modal_area);
+    let selected = app.mode_menu_selected.unwrap_or(0);
+    let mut lines: Vec<Line> = Vec::new();
 
-    // Header: file path and status
-    let header_area = Rect::new(inner.x, inner.y, inner.width, 2);
-    let header = vec![
-        Line::from(vec![
-            Span::styled("File: ", Style::default().fg(theme.fg_dim)),
-            Span::styled(&modal.file_path, Style::default().fg(theme.fg)),
-            Span::raw("    "),
-            Span::styled(&modal.status, Style::default().fg(theme.success)),
-            Span::raw("  "),
-            Span::styled(&modal.duration, Style::default().fg(theme.fg_dim)),
-        ]),
-        Line::from(Span::styled(
-            "─".repeat(inner.width as usize),
-            Style::default().fg(theme.bg_alt),
-        )),
-    ];
-    f.render_widget(Paragraph::new(header), header_area);
+    for (idx, &(_mode_id, label)) in modes.iter().enumerate() {
+        let is_sel = idx == selected;
 
-    // Content area
-    let content_area = Rect::new(
-        inner.x,
-        inner.y + 2,
-        inner.width,
-        inner.height.saturating_sub(3),
-    );
+        let (bullet, style_main) = if is_sel {
+            ("●", Style::default().fg(theme.bg).bg(theme.accent))
+        } else {
+            ("○", Style::default().fg(theme.fg))
+        };
 
-    if modal.is_diff && !modal.is_creation {
-        // Side-by-side diff
-        let diff_chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(content_area);
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {} ", bullet), style_main.clone()),
+            Span::styled(format!("{}", label), style_main),
+        ]));
 
-        // Left side (Old)
-        render_diff_column(
-            f,
-            diff_chunks[0],
-            &modal.left_lines,
-            app.modal_scroll,
-            theme,
-            "Original",
-        );
-        // Right side (New)
-        render_diff_column(
-            f,
-            diff_chunks[1],
-            &modal.right_lines,
-            app.modal_scroll,
-            theme,
-            "Nuevo",
-        );
-    } else if modal.is_creation {
-        // Single column for creation (all green)
-        render_diff_column(
-            f,
-            content_area,
-            &modal.right_lines,
-            app.modal_scroll,
-            theme,
-            "Archivo Nuevo",
-        );
-    } else if !modal.output_lines.is_empty() {
-        // Output view (for bash, search, etc.)
-        let mut lines = Vec::new();
-        for (i, line) in modal.output_lines.iter().enumerate() {
-            lines.push(Line::from(vec![
-                Span::styled(format!("{:4} ", i + 1), Style::default().fg(theme.fg_dim)),
-                Span::styled(line, Style::default().fg(theme.fg)),
-            ]));
-        }
-        let scroll = app
-            .modal_scroll
-            .min(lines.len().saturating_sub(content_area.height as usize));
-        let visible: Vec<Line> = lines
-            .into_iter()
-            .skip(scroll)
-            .take(content_area.height as usize)
-            .collect();
-        f.render_widget(
-            Paragraph::new(visible).wrap(Wrap { trim: false }),
-            content_area,
-        );
-    } else {
-        // Standard code view
-        let mut lines = Vec::new();
-        for diff_line in &modal.diff_lines {
-            let line_num = match diff_line.line_number {
-                Some(n) => format!("{:4} ", n),
-                None => "     ".into(),
-            };
-            lines.push(Line::from(vec![
-                Span::styled(line_num, Style::default().fg(theme.fg_dim)),
-                Span::styled(&diff_line.content, Style::default().fg(theme.fg)),
-            ]));
-        }
-        let scroll = app
-            .modal_scroll
-            .min(lines.len().saturating_sub(content_area.height as usize));
-        let visible: Vec<Line> = lines
-            .into_iter()
-            .skip(scroll)
-            .take(content_area.height as usize)
-            .collect();
-        f.render_widget(
-            Paragraph::new(visible).wrap(Wrap { trim: false }),
-            content_area,
-        );
+        // Add clickable region
+        let y = inner.y + idx as u16;
+        app.clickable_regions.push(ClickableRegion {
+            rect: Rect::new(inner.x, y, inner.width, 1),
+            action: ClickAction::SelectMode(idx),
+        });
     }
 
-    // Footer
-    let footer_area = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
-    f.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            " Esc para cerrar │ Scroll: ↑↓ o rueda",
-            Style::default().fg(theme.fg_dim),
-        )))
-        .alignment(Alignment::Center),
-        footer_area,
-    );
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_model_picker_modal(f: &mut ratatui::Frame, app: &mut App, theme: &Theme) {
@@ -7408,6 +8055,218 @@ fn render_model_picker_modal(f: &mut ratatui::Frame, app: &mut App, theme: &Them
         format!(" {} modelos disponibles ", total)
     } else {
         format!(" {} / {} modelos visibles ", shown, total)
+    };
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            footer_text,
+            Style::default().fg(theme.fg_dim),
+        )))
+        .alignment(Alignment::Center),
+        footer,
+    );
+}
+
+fn render_provider_picker_modal(f: &mut ratatui::Frame, app: &mut App, theme: &Theme) {
+    let Some(AppModal::ProviderPicker(modal)) = app.modal.as_mut() else {
+        return;
+    };
+
+    let area = f.size();
+    let modal_width = (area.width as f32 * 0.7) as u16;
+    let modal_height = (area.height as f32 * 0.58) as u16;
+    let modal_x = (area.width - modal_width) / 2;
+    let modal_y = (area.height - modal_height) / 2;
+    let modal_area = Rect::new(modal_x, modal_y, modal_width, modal_height);
+
+    f.render_widget(Clear, modal_area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.primary))
+        .title(Span::styled(
+            format!(" {} ", modal.title),
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .style(Style::default().bg(theme.bg));
+
+    let inner = block.inner(modal_area);
+    f.render_widget(block, modal_area);
+
+    // --- API key step: show key entry UI instead of the provider list ---
+    if let Some(ref step) = modal.api_key_step {
+        let header = Rect::new(inner.x, inner.y, inner.width, 3);
+        let header_lines = vec![
+            Line::from(vec![
+                Span::styled("Provider: ", Style::default().fg(theme.fg_dim)),
+                Span::styled(
+                    &step.provider_id,
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(Span::styled(
+                "Enter confirmar │ Esc volver a la lista",
+                Style::default().fg(theme.fg_dim),
+            )),
+            Line::from(Span::styled(
+                "La API key se enviara al server y se guardara de forma segura.",
+                Style::default().fg(theme.fg_dim),
+            )),
+        ];
+        f.render_widget(Paragraph::new(header_lines), header);
+
+        let input_area = Rect::new(inner.x, inner.y + 4, inner.width, 3);
+        let masked: String = "*".repeat(step.input.chars().count());
+        let input_block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.accent))
+            .title(Span::styled(
+                " API Key ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .style(Style::default().bg(theme.bg));
+        let input_inner = input_block.inner(input_area);
+        f.render_widget(input_block, input_area);
+        f.render_widget(
+            Paragraph::new(if step.input.is_empty() {
+                Line::from(Span::styled(
+                    "Escribe tu API key...",
+                    Style::default().fg(theme.fg_dim),
+                ))
+            } else {
+                Line::from(Span::styled(masked, Style::default().fg(theme.fg)))
+            }),
+            input_inner,
+        );
+        return;
+    }
+
+    // --- Normal provider list ---
+    let header = Rect::new(inner.x, inner.y, inner.width, 4);
+    let header_lines = vec![
+        Line::from(vec![
+            Span::styled("Contexto: ", Style::default().fg(theme.fg_dim)),
+            Span::styled(&modal.subtitle, Style::default().fg(theme.fg)),
+        ]),
+        Line::from(Span::styled(
+            "↑↓ o Tab navegar │ Enter aplicar │ Esc cerrar",
+            Style::default().fg(theme.fg_dim),
+        )),
+        Line::from(vec![
+            Span::styled("Filtro regex: ", Style::default().fg(theme.fg_dim)),
+            Span::styled(
+                if modal.filter.is_empty() {
+                    ".*"
+                } else {
+                    modal.filter.as_str()
+                },
+                Style::default().fg(theme.accent),
+            ),
+        ]),
+        Line::from(Span::styled(
+            modal
+                .regex_error
+                .as_deref()
+                .unwrap_or("Selecciona un provider; el cambio se aplica por el flujo normal del server/config."),
+            Style::default().fg(if modal.regex_error.is_some() {
+                theme.error
+            } else {
+                theme.fg_dim
+            }),
+        )),
+    ];
+    f.render_widget(Paragraph::new(header_lines), header);
+
+    let body = Rect::new(
+        inner.x,
+        inner.y + 4,
+        inner.width,
+        inner.height.saturating_sub(5),
+    );
+
+    let mut lines = Vec::new();
+    let visible_rows = body.height.max(1) as usize;
+    if !modal.filtered_indices.is_empty() {
+        if modal.selected < modal.scroll {
+            modal.scroll = modal.selected;
+        } else if modal.selected >= modal.scroll + visible_rows {
+            modal.scroll = modal.selected + 1 - visible_rows;
+        }
+    } else {
+        modal.scroll = 0;
+    }
+
+    if modal.filtered_indices.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " Sin coincidencias para el filtro actual ",
+            Style::default().fg(theme.fg_dim),
+        )));
+    } else {
+        for (visible_idx, &entry_idx) in modal
+            .filtered_indices
+            .iter()
+            .enumerate()
+            .skip(modal.scroll)
+            .take(visible_rows)
+        {
+            let entry = &modal.entries[entry_idx];
+            let is_selected = visible_idx == modal.selected;
+            let bullet = if entry.current {
+                "◆"
+            } else if is_selected {
+                "●"
+            } else {
+                "○"
+            };
+            let style = if is_selected {
+                Style::default().fg(theme.bg).bg(theme.primary)
+            } else if entry.current {
+                Style::default().fg(theme.success)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            let detail_style = if is_selected {
+                Style::default().fg(theme.bg).bg(theme.primary)
+            } else {
+                Style::default().fg(theme.fg_dim)
+            };
+            let source_badge = match entry.source {
+                ProviderPickerSource::Server => "server",
+                ProviderPickerSource::Direct => "direct",
+            };
+            let key_badge = if !entry.api_key_configured {
+                Span::styled("  [sin API key]", Style::default().fg(theme.warning))
+            } else {
+                Span::raw("")
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {} ", bullet), style),
+                Span::styled(&entry.label, style.add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!("  [{}]  {}", source_badge, entry.detail),
+                    detail_style,
+                ),
+                key_badge,
+            ]));
+        }
+    }
+
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
+
+    let footer = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+    let total = modal.entries.len();
+    let shown = modal.filtered_indices.len();
+    let footer_text = if shown == total {
+        format!(" {} providers visibles ", total)
+    } else {
+        format!(" {} / {} providers visibles ", shown, total)
     };
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -7868,76 +8727,4 @@ fn render_mcp_registry_picker_modal(f: &mut ratatui::Frame, app: &mut App, theme
         ))]
     };
     f.render_widget(Paragraph::new(detail_lines), detail_area);
-}
-
-fn render_diff_column(
-    f: &mut ratatui::Frame,
-    area: Rect,
-    lines: &[DiffLine],
-    scroll: usize,
-    theme: &Theme,
-    title: &str,
-) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.bg_alt))
-        .title(Span::styled(
-            format!(" {} ", title),
-            Style::default().fg(theme.fg_dim),
-        ));
-
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    let mut ui_lines = Vec::new();
-    for diff_line in lines {
-        let (prefix, line_style, num_style) = match diff_line.diff_type {
-            DiffType::Added => (
-                "+",
-                Style::default()
-                    .fg(theme.diff_added)
-                    .bg(Color::Rgb(20, 40, 20)),
-                Style::default().fg(theme.diff_added),
-            ),
-            DiffType::Removed => (
-                "-",
-                Style::default()
-                    .fg(theme.diff_removed)
-                    .bg(Color::Rgb(40, 20, 20)),
-                Style::default().fg(theme.diff_removed),
-            ),
-            DiffType::Context => (
-                " ",
-                Style::default().fg(theme.fg),
-                Style::default().fg(theme.fg_dim),
-            ),
-            DiffType::Header => (
-                "",
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
-                Style::default().fg(theme.accent),
-            ),
-        };
-
-        let line_num = match diff_line.line_number {
-            Some(n) => format!("{:3} ", n),
-            None => "    ".into(),
-        };
-
-        ui_lines.push(Line::from(vec![
-            Span::styled(line_num, num_style),
-            Span::styled(format!("{} ", prefix), line_style),
-            Span::styled(&diff_line.content, line_style),
-        ]));
-    }
-
-    let scroll = scroll.min(ui_lines.len().saturating_sub(inner.height as usize));
-    let visible: Vec<Line> = ui_lines
-        .into_iter()
-        .skip(scroll)
-        .take(inner.height as usize)
-        .collect();
-
-    f.render_widget(Paragraph::new(visible).wrap(Wrap { trim: false }), inner);
 }

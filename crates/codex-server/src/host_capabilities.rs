@@ -4,7 +4,7 @@ use codex_common::{load_all_memory_files, ClientSurface, MemoryScope, PromptWork
 use codex_core::{find_project_root, run_git};
 use serde_json::{json, Value};
 
-use crate::backend::BackendProviderHandle;
+use crate::backend::BackendRouteHandles;
 use crate::config::Config;
 use crate::files::{
     artifacts_dir, attachments_dir, current_workspace_id, logs_dir, repo_worktree_dir, scratch_dir,
@@ -113,11 +113,18 @@ fn available_host_tools_json(
 ) -> Vec<Value> {
     let tools = [
         ToolType::ReadFile,
+        ToolType::WriteFile,
+        ToolType::EditFile,
         ToolType::ListDir,
+        ToolType::MoveFile,
+        ToolType::CopyFile,
         ToolType::Grep,
         ToolType::Glob,
         ToolType::Bash,
         ToolType::Git,
+        ToolType::WorkspaceExec,
+        ToolType::ArtifactList,
+        ToolType::ArtifactPublish,
         ToolType::ToolSearch,
         ToolType::HostCapabilities,
         ToolType::WebFetch,
@@ -206,11 +213,14 @@ fn tool_profiles_json() -> Value {
 
 pub fn build_host_capabilities_manifest(
     config: &Config,
-    backend: &BackendProviderHandle,
+    routes: &BackendRouteHandles,
     surface: ClientSurface,
     workload: PromptWorkload,
     session_id: Option<&str>,
 ) -> Value {
+    let backend = &routes.agent;
+    let fim_backend = &routes.fim;
+    let vision_backend = &routes.vision;
     let cwd = std::env::current_dir().ok();
     let project_root = find_project_root(cwd.as_deref());
     let workspace_id = current_workspace_id();
@@ -253,7 +263,7 @@ pub fn build_host_capabilities_manifest(
         .collect::<Vec<_>>();
     let tool_inventory = available_host_tools_json(
         config.backend.allow_outbound_api,
-        backend.config.vision_supported,
+        vision_backend.config.vision_supported,
         has_mcp,
     );
 
@@ -286,11 +296,40 @@ pub fn build_host_capabilities_manifest(
             "contextSize": backend.config.context_size,
             "visionSupported": backend.config.vision_supported,
             "allowOutboundApi": config.backend.allow_outbound_api,
+            "routes": {
+                "agent": {
+                    "configuredProviderId": Value::Null,
+                    "providerId": backend.id,
+                    "providerKind": backend.config.provider,
+                    "providerLabel": backend.config.display_name(&backend.id),
+                    "baseUrl": backend.config.base_url,
+                    "model": backend.config.model_name,
+                    "visionSupported": backend.config.vision_supported,
+                },
+                "fim": {
+                    "configuredProviderId": routes.configured_fim_provider_id,
+                    "providerId": fim_backend.id,
+                    "providerKind": fim_backend.config.provider,
+                    "providerLabel": fim_backend.config.display_name(&fim_backend.id),
+                    "baseUrl": fim_backend.config.base_url,
+                    "model": fim_backend.config.model_name,
+                    "visionSupported": fim_backend.config.vision_supported,
+                },
+                "vision": {
+                    "configuredProviderId": routes.configured_vision_provider_id,
+                    "providerId": vision_backend.id,
+                    "providerKind": vision_backend.config.provider,
+                    "providerLabel": vision_backend.config.display_name(&vision_backend.id),
+                    "baseUrl": vision_backend.config.base_url,
+                    "model": vision_backend.config.model_name,
+                    "visionSupported": vision_backend.config.vision_supported,
+                }
+            }
         },
         "limits": {
             "contextSize": backend.config.context_size,
             "allowOutboundApi": config.backend.allow_outbound_api,
-            "visionSupported": backend.config.vision_supported,
+            "visionSupported": vision_backend.config.vision_supported,
             "hardIsolation": false,
             "notes": [
                 "The host uses per-session workspaces and optional repo worktrees, not VM-grade isolation.",
@@ -339,7 +378,7 @@ pub fn build_host_capabilities_manifest(
                 "spreadsheet": true,
                 "docx": true,
                 "pdf": true,
-                "image": backend.config.vision_supported,
+                "image": vision_backend.config.vision_supported,
                 "audio": false,
                 "video": false,
             },
@@ -349,8 +388,8 @@ pub fn build_host_capabilities_manifest(
                 "markdown": "inline preview",
                 "spreadsheet": "text preview for text-like inputs",
                 "docx": "basic text extraction",
-                "pdf": "stored only; no native text extraction yet",
-                "image": if backend.config.vision_supported { "can be sent to vision-capable models" } else { "stored only; active model is not vision-capable" },
+                "pdf": "text extraction via pdf-extract when parsing succeeds",
+                "image": if vision_backend.config.vision_supported { "can be sent to the configured vision-capable backend" } else { "stored only; no configured backend currently supports vision" },
                 "audio": "not supported yet",
                 "video": "not supported yet",
             },
@@ -360,17 +399,24 @@ pub fn build_host_capabilities_manifest(
             ]
         },
         "multimodal": {
-            "imageInput": backend.config.vision_supported,
+            "imageInput": vision_backend.config.vision_supported,
             "audioInput": false,
             "videoInput": false,
             "notes": [
-                "Image understanding depends on the active backend model supporting vision.",
+                "Image understanding depends on the configured vision route supporting vision.",
                 "Audio and video ingestion are not wired yet; files can still be stored in attachments for later host-side processing."
             ]
         },
         "artifacts": {
             "generationSupported": true,
+            "publishSupported": true,
+            "listSupported": true,
             "downloadSupported": true,
+            "rest": {
+                "list": "GET /api/artifacts/:session_id",
+                "publish": "POST /api/artifacts/publish/:session_id",
+                "download": "GET /api/artifacts/download/:session_id/:artifact_id"
+            },
             "expectedUsage": [
                 "Place final user-facing files here.",
                 "Use scratch for temporary conversion steps, then promote only the final result to artifacts."
@@ -459,6 +505,20 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
         .and_then(|value| value.get("model"))
         .and_then(|value| value.as_str())
         .unwrap_or("unspecified");
+    let fim_model = manifest
+        .get("backend")
+        .and_then(|value| value.get("routes"))
+        .and_then(|value| value.get("fim"))
+        .and_then(|value| value.get("model"))
+        .and_then(|value| value.as_str())
+        .unwrap_or(model);
+    let vision_model = manifest
+        .get("backend")
+        .and_then(|value| value.get("routes"))
+        .and_then(|value| value.get("vision"))
+        .and_then(|value| value.get("model"))
+        .and_then(|value| value.as_str())
+        .unwrap_or(fim_model);
     let mcp_servers = manifest
         .get("mcp")
         .and_then(|value| value.get("configuredServers"))
@@ -491,7 +551,7 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
     };
 
     format!(
-        "This run is server-managed. If you need exact host details, call host_capabilities(topic?: str).\nActive backend: {} / {}.\nPreferred generated-file area: {}.\nUploaded inputs for this session live under: {}.\nUseful detail topics: tools, workspace, storage, attachments, artifacts, memory, git, mcp, policy.\nDo not assume VM-grade isolation unless host_capabilities explicitly says so.{}{}",
-        provider, model, artifacts_dir, attachments_dir, git_hint, mcp_hint
+        "This run is server-managed. If you need exact host details, call host_capabilities(topic?: str).\nAgent backend: {} / {}.\nFIM backend model: {}.\nVision backend model: {}.\nPreferred generated-file area: {}.\nUploaded inputs for this session live under: {}.\nUseful detail topics: tools, workspace, storage, attachments, artifacts, memory, git, mcp, policy, backend.\nDo not assume VM-grade isolation unless host_capabilities explicitly says so.{}{}",
+        provider, model, fim_model, vision_model, artifacts_dir, attachments_dir, git_hint, mcp_hint
     )
 }

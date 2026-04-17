@@ -21,6 +21,7 @@
       "baseUrl": "https://api.minimax.io/v1",
       "defaultModel": "MiniMax-M1",
       "apiKeyEnv": "MINIMAX_API_KEY",
+      "contextSize": 200000,
       "provider": "openai_compat"
     },
     {
