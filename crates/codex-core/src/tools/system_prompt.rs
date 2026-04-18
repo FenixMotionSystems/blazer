@@ -1,18 +1,80 @@
 use super::bash::environment_info;
-use codex_common::ToolType;
+use codex_common::{PromptWorkload, ToolType};
 
-fn default_prompt_tools() -> Vec<ToolType> {
+fn default_prompt_tools(surface: Option<&str>, workload: Option<PromptWorkload>) -> Vec<ToolType> {
     ToolType::all()
         .iter()
-        .filter(|tool| !matches!(tool, ToolType::Lsp | ToolType::Search))
+        .filter(|tool| should_expose_in_prompt(tool, surface, workload))
         .cloned()
         .collect()
 }
 
+fn should_expose_in_prompt(
+    tool: &ToolType,
+    surface: Option<&str>,
+    workload: Option<PromptWorkload>,
+) -> bool {
+    if surface == Some("web") && workload.unwrap_or_default() == PromptWorkload::Chat {
+        return matches!(
+            tool,
+            ToolType::HostCapabilities
+                | ToolType::ToolSearch
+                | ToolType::WebFetch
+                | ToolType::WebSearch
+                | ToolType::ImageAnalysis
+        );
+    }
+
+    matches!(
+        tool,
+        ToolType::ReadFile
+            | ToolType::WriteFile
+            | ToolType::EditFile
+            | ToolType::ListDir
+            | ToolType::MoveFile
+            | ToolType::CopyFile
+            | ToolType::Grep
+            | ToolType::Glob
+            | ToolType::Bash
+            | ToolType::Git
+            | ToolType::WebFetch
+            | ToolType::WebSearch
+            | ToolType::ImageAnalysis
+            | ToolType::HostCapabilities
+            | ToolType::ToolSearch
+    )
+}
+
+fn surface_from_host_manifest(manifest: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(manifest)
+        .ok()
+        .and_then(|value| value.get("runtime").cloned())
+        .and_then(|value| value.get("surface").cloned())
+        .and_then(|value| value.as_str().map(str::to_string))
+}
+
+fn workload_from_host_manifest(manifest: &str) -> Option<PromptWorkload> {
+    serde_json::from_str::<serde_json::Value>(manifest)
+        .ok()
+        .and_then(|value| value.get("runtime").cloned())
+        .and_then(|value| value.get("workload").cloned())
+        .and_then(|value| value.as_str().map(str::to_string))
+        .and_then(|value| match value.as_str() {
+            "chat" => Some(PromptWorkload::Chat),
+            "coding" => Some(PromptWorkload::Coding),
+            "autonomous" => Some(PromptWorkload::Autonomous),
+            "fim" => Some(PromptWorkload::Fim),
+            _ => None,
+        })
+}
+
 pub fn prompt_tools_from_host_manifest(manifest: Option<&str>) -> Vec<ToolType> {
     let Some(manifest) = manifest else {
-        return default_prompt_tools();
+        return default_prompt_tools(None, None);
     };
+
+    let surface = surface_from_host_manifest(manifest);
+    let workload = workload_from_host_manifest(manifest);
 
     let parsed = serde_json::from_str::<serde_json::Value>(manifest)
         .ok()
@@ -29,10 +91,11 @@ pub fn prompt_tools_from_host_manifest(manifest: Option<&str>) -> Vec<ToolType> 
                 .and_then(|value| value.as_str())
                 .and_then(ToolType::from_name)
         })
+        .filter(|tool| should_expose_in_prompt(tool, surface.as_deref(), workload))
         .collect::<Vec<_>>();
 
     if tools.is_empty() {
-        tools = default_prompt_tools();
+        tools = default_prompt_tools(surface.as_deref(), workload);
     }
 
     tools
@@ -46,7 +109,7 @@ pub fn build_tool_definitions(runtime_hint: Option<&str>, available_tools: &[Too
     let env = environment_info();
     let today = chrono::Local::now().format("%Y-%m-%d");
     let tools = if available_tools.is_empty() {
-        default_prompt_tools()
+        default_prompt_tools(None, None)
     } else {
         available_tools.to_vec()
     }
@@ -78,16 +141,18 @@ You have access to the following tools. To call a tool, output EXACTLY this form
 After a tool call you will receive the result and can continue reasoning.
 When you are done and have no more tool calls to make, respond normally without any `<tool_call>` tags.
 
-Available tools in this runtime:
+Core starter tools in this runtime:
 {tools}
 
 ## Tooling rules
-- Use only the tools listed above.
+- Use the starter tools listed above.
 - Prefer project-aware tools over Bash when a dedicated tool exists.
 - If the task depends on host/server features like attachments, artifacts, memory files, or workspace layout, call `host_capabilities` instead of guessing.
+- Additional host-specific tools may exist even if they are not prelisted here. Discover them through `host_capabilities` and `tool_search`, then call them by exact name only after the host confirms they exist.
 - If a tool is missing, say so plainly instead of pretending it exists.
 - Base your next action on the actual runtime context above (date, shell, environment, available tools).
 - When this run is server-managed, filesystem, git, artifacts, workspace, and network tools operate on the server host/runtime, not on the user's local desktop unless the host explicitly says otherwise.
+- Advanced host features such as artifact publishing, workspace profiles, MCP tools, or specialized server workflows are intentionally discoverable on demand through `host_capabilities` and `tool_search` instead of being exhaustively preloaded here.
 "#
     )
 }

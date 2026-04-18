@@ -19,13 +19,15 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &App, them
     let time_str = chrono::Local::now().format("%H:%M").to_string();
 
     let mode_label = match app.mode.as_str() {
+        "ask" => "✋ ask",
         "edit" => "✍ edit",
         "auto" => "⚡ auto",
         "plan" => "📋 plan",
-        "question" => "❓ question",
+        "question" => "💬 chat",
         _ => &app.mode,
     };
     let mode_color = match app.mode.as_str() {
+        "ask" => theme.warning,
         "edit" => theme.primary,
         "auto" => theme.success,
         "plan" => theme.accent,

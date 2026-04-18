@@ -81,7 +81,11 @@
 
   // Render markdown-ish text and code blocks
   function renderContent(rawText: string): string {
-    let html = rawText;
+    let html = rawText
+      .replace(/^\s*\n+/, '')
+      .replace(/\n+\s*$/, '')
+      .replace(/\r\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n');
     
     // 1. Temporarily store Code Blocks
     const codeBlocks: string[] = [];
@@ -139,6 +143,19 @@
       // new lines
       .replace(/\n\n/g, '<br><br>')
       .replace(/([^>])\n([^<])/g, '$1<br>$2');
+
+    html = html
+      .replace(/(?:<br>\s*){3,}/g, '<br><br>')
+      .replace(/(<br>\s*)+(?=<h[1-3]>)/g, '')
+      .replace(/(<\/h[1-3]>)(<br>\s*)+/g, '$1')
+      .replace(/(<br>\s*)+(?=<blockquote>)/g, '')
+      .replace(/(<\/blockquote>)(<br>\s*)+/g, '$1')
+      .replace(/(<br>\s*)+(?=<ul>)/g, '')
+      .replace(/(<\/ul>)(<br>\s*)+/g, '$1')
+      .replace(/(<br>\s*)+(?=<div class="table-wrap">)/g, '')
+      .replace(/(<\/table><\/div>)(<br>\s*)+/g, '$1')
+      .replace(/(<br>\s*)+(?=<div class="pre-lang">)/g, '')
+      .replace(/(<\/pre>)(<br>\s*)+/g, '$1');
 
     // 5. Restore Inline Code and Code Blocks
     html = html.replace(/%%%IC_(\d+)%%%/g, (_, idx) => inlineCodes[Number(idx)]);
@@ -245,25 +262,6 @@
             </div>
           {/if}
 
-          {#if msg.toolCalls?.length}
-            {#each msg.toolCalls as tc}
-              <div class="tool-row" class:awaiting={tc.requires_approval && tc.status === 'running'}>
-                <span class="tool-name">{tc.name}</span>
-                <span class="tool-args">{tc.args}</span>
-                {#if tc.requires_approval && tc.status === 'running'}
-                  <div class="tool-approval">
-                    <button class="btn-allow" onclick={() => approveTool(tc.id ?? '')}>✓ Allow</button>
-                    <button class="btn-deny"  onclick={() => rejectTool(tc.id ?? '')}>✕ Deny</button>
-                  </div>
-                {:else}
-                  <span class="tool-ok">
-                    {tc.status === 'done' ? '✓ done' : tc.status === 'error' ? '✕ error' : '…'}
-                  </span>
-                {/if}
-              </div>
-            {/each}
-          {/if}
-
           {#if msg.isThinking && msg.thinkingContent}
             <div class="think-block" class:pulse={!msg.done}>
               <button
@@ -293,6 +291,25 @@
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
               {@html renderContent(msg.content)}
             </div>
+          {/if}
+
+          {#if msg.toolCalls?.length}
+            {#each msg.toolCalls as tc}
+              <div class="tool-row" class:awaiting={tc.requires_approval && tc.status === 'running'}>
+                <span class="tool-name">{tc.name}</span>
+                <span class="tool-args">{tc.args}</span>
+                {#if tc.requires_approval && tc.status === 'running'}
+                  <div class="tool-approval">
+                    <button class="btn-allow" onclick={() => approveTool(tc.id ?? '')}>✓ Allow</button>
+                    <button class="btn-deny"  onclick={() => rejectTool(tc.id ?? '')}>✕ Deny</button>
+                  </div>
+                {:else}
+                  <span class="tool-ok">
+                    {tc.status === 'done' ? '✓ done' : tc.status === 'error' ? '✕ error' : '…'}
+                  </span>
+                {/if}
+              </div>
+            {/each}
           {/if}
         </div>
       </div>
@@ -482,7 +499,7 @@
 .think-arr.open { transform: rotate(0deg); }
 .think-content {
   padding: 8px 12px 10px;
-  font-size: 12px; color: var(--text-3); line-height: 1.65;
+  font-size: 12px; color: var(--text-3); line-height: 1.55;
   border-top: 1px solid rgba(155,135,255,0.12);
   font-style: italic;
   overflow: hidden;
@@ -491,7 +508,7 @@
 /* Bubble */
 .bubble {
   padding: 11px 16px; border-radius: 12px;
-  line-height: 1.7; font-size: 15px;
+  line-height: 1.58; font-size: 15px;
   background: var(--surface-2); border: 1px solid var(--border);
 }
 .msg-wrap.user .bubble {
@@ -554,18 +571,18 @@
   background: transparent; color: var(--text-2); padding: 0; border-radius: 0;
 }
 .msg-wrap :global(ul), .msg-wrap :global(ol) {
-  padding-left: 24px; margin: 6px 0;
+  padding-left: 24px; margin: 4px 0;
 }
 .msg-wrap :global(li) {
   margin-bottom: 2px;
 }
 .msg-wrap :global(blockquote) {
   border-left: 3px solid rgba(124,106,247,0.4);
-  padding-left: 12px; margin: 8px 0;
+  padding-left: 12px; margin: 6px 0;
   color: var(--text-3); font-style: italic;
 }
 .msg-wrap :global(h1), .msg-wrap :global(h2), .msg-wrap :global(h3) {
-  margin: 16px 0 8px; color: var(--text); font-weight: 600;
+  margin: 10px 0 5px; color: var(--text); font-weight: 600;
 }
 .msg-wrap :global(h1) { font-size: 1.25em; }
 .msg-wrap :global(h2) { font-size: 1.15em; }
@@ -574,7 +591,7 @@
 /* Tables */
 .msg-wrap :global(.table-wrap) {
   overflow-x: auto;
-  margin: 12px 0;
+  margin: 8px 0;
   border-radius: var(--r-sm);
   border: 1px solid var(--border);
 }

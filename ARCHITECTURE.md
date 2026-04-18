@@ -193,6 +193,12 @@ File: `crates/codex-core/src/session.rs`
   - `scratch` = temporary working area
   - `artifacts` = final downloadable outputs
   - `logs` = execution records and stdout/stderr captures
+- On `surface=web`, the intended runtime model is artifact-centric:
+  - attachments are immutable inputs
+  - scratch is where conversions/scripts/experiments happen
+  - artifacts are the only user-facing outputs
+  - logs keep execution traces and diagnostics
+- When `bubblewrap` is present, `workspace_exec` on the web surface is confined to those session directories instead of running as a loose process over the repo/host
 
 ---
 
@@ -302,6 +308,13 @@ The server now has a first real session-bound execution primitive:
 - environment variables are sanitized before process launch
 
 This is intentionally described as a constrained process environment, not a VM and not a hard sandbox.
+
+For `surface=web`, the preferred production shape is Linux server-side execution:
+
+- recommended host: Ubuntu Server
+- acceptable dev host: Arch Linux
+- acceptable compatibility layer: WSL on Windows
+- clients on Windows/macOS/Linux only need network access to the server; the sandbox itself is Linux-first
 
 Artifacts are now a first-class server entity too:
 

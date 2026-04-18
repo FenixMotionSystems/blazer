@@ -63,9 +63,13 @@ export type StepStatus = 'done' | 'running' | 'pending';
 export type AttachType = 'img' | 'pdf' | 'aud' | 'doc' | 'xls' | 'ppt' | 'code' | 'md';
 
 export interface Attachment {
+  id?: string;
   type: AttachType;
   name: string;
   size?: string;
+  mimeType?: string;
+  kind?: string;
+  relativePath?: string;
 }
 
 export interface ToolCall {

@@ -1,5 +1,6 @@
 use codex_common::tools::ToolType;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::process::Command;
 use walkdir::WalkDir;
 
@@ -312,6 +313,26 @@ fn render_tool_summary(tool: ToolType, include_schema: bool) -> Value {
 }
 
 pub async fn tool_search(args: &Value) -> anyhow::Result<String> {
+    tool_search_filtered(args, None).await
+}
+
+fn allowed_tool_names_from_manifest(manifest: Option<&str>) -> Option<HashSet<String>> {
+    let manifest = manifest?;
+    let value = serde_json::from_str::<Value>(manifest).ok()?;
+    let available = value
+        .get("tools")
+        .and_then(|value| value.get("available"))
+        .and_then(|value| value.as_array())?;
+
+    let names = available
+        .iter()
+        .filter_map(|entry| entry.get("id").and_then(|value| value.as_str()))
+        .map(str::to_string)
+        .collect::<HashSet<_>>();
+    Some(names)
+}
+
+pub async fn tool_search_filtered(args: &Value, manifest: Option<&str>) -> anyhow::Result<String> {
     let query = args
         .get("query")
         .and_then(|v| v.as_str())
@@ -330,6 +351,7 @@ pub async fn tool_search(args: &Value) -> anyhow::Result<String> {
         .get("include_schema")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let allowed_names = allowed_tool_names_from_manifest(manifest);
 
     if let Some(selection) = query.strip_prefix("select:") {
         let names = selection
@@ -340,6 +362,12 @@ pub async fn tool_search(args: &Value) -> anyhow::Result<String> {
 
         let mut matches = Vec::new();
         for requested in names {
+            if allowed_names
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(requested))
+            {
+                continue;
+            }
             if let Some(tool) = ToolType::from_name(requested) {
                 matches.push(render_tool_summary(tool, include_schema));
             }
@@ -368,6 +396,12 @@ pub async fn tool_search(args: &Value) -> anyhow::Result<String> {
 
     let mut scored = TOOL_SEARCH_CATALOG
         .iter()
+        .filter(|entry| {
+            allowed_names
+                .as_ref()
+                .map(|allowed| allowed.contains(entry.tool.name()))
+                .unwrap_or(true)
+        })
         .filter_map(|entry| {
             let mut score = 0usize;
             let name = entry.tool.name().to_lowercase();

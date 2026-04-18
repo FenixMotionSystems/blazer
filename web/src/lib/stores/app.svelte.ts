@@ -284,6 +284,26 @@ export function startNewChat(): void {
   persistActiveChatId();
 }
 
+export function ensureActiveChatSessionId(): string {
+  if (app.activeChatId?.trim()) return app.activeChatId;
+
+  const id = crypto.randomUUID();
+  const title = app.locale === 'en' ? 'New conversation' : 'Nueva conversación';
+  app.activeChatId = id;
+  app.chatMessages[id] = [];
+  app.chatSessions = [
+    {
+      id,
+      title,
+      preview: '',
+      lastAt: now(),
+    },
+    ...app.chatSessions.filter((session) => session.id !== id),
+  ];
+  persistChatSessions();
+  return id;
+}
+
 export function requestChatSearchFocus(): void {
   app.mode = 'chat';
   app.chatSearchFocusNonce += 1;

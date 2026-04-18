@@ -17,12 +17,19 @@ const MAX_TIMEOUT_MS: u64 = 900_000;
 
 #[derive(Debug, Clone)]
 struct WorkspaceManifest {
+    surface: Option<String>,
     workspace_root: PathBuf,
     repo_dir: Option<PathBuf>,
     attachments_dir: PathBuf,
     artifacts_dir: PathBuf,
     scratch_dir: PathBuf,
     logs_dir: PathBuf,
+}
+
+impl WorkspaceManifest {
+    fn is_web_surface(&self) -> bool {
+        self.surface.as_deref() == Some("web")
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -86,6 +93,7 @@ fn parse_workspace_manifest(manifest: Option<&str>) -> Result<WorkspaceManifest>
         .ok_or_else(|| anyhow::anyhow!("workspace_exec requires a host capabilities manifest"))?;
     let value: Value =
         serde_json::from_str(manifest).context("parsing host capabilities manifest")?;
+    let runtime = value.get("runtime");
     let workspace = value
         .get("workspace")
         .ok_or_else(|| anyhow::anyhow!("host capabilities manifest is missing 'workspace'"))?;
@@ -124,6 +132,10 @@ fn parse_workspace_manifest(manifest: Option<&str>) -> Result<WorkspaceManifest>
         .filter(|path| !path.as_os_str().is_empty());
 
     Ok(WorkspaceManifest {
+        surface: runtime
+            .and_then(|value| value.get("surface"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string),
         workspace_root: root,
         repo_dir,
         attachments_dir,
@@ -145,6 +157,14 @@ fn blocked_workspace_command(command: &str) -> Option<&'static str> {
 async fn default_profile_dir(profile: &str, manifest: &WorkspaceManifest) -> Result<PathBuf> {
     match profile {
         "git_lab" => {
+            if manifest.is_web_surface() {
+                let dir = manifest
+                    .scratch_dir
+                    .join("general")
+                    .join(Uuid::new_v4().to_string());
+                fs::create_dir_all(&dir).await?;
+                return Ok(dir);
+            }
             if let Some(repo_dir) = &manifest.repo_dir {
                 Ok(repo_dir.clone())
             } else {
@@ -194,9 +214,15 @@ async fn resolve_cwd(
     };
 
     let allowed_roots = [
+        Some(manifest.attachments_dir.clone()),
         Some(manifest.artifacts_dir.clone()),
         Some(manifest.scratch_dir.clone()),
-        manifest.repo_dir.clone(),
+        Some(manifest.logs_dir.clone()),
+        if manifest.is_web_surface() {
+            None
+        } else {
+            manifest.repo_dir.clone()
+        },
     ]
     .into_iter()
     .flatten()
@@ -206,7 +232,7 @@ async fn resolve_cwd(
         path_is_within(&target, root.as_path()) || normalize_path(&target) == normalize_path(root)
     }) {
         return Err(anyhow::anyhow!(
-            "workspace_exec cwd must stay within repo, scratch, or artifacts directories"
+            "workspace_exec cwd must stay within attachments, scratch, artifacts, logs, or repo when the host allows it"
         ));
     }
 
@@ -240,6 +266,142 @@ fn build_workspace_command(command: &str) -> Command {
             cmd
         }
     }
+}
+
+fn bubblewrap_supported() -> bool {
+    #[cfg(not(target_os = "linux"))]
+    {
+        return false;
+    }
+
+    #[cfg(target_os = "linux")]
+    std::process::Command::new("bwrap")
+        .arg("--version")
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+fn build_bwrap_command(
+    command: &str,
+    cwd: &Path,
+    manifest: &WorkspaceManifest,
+    scratch_home: &Path,
+    scratch_tmp: &Path,
+    profile: &str,
+) -> Command {
+    let shell = ShellKind::detect();
+    let mut cmd = Command::new("bwrap");
+    cmd.arg("--die-with-parent")
+        .arg("--new-session")
+        .arg("--unshare-all")
+        .arg("--proc")
+        .arg("/proc")
+        .arg("--dev")
+        .arg("/dev")
+        .arg("--tmpfs")
+        .arg("/tmp")
+        .arg("--dir")
+        .arg("/run");
+
+    for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt"] {
+        if Path::new(path).exists() {
+            cmd.arg("--ro-bind").arg(path).arg(path);
+        }
+    }
+
+    if let Ok(path_value) = std::env::var("PATH") {
+        for entry in path_value
+            .split(':')
+            .filter(|value| !value.trim().is_empty())
+        {
+            let entry_path = Path::new(entry);
+            if entry_path.exists() {
+                cmd.arg("--ro-bind").arg(entry).arg(entry);
+            }
+        }
+    }
+
+    cmd.arg("--ro-bind")
+        .arg(&manifest.attachments_dir)
+        .arg(&manifest.attachments_dir)
+        .arg("--bind")
+        .arg(&manifest.artifacts_dir)
+        .arg(&manifest.artifacts_dir)
+        .arg("--bind")
+        .arg(&manifest.scratch_dir)
+        .arg(&manifest.scratch_dir)
+        .arg("--bind")
+        .arg(&manifest.logs_dir)
+        .arg(&manifest.logs_dir)
+        .arg("--chdir")
+        .arg(cwd)
+        .arg("--setenv")
+        .arg("PATH")
+        .arg(sanitized_path_value())
+        .arg("--setenv")
+        .arg("LANG")
+        .arg(
+            std::env::var("LANG")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "C.UTF-8".into()),
+        )
+        .arg("--setenv")
+        .arg("HOME")
+        .arg(scratch_home)
+        .arg("--setenv")
+        .arg("TMPDIR")
+        .arg(scratch_tmp)
+        .arg("--setenv")
+        .arg("TMP")
+        .arg(scratch_tmp)
+        .arg("--setenv")
+        .arg("TEMP")
+        .arg(scratch_tmp)
+        .arg("--setenv")
+        .arg("BLAZER_WORKSPACE_ROOT")
+        .arg(&manifest.workspace_root)
+        .arg("--setenv")
+        .arg("BLAZER_ATTACHMENTS_DIR")
+        .arg(&manifest.attachments_dir)
+        .arg("--setenv")
+        .arg("BLAZER_ARTIFACTS_DIR")
+        .arg(&manifest.artifacts_dir)
+        .arg("--setenv")
+        .arg("BLAZER_SCRATCH_DIR")
+        .arg(&manifest.scratch_dir)
+        .arg("--setenv")
+        .arg("BLAZER_LOGS_DIR")
+        .arg(&manifest.logs_dir)
+        .arg("--setenv")
+        .arg("BLAZER_WORKSPACE_EXEC_PROFILE")
+        .arg(profile);
+
+    match shell {
+        ShellKind::Pwsh => {
+            cmd.arg("pwsh")
+                .arg("-NoProfile")
+                .arg("-NonInteractive")
+                .arg("-Command")
+                .arg(command);
+        }
+        ShellKind::PowerShell => {
+            cmd.arg("powershell")
+                .arg("-NoProfile")
+                .arg("-NonInteractive")
+                .arg("-Command")
+                .arg(command);
+        }
+        ShellKind::Bash => {
+            cmd.arg("bash").arg("-lc").arg(command);
+        }
+        ShellKind::Cmd => {
+            cmd.arg("cmd").arg("/C").arg(command);
+        }
+    }
+
+    cmd
 }
 
 fn sanitized_path_value() -> String {
@@ -307,31 +469,44 @@ pub async fn execute(args: &Value, timeout_seconds: u64, manifest: Option<&str>)
     let stderr_path = manifest.logs_dir.join(format!("{}.stderr.log", prefix));
     let record_path = manifest.logs_dir.join(format!("{}.json", prefix));
 
-    let mut cmd = build_workspace_command(command);
+    let using_bwrap = manifest.is_web_surface() && bubblewrap_supported();
+    let mut cmd = if using_bwrap {
+        build_bwrap_command(
+            command,
+            &cwd,
+            &manifest,
+            &scratch_home,
+            &scratch_tmp,
+            &profile,
+        )
+    } else {
+        let mut cmd = build_workspace_command(command);
+        cmd.current_dir(&cwd);
+        cmd.env_clear();
+        cmd.env("PATH", sanitized_path_value());
+        cmd.env(
+            "LANG",
+            std::env::var("LANG")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "C.UTF-8".into()),
+        );
+        cmd.env("HOME", &scratch_home);
+        cmd.env("TMPDIR", &scratch_tmp);
+        cmd.env("TMP", &scratch_tmp);
+        cmd.env("TEMP", &scratch_tmp);
+        cmd.env("BLAZER_WORKSPACE_ROOT", &manifest.workspace_root);
+        cmd.env("BLAZER_ATTACHMENTS_DIR", &manifest.attachments_dir);
+        cmd.env("BLAZER_ARTIFACTS_DIR", &manifest.artifacts_dir);
+        cmd.env("BLAZER_SCRATCH_DIR", &manifest.scratch_dir);
+        cmd.env("BLAZER_LOGS_DIR", &manifest.logs_dir);
+        cmd.env("BLAZER_WORKSPACE_EXEC_PROFILE", &profile);
+        if let Some(repo_dir) = &manifest.repo_dir {
+            cmd.env("BLAZER_REPO_DIR", repo_dir);
+        }
+        cmd
+    };
     cmd.kill_on_drop(true);
-    cmd.current_dir(&cwd);
-    cmd.env_clear();
-    cmd.env("PATH", sanitized_path_value());
-    cmd.env(
-        "LANG",
-        std::env::var("LANG")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| "C.UTF-8".into()),
-    );
-    cmd.env("HOME", &scratch_home);
-    cmd.env("TMPDIR", &scratch_tmp);
-    cmd.env("TMP", &scratch_tmp);
-    cmd.env("TEMP", &scratch_tmp);
-    cmd.env("BLAZER_WORKSPACE_ROOT", &manifest.workspace_root);
-    cmd.env("BLAZER_ATTACHMENTS_DIR", &manifest.attachments_dir);
-    cmd.env("BLAZER_ARTIFACTS_DIR", &manifest.artifacts_dir);
-    cmd.env("BLAZER_SCRATCH_DIR", &manifest.scratch_dir);
-    cmd.env("BLAZER_LOGS_DIR", &manifest.logs_dir);
-    cmd.env("BLAZER_WORKSPACE_EXEC_PROFILE", &profile);
-    if let Some(repo_dir) = &manifest.repo_dir {
-        cmd.env("BLAZER_REPO_DIR", repo_dir);
-    }
 
     let started = Instant::now();
     let output = timeout(Duration::from_millis(timeout_ms), cmd.output()).await;
@@ -350,6 +525,13 @@ pub async fn execute(args: &Value, timeout_seconds: u64, manifest: Option<&str>)
             let notes = vec![
                 "Attachments are inputs; prefer writing final user-facing outputs into artifacts.".to_string(),
                 "Use scratch for intermediate files, extraction work, conversions, or temporary scripts.".to_string(),
+                if using_bwrap {
+                    "This run used bubblewrap on Linux to confine execution to the session artifact workspace.".to_string()
+                } else if manifest.is_web_surface() {
+                    "bubblewrap was unavailable, so this web-surface run used the constrained process fallback rooted in the session workspace.".to_string()
+                } else {
+                    "This run used the normal workspace process model for a non-web surface.".to_string()
+                },
             ];
             (status.to_string(), exit_code, stdout, stderr, notes)
         }
@@ -389,7 +571,11 @@ pub async fn execute(args: &Value, timeout_seconds: u64, manifest: Option<&str>)
 
     let record = WorkspaceExecRecord {
         status,
-        sandbox_mode: "process_workspace".into(),
+        sandbox_mode: if using_bwrap {
+            "bubblewrap_artifact_workspace".into()
+        } else {
+            "process_workspace".into()
+        },
         profile,
         command: command.to_string(),
         cwd: cwd.display().to_string(),

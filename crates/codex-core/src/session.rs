@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use codex_common::{
-    ChatMessage as ProtocolChatMessage, MessageRole, Session as ProtocolSession, ToolExecution,
-    ToolExecutionResult, ToolMetadata, ToolStatus,
+    ChatAttachment as ProtocolChatAttachment, ChatMessage as ProtocolChatMessage, MessageRole,
+    Session as ProtocolSession, ToolExecution, ToolExecutionResult, ToolMetadata, ToolStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -686,6 +686,7 @@ fn protocol_session_from_entries(
     let mut created_at = Utc::now();
     let mut updated_at = created_at;
     let mut messages: Vec<ProtocolChatMessage> = Vec::new();
+    let mut pending_attachments: Vec<ProtocolChatAttachment> = Vec::new();
 
     for entry in entries {
         match entry {
@@ -733,6 +734,7 @@ fn protocol_session_from_entries(
                     content,
                     thinking: None,
                     tools: Vec::new(),
+                    attachments: std::mem::take(&mut pending_attachments),
                     timestamp: updated_at,
                 });
             }
@@ -744,6 +746,7 @@ fn protocol_session_from_entries(
                     content: sanitize_assistant_content(&content),
                     thinking: None,
                     tools: Vec::new(),
+                    attachments: Vec::new(),
                     timestamp: updated_at,
                 });
             }
@@ -778,10 +781,41 @@ fn protocol_session_from_entries(
                     });
                 }
             }
-            SessionEntry::Attachment { .. } => {}
+            SessionEntry::Attachment {
+                file_id,
+                original_name,
+                stored_path,
+                mime_type,
+                kind,
+                size_bytes,
+                ts,
+                ..
+            } => {
+                updated_at = parse_rfc3339_ts(&ts);
+                pending_attachments.push(ProtocolChatAttachment {
+                    id: file_id,
+                    name: original_name,
+                    mime_type: Some(mime_type),
+                    kind: Some(kind),
+                    relative_path: Some(stored_path),
+                    size_bytes: Some(size_bytes),
+                });
+            }
             SessionEntry::Artifact { .. } => {}
             SessionEntry::Compaction { .. } => {}
         }
+    }
+
+    if !pending_attachments.is_empty() {
+        messages.push(ProtocolChatMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            role: MessageRole::User,
+            content: String::new(),
+            thinking: None,
+            tools: Vec::new(),
+            attachments: pending_attachments,
+            timestamp: updated_at,
+        });
     }
 
     let derived_title = title.unwrap_or_else(|| {

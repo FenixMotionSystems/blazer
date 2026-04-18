@@ -19,6 +19,8 @@ export const ws = $state({
 let _socket: WebSocket | null = null;
 const _labelingSessions = new Set<string>();
 let _pendingInitialSessionLoad = false;
+let _lastSendSignature = '';
+let _lastSendAt = 0;
 // Tracks whether the current stream is inside a <think>…</think> block.
 // Reset on every new user message so it never leaks between turns.
 let _inThinking = false;
@@ -146,6 +148,14 @@ interface WireChatMessage {
   content: string;
   thinking?: string | null;
   tools?: WireToolCall[];
+  attachments?: Array<{
+    id: string;
+    name: string;
+    mimeType?: string | null;
+    kind?: string | null;
+    relativePath?: string | null;
+    sizeBytes?: number | null;
+  }>;
   timestamp: string;
 }
 
@@ -178,6 +188,25 @@ function mapWireToolStatus(status: WireToolStatus): 'running' | 'done' | 'error'
   return 'running';
 }
 
+function mapWireAttachmentKind(kind?: string | null, mimeType?: string | null): Attachment['type'] {
+  const normalizedKind = (kind ?? '').toLowerCase();
+  const normalizedMime = (mimeType ?? '').toLowerCase();
+
+  if (normalizedKind === 'markdown') return 'md';
+  if (normalizedKind === 'code') return 'code';
+  if (normalizedKind === 'image' || normalizedMime.startsWith('image/')) return 'img';
+  if (normalizedKind === 'audio' || normalizedMime.startsWith('audio/')) return 'aud';
+  if (normalizedKind === 'pdf' || normalizedMime === 'application/pdf') return 'pdf';
+  if (normalizedKind === 'spreadsheet') return 'xls';
+  if (normalizedKind === 'presentation') return 'ppt';
+  if (normalizedKind === 'document' || normalizedKind === 'docx') return 'doc';
+  if (normalizedMime.includes('markdown')) return 'md';
+  if (normalizedMime.includes('sheet') || normalizedMime.includes('excel')) return 'xls';
+  if (normalizedMime.includes('presentation') || normalizedMime.includes('powerpoint')) return 'ppt';
+  if (normalizedMime.includes('word') || normalizedMime.includes('document')) return 'doc';
+  return 'code';
+}
+
 function mapWireMessages(messages: WireChatMessage[]): ChatMessage[] {
   return messages
     .filter((message) => message.role === 'user' || message.role === 'assistant')
@@ -189,6 +218,15 @@ function mapWireMessages(messages: WireChatMessage[]): ChatMessage[] {
       thinkingContent: message.thinking ?? undefined,
       isThinking: Boolean(message.thinking && message.thinking.trim().length > 0),
       done: true,
+      attachments: (message.attachments ?? []).map((attachment) => ({
+        id: attachment.id,
+        name: attachment.name,
+        type: mapWireAttachmentKind(attachment.kind, attachment.mimeType),
+        mimeType: attachment.mimeType ?? undefined,
+        kind: attachment.kind ?? undefined,
+        relativePath: attachment.relativePath ?? undefined,
+        size: attachment.sizeBytes ? `${attachment.sizeBytes} B` : undefined,
+      })),
       toolCalls: (message.tools ?? []).map((tool) => ({
         id: tool.id,
         name: tool.tool_name,
@@ -199,7 +237,7 @@ function mapWireMessages(messages: WireChatMessage[]): ChatMessage[] {
     }));
 }
 
-function sendSocketMessage(payload: Record<string, unknown>): void {
+export function sendSocketMessage(payload: Record<string, unknown>): void {
   if (_socket?.readyState !== WebSocket.OPEN) return;
   _socket.send(JSON.stringify(payload));
 }
@@ -278,6 +316,7 @@ async function runMetadataCompletion(system: string, prompt: string): Promise<st
 }
 
 async function maybeGenerateSessionMetadata(sessionId: string | null): Promise<void> {
+  if (isServerConnectionMode(conn.config)) return;
   if (!sessionId || _labelingSessions.has(sessionId)) return;
 
   const session = app.chatSessions.find((entry) => entry.id === sessionId);
@@ -328,7 +367,7 @@ export function connectWs(): void {
     disconnectWs();
     return;
   }
-  if (_socket?.readyState === WebSocket.OPEN) return;
+  if (_socket?.readyState === WebSocket.OPEN || _socket?.readyState === WebSocket.CONNECTING) return;
 
   const url = conn.config.serverUrl
     .replace(/^http/, 'ws')
@@ -368,13 +407,34 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
     return;
   }
 
+  const sendSignature = JSON.stringify({
+    sessionId: app.activeChatId ?? '',
+    content: content.trim(),
+    attachments: attachments.map((attachment) => ({
+      id: attachment.id,
+      name: attachment.name,
+      type: attachment.type,
+      size: attachment.size,
+    })),
+  });
+  const nowMs = Date.now();
+  if (sendSignature === _lastSendSignature && nowMs - _lastSendAt < 1200) {
+    return;
+  }
+  _lastSendSignature = sendSignature;
+  _lastSendAt = nowMs;
+
   // If we are already generating/running an agent, send an injection message instead of starting a new turn.
   if (app.isGenerating && app.activeChatId) {
     addUserMessage(content, attachments);
+    const attachmentIds = attachments
+      .map((attachment) => attachment.id?.trim())
+      .filter((value): value is string => Boolean(value));
     _socket.send(JSON.stringify({
        type: 'inject_user_message',
        session_id: app.activeChatId,
        content,
+       attachment_ids: attachmentIds,
     }));
     return;
   }
@@ -383,11 +443,14 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
   _needsAssistantRollover = false;
   addUserMessage(content, attachments);
   updateActiveChatSession();
+  const attachmentIds = attachments
+    .map((attachment) => attachment.id?.trim())
+    .filter((value): value is string => Boolean(value));
   _socket.send(JSON.stringify({
     type:       'message',
     content,
     session_id: app.activeChatId ?? '',
-    attachments,
+    attachment_ids: attachmentIds,
     surface:    'web',
     workload:   app.mode === 'coder' ? 'autonomous' : 'chat',
     ephemeral:  app.incognito,
@@ -563,7 +626,12 @@ function handleMessage(msg: Record<string, unknown>): void {
 
     case 'tool_request': {
       let last = app.messages.at(-1);
-      if (!last || last.role !== 'assistant') {
+      const shouldSplitAssistant =
+        !last
+        || last.role !== 'assistant'
+        || Boolean(last.content.trim().length)
+        || Boolean((last.thinkingContent ?? '').trim().length);
+      if (shouldSplitAssistant) {
         last = addAssistantMessage();
       }
       (last.toolCalls ??= []).push({
@@ -580,10 +648,10 @@ function handleMessage(msg: Record<string, unknown>): void {
     }
 
     case 'tool_result': {
-      const tc = [...app.messages]
+      const targetMessage = [...app.messages]
         .reverse()
-        .find((entry) => entry.role === 'assistant')
-        ?.toolCalls?.find(t => t.id === (msg.id as string));
+        .find((entry) => entry.role === 'assistant' && entry.toolCalls?.some(t => t.id === (msg.id as string)));
+      const tc = targetMessage?.toolCalls?.find(t => t.id === (msg.id as string));
       if (tc) {
         tc.status = msg.error ? 'error' : 'done';
         if (msg.output) tc.output = msg.output as string;
@@ -743,11 +811,20 @@ function routeChunk(raw: string): void {
       const idx = rest.indexOf('<think>');
       if (idx === -1) {
         // No tag → pure content
+        if (!msg.content) {
+          rest = rest.replace(/^\s*\n+/, '');
+        }
         msg.content += rest;
         break;
       }
       // Content before the tag
-      if (idx > 0) msg.content += rest.slice(0, idx);
+      if (idx > 0) {
+        let prefix = rest.slice(0, idx);
+        if (!msg.content) {
+          prefix = prefix.replace(/^\s*\n+/, '');
+        }
+        msg.content += prefix;
+      }
       _inThinking = true;
       msg.isThinking = true;
       rest = rest.slice(idx + 7); // skip '<think>'

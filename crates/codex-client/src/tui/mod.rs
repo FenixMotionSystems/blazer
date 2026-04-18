@@ -84,7 +84,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("sessions", "ls", "Abrir selector de sesiones guardadas"),
     ("compact", "cmp", "Compactar y saltar a una nueva sesión"),
     ("mcp", "mcp", "Ver y gestionar MCP del server"),
-    ("mode", "m", "Cambiar modo (question / edit / auto / plan)"),
+    ("mode", "m", "Cambiar modo (chat / ask / edit / auto / plan)"),
     ("model", "lm", "Cambiar modelo LLM en caliente"),
     (
         "provider",
@@ -321,6 +321,7 @@ pub struct App {
     selection_text: String,
     pending_selection_copy: bool,
     mouse_dragged: bool,
+    input_selection_anchor: Option<usize>,
     mode_menu_selected: Option<usize>,
 }
 
@@ -745,6 +746,7 @@ impl Default for App {
             selection_text: String::new(),
             pending_selection_copy: false,
             mouse_dragged: false,
+            input_selection_anchor: None,
         }
     }
 }
@@ -2183,10 +2185,12 @@ impl App {
     }
 
     fn context_usage_text(&self) -> String {
+        let system_prompt = self.current_system_prompt_for_metrics();
         let metrics = compute_context_window_metrics(
             &self.session_entries_for_current_context(),
             self.resolved_max_context_tokens(),
             None,
+            system_prompt.as_deref(),
             DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
             Some(self.last_response_tokens_used),
         );
@@ -2395,6 +2399,59 @@ impl App {
         self.selection_anchor = None;
         self.selection_focus = None;
         self.selection_text.clear();
+    }
+
+    fn clear_input_selection(&mut self) {
+        self.input_selection_anchor = None;
+    }
+
+    fn input_selection_range(&self) -> Option<(usize, usize)> {
+        let anchor = self.input_selection_anchor?;
+        if anchor == self.input_cursor {
+            return None;
+        }
+        Some((anchor.min(self.input_cursor), anchor.max(self.input_cursor)))
+    }
+
+    fn input_selection_text(&self) -> Option<String> {
+        let (start, end) = self.input_selection_range()?;
+        self.input.get(start..end).map(str::to_string)
+    }
+
+    fn set_input_cursor(&mut self, new_cursor: usize, extend_selection: bool) {
+        let new_cursor = new_cursor.min(self.input.len());
+        if extend_selection {
+            if self.input_selection_anchor.is_none() {
+                self.input_selection_anchor = Some(self.input_cursor);
+            }
+            self.input_cursor = new_cursor;
+            if self.input_selection_anchor == Some(self.input_cursor) {
+                self.clear_input_selection();
+            }
+        } else {
+            self.input_cursor = new_cursor;
+            self.clear_input_selection();
+        }
+    }
+
+    fn delete_input_selection(&mut self) -> bool {
+        let Some((start, end)) = self.input_selection_range() else {
+            return false;
+        };
+
+        delete_range(&mut self.input, start, end);
+        self.input_cursor = start;
+        self.clear_input_selection();
+        self.refresh_command_menu();
+
+        if self.mention_popup_selected.is_some() {
+            let before = &self.input[..self.input_cursor];
+            if !before.contains('@') || self.filtered_mentions().is_empty() {
+                self.mention_popup_selected = None;
+            }
+        }
+
+        true
     }
 
     fn queued_command_preview(&self) -> Option<String> {
@@ -2652,20 +2709,28 @@ impl App {
 
     fn apply_mode_selection(&mut self, idx: usize) {
         let modes = [
-            ("coder", "💻 Editor"),
+            ("ask", "✋ Ask before"),
+            ("edit", "✍ Edit auto"),
             ("auto", "⚡ Auto"),
             ("plan", "📋 Plan"),
             ("question", "💬 Chat"),
         ];
         if let Some(&(new_mode, _)) = modes.get(idx) {
             self.mode = new_mode.to_string();
-            self.push_system_message(&format!("Modo cambiado a: {}", new_mode));
+            let label = if new_mode == "question" {
+                "chat"
+            } else {
+                new_mode
+            };
+            self.push_system_message(&format!("Modo cambiado a: {}", label));
         }
         self.mode_menu_selected = None;
     }
 
     fn open_mode_picker(&mut self) {
-        self.mode_menu_selected = Some(0);
+        let modes = ["ask", "edit", "auto", "plan", "question"];
+        let selected = modes.iter().position(|mode| *mode == self.mode).unwrap_or(4);
+        self.mode_menu_selected = Some(selected);
     }
 
     fn open_model_picker(&mut self) -> String {
@@ -3251,10 +3316,51 @@ impl App {
 
     fn load_session_from_picker_entry(&mut self, entry: &SessionIndexEntry) -> Result<String> {
         let sessions_dir = Self::local_sessions_dir();
-        let Some((session, messages)) = load_local_protocol_session(&sessions_dir, &entry.id)?
-        else {
+        let (session, mut messages) = if let Some((session, messages)) =
+            load_local_protocol_session(&sessions_dir, &entry.id)?
+        {
+            (session, messages)
+        } else if let Some(history_messages) = Self::load_session_history_messages(&entry.id) {
+            let now = chrono::Utc::now();
+            (
+                Session {
+                    id: entry.id.clone(),
+                    name: entry
+                        .title
+                        .clone()
+                        .filter(|value| !value.trim().is_empty())
+                        .unwrap_or_else(|| "Sin título".to_string()),
+                    preview: entry.preview.clone(),
+                    mode: "question".to_string(),
+                    workspace: std::env::current_dir()
+                        .unwrap_or_else(|_| PathBuf::from("."))
+                        .display()
+                        .to_string(),
+                    created_at: chrono::DateTime::parse_from_rfc3339(&entry.created_at)
+                        .map(|value| value.with_timezone(&chrono::Utc))
+                        .unwrap_or(now),
+                    updated_at: chrono::DateTime::parse_from_rfc3339(&entry.last_updated)
+                        .map(|value| value.with_timezone(&chrono::Utc))
+                        .unwrap_or(now),
+                    message_count: history_messages
+                        .iter()
+                        .filter(|message| {
+                            matches!(message.role, MessageRole::User | MessageRole::Assistant)
+                        })
+                        .count(),
+                    ephemeral: false,
+                },
+                history_messages,
+            )
+        } else {
             anyhow::bail!("No se pudo cargar la sesión '{}'", entry.id);
         };
+
+        if let Some(history_messages) = Self::load_session_history_messages(&entry.id) {
+            if history_messages.len() > messages.len() {
+                messages = history_messages;
+            }
+        }
 
         self.reset_runtime_state();
         self.mode = session.mode.clone();
@@ -3267,6 +3373,12 @@ impl App {
             "Sesión cargada: {}",
             entry.title.as_deref().unwrap_or("Sin título")
         ))
+    }
+
+    fn load_session_history_messages(session_id: &str) -> Option<Vec<ChatMessage>> {
+        let history_path = Self::project_session_history_path(session_id)?;
+        let raw = std::fs::read_to_string(history_path).ok()?;
+        serde_json::from_str::<Vec<ChatMessage>>(&raw).ok()
     }
 
     fn current_session_picker_entry(&self) -> Option<SessionIndexEntry> {
@@ -3526,6 +3638,7 @@ impl App {
     fn prefill_input(&mut self, value: String) {
         self.input = value;
         self.input_cursor = self.input.len();
+        self.clear_input_selection();
         self.command_menu_selected = None;
         self.mention_popup_selected = None;
     }
@@ -3658,7 +3771,21 @@ impl App {
     }
 
     fn estimated_context_tokens(&self, next_user_input: Option<&str>) -> usize {
-        estimate_context_window_tokens(&self.session_entries_for_current_context(), next_user_input)
+        let system_prompt = self.current_system_prompt_for_metrics();
+        estimate_context_window_tokens(
+            &self.session_entries_for_current_context(),
+            next_user_input,
+            system_prompt.as_deref(),
+        )
+    }
+
+    fn current_system_prompt_for_metrics(&self) -> Option<String> {
+        let connection_mode = Self::resolved_connection_mode();
+        let cwd = std::env::current_dir().ok();
+        Some(build_system_prompt_with_workspace(
+            &Self::current_prompt_profile(connection_mode.as_str()),
+            cwd.as_deref(),
+        ))
     }
 
     fn should_auto_compact(&self, next_user_input: &str) -> Option<(usize, usize)> {
@@ -3668,6 +3795,7 @@ impl App {
             &self.session_entries_for_current_context(),
             max_context_tokens,
             Some(next_user_input),
+            self.current_system_prompt_for_metrics().as_deref(),
             DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
             None,
         )
@@ -4766,6 +4894,7 @@ impl App {
                     "auto" => PermissionMode::BypassPermissions,
                     "plan" => PermissionMode::Plan,
                     "edit" => PermissionMode::AcceptEdits,
+                    "ask" => PermissionMode::Default,
                     _ => PermissionMode::Default,
                 };
                 let workspace_dir = cwd
@@ -4782,7 +4911,7 @@ impl App {
                     .session_id(session_id.clone())
                     .session_store_dir(session_store_dir.clone())
                     .workspace_dir(workspace_dir)
-                    .with_auto_approve_read_only(true)
+                    .with_auto_approve_read_only(self.mode != "ask")
                     .permission_mode(permission_mode)
                     .with_hook(Arc::new(WorkspaceChangeHook::new(
                         session_store_dir,
@@ -4792,6 +4921,7 @@ impl App {
                     "auto" => builder.use_builtin_agent("build"),
                     "plan" => builder.use_builtin_agent("plan"),
                     "edit" => builder.permission_mode(PermissionMode::AcceptEdits),
+                    "ask" => builder.permission_mode(PermissionMode::Default),
                     _ => builder,
                 };
                 match builder.build(tx) {
@@ -4818,11 +4948,19 @@ impl App {
     fn handle_agent_message(&mut self, msg: AgentMessage) {
         match msg {
             AgentMessage::ThinkingChunk(content) => {
+                if self.should_roll_stream_after_tool_phase() {
+                    self.finalize_streaming_message();
+                    self.begin_streaming_segment();
+                }
                 if let Some(ref mut stream) = self.streaming_response {
                     stream.thinking.push_str(&content);
                 }
             }
             AgentMessage::ResponseChunk(content) => {
+                if self.should_roll_stream_after_tool_phase() {
+                    self.finalize_streaming_message();
+                    self.begin_streaming_segment();
+                }
                 if let Some(ref mut stream) = self.streaming_response {
                     stream.content.push_str(&content);
                 }
@@ -4835,6 +4973,8 @@ impl App {
             } => {
                 let needs_approval = if self.session_approved.contains(&tool_name) {
                     false
+                } else if self.mode == "ask" {
+                    true
                 } else if self.mode == "question" {
                     if let Some(perms) = &self.permissions {
                         let tt = ToolType::from_name(&tool_name).unwrap_or(ToolType::Bash);
@@ -4845,6 +4985,11 @@ impl App {
                 } else {
                     requires_approval
                 };
+
+                if self.should_roll_stream_before_tool() {
+                    self.finalize_streaming_message();
+                    self.begin_streaming_segment();
+                }
 
                 self.active_tool_catalog.insert(
                     tool_id.clone(),
@@ -4984,6 +5129,31 @@ impl App {
         self.save_history();
     }
 
+    fn begin_streaming_segment(&mut self) {
+        if self.streaming_response.is_none() {
+            self.streaming_response = Some(StreamingResponse {
+                thinking: String::new(),
+                content: String::new(),
+                tool_results: vec![],
+                partial_tool: None,
+            });
+        }
+    }
+
+    fn should_roll_stream_before_tool(&self) -> bool {
+        self.streaming_response.as_ref().is_some_and(|stream| {
+            !stream.thinking.trim().is_empty() || !stream.content.trim().is_empty()
+        })
+    }
+
+    fn should_roll_stream_after_tool_phase(&self) -> bool {
+        self.streaming_response.as_ref().is_some_and(|stream| {
+            !stream.tool_results.is_empty()
+                && stream.thinking.trim().is_empty()
+                && stream.content.trim().is_empty()
+        })
+    }
+
     fn ensure_tool_entry<'a>(
         stream: &'a mut StreamingResponse,
         tool_id: &str,
@@ -5075,30 +5245,44 @@ impl App {
             }
             "/mode" | "/m" => {
                 let msg = match parts.get(1) {
-                    Some(&"plan") | Some(&"auto") | Some(&"edit") | Some(&"question") => {
+                    Some(&"ask")
+                    | Some(&"plan")
+                    | Some(&"auto")
+                    | Some(&"edit")
+                    | Some(&"question")
+                    | Some(&"chat") => {
                         let icons = [
-                            ("question", "❓ según tool_permissions"),
-                            ("edit", "✍ ediciones automáticas, bash con confirmación"),
+                            ("question", "💬 chat con autoaprobación según tool_permissions"),
+                            ("ask", "✋ pide confirmación UI para cada tool"),
+                            ("edit", "✍ lecturas automáticas, escrituras con revisión UI"),
                             ("auto", "⚡ bypass permissions"),
                             ("plan", "📋 solo lectura y planificación"),
                         ];
-                        let new_mode = parts[1];
+                        let new_mode = if parts[1] == "chat" {
+                            "question"
+                        } else {
+                            parts[1]
+                        };
                         self.mode = new_mode.to_string();
                         let desc = icons
                             .iter()
                             .find(|(n, _)| *n == new_mode)
                             .map(|(_, d)| *d)
                             .unwrap_or("");
-                        format!("Modo activado: {}  —  {}", new_mode, desc)
+                        format!(
+                            "Modo activado: {}  —  {}",
+                            if new_mode == "question" { "chat" } else { new_mode },
+                            desc
+                        )
                     }
                     Some(other) => format!(
-                        "Modo '{}' inválido. Opciones: question | edit | auto | plan",
+                        "Modo '{}' inválido. Opciones: chat | ask | edit | auto | plan",
                         other
                     ),
-                    None => format!(
-                        "Modo actual: {}. Opciones: /mode question | /mode edit | /mode auto | /mode plan",
-                        self.mode
-                    ),
+                    None => {
+                        self.open_mode_picker();
+                        String::new()
+                    }
                 };
                 if !msg.trim().is_empty() {
                     self.messages.push(ChatMessage {
@@ -5623,7 +5807,7 @@ impl App {
                          /sessions /ls  — Abrir selector de sesiones guardadas\n\
                          /compact /cmp  — Compactar historial y saltar de sesión\n\
                          /mcp ...       — Hub MCP con picker, registry y acciones del server\n\
-                         /mode <modo>   — Cambiar modo (actual: {})\n\
+                         /mode [modo]   — Cambiar modo o abrir el picker (actual: {})\n\
                          /model <id>    — Cambiar modelo LLM en caliente\n\
                          /provider      — Abrir selector de providers\n\
                          /provider ...  — Configurar provider / credenciales\n\
@@ -5632,8 +5816,9 @@ impl App {
                          /thinking /t   — Toggle pensamiento\n\
                          /help /h /?    — Este mensaje\n\n\
                          Modos:\n\
-                         question       — Según tool_permissions.json\n\
-                         edit           — Ediciones automáticas, comandos peligrosos con confirmación\n\
+                         chat           — Según tool_permissions.json\n\
+                         ask            — Pide confirmación UI para cada herramienta\n\
+                         edit           — Lecturas automáticas, escrituras con revisión UI\n\
                          auto           — Bypass permissions\n\
                          plan           — Solo lectura y planificación\n\n\
                          Atajos:\n\
@@ -5641,7 +5826,11 @@ impl App {
                          Esc            — Cerrar modal / menu / cancelar approval\n\
                          ↑↓             — Navegar menu\n\
                          1/2/3          — Aprobar / Aprobar sesión / Denegar tool",
-                        self.mode
+                        if self.mode == "question" {
+                            "chat"
+                        } else {
+                            self.mode.as_str()
+                        }
                     ),
                     thinking: None,
                     tools: vec![],
@@ -6052,6 +6241,12 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                     }
                     match (key.code, key.modifiers) {
                         (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                            if let Some(selected_input) = app.input_selection_text() {
+                                if !selected_input.trim().is_empty() {
+                                    let _ = try_copy_to_clipboard(&selected_input);
+                                    continue;
+                                }
+                            }
                             if !app.selection_text.trim().is_empty() {
                                 let _ = try_copy_to_clipboard(&app.selection_text);
                                 app.pending_selection_copy = false;
@@ -6245,6 +6440,7 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                         _ => {}
                                     }
                                 }
+                                app.delete_input_selection();
                                 app.input.insert(app.input_cursor, c);
                                 app.input_cursor += c.len_utf8();
                                 app.refresh_command_menu();
@@ -6284,6 +6480,9 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                 }
                                 continue;
                             }
+                            if app.delete_input_selection() {
+                                continue;
+                            }
                             if app.input_cursor > 0 {
                                 let start = previous_word_boundary(&app.input, app.input_cursor);
                                 delete_range(&mut app.input, start, app.input_cursor);
@@ -6314,6 +6513,9 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                 }
                                 continue;
                             }
+                            if app.modal.is_none() && app.delete_input_selection() {
+                                continue;
+                            }
                             if app.modal.is_none() && app.input_cursor > 0 {
                                 let new_cur = prev_char_boundary(&app.input, app.input_cursor);
                                 app.input.remove(new_cur);
@@ -6338,6 +6540,9 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                 }
                                 continue;
                             }
+                            if app.delete_input_selection() {
+                                continue;
+                            }
                             if app.input_cursor < app.input.len() {
                                 let end = next_word_boundary(&app.input, app.input_cursor);
                                 delete_range(&mut app.input, app.input_cursor, end);
@@ -6347,6 +6552,9 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                         (KeyCode::Char('w'), modifiers)
                             if modifiers.contains(KeyModifiers::CONTROL) && app.modal.is_none() =>
                         {
+                            if app.delete_input_selection() {
+                                continue;
+                            }
                             if app.input_cursor > 0 {
                                 let start = previous_word_boundary(&app.input, app.input_cursor);
                                 delete_range(&mut app.input, start, app.input_cursor);
@@ -6354,9 +6562,29 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                 app.refresh_command_menu();
                             }
                         }
+                        (KeyCode::Left, modifiers)
+                            if app.modal.is_none()
+                                && app.deny_input.is_none()
+                                && modifiers.contains(KeyModifiers::CONTROL) =>
+                        {
+                            let new_cursor = previous_word_boundary(&app.input, app.input_cursor);
+                            app.set_input_cursor(
+                                new_cursor,
+                                modifiers.contains(KeyModifiers::SHIFT),
+                            );
+                        }
+                        (KeyCode::Left, modifiers)
+                            if app.modal.is_none()
+                                && app.deny_input.is_none()
+                                && modifiers.contains(KeyModifiers::SHIFT) =>
+                        {
+                            let new_cursor = prev_char_boundary(&app.input, app.input_cursor);
+                            app.set_input_cursor(new_cursor, true);
+                        }
                         (KeyCode::Left, KeyModifiers::NONE) => {
                             if app.modal.is_none() {
-                                app.input_cursor = prev_char_boundary(&app.input, app.input_cursor);
+                                let new_cursor = prev_char_boundary(&app.input, app.input_cursor);
+                                app.set_input_cursor(new_cursor, false);
                             }
                         }
                         (KeyCode::Tab, modifiers) => {
@@ -6407,6 +6635,25 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                 }
                             }
                         }
+                        (KeyCode::Right, modifiers)
+                            if app.modal.is_none()
+                                && app.deny_input.is_none()
+                                && modifiers.contains(KeyModifiers::CONTROL) =>
+                        {
+                            let new_cursor = next_word_boundary(&app.input, app.input_cursor);
+                            app.set_input_cursor(
+                                new_cursor,
+                                modifiers.contains(KeyModifiers::SHIFT),
+                            );
+                        }
+                        (KeyCode::Right, modifiers)
+                            if app.modal.is_none()
+                                && app.deny_input.is_none()
+                                && modifiers.contains(KeyModifiers::SHIFT) =>
+                        {
+                            let new_cursor = next_char_boundary(&app.input, app.input_cursor);
+                            app.set_input_cursor(new_cursor, true);
+                        }
                         (KeyCode::Right, KeyModifiers::NONE) => {
                             if app.modal.is_none() {
                                 // If command menu open and cursor is already at end → autocomplete (like Tab)
@@ -6422,8 +6669,9 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                         app.command_menu_selected = None;
                                     }
                                 } else {
-                                    app.input_cursor =
+                                    let new_cursor =
                                         next_char_boundary(&app.input, app.input_cursor);
+                                    app.set_input_cursor(new_cursor, false);
                                 }
                             }
                         }
@@ -6458,7 +6706,9 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                 }
                             } else if app.mode_menu_selected.is_some() {
                                 let cur = app.mode_menu_selected.unwrap_or(0);
-                                app.mode_menu_selected = Some(if cur == 0 { 3 } else { cur - 1 });
+                                let mode_count = 5;
+                                app.mode_menu_selected =
+                                    Some(if cur == 0 { mode_count - 1 } else { cur - 1 });
                             } else if !app.pending_approvals.is_empty() && app.deny_input.is_none()
                             {
                                 // Navigate approval options
@@ -6501,7 +6751,8 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                 }
                             } else if app.mode_menu_selected.is_some() {
                                 let cur = app.mode_menu_selected.unwrap_or(0);
-                                app.mode_menu_selected = Some((cur + 1) % 4);
+                                let mode_count = 5;
+                                app.mode_menu_selected = Some((cur + 1) % mode_count);
                             } else if !app.pending_approvals.is_empty() && app.deny_input.is_none()
                             {
                                 // Navigate approval options
@@ -6994,15 +7245,10 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
         if app.show_thinking {
             if let Some(thinking) = &msg.thinking {
                 let is_collapsed = app.collapsed_thinking.contains(&msg.id);
-                let arrow = if is_collapsed { "▶" } else { "▼" };
-                let text = if is_collapsed {
-                    format!("{} Thinking...", arrow)
+                let header_text = if is_collapsed {
+                    "▶ Thinking..."
                 } else {
-                    format!(
-                        "{} {}",
-                        arrow,
-                        thinking.chars().take(80).collect::<String>()
-                    )
+                    "▼ Thinking..."
                 };
 
                 let screen_y = current_y as i32 - app.scroll_offset as i32;
@@ -7013,14 +7259,40 @@ fn render_chat_area(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &T
                     });
                 }
 
-                let thinking_line = Line::from(Span::styled(
-                    text,
-                    Style::default()
-                        .fg(theme.thinking_text)
-                        .add_modifier(Modifier::ITALIC),
-                ));
-                current_y += visual_height_of(&thinking_line, inner.width as usize);
-                lines.push(thinking_line);
+                let thinking_header = Line::from(vec![
+                    Span::styled("▌ ", Style::default().fg(theme.accent)),
+                    Span::styled(
+                        header_text,
+                        Style::default()
+                            .fg(theme.thinking_text)
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                ]);
+                current_y += visual_height_of(&thinking_header, inner.width as usize);
+                lines.push(thinking_header);
+
+                if !is_collapsed {
+                    for raw in thinking.lines() {
+                        if raw.is_empty() {
+                            let blank =
+                                Line::from(Span::styled("▌ ", Style::default().fg(theme.accent)));
+                            current_y += visual_height_of(&blank, inner.width as usize);
+                            lines.push(blank);
+                        } else {
+                            push_wrapped_prefixed_lines(
+                                &mut lines,
+                                &mut current_y,
+                                "▌ ",
+                                Style::default().fg(theme.accent),
+                                raw,
+                                Style::default()
+                                    .fg(theme.thinking_text)
+                                    .add_modifier(Modifier::ITALIC),
+                                inner.width as usize,
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -7656,9 +7928,11 @@ fn render_input_area(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Them
         Style::default().fg(theme.fg)
     };
     let text_style = Style::default().fg(theme.fg);
+    let selection_style = Style::default().fg(theme.bg).bg(theme.accent);
     let prefix_first = "> ";
     let prefix_next = "  ";
     let available = input_area.width.saturating_sub(2).max(1) as usize;
+    let selection_range = app.input_selection_range();
 
     let before = &app.input[..app.input_cursor];
     let cursor_char = app.input[app.input_cursor..].chars().next().unwrap_or(' ');
@@ -7669,12 +7943,39 @@ fn render_input_area(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Them
     };
 
     let mut styled_chars: Vec<(char, Style)> = Vec::new();
+    let mut byte_index = 0usize;
     for ch in before.chars() {
-        styled_chars.push((ch, text_style));
+        let style = if selection_range
+            .is_some_and(|(start, end)| byte_index >= start && byte_index < end)
+        {
+            selection_style
+        } else {
+            text_style
+        };
+        styled_chars.push((ch, style));
+        byte_index += ch.len_utf8();
     }
-    styled_chars.push((cursor_char, cursor_style));
+    let cursor_in_selection = selection_range
+        .is_some_and(|(start, end)| app.input_cursor >= start && app.input_cursor < end);
+    styled_chars.push((
+        cursor_char,
+        if cursor_in_selection {
+            cursor_style
+        } else {
+            cursor_style
+        },
+    ));
+    byte_index = app.input_cursor + cursor_char.len_utf8();
     for ch in after.chars() {
-        styled_chars.push((ch, text_style));
+        let style = if selection_range
+            .is_some_and(|(start, end)| byte_index >= start && byte_index < end)
+        {
+            selection_style
+        } else {
+            text_style
+        };
+        styled_chars.push((ch, style));
+        byte_index += ch.len_utf8();
     }
 
     let mut wrapped: Vec<Line> = Vec::new();
@@ -7875,7 +8176,8 @@ fn render_mode_popup(f: &mut ratatui::Frame, input_area: Rect, app: &mut App, th
     }
 
     let modes = [
-        ("coder", "💻 Editor  - Programación con herramientas"),
+        ("ask", "✋ Ask     - Confirmación UI para cada tool"),
+        ("edit", "✍ Edit    - Lecturas auto, escrituras con revisión"),
         ("auto", "⚡ Auto    - Ejecución autónoma (sin preguntar)"),
         ("plan", "📋 Plan    - Solo lectura y exploración"),
         (

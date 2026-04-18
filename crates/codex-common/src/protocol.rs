@@ -38,12 +38,16 @@ pub enum ClientMessage {
         surface: Option<ClientSurface>,
     },
 
-    // Chat — web UI sends { "type": "message", "content": "...", "session_id": "...", "attachments": [] }
+    // Chat — clients may send either:
+    // - legacy inline/base64 `attachments`
+    // - already-uploaded `attachment_ids` (preferred for server-backed web flows)
     Message {
         content: String,
         session_id: Option<String>,
         #[serde(default)]
         attachments: Vec<String>,
+        #[serde(default)]
+        attachment_ids: Vec<String>,
         #[serde(default)]
         surface: Option<ClientSurface>,
         #[serde(default)]
@@ -55,6 +59,8 @@ pub enum ClientMessage {
     InjectUserMessage {
         session_id: String,
         content: String,
+        #[serde(default)]
+        attachment_ids: Vec<String>,
     },
 
     // Commands (/mode, /clear, etc)
@@ -264,12 +270,29 @@ pub struct Session {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAttachment {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub relative_path: Option<String>,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,
     pub role: MessageRole,
     pub content: String,
     pub thinking: Option<String>,
     pub tools: Vec<ToolExecution>,
+    #[serde(default)]
+    pub attachments: Vec<ChatAttachment>,
     pub timestamp: chrono::DateTime<chrono::Utc>,
 }
 
@@ -342,6 +365,7 @@ impl ChatMessage {
             content,
             thinking: None,
             tools: Vec::new(),
+            attachments: Vec::new(),
             timestamp: chrono::Utc::now(),
         }
     }
@@ -353,6 +377,7 @@ impl ChatMessage {
             content,
             thinking: None,
             tools: Vec::new(),
+            attachments: Vec::new(),
             timestamp: chrono::Utc::now(),
         }
     }

@@ -2,7 +2,7 @@
   import { fly } from 'svelte/transition';
   import type { AttachType, Attachment } from '$lib/types';
   import { copyFor } from '$lib/i18n';
-  import { app, updateActiveChatSession } from '$lib/stores/app.svelte';
+  import { app, ensureActiveChatSessionId, updateActiveChatSession } from '$lib/stores/app.svelte';
   import { conn } from '$lib/stores/connection.svelte';
 
   interface Props {
@@ -77,7 +77,7 @@
       if (!files || files.length === 0) return;
 
       if (!app.activeChatId) updateActiveChatSession();
-      const sessionId = app.activeChatId;
+      const sessionId = app.activeChatId ?? ensureActiveChatSessionId();
       if (!sessionId) return;
 
       const formData = new FormData();
@@ -94,9 +94,13 @@
         const data = await res.json();
         for (const f of data.files) {
           onAttach({
+            id: f.id,
             type: classifyToAttachType(f.kind),
             name: f.originalName ?? f.original_name ?? 'upload',
-            size: formatBytes(f.sizeBytes ?? f.size_bytes ?? 0)
+            size: formatBytes(f.sizeBytes ?? f.size_bytes ?? 0),
+            mimeType: f.mimeType ?? f.mime_type,
+            kind: f.kind,
+            relativePath: f.relativePath ?? f.relative_path,
           });
         }
       } catch (err) {

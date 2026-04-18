@@ -11,8 +11,9 @@ use axum::{
 };
 use codex_common::llm::{create_provider, ChatInput, ChatMessage as LlmChatMessage, StreamEvent};
 use codex_common::{
-    build_system_prompt_with_workspace, ClientMessage, ClientSurface, FimRequest, FimResponse,
-    PromptExecutionMode, PromptProfile, PromptWorkload, ServerMessage, ToolType,
+    build_system_prompt_with_options, build_system_prompt_with_workspace, ClientMessage,
+    ClientSurface, FimRequest, FimResponse, PromptExecutionMode, PromptProfile,
+    PromptWorkload, ServerMessage, ToolType,
 };
 use codex_core::{
     find_project_root, load_protocol_session, load_protocol_sessions, run_git, AgentBuilder,
@@ -295,17 +296,33 @@ fn extract_meta_tag(raw: &str, tag: &str) -> Option<String> {
 
 fn fallback_session_title(first_user: &str) -> String {
     let normalized = normalize_inline_text(first_user).to_lowercase();
+    let normalized_trimmed = normalized
+        .trim_start_matches(|ch: char| matches!(ch, '.' | ',' | ':' | ';' | '!' | '?' | '-' | '¡' | '¿'))
+        .trim()
+        .to_string();
     let greetings = ["hola", "hello", "hi", "hey", "buenas"];
     if greetings.iter().any(|greeting| {
-        normalized == *greeting || normalized.starts_with(&format!("{} ", greeting))
+        normalized_trimmed == *greeting
+            || normalized_trimmed.starts_with(&format!("{} ", greeting))
+            || normalized_trimmed.starts_with(&format!("{}.", greeting))
+            || normalized_trimmed.starts_with(&format!("{}?", greeting))
     }) {
         return "Saludo amistoso".to_string();
     }
-    if normalized.starts_with("que es ")
-        || normalized.starts_with("qué es ")
-        || normalized.starts_with("what is ")
+    if normalized_trimmed.starts_with("que es ")
+        || normalized_trimmed.starts_with("qué es ")
+        || normalized_trimmed.starts_with("what is ")
     {
         return "Consulta conceptual".to_string();
+    }
+    if normalized_trimmed.contains("debug") && normalized_trimmed.contains("ui") {
+        return "Debug de la UI web".to_string();
+    }
+    if normalized_trimmed.contains("markdown") {
+        return "Test de renderizado Markdown".to_string();
+    }
+    if normalized_trimmed.contains("system prompt") {
+        return "Inspección del system prompt".to_string();
     }
     truncate_inline(first_user, 48)
 }
@@ -1797,6 +1814,7 @@ async fn fim_handler(
         PromptWorkload::Fim,
         PromptExecutionMode::Server,
         None,
+        true,
     );
     let input = ChatInput {
         system: prompt,
@@ -2115,6 +2133,7 @@ fn prompt_for(
     workload: PromptWorkload,
     execution_mode: PromptExecutionMode,
     workspace_root: Option<&std::path::Path>,
+    include_memory_prompt: bool,
 ) -> String {
     let profile = PromptProfile {
         assistant_name: config.agent.assistant_name.clone(),
@@ -2124,7 +2143,11 @@ fn prompt_for(
         additional_instructions: config.agent.system_prompt.clone(),
     };
     let cwd = std::env::current_dir().ok();
-    build_system_prompt_with_workspace(&profile, workspace_root.or(cwd.as_deref()))
+    build_system_prompt_with_options(
+        &profile,
+        workspace_root.or(cwd.as_deref()),
+        include_memory_prompt,
+    )
 }
 
 async fn handle_client_message(
@@ -2229,10 +2252,28 @@ async fn handle_client_message(
         ClientMessage::InjectUserMessage {
             session_id,
             content,
+            attachment_ids,
         } => {
             let channels = state.injection_channels.read().await;
             if let Some(ch) = channels.get(&session_id) {
-                if let Err(e) = ch.send(content.clone()) {
+                let worktrees_root = PathBuf::from(&state.config.storage.worktrees_dir);
+                let mut injected_content = content.clone();
+                if !attachment_ids.is_empty() {
+                    if let Some(note) =
+                        attachment_context_note(&worktrees_root, &session_id, &attachment_ids)
+                            .await?
+                    {
+                        injected_content = if injected_content.trim().is_empty() {
+                            format!(
+                                "Please inspect the uploaded attachment(s) for this turn.\n\n{}",
+                                note
+                            )
+                        } else {
+                            format!("{}\n\n{}", injected_content, note)
+                        };
+                    }
+                }
+                if let Err(e) = ch.send(injected_content) {
                     warn!("Failed to send injection: {}", e);
                     let _ = tx.send(WsMessage::Text(serde_json::to_string(
                         &ServerMessage::Error {
@@ -2401,6 +2442,7 @@ async fn handle_client_message(
             surface,
             workload,
             attachments,
+            attachment_ids,
         } => {
             let resolved_surface = surface.unwrap_or(state.config.agent.default_surface);
             let resolved_workload = workload.unwrap_or(state.config.agent.default_workload);
@@ -2440,12 +2482,12 @@ async fn handle_client_message(
                 let _ = std::fs::create_dir_all(&session_worktree_dir);
             }
 
-            let mut attachment_ids = Vec::new();
+            let mut effective_attachment_ids = attachment_ids;
             if !attachments.is_empty() {
                 let upload_res =
                     save_base64_uploads(&worktrees_root, &session_id, attachments).await?;
                 for att in upload_res.files {
-                    attachment_ids.push(att.id.clone());
+                    effective_attachment_ids.push(att.id.clone());
                     let _ = store.append(&codex_core::SessionEntry::Attachment {
                         file_id: att.id,
                         original_name: att.original_name,
@@ -2466,14 +2508,27 @@ async fn handle_client_message(
                 None
             };
 
+            let session_workspace_root =
+                crate::files::session_workspace_dir(&worktrees_root, &session_id);
+            let current_project_root = current_project_root();
+            let restrict_web_chat = matches!(resolved_surface, ClientSurface::Web)
+                && matches!(resolved_workload, PromptWorkload::Chat);
+            let prompt_workspace_root = if restrict_web_chat {
+                Some(session_workspace_root.as_path())
+            } else {
+                autonomous_repo_context
+                    .as_ref()
+                    .map(|ctx| ctx.repo_dir.as_path())
+                    .or_else(|| current_project_root.as_deref())
+            };
+
             let system_prompt = prompt_for(
                 &state.config,
                 resolved_surface,
                 resolved_workload,
                 PromptExecutionMode::Server,
-                autonomous_repo_context
-                    .as_ref()
-                    .map(|ctx| ctx.repo_dir.as_path()),
+                prompt_workspace_root,
+                !restrict_web_chat,
             );
 
             let host_capabilities_manifest = build_host_capabilities_manifest(
@@ -2493,10 +2548,14 @@ async fn handle_client_message(
                 .write()
                 .await
                 .insert(session_id.clone(), injection_tx);
-            let workspace_dir = autonomous_repo_context
-                .as_ref()
-                .map(|ctx| ctx.repo_dir.clone())
-                .or_else(current_project_root);
+            let workspace_dir = if restrict_web_chat {
+                Some(session_workspace_root.clone())
+            } else {
+                autonomous_repo_context
+                    .as_ref()
+                    .map(|ctx| ctx.repo_dir.clone())
+                    .or_else(|| current_project_root.clone())
+            };
 
             let mut builder = AgentBuilder::new()
                 .main_provider(provider)
@@ -2534,17 +2593,20 @@ async fn handle_client_message(
             }
 
             let agent = builder.build(agent_tx)?;
-            let _ = store.append(&codex_core::SessionEntry::User {
-                content: content.clone(),
-                ts: chrono::Utc::now().to_rfc3339(),
-            });
-
             let mut full_content = content;
-            if !attachment_ids.is_empty() {
+            if !effective_attachment_ids.is_empty() {
                 if let Some(note) =
-                    attachment_context_note(&worktrees_root, &session_id, &attachment_ids).await?
+                    attachment_context_note(&worktrees_root, &session_id, &effective_attachment_ids)
+                        .await?
                 {
-                    full_content = format!("{}\n\n{}", full_content, note);
+                    if full_content.trim().is_empty() {
+                        full_content = format!(
+                            "Please inspect the uploaded attachment(s) for this turn.\n\n{}",
+                            note
+                        );
+                    } else {
+                        full_content = format!("{}\n\n{}", full_content, note);
+                    }
                 }
             }
 

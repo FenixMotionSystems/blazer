@@ -490,26 +490,66 @@ fn push_wrapped_chunks(
 ) {
     let prefix_width = display_width(prefix);
     let available = width.saturating_sub(prefix_width).max(1);
-
-    if chunks.is_empty() {
+    let wrapped = wrap_styled_chunks(chunks, available);
+    if wrapped.is_empty() {
         lines.push(prefixed_line(
             prefix,
             prefix_style,
             vec![Span::raw(String::new())],
         ));
         return;
+    }
+
+    for line_chunks in wrapped {
+        lines.push(prefixed_line(
+            prefix,
+            prefix_style,
+            styled_chunks_to_spans(line_chunks),
+        ));
+    }
+}
+
+fn finalize_wrapped_line(chunks: &mut Vec<StyledChunk>) -> Vec<StyledChunk> {
+    while matches!(chunks.last(), Some(last) if last.text.trim().is_empty()) {
+        chunks.pop();
+    }
+
+    if chunks.is_empty() {
+        return vec![StyledChunk::new(String::new(), Style::default())];
+    }
+
+    let mut merged: Vec<StyledChunk> = Vec::new();
+    for chunk in chunks.drain(..) {
+        if let Some(last) = merged.last_mut() {
+            if last.style == chunk.style {
+                last.text.push_str(&chunk.text);
+                continue;
+            }
+        }
+        merged.push(chunk);
+    }
+
+    merged
+}
+
+fn styled_chunks_to_spans(chunks: Vec<StyledChunk>) -> Vec<Span<'static>> {
+    chunks
+        .into_iter()
+        .map(|chunk| Span::styled(chunk.text, chunk.style))
+        .collect::<Vec<_>>()
+}
+
+fn wrap_styled_chunks(chunks: Vec<StyledChunk>, available: usize) -> Vec<Vec<StyledChunk>> {
+    if chunks.is_empty() {
+        return vec![vec![StyledChunk::new(String::new(), Style::default())]];
     }
 
     let tokens = tokenize_chunks(chunks);
     if tokens.is_empty() {
-        lines.push(prefixed_line(
-            prefix,
-            prefix_style,
-            vec![Span::raw(String::new())],
-        ));
-        return;
+        return vec![vec![StyledChunk::new(String::new(), Style::default())]];
     }
 
+    let mut out: Vec<Vec<StyledChunk>> = Vec::new();
     let mut current: Vec<StyledChunk> = Vec::new();
     let mut current_width = 0usize;
 
@@ -524,7 +564,7 @@ fn push_wrapped_chunks(
             }
             let token_width = display_width(&token.text);
             if current_width + token_width > available {
-                flush_wrapped_line(lines, prefix, prefix_style, &mut current);
+                out.push(finalize_wrapped_line(&mut current));
                 current_width = 0;
             } else {
                 current.push(StyledChunk::new(token.text, token.style));
@@ -547,7 +587,7 @@ fn push_wrapped_chunks(
         }
 
         if !current.is_empty() {
-            flush_wrapped_line(lines, prefix, prefix_style, &mut current);
+            out.push(finalize_wrapped_line(&mut current));
             current_width = 0;
         }
 
@@ -562,11 +602,10 @@ fn push_wrapped_chunks(
         for grapheme in token.text.graphemes(true) {
             let grapheme_width = display_width(grapheme);
             if !segment.is_empty() && segment_width + grapheme_width > available {
-                lines.push(prefixed_line(
-                    prefix,
-                    prefix_style,
-                    vec![Span::styled(std::mem::take(&mut segment), token.style)],
-                ));
+                out.push(vec![StyledChunk::new(
+                    std::mem::take(&mut segment),
+                    token.style,
+                )]);
                 segment_width = 0;
             }
             segment.push_str(grapheme);
@@ -579,53 +618,14 @@ fn push_wrapped_chunks(
     }
 
     if current.is_empty() {
-        if lines.is_empty() {
-            lines.push(prefixed_line(
-                prefix,
-                prefix_style,
-                vec![Span::raw(String::new())],
-            ));
+        if out.is_empty() {
+            out.push(vec![StyledChunk::new(String::new(), Style::default())]);
         }
     } else {
-        flush_wrapped_line(lines, prefix, prefix_style, &mut current);
-    }
-}
-
-fn flush_wrapped_line(
-    lines: &mut Vec<Line<'static>>,
-    prefix: &str,
-    prefix_style: Style,
-    chunks: &mut Vec<StyledChunk>,
-) {
-    while matches!(chunks.last(), Some(last) if last.text.trim().is_empty()) {
-        chunks.pop();
+        out.push(finalize_wrapped_line(&mut current));
     }
 
-    if chunks.is_empty() {
-        lines.push(prefixed_line(
-            prefix,
-            prefix_style,
-            vec![Span::raw(String::new())],
-        ));
-        return;
-    }
-
-    let mut merged: Vec<StyledChunk> = Vec::new();
-    for chunk in chunks.drain(..) {
-        if let Some(last) = merged.last_mut() {
-            if last.style == chunk.style {
-                last.text.push_str(&chunk.text);
-                continue;
-            }
-        }
-        merged.push(chunk);
-    }
-
-    let spans = merged
-        .into_iter()
-        .map(|chunk| Span::styled(chunk.text, chunk.style))
-        .collect::<Vec<_>>();
-    lines.push(prefixed_line(prefix, prefix_style, spans));
+    out
 }
 
 fn tokenize_chunks(chunks: Vec<StyledChunk>) -> Vec<StyledToken> {
@@ -976,7 +976,7 @@ fn push_table_block(
     lines.push(prefixed_line(
         prefix,
         prefix_style,
-        build_table_spans(&header, &widths, header_style, border_style),
+        build_table_line(&header, &widths, header_style, border_style, theme, 0),
     ));
     lines.push(prefixed_line(
         prefix,
@@ -987,11 +987,14 @@ fn push_table_block(
         )],
     ));
     for row in rows {
-        lines.push(prefixed_line(
-            prefix,
-            prefix_style,
-            build_table_spans(&row, &widths, cell_style, border_style),
-        ));
+        let row_height = table_row_height(&row, &widths, cell_style, theme);
+        for visual_row in 0..row_height {
+            lines.push(prefixed_line(
+                prefix,
+                prefix_style,
+                build_table_line(&row, &widths, cell_style, border_style, theme, visual_row),
+            ));
+        }
     }
     lines.push(prefixed_line(
         prefix,
@@ -1003,22 +1006,46 @@ fn push_table_block(
     ));
 }
 
-fn build_table_spans(
+fn table_row_height(row: &[String], widths: &[usize], cell_style: Style, theme: &Theme) -> usize {
+    widths
+        .iter()
+        .enumerate()
+        .map(|(idx, width)| {
+            let value = row.get(idx).map(String::as_str).unwrap_or("");
+            wrap_styled_chunks(parse_inline_chunks(value, cell_style, theme), *width)
+                .len()
+                .max(1)
+        })
+        .max()
+        .unwrap_or(1)
+}
+
+fn build_table_line(
     row: &[String],
     widths: &[usize],
     cell_style: Style,
     border_style: Style,
+    theme: &Theme,
+    visual_row: usize,
 ) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     spans.push(Span::styled("│ ", border_style));
     for (idx, width) in widths.iter().enumerate() {
         let value = row.get(idx).map(String::as_str).unwrap_or("");
-        let truncated = truncate_display_text(value, *width);
-        let padding = width.saturating_sub(display_width(&truncated));
-        spans.push(Span::styled(
-            format!("{}{}", truncated, " ".repeat(padding)),
-            cell_style,
-        ));
+        let wrapped = wrap_styled_chunks(parse_inline_chunks(value, cell_style, theme), *width);
+        let mut cell_chunks = wrapped
+            .get(visual_row)
+            .cloned()
+            .unwrap_or_else(|| vec![StyledChunk::new(String::new(), cell_style)]);
+        let used_width = cell_chunks
+            .iter()
+            .map(|chunk| display_width(&chunk.text))
+            .sum::<usize>();
+        let padding = width.saturating_sub(used_width);
+        if padding > 0 {
+            cell_chunks.push(StyledChunk::new(" ".repeat(padding), cell_style));
+        }
+        spans.extend(styled_chunks_to_spans(cell_chunks));
         if idx + 1 == widths.len() {
             spans.push(Span::styled(" │", border_style));
         } else {
@@ -1152,5 +1179,31 @@ mod tests {
         assert!(plain_text(&lines[1]).contains("col"));
         assert!(plain_text(&lines[3]).contains("a"));
         assert!(plain_text(&lines[4]).starts_with('└'));
+    }
+
+    #[test]
+    fn markdown_tables_wrap_and_render_inline_bold_in_cells() {
+        let theme = theme();
+        let lines = render_markdown_prefixed(
+            "| col | valor |\n| --- | --- |\n| **Server** | texto muy largo para que se parta en varias líneas dentro de la celda |",
+            44,
+            "",
+            Style::default(),
+            Style::default().fg(Color::White),
+            &theme,
+        );
+
+        let rendered = lines.iter().map(plain_text).collect::<Vec<_>>();
+        assert!(
+            rendered.len() > 5,
+            "table should wrap across multiple visual lines"
+        );
+        assert!(rendered.iter().any(|line| line.contains("Server")));
+        let bold_span = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.as_ref().contains("Server"))
+            .expect("missing bold table cell");
+        assert!(bold_span.style.add_modifier.contains(Modifier::BOLD));
     }
 }

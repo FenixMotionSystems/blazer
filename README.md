@@ -342,7 +342,10 @@ The server runtime also exposes a workspace-oriented execution path for autonomo
   - `GET /api/artifacts/:session_id`
   - `POST /api/artifacts/publish/:session_id`
   - `GET /api/artifacts/download/:session_id/:artifact_id`
-- this is a constrained process environment, not a VM or hard filesystem sandbox yet
+- in `surface=web`, raw repo/filesystem mutation tools are not preloaded in the prompt and `workspace_exec` prefers an artifact workflow rooted in `attachments`, `scratch`, `artifacts`, and `logs`
+- when `bubblewrap` is available, `workspace_exec` on the web surface runs inside a real filesystem sandbox bound to those session directories
+- this is still not a microVM or full container runtime yet, but it is a much tighter server-side artifact sandbox than the old unrestricted process model
+- the intended production server target is Linux, ideally Ubuntu Server or Linux under WSL; Windows clients only need to talk to the server, not host the sandbox themselves
 
 Prompting now follows the same split. The active system prompt is composed from `assistant_name + surface + workload + execution_mode`, so `web`, `tui`, `tauri`, `hypr-link`, `blazer-remote`, and `fim` can diverge cleanly without hand-maintaining one giant prompt. The contract and future direction live in [PROMPTING.md](/home/user/proyectos/codex/PROMPTING.md).
 

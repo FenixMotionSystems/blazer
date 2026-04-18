@@ -12,6 +12,22 @@ use crate::files::{
 };
 use crate::mcp_config;
 
+fn bubblewrap_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        return std::process::Command::new("bwrap")
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 fn memory_scope_label(scope: MemoryScope) -> &'static str {
     match scope {
         MemoryScope::Managed => "managed",
@@ -107,31 +123,50 @@ fn git_info_json(project_root: Option<&PathBuf>, session_repo: Option<&PathBuf>)
 }
 
 fn available_host_tools_json(
+    surface: ClientSurface,
+    workload: PromptWorkload,
     allow_outbound_api: bool,
     vision_supported: bool,
     has_mcp: bool,
 ) -> Vec<Value> {
-    let tools = [
-        ToolType::ReadFile,
-        ToolType::WriteFile,
-        ToolType::EditFile,
-        ToolType::ListDir,
-        ToolType::MoveFile,
-        ToolType::CopyFile,
-        ToolType::Grep,
-        ToolType::Glob,
-        ToolType::Bash,
-        ToolType::Git,
-        ToolType::WorkspaceExec,
-        ToolType::ArtifactList,
-        ToolType::ArtifactPublish,
-        ToolType::ToolSearch,
-        ToolType::HostCapabilities,
-        ToolType::WebFetch,
-        ToolType::WebSearch,
-        ToolType::ImageAnalysis,
-        ToolType::McpCall,
-    ];
+    let restrict_web_chat = matches!(surface, ClientSurface::Web) && workload == PromptWorkload::Chat;
+    let tools = if restrict_web_chat {
+        vec![
+            ToolType::ReadFile,
+            ToolType::ListDir,
+            ToolType::WorkspaceExec,
+            ToolType::ArtifactList,
+            ToolType::ArtifactPublish,
+            ToolType::ToolSearch,
+            ToolType::HostCapabilities,
+            ToolType::WebFetch,
+            ToolType::WebSearch,
+            ToolType::ImageAnalysis,
+            ToolType::McpCall,
+        ]
+    } else {
+        vec![
+            ToolType::ReadFile,
+            ToolType::WriteFile,
+            ToolType::EditFile,
+            ToolType::ListDir,
+            ToolType::MoveFile,
+            ToolType::CopyFile,
+            ToolType::Grep,
+            ToolType::Glob,
+            ToolType::Bash,
+            ToolType::Git,
+            ToolType::WorkspaceExec,
+            ToolType::ArtifactList,
+            ToolType::ArtifactPublish,
+            ToolType::ToolSearch,
+            ToolType::HostCapabilities,
+            ToolType::WebFetch,
+            ToolType::WebSearch,
+            ToolType::ImageAnalysis,
+            ToolType::McpCall,
+        ]
+    };
 
     tools
         .into_iter()
@@ -228,8 +263,19 @@ pub fn build_host_capabilities_manifest(
     let has_mcp = !mcp_servers.is_empty();
     let mcp_doc_path = mcp_autoconfig_doc_path(cwd.as_ref());
     let storage_root = PathBuf::from(&config.storage.worktrees_dir);
-    let session_repo = session_id.map(|sid| repo_worktree_dir(&storage_root, sid));
-    let git = git_info_json(project_root.as_ref(), session_repo.as_ref());
+    let bubblewrap_available = bubblewrap_available();
+    let server_platform = std::env::consts::OS;
+    let restrict_web_chat = matches!(surface, ClientSurface::Web) && workload == PromptWorkload::Chat;
+    let session_repo = if restrict_web_chat {
+        None
+    } else {
+        session_id.map(|sid| repo_worktree_dir(&storage_root, sid))
+    };
+    let git = if restrict_web_chat {
+        git_info_json(None, None)
+    } else {
+        git_info_json(project_root.as_ref(), session_repo.as_ref())
+    };
     let workspace = session_id.map(|sid| {
         let root = session_workspace_dir(&storage_root, sid);
         json!({
@@ -238,14 +284,25 @@ pub fn build_host_capabilities_manifest(
             "sessionBound": true,
             "workspaceRoot": workspace_root_dir(&storage_root).display().to_string(),
             "root": root.display().to_string(),
-            "repoDir": repo_worktree_dir(&storage_root, sid).display().to_string(),
+            "repoDir": if restrict_web_chat {
+                Value::Null
+            } else {
+                Value::String(repo_worktree_dir(&storage_root, sid).display().to_string())
+            },
             "attachmentsDir": attachments_dir(&storage_root, sid).display().to_string(),
             "artifactsDir": artifacts_dir(&storage_root, sid).display().to_string(),
             "scratchDir": scratch_dir(&storage_root, sid).display().to_string(),
             "logsDir": logs_dir(&storage_root, sid).display().to_string(),
             "memoryDir": workspace_memory_dir(&storage_root).display().to_string(),
             "preferredGenerationDir": artifacts_dir(&storage_root, sid).display().to_string(),
-            "projectRoot": project_root.as_ref().map(|path| path.display().to_string()),
+            "projectRoot": if restrict_web_chat {
+                Value::Null
+            } else {
+                project_root
+                    .as_ref()
+                    .map(|path| Value::String(path.display().to_string()))
+                    .unwrap_or(Value::Null)
+            },
         })
     });
 
@@ -262,6 +319,8 @@ pub fn build_host_capabilities_manifest(
         })
         .collect::<Vec<_>>();
     let tool_inventory = available_host_tools_json(
+        surface,
+        workload,
         config.backend.allow_outbound_api,
         vision_backend.config.vision_supported,
         has_mcp,
@@ -285,7 +344,16 @@ pub fn build_host_capabilities_manifest(
             "surface": surface.as_str(),
             "workload": workload.as_str(),
             "assistantName": config.agent.assistant_name,
-            "isolationMode": "advisory_workspace",
+            "serverPlatform": server_platform,
+            "recommendedServerPlatform": "linux",
+            "recommendedDeployment": "ubuntu_server",
+            "wslSupported": true,
+            "bubblewrapAvailable": bubblewrap_available,
+            "isolationMode": if restrict_web_chat && bubblewrap_available {
+                "bubblewrap_artifact_workspace"
+            } else {
+                "advisory_workspace"
+            },
         },
         "backend": {
             "providerId": backend.id,
@@ -330,9 +398,15 @@ pub fn build_host_capabilities_manifest(
             "contextSize": backend.config.context_size,
             "allowOutboundApi": config.backend.allow_outbound_api,
             "visionSupported": vision_backend.config.vision_supported,
-            "hardIsolation": false,
+            "hardIsolation": restrict_web_chat && bubblewrap_available,
             "notes": [
                 "The host uses per-session workspaces and optional repo worktrees, not VM-grade isolation.",
+                if restrict_web_chat && bubblewrap_available {
+                    "bubblewrap is available on this server, so web-originated workspace_exec runs are confined to the session artifact workspace."
+                } else {
+                    "bubblewrap is not available on this server, so workspace_exec falls back to a constrained process model rooted in the session workspace."
+                },
+                "The server is Linux-first. Windows clients can talk to it remotely, but sandboxing is defined on the Linux/WSL server side.",
                 "Network/web tools depend on allowOutboundApi.",
                 "Large chats are expected to compact automatically rather than forcing a new session."
             ]
@@ -366,7 +440,8 @@ pub fn build_host_capabilities_manifest(
             "notes": [
                 "Attachments are the input side of a session; artifacts are the output side.",
                 "Scratch is the safe place for intermediate conversion steps, extracted files, temporary scripts, and experiments.",
-                "Workspace memory is shared across sessions for the same workspace."
+                "Workspace memory is shared across sessions for the same workspace.",
+                "For the web surface, treat this layout as the primary sandbox boundary."
             ]
         },
         "git": git,
@@ -423,7 +498,11 @@ pub fn build_host_capabilities_manifest(
             ],
             "notes": [
                 "Generate outputs inside the session artifacts directory when creating files for the user.",
-                "This host does not provide a VM or microVM yet; treat the session workspace as the preferred scratch area, not as hard isolation."
+                if bubblewrap_available {
+                    "This host does not provide a VM or microVM yet, but the web surface is confined with bubblewrap to the session artifact workspace."
+                } else {
+                    "This host does not provide a VM or microVM yet; without bubblewrap, treat the session workspace as the preferred scratch area, not as hard isolation."
+                }
             ]
         },
         "tools": {
@@ -470,13 +549,25 @@ pub fn build_host_capabilities_manifest(
             "notes": [
                 "Do not claim sandbox or VM isolation unless the host_capabilities manifest says so.",
                 "Prefer host_capabilities over assumptions whenever the task depends on uploads, artifacts, memory, multimodality, or server-only functions.",
-                "Treat attachments as immutable inputs, artifacts as final outputs, and scratch as the place where you can freely experiment."
+                "Treat attachments as immutable inputs, artifacts as final outputs, and scratch as the place where you can freely experiment.",
+                "On web-originated runs, prefer the artifact workspace over raw repo/filesystem operations."
             ]
         }
     })
 }
 
 pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
+    let surface = manifest
+        .get("runtime")
+        .and_then(|value| value.get("surface"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("unknown");
+    let workload = manifest
+        .get("runtime")
+        .and_then(|value| value.get("workload"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("chat");
+    let is_web_chat = surface == "web" && workload == "chat";
     let workspace = manifest.get("workspace").unwrap_or(&Value::Null);
     let artifacts_dir = workspace
         .get("artifactsDir")
@@ -519,6 +610,16 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
         .and_then(|value| value.get("model"))
         .and_then(|value| value.as_str())
         .unwrap_or(fim_model);
+    let isolation_mode = manifest
+        .get("runtime")
+        .and_then(|value| value.get("isolationMode"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("advisory_workspace");
+    let bubblewrap_available = manifest
+        .get("runtime")
+        .and_then(|value| value.get("bubblewrapAvailable"))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
     let mcp_servers = manifest
         .get("mcp")
         .and_then(|value| value.get("configuredServers"))
@@ -539,6 +640,7 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
         )
     };
     let git_hint = match (repo_dir, session_branch) {
+        _ if is_web_chat => String::new(),
         (Some(repo_dir), Some(branch)) => format!(
             "\nAutonomous repo worktree: {} (branch {}). Prefer this root for edits, git, and experiments.",
             repo_dir, branch
@@ -550,8 +652,17 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
         _ => String::new(),
     };
 
+    let workspace_hint = if is_web_chat {
+        format!(
+            "\nFor web surface, filesystem-style work is sandboxed to the artifact workspace: attachments={}, artifacts={}, plus scratch/logs under the same session.",
+            attachments_dir, artifacts_dir
+        )
+    } else {
+        String::new()
+    };
+
     format!(
-        "This run is server-managed. If you need exact host details, call host_capabilities(topic?: str).\nAgent backend: {} / {}.\nFIM backend model: {}.\nVision backend model: {}.\nPreferred generated-file area: {}.\nUploaded inputs for this session live under: {}.\nUseful detail topics: tools, workspace, storage, attachments, artifacts, memory, git, mcp, policy, backend.\nDo not assume VM-grade isolation unless host_capabilities explicitly says so.{}{}",
-        provider, model, fim_model, vision_model, artifacts_dir, attachments_dir, git_hint, mcp_hint
+        "This run is server-managed. If you need exact host details, call host_capabilities(topic?: str).\nAgent backend: {} / {}.\nFIM backend model: {}.\nVision backend model: {}.\nPreferred generated-file area: {}.\nUploaded inputs for this session live under: {}.\nIsolation mode: {} (bubblewrap available: {}).\nUseful detail topics: tools, workspace, storage, attachments, artifacts, memory, git, mcp, policy, backend.\nDo not assume VM-grade isolation unless host_capabilities explicitly says so.{}{}{}",
+        provider, model, fim_model, vision_model, artifacts_dir, attachments_dir, isolation_mode, bubblewrap_available, workspace_hint, git_hint, mcp_hint
     )
 }

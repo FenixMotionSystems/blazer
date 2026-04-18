@@ -1,3 +1,4 @@
+<script lang="ts">
   import { app, fetchGithubAccounts, fetchGithubRepos } from '$lib/stores/app.svelte';
   import { sendSocketMessage } from '$lib/stores/ws.svelte';
   import { onMount } from 'svelte';

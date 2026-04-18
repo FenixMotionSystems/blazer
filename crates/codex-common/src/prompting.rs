@@ -118,12 +118,20 @@ impl PromptProfile {
 }
 
 pub fn build_system_prompt(profile: &PromptProfile) -> String {
-    build_system_prompt_with_workspace(profile, None)
+    build_system_prompt_with_options(profile, None, true)
 }
 
 pub fn build_system_prompt_with_workspace(
     profile: &PromptProfile,
     workspace_root: Option<&Path>,
+) -> String {
+    build_system_prompt_with_options(profile, workspace_root, true)
+}
+
+pub fn build_system_prompt_with_options(
+    profile: &PromptProfile,
+    workspace_root: Option<&Path>,
+    include_memory_prompt: bool,
 ) -> String {
     let mut sections = vec![render_template(BASE_PROMPT, &profile.assistant_name)];
 
@@ -138,9 +146,11 @@ pub fn build_system_prompt_with_workspace(
 
     sections.push(format!("Execution environment:\n{}", environment_info()));
 
-    let memory_prompt = build_memory_prompt(workspace_root);
-    if !memory_prompt.trim().is_empty() {
-        sections.push(format!("Project memory:\n{}", memory_prompt.trim()));
+    if include_memory_prompt {
+        let memory_prompt = build_memory_prompt(workspace_root);
+        if !memory_prompt.trim().is_empty() {
+            sections.push(format!("Project memory:\n{}", memory_prompt.trim()));
+        }
     }
 
     if let Some(extra) = profile

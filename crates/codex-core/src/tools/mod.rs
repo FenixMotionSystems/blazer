@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 
 // Re-export tool types from codex-common (single source of truth)
 pub use codex_common::tools::{
@@ -38,6 +39,243 @@ pub struct ToolExecutor {
     pending_approvals: HashMap<String, ToolExecution>,
     host_capabilities_manifest: Option<String>,
     image_analysis_runtime: Option<image::ImageAnalysisRuntime>,
+}
+
+#[derive(Clone, Debug)]
+struct HostPathPolicy {
+    surface: Option<String>,
+    workspace_root: Option<PathBuf>,
+    attachments_dir: Option<PathBuf>,
+    artifacts_dir: Option<PathBuf>,
+    scratch_dir: Option<PathBuf>,
+    logs_dir: Option<PathBuf>,
+}
+
+impl HostPathPolicy {
+    fn from_manifest(manifest: Option<&str>) -> Option<Self> {
+        let manifest = manifest?;
+        let value = serde_json::from_str::<serde_json::Value>(manifest).ok()?;
+        let workspace = value.get("workspace")?;
+        let runtime = value.get("runtime");
+        Some(Self {
+            surface: runtime
+                .and_then(|value| value.get("surface"))
+                .and_then(|value| value.as_str())
+                .map(str::to_string),
+            workspace_root: workspace
+                .get("root")
+                .and_then(|value| value.as_str())
+                .map(PathBuf::from)
+                .filter(|path| !path.as_os_str().is_empty()),
+            attachments_dir: workspace
+                .get("attachmentsDir")
+                .and_then(|value| value.as_str())
+                .map(PathBuf::from)
+                .filter(|path| !path.as_os_str().is_empty()),
+            artifacts_dir: workspace
+                .get("artifactsDir")
+                .and_then(|value| value.as_str())
+                .map(PathBuf::from)
+                .filter(|path| !path.as_os_str().is_empty()),
+            scratch_dir: workspace
+                .get("scratchDir")
+                .and_then(|value| value.as_str())
+                .map(PathBuf::from)
+                .filter(|path| !path.as_os_str().is_empty()),
+            logs_dir: workspace
+                .get("logsDir")
+                .and_then(|value| value.as_str())
+                .map(PathBuf::from)
+                .filter(|path| !path.as_os_str().is_empty()),
+        })
+    }
+
+    fn is_web_surface(&self) -> bool {
+        self.surface.as_deref() == Some("web")
+    }
+
+    fn read_roots(&self) -> Vec<PathBuf> {
+        [
+            self.attachments_dir.clone(),
+            self.artifacts_dir.clone(),
+            self.scratch_dir.clone(),
+            self.logs_dir.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    fn write_roots(&self) -> Vec<PathBuf> {
+        [
+            self.artifacts_dir.clone(),
+            self.scratch_dir.clone(),
+            self.logs_dir.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn path_is_within(path: &Path, root: &Path) -> bool {
+    normalize_path(path).starts_with(normalize_path(root))
+}
+
+fn resolve_policy_path(raw: &str, policy: &HostPathPolicy) -> anyhow::Result<PathBuf> {
+    let raw_path = PathBuf::from(raw);
+    let path = if raw_path.is_absolute() {
+        raw_path
+    } else {
+        policy
+            .workspace_root
+            .as_ref()
+            .map(|root| root.join(raw_path))
+            .ok_or_else(|| anyhow::anyhow!("Missing workspace root for server artifact policy"))?
+    };
+    Ok(normalize_path(&path))
+}
+
+fn ensure_policy_path(
+    raw: &str,
+    allowed_roots: &[PathBuf],
+    policy: &HostPathPolicy,
+) -> anyhow::Result<PathBuf> {
+    let path = resolve_policy_path(raw, policy)?;
+    if allowed_roots
+        .iter()
+        .any(|root| path_is_within(&path, root) || normalize_path(root) == path)
+    {
+        Ok(path)
+    } else {
+        Err(anyhow::anyhow!(
+            "This web/server runtime only allows paths inside attachments, scratch, artifacts, or logs"
+        ))
+    }
+}
+
+fn sanitize_args_for_host_policy(
+    tool: &ToolType,
+    args: &serde_json::Value,
+    manifest: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    let Some(policy) = HostPathPolicy::from_manifest(manifest) else {
+        return Ok(args.clone());
+    };
+    if !policy.is_web_surface() {
+        return Ok(args.clone());
+    }
+
+    let mut sanitized = args.clone();
+    let read_roots = policy.read_roots();
+    let write_roots = policy.write_roots();
+
+    match tool {
+        ToolType::ReadFile => {
+            let path = sanitized
+                .get("path")
+                .and_then(|value| value.as_str())
+                .ok_or_else(|| anyhow::anyhow!("Missing 'path' argument"))?;
+            let resolved = ensure_policy_path(path, &read_roots, &policy)?;
+            sanitized["path"] = serde_json::Value::String(resolved.display().to_string());
+        }
+        ToolType::ListDir => {
+            let path = sanitized
+                .get("path")
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+                .or_else(|| {
+                    policy
+                        .artifacts_dir
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("No artifacts directory is available for this session")
+                })?;
+            let resolved = ensure_policy_path(&path, &read_roots, &policy)?;
+            sanitized["path"] = serde_json::Value::String(resolved.display().to_string());
+        }
+        ToolType::Grep | ToolType::Search | ToolType::Glob => {
+            let path = sanitized
+                .get("path")
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+                .or_else(|| {
+                    policy
+                        .attachments_dir
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("No attachments directory is available for this session")
+                })?;
+            let resolved = ensure_policy_path(&path, &read_roots, &policy)?;
+            sanitized["path"] = serde_json::Value::String(resolved.display().to_string());
+        }
+        ToolType::WriteFile
+        | ToolType::EditFile
+        | ToolType::MoveFile
+        | ToolType::CopyFile
+        | ToolType::Bash
+        | ToolType::Git => {
+            return Err(anyhow::anyhow!(
+                "This web/server runtime does not expose raw filesystem mutation or bash/git directly. Use workspace_exec plus artifact_publish inside the session workspace."
+            ));
+        }
+        _ => {}
+    }
+
+    if matches!(tool, ToolType::MoveFile | ToolType::CopyFile) {
+        if let Some(from) = sanitized.get("from").and_then(|value| value.as_str()) {
+            let resolved = ensure_policy_path(from, &read_roots, &policy)?;
+            sanitized["from"] = serde_json::Value::String(resolved.display().to_string());
+        }
+        if let Some(to) = sanitized.get("to").and_then(|value| value.as_str()) {
+            let resolved = ensure_policy_path(to, &write_roots, &policy)?;
+            sanitized["to"] = serde_json::Value::String(resolved.display().to_string());
+        }
+    }
+
+    if matches!(tool, ToolType::WriteFile | ToolType::EditFile) {
+        if let Some(path) = sanitized.get("path").and_then(|value| value.as_str()) {
+            let resolved = ensure_policy_path(path, &write_roots, &policy)?;
+            sanitized["path"] = serde_json::Value::String(resolved.display().to_string());
+        }
+    }
+
+    Ok(sanitized)
+}
+
+fn available_tool_names_from_manifest(manifest: Option<&str>) -> Option<HashSet<String>> {
+    let manifest = manifest?;
+    let value = serde_json::from_str::<serde_json::Value>(manifest).ok()?;
+    let available = value
+        .get("tools")
+        .and_then(|value| value.get("available"))
+        .and_then(|value| value.as_array())?;
+
+    Some(
+        available
+            .iter()
+            .filter_map(|entry| entry.get("id").and_then(|value| value.as_str()))
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 impl ToolExecutor {
@@ -85,6 +323,21 @@ impl ToolExecutor {
         args: serde_json::Value,
     ) -> anyhow::Result<ToolExecutionResult> {
         let start = std::time::Instant::now();
+        if let Some(available_tools) =
+            available_tool_names_from_manifest(self.host_capabilities_manifest.as_deref())
+        {
+            if !available_tools.contains(tool.name()) {
+                return Err(anyhow::anyhow!(
+                    "Tool '{}' is not exposed in this runtime. Call host_capabilities(\"tools\") to inspect the current toolset.",
+                    tool.name()
+                ));
+            }
+        }
+        let args = sanitize_args_for_host_policy(
+            &tool,
+            &args,
+            self.host_capabilities_manifest.as_deref(),
+        )?;
 
         let result = match tool {
             // File operations
@@ -100,7 +353,10 @@ impl ToolExecutor {
 
             // Glob: find files by pattern
             ToolType::Glob => search::glob_files(&args).await,
-            ToolType::ToolSearch => search::tool_search(&args).await,
+            ToolType::ToolSearch => {
+                search::tool_search_filtered(&args, self.host_capabilities_manifest.as_deref())
+                    .await
+            }
 
             // Terminal
             ToolType::Bash => bash::execute(&args, self.timeout_seconds).await,
