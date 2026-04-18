@@ -11,8 +11,8 @@ use axum::{
 };
 use codex_common::llm::{create_provider, ChatInput, ChatMessage as LlmChatMessage, StreamEvent};
 use codex_common::{
-    build_system_prompt_with_options, build_system_prompt_with_workspace, ClientMessage,
-    ClientSurface, FimRequest, FimResponse, PromptExecutionMode, PromptProfile,
+    build_memory_prompt_with_roots, build_system_prompt_with_options, ClientMessage, ClientSurface,
+    FimRequest, FimResponse, MemoryRoot, MemoryScope, PromptExecutionMode, PromptProfile,
     PromptWorkload, ServerMessage, ToolType,
 };
 use codex_core::{
@@ -46,9 +46,10 @@ use backend::{
 use codex_mcp::McpDetectionHook;
 use config::Config;
 use files::{
-    attachment_context_note, ensure_session_workspace, list_session_artifacts, list_session_files,
-    load_session_artifact, load_session_file, publish_artifact, repo_worktree_dir,
-    save_base64_uploads, save_uploads, workspace_sessions_dir,
+    attachment_context_note, ensure_session_workspace, global_memory_dir, list_session_artifacts,
+    list_session_files, load_session_artifact, load_session_file, platform_memory_dir,
+    publish_artifact, repo_worktree_dir, save_base64_uploads, save_uploads, workspace_memory_dir,
+    workspace_sessions_dir,
 };
 use host_capabilities::{build_host_capabilities_manifest, build_host_capabilities_prompt_hint};
 use sessions::{
@@ -297,7 +298,9 @@ fn extract_meta_tag(raw: &str, tag: &str) -> Option<String> {
 fn fallback_session_title(first_user: &str) -> String {
     let normalized = normalize_inline_text(first_user).to_lowercase();
     let normalized_trimmed = normalized
-        .trim_start_matches(|ch: char| matches!(ch, '.' | ',' | ':' | ';' | '!' | '?' | '-' | '¡' | '¿'))
+        .trim_start_matches(|ch: char| {
+            matches!(ch, '.' | ',' | ':' | ';' | '!' | '?' | '-' | '¡' | '¿')
+        })
         .trim()
         .to_string();
     let greetings = ["hola", "hello", "hi", "hey", "buenas"];
@@ -2143,11 +2146,31 @@ fn prompt_for(
         additional_instructions: config.agent.system_prompt.clone(),
     };
     let cwd = std::env::current_dir().ok();
-    build_system_prompt_with_options(
-        &profile,
-        workspace_root.or(cwd.as_deref()),
-        include_memory_prompt,
-    )
+    let prompt =
+        build_system_prompt_with_options(&profile, workspace_root.or(cwd.as_deref()), false);
+    if !include_memory_prompt {
+        return prompt;
+    }
+
+    let storage_root = PathBuf::from(&config.storage.worktrees_dir);
+    let extra_memory_roots = vec![
+        MemoryRoot::new(workspace_memory_dir(&storage_root), MemoryScope::Workspace),
+        MemoryRoot::new(
+            platform_memory_dir(&storage_root, surface.as_str()),
+            MemoryScope::Platform,
+        ),
+        MemoryRoot::new(global_memory_dir(&storage_root), MemoryScope::Global),
+    ];
+    for root in &extra_memory_roots {
+        let _ = std::fs::create_dir_all(&root.path);
+    }
+    let memory_prompt =
+        build_memory_prompt_with_roots(workspace_root.or(cwd.as_deref()), &extra_memory_roots);
+    if memory_prompt.trim().is_empty() {
+        prompt
+    } else {
+        format!("{}\n\nProject memory:\n{}", prompt, memory_prompt.trim())
+    }
 }
 
 async fn handle_client_message(
@@ -2565,6 +2588,7 @@ async fn handle_client_message(
                 .host_capabilities_manifest(host_manifest_str)
                 .system_prompt(system_prompt)
                 .session_id(session_id.clone())
+                .with_ask_user_tool_enabled(false)
                 .injection_receiver(injection_rx);
             if backend_routes.vision.config.vision_supported {
                 builder = builder.image_analysis_runtime(
@@ -2665,6 +2689,7 @@ async fn handle_client_message(
                             output: result.output,
                         })
                     }
+                    AgentMessage::AskUserQuestion { .. } => None,
                     AgentMessage::Error { message } => Some(ServerMessage::Error { message }),
                     _ => None,
                 };

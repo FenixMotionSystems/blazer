@@ -1022,6 +1022,21 @@ impl ToolType {
                     { "query": "MiniMax OpenAI compatible API base URL", "max_results": 5 }
                 ]
             }),
+            Self::AskUser => serde_json::json!({
+                "summary": "Pause and ask the user a direct question only when you genuinely need clarification or a decision.",
+                "whenToUse": [
+                    "You need the user's preference, approval, or a missing fact that cannot be inferred safely.",
+                    "You want the user to choose from a short list of options before continuing."
+                ],
+                "avoidWhen": [
+                    "You can keep moving by reading files, inspecting host capabilities, or calling another tool.",
+                    "You only want to narrate progress; answer normally instead of interrupting with ask_user."
+                ],
+                "examples": [
+                    { "question": "¿Qué variante prefieres?", "options": ["rápida", "segura"], "allow_freeform": false },
+                    { "question": "¿Cuál es la ruta exacta del archivo que quieres revisar?" }
+                ]
+            }),
             Self::McpCall => serde_json::json!({
                 "summary": "Call a tool exposed by an MCP server configured on this host.",
                 "whenToUse": [

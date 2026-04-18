@@ -8,13 +8,13 @@ use tokio::sync::mpsc;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
-use codex_common::{PromptExecutionMode, PromptWorkload};
+use codex_common::{build_system_prompt_with_workspace, PromptExecutionMode, PromptWorkload};
 use codex_core::{AgentBuilder, WorkspaceChangeHook};
 
 use crate::host_capabilities::{
     build_host_capabilities_manifest, build_host_capabilities_prompt_hint,
 };
-use crate::{build_system_prompt_with_workspace, AppState};
+use crate::AppState;
 use crate::{github, mcp_config};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -204,6 +204,7 @@ async fn run_coder_job_pipeline(
         .tool_runtime_hint(host_capabilities_prompt_hint)
         .host_capabilities_manifest(host_manifest_str)
         .system_prompt(system_prompt)
+        .with_ask_user_tool_enabled(false)
         .use_builtin_agent("build")
         .session_id(session_id.clone())
         .with_hook(Arc::new(WorkspaceChangeHook::new(

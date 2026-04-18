@@ -141,6 +141,14 @@ pub fn workspace_memory_dir(base_dir: &Path) -> PathBuf {
     workspace_root_dir(base_dir).join("memory")
 }
 
+pub fn platform_memory_dir(base_dir: &Path, platform: &str) -> PathBuf {
+    base_dir.join("memory").join("platforms").join(platform)
+}
+
+pub fn global_memory_dir(base_dir: &Path) -> PathBuf {
+    base_dir.join("memory").join("global")
+}
+
 pub async fn ensure_session_workspace(base_dir: &Path, session_id: &str) -> Result<PathBuf> {
     let root = session_workspace_dir(base_dir, session_id);
     fs::create_dir_all(root.join("attachments")).await?;
@@ -148,6 +156,7 @@ pub async fn ensure_session_workspace(base_dir: &Path, session_id: &str) -> Resu
     fs::create_dir_all(root.join("scratch")).await?;
     fs::create_dir_all(root.join("logs")).await?;
     fs::create_dir_all(workspace_memory_dir(base_dir)).await?;
+    fs::create_dir_all(global_memory_dir(base_dir)).await?;
     Ok(root)
 }
 
@@ -432,7 +441,8 @@ pub async fn attachment_context_note(
     }
 
     let mut lines = vec![
-        "Attached files are available in the server workspace. Use ReadFile/Bash on the provided paths when needed.".to_string(),
+        "Attached files are available inside the current session workspace.".to_string(),
+        "Prefer lightweight access first: use ReadFile for text-like files, image_analysis for images, and workspace_exec only when you need conversion, extraction, or other processing inside scratch. Publish user-facing outputs to artifacts.".to_string(),
     ];
 
     for attachment_id in attachment_ids {
@@ -458,6 +468,19 @@ pub async fn attachment_context_note(
         } else {
             lines.push(format!("  Parse status: {}", record.parse_status));
         }
+        lines.push(format!(
+            "  Suggested handling: {}",
+            match record.kind.as_str() {
+                "image" => "call image_analysis with this file id or path",
+                "markdown" | "code" | "text" => {
+                    "read it directly with ReadFile before deciding on further processing"
+                }
+                "pdf" | "docx" | "spreadsheet" | "presentation" => {
+                    "use the preview first; if more detail is needed, use workspace_exec inside scratch to extract/convert"
+                }
+                _ => "inspect metadata first, then use workspace_exec inside scratch if transformation is required",
+            }
+        ));
     }
 
     if lines.len() <= 1 {

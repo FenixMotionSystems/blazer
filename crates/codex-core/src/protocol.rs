@@ -57,6 +57,13 @@ pub enum AgentMessage {
         message: String,
     },
 
+    /// The agent needs an answer from the host/user before continuing.
+    AskUserQuestion {
+        question: String,
+        options: Vec<String>,
+        allow_freeform: bool,
+    },
+
     /// Tool execution completed
     ToolCompleted { tool_id: String, result: ToolResult },
 

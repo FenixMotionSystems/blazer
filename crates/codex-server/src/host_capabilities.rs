@@ -1,14 +1,18 @@
 use std::path::PathBuf;
 
-use codex_common::{load_all_memory_files, ClientSurface, MemoryScope, PromptWorkload, ToolType};
+use codex_common::{
+    load_all_memory_files_with_roots, ClientSurface, MemoryRoot, MemoryScope, PromptWorkload,
+    ToolType,
+};
 use codex_core::{find_project_root, run_git};
 use serde_json::{json, Value};
 
 use crate::backend::BackendRouteHandles;
 use crate::config::Config;
 use crate::files::{
-    artifacts_dir, attachments_dir, current_workspace_id, logs_dir, repo_worktree_dir, scratch_dir,
-    session_workspace_dir, workspace_memory_dir, workspace_root_dir,
+    artifacts_dir, attachments_dir, current_workspace_id, global_memory_dir, logs_dir,
+    platform_memory_dir, repo_worktree_dir, scratch_dir, session_workspace_dir,
+    workspace_memory_dir, workspace_root_dir,
 };
 use crate::mcp_config;
 
@@ -34,6 +38,9 @@ fn memory_scope_label(scope: MemoryScope) -> &'static str {
         MemoryScope::User => "user",
         MemoryScope::Project => "project",
         MemoryScope::Local => "local",
+        MemoryScope::Workspace => "workspace",
+        MemoryScope::Platform => "platform",
+        MemoryScope::Global => "global",
     }
 }
 
@@ -129,7 +136,8 @@ fn available_host_tools_json(
     vision_supported: bool,
     has_mcp: bool,
 ) -> Vec<Value> {
-    let restrict_web_chat = matches!(surface, ClientSurface::Web) && workload == PromptWorkload::Chat;
+    let restrict_web_chat =
+        matches!(surface, ClientSurface::Web) && workload == PromptWorkload::Chat;
     let tools = if restrict_web_chat {
         vec![
             ToolType::ReadFile,
@@ -263,9 +271,13 @@ pub fn build_host_capabilities_manifest(
     let has_mcp = !mcp_servers.is_empty();
     let mcp_doc_path = mcp_autoconfig_doc_path(cwd.as_ref());
     let storage_root = PathBuf::from(&config.storage.worktrees_dir);
+    let workspace_memory = workspace_memory_dir(&storage_root);
+    let platform_memory = platform_memory_dir(&storage_root, surface.as_str());
+    let global_memory = global_memory_dir(&storage_root);
     let bubblewrap_available = bubblewrap_available();
     let server_platform = std::env::consts::OS;
-    let restrict_web_chat = matches!(surface, ClientSurface::Web) && workload == PromptWorkload::Chat;
+    let restrict_web_chat =
+        matches!(surface, ClientSurface::Web) && workload == PromptWorkload::Chat;
     let session_repo = if restrict_web_chat {
         None
     } else {
@@ -293,7 +305,7 @@ pub fn build_host_capabilities_manifest(
             "artifactsDir": artifacts_dir(&storage_root, sid).display().to_string(),
             "scratchDir": scratch_dir(&storage_root, sid).display().to_string(),
             "logsDir": logs_dir(&storage_root, sid).display().to_string(),
-            "memoryDir": workspace_memory_dir(&storage_root).display().to_string(),
+            "memoryDir": workspace_memory.display().to_string(),
             "preferredGenerationDir": artifacts_dir(&storage_root, sid).display().to_string(),
             "projectRoot": if restrict_web_chat {
                 Value::Null
@@ -306,18 +318,25 @@ pub fn build_host_capabilities_manifest(
         })
     });
 
-    let memory_files = load_all_memory_files(project_root.as_deref().or(cwd.as_deref()))
-        .into_iter()
-        .map(|file| {
-            json!({
-                "title": memory_title(&file.content, &file.path),
-                "path": file.path.display().to_string(),
-                "scope": memory_scope_label(file.scope),
-                "memoryType": file.frontmatter.memory_type,
-                "priority": file.frontmatter.priority,
-            })
+    let memory_files = load_all_memory_files_with_roots(
+        project_root.as_deref().or(cwd.as_deref()),
+        &[
+            MemoryRoot::new(workspace_memory.clone(), MemoryScope::Workspace),
+            MemoryRoot::new(platform_memory.clone(), MemoryScope::Platform),
+            MemoryRoot::new(global_memory.clone(), MemoryScope::Global),
+        ],
+    )
+    .into_iter()
+    .map(|file| {
+        json!({
+            "title": memory_title(&file.content, &file.path),
+            "path": file.path.display().to_string(),
+            "scope": memory_scope_label(file.scope),
+            "memoryType": file.frontmatter.memory_type,
+            "priority": file.frontmatter.priority,
         })
-        .collect::<Vec<_>>();
+    })
+    .collect::<Vec<_>>();
     let tool_inventory = available_host_tools_json(
         surface,
         workload,
@@ -422,13 +441,15 @@ pub fn build_host_capabilities_manifest(
             "artifactsDir": Value::Null,
             "scratchDir": Value::Null,
             "logsDir": Value::Null,
-            "memoryDir": workspace_memory_dir(&storage_root).display().to_string(),
+            "memoryDir": workspace_memory.display().to_string(),
             "preferredGenerationDir": Value::Null,
             "projectRoot": project_root.as_ref().map(|path| path.display().to_string()),
         })),
         "storage": {
             "workspaceRoot": workspace_root_dir(&storage_root).display().to_string(),
-            "workspaceMemoryDir": workspace_memory_dir(&storage_root).display().to_string(),
+            "workspaceMemoryDir": workspace_memory.display().to_string(),
+            "platformMemoryDir": platform_memory.display().to_string(),
+            "globalMemoryDir": global_memory.display().to_string(),
             "sessionLayout": {
                 "conversation": "conversation.jsonl",
                 "attachments": "session-local uploaded input files",
@@ -441,6 +462,8 @@ pub fn build_host_capabilities_manifest(
                 "Attachments are the input side of a session; artifacts are the output side.",
                 "Scratch is the safe place for intermediate conversion steps, extracted files, temporary scripts, and experiments.",
                 "Workspace memory is shared across sessions for the same workspace.",
+                "Platform memory is shared across the same surface on this server.",
+                "Global memory is shared across all server-backed surfaces.",
                 "For the web surface, treat this layout as the primary sandbox boundary."
             ]
         },
@@ -541,7 +564,23 @@ pub fn build_host_capabilities_manifest(
         "memory": {
             "indexOnly": true,
             "strategy": "Titles and paths are discoverable here; read the underlying file on demand instead of assuming its contents.",
+            "dirs": {
+                "workspace": workspace_memory.display().to_string(),
+                "platform": platform_memory.display().to_string(),
+                "global": global_memory.display().to_string(),
+            },
+            "defaultWriteScope": match surface {
+                ClientSurface::Web => "platform",
+                ClientSurface::Tauri => "platform",
+                ClientSurface::Tui | ClientSurface::HyprLink | ClientSurface::BlazerRemote => "workspace",
+                ClientSurface::Unknown => "workspace",
+            },
+            "availableWriteScopes": ["workspace", "platform", "global"],
             "files": memory_files,
+            "notes": [
+                "Write/save tools are not wired yet; this section currently exposes the canonical memory layers and an index of readable files.",
+                "Use workspace memory for project-specific shared context, platform memory for app/surface-level preferences, and global memory only when the user explicitly wants cross-surface carry-over."
+            ]
         },
         "policy": {
             "preferredScratchArea": "session artifacts directory",

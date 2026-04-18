@@ -41,6 +41,8 @@ pub struct Agent {
 
     // Communication with host (TUI / server WS handler)
     event_tx: mpsc::Sender<AgentMessage>,
+    host_rx: Option<mpsc::UnboundedReceiver<HostMessage>>,
+    pending_user_response: Option<String>,
 
     // Conversation & session persistence
     history: Vec<ChatMessage>,
@@ -176,6 +178,9 @@ impl Agent {
     }
 
     fn allows_tool_without_host_approval(&self, tool_type: &ToolType) -> bool {
+        if matches!(tool_type, ToolType::AskUser) {
+            return true;
+        }
         match self.permission_mode {
             PermissionMode::BypassPermissions => true,
             PermissionMode::AcceptEdits => matches!(
@@ -232,6 +237,99 @@ impl Agent {
 
     fn tool_requires_approval(&self, tool_type: &ToolType) -> bool {
         !self.allows_tool_without_host_approval(tool_type)
+    }
+
+    async fn wait_for_tool_approval(&mut self, tool_id: &str) -> anyhow::Result<bool> {
+        let Some(mut host_rx) = self.host_rx.take() else {
+            return Ok(true);
+        };
+
+        self.set_state(AgentState::AwaitingToolApproval {
+            tool_id: tool_id.to_string(),
+        })
+        .await?;
+
+        let decision = loop {
+            match host_rx.recv().await {
+                Some(HostMessage::ApproveTool {
+                    tool_id: approved_id,
+                }) if approved_id == tool_id => {
+                    break Ok(true);
+                }
+                Some(HostMessage::RejectTool {
+                    tool_id: rejected_id,
+                }) if rejected_id == tool_id => {
+                    break Ok(false);
+                }
+                Some(HostMessage::Cancel) => {
+                    self.cancel.cancel();
+                    break Err(anyhow::anyhow!(
+                        "Tool execution cancelled while waiting for approval"
+                    ));
+                }
+                Some(HostMessage::UserInputResponse(response)) => {
+                    self.handle_user_response(response).await?;
+                }
+                Some(_) => {}
+                None => {
+                    break Err(anyhow::anyhow!(
+                        "Host approval channel closed while waiting for tool approval"
+                    ));
+                }
+            }
+        };
+
+        self.host_rx = Some(host_rx);
+        decision
+    }
+
+    async fn wait_for_user_input(
+        &mut self,
+        question: &str,
+        options: &[String],
+        allow_freeform: bool,
+    ) -> anyhow::Result<String> {
+        let Some(mut host_rx) = self.host_rx.take() else {
+            return Err(anyhow::anyhow!(
+                "AskUser no está disponible sin un host interactivo."
+            ));
+        };
+
+        self.set_state(AgentState::AwaitingUserInput).await?;
+        let _ = self
+            .event_tx
+            .send(AgentMessage::AskUserQuestion {
+                question: question.to_string(),
+                options: options.to_vec(),
+                allow_freeform,
+            })
+            .await;
+
+        let response = loop {
+            if let Some(pending) = self.pending_user_response.take() {
+                break Ok(pending);
+            }
+
+            match host_rx.recv().await {
+                Some(HostMessage::UserInputResponse(response)) => break Ok(response),
+                Some(HostMessage::Cancel) => {
+                    self.cancel.cancel();
+                    break Err(anyhow::anyhow!(
+                        "AskUser cancelado por el usuario mientras esperaba respuesta"
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    break Err(anyhow::anyhow!(
+                        "El canal del host se cerró mientras AskUser esperaba respuesta"
+                    ));
+                }
+            }
+        };
+
+        self.host_rx = Some(host_rx);
+        let _ = self.set_state(AgentState::Processing).await;
+        response
     }
 
     fn persist_todos(&self) -> anyhow::Result<()> {
@@ -615,10 +713,58 @@ impl Agent {
                     })
                     .await;
 
-                self.set_state(AgentState::ExecutingTool {
-                    tool_id: tool_id.clone(),
-                })
-                .await?;
+                if requires_approval {
+                    match self.wait_for_tool_approval(&tool_id).await {
+                        Ok(true) => {
+                            self.set_state(AgentState::ExecutingTool {
+                                tool_id: tool_id.clone(),
+                            })
+                            .await?;
+                            let _ = self
+                                .event_tx
+                                .send(AgentMessage::ToolProgress {
+                                    tool_id: tool_id.clone(),
+                                    percent: 0,
+                                    message: "Aprobado; ejecutando herramienta".into(),
+                                })
+                                .await;
+                        }
+                        Ok(false) => {
+                            let reason = "La herramienta fue rechazada por el usuario.".to_string();
+                            let _ = self
+                                .event_tx
+                                .send(AgentMessage::ToolCompleted {
+                                    tool_id: tool_id.clone(),
+                                    result: ToolResult {
+                                        success: false,
+                                        output: String::new(),
+                                        error: Some(reason.clone()),
+                                    },
+                                })
+                                .await;
+                            tool_results_block
+                                .push_str(&format!("[Tool: {}]\nError: {}\n\n", call.name, reason));
+                            self.set_state(AgentState::Processing).await?;
+                            continue;
+                        }
+                        Err(error) => {
+                            let message = error.to_string();
+                            let _ = self
+                                .event_tx
+                                .send(AgentMessage::Error {
+                                    message: message.clone(),
+                                })
+                                .await;
+                            self.set_state(AgentState::Error { message }).await?;
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    self.set_state(AgentState::ExecutingTool {
+                        tool_id: tool_id.clone(),
+                    })
+                    .await?;
+                }
 
                 // Hook pre tool
                 for hook in &self.hooks {
@@ -641,6 +787,48 @@ impl Agent {
                     match self.execute_todo_tool(tool_type.clone(), &call.arguments) {
                         Ok(res) => res,
                         Err(error) => format!("Error: {}", error),
+                    }
+                } else if tool_type == ToolType::AskUser {
+                    if !self.config.ask_user_tool_enabled {
+                        "Error: AskUser está deshabilitado en esta ejecución.".to_string()
+                    } else {
+                        match crate::tools::parse_ask_user_request(&call.arguments) {
+                            Ok(request) => {
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentMessage::ToolProgress {
+                                        tool_id: tool_id.clone(),
+                                        percent: 0,
+                                        message: "Esperando respuesta del usuario".into(),
+                                    })
+                                    .await;
+                                match self
+                                    .wait_for_user_input(
+                                        &request.question,
+                                        &request.options,
+                                        request.allow_freeform,
+                                    )
+                                    .await
+                                {
+                                    Ok(response) => {
+                                        match crate::tools::normalize_ask_user_response(
+                                            &request, &response,
+                                        ) {
+                                            Ok((answer, selected_option)) => {
+                                                crate::tools::render_ask_user_response(
+                                                    &request,
+                                                    &answer,
+                                                    selected_option,
+                                                )
+                                            }
+                                            Err(error) => format!("Error: {}", error),
+                                        }
+                                    }
+                                    Err(error) => format!("Error: {}", error),
+                                }
+                            }
+                            Err(error) => format!("Error: {}", error),
+                        }
                     }
                 } else if tool_type == ToolType::McpCall {
                     if let Some(mcp) = &self.mcp_executor {
@@ -1029,6 +1217,7 @@ impl Agent {
                 self.set_state(AgentState::ExecutingPlan).await?;
             }
             AgentState::AwaitingUserInput => {
+                self.pending_user_response = Some(_response);
                 self.set_state(AgentState::Processing).await?;
             }
             _ => {}
@@ -1275,6 +1464,7 @@ pub struct AgentBuilder {
     hooks: Vec<Arc<dyn AgentHook>>,
     mcp_executor: Option<Arc<dyn McpToolExecutor>>,
     agent_definition: Option<AgentDefinition>,
+    host_rx: Option<mpsc::UnboundedReceiver<HostMessage>>,
     injection_rx: Option<mpsc::UnboundedReceiver<String>>,
 }
 
@@ -1295,8 +1485,14 @@ impl AgentBuilder {
             hooks: Vec::new(),
             mcp_executor: None,
             agent_definition: None,
+            host_rx: None,
             injection_rx: None,
         }
+    }
+
+    pub fn host_message_receiver(mut self, rx: mpsc::UnboundedReceiver<HostMessage>) -> Self {
+        self.host_rx = Some(rx);
+        self
     }
 
     pub fn injection_receiver(mut self, rx: mpsc::UnboundedReceiver<String>) -> Self {
@@ -1369,6 +1565,11 @@ impl AgentBuilder {
         self
     }
 
+    pub fn with_ask_user_tool_enabled(mut self, enabled: bool) -> Self {
+        self.config.ask_user_tool_enabled = enabled;
+        self
+    }
+
     pub fn agent_definition(mut self, definition: AgentDefinition) -> Self {
         self.config.permission_mode = definition.permission_mode.clone();
         if let Some(max_iterations) = definition.max_iterations {
@@ -1411,6 +1612,7 @@ impl AgentBuilder {
             hooks,
             mcp_executor,
             agent_definition,
+            host_rx,
             injection_rx,
         } = self;
         let main_provider =
@@ -1481,6 +1683,8 @@ impl AgentBuilder {
             ),
             mcp_executor,
             event_tx,
+            host_rx,
+            pending_user_response: None,
             history,
             system_prompt,
             tool_runtime_hint,

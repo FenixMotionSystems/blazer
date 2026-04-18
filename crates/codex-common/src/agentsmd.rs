@@ -10,6 +10,21 @@ pub enum MemoryScope {
     User,
     Project,
     Local,
+    Workspace,
+    Platform,
+    Global,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryRoot {
+    pub path: PathBuf,
+    pub scope: MemoryScope,
+}
+
+impl MemoryRoot {
+    pub fn new(path: PathBuf, scope: MemoryScope) -> Self {
+        Self { path, scope }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -28,7 +43,11 @@ pub struct MemoryFileInfo {
 }
 
 pub fn build_memory_prompt(anchor: Option<&Path>) -> String {
-    let files = load_all_memory_files(anchor);
+    build_memory_prompt_with_roots(anchor, &[])
+}
+
+pub fn build_memory_prompt_with_roots(anchor: Option<&Path>, extra_roots: &[MemoryRoot]) -> String {
+    let files = load_all_memory_files_with_roots(anchor, extra_roots);
     if files.is_empty() {
         return String::new();
     }
@@ -50,10 +69,21 @@ pub fn build_memory_prompt(anchor: Option<&Path>) -> String {
 }
 
 pub fn load_all_memory_files(anchor: Option<&Path>) -> Vec<MemoryFileInfo> {
-    load_all_memory_files_from(anchor, home_dir().as_deref())
+    load_all_memory_files_with_roots(anchor, &[])
 }
 
-fn load_all_memory_files_from(anchor: Option<&Path>, home: Option<&Path>) -> Vec<MemoryFileInfo> {
+pub fn load_all_memory_files_with_roots(
+    anchor: Option<&Path>,
+    extra_roots: &[MemoryRoot],
+) -> Vec<MemoryFileInfo> {
+    load_all_memory_files_from(anchor, home_dir().as_deref(), extra_roots)
+}
+
+fn load_all_memory_files_from(
+    anchor: Option<&Path>,
+    home: Option<&Path>,
+    extra_roots: &[MemoryRoot],
+) -> Vec<MemoryFileInfo> {
     let project_root = find_project_root(anchor).or_else(|| anchor.map(Path::to_path_buf));
     let mut files = Vec::new();
     let mut seen = HashSet::new();
@@ -85,6 +115,10 @@ fn load_all_memory_files_from(anchor: Option<&Path>, home: Option<&Path>) -> Vec
         ] {
             push_memory_file(&mut files, &mut seen, &candidate, MemoryScope::Local);
         }
+    }
+
+    for root in extra_roots {
+        push_markdown_dir(&mut files, &mut seen, &root.path, root.scope);
     }
 
     files
@@ -134,6 +168,9 @@ fn memory_scope_label(scope: MemoryScope) -> &'static str {
         MemoryScope::User => "user",
         MemoryScope::Project => "project",
         MemoryScope::Local => "local",
+        MemoryScope::Workspace => "workspace",
+        MemoryScope::Platform => "platform",
+        MemoryScope::Global => "global",
     }
 }
 
@@ -351,7 +388,7 @@ mod tests {
         std::fs::write(project.join("CLAUDE.md"), "project").unwrap();
         std::fs::write(project.join(".blazer").join("AGENTS.md"), "local").unwrap();
 
-        let files = load_all_memory_files_from(Some(&project), Some(&home));
+        let files = load_all_memory_files_from(Some(&project), Some(&home), &[]);
         let combined = files
             .iter()
             .map(|file| file.content.trim().to_string())
@@ -369,5 +406,36 @@ mod tests {
         let result = expand_includes("@include extra.md\nbody\n", root, &mut visited, 0);
         assert!(result.contains("nested"));
         assert!(result.contains("body"));
+    }
+
+    #[test]
+    fn build_memory_prompt_loads_extra_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let workspace_memory = temp.path().join("workspace-memory");
+        let platform_memory = temp.path().join("platform-memory");
+        let global_memory = temp.path().join("global-memory");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(&workspace_memory).unwrap();
+        std::fs::create_dir_all(&platform_memory).unwrap();
+        std::fs::create_dir_all(&global_memory).unwrap();
+
+        std::fs::write(workspace_memory.join("workspace.md"), "# Workspace note").unwrap();
+        std::fs::write(platform_memory.join("web.md"), "# Web memory").unwrap();
+        std::fs::write(global_memory.join("shared.md"), "# Shared memory").unwrap();
+
+        let files = load_all_memory_files_with_roots(
+            Some(&project),
+            &[
+                MemoryRoot::new(workspace_memory, MemoryScope::Workspace),
+                MemoryRoot::new(platform_memory, MemoryScope::Platform),
+                MemoryRoot::new(global_memory, MemoryScope::Global),
+            ],
+        );
+
+        let scopes = files.iter().map(|file| file.scope).collect::<Vec<_>>();
+        assert!(scopes.contains(&MemoryScope::Workspace));
+        assert!(scopes.contains(&MemoryScope::Platform));
+        assert!(scopes.contains(&MemoryScope::Global));
     }
 }

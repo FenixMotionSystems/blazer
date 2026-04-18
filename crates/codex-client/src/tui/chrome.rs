@@ -104,7 +104,8 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &App, t
     let shortcuts = shortcut_text(app, area.width);
 
     let mode_label = match app.mode.as_str() {
-        "coder" => "💻 Editor",
+        "ask" => "✋ Ask",
+        "edit" => "✍ Edit",
         "auto" => "⚡ Auto",
         "plan" => "📋 Plan",
         _ => "💬 Chat",
@@ -156,6 +157,7 @@ fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::s
             ("◐", ctx.to_string(), theme.primary)
         }
         AppStatus::WaitingApproval => ("⚠", "Pendiente".to_string(), theme.warning),
+        AppStatus::WaitingUserInput => ("✋", "Pregunta".to_string(), theme.warning),
         AppStatus::Error(m) => ("✗", m.clone(), theme.error),
     }
 }
@@ -166,6 +168,12 @@ fn shortcut_text(app: &App, width: u16) -> String {
             "↑↓ navegar · Enter confirmar · 1/2/3 atajo · Esc cancelar".to_string()
         } else {
             "↑↓ mover · Enter ok · 1/2/3 · Esc".to_string()
+        }
+    } else if matches!(app.status, AppStatus::WaitingUserInput) {
+        if width >= 90 {
+            "↑↓ opciones · Enter responder · 1..9 atajo · Esc cancelar".to_string()
+        } else {
+            "↑↓ · Enter · 1..9 · Esc".to_string()
         }
     } else if !app.command_queue.is_empty() && width >= 120 {
         "Ctrl+M modo · Ctrl+T cola · Ctrl+Shift+T vaciar · Ctrl+C×2 salir · Tab · PgUp/PgDn"

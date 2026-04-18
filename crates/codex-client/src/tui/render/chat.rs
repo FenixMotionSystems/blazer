@@ -1,0 +1,852 @@
+use crate::tui::messages::{
+    display_width, looks_like_markdown_path, preview_text_block, render_markdown_prefixed,
+    visual_height_of,
+};
+use crate::tui::models::*;
+use crate::tui::render::utils::format_tool_args_summary;
+use crate::tui::theme::Theme;
+use crate::tui::utils::*;
+use crate::tui::App;
+use codex_common::{MessageRole, ToolStatus, ToolType};
+use ratatui::{
+    layout::Rect,
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Paragraph, Wrap},
+    Frame,
+};
+
+pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
+    app.chat_area = Some(area);
+    app.selectable_chat_area = None;
+    app.clickable_regions.clear();
+
+    let inner = Block::default()
+        .borders(Borders::LEFT | Borders::RIGHT)
+        .border_style(Style::default().fg(theme.bg_alt))
+        .inner(area);
+
+    f.render_widget(
+        Block::default()
+            .borders(Borders::LEFT | Borders::RIGHT)
+            .border_style(Style::default().fg(theme.bg_alt)),
+        area,
+    );
+
+    let mut lines: Vec<Line> = Vec::new();
+    let mut current_y: u16 = 0;
+    app.selectable_chat_area = Some(inner);
+
+    for msg in &app.messages {
+        // Separator between messages
+        if !lines.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "─".repeat(inner.width as usize),
+                Style::default().fg(theme.bg_alt),
+            )));
+            current_y += 1;
+        }
+
+        let is_user = matches!(msg.role, MessageRole::User);
+        let is_assistant = matches!(msg.role, MessageRole::Assistant);
+
+        let timestamp = chrono::DateTime::<chrono::Local>::from(msg.timestamp)
+            .format("%H:%M")
+            .to_string();
+
+        // Header line — different layout per role
+        let header = match msg.role {
+            MessageRole::User => Line::from(vec![
+                Span::styled("▶ ", Style::default().fg(theme.primary)),
+                Span::styled(
+                    "You",
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("  {}", timestamp),
+                    Style::default().fg(theme.fg_dim),
+                ),
+            ]),
+            MessageRole::Assistant => Line::from(vec![
+                Span::styled("◆ ", Style::default().fg(theme.accent)),
+                Span::styled(
+                    "Blazer",
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("  {}", timestamp),
+                    Style::default().fg(theme.fg_dim),
+                ),
+            ]),
+            MessageRole::System => Line::from(vec![Span::styled(
+                format!("· System  {}", timestamp),
+                Style::default().fg(theme.fg_dim),
+            )]),
+        };
+        lines.push(header);
+        current_y += 1;
+
+        // Thinking (collapsible) - only add clickable region if visible on screen
+        if app.show_thinking {
+            if let Some(thinking) = &msg.thinking {
+                let is_collapsed = app.collapsed_thinking.contains(&msg.id);
+                let header_text = if is_collapsed {
+                    "▶ Thinking..."
+                } else {
+                    "▼ Thinking..."
+                };
+
+                let screen_y = current_y as i32 - app.scroll_offset as i32;
+                if screen_y >= 0 && (screen_y as u16) < inner.height {
+                    app.clickable_regions.push(ClickableRegion {
+                        rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
+                        action: ClickAction::ToggleThinking(msg.id.clone()),
+                    });
+                }
+
+                let thinking_header = Line::from(vec![
+                    Span::styled("▌ ", Style::default().fg(theme.accent)),
+                    Span::styled(
+                        header_text,
+                        Style::default()
+                            .fg(theme.thinking_text)
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                ]);
+                current_y += visual_height_of(&thinking_header, inner.width as usize);
+                lines.push(thinking_header);
+
+                if !is_collapsed {
+                    for raw in thinking.lines() {
+                        if raw.is_empty() {
+                            let blank =
+                                Line::from(Span::styled("▌ ", Style::default().fg(theme.accent)));
+                            current_y += visual_height_of(&blank, inner.width as usize);
+                            lines.push(blank);
+                        } else {
+                            push_wrapped_prefixed_lines(
+                                &mut lines,
+                                &mut current_y,
+                                "▌ ",
+                                Style::default().fg(theme.accent),
+                                raw,
+                                Style::default()
+                                    .fg(theme.thinking_text)
+                                    .add_modifier(Modifier::ITALIC),
+                                inner.width as usize,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tools
+        for tool in &msg.tools {
+            let is_collapsed = app.collapsed_tools.contains(&tool.id);
+            let actual_path = tool.args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let path_or_summary = format_tool_args_summary(&tool.args);
+            let is_read_only = tool.tool_name == "read_file";
+            let tool_icon_str = ToolType::from_name(&tool.tool_name)
+                .map(|tt| tt.icon().to_string())
+                .unwrap_or_else(|| "⚙".to_string());
+
+            let (status_icon, status_color) = match &tool.status {
+                ToolStatus::Success { .. } => ("✓", theme.success),
+                ToolStatus::Error { .. } => ("✗", theme.error),
+                ToolStatus::Running { .. } => ("◐", theme.warning),
+                ToolStatus::AwaitingApproval => ("?", theme.warning),
+                ToolStatus::Rejected => ("✕", theme.error),
+                ToolStatus::Pending => ("○", theme.fg_dim),
+            };
+
+            // Build tool header based on type
+            let mut header_spans: Vec<Span> = vec![
+                Span::styled(
+                    format!("{} ", tool_icon_str),
+                    Style::default().fg(status_color),
+                ),
+                Span::styled(
+                    tool.tool_name.clone(),
+                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+                Span::styled(path_or_summary, Style::default().fg(theme.fg_dim)),
+                Span::raw("  "),
+                Span::styled(status_icon, Style::default().fg(status_color)),
+            ];
+
+            if is_read_only {
+                // ReadFile: no toggle, no diff - just shows inline content always
+            } else {
+                // Other tools: toggle arrow + [diff] button
+                let arrow = if is_collapsed { "▶" } else { "▼" };
+                header_spans.insert(
+                    0,
+                    Span::styled(format!("{} ", arrow), Style::default().fg(status_color)),
+                );
+                header_spans.push(Span::styled("  [diff]", Style::default().fg(theme.accent)));
+            }
+
+            // Calculate exact char offset where "[diff]" starts (all spans except the last "  [diff]")
+            let diff_x_offset: u16 = if !is_read_only {
+                header_spans[..header_spans.len() - 1]
+                    .iter()
+                    .map(|s| display_width(s.content.as_ref()) as u16)
+                    .sum::<u16>()
+                    + 2 // the "  " before "[diff]"
+            } else {
+                0
+            };
+
+            let tool_line = Line::from(header_spans);
+
+            // Clickable regions at actual character positions (not hardcoded to right edge)
+            let screen_y = current_y as i32 - app.scroll_offset as i32;
+            if screen_y >= 0 && (screen_y as u16) < inner.height {
+                if is_read_only {
+                    app.clickable_regions.push(ClickableRegion {
+                        rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
+                        action: ClickAction::OpenToolModal(tool.clone()),
+                    });
+                } else {
+                    // Toggle region: everything before "  [diff]"
+                    let toggle_width = diff_x_offset.saturating_sub(2);
+                    app.clickable_regions.push(ClickableRegion {
+                        rect: Rect::new(
+                            inner.x,
+                            inner.y + screen_y as u16,
+                            toggle_width.max(10),
+                            1,
+                        ),
+                        action: ClickAction::ToggleTool(tool.id.clone()),
+                    });
+                    // Diff modal region: "[diff]" text at its actual column
+                    app.clickable_regions.push(ClickableRegion {
+                        rect: Rect::new(inner.x + diff_x_offset, inner.y + screen_y as u16, 6, 1),
+                        action: ClickAction::OpenToolModal(tool.clone()),
+                    });
+                }
+            }
+
+            current_y += visual_height_of(&tool_line, inner.width as usize);
+            lines.push(tool_line);
+
+            // Inline content
+            if is_read_only {
+                if let Some(result) = &tool.result {
+                    let preview = preview_text_block(&result.output, READ_ONLY_TOOL_PREVIEW_LINES);
+                    if looks_like_markdown_path(actual_path) {
+                        for rendered_line in render_markdown_prefixed(
+                            &preview.visible_text,
+                            inner.width as usize,
+                            "  │ ",
+                            Style::default().fg(theme.bg_alt),
+                            Style::default().fg(theme.fg_dim),
+                            theme,
+                        ) {
+                            current_y += visual_height_of(&rendered_line, inner.width as usize);
+                            lines.push(rendered_line);
+                        }
+                    } else {
+                        for line in preview.visible_text.lines() {
+                            push_wrapped_prefixed_lines(
+                                &mut lines,
+                                &mut current_y,
+                                "  │ ",
+                                Style::default().fg(theme.bg_alt),
+                                line,
+                                Style::default().fg(theme.fg_dim),
+                                inner.width as usize,
+                            );
+                        }
+                    }
+
+                    if preview.hidden_lines() > 0 {
+                        let hint_line = Line::from(vec![
+                            Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
+                            Span::styled(
+                                format!(
+                                    "vista previa: {} de {} líneas · click en la herramienta para abrir completo",
+                                    preview.shown_lines, preview.total_lines
+                                ),
+                                Style::default()
+                                    .fg(theme.fg_dim)
+                                    .add_modifier(Modifier::ITALIC),
+                            ),
+                        ]);
+                        current_y += visual_height_of(&hint_line, inner.width as usize);
+                        lines.push(hint_line);
+                    }
+                }
+            } else if !is_collapsed {
+                if tool.tool_name == "edit_file" {
+                    // EditFile: compact inline diff
+                    if tool.result.is_some() {
+                        // Show compact unified diff (affected lines + context)
+                        let diff_data = compact_inline_diff();
+                        for (marker, content) in diff_data.iter().take(8) {
+                            let (color, prefix) = match *marker {
+                                '+' => (theme.diff_added, "+ "),
+                                '-' => (theme.diff_removed, "- "),
+                                _ => (theme.fg_dim, "  "),
+                            };
+                            let dl = Line::from(vec![
+                                Span::styled("  │", Style::default().fg(theme.bg_alt)),
+                                Span::styled(prefix, Style::default().fg(color)),
+                                Span::styled(content.clone(), Style::default().fg(color)),
+                            ]);
+                            current_y += visual_height_of(&dl, inner.width as usize);
+                            lines.push(dl);
+                        }
+                        let hint_line = Line::from(vec![
+                            Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
+                            Span::styled(
+                                "click [diff] para ver completo →",
+                                Style::default()
+                                    .fg(theme.fg_dim)
+                                    .add_modifier(Modifier::ITALIC),
+                            ),
+                        ]);
+                        current_y += visual_height_of(&hint_line, inner.width as usize);
+                        lines.push(hint_line);
+                    } else if matches!(tool.status, ToolStatus::AwaitingApproval) {
+                        // Show summary of proposed edits from args
+                        if let Some(edits) = tool.args.get("edits").and_then(|v| v.as_array()) {
+                            let summary_line = Line::from(vec![
+                                Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
+                                Span::styled(
+                                    format!("{} cambio(s) propuestos ↓", edits.len()),
+                                    Style::default().fg(theme.warning),
+                                ),
+                            ]);
+                            current_y += visual_height_of(&summary_line, inner.width as usize);
+                            lines.push(summary_line);
+                            for edit in edits.iter().take(3) {
+                                let start =
+                                    edit.get("start_line").and_then(|v| v.as_i64()).unwrap_or(0);
+                                if let Some(new_content) =
+                                    edit.get("new_content").and_then(|v| v.as_str())
+                                {
+                                    for new_line in new_content.lines().take(2) {
+                                        let el = Line::from(vec![
+                                            Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
+                                            Span::styled(
+                                                format!("L{} + ", start),
+                                                Style::default().fg(theme.diff_added),
+                                            ),
+                                            Span::styled(
+                                                new_line,
+                                                Style::default().fg(theme.diff_added),
+                                            ),
+                                        ]);
+                                        current_y += visual_height_of(&el, inner.width as usize);
+                                        lines.push(el);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(result) = &tool.result {
+                    // Other tools: generic output preview (Bash, Search, etc.)
+                    let preview = preview_text_block(&result.output, GENERIC_TOOL_PREVIEW_LINES);
+                    for line in preview.visible_text.lines() {
+                        push_wrapped_prefixed_lines(
+                            &mut lines,
+                            &mut current_y,
+                            "  │ ",
+                            Style::default().fg(theme.bg_alt),
+                            line,
+                            Style::default().fg(theme.fg_dim),
+                            inner.width as usize,
+                        );
+                    }
+                    if preview.hidden_lines() > 0 {
+                        let l = Line::from(vec![
+                            Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
+                            Span::styled(
+                                format!(
+                                    "... {} línea(s) más · click [diff] para ver completo",
+                                    preview.hidden_lines()
+                                ),
+                                Style::default()
+                                    .fg(theme.fg_dim)
+                                    .add_modifier(Modifier::ITALIC),
+                            ),
+                        ]);
+                        current_y += visual_height_of(&l, inner.width as usize);
+                        lines.push(l);
+                    }
+                }
+            }
+        }
+
+        let rendered_body = if is_assistant {
+            render_markdown_prefixed(
+                &msg.content,
+                inner.width as usize,
+                "▌ ",
+                Style::default().fg(theme.accent),
+                Style::default().fg(theme.fg),
+                theme,
+            )
+        } else if is_user {
+            render_markdown_prefixed(
+                &msg.content,
+                inner.width as usize,
+                "  ",
+                Style::default(),
+                Style::default().fg(theme.fg),
+                theme,
+            )
+        } else {
+            render_markdown_prefixed(
+                &msg.content,
+                inner.width as usize,
+                "",
+                Style::default(),
+                Style::default().fg(theme.fg_dim),
+                theme,
+            )
+        };
+        for rendered_line in rendered_body {
+            current_y += visual_height_of(&rendered_line, inner.width as usize);
+            lines.push(rendered_line);
+        }
+    }
+
+    // Streaming — only show block when there is actually something to display
+    if let Some(stream) = &app.streaming_response {
+        let has_content = !stream.thinking.is_empty()
+            || !stream.tool_results.is_empty()
+            || !stream.content.is_empty();
+        if !has_content {
+            // Nothing to show yet — skip rendering (avoids blank separator flash)
+        } else {
+            if !lines.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "─".repeat(inner.width as usize),
+                    Style::default().fg(theme.bg_alt),
+                )));
+                current_y += 1;
+            }
+            lines.push(Line::from(vec![
+                Span::styled("◆ ", Style::default().fg(theme.accent)),
+                Span::styled(
+                    "Blazer",
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            current_y += 1;
+
+            if app.show_thinking && !stream.thinking.is_empty() {
+                // First line: "▼ Thinking..." header
+                lines.push(Line::from(vec![
+                    Span::styled("▌ ", Style::default().fg(theme.accent)),
+                    Span::styled(
+                        "▼ Thinking...",
+                        Style::default()
+                            .fg(theme.thinking_text)
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                ]));
+                current_y += 1;
+                // Remaining thinking lines (multi-line, word-wrapped)
+                for raw in stream.thinking.lines() {
+                    if raw.is_empty() {
+                        lines.push(Line::from(Span::styled(
+                            "▌ ",
+                            Style::default().fg(theme.accent),
+                        )));
+                        current_y += 1;
+                    } else {
+                        push_wrapped_prefixed_lines(
+                            &mut lines,
+                            &mut current_y,
+                            "▌ ",
+                            Style::default().fg(theme.accent),
+                            raw,
+                            Style::default()
+                                .fg(theme.thinking_text)
+                                .add_modifier(Modifier::ITALIC),
+                            inner.width as usize,
+                        );
+                    }
+                }
+            }
+
+            for tool in &stream.tool_results {
+                let tool_icon_str = ToolType::from_name(&tool.tool_name)
+                    .map(|tt| tt.icon().to_string())
+                    .unwrap_or_else(|| "⚙".to_string());
+                let (status_icon, status_color) = match &tool.status {
+                    ToolStatus::Success { .. } => ("✓", theme.success),
+                    ToolStatus::Error { .. } => ("✗", theme.error),
+                    ToolStatus::Running { .. } => ("◐", theme.warning),
+                    ToolStatus::AwaitingApproval => ("?", theme.warning),
+                    ToolStatus::Rejected => ("✕", theme.error),
+                    ToolStatus::Pending => ("○", theme.fg_dim),
+                };
+                let tl = Line::from(vec![
+                    Span::styled("▌ ", Style::default().fg(theme.bg_alt)),
+                    Span::styled(
+                        format!("{} ", tool_icon_str),
+                        Style::default().fg(status_color),
+                    ),
+                    Span::styled(
+                        tool.tool_name.clone(),
+                        Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(
+                        format_tool_args_summary(&tool.args),
+                        Style::default().fg(theme.fg_dim),
+                    ),
+                    Span::raw("  "),
+                    Span::styled(status_icon, Style::default().fg(status_color)),
+                ]);
+                current_y += visual_height_of(&tl, inner.width as usize);
+                lines.push(tl);
+            }
+
+            let content = &stream.content;
+            let push_stream_lines = |lines: &mut Vec<Line>, current_y: &mut u16, text: &str| {
+                for rendered_line in render_markdown_prefixed(
+                    text,
+                    inner.width as usize,
+                    "▌ ",
+                    Style::default().fg(theme.accent),
+                    Style::default().fg(theme.fg),
+                    theme,
+                ) {
+                    *current_y += visual_height_of(&rendered_line, inner.width as usize);
+                    lines.push(rendered_line);
+                }
+            };
+
+            if let Some(tool_start) = content.find("<tool") {
+                push_stream_lines(&mut lines, &mut current_y, &content[..tool_start]);
+                lines.push(Line::from(vec![
+                    Span::styled("▌ ⚙ ", Style::default().fg(theme.warning)),
+                    Span::styled(
+                        "Detectando herramienta...",
+                        Style::default()
+                            .fg(theme.warning)
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                ]));
+                current_y += 1;
+            } else {
+                push_stream_lines(&mut lines, &mut current_y, content);
+            }
+
+            let cursor = if app.frame_count % 20 < 10 {
+                "▌"
+            } else {
+                " "
+            };
+            lines.push(Line::from(Span::styled(
+                cursor,
+                Style::default().fg(theme.accent),
+            )));
+            current_y += 1;
+        } // end has_content
+    }
+
+    // ── Pending approval prompt (estilo Gemini CLI) ──────────────────
+    if !app.pending_approvals.is_empty() {
+        let (tool_name, tool_icon, path) = {
+            let a = &app.pending_approvals[0];
+            let icon = ToolType::from_name(&a.tool_name)
+                .map(|t| t.icon().to_string())
+                .unwrap_or_else(|| "⚙".to_string());
+            (a.tool_name.clone(), icon, format_tool_args_summary(&a.args))
+        };
+
+        lines.push(Line::from(""));
+        current_y += 1;
+        lines.push(Line::from(Span::styled(
+            "─".repeat(inner.width as usize),
+            Style::default().fg(theme.warning),
+        )));
+        current_y += 1;
+        lines.push(Line::from(vec![Span::styled(
+            "  ⚠ Action Required",
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        )]));
+        current_y += 1;
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("  ? {} ", tool_icon),
+                Style::default().fg(theme.warning),
+            ),
+            Span::styled(
+                tool_name,
+                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(path, Style::default().fg(theme.fg_dim)),
+        ]));
+        current_y += 1;
+
+        // The 3 options — highlighted by approval_selected
+        let option_labels: &[(&str, &str)] = &[
+            ("1", "Allow once"),
+            ("2", "Allow this session"),
+            ("3", "No, explain why not"),
+        ];
+        for (i, (num, label)) in option_labels.iter().enumerate() {
+            let is_sel = app.approval_selected == i;
+            let line = if is_sel {
+                Line::from(vec![Span::styled(
+                    format!("  ● {}  {:<22}", num, label),
+                    Style::default().fg(theme.bg).bg(theme.success),
+                )])
+            } else {
+                Line::from(vec![Span::styled(
+                    format!("    {}  {:<22}", num, label),
+                    Style::default().fg(theme.fg),
+                )])
+            };
+            // Register click region for this option
+            let screen_y = current_y as i32 - app.scroll_offset as i32;
+            if screen_y >= 0 && (screen_y as u16) < inner.height {
+                app.clickable_regions.push(ClickableRegion {
+                    rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
+                    action: ClickAction::SelectApproval(i),
+                });
+            }
+            lines.push(line);
+            current_y += 1;
+        }
+
+        // Deny-with-reason input box (shown when option 3 is active)
+        if let Some(ref di) = app.deny_input {
+            let cursor_char = if app.frame_count % 20 < 10 {
+                "█"
+            } else {
+                " "
+            };
+            let before = &di[..app.deny_input_cursor];
+            let after = &di[app.deny_input_cursor..];
+            let input_display = format!("{}{}{}", before, cursor_char, after);
+            lines.push(Line::from(vec![
+                Span::styled("  ↳ ¿Por qué no? ", Style::default().fg(theme.warning)),
+                Span::styled(input_display, Style::default().fg(theme.fg)),
+            ]));
+            lines.push(Line::from(vec![Span::styled(
+                "    Enter enviar  Esc cancelar",
+                Style::default()
+                    .fg(theme.fg_dim)
+                    .add_modifier(Modifier::ITALIC),
+            )]));
+        }
+
+        lines.push(Line::from(vec![Span::styled(
+            "   Esc Cancel             ",
+            Style::default().fg(theme.fg_dim),
+        )]));
+    } else if let Some(question) = &app.pending_user_question {
+        lines.push(Line::from(""));
+        current_y += 1;
+        lines.push(Line::from(Span::styled(
+            "─".repeat(inner.width as usize),
+            Style::default().fg(theme.warning),
+        )));
+        current_y += 1;
+        lines.push(Line::from(vec![Span::styled(
+            "  ✋ Input Required",
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        )]));
+        current_y += 1;
+
+        for question_line in question.question.lines() {
+            push_wrapped_prefixed_lines(
+                &mut lines,
+                &mut current_y,
+                "  ? ",
+                Style::default().fg(theme.warning),
+                question_line,
+                Style::default().fg(theme.fg),
+                inner.width as usize,
+            );
+        }
+
+        if !question.options.is_empty() {
+            for (idx, option) in question.options.iter().enumerate() {
+                let is_sel = question.selected_option == Some(idx);
+                let line = if is_sel {
+                    Line::from(vec![Span::styled(
+                        format!("  ● {}  {}", idx + 1, option),
+                        Style::default().fg(theme.bg).bg(theme.success),
+                    )])
+                } else {
+                    Line::from(vec![Span::styled(
+                        format!("    {}  {}", idx + 1, option),
+                        Style::default().fg(theme.fg),
+                    )])
+                };
+                let screen_y = current_y as i32 - app.scroll_offset as i32;
+                if screen_y >= 0 && (screen_y as u16) < inner.height {
+                    app.clickable_regions.push(ClickableRegion {
+                        rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
+                        action: ClickAction::SelectUserQuestionOption(idx),
+                    });
+                }
+                lines.push(line);
+                current_y += 1;
+            }
+        }
+
+        if question.allow_freeform {
+            let cursor_char = if app.frame_count % 20 < 10 {
+                "█"
+            } else {
+                " "
+            };
+            let before = &app.input[..app.input_cursor];
+            let after = &app.input[app.input_cursor..];
+            let input_display = format!("{}{}{}", before, cursor_char, after);
+            lines.push(Line::from(vec![
+                Span::styled("  ↳ Respuesta ", Style::default().fg(theme.warning)),
+                Span::styled(input_display, Style::default().fg(theme.fg)),
+            ]));
+            current_y += 1;
+        }
+
+        let hint = if question.allow_freeform && !question.options.is_empty() {
+            "   Escribe o elige una opción · Enter enviar · Esc cancelar"
+        } else if question.allow_freeform {
+            "   Escribe tu respuesta · Enter enviar · Esc cancelar"
+        } else {
+            "   ↑↓ o 1..9 para elegir · Enter enviar · Esc cancelar"
+        };
+        lines.push(Line::from(vec![Span::styled(
+            hint,
+            Style::default()
+                .fg(theme.fg_dim)
+                .add_modifier(Modifier::ITALIC),
+        )]));
+        current_y += 1;
+    }
+
+    // Calculate actual visual lines (accounting for wrap)
+    let line_width = inner.width as usize;
+    let total_visual_lines: usize = lines
+        .iter()
+        .map(|line| visual_height_of(line, line_width) as usize)
+        .sum();
+
+    let visible_height = inner.height as usize;
+    let max_scroll = total_visual_lines.saturating_sub(visible_height);
+
+    // If we were at the bottom before (e.g. after resize), stay at the bottom
+    let prev_max = app.scroll_area.as_ref().map(|s| s.max_scroll);
+    if let Some(pm) = prev_max {
+        if app.scroll_offset >= pm {
+            app.scroll_offset = max_scroll;
+        }
+    }
+
+    if app.scroll_offset == usize::MAX {
+        app.scroll_offset = max_scroll;
+    } else {
+        app.scroll_offset = app.scroll_offset.min(max_scroll);
+    }
+
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((app.scroll_offset.min(u16::MAX as usize) as u16, 0)),
+        inner,
+    );
+
+    // Store scroll info for click handling
+    app.scroll_area = Some(ScrollArea {
+        area,
+        total_lines: total_visual_lines,
+        visible_height,
+        max_scroll,
+    });
+
+    // ── Scrollbar proporcional (custom) ───────────────────────────────
+    if total_visual_lines > visible_height {
+        let scrollbar_x = area.x + area.width - 1;
+        let track_height = area.height.saturating_sub(2) as usize; // sin ▲▼
+        if track_height > 0 {
+            let thumb_height = ((track_height * visible_height) / total_visual_lines).max(1);
+            let thumb_pos = if max_scroll == 0 {
+                0
+            } else {
+                (track_height.saturating_sub(thumb_height)) * app.scroll_offset / max_scroll
+            };
+
+            // ▲ top button
+            f.render_widget(
+                Paragraph::new("▲").style(Style::default().fg(theme.fg_dim)),
+                Rect::new(scrollbar_x, area.y, 1, 1),
+            );
+            // ▼ bottom button
+            f.render_widget(
+                Paragraph::new("▼").style(Style::default().fg(theme.fg_dim)),
+                Rect::new(scrollbar_x, area.y + area.height - 1, 1, 1),
+            );
+            // Track + thumb
+            for i in 0..track_height {
+                let is_thumb = i >= thumb_pos && i < thumb_pos + thumb_height;
+                let (sym, col) = if is_thumb {
+                    ("┃", theme.primary)
+                } else {
+                    ("│", theme.bg_alt)
+                };
+                f.render_widget(
+                    Paragraph::new(sym).style(Style::default().fg(col)),
+                    Rect::new(scrollbar_x, area.y + 1 + i as u16, 1, 1),
+                );
+            }
+        }
+    }
+}
+
+fn compact_inline_diff() -> Vec<(char, String)> {
+    vec![
+        (' ', "use std::env;".into()),
+        ('+', "use anyhow::Result;".into()),
+        (' ', "".into()),
+        ('-', "fn main() {".into()),
+        ('+', "fn main() -> Result<()> {".into()),
+        (' ', "    println!(\"Hello\");".into()),
+        ('+', "    Ok(())".into()),
+        (' ', "}".into()),
+    ]
+}
+
+pub fn push_wrapped_prefixed_lines(
+    lines: &mut Vec<Line<'_>>,
+    _current_y: &mut u16,
+    prefix: &str,
+    prefix_style: Style,
+    text: &str,
+    text_style: Style,
+    width: usize,
+) {
+    let prefix_width = display_width(prefix);
+    let available_width = width.saturating_sub(prefix_width);
+
+    for wrapped_line in crate::tui::messages::wrap_plain_text(text, available_width) {
+        lines.push(Line::from(vec![
+            Span::styled(prefix.to_string(), prefix_style),
+            Span::styled(wrapped_line, text_style),
+        ]));
+    }
+}

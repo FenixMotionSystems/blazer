@@ -40,9 +40,10 @@ fn should_expose_in_prompt(
             | ToolType::WebFetch
             | ToolType::WebSearch
             | ToolType::ImageAnalysis
+            | ToolType::AskUser
             | ToolType::HostCapabilities
             | ToolType::ToolSearch
-    )
+    ) && workload != Some(PromptWorkload::Autonomous)
 }
 
 fn surface_from_host_manifest(manifest: &str) -> Option<String> {
@@ -155,4 +156,27 @@ Core starter tools in this runtime:
 - Advanced host features such as artifact publishing, workspace profiles, MCP tools, or specialized server workflows are intentionally discoverable on demand through `host_capabilities` and `tool_search` instead of being exhaustively preloaded here.
 "#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_direct_tools_include_ask_user() {
+        let tools = default_prompt_tools(None, Some(PromptWorkload::Coding));
+        assert!(tools.contains(&ToolType::AskUser));
+    }
+
+    #[test]
+    fn web_chat_tools_exclude_ask_user() {
+        let tools = default_prompt_tools(Some("web"), Some(PromptWorkload::Chat));
+        assert!(!tools.contains(&ToolType::AskUser));
+    }
+
+    #[test]
+    fn autonomous_tools_exclude_ask_user() {
+        let tools = default_prompt_tools(Some("tui"), Some(PromptWorkload::Autonomous));
+        assert!(!tools.contains(&ToolType::AskUser));
+    }
 }

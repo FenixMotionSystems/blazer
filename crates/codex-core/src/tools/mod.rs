@@ -11,6 +11,7 @@ pub use codex_common::tools::{
 pub use codex_common::protocol::{ToolExecution, ToolExecutionResult, ToolMetadata, ToolStatus};
 
 pub mod artifact;
+pub mod ask_user;
 /// Tool implementations
 pub mod bash;
 pub mod file;
@@ -21,6 +22,7 @@ pub mod system_prompt;
 pub mod web;
 pub mod workspace;
 
+pub use ask_user::*;
 pub use bash::*;
 pub use file::*;
 pub use image::*;

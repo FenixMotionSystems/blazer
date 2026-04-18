@@ -278,6 +278,14 @@ For the TUI, the default namespace is `tui`.
 
 That means you can run the server from a shared `codex-providers.json`, from a hand-written TOML, or from both at once.
 
+Server-managed memory is now layered too:
+
+- `workspaces/<workspace_id>/memory` = workspace/project memory shared across sessions for that workspace
+- `memory/platforms/<surface>` = platform memory, for example the default memory layer for the web UI
+- `memory/global` = cross-surface memory shared by web, TUI, ScalePad, and other server-backed apps
+
+Today, the server exposes these layers as indexed/readable memory through the prompt and `host_capabilities("memory")`. Explicit write/save tools are still the next step.
+
 Server routing now has three channels:
 
 - `active_provider` = the main `agent/chat/coder` route

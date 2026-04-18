@@ -193,6 +193,14 @@ File: `crates/codex-core/src/session.rs`
   - `scratch` = temporary working area
   - `artifacts` = final downloadable outputs
   - `logs` = execution records and stdout/stderr captures
+- Memory is layered separately from the session transcript:
+  - `workspaces/<workspace_id>/memory` = workspace/project memory shared across sibling sessions
+  - `memory/platforms/<surface>` = surface-level memory such as all web chats on the same server
+  - `memory/global` = cross-surface memory shared by web, TUI, ScalePad, and other server-backed clients
+- Current status:
+  - the server already indexes these layers and exposes them through `host_capabilities("memory")`
+  - prompt construction already sees them as distinct scopes
+  - explicit “save this to memory” tooling is still the next step; writes are not fully productized yet
 - On `surface=web`, the intended runtime model is artifact-centric:
   - attachments are immutable inputs
   - scratch is where conversions/scripts/experiments happen

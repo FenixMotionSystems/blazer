@@ -1,0 +1,360 @@
+use crate::tui::messages::wrap_char_ranges;
+use crate::tui::models::*;
+use crate::tui::theme::Theme;
+use crate::tui::utils::COMMANDS;
+use crate::tui::App;
+use ratatui::{
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph},
+    Frame,
+};
+
+pub fn render_input_area(f: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.primary))
+        .title(" Mensaje ");
+
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let (queue_area, input_area) = if app.command_queue.is_empty() || inner.height <= 1 {
+        (None, inner)
+    } else {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        (Some(split[0]), split[1])
+    };
+
+    if let Some(queue_area) = queue_area {
+        let preview = app
+            .queued_command_preview()
+            .unwrap_or_else(|| "cola vacía".into());
+        let queue_line = Line::from(vec![
+            Span::styled("⏳ ", Style::default().fg(theme.warning)),
+            Span::styled("En cola: ", Style::default().fg(theme.warning)),
+            Span::styled(preview, Style::default().fg(theme.fg)),
+            Span::styled(
+                "  ·  Ctrl+Q editar  ·  Ctrl+Shift+Q vaciar",
+                Style::default().fg(theme.fg_dim),
+            ),
+        ]);
+        f.render_widget(Paragraph::new(queue_line), queue_area);
+    }
+
+    let cursor_visible = app.frame_count % 20 < 15;
+    let cursor_style = if cursor_visible {
+        Style::default().fg(theme.bg).bg(theme.primary)
+    } else {
+        Style::default().fg(theme.fg)
+    };
+    let text_style = Style::default().fg(theme.fg);
+    let selection_style = Style::default().fg(theme.bg).bg(theme.accent);
+    let prefix_first = "> ";
+    let prefix_next = "  ";
+    let available = input_area.width.saturating_sub(2).max(1) as usize;
+    let selection_range = app.input_selection_range();
+
+    let before = &app.input[..app.input_cursor];
+    let cursor_char = app.input[app.input_cursor..].chars().next().unwrap_or(' ');
+    let after = if app.input_cursor < app.input.len() {
+        &app.input[app.input_cursor + cursor_char.len_utf8()..]
+    } else {
+        ""
+    };
+
+    let mut styled_chars: Vec<(char, Style)> = Vec::new();
+    let mut byte_index = 0usize;
+    for ch in before.chars() {
+        let style = if selection_range
+            .is_some_and(|(start, end)| byte_index >= start && byte_index < end)
+        {
+            selection_style
+        } else {
+            text_style
+        };
+        styled_chars.push((ch, style));
+        byte_index += ch.len_utf8();
+    }
+    let cursor_in_selection = selection_range
+        .is_some_and(|(start, end)| app.input_cursor >= start && app.input_cursor < end);
+    styled_chars.push((
+        cursor_char,
+        if cursor_in_selection {
+            cursor_style
+        } else {
+            cursor_style
+        },
+    ));
+    byte_index = app.input_cursor + cursor_char.len_utf8();
+    for ch in after.chars() {
+        let style = if selection_range
+            .is_some_and(|(start, end)| byte_index >= start && byte_index < end)
+        {
+            selection_style
+        } else {
+            text_style
+        };
+        styled_chars.push((ch, style));
+        byte_index += ch.len_utf8();
+    }
+
+    let mut wrapped: Vec<Line> = Vec::new();
+    let display_chars: Vec<char> = styled_chars.iter().map(|(ch, _)| *ch).collect();
+    let mut first = true;
+    for (start, end) in wrap_char_ranges(&display_chars, available) {
+        let mut spans = vec![Span::styled(
+            if first { prefix_first } else { prefix_next },
+            Style::default().fg(theme.primary),
+        )];
+        let mut current_style: Option<Style> = None;
+        let mut current_text = String::new();
+
+        for (ch, style) in &styled_chars[start..end] {
+            match current_style {
+                Some(active) if active == *style => current_text.push(*ch),
+                Some(active) => {
+                    spans.push(Span::styled(std::mem::take(&mut current_text), active));
+                    current_text.push(*ch);
+                    current_style = Some(*style);
+                }
+                None => {
+                    current_text.push(*ch);
+                    current_style = Some(*style);
+                }
+            }
+        }
+
+        if let Some(active) = current_style {
+            spans.push(Span::styled(current_text, active));
+        }
+
+        wrapped.push(Line::from(spans));
+        first = false;
+    }
+
+    if wrapped.is_empty() {
+        wrapped.push(Line::from(vec![
+            Span::styled(prefix_first, Style::default().fg(theme.primary)),
+            Span::styled(cursor_char.to_string(), cursor_style),
+        ]));
+    }
+
+    let visible_count = input_area.height as usize;
+    let start = wrapped.len().saturating_sub(visible_count);
+    let visible = wrapped.into_iter().skip(start).collect::<Vec<_>>();
+    f.render_widget(Paragraph::new(visible), input_area);
+}
+
+pub fn render_command_menu(f: &mut Frame, input_area: Rect, app: &mut App, theme: &Theme) {
+    if app.command_menu_selected.is_none() {
+        return;
+    }
+    let filtered = app.filtered_commands();
+
+    let menu_height = if filtered.is_empty() {
+        3u16
+    } else {
+        (filtered.len() + 2) as u16
+    };
+    let menu_width = 46u16.min(input_area.width);
+    let menu_y = input_area.y.saturating_sub(menu_height);
+    let menu_area = Rect::new(input_area.x, menu_y, menu_width, menu_height);
+
+    f.render_widget(Clear, menu_area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.primary))
+        .title(Span::styled(
+            " Comandos ",
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(menu_area);
+    f.render_widget(block, menu_area);
+
+    if filtered.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " Sin coincidencias ",
+                Style::default().fg(theme.fg_dim),
+            ))),
+            inner,
+        );
+        return;
+    }
+
+    let selected = app.command_menu_selected.unwrap_or(0);
+    let mut lines: Vec<Line> = Vec::new();
+
+    for (visual_idx, &cmd_idx) in filtered.iter().enumerate() {
+        let (name, short, desc) = COMMANDS[cmd_idx];
+        let is_sel = visual_idx == selected;
+
+        let (bullet, style_main, style_dim) = if is_sel {
+            (
+                "●",
+                Style::default().fg(theme.bg).bg(theme.primary),
+                Style::default().fg(theme.bg).bg(theme.primary),
+            )
+        } else {
+            (
+                "○",
+                Style::default().fg(theme.fg),
+                Style::default().fg(theme.fg_dim),
+            )
+        };
+
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {} ", bullet), style_main.clone()),
+            Span::styled(
+                format!("/{}", name),
+                style_main.clone().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" /{} ", short), style_dim),
+            Span::styled(desc, style_main),
+        ]));
+
+        // Register clickable region for mouse
+        let y = inner.y + visual_idx as u16;
+        app.clickable_regions.push(ClickableRegion {
+            rect: Rect::new(inner.x, y, inner.width, 1),
+            action: ClickAction::SelectCommand(cmd_idx),
+        });
+    }
+
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+pub fn render_mention_popup(f: &mut Frame, input_area: Rect, app: &mut App, theme: &Theme) {
+    if app.mention_popup_selected.is_none() {
+        return;
+    }
+    let mentions = app.filtered_mentions();
+    if mentions.is_empty() {
+        app.mention_popup_selected = None;
+        return;
+    }
+
+    let menu_height = (mentions.len() + 2) as u16;
+    let menu_width = 52u16.min(input_area.width);
+    let menu_y = input_area.y.saturating_sub(menu_height);
+    let menu_area = Rect::new(input_area.x, menu_y, menu_width, menu_height);
+
+    f.render_widget(Clear, menu_area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.accent))
+        .title(Span::styled(
+            " @ Archivo ",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(menu_area);
+    f.render_widget(block, menu_area);
+
+    let selected = app.mention_popup_selected.unwrap_or(0);
+    let mut lines: Vec<Line> = Vec::new();
+
+    for (visual_idx, &file_idx) in mentions.iter().enumerate() {
+        let path = &app.file_index[file_idx];
+        let is_sel = visual_idx == selected;
+
+        let (bullet, style_main) = if is_sel {
+            ("●", Style::default().fg(theme.bg).bg(theme.accent))
+        } else {
+            ("○", Style::default().fg(theme.fg))
+        };
+
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {} ", bullet), style_main.clone()),
+            Span::styled(format!("@{}", path), style_main),
+        ]));
+
+        // Register clickable region
+        let y = inner.y + visual_idx as u16;
+        app.clickable_regions.push(ClickableRegion {
+            rect: Rect::new(inner.x, y, inner.width, 1),
+            action: ClickAction::SelectMention(visual_idx),
+        });
+    }
+
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+pub fn render_mode_popup(f: &mut Frame, _input_area: Rect, app: &mut App, theme: &Theme) {
+    if app.mode_menu_selected.is_none() {
+        return;
+    }
+
+    let modes = [
+        ("ask", "✋ Ask     - Confirmación UI para cada tool"),
+        ("edit", "✍ Edit    - Lecturas auto, escrituras con revisión"),
+        ("auto", "⚡ Auto    - Ejecución autónoma (sin preguntar)"),
+        ("plan", "📋 Plan    - Solo lectura y exploración"),
+        (
+            "question",
+            "💬 Chat    - Conversación pura sin herramientas",
+        ),
+    ];
+
+    let menu_height = (modes.len() + 2) as u16;
+    let menu_width = 52u16.min(f.size().width);
+
+    // Position it at the bottom left, above the mode indicator in status bar
+    let menu_y = f.size().height.saturating_sub(menu_height + 1);
+    let menu_area = Rect::new(0, menu_y, menu_width, menu_height);
+
+    f.render_widget(Clear, menu_area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.accent))
+        .title(Span::styled(
+            " 🤖 Cambiar Modo ",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(menu_area);
+    f.render_widget(block, menu_area);
+
+    let selected = app.mode_menu_selected.unwrap_or(0);
+    let mut lines: Vec<Line> = Vec::new();
+
+    for (idx, &(_mode_id, label)) in modes.iter().enumerate() {
+        let is_sel = idx == selected;
+
+        let (bullet, style_main) = if is_sel {
+            ("●", Style::default().fg(theme.bg).bg(theme.accent))
+        } else {
+            ("○", Style::default().fg(theme.fg))
+        };
+
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {} ", bullet), style_main.clone()),
+            Span::styled(format!("{}", label), style_main),
+        ]));
+
+        // Add clickable region
+        let y = inner.y + idx as u16;
+        app.clickable_regions.push(ClickableRegion {
+            rect: Rect::new(inner.x, y, inner.width, 1),
+            action: ClickAction::SelectMode(idx),
+        });
+    }
+
+    f.render_widget(Paragraph::new(lines), inner);
+}
