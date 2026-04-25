@@ -151,6 +151,9 @@ fn available_host_tools_json(
             ToolType::WebSearch,
             ToolType::ImageAnalysis,
             ToolType::McpCall,
+            ToolType::MemoryIndex,
+            ToolType::MemoryRead,
+            ToolType::MemorySave,
         ]
     } else {
         vec![
@@ -173,6 +176,9 @@ fn available_host_tools_json(
             ToolType::WebSearch,
             ToolType::ImageAnalysis,
             ToolType::McpCall,
+            ToolType::MemoryIndex,
+            ToolType::MemoryRead,
+            ToolType::MemorySave,
         ]
     };
 

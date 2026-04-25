@@ -103,6 +103,14 @@ pub enum ToolType {
     /// Read the current todo list state (read-only).
     TodoRead,
 
+    // --- Memory ---
+    /// Build a JSON index of memory files (headers + line ranges) for a given scope.
+    MemoryIndex,
+    /// Read a memory file, optionally scoped to a specific section by header.
+    MemoryRead,
+    /// Write or update a markdown file in a memory scope (workspace/platform/global).
+    MemorySave,
+
     // --- Model Context Protocol ---
     /// Call an external tool provided by an MCP server.
     McpCall,
@@ -149,6 +157,9 @@ impl ToolType {
             Self::TodoComplete => "todo_complete",
             Self::TodoReorder => "todo_reorder",
             Self::TodoRead => "todo_read",
+            Self::MemoryIndex => "memory_index",
+            Self::MemoryRead => "memory_read",
+            Self::MemorySave => "memory_save",
             Self::McpCall => "mcp_call",
             Self::HostCapabilities => "host_capabilities",
             Self::ToolSearch => "tool_search",
@@ -189,6 +200,9 @@ impl ToolType {
             "todo_complete" | "TodoComplete" => Some(Self::TodoComplete),
             "todo_reorder" | "TodoReorder" => Some(Self::TodoReorder),
             "todo_read" | "TodoRead" | "todo" | "Todo" => Some(Self::TodoRead),
+            "memory_index" | "MemoryIndex" => Some(Self::MemoryIndex),
+            "memory_read" | "MemoryRead" => Some(Self::MemoryRead),
+            "memory_save" | "MemorySave" => Some(Self::MemorySave),
             "mcp_call" | "McpCall" | "mcp" => Some(Self::McpCall),
             "host_capabilities"
             | "HostCapabilities"
@@ -237,6 +251,9 @@ impl ToolType {
             Self::TodoComplete => "Mark specific items as completed",
             Self::TodoReorder => "Reorganize todo items by providing a new ordering of IDs",
             Self::TodoRead => "Read the current todo list state",
+            Self::MemoryIndex => "Build a JSON index of memory files with section headers and line ranges for a scope",
+            Self::MemoryRead => "Read a memory file, optionally scoped to a specific section by header text",
+            Self::MemorySave => "Write or update a markdown file in a memory scope (workspace / platform / global)",
             Self::McpCall => {
                 "Execute a tool provided by an active Model Context Protocol (MCP) server"
             }
@@ -276,6 +293,9 @@ impl ToolType {
             Self::TodoComplete => "✅",
             Self::TodoReorder => "✅",
             Self::TodoRead => "✅",
+            Self::MemoryIndex => "🗃",
+            Self::MemoryRead => "🧠",
+            Self::MemorySave => "💾",
             Self::McpCall => "🔌",
             Self::HostCapabilities => "🧭",
             Self::ToolSearch => "🧰",
@@ -305,6 +325,8 @@ impl ToolType {
                 | Self::HostCapabilities
                 | Self::ToolSearch
                 | Self::ArtifactList
+                | Self::MemoryIndex
+                | Self::MemoryRead
         )
     }
 
@@ -365,6 +387,9 @@ impl ToolType {
             Self::TodoRead,
             Self::HostCapabilities,
             Self::ToolSearch,
+            Self::MemoryIndex,
+            Self::MemoryRead,
+            Self::MemorySave,
             Self::McpCall,
         ]
     }
@@ -820,6 +845,53 @@ impl ToolType {
                 "required": ["query"]
             }),
 
+            Self::MemoryIndex => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "scope": {
+                        "type": "string",
+                        "enum": ["all", "workspace", "platform", "global"],
+                        "description": "Which memory scope to index. Defaults to 'all'."
+                    }
+                },
+                "required": []
+            }),
+
+            Self::MemoryRead => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute path to the memory file (as returned by memory_index)"
+                    },
+                    "section": {
+                        "type": "string",
+                        "description": "Optional: header text to read only that section (e.g. '## Stack')"
+                    }
+                },
+                "required": ["path"]
+            }),
+
+            Self::MemorySave => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "scope": {
+                        "type": "string",
+                        "enum": ["workspace", "platform", "global"],
+                        "description": "Memory scope: workspace (project-specific), platform (user preferences), global (cross-surface)"
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Filename or subpath within the scope (e.g. 'stack.md', 'auth/decisions.md')"
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Full markdown content to write"
+                    }
+                },
+                "required": ["scope", "path", "content"]
+            }),
+
             Self::ListDir => serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1118,6 +1190,9 @@ impl ToolType {
             Self::ListDir => "path?: str",
             Self::MoveFile => "from: str, to: str",
             Self::CopyFile => "from: str, to: str",
+            Self::MemoryIndex => "scope?: str",
+            Self::MemoryRead => "path: str, section?: str",
+            Self::MemorySave => "scope: str, path: str, content: str",
         };
         format!("{}({}) — {}", self.name(), params, self.description())
     }
@@ -1564,6 +1639,9 @@ impl AppToolConfig {
                 ToolType::TodoComplete,
                 ToolType::TodoReorder,
                 ToolType::TodoRead,
+                ToolType::MemoryIndex,
+                ToolType::MemoryRead,
+                ToolType::MemorySave,
             ],
             auto_approve: vec![
                 ToolType::ReadFile,
@@ -1574,6 +1652,8 @@ impl AppToolConfig {
                 ToolType::ArtifactList,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
+                ToolType::MemoryIndex,
+                ToolType::MemoryRead,
             ],
             settings: AppSettings {
                 edits_block_until_reviewed: true,
@@ -1660,6 +1740,9 @@ impl AppToolConfig {
                 ToolType::TodoComplete,
                 ToolType::TodoReorder,
                 ToolType::TodoRead,
+                ToolType::MemoryIndex,
+                ToolType::MemoryRead,
+                ToolType::MemorySave,
                 // NO: WriteFile, EditFile, Bash, Git (security)
             ],
             auto_approve: vec![
@@ -1671,6 +1754,8 @@ impl AppToolConfig {
                 ToolType::ArtifactList,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
+                ToolType::MemoryIndex,
+                ToolType::MemoryRead,
             ],
             settings: AppSettings {
                 edits_block_until_reviewed: false,
@@ -1715,6 +1800,9 @@ impl AppToolConfig {
                 ToolType::TodoComplete,
                 ToolType::TodoReorder,
                 ToolType::TodoRead,
+                ToolType::MemoryIndex,
+                ToolType::MemoryRead,
+                ToolType::MemorySave,
                 // NO: AskUser (nobody to ask), ImageAnalysis (no vision in remote)
             ],
             auto_approve: vec![
@@ -1726,6 +1814,8 @@ impl AppToolConfig {
                 ToolType::ArtifactList,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
+                ToolType::MemoryIndex,
+                ToolType::MemoryRead,
                 // WebFetch/WebSearch: auto-approve handled by SecurityRules domain check
                 // Write/Edit/Bash/Git: always require approval (or go through plan flow)
             ],

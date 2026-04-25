@@ -32,6 +32,8 @@ pub enum SessionEntry {
     },
     Assistant {
         content: String,
+        #[serde(default)]
+        thinking: Option<String>,
         ts: String,
     },
     ToolCall {
@@ -750,13 +752,17 @@ fn protocol_session_from_entries(
                     timestamp: updated_at,
                 });
             }
-            SessionEntry::Assistant { content, ts } => {
+            SessionEntry::Assistant {
+                content,
+                thinking,
+                ts,
+            } => {
                 updated_at = parse_rfc3339_ts(&ts);
                 messages.push(ProtocolChatMessage {
                     id: uuid::Uuid::new_v4().to_string(),
                     role: MessageRole::Assistant,
                     content: sanitize_assistant_content(&content),
-                    thinking: None,
+                    thinking,
                     tools: Vec::new(),
                     attachments: Vec::new(),
                     timestamp: updated_at,
@@ -813,7 +819,31 @@ fn protocol_session_from_entries(
                     size_bytes: Some(size_bytes),
                 });
             }
-            SessionEntry::Artifact { .. } => {}
+            SessionEntry::Artifact {
+                artifact_id,
+                original_name,
+                mime_type,
+                kind,
+                size_bytes,
+                ts,
+                ..
+            } => {
+                updated_at = parse_rfc3339_ts(&ts);
+                if let Some(last_assistant) = messages
+                    .iter_mut()
+                    .rev()
+                    .find(|message| matches!(message.role, MessageRole::Assistant))
+                {
+                    last_assistant.attachments.push(ProtocolChatAttachment {
+                        id: artifact_id,
+                        name: original_name,
+                        mime_type: Some(mime_type),
+                        kind: Some(kind),
+                        relative_path: None,
+                        size_bytes: Some(size_bytes),
+                    });
+                }
+            }
             SessionEntry::Compaction { .. } => {}
         }
     }

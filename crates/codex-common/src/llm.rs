@@ -80,6 +80,8 @@ pub struct ChatMessage {
     pub role: String,
     /// Main text content.
     pub content: String,
+    /// Reasoning / "thinking" content (assistant only).
+    pub thinking: Option<String>,
     /// Images attached to this message (empty for most turns).
     pub images: Vec<ImageAttachment>,
 }
@@ -90,10 +92,11 @@ impl ChatMessage {
         Self {
             role: role.into(),
             content: content.into(),
+            thinking: None,
             images: vec![],
         }
     }
-
+ 
     /// Create a user message that includes image attachments.
     pub fn with_images(
         role: impl Into<String>,
@@ -103,6 +106,7 @@ impl ChatMessage {
         Self {
             role: role.into(),
             content: content.into(),
+            thinking: None,
             images,
         }
     }

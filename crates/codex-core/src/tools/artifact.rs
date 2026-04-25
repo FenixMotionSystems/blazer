@@ -55,9 +55,9 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 fn path_is_within(path: &Path, root: &Path) -> bool {
-    let normalized_path = normalize_path(path);
-    let normalized_root = normalize_path(root);
-    normalized_path.starts_with(&normalized_root)
+    let canon_path = std::fs::canonicalize(path).unwrap_or_else(|_| normalize_path(path));
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| normalize_path(root));
+    canon_path.starts_with(&canon_root)
 }
 
 fn parse_workspace_manifest(manifest: Option<&str>) -> Result<WorkspaceManifest> {

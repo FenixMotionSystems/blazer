@@ -445,6 +445,13 @@ pub async fn execute(args: &Value, timeout_seconds: u64, manifest: Option<&str>)
         );
 
     let manifest = parse_workspace_manifest(manifest)?;
+
+    // Ensure infrastructure directories exist before sandbox mounts them
+    fs::create_dir_all(&manifest.attachments_dir).await?;
+    fs::create_dir_all(&manifest.artifacts_dir).await?;
+    fs::create_dir_all(&manifest.scratch_dir).await?;
+    fs::create_dir_all(&manifest.logs_dir).await?;
+
     let cwd = resolve_cwd(requested_cwd, &profile, &manifest).await?;
 
     let scratch_home = manifest.scratch_dir.join(".home");

@@ -586,12 +586,16 @@ impl Agent {
                 .stream_completion(input, self.cancel.clone());
 
             let mut full_response = String::new();
+            let mut full_thinking = String::new();
             let mut parser = ThinkingParser::new();
             while let Some(event) = rx.recv().await {
                 match event {
                     StreamEvent::Token { content } => {
                         full_response.push_str(&content);
                         for msg in parser.feed(&content) {
+                            if let AgentMessage::ThinkingChunk(ref chunk) = msg {
+                                full_thinking.push_str(chunk);
+                            }
                             if self.event_tx.send(msg).await.is_err() {
                                 return Ok(());
                             }
@@ -604,6 +608,9 @@ impl Agent {
                     } => {
                         // Flush any buffered content (e.g. partial tag at end of stream)
                         for msg in parser.flush() {
+                            if let AgentMessage::ThinkingChunk(ref chunk) = msg {
+                                full_thinking.push_str(chunk);
+                            }
                             if self.event_tx.send(msg).await.is_err() {
                                 return Ok(());
                             }
@@ -633,12 +640,19 @@ impl Agent {
 
             // 4. Persist assistant response
             let ts = now_ts();
+            let thinking_opt = if full_thinking.trim().is_empty() {
+                None
+            } else {
+                Some(full_thinking.clone())
+            };
             let _ = self.session.append(&SessionEntry::Assistant {
                 content: full_response.clone(),
+                thinking: thinking_opt.clone(),
                 ts,
             });
-            self.history
-                .push(ChatMessage::text("assistant", &full_response));
+            let mut history_msg = ChatMessage::text("assistant", &full_response);
+            history_msg.thinking = thinking_opt;
+            self.history.push(history_msg);
 
             // 5. Parse tool calls
             let tool_calls = parse_tool_calls(&full_response);

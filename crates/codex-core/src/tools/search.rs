@@ -228,6 +228,18 @@ const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
         keywords: &["git", "branch", "commit", "diff", "pr"],
     },
     ToolSearchEntry {
+        tool: ToolType::WorkspaceExec,
+        keywords: &["workspace", "exec", "sandbox", "scratch", "lab", "command"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::ArtifactList,
+        keywords: &["artifact", "list", "published", "output", "download"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::ArtifactPublish,
+        keywords: &["artifact", "publish", "promote", "export", "output"],
+    },
+    ToolSearchEntry {
         tool: ToolType::WebFetch,
         keywords: &["web", "fetch", "url", "page", "http", "docs"],
     },
@@ -274,6 +286,18 @@ const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
     ToolSearchEntry {
         tool: ToolType::TodoRead,
         keywords: &["todo", "task", "list", "read"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::MemoryIndex,
+        keywords: &["memory", "index", "scope", "notes", "context"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::MemoryRead,
+        keywords: &["memory", "read", "recall", "notes", "section"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::MemorySave,
+        keywords: &["memory", "save", "write", "notes", "persist", "store"],
     },
     ToolSearchEntry {
         tool: ToolType::McpCall,

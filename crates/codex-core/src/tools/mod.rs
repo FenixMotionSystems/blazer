@@ -12,6 +12,7 @@ pub use codex_common::protocol::{ToolExecution, ToolExecutionResult, ToolMetadat
 
 pub mod artifact;
 pub mod ask_user;
+pub mod memory;
 /// Tool implementations
 pub mod bash;
 pub mod file;
@@ -470,6 +471,15 @@ impl ToolExecutor {
             | ToolType::TodoRead => Err(anyhow::anyhow!(
                 "Todo tools must be handled by the agent orchestrator"
             )),
+
+            // Memory tools
+            ToolType::MemoryIndex => {
+                memory::memory_index(&args, self.host_capabilities_manifest.as_deref()).await
+            }
+            ToolType::MemoryRead => memory::memory_read(&args).await,
+            ToolType::MemorySave => {
+                memory::memory_save(&args, self.host_capabilities_manifest.as_deref()).await
+            }
 
             // Code intelligence
             ToolType::Lsp => Err(anyhow::anyhow!("LSP tool not yet implemented")),
