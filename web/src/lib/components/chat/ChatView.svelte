@@ -5,6 +5,8 @@
   import { app, requestChatSearchFocus }            from '$lib/stores/app.svelte';
   import { ws, connectWs, disconnectWs, approveTool, rejectTool } from '$lib/stores/ws.svelte';
   import { conn, isServerMode as isServerConnectionMode, probeServer } from '$lib/stores/connection.svelte';
+  import katex from 'katex';
+  import 'katex/dist/katex.min.css';
   import ChatInput           from './ChatInput.svelte';
   import ModelSelector       from '$lib/components/ModelSelector.svelte';
   import type { Attachment } from '$lib/types';
@@ -73,9 +75,32 @@
     expandedThinking = s;
   }
 
+  function getAttachmentUrl(att: Attachment) {
+    if (isServerConnectionMode(conn.config)) {
+      // If relativePath is missing, it's likely a server artifact.
+      // If it exists, it's a user upload (file).
+      if (att.relativePath) {
+        return `/api/files/download/${app.activeChatId}/${att.id}`;
+      } else {
+        return `/api/artifacts/download/${app.activeChatId}/${att.id}`;
+      }
+    }
+    // Local mode or fallback
+    return '#';
+  }
+
   function clickAtt(att: Attachment) {
     if (att.type === 'img' || att.type === 'pdf' || att.type === 'aud') {
       app.modal = { type: att.type, name: att.name };
+    } else {
+      // For artifacts or unknown types, trigger a download
+      const url = getAttachmentUrl(att);
+      if (url !== '#') {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = att.name;
+        a.click();
+      }
     }
   }
 
@@ -87,6 +112,41 @@
       .replace(/\r\n/g, '\n')
       .replace(/\n{3,}/g, '\n\n');
     
+    // 0. Temporarily store Math Blocks
+    const mathBlocks: string[] = [];
+    
+    // Display Math \[ ... \]
+    html = html.replace(/\\\[([\s\S]*?)\\\]/g, (_, math) => {
+      try {
+        mathBlocks.push(katex.renderToString(math, { displayMode: true, throwOnError: false }));
+        return `%%%MATH_${mathBlocks.length - 1}%%%`;
+      } catch (e) { return _; }
+    });
+
+    // Display Math $$ ... $$
+    html = html.replace(/\$\$([\s\S]*?)\$\$/g, (_, math) => {
+      try {
+        mathBlocks.push(katex.renderToString(math, { displayMode: true, throwOnError: false }));
+        return `%%%MATH_${mathBlocks.length - 1}%%%`;
+      } catch (e) { return _; }
+    });
+
+    // Inline Math \( ... \)
+    html = html.replace(/\\\(([\s\S]*?)\\\)/g, (_, math) => {
+      try {
+        mathBlocks.push(katex.renderToString(math, { displayMode: false, throwOnError: false }));
+        return `%%%MATH_${mathBlocks.length - 1}%%%`;
+      } catch (e) { return _; }
+    });
+
+    // Inline Math $ ... $
+    html = html.replace(/(?<!\$)\$([^$\n]+?)\$(?!\$)/g, (_, math) => {
+      try {
+        mathBlocks.push(katex.renderToString(math, { displayMode: false, throwOnError: false }));
+        return `%%%MATH_${mathBlocks.length - 1}%%%`;
+      } catch (e) { return _; }
+    });
+
     // 1. Temporarily store Code Blocks
     const codeBlocks: string[] = [];
     html = html.replace(/```(\w+)?\n([\s\S]*?)```/g, (_, lang, code) => {
@@ -104,11 +164,12 @@
     // 3. Escape HTML to prevent injection
     html = escHtml(html);
 
-    // 4. Parse Markdown headers, bold, italics, lists, and links
+    // 4. Parse Markdown headers, bold, italics, lists, hr, and links
     html = html
       .replace(/^### (.*$)/gim, '<h3>$1</h3>')
       .replace(/^## (.*$)/gim, '<h2>$1</h2>')
       .replace(/^# (.*$)/gim, '<h1>$1</h1>')
+      .replace(/^\s*(?:-{3,}|_{3,}|\*{3,})\s*$/gim, '<hr class="md-hr">')
       .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
       .replace(/\*(.*?)\*/g, '<em>$1</em>')
       .replace(/~~(.*?)~~/g, '<del>$1</del>')
@@ -155,11 +216,16 @@
       .replace(/(<br>\s*)+(?=<div class="table-wrap">)/g, '')
       .replace(/(<\/table><\/div>)(<br>\s*)+/g, '$1')
       .replace(/(<br>\s*)+(?=<div class="pre-lang">)/g, '')
-      .replace(/(<\/pre>)(<br>\s*)+/g, '$1');
+      .replace(/(<\/pre>)(<br>\s*)+/g, '$1')
+      .replace(/(<br>\s*)+(?=<hr class="md-hr">)/g, '')
+      .replace(/(<hr class="md-hr">)(<br>\s*)+/g, '$1');
 
     // 5. Restore Inline Code and Code Blocks
     html = html.replace(/%%%IC_(\d+)%%%/g, (_, idx) => inlineCodes[Number(idx)]);
     html = html.replace(/%%%CB_(\d+)%%%/g, (_, idx) => codeBlocks[Number(idx)]);
+
+    // 6. Restore Math
+    html = html.replace(/%%%MATH_(\d+)%%%/g, (_, idx) => mathBlocks[Number(idx)]);
 
     return html;
   }
@@ -199,7 +265,7 @@
   );
 </script>
 
-<div class="chat-view">
+<div class="chat-view" class:is-incognito={app.incognito}>
   <!-- Topbar -->
   <div class="topbar">
     {#if !app.sidebarOpen}
@@ -223,12 +289,29 @@
     </div>
   </div>
 
+  {#if app.incognito}
+    <div class="incognito-banner" transition:slide>
+      <svg viewBox="0 0 16 16" fill="currentColor">
+        <path d="M7.5 1A5.5 5.5 0 0 0 2 6.5C2 9.5 4.5 12 7.5 12s5.5-2.5 5.5-5.5A5.5 5.5 0 0 0 7.5 1zm3.7.8a4.5 4.5 0 1 1-7.4 0 4.5 4.5 0 0 1 7.4 0zM8 8.5a.5.5 0 0 1-1 0V4a.5.5 0 0 1 1 0v4.5zM7.5 10a.5.5 0 1 1 0-1 .5.5 0 0 1 0 1z"/>
+      </svg>
+      <span>{app.locale === 'en' ? "Incognito Mode: Your session history won't be saved." : "Modo Incógnito: Tu historial de sesión no se guardará."}</span>
+    </div>
+  {/if}
+
   <!-- Messages -->
   <div class="msgs" bind:this={msgsContainer}>
     {#if app.messages.length === 0}
       <div class="empty-chat">
-        <div class="empty-logo">⚡</div>
-        <h2 class="empty-h">blazer<em></em></h2>
+        {#if app.incognito}
+          <div class="incognito-watermark">
+            <svg viewBox="0 0 16 16" fill="currentColor" width="160" height="160">
+              <path d="M7.5 1A5.5 5.5 0 0 0 2 6.5C2 9.5 4.5 12 7.5 12s5.5-2.5 5.5-5.5A5.5 5.5 0 0 0 7.5 1zm3.7.8a4.5 4.5 0 1 1-7.4 0 4.5 4.5 0 0 1 7.4 0zM8 8.5a.5.5 0 0 1-1 0V4a.5.5 0 0 1 1 0v4.5zM7.5 10a.5.5 0 1 1 0-1 .5.5 0 0 1 0 1z"/>
+            </svg>
+          </div>
+        {/if}
+        <div class="empty-glow"></div>
+        <div class="empty-logo"><img src="/favicon.png" alt="Blazer" style="width:100%;height:100%;object-fit:contain;" /></div>
+        <h2 class="empty-h">blazer</h2>
         <p class="empty-sub">
           {#if app.locale === 'en'}
             Ask anything or describe a task.
@@ -238,12 +321,23 @@
           <br />
           {emptyCapabilitiesCopy}
         </p>
+        <div class="suggestion-chips">
+          <button class="suggestion-chip" onclick={() => { const el = document.querySelector('.input-zone textarea'); if (el) { el.focus(); } }}>
+            {app.locale === 'en' ? '💡 Brainstorm ideas' : '💡 Lluvia de ideas'}
+          </button>
+          <button class="suggestion-chip" onclick={() => { const el = document.querySelector('.input-zone textarea'); if (el) { el.focus(); } }}>
+            {app.locale === 'en' ? '📝 Summarize a document' : '📝 Resume un documento'}
+          </button>
+          <button class="suggestion-chip" onclick={() => { const el = document.querySelector('.input-zone textarea'); if (el) { el.focus(); } }}>
+            {app.locale === 'en' ? '🔍 Research a topic' : '🔍 Investiga un tema'}
+          </button>
+        </div>
       </div>
     {/if}
     {#each app.messages as msg (msg.id)}
       <div class="msg-wrap" class:user={msg.role === 'user'}>
         <div class="msg-ava" class:ai={msg.role === 'assistant'} class:hu={msg.role === 'user'}>
-          {msg.role === 'assistant' ? '⚡' : 'J'}
+          {#if msg.role === 'assistant'}<img src="/favicon.png" alt="AI" style="width:100%;height:100%;object-fit:contain;" />{:else}J{/if}
         </div>
 
         <div class="msg-body">
@@ -255,8 +349,13 @@
                 <button
                   class="att-chip {CHIP_COLOR[att.type] ?? 'chip-accent'}"
                   onclick={() => clickAtt(att)}
+                  title={att.name}
                 >
-                  {CHIP_ICON[att.type] ?? '📎'} {att.name}
+                  {CHIP_ICON[att.type] ?? '📎'}
+                  <span class="att-name-txt">{att.name}</span>
+                  {#if att.type !== 'img' && att.type !== 'pdf' && att.type !== 'aud'}
+                    <svg class="dl-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 11.854a.5.5 0 0 0 .708 0l3-3a.5.5 0 0 0-.708-.708L8.5 10.293V1.5a.5.5 0 0 0-1 0v8.793L5.354 8.146a.5.5 0 1 0-.708.708l3 3z"/></svg>
+                  {/if}
                 </button>
               {/each}
             </div>
@@ -314,6 +413,19 @@
         </div>
       </div>
     {/each}
+
+    {#if app.isGenerating}
+      <div class="msg-wrap typing-indicator-wrap">
+        <div class="msg-ava ai"><img src="/favicon.png" alt="AI" style="width:100%;height:100%;object-fit:contain;padding:4px" /></div>
+        <div class="msg-body">
+          <div class="typing-indicator">
+            <span class="typing-dot"></span>
+            <span class="typing-dot"></span>
+            <span class="typing-dot"></span>
+          </div>
+        </div>
+      </div>
+    {/if}
   </div>
 
   <ChatInput />
@@ -324,7 +436,43 @@
   display: flex; flex-direction: column;
   height: 100%; overflow: hidden;
   background: var(--bg);
+  transition: background 0.3s ease;
 }
+
+/* Incognito Global State */
+.chat-view.is-incognito {
+  background: 
+    radial-gradient(circle at top, rgba(155, 135, 255, 0.08) 0%, transparent 60%),
+    color-mix(in srgb, var(--surface-2) 20%, #08080a 80%);
+}
+:root.light .chat-view.is-incognito {
+  background: color-mix(in srgb, var(--bg) 95%, rgba(155, 135, 255, 0.5) 5%);
+}
+
+.chat-view.is-incognito .topbar {
+  background: rgba(12, 12, 16, 0.85);
+  border-bottom-color: rgba(155,135,255,0.15);
+}
+:root.light .chat-view.is-incognito .topbar {
+  background: rgba(245, 245, 252, 0.85);
+}
+
+.incognito-banner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: color-mix(in srgb, var(--bg) 20%, rgba(155,135,255,0.12));
+  color: var(--accent);
+  padding: 8px 16px;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border-bottom: 1px solid rgba(155,135,255,0.25);
+  box-shadow: inset 0 2px 10px rgba(155,135,255,0.05);
+  flex-shrink: 0;
+}
+.incognito-banner svg { width: 13px; height: 13px; }
 
 /* Topbar */
 .topbar {
@@ -357,22 +505,51 @@
   border: 1px solid var(--border); color: var(--text-3);
   border-radius: var(--r-sm); cursor: pointer;
   display: flex; align-items: center; justify-content: center;
-  transition: all 0.15s ease;
+  transition: all 0.18s ease;
 }
-.icon-btn:hover { background: var(--surface-2); color: var(--text); border-color: rgba(124,106,247,0.3); }
+.icon-btn:hover {
+  background: var(--surface-2); color: var(--text);
+  border-color: rgba(155,135,255,0.3);
+  transform: translateY(-1px);
+}
 .icon-btn svg { width: 14px; height: 14px; }
 
+.incognito-btn {
+  position: relative;
+  overflow: hidden;
+}
+
 .incognito-btn.active {
-  background: rgba(155,135,255,0.1);
+  background: rgba(155,135,255,0.15);
   border-color: rgba(155,135,255,0.4);
   color: var(--accent);
+  animation: glow-pulse 2s infinite;
 }
 .incognito-btn.active svg {
-  filter: drop-shadow(0 0 4px rgba(155,135,255,0.4));
+  filter: drop-shadow(0 0 6px rgba(155,135,255,0.6));
 }
+
+/* Incognito watermark in empty state */
+.incognito-watermark {
+  position: absolute;
+  top: 50%; left: 50%;
+  transform: translate(-50%, -50%);
+  font-size: 160px;
+  color: var(--text-3);
+  opacity: 0.03;
+  pointer-events: none;
+  z-index: 0;
+}
+:root.light .incognito-watermark { opacity: 0.05; }
 
 @media (max-width: 720px) {
   .topbar-copy { display: none; }
+  .msg-wrap { padding: 8px 16px; gap: 10px; }
+  .msgs { padding: 20px 0; }
+}
+
+@media (max-width: 480px) {
+  .topbar { padding: 9px 12px; }
 }
 
 /* Messages */
@@ -386,18 +563,22 @@
   display: flex; gap: 16px;
   padding: 8px 40px;
   max-width: 920px; width: 100%; align-self: center;
+  animation: msg-enter 0.35s ease-out both;
 }
 .msg-wrap.user { flex-direction: row-reverse; }
 
 .msg-ava {
-  width: 27px; height: 27px; border-radius: 50%;
+  width: 28px; height: 28px; border-radius: 50%;
   flex-shrink: 0; margin-top: 2px;
   display: flex; align-items: center; justify-content: center;
   font-size: 12px;
+  transition: transform 0.2s ease;
 }
+.msg-wrap:hover .msg-ava { transform: scale(1.05); }
 .msg-ava.ai {
-  background: linear-gradient(135deg, rgba(124,106,247,0.25), rgba(167,139,250,0.15));
-  border: 1px solid rgba(124,106,247,0.3); color: var(--accent);
+  background: linear-gradient(135deg, rgba(155,135,255,0.28), rgba(167,139,250,0.15));
+  border: 1px solid rgba(155,135,255,0.35); color: var(--accent);
+  box-shadow: 0 2px 8px rgba(155,135,255,0.12);
 }
 .msg-ava.hu {
   background: var(--surface-3); border: 1px solid var(--border-2);
@@ -405,8 +586,28 @@
 }
 
 .msg-body { flex: 1; min-width: 0; }
-.msg-meta { font-size: 11.5px; color: var(--text-3); margin-bottom: 6px; }
+.msg-meta {
+  font-size: 11px; color: var(--text-3); margin-bottom: 6px;
+  letter-spacing: 0.01em;
+}
 .msg-wrap.user .msg-meta { text-align: right; }
+
+/* Typing indicator */
+.typing-indicator-wrap {
+  animation: fade-in 0.3s ease;
+}
+.typing-indicator {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 10px 16px; border-radius: 12px;
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+.typing-dot {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: var(--accent);
+  animation: typing-bounce 1.4s ease-in-out infinite;
+}
+.typing-dot:nth-child(2) { animation-delay: 0.16s; }
+.typing-dot:nth-child(3) { animation-delay: 0.32s; }
 
 /* Attachment chips */
 .att-row { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; }
@@ -417,50 +618,74 @@
   padding: 3px 10px; border-radius: 20px;
   font-size: 11.5px; font-weight: 500; cursor: pointer;
   background: transparent; font-family: inherit;
-  transition: filter 0.12s, transform 0.12s;
+  transition: filter 0.15s, transform 0.15s;
   border: 1px solid transparent;
 }
-.att-chip:hover { filter: brightness(1.2); transform: translateY(-1px); }
+.att-chip:hover { filter: brightness(1.15); transform: translateY(-2px); }
 .chip-green  { background: rgba(74,222,128,0.08);  border-color: rgba(74,222,128,0.25);  color: var(--green);  }
 .chip-yellow { background: rgba(251,191,36,0.08);  border-color: rgba(251,191,36,0.25);  color: var(--yellow); }
 .chip-blue   { background: rgba(96,165,250,0.08);  border-color: rgba(96,165,250,0.25);  color: var(--blue);   }
 .chip-red    { background: rgba(248,113,113,0.08); border-color: rgba(248,113,113,0.25); color: var(--red);    }
-.chip-accent { background: rgba(124,106,247,0.08); border-color: rgba(124,106,247,0.25); color: var(--accent); }
+.chip-accent { background: rgba(155,135,255,0.08); border-color: rgba(155,135,255,0.25); color: var(--accent); }
 .chip-dim    { background: rgba(255,255,255,0.04); border-color: rgba(255,255,255,0.1);  color: var(--text-2); }
+
+.att-name-txt {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dl-icon {
+  width: 10px; height: 10px;
+  margin-left: 2px;
+  opacity: 0.6;
+  transition: opacity 0.2s;
+}
+.att-chip:hover .dl-icon { opacity: 1; }
 
 /* Tool calls */
 .tool-row {
   display: flex; align-items: center; gap: 8px;
   background: var(--bg); border: 1px solid var(--border);
-  border-radius: var(--r-sm); padding: 6px 10px; margin: 3px 0;
+  border-radius: var(--r-sm); padding: 7px 12px; margin: 3px 0;
   font-size: 12px; font-family: var(--font-mono);
-  transition: border-color 0.15s;
+  transition: all 0.2s ease;
+  animation: scale-pop 0.25s ease-out;
+}
+.tool-row:hover {
+  border-color: var(--border-2);
+  background: var(--surface);
 }
 .tool-row.awaiting {
   border-color: rgba(155,135,255,0.45);
   background: rgba(155,135,255,0.04);
+  animation: glow-pulse 2s ease-in-out infinite;
 }
 
 .tool-approval { display: flex; gap: 5px; margin-left: auto; flex-shrink: 0; }
 .btn-allow, .btn-deny {
-  padding: 3px 10px; border-radius: 5px;
+  padding: 4px 12px; border-radius: 6px;
   font-size: 11px; font-weight: 600; cursor: pointer;
-  font-family: inherit; border: 1px solid; transition: all 0.12s;
+  font-family: inherit; border: 1px solid; transition: all 0.15s;
 }
 .btn-allow {
   background: rgba(74,222,128,0.1); border-color: rgba(74,222,128,0.35);
   color: var(--green);
 }
-.btn-allow:hover { background: rgba(74,222,128,0.2); }
+.btn-allow:hover { background: rgba(74,222,128,0.2); transform: translateY(-1px); }
 .btn-deny {
   background: rgba(248,113,113,0.1); border-color: rgba(248,113,113,0.3);
   color: var(--red);
 }
-.btn-deny:hover { background: rgba(248,113,113,0.2); }
+.btn-deny:hover { background: rgba(248,113,113,0.2); transform: translateY(-1px); }
 .tool-name { color: #a78bfa; font-weight: 600; }
 .tool-args { color: var(--text-3); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool-ok   { color: var(--green); font-size: 11px; margin-left: auto; white-space: nowrap; }
-
+:global(.md-hr) {
+  border: none;
+  border-top: 1px solid var(--border-2);
+  margin: 16px 0;
+}
 /* Thinking block */
 .think-block {
   margin-bottom: 5px;
@@ -471,14 +696,14 @@
 }
 .think-block.pulse {
   border-color: rgba(155,135,255,0.4);
-  box-shadow: 0 0 8px rgba(155,135,255,0.1);
+  box-shadow: 0 0 12px rgba(155,135,255,0.1);
 }
 .think-toggle {
   display: flex; align-items: center; gap: 6px;
-  width: 100%; padding: 6px 10px;
+  width: 100%; padding: 7px 10px;
   background: transparent; border: none; cursor: pointer;
   color: var(--text-3); font-size: 11.5px; font-family: inherit;
-  text-align: left; transition: color 0.1s;
+  text-align: left; transition: color 0.15s;
 }
 .think-toggle:hover { color: var(--accent); }
 .think-icon { color: var(--accent); font-size: 10px; }
@@ -490,10 +715,9 @@
   animation: spin 0.8s linear infinite;
   margin-left: 4px;
 }
-@keyframes spin { to { transform: rotate(360deg); } }
 .think-arr {
   width: 9px; height: 9px; margin-left: auto; flex-shrink: 0;
-  transition: transform 0.15s;
+  transition: transform 0.2s ease;
   transform: rotate(-90deg);
 }
 .think-arr.open { transform: rotate(0deg); }
@@ -507,35 +731,76 @@
 
 /* Bubble */
 .bubble {
-  padding: 11px 16px; border-radius: 12px;
-  line-height: 1.58; font-size: 15px;
+  padding: 12px 16px; border-radius: 14px;
+  line-height: 1.6; font-size: 14.5px;
   background: var(--surface-2); border: 1px solid var(--border);
+  transition: border-color 0.2s;
+}
+.msg-wrap:hover .bubble {
+  border-color: var(--border-2);
 }
 .msg-wrap.user .bubble {
-  background: rgba(124,106,247,0.13);
-  border-color: rgba(124,106,247,0.28);
+  background: linear-gradient(135deg, rgba(155,135,255,0.14), rgba(155,135,255,0.08));
+  border-color: rgba(155,135,255,0.28);
 }
 
 /* Empty state */
 .empty-chat {
   flex: 1; display: flex; flex-direction: column; align-items: center;
-  justify-content: center; padding: 40px 24px; gap: 12px; text-align: center;
+  justify-content: center; padding: 40px 24px; gap: 14px; text-align: center;
+  position: relative;
+}
+.empty-glow {
+  position: absolute;
+  width: 200px; height: 200px;
+  background: radial-gradient(circle, rgba(155,135,255,0.12) 0%, transparent 70%);
+  border-radius: 50%;
+  animation: breathe 4s ease-in-out infinite;
   pointer-events: none;
 }
 .empty-logo {
-  width: 52px; height: 52px; border-radius: 14px;
-  background: linear-gradient(135deg, var(--accent), #c4b5fd);
+  width: 56px; height: 56px; border-radius: 16px;
+  background: linear-gradient(135deg, var(--accent), #c4b5fd, #818cf8);
   display: flex; align-items: center; justify-content: center;
-  font-size: 22px;
-  box-shadow: 0 4px 24px rgba(155,135,255,0.25);
-  margin-bottom: 4px;
+  font-size: 24px;
+  box-shadow: 0 6px 32px rgba(155,135,255,0.3);
+  margin-bottom: 6px;
+  animation: breathe 3s ease-in-out infinite;
+  position: relative;
+  z-index: 1;
 }
 .empty-h {
-  font-size: 20px; font-weight: 700; letter-spacing: -0.02em;
+  font-size: 22px; font-weight: 800; letter-spacing: -0.03em;
+  position: relative; z-index: 1;
 }
-.empty-h em { color: var(--accent); font-style: normal; }
 .empty-sub {
-  font-size: 13px; color: var(--text-3); max-width: 320px; line-height: 1.6;
+  font-size: 13px; color: var(--text-3); max-width: 340px; line-height: 1.65;
+  position: relative; z-index: 1;
+}
+.suggestion-chips {
+  display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px;
+  justify-content: center;
+  pointer-events: all;
+  position: relative; z-index: 1;
+}
+.suggestion-chip {
+  padding: 8px 16px;
+  border-radius: 20px;
+  border: 1px solid var(--border-2);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  font-family: inherit;
+  transition: all 0.2s ease;
+}
+.suggestion-chip:hover {
+  border-color: rgba(155,135,255,0.4);
+  color: var(--accent);
+  background: var(--accent-soft);
+  transform: translateY(-2px);
+  box-shadow: 0 4px 12px rgba(155,135,255,0.1);
 }
 
 /* Inside bubble: code blocks rendered via @html */
@@ -558,14 +823,14 @@
 .msg-wrap :global(.pre-lang) {
   background: var(--surface); border: 1px solid var(--border); border-bottom: none;
   border-radius: var(--r-sm) var(--r-sm) 0 0;
-  padding: 4px 10px; font-size: 11px; font-family: var(--font-mono); color: var(--text-3);
+  padding: 5px 12px; font-size: 11px; font-family: var(--font-mono); color: var(--text-3);
   text-transform: uppercase; font-weight: 600; letter-spacing: 0.05em; display: inline-block;
-  margin-top: 10px; border-top-left-radius: var(--r-sm); border-top-right-radius: var(--r-sm);
+  margin-top: 10px;
   width: 100%; border-bottom: 1px solid var(--border);
 }
 .msg-wrap :global(code) {
-  background: rgba(124,106,247,0.1); color: var(--accent);
-  padding: 2px 4px; border-radius: 4px; font-family: var(--font-mono); font-size: 0.9em;
+  background: rgba(155,135,255,0.1); color: var(--accent);
+  padding: 2px 5px; border-radius: 4px; font-family: var(--font-mono); font-size: 0.88em;
 }
 .msg-wrap :global(pre code) {
   background: transparent; color: var(--text-2); padding: 0; border-radius: 0;
@@ -574,10 +839,10 @@
   padding-left: 24px; margin: 4px 0;
 }
 .msg-wrap :global(li) {
-  margin-bottom: 2px;
+  margin-bottom: 3px; line-height: 1.55;
 }
 .msg-wrap :global(blockquote) {
-  border-left: 3px solid rgba(124,106,247,0.4);
+  border-left: 3px solid rgba(155,135,255,0.4);
   padding-left: 12px; margin: 6px 0;
   color: var(--text-3); font-style: italic;
 }
@@ -598,7 +863,7 @@
 .msg-wrap :global(table) {
   width: 100%;
   border-collapse: collapse;
-  font-size: 13.5px;
+  font-size: 13px;
 }
 .msg-wrap :global(th), .msg-wrap :global(td) {
   padding: 8px 12px;

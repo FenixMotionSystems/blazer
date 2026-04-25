@@ -11,13 +11,15 @@
   let manualModel = $state('');
   let note = $state('');
   let noteKind = $state<'idle' | 'ok' | 'error'>('idle');
+  let localProviderId = $state<string | null>(null);
+  let providerMenuOpen = $state(false);
 
   const isServerMode = $derived(isServerConnectionMode(conn.config));
   const copy = $derived(copyFor(app.locale));
 
   const activeProvider = $derived(
     isServerMode
-      ? (conn.backend?.providers.find((provider) => provider.id === conn.backend?.activeProviderId) ?? null)
+      ? (conn.backend?.providers.find((provider) => provider.id === (localProviderId || conn.backend?.activeProviderId)) ?? null)
       : null
   );
 
@@ -83,6 +85,7 @@
 
   function closePanel() {
     open = false;
+    providerMenuOpen = false;
     filter = '';
     note = '';
     noteKind = 'idle';
@@ -112,13 +115,13 @@
 
     try {
       if (isServerMode) {
-        if (!conn.backend?.activeProviderId) {
+        if (!localProviderId && !conn.backend?.activeProviderId) {
           await probeServer();
         }
-        const providerId = conn.backend?.activeProviderId;
+        const providerId = localProviderId || conn.backend?.activeProviderId;
         if (!providerId) throw new Error('No active backend provider');
         await refreshBackendModels(providerId);
-        note = `${(conn.backend?.providers.find((provider) => provider.id === providerId)?.models.length ?? availableModels.length)} ${app.locale === 'en' ? 'models loaded from the server' : 'modelos cargados desde el server'}`;
+        note = `${(conn.backend?.providers.find((provider) => provider.id === providerId)?.models?.length ?? availableModels.length)} ${app.locale === 'en' ? 'models loaded from the server' : 'modelos cargados desde el server'}`;
       } else {
         const models = await refreshDirectModels();
         note = `${models.length} ${app.locale === 'en' ? 'models loaded from the direct provider' : 'modelos cargados desde el provider directo'}`;
@@ -134,6 +137,7 @@
 
   async function openPanel() {
     open = true;
+    localProviderId = conn.backend?.activeProviderId ?? null;
     seedDrafts();
     await refreshModels();
   }
@@ -148,10 +152,10 @@
 
     try {
       if (isServerMode) {
-        if (!conn.backend?.activeProviderId) {
+        if (!localProviderId && !conn.backend?.activeProviderId) {
           await probeServer();
         }
-        const providerId = conn.backend?.activeProviderId;
+        const providerId = localProviderId || conn.backend?.activeProviderId;
         if (!providerId) throw new Error('No active backend provider');
         await selectBackend(providerId, trimmed);
       } else {
@@ -215,10 +219,38 @@
         </div>
 
         <div class="selector-meta">
-          <div class="meta-chip">
-            <span class="meta-k">Endpoint</span>
-            <span class="meta-v">{endpointLabel}</span>
-          </div>
+          {#if isServerMode && (conn.backend?.providers?.length ?? 0) > 1}
+            <div class="meta-chip is-clickable" onclick={() => providerMenuOpen = !providerMenuOpen}>
+              <span class="meta-k">Endpoint</span>
+              <div class="meta-v-wrap">
+                <span class="meta-v" title={activeProvider?.baseUrl}>{providerKindLabel(activeProvider?.provider)} ({activeProvider?.baseUrl})</span>
+                <svg viewBox="0 0 16 16" fill="currentColor" class="meta-arr" class:is-open={providerMenuOpen}>
+                  <path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/>
+                </svg>
+              </div>
+
+              {#if providerMenuOpen}
+                <div class="provider-dropdown">
+                  {#each conn.backend!.providers as provider (provider.id)}
+                    <button
+                      class="provider-option"
+                      class:is-active={provider.id === (localProviderId || conn.backend?.activeProviderId)}
+                      type="button"
+                      onclick={(e) => { e.stopPropagation(); localProviderId = provider.id; providerMenuOpen = false; void refreshModels(); }}
+                    >
+                      <div class="provider-option-label">{providerKindLabel(provider.provider)}</div>
+                      <div class="provider-option-url">{provider.baseUrl}</div>
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {:else}
+            <div class="meta-chip">
+              <span class="meta-k">Endpoint</span>
+              <span class="meta-v" title={endpointLabel}>{endpointLabel}</span>
+            </div>
+          {/if}
           <div class="meta-chip">
             <span class="meta-k">{app.locale === 'en' ? 'Current' : 'Actual'}</span>
             <span class="meta-v">{currentModel}</span>
@@ -298,33 +330,30 @@
 .model-pill {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
-  padding: 8px 12px;
-  border-radius: 18px;
-  border: 1px solid color-mix(in srgb, var(--border-2) 80%, var(--accent) 20%);
-  background:
-    linear-gradient(180deg, rgba(255,255,255,0.03), rgba(255,255,255,0.01)),
-    var(--surface-2);
+  padding: 6px 12px;
+  border-radius: 20px;
+  border: 1px solid var(--border);
+  background: var(--bg);
   color: var(--text);
-  box-shadow: inset 0 1px 0 rgba(255,255,255,0.04), 0 8px 24px rgba(0,0,0,0.24);
   cursor: pointer;
-  transition: transform 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+  transition: all 0.2s ease;
   font-family: inherit;
 }
 
 .model-pill:hover {
-  transform: translateY(-1px);
-  border-color: color-mix(in srgb, var(--accent) 46%, var(--border-2) 54%);
-  box-shadow: inset 0 1px 0 rgba(255,255,255,0.06), 0 14px 30px rgba(0,0,0,0.3);
+  border-color: rgba(155,135,255,0.3);
+  background: var(--surface-2);
 }
 
 .model-pill.coder-tone {
-  padding: 10px 14px;
-  border-radius: 20px;
-  background:
-    linear-gradient(180deg, rgba(155,135,255,0.09), rgba(155,135,255,0.03)),
-    var(--surface-2);
+  background: rgba(155,135,255,0.05);
+  border-color: rgba(155,135,255,0.2);
+}
+.model-pill.coder-tone:hover {
+  background: rgba(155,135,255,0.1);
+  border-color: rgba(155,135,255,0.35);
 }
 
 .status-dot {
@@ -363,10 +392,14 @@
   text-transform: uppercase;
   letter-spacing: 0.08em;
   color: var(--text-3);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pill-model {
-  max-width: min(46vw, 360px);
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -385,29 +418,27 @@
 .selector-overlay {
   position: fixed;
   inset: 0;
-  z-index: 120;
-  background: rgba(6, 6, 10, 0.62);
-  backdrop-filter: blur(10px);
+  z-index: 9999;
+  background: rgba(12, 12, 15, 0.7);
+  backdrop-filter: blur(8px);
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 28px;
+  padding: 24px;
 }
 
 .selector-modal {
-  width: min(760px, calc(100vw - 40px));
-  max-height: min(82vh, 760px);
+  width: min(680px, calc(100vw - 32px));
+  max-height: min(85vh, 720px);
   display: flex;
   flex-direction: column;
   gap: 16px;
-  padding: 18px;
-  border-radius: 22px;
-  border: 1px solid color-mix(in srgb, var(--border-2) 74%, var(--accent) 26%);
-  background:
-    radial-gradient(circle at top, rgba(155, 135, 255, 0.08), transparent 38%),
-    linear-gradient(180deg, rgba(255,255,255,0.03), transparent 26%),
-    var(--surface);
-  box-shadow: 0 28px 90px rgba(0,0,0,0.5);
+  padding: 24px;
+  border-radius: 20px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: 0 24px 80px rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.05);
+  animation: scale-pop 0.25s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .selector-head {
@@ -484,6 +515,90 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.meta-chip.is-clickable {
+  cursor: pointer;
+  position: relative;
+  transition: all 0.2s ease;
+}
+
+.meta-chip.is-clickable:hover {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(155, 135, 255, 0.3);
+}
+
+.meta-v-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.meta-arr {
+  width: 10px;
+  height: 10px;
+  color: var(--text-3);
+  transition: transform 0.2s ease;
+}
+
+.meta-arr.is-open {
+  transform: rotate(180deg);
+}
+
+.provider-dropdown {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  right: 0;
+  z-index: 100;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 6px;
+  box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+  animation: slide-up 0.2s ease;
+}
+
+.provider-option {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+  gap: 2px;
+}
+
+.provider-option:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.provider-option.is-active {
+  background: rgba(155, 135, 255, 0.1);
+  border-color: rgba(155, 135, 255, 0.2);
+}
+
+.provider-option-label {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.provider-option-url {
+  font-size: 11px;
+  color: var(--text-3);
+  word-break: break-all;
+}
+
+@keyframes slide-up {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
 }
 
 .selector-toolbar {

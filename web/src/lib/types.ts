@@ -1,4 +1,4 @@
-export type Mode = 'chat' | 'coder' | 'settings';
+export type Mode = 'chat' | 'coder' | 'agent' | 'settings';
 
 export type ConnectionMode = 'server' | 'direct';
 
@@ -112,6 +112,16 @@ export interface PipelineStep {
   status: StepStatus;
   duration?: string;
   detail?: string;
+  diffs?: { file: string; add: number; del: number }[];
+  log?: string[];
+}
+
+export interface CoderMessage {
+  id: string;
+  stepId?: number;
+  timestamp: string;
+  content: string;
+  isWarning?: boolean;
 }
 
 export interface CoderJob {
@@ -119,7 +129,25 @@ export interface CoderJob {
   session_id: string;
   repo: string;
   base_branch: string;
-  agent_branch: string;
+  coderBranch: string;
+  task: string;
   status: CoderJobStatus;
   created_at: string;
+  createdAt: string;
+  prUrl?: string;
+  steps: PipelineStep[];
+  agentMessages: CoderMessage[];
+}
+
+export type AgentStatus = 'idle' | 'running' | 'paused' | 'error' | 'done';
+
+export interface AgentSession {
+  id: string;
+  workspacePath: string;
+  repoName: string;
+  activeAgentName: string;
+  currentTask: string;
+  status: AgentStatus;
+  lastActive: string;
+  logs: string[];
 }

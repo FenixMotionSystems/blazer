@@ -1,4 +1,4 @@
-import type { Mode, ChatSession, CoderJob, ChatMessage } from '$lib/types';
+import type { Mode, ChatSession, CoderJob, ChatMessage, GitHubAccount, AgentSession } from '$lib/types';
 import { APP_HOST } from '$lib/runtime';
 
 export type Locale = 'es' | 'en';
@@ -94,6 +94,10 @@ export const app = $state({
   githubAccounts: [] as GitHubAccount[],
   githubDeviceCode: null as { user_code: string; verification_uri: string; expires_in: number } | null,
   githubRepos: [] as string[],
+
+  // Agent Mode
+  agentSessions: [] as AgentSession[],
+  activeAgentSessionId: null as string | null,
 
   modal: null as ModalPayload,
 });
@@ -262,6 +266,12 @@ export function hydrateServerChatSession(session: ChatSession, messages: ChatMes
 
 export function loadChatSession(id: string): void {
   if (app.activeChatId !== id) {
+    // If generating, just mark done — the ws layer will drop orphaned chunks via _generatingSessionId
+    if (app.isGenerating) {
+      const last = app.messages.at(-1);
+      if (last && last.role === 'assistant') last.done = true;
+      app.isGenerating = false;
+    }
     updateActiveChatSession();
   }
 
@@ -276,6 +286,11 @@ export function loadChatSession(id: string): void {
 }
 
 export function startNewChat(): void {
+  if (app.isGenerating) {
+    const last = app.messages.at(-1);
+    if (last && last.role === 'assistant') last.done = true;
+    app.isGenerating = false;
+  }
   updateActiveChatSession();
   app.messages = [];
   app.activeChatId = null;

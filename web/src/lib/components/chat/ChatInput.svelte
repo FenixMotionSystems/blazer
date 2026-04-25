@@ -1,7 +1,7 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
   import AttachPopover      from '$lib/components/ui/AttachPopover.svelte';
-  import { sendChatMessage } from '$lib/stores/ws.svelte';
+  import { sendChatMessage, stopGeneration } from '$lib/stores/ws.svelte';
   import { app, requestChatSearchFocus } from '$lib/stores/app.svelte';
   import type { Attachment } from '$lib/types';
 
@@ -87,11 +87,19 @@
         placeholder={copy.askAnything}
         rows={1}
       ></textarea>
-      <button class="send-btn" aria-label="Send" onclick={send} disabled={!text.trim() && !pending.length}>
-        <svg viewBox="0 0 16 16" fill="white">
-          <path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11"/>
-        </svg>
-      </button>
+      {#if app.isGenerating}
+        <button class="send-btn stop" aria-label="Stop" onclick={() => stopGeneration()}>
+          <svg viewBox="0 0 16 16" fill="white">
+            <rect x="4" y="4" width="8" height="8" rx="1" />
+          </svg>
+        </button>
+      {:else}
+        <button class="send-btn" aria-label="Send" onclick={send} disabled={!text.trim() && !pending.length}>
+          <svg viewBox="0 0 16 16" fill="white">
+            <path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11"/>
+          </svg>
+        </button>
+      {/if}
     </div>
     <div class="hint">{copy.sendHint}</div>
   </div>
@@ -107,14 +115,18 @@
   position: relative;
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 14px;
-  transition: all 0.15s;
+  border-radius: 16px;
+  transition: all 0.25s ease;
+  box-shadow: 0 2px 12px rgba(0,0,0,0.08);
 }
-.input-card:focus-within { border-color: rgba(124,106,247,0.45); }
+.input-card:focus-within {
+  border-color: rgba(155,135,255,0.45);
+  box-shadow: 0 0 0 3px rgba(155,135,255,0.08), 0 4px 20px rgba(0,0,0,0.12);
+}
 .input-card.incognito {
   border-color: rgba(155,135,255,0.4);
   background: rgba(155,135,255,0.03);
-  box-shadow: 0 0 15px rgba(155,135,255,0.05);
+  box-shadow: 0 0 20px rgba(155,135,255,0.06);
 }
 
 .inco-indicator {
@@ -137,11 +149,11 @@
   padding: 4px 8px; border-radius: 5px;
   background: transparent; border: none;
   color: var(--text-3); font-size: 12px; cursor: pointer;
-  font-family: inherit; transition: all 0.1s;
+  font-family: inherit; transition: all 0.15s;
 }
 .tool-btn svg { width: 12px; height: 12px; }
 .tool-btn:hover { background: var(--surface-2); color: var(--text-2); }
-.tool-btn.active { color: var(--accent); background: rgba(124,106,247,0.15); }
+.tool-btn.active { color: var(--accent); background: rgba(155,135,255,0.15); }
 
 .pending-atts {
   display: flex; flex-wrap: wrap; gap: 5px;
@@ -153,11 +165,13 @@
   padding: 3px 8px; border-radius: 20px;
   font-size: 11.5px; font-weight: 500;
   border: 1px solid transparent;
+  animation: scale-pop 0.2s ease-out;
 }
 .chip-rm {
   background: transparent; border: none; cursor: pointer;
   color: inherit; opacity: .5; font-size: 14px; line-height: 1;
   padding: 0 0 0 2px; font-family: inherit;
+  transition: opacity 0.15s;
 }
 .chip-rm:hover { opacity: 1; }
 
@@ -165,7 +179,7 @@
 .chip-yellow { background: rgba(251,191,36,0.08);  border-color: rgba(251,191,36,0.25);  color: var(--yellow); }
 .chip-blue   { background: rgba(96,165,250,0.08);  border-color: rgba(96,165,250,0.25);  color: var(--blue);   }
 .chip-red    { background: rgba(248,113,113,0.08); border-color: rgba(248,113,113,0.25); color: var(--red);    }
-.chip-accent { background: rgba(124,106,247,0.08); border-color: rgba(124,106,247,0.25); color: var(--accent); }
+.chip-accent { background: rgba(155,135,255,0.08); border-color: rgba(155,135,255,0.25); color: var(--accent); }
 .chip-dim    { background: rgba(255,255,255,0.04); border-color: rgba(255,255,255,0.1);  color: var(--text-2); }
 
 .input-row {
@@ -182,14 +196,34 @@ textarea {
 textarea::placeholder { color: var(--text-3); }
 
 .send-btn {
-  width: 29px; height: 29px; background: var(--accent); border: none;
-  border-radius: 7px; cursor: pointer;
+  width: 30px; height: 30px;
+  background: linear-gradient(135deg, var(--accent), #818cf8);
+  border: none;
+  border-radius: 8px; cursor: pointer;
   display: flex; align-items: center; justify-content: center;
-  flex-shrink: 0; transition: opacity 0.1s;
+  flex-shrink: 0;
+  transition: all 0.2s ease;
+  box-shadow: 0 2px 8px rgba(155,135,255,0.25);
 }
-.send-btn:disabled { opacity: .35; cursor: default; }
-.send-btn:not(:disabled):hover { opacity: 0.85; }
+.send-btn:disabled { opacity: .3; cursor: default; box-shadow: none; }
+.send-btn:not(:disabled):hover {
+  transform: translateY(-1px) scale(1.05);
+  box-shadow: 0 4px 16px rgba(155,135,255,0.35);
+}
+.send-btn.stop {
+  background: var(--surface-2); border: 1px solid var(--border-2);
+}
+.send-btn.stop svg { fill: var(--text-2); }
+.send-btn:not(:disabled):active {
+  transform: translateY(0) scale(0.97);
+}
 .send-btn svg { width: 12px; height: 12px; }
 
-.hint { font-size: 11px; color: var(--text-3); text-align: right; padding: 0 10px 5px; }
+.hint { font-size: 11px; color: var(--text-3); text-align: right; padding: 0 12px 6px; }
+
+@media (max-width: 720px) {
+  .input-zone { padding: 8px 16px 12px; }
+  .input-card { border-radius: 14px; }
+}
 </style>
+

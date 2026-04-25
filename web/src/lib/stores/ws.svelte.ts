@@ -362,6 +362,9 @@ async function maybeGenerateSessionMetadata(sessionId: string | null): Promise<v
   }
 }
 
+// Used to drop chunks if user switches chat during streaming
+let _generatingSessionId: string | null = null;
+
 export function connectWs(): void {
   if (!isServerConnectionMode(conn.config)) {
     disconnectWs();
@@ -393,6 +396,18 @@ export function disconnectWs(): void {
   _socket?.close();
   _socket = null;
   ws.status = 'idle';
+}
+
+export function stopGeneration(): void {
+  if (app.isGenerating) {
+    if (conn.config.mode === 'server' && _socket?.readyState === WebSocket.OPEN) {
+      _socket.send(JSON.stringify({ type: 'stop_generation', session_id: app.activeChatId ?? '' }));
+    }
+    const last = app.messages.at(-1);
+    if (last && last.role === 'assistant') last.done = true;
+    app.isGenerating = false;
+    _generatingSessionId = null;
+  }
 }
 
 export function sendChatMessage(content: string, attachments: Attachment[] = []): void {
@@ -443,6 +458,7 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
   _needsAssistantRollover = false;
   addUserMessage(content, attachments);
   updateActiveChatSession();
+  _generatingSessionId = app.activeChatId;
   const attachmentIds = attachments
     .map((attachment) => attachment.id?.trim())
     .filter((value): value is string => Boolean(value));
@@ -625,12 +641,17 @@ function handleMessage(msg: Record<string, unknown>): void {
     }
 
     case 'tool_request': {
+      if (_generatingSessionId && _generatingSessionId !== app.activeChatId) break;
       let last = app.messages.at(-1);
       const shouldSplitAssistant =
         !last
         || last.role !== 'assistant'
         || Boolean(last.content.trim().length)
         || Boolean((last.thinkingContent ?? '').trim().length);
+      
+      if (shouldSplitAssistant && last) {
+        last.done = true;
+      }
       if (shouldSplitAssistant) {
         last = addAssistantMessage();
       }
@@ -660,8 +681,10 @@ function handleMessage(msg: Record<string, unknown>): void {
     }
 
     case 'done': {
-      const last = app.messages.at(-1);
-      if (last?.role === 'assistant') last.done = true;
+      if (_generatingSessionId && _generatingSessionId === app.activeChatId) {
+        const last = app.messages.at(-1);
+        if (last?.role === 'assistant') last.done = true;
+      }
       app.isGenerating = false;
       updateActiveChatSession();
       void maybeGenerateSessionMetadata(app.activeChatId);
@@ -709,6 +732,9 @@ function handleMessage(msg: Record<string, unknown>): void {
         title: session.name,
         preview: session.preview ?? '',
       });
+      if (session.id === app.activeChatId) {
+        requestLoadSession(session.id);
+      }
       break;
     }
 
@@ -802,6 +828,9 @@ function handleMessage(msg: Record<string, unknown>): void {
 // whether we're currently inside a <think>…</think> block.
 
 function routeChunk(raw: string): void {
+  // If user changed active chat during generation, drop incoming chunks
+  if (_generatingSessionId && _generatingSessionId !== app.activeChatId) return;
+
   // Ensure there's an open assistant message to write into
   let msg = ensureAssistantStreamMessage();
 

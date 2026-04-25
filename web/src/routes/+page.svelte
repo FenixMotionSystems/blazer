@@ -3,6 +3,7 @@
   import ChatView     from '$lib/components/chat/ChatView.svelte';
   import CoderView    from '$lib/components/coder/CoderView.svelte';
   import SettingsView from '$lib/components/settings/SettingsView.svelte';
+  import AgentView    from '$lib/components/agent/AgentView.svelte';
   import Modal        from '$lib/components/ui/Modal.svelte';
   import { app } from '$lib/stores/app.svelte';
 </script>
@@ -16,6 +17,9 @@
     </div>
     <div class="view" class:active={app.mode === 'coder'}>
       <CoderView />
+    </div>
+    <div class="view" class:active={app.mode === 'agent'}>
+      <AgentView />
     </div>
     <div class="view" class:active={app.mode === 'settings'}>
       <SettingsView />
