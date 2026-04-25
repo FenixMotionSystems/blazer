@@ -2699,9 +2699,16 @@ async fn handle_client_message(
                             output: result.output,
                         })
                     }
-                    AgentMessage::AskUserQuestion { id, question } => {
-                        Some(ServerMessage::AskUserQuestion { id, question })
-                    }
+                    AgentMessage::AskUserQuestion {
+                        question,
+                        options,
+                        allow_freeform,
+                    } => Some(ServerMessage::AskUserQuestion {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        question,
+                        options,
+                        allow_freeform,
+                    }),
                     AgentMessage::Error { message } => Some(ServerMessage::Error { message }),
                     _ => None,
                 };

@@ -257,6 +257,8 @@ pub enum ServerMessage {
     AskUserQuestion {
         id: String,
         question: String,
+        options: Vec<String>,
+        allow_freeform: bool,
     },
 }
 

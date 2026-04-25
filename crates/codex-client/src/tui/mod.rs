@@ -3678,6 +3678,16 @@ impl App {
                     saw_terminal = true;
                     Some(AgentMessage::Error { message })
                 }
+                ServerMessage::AskUserQuestion {
+                    question,
+                    options,
+                    allow_freeform,
+                    ..
+                } => Some(AgentMessage::AskUserQuestion {
+                    question,
+                    options,
+                    allow_freeform,
+                }),
             };
 
             if let Some(agent_msg) = mapped {
