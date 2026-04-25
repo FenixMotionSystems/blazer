@@ -23,6 +23,13 @@ codex-client.toml
 # Local reference repos
 # (Empty for now, claurst is now a submodule)
 
+# Runtime data (sessions, memory, worktrees) — machine-local, never in git
+/data/
+
+# Web build output and dev cache
+/web/build/
+/web/.svelte-kit/
+
 # Logs
 *.log
 

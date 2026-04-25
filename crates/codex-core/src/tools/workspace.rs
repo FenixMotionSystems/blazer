@@ -158,10 +158,7 @@ async fn default_profile_dir(profile: &str, manifest: &WorkspaceManifest) -> Res
     match profile {
         "git_lab" => {
             if manifest.is_web_surface() {
-                let dir = manifest
-                    .scratch_dir
-                    .join("general")
-                    .join(Uuid::new_v4().to_string());
+                let dir = manifest.scratch_dir.join("git_lab").join("workspace");
                 fs::create_dir_all(&dir).await?;
                 return Ok(dir);
             }
@@ -177,18 +174,12 @@ async fn default_profile_dir(profile: &str, manifest: &WorkspaceManifest) -> Res
             }
         }
         "docs_lab" | "python_lab" | "general" => {
-            let dir = manifest
-                .scratch_dir
-                .join(profile)
-                .join(Uuid::new_v4().to_string());
+            let dir = manifest.scratch_dir.join(profile).join("workspace");
             fs::create_dir_all(&dir).await?;
             Ok(dir)
         }
         other => {
-            let dir = manifest
-                .scratch_dir
-                .join(other)
-                .join(Uuid::new_v4().to_string());
+            let dir = manifest.scratch_dir.join(other).join("workspace");
             fs::create_dir_all(&dir).await?;
             Ok(dir)
         }

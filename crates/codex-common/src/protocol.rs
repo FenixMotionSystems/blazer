@@ -108,6 +108,13 @@ pub enum ClientMessage {
 
     // Heartbeat
     Ping,
+
+    /// Respond to a question from the agent.
+    AnswerUserQuestion {
+        session_id: String,
+        id: String,
+        answer: String,
+    },
 }
 
 /// Messages sent from server to client (web UI / TUI)
@@ -244,6 +251,12 @@ pub enum ServerMessage {
     RepoList {
         login: String,
         repos: Vec<String>,
+    },
+
+    /// The agent is asking the user a question.
+    AskUserQuestion {
+        id: String,
+        question: String,
     },
 }
 

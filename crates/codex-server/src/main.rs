@@ -2320,6 +2320,15 @@ async fn handle_client_message(
             }
         }
 
+        ClientMessage::AnswerUserQuestion { session_id, id: _id, answer } => {
+            let channels = state.injection_channels.read().await;
+            if let Some(tx_chan) = channels.get(&session_id) {
+                if let Err(e) = tx_chan.send(answer) {
+                    warn!("Failed to send agent answer: {}", e);
+                }
+            }
+        }
+
         ClientMessage::GitHubConnect => match github::initiate_device_flow().await {
             Ok(res) => {
                 let _ = tx.send(WsMessage::Text(serde_json::to_string(
@@ -2584,11 +2593,12 @@ async fn handle_client_message(
                 .main_provider(provider)
                 .context_window_tokens(active_backend.config.context_size as usize)
                 .session_store_dir(session_store_dir.clone())
+                .workspace_root(crate::files::workspace_root_dir(&worktrees_root))
                 .tool_runtime_hint(host_capabilities_prompt_hint)
                 .host_capabilities_manifest(host_manifest_str)
                 .system_prompt(system_prompt)
                 .session_id(session_id.clone())
-                .with_ask_user_tool_enabled(false)
+                .with_ask_user_tool_enabled(true)
                 .injection_receiver(injection_rx);
             if backend_routes.vision.config.vision_supported {
                 builder = builder.image_analysis_runtime(
@@ -2689,7 +2699,9 @@ async fn handle_client_message(
                             output: result.output,
                         })
                     }
-                    AgentMessage::AskUserQuestion { .. } => None,
+                    AgentMessage::AskUserQuestion { id, question } => {
+                        Some(ServerMessage::AskUserQuestion { id, question })
+                    }
                     AgentMessage::Error { message } => Some(ServerMessage::Error { message }),
                     _ => None,
                 };

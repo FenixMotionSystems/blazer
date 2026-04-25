@@ -616,6 +616,14 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
         .get("attachmentsDir")
         .and_then(|value| value.as_str())
         .unwrap_or("not yet assigned");
+    let scratch_dir = workspace
+        .get("scratchDir")
+        .and_then(|value| value.as_str())
+        .unwrap_or("not yet assigned");
+    let logs_dir = workspace
+        .get("logsDir")
+        .and_then(|value| value.as_str())
+        .unwrap_or("not yet assigned");
     let repo_dir = workspace
         .get("repoDir")
         .and_then(|value| value.as_str())
@@ -693,8 +701,8 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
 
     let workspace_hint = if is_web_chat {
         format!(
-            "\nFor web surface, filesystem-style work is sandboxed to the artifact workspace: attachments={}, artifacts={}, plus scratch/logs under the same session.",
-            attachments_dir, artifacts_dir
+            "\nWeb workspace layout:\n  attachments={} (read-only uploads)\n  scratch={} (persistent working area, cwd persists between workspace_exec calls)\n  artifacts={} (final outputs for user download)\n  logs={} (execution traces)\nUse write_file/edit_file for direct file ops in scratch/ or artifacts/. Use workspace_exec for shell commands. Always use absolute paths from the directories listed above.",
+            attachments_dir, scratch_dir, artifacts_dir, logs_dir
         )
     } else {
         String::new()

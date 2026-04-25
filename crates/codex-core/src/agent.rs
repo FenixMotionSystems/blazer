@@ -13,7 +13,10 @@ use crate::compaction::{
 };
 use crate::hooks::AgentHook;
 use crate::protocol::{AgentMessage, HostMessage, ToolResult};
-use crate::session::{now_ts, session_plans_dir, session_todos_path, SessionEntry, SessionStore};
+use crate::session::{
+    now_ts, session_plans_dir, session_todos_path, workspace_plans_dir, workspace_todos_path,
+    SessionEntry, SessionStore,
+};
 use crate::todo::{TodoItem, TodoList, TodoPriority, TodoStatus};
 use crate::tools::{
     build_tool_definitions, is_read_only, parse_tool_calls, prompt_tools_from_host_manifest,
@@ -1460,6 +1463,7 @@ pub struct AgentBuilder {
     image_analysis_runtime: Option<crate::tools::image::ImageAnalysisRuntime>,
     session_id: Option<String>,
     session_store_dir: Option<PathBuf>,
+    workspace_root: Option<PathBuf>,
     compaction_config: CompactionConfig,
     hooks: Vec<Arc<dyn AgentHook>>,
     mcp_executor: Option<Arc<dyn McpToolExecutor>>,
@@ -1481,6 +1485,7 @@ impl AgentBuilder {
             image_analysis_runtime: None,
             session_id: None,
             session_store_dir: None,
+            workspace_root: None,
             compaction_config: CompactionConfig::default(),
             hooks: Vec::new(),
             mcp_executor: None,
@@ -1548,6 +1553,11 @@ impl AgentBuilder {
         self
     }
 
+    pub fn workspace_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.workspace_root = Some(root.into());
+        self
+    }
+
     pub fn context_window_tokens(mut self, max_context_tokens: usize) -> Self {
         if max_context_tokens > 0 {
             self.compaction_config.max_context_tokens = max_context_tokens;
@@ -1608,6 +1618,7 @@ impl AgentBuilder {
             image_analysis_runtime,
             session_id,
             session_store_dir,
+            workspace_root,
             compaction_config,
             hooks,
             mcp_executor,
@@ -1628,8 +1639,17 @@ impl AgentBuilder {
                 ))
             }
         };
-        let todo_path = session_todos_path(&base_dir, &sid);
-        let plans_dir = session_plans_dir(&base_dir, &sid);
+        let (todo_path, plans_dir) = if let Some(ref ws_root) = workspace_root {
+            (
+                workspace_todos_path(ws_root),
+                workspace_plans_dir(ws_root),
+            )
+        } else {
+            (
+                session_todos_path(&base_dir, &sid),
+                session_plans_dir(&base_dir, &sid),
+            )
+        };
         std::fs::create_dir_all(&plans_dir)?;
         let session = SessionStore::new_in_dir(&base_dir, &sid)?;
         let tool_timeout = config.tool_timeout_seconds;

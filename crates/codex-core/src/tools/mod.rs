@@ -164,8 +164,15 @@ fn ensure_policy_path(
     {
         Ok(path)
     } else {
+        let dirs_list = allowed_roots
+            .iter()
+            .map(|root| root.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n  ");
         Err(anyhow::anyhow!(
-            "This web/server runtime only allows paths inside attachments, scratch, artifacts, or logs"
+            "Path '{}' is outside the allowed workspace directories. Valid roots for this operation:\n  {}\nUse absolute paths or paths relative to the workspace root.",
+            raw,
+            dirs_list
         ))
     }
 }
@@ -229,35 +236,30 @@ fn sanitize_args_for_host_policy(
             let resolved = ensure_policy_path(&path, &read_roots, &policy)?;
             sanitized["path"] = serde_json::Value::String(resolved.display().to_string());
         }
-        ToolType::WriteFile
-        | ToolType::EditFile
-        | ToolType::MoveFile
-        | ToolType::CopyFile
+        ToolType::WriteFile | ToolType::EditFile => {
+            if let Some(path) = sanitized.get("path").and_then(|value| value.as_str()) {
+                let resolved = ensure_policy_path(path, &write_roots, &policy)?;
+                sanitized["path"] = serde_json::Value::String(resolved.display().to_string());
+            }
+        }
+        ToolType::CopyFile => {
+            if let Some(from) = sanitized.get("from").and_then(|value| value.as_str()) {
+                let resolved = ensure_policy_path(from, &read_roots, &policy)?;
+                sanitized["from"] = serde_json::Value::String(resolved.display().to_string());
+            }
+            if let Some(to) = sanitized.get("to").and_then(|value| value.as_str()) {
+                let resolved = ensure_policy_path(to, &write_roots, &policy)?;
+                sanitized["to"] = serde_json::Value::String(resolved.display().to_string());
+            }
+        }
+        ToolType::MoveFile
         | ToolType::Bash
         | ToolType::Git => {
             return Err(anyhow::anyhow!(
-                "This web/server runtime does not expose raw filesystem mutation or bash/git directly. Use workspace_exec plus artifact_publish inside the session workspace."
+                "This web/server runtime does not expose raw filesystem mutation or bash/git directly. Use workspace_exec inside the session workspace."
             ));
         }
         _ => {}
-    }
-
-    if matches!(tool, ToolType::MoveFile | ToolType::CopyFile) {
-        if let Some(from) = sanitized.get("from").and_then(|value| value.as_str()) {
-            let resolved = ensure_policy_path(from, &read_roots, &policy)?;
-            sanitized["from"] = serde_json::Value::String(resolved.display().to_string());
-        }
-        if let Some(to) = sanitized.get("to").and_then(|value| value.as_str()) {
-            let resolved = ensure_policy_path(to, &write_roots, &policy)?;
-            sanitized["to"] = serde_json::Value::String(resolved.display().to_string());
-        }
-    }
-
-    if matches!(tool, ToolType::WriteFile | ToolType::EditFile) {
-        if let Some(path) = sanitized.get("path").and_then(|value| value.as_str()) {
-            let resolved = ensure_policy_path(path, &write_roots, &policy)?;
-            sanitized["path"] = serde_json::Value::String(resolved.display().to_string());
-        }
     }
 
     Ok(sanitized)

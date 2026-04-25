@@ -607,16 +607,28 @@ pub fn session_state_dir(base_dir: &Path, session_id: &str) -> PathBuf {
     session_dir(base_dir, session_id).join("state")
 }
 
-/// Returns the todo persistence path for a session.
+/// Returns the todo persistence path for a session (legacy, per-session).
 /// Layout: `base_dir/<session_id>/state/todos.json`
 pub fn session_todos_path(base_dir: &Path, session_id: &str) -> PathBuf {
     session_state_dir(base_dir, session_id).join("todos.json")
 }
 
-/// Returns the plans directory for a session.
+/// Returns the plans directory for a session (legacy, per-session).
 /// Layout: `base_dir/<session_id>/state/plans/`
 pub fn session_plans_dir(base_dir: &Path, session_id: &str) -> PathBuf {
     session_state_dir(base_dir, session_id).join("plans")
+}
+
+/// Returns the workspace-level todo persistence path (shared across all sessions).
+/// Layout: `workspace_root/todos.json`
+pub fn workspace_todos_path(workspace_root: &Path) -> PathBuf {
+    workspace_root.join("todos.json")
+}
+
+/// Returns the workspace-level plans directory (shared across all sessions).
+/// Layout: `workspace_root/plans/`
+pub fn workspace_plans_dir(workspace_root: &Path) -> PathBuf {
+    workspace_root.join("plans")
 }
 
 /// One-time migration: moves any flat `<uuid>.jsonl` files in `base_dir`

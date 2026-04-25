@@ -4388,12 +4388,17 @@ impl App {
                     })
                     .unwrap_or_else(|| std::path::PathBuf::from("."));
                 let session_store_dir = codex_core::blazer_sessions_dir_for_project(&workspace_dir);
+                let workspace_root = session_store_dir
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| session_store_dir.clone());
                 let (host_tx, host_rx) = tokio::sync::mpsc::unbounded_channel::<HostMessage>();
                 let mut builder = AgentBuilder::new()
                     .main_provider(provider)
                     .system_prompt(system_prompt)
                     .session_id(session_id.clone())
                     .session_store_dir(session_store_dir.clone())
+                    .workspace_root(workspace_root)
                     .workspace_dir(workspace_dir)
                     .host_message_receiver(host_rx)
                     .with_auto_approve_read_only(self.mode != "ask")
