@@ -202,7 +202,7 @@ pub async fn publish(args: &Value, manifest: Option<&str>) -> Result<String> {
     let target_path = if path_is_within(&source_path, &manifest.artifacts_dir) {
         source_path.clone()
     } else {
-        let target_name = build_artifact_filename(&artifact_id, &source_path, label);
+        let target_name = build_artifact_filename_unique(&artifact_id, &source_path, label, &manifest.artifacts_dir);
         let target = manifest.artifacts_dir.join(target_name);
         if move_source {
             move_file_with_fallback(&source_path, &target).await?;
@@ -270,7 +270,7 @@ fn collect_artifact_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn build_artifact_filename(artifact_id: &str, source_path: &Path, label: Option<&str>) -> String {
+fn build_artifact_filename(_artifact_id: &str, source_path: &Path, label: Option<&str>) -> String {
     let original_name = source_path
         .file_name()
         .and_then(|value| value.to_str())
@@ -289,7 +289,25 @@ fn build_artifact_filename(artifact_id: &str, source_path: &Path, label: Option<
         base.push('.');
         base.push_str(original_ext);
     }
-    format!("{}-{}", artifact_id, base)
+    // Use the clean name. If it collides, append the first 8 chars of the UUID.
+    // The UUID lives in the sidecar JSON as the logical ID, not in the filename.
+    base
+}
+
+fn build_artifact_filename_unique(artifact_id: &str, source_path: &Path, label: Option<&str>, artifacts_dir: &Path) -> String {
+    let name = build_artifact_filename(artifact_id, source_path, label);
+    if !artifacts_dir.join(&name).exists() {
+        return name;
+    }
+    // Collision: insert short UUID prefix before the extension
+    let short_id = &artifact_id[..8];
+    let path = Path::new(&name);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(&name);
+    let ext = path.extension().and_then(|e| e.to_str());
+    match ext {
+        Some(e) => format!("{}-{}.{}", stem, short_id, e),
+        None => format!("{}-{}", stem, short_id),
+    }
 }
 
 async fn move_file_with_fallback(from: &Path, to: &Path) -> Result<()> {
@@ -335,14 +353,7 @@ async fn build_artifact_record(
         .ok()
         .map(|value| value.display().to_string())
         .unwrap_or_else(|| path.display().to_string());
-    let artifact_id = preferred_id
-        .or_else(|| {
-            path.file_name()
-                .and_then(|value| value.to_str())
-                .and_then(|value| value.split_once('-').map(|(prefix, _)| prefix.to_string()))
-                .filter(|value| Uuid::parse_str(value).is_ok())
-        })
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let artifact_id = preferred_id.unwrap_or_else(|| Uuid::new_v4().to_string());
 
     Ok(ArtifactRecord {
         id: artifact_id,
