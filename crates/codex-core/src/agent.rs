@@ -253,31 +253,38 @@ impl Agent {
         .await?;
 
         let decision = loop {
-            match host_rx.recv().await {
-                Some(HostMessage::ApproveTool {
-                    tool_id: approved_id,
-                }) if approved_id == tool_id => {
-                    break Ok(true);
+            tokio::select! {
+                _ = self.cancel.cancelled() => {
+                    break Err(anyhow::anyhow!("Tool execution cancelled via token"));
                 }
-                Some(HostMessage::RejectTool {
-                    tool_id: rejected_id,
-                }) if rejected_id == tool_id => {
-                    break Ok(false);
-                }
-                Some(HostMessage::Cancel) => {
-                    self.cancel.cancel();
-                    break Err(anyhow::anyhow!(
-                        "Tool execution cancelled while waiting for approval"
-                    ));
-                }
-                Some(HostMessage::UserInputResponse(response)) => {
-                    self.handle_user_response(response).await?;
-                }
-                Some(_) => {}
-                None => {
-                    break Err(anyhow::anyhow!(
-                        "Host approval channel closed while waiting for tool approval"
-                    ));
+                msg = host_rx.recv() => {
+                    match msg {
+                        Some(HostMessage::ApproveTool {
+                            tool_id: approved_id,
+                        }) if approved_id == tool_id => {
+                            break Ok(true);
+                        }
+                        Some(HostMessage::RejectTool {
+                            tool_id: rejected_id,
+                        }) if rejected_id == tool_id => {
+                            break Ok(false);
+                        }
+                        Some(HostMessage::Cancel) => {
+                            self.cancel.cancel();
+                            break Err(anyhow::anyhow!(
+                                "Tool execution cancelled while waiting for approval"
+                            ));
+                        }
+                        Some(HostMessage::UserInputResponse(response)) => {
+                            self.handle_user_response(response).await?;
+                        }
+                        Some(_) => {}
+                        None => {
+                            break Err(anyhow::anyhow!(
+                                "Host approval channel closed while waiting for tool approval"
+                            ));
+                        }
+                    }
                 }
             }
         };
@@ -313,19 +320,26 @@ impl Agent {
                 break Ok(pending);
             }
 
-            match host_rx.recv().await {
-                Some(HostMessage::UserInputResponse(response)) => break Ok(response),
-                Some(HostMessage::Cancel) => {
-                    self.cancel.cancel();
-                    break Err(anyhow::anyhow!(
-                        "AskUser cancelado por el usuario mientras esperaba respuesta"
-                    ));
+            tokio::select! {
+                _ = self.cancel.cancelled() => {
+                    break Err(anyhow::anyhow!("User input wait cancelled via token"));
                 }
-                Some(_) => {}
-                None => {
-                    break Err(anyhow::anyhow!(
-                        "El canal del host se cerró mientras AskUser esperaba respuesta"
-                    ));
+                msg = host_rx.recv() => {
+                    match msg {
+                        Some(HostMessage::UserInputResponse(response)) => break Ok(response),
+                        Some(HostMessage::Cancel) => {
+                            self.cancel.cancel();
+                            break Err(anyhow::anyhow!(
+                                "Pregunta cancelada por el usuario"
+                            ));
+                        }
+                        Some(_) => {}
+                        None => {
+                            break Err(anyhow::anyhow!(
+                                "Canal de host cerrado esperando respuesta"
+                            ));
+                        }
+                    }
                 }
             }
         };
@@ -636,6 +650,22 @@ impl Agent {
                         return Ok(());
                     }
                 }
+            }
+
+            if self.cancel.is_cancelled() {
+                tracing::info!("Agent generation cancelled by user.");
+                let _ = self
+                    .event_tx
+                    .send(AgentMessage::ResponseComplete {
+                        tokens_used: total_tokens,
+                        duration_ms: total_duration_ms,
+                        estimated_context_tokens: self.current_tokens,
+                        max_context_tokens: self.compaction_config.max_context_tokens,
+                        compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
+                    })
+                    .await;
+                let _ = self.set_state(AgentState::Idle).await;
+                return Ok(());
             }
 
             // 4. Persist assistant response
