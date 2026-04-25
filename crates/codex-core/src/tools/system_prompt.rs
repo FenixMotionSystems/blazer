@@ -162,6 +162,8 @@ Core starter tools in this runtime:
   - 3D/CAD files (STL, STEP, OBJ): render or validate with the appropriate CLI tool if available.
   - Never publish a file you have not verified yourself in this session.
 - **Workspace exec for generation.** Use `workspace_exec` to run compilers, interpreters, converters, or renderers inside the session sandbox. Available profiles: `git_lab` (Rust/git), `python_lab` (Python/scripts), `docs_lab` (Pandoc/LaTeX/docs), `general` (anything else).
+- **File creation inside workspace_exec.** Write files using simple names only — never absolute paths inside sandbox commands. Example: `cat > report.json << 'EOF' ... EOF` or `python3 script.py > output.csv`. The workspace_exec response includes a `relative_cwd` field — this is the path of the sandbox CWD relative to the workspace root.
+- **Constructing the artifact_publish source_path.** Combine `relative_cwd` + `/` + filename. Example: if `relative_cwd` is `scratch/general/workspace` and you created `report.json`, call `artifact_publish(source_path="scratch/general/workspace/report.json")`. Never pass absolute paths or paths starting with `./data/` to `artifact_publish`.
 - **Publish clean outputs only.** If verification fails, fix the problem first. Do not publish intermediate or broken files and present them as finished work.
 "#
     )

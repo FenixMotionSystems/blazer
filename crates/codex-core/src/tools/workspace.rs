@@ -40,6 +40,8 @@ struct WorkspaceExecRecord {
     profile: String,
     command: String,
     cwd: String,
+    /// CWD expressed relative to workspace_root — use this as source_path prefix for artifact_publish.
+    relative_cwd: String,
     workspace_root: String,
     repo_dir: Option<String>,
     attachments_dir: String,
@@ -577,6 +579,11 @@ pub async fn execute(args: &Value, timeout_seconds: u64, manifest: Option<&str>)
         profile,
         command: command.to_string(),
         cwd: cwd.display().to_string(),
+        relative_cwd: cwd
+            .strip_prefix(&manifest.workspace_root)
+            .unwrap_or(&cwd)
+            .display()
+            .to_string(),
         workspace_root: manifest.workspace_root.display().to_string(),
         repo_dir: manifest
             .repo_dir
