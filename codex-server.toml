@@ -20,7 +20,7 @@ port = 8080
 web_dir = "web/build"
 
 [backend]
-active_provider = "${CODEX_ACTIVE_PROVIDER:-openrouter}"
+active_provider = "${CODEX_ACTIVE_PROVIDER:-minimax}"
 # Optional route overrides:
 # - FIM falls back to active_provider when unset.
 # - vision falls back to fim_provider, then active_provider.
