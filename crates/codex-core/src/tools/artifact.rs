@@ -409,6 +409,22 @@ fn guess_mime_type(name: &str) -> &'static str {
         "html" => "text/html",
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        // 3D / CAD
+        "stl" => "model/stl",
+        "step" | "stp" => "model/step",
+        "obj" => "model/obj",
+        "gltf" => "model/gltf+json",
+        "glb" => "model/gltf-binary",
+        "3mf" => "model/3mf",
+        "dxf" => "image/vnd.dxf",
+        "fcstd" => "application/x-freecad",
+        // Archives
+        "zip" => "application/zip",
+        "tar" => "application/x-tar",
+        "gz" => "application/gzip",
+        "7z" => "application/x-7z-compressed",
+        // Firmware / binary
+        "bin" | "hex" | "elf" | "uf2" => "application/octet-stream",
         _ => "application/octet-stream",
     }
 }
@@ -424,6 +440,9 @@ fn classify_file_kind(name: &str, mime_type: &str) -> String {
         "xlsx" | "xls" | "csv" => "spreadsheet",
         "pptx" | "ppt" => "presentation",
         "md" => "markdown",
+        "stl" | "step" | "stp" | "obj" | "gltf" | "glb" | "3mf" | "dxf" | "fcstd" => "3d",
+        "zip" | "tar" | "gz" | "7z" => "archive",
+        "bin" | "hex" | "elf" | "uf2" => "firmware",
         "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "c" | "cpp" | "h" | "hpp"
         | "json" | "toml" | "yaml" | "yml" | "xml" | "html" | "css" | "sql" | "sh" => "code",
         "txt" | "log" => "text",
@@ -476,6 +495,21 @@ fn extract_preview(
         "docx" => (
             Some("DOCX artifact stored.".to_string()),
             "docx_stored".to_string(),
+        ),
+        "3d" => (
+            Some(format!(
+                "3D/CAD artifact stored ({}). Download to open in your 3D tool.",
+                name
+            )),
+            "3d_stored".to_string(),
+        ),
+        "archive" => (
+            Some(format!("Archive stored ({}).", name)),
+            "archive_stored".to_string(),
+        ),
+        "firmware" => (
+            Some(format!("Firmware/binary artifact stored ({}).", name)),
+            "firmware_stored".to_string(),
         ),
         _ => (
             Some("Binary artifact stored.".to_string()),

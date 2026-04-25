@@ -154,6 +154,15 @@ Core starter tools in this runtime:
 - Base your next action on the actual runtime context above (date, shell, environment, available tools).
 - When this run is server-managed, filesystem, git, artifacts, workspace, and network tools operate on the server host/runtime, not on the user's local desktop unless the host explicitly says otherwise.
 - Advanced host features such as artifact publishing, workspace profiles, MCP tools, or specialized server workflows are intentionally discoverable on demand through `host_capabilities` and `tool_search` instead of being exhaustively preloaded here.
+
+## Artifact and output rules
+- **Always verify before publishing.** Before calling `artifact_publish`, confirm the output is correct:
+  - Code/scripts: compile or run them with `workspace_exec` and check for errors.
+  - Documents: inspect the generated file exists and has non-zero size.
+  - 3D/CAD files (STL, STEP, OBJ): render or validate with the appropriate CLI tool if available.
+  - Never publish a file you have not verified yourself in this session.
+- **Workspace exec for generation.** Use `workspace_exec` to run compilers, interpreters, converters, or renderers inside the session sandbox. Available profiles: `git_lab` (Rust/git), `python_lab` (Python/scripts), `docs_lab` (Pandoc/LaTeX/docs), `general` (anything else).
+- **Publish clean outputs only.** If verification fails, fix the problem first. Do not publish intermediate or broken files and present them as finished work.
 "#
     )
 }
