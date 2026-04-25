@@ -68,6 +68,7 @@ pub struct SessionFileRecord {
 #[serde(rename_all = "camelCase")]
 pub struct SessionArtifactRecord {
     pub id: String,
+    #[serde(default)]
     pub session_id: String,
     pub original_name: String,
     pub stored_name: String,
@@ -404,7 +405,11 @@ pub async fn list_session_artifacts(
         let sidecar = artifact_sidecar_path(&path);
         let record = if sidecar.exists() {
             let text = fs::read_to_string(&sidecar).await?;
-            serde_json::from_str::<SessionArtifactRecord>(&text)?
+            let mut rec = serde_json::from_str::<SessionArtifactRecord>(&text)?;
+            if rec.session_id.is_empty() {
+                rec.session_id = session_id.to_string();
+            }
+            rec
         } else {
             let record =
                 build_artifact_record(base_dir, session_id, &path, None, None, None, "detected")

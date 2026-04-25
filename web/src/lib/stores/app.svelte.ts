@@ -348,8 +348,5 @@ export function fetchCoderJobs(): void {
 }
 
 function now(): string {
-  return new Date().toLocaleTimeString(app.locale === 'en' ? 'en-US' : 'es-ES', {
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  return new Date().toISOString();
 }

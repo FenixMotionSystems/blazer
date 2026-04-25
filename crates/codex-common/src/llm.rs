@@ -256,7 +256,7 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
         id: "minimax",
         label: "MiniMax",
         base_url: "https://api.minimax.io/v1",
-        default_model: "MiniMax-M2.7",
+        default_model: "minimax-m2.7",
         context_size: Some(200_000),
     },
     DirectProviderPreset {

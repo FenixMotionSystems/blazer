@@ -236,6 +236,10 @@ const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
         keywords: &["artifact", "list", "published", "output", "download"],
     },
     ToolSearchEntry {
+        tool: ToolType::ArtifactRead,
+        keywords: &["artifact", "read", "content", "inspect", "view"],
+    },
+    ToolSearchEntry {
         tool: ToolType::ArtifactPublish,
         keywords: &["artifact", "publish", "promote", "export", "output"],
     },

@@ -3201,6 +3201,7 @@ impl App {
                 }),
                 MessageRole::Assistant => Some(SessionEntry::Assistant {
                     content: message.content.clone(),
+                    thinking: None,
                     ts: now_ts(),
                 }),
                 MessageRole::System => None,
@@ -3277,7 +3278,7 @@ impl App {
                     compacted_messages += 1;
                     rendered.push_str(&format!("USER [{}]\n{}\n\n", ts, content));
                 }
-                SessionEntry::Assistant { content, ts } => {
+                SessionEntry::Assistant { content, ts, .. } => {
                     compacted_messages += 1;
                     rendered.push_str(&format!("ASSISTANT [{}]\n{}\n\n", ts, content));
                 }

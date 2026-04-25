@@ -377,6 +377,9 @@ impl ToolExecutor {
             ToolType::ArtifactList => {
                 artifact::list(&args, self.host_capabilities_manifest.as_deref()).await
             }
+            ToolType::ArtifactRead => {
+                artifact::read(&args, self.host_capabilities_manifest.as_deref()).await
+            }
             ToolType::ArtifactPublish => {
                 artifact::publish(&args, self.host_capabilities_manifest.as_deref()).await
             }

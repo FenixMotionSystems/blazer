@@ -159,6 +159,59 @@ pub async fn list(args: &Value, manifest: Option<&str>) -> Result<String> {
     })?)
 }
 
+pub async fn read(args: &Value, manifest: Option<&str>) -> Result<String> {
+    let manifest = parse_workspace_manifest(manifest)?;
+
+    let path_arg = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Missing 'path' argument (filename or relative path within artifacts dir)"))?;
+
+    let candidate = PathBuf::from(path_arg);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        manifest.artifacts_dir.join(candidate)
+    };
+    let resolved = normalize_path(&resolved);
+
+    if !path_is_within(&resolved, &manifest.artifacts_dir) {
+        return Err(anyhow::anyhow!(
+            "artifact_read path must stay within the artifacts directory"
+        ));
+    }
+    if !resolved.exists() {
+        return Err(anyhow::anyhow!(
+            "Artifact not found: {}. Use artifact_list to see available artifacts.",
+            path_arg
+        ));
+    }
+
+    let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let limit = args.get("limit").and_then(|v| v.as_u64()).map(|v| v as usize);
+
+    let content = fs::read_to_string(&resolved)
+        .await
+        .map_err(|e| anyhow::anyhow!("Cannot read artifact '{}': {}", path_arg, e))?;
+
+    let lines: Vec<&str> = content.lines().collect();
+    let total = lines.len();
+    let start = offset.min(total);
+    let end = limit.map(|l| (start + l).min(total)).unwrap_or(total);
+    let slice = lines[start..end].join("\n");
+
+    Ok(format!(
+        "artifact: {}\nlines: {}-{} of {}\n\n{}",
+        resolved.display(),
+        start + 1,
+        end,
+        total,
+        slice
+    ))
+}
+
 pub async fn publish(args: &Value, manifest: Option<&str>) -> Result<String> {
     let manifest = parse_workspace_manifest(manifest)?;
     fs::create_dir_all(&manifest.artifacts_dir).await?;

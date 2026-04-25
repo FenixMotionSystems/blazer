@@ -121,7 +121,7 @@
   <!-- Brand -->
   <div class="sidebar-top">
     <div class="brand">
-      <div class="brand-icon">B</div>
+      <div class="brand-icon"><img src="/favicon.png" alt="B" style="width:100%;height:100%;object-fit:contain;" /></div>
       <div class="brand-name">blazer<em>{app.mode === 'coder' ? 'coder' : ''}</em></div>
       <button class="gear-btn sidebar-close" aria-label="Close Sidebar" title="Close Sidebar" onclick={() => app.sidebarOpen = false}>
         <svg viewBox="0 0 16 16" fill="currentColor">
@@ -160,16 +160,18 @@
           </svg>
         {/if}
       </button>
-      <button
-        class="mode-tab"
-        class:active={app.mode === 'agent'}
-        onclick={() => app.mode = 'agent'}
-      >
-        <svg viewBox="0 0 16 16" fill="currentColor">
-          <path d="M6 13c0 1.1-.9 2-2 2s-2-.9-2-2 .9-2 2-2 2 .9 2 2zm7-2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm-1.8-3.3c.5-.6.8-1.4.8-2.2 0-2.2-1.8-4-4-4S4 3.3 4 5.5c0 .8.3 1.6.8 2.2L2.3 11c-.2-.4-.3-.9-.3-1.5 0-2.8 2.2-5 5-5s5 2.2 5 5c0 .5-.1 1.1-.3 1.5l-2.5-3.3z"/>
-        </svg>
-        Agent
-      </button>
+      {#if APP_HOST === 'app'}
+        <button
+          class="mode-tab"
+          class:active={app.mode === 'agent'}
+          onclick={() => app.mode = 'agent'}
+        >
+          <svg viewBox="0 0 16 16" fill="currentColor">
+            <path d="M6 13c0 1.1-.9 2-2 2s-2-.9-2-2 .9-2 2-2 2 .9 2 2zm7-2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm-1.8-3.3c.5-.6.8-1.4.8-2.2 0-2.2-1.8-4-4-4S4 3.3 4 5.5c0 .8.3 1.6.8 2.2L2.3 11c-.2-.4-.3-.9-.3-1.5 0-2.8 2.2-5 5-5s5 2.2 5 5c0 .5-.1 1.1-.3 1.5l-2.5-3.3z"/>
+          </svg>
+          Agent
+        </button>
+      {/if}
     </div>
   </div>
 
@@ -210,7 +212,29 @@
             >
               <span class="sess-dot dot-dim"></span>
               <span class="sess-title">{sess.title}</span>
-              <span class="sess-time">{sess.lastAt}</span>
+              <span class="sess-time" title={sess.lastAt}>
+                {(() => {
+                  if (!sess.lastAt) return '';
+                  const d = new Date(sess.lastAt);
+                  if (isNaN(d.getTime())) return '';
+                  const now = new Date();
+                  const todayStr = now.toDateString();
+                  const yesterday = new Date(now);
+                  yesterday.setDate(now.getDate() - 1);
+                  const dStr = d.toDateString();
+                  const locale = app.locale === 'en' ? 'en-US' : 'es-ES';
+                  const timePart = d.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
+                  if (dStr === todayStr) {
+                    return timePart;
+                  } else if (dStr === yesterday.toDateString()) {
+                    return app.locale === 'en' ? 'yesterday' : 'ayer';
+                  } else {
+                    const day = String(d.getDate()).padStart(2, '0');
+                    const month = String(d.getMonth() + 1).padStart(2, '0');
+                    return `${day}/${month} ${timePart}`;
+                  }
+                })()}
+              </span>
               {#if sess.preview}
                 <span class="sess-preview">{sess.preview}</span>
               {/if}
@@ -358,12 +382,10 @@
 .sidebar-close { margin-left: auto; width: 24px; height: 24px; display: flex; justify-content: center; align-items: center; }
 .brand-icon {
   width: 26px; height: 26px;
-  background: linear-gradient(135deg, var(--accent), #c4b5fd, #818cf8);
   border-radius: 7px;
   display: flex; align-items: center; justify-content: center;
   font-size: 12px; font-weight: 800; color: #fff;
-  box-shadow: 0 3px 12px rgba(155,135,255,0.4);
-  transition: transform 0.2s ease, box-shadow 0.2s ease;
+  transition: transform 0.2s ease;
 }
 .brand-icon:hover {
   transform: scale(1.08);

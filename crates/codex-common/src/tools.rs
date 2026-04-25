@@ -57,6 +57,9 @@ pub enum ToolType {
     /// List published artifacts available in the current session workspace.
     ArtifactList,
 
+    /// Read the content of a published artifact by filename or relative path.
+    ArtifactRead,
+
     /// Promote or register a file as a user-facing artifact in the current session workspace.
     ArtifactPublish,
 
@@ -144,6 +147,7 @@ impl ToolType {
             Self::Git => "git",
             Self::WorkspaceExec => "workspace_exec",
             Self::ArtifactList => "artifact_list",
+            Self::ArtifactRead => "artifact_read",
             Self::ArtifactPublish => "artifact_publish",
             Self::WebFetch => "web_fetch",
             Self::WebSearch => "web_search",
@@ -185,6 +189,7 @@ impl ToolType {
                 Some(Self::WorkspaceExec)
             }
             "artifact_list" | "ArtifactList" | "artifacts" => Some(Self::ArtifactList),
+            "artifact_read" | "ArtifactRead" | "read_artifact" => Some(Self::ArtifactRead),
             "artifact_publish" | "ArtifactPublish" | "publish_artifact" => {
                 Some(Self::ArtifactPublish)
             }
@@ -233,6 +238,9 @@ impl ToolType {
             Self::ArtifactList => {
                 "List published artifacts for the current session workspace"
             }
+            Self::ArtifactRead => {
+                "Read the content of a published artifact by filename or relative path"
+            }
             Self::ArtifactPublish => {
                 "Promote or register a file as a downloadable artifact in the current session workspace"
             }
@@ -280,6 +288,7 @@ impl ToolType {
             Self::Git => "🔀",
             Self::WorkspaceExec => "🧪",
             Self::ArtifactList => "🗂",
+            Self::ArtifactRead => "📖",
             Self::ArtifactPublish => "📤",
             Self::WebFetch => "🌐",
             Self::WebSearch => "🔎",
@@ -325,6 +334,7 @@ impl ToolType {
                 | Self::HostCapabilities
                 | Self::ToolSearch
                 | Self::ArtifactList
+                | Self::ArtifactRead
                 | Self::MemoryIndex
                 | Self::MemoryRead
         )
@@ -372,6 +382,7 @@ impl ToolType {
             Self::Git,
             Self::WorkspaceExec,
             Self::ArtifactList,
+            Self::ArtifactRead,
             Self::ArtifactPublish,
             Self::WebFetch,
             Self::WebSearch,
@@ -935,6 +946,24 @@ impl ToolType {
                 },
                 "required": []
             }),
+            Self::ArtifactRead => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Filename or relative path of the artifact to read (as returned by artifact_list)."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "Line number to start reading from (1-indexed). Optional, for large files."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of lines to read. Optional, defaults to entire file."
+                    }
+                },
+                "required": ["path"]
+            }),
             Self::ArtifactPublish => serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1169,6 +1198,7 @@ impl ToolType {
             Self::Git => "subcommand: str, args?: [str]",
             Self::WorkspaceExec => "command: str, profile?: str, cwd?: str, timeout_ms?: int",
             Self::ArtifactList => "path_prefix?: str, kind?: str, limit?: int",
+            Self::ArtifactRead => "path: str, offset?: int, limit?: int",
             Self::ArtifactPublish => "source_path: str, label?: str, move_source?: bool",
             Self::WebFetch => {
                 "url: str, format?: str, timeout_ms?: int, max_chars?: int, prompt?: str"
@@ -1626,6 +1656,7 @@ impl AppToolConfig {
                 ToolType::Git,
                 ToolType::WorkspaceExec,
                 ToolType::ArtifactList,
+                ToolType::ArtifactRead,
                 ToolType::ArtifactPublish,
                 ToolType::WebFetch,
                 ToolType::WebSearch,
@@ -1650,6 +1681,7 @@ impl AppToolConfig {
                 ToolType::Lsp,
                 ToolType::TodoRead,
                 ToolType::ArtifactList,
+                ToolType::ArtifactRead,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
                 ToolType::MemoryIndex,
@@ -1680,6 +1712,7 @@ impl AppToolConfig {
                 ToolType::Git,
                 ToolType::WorkspaceExec,
                 ToolType::ArtifactList,
+                ToolType::ArtifactRead,
                 ToolType::ArtifactPublish,
                 ToolType::WebFetch,
                 ToolType::WebSearch,
@@ -1703,6 +1736,7 @@ impl AppToolConfig {
                 ToolType::EditFile, // Editor auto-applies edits
                 ToolType::TodoRead,
                 ToolType::ArtifactList,
+                ToolType::ArtifactRead,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
             ],
@@ -1729,6 +1763,7 @@ impl AppToolConfig {
                 ToolType::WebSearch,
                 ToolType::WorkspaceExec,
                 ToolType::ArtifactList,
+                ToolType::ArtifactRead,
                 ToolType::ArtifactPublish,
                 ToolType::ImageAnalysis,
                 ToolType::HostCapabilities,
@@ -1752,6 +1787,7 @@ impl AppToolConfig {
                 ToolType::Lsp,
                 ToolType::TodoRead,
                 ToolType::ArtifactList,
+                ToolType::ArtifactRead,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
                 ToolType::MemoryIndex,
@@ -1787,6 +1823,7 @@ impl AppToolConfig {
                 ToolType::Git,
                 ToolType::WorkspaceExec,
                 ToolType::ArtifactList,
+                ToolType::ArtifactRead,
                 ToolType::ArtifactPublish,
                 ToolType::WebFetch,
                 ToolType::WebSearch,
@@ -1812,6 +1849,7 @@ impl AppToolConfig {
                 ToolType::Lsp,
                 ToolType::TodoRead,
                 ToolType::ArtifactList,
+                ToolType::ArtifactRead,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
                 ToolType::MemoryIndex,

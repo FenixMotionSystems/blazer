@@ -77,12 +77,11 @@
 
   function getAttachmentUrl(att: Attachment) {
     if (isServerConnectionMode(conn.config)) {
-      // If relativePath is missing, it's likely a server artifact.
-      // If it exists, it's a user upload (file).
-      if (att.relativePath) {
-        return `/api/files/download/${app.activeChatId}/${att.id}`;
-      } else {
+      const isArtifact = !att.relativePath || att.relativePath.includes('/artifacts/');
+      if (isArtifact) {
         return `/api/artifacts/download/${app.activeChatId}/${att.id}`;
+      } else {
+        return `/api/files/download/${app.activeChatId}/${att.id}`;
       }
     }
     // Local mode or fallback
@@ -103,6 +102,23 @@
       }
     }
   }
+
+  // File history for header
+  const allAttachments = $derived.by(() => {
+    const list: Attachment[] = [];
+    const seenIds = new Set<string>();
+    for (const msg of app.messages) {
+      if (!msg.attachments) continue;
+      for (const att of msg.attachments) {
+        if (!att.id || seenIds.has(att.id)) continue;
+        seenIds.add(att.id);
+        list.push(att);
+      }
+    }
+    return list;
+  });
+
+  let showFilesHistory = $state(false);
 
   // Render markdown-ish text and code blocks
   function renderContent(rawText: string): string {
@@ -281,6 +297,37 @@
     </div>
     <ModelSelector tone="chat" />
     <div class="topbar-actions">
+      {#if allAttachments.length > 0}
+        <div class="history-wrap">
+          <button 
+            class="icon-btn history-trigger" 
+            class:active={showFilesHistory}
+            title="Session Files"
+            onclick={() => showFilesHistory = !showFilesHistory}
+          >
+            <svg viewBox="0 0 16 16" fill="currentColor">
+              <path d="M4.5 3a2.5 2.5 0 0 1 5 0v9a1.5 1.5 0 0 1-3 0V5a.5.5 0 0 1 1 0v7a.5.5 0 0 0 1 0V3a1.5 1.5 0 1 0-3 0v9a2.5 2.5 0 0 0 5 0V5a.5.5 0 0 1 1 0v7a3.5 3.5 0 1 1-7 0V3z"/>
+            </svg>
+            <span class="hist-badge">{allAttachments.length}</span>
+          </button>
+          
+          {#if showFilesHistory}
+            <!-- svelte-ignore a11y_click_events_have_key_events -->
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div class="history-dropdown" onclick={() => showFilesHistory = false}>
+              <div class="hist-header">Session Files</div>
+              <div class="hist-list">
+                {#each allAttachments as att}
+                  <button class="hist-item" onclick={() => clickAtt(att)}>
+                    <span class="hist-icon">{CHIP_ICON[att.type] ?? '📎'}</span>
+                    <span class="hist-name">{att.name}</span>
+                  </button>
+                {/each}
+              </div>
+            </div>
+          {/if}
+        </div>
+      {/if}
       <button class="icon-btn incognito-btn" class:active={app.incognito} aria-label={copy.incognito} title={copy.incognito} onclick={() => app.incognito = !app.incognito}>
         <svg viewBox="0 0 16 16" fill="currentColor">
           <path d="M7.5 1A5.5 5.5 0 0 0 2 6.5C2 9.5 4.5 12 7.5 12s5.5-2.5 5.5-5.5A5.5 5.5 0 0 0 7.5 1zm3.7.8a4.5 4.5 0 1 1-7.4 0 4.5 4.5 0 0 1 7.4 0zM8 8.5a.5.5 0 0 1-1 0V4a.5.5 0 0 1 1 0v4.5zM7.5 10a.5.5 0 1 1 0-1 .5.5 0 0 1 0 1z"/>
@@ -343,7 +390,7 @@
         <div class="msg-body">
           <div class="msg-meta">{msg.role === 'user' ? 'You' : 'Blazer'} · {msg.timestamp}</div>
 
-          {#if msg.attachments?.length}
+          {#if msg.role === 'user' && msg.attachments?.length}
             <div class="att-row">
               {#each msg.attachments as att}
                 <button
@@ -382,6 +429,26 @@
                   {@html renderContent(msg.thinkingContent)}
                 </div>
               {/if}
+            </div>
+          {/if}
+
+          {#if msg.role === 'assistant' && msg.attachments?.length}
+            <div class="att-row side-artifacts">
+              {#each msg.attachments as att}
+                <button
+                  class="artifact-card {CHIP_COLOR[att.type] ?? 'card-accent'}"
+                  onclick={() => clickAtt(att)}
+                >
+                  <div class="art-icon">{CHIP_ICON[att.type] ?? '📦'}</div>
+                  <div class="art-body">
+                    <div class="art-name">{att.name}</div>
+                    <div class="art-meta">{att.type.toUpperCase()} • Click to view</div>
+                  </div>
+                  <div class="art-dl">
+                    <svg viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 11.854a.5.5 0 0 0 .708 0l3-3a.5.5 0 0 0-.708-.708L8.5 10.293V1.5a.5.5 0 0 0-1 0v8.793L5.354 8.146a.5.5 0 1 0-.708.708l3 3z"/></svg>
+                  </div>
+                </button>
+              {/each}
             </div>
           {/if}
 
@@ -614,12 +681,13 @@
 .msg-wrap.user .att-row { justify-content: flex-end; }
 
 .att-chip {
-  display: inline-flex; align-items: center; gap: 5px;
-  padding: 3px 10px; border-radius: 20px;
-  font-size: 11.5px; font-weight: 500; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 12px; border-radius: 20px;
+  font-size: 12.5px; font-weight: 500; cursor: pointer;
   background: transparent; font-family: inherit;
-  transition: filter 0.15s, transform 0.15s;
-  border: 1px solid transparent;
+  transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+  border: 1.5px solid transparent;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.15);
 }
 .att-chip:hover { filter: brightness(1.15); transform: translateY(-2px); }
 .chip-green  { background: rgba(74,222,128,0.08);  border-color: rgba(74,222,128,0.25);  color: var(--green);  }
@@ -642,6 +710,181 @@
   transition: opacity 0.2s;
 }
 .att-chip:hover .dl-icon { opacity: 1; }
+
+/* Artifact Cards (Model Outputs) */
+.side-artifacts {
+  margin-top: 10px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.artifact-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  cursor: pointer;
+  transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+  text-align: left;
+  font-family: inherit;
+  position: relative;
+  overflow: hidden;
+}
+
+.artifact-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle at top right, rgba(155,135,255,0.08), transparent 70%);
+  opacity: 0;
+  transition: opacity 0.3s;
+}
+
+.artifact-card:hover {
+  border-color: rgba(155,135,255,0.4);
+  transform: translateY(-3px) scale(1.01);
+  box-shadow: 0 8px 24px rgba(0,0,0,0.25), 0 0 20px rgba(155,135,255,0.1);
+  background: var(--surface-3);
+}
+
+.artifact-card:hover::before {
+  opacity: 1;
+}
+
+.art-icon {
+  width: 40px;
+  height: 40px;
+  background: rgba(155,135,255,0.12);
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 20px;
+  flex-shrink: 0;
+  border: 1px solid rgba(155,135,255,0.2);
+  transition: transform 0.3s;
+}
+
+.artifact-card:hover .art-icon {
+  transform: scale(1.1) rotate(5deg);
+  background: rgba(155,135,255,0.2);
+}
+
+.art-body { flex: 1; min-width: 0; }
+
+.art-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-bottom: 2px;
+}
+
+.art-meta {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-3);
+  font-weight: 700;
+}
+
+.art-dl {
+  width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+  opacity: 0.4;
+  transition: all 0.2s;
+}
+.art-dl svg { width: 14px; height: 14px; }
+.artifact-card:hover .art-dl { opacity: 1; color: var(--accent); transform: scale(1.1); }
+
+/* History Header */
+.history-wrap { position: relative; }
+.history-trigger { position: relative; }
+.hist-badge {
+  position: absolute;
+  top: -4px; right: -4px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 9px;
+  font-weight: 800;
+  padding: 1px 4px;
+  border-radius: 6px;
+  box-shadow: 0 0 10px rgba(155,135,255,0.5);
+  border: 1px solid var(--surface);
+}
+
+.history-dropdown {
+  position: absolute;
+  top: recalc(100% + 8px); right: 0;
+  width: 280px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  box-shadow: 0 12px 40px rgba(0,0,0,0.5);
+  z-index: 1000;
+  display: flex; flex-direction: column;
+  animation: slide-up 0.2s ease-out;
+}
+
+.hist-header {
+  padding: 10px 12px;
+  font-size: 11px;
+  text-transform: uppercase;
+  font-weight: 800;
+  color: var(--text-3);
+  border-bottom: 1px solid var(--border);
+  letter-spacing: 0.08em;
+}
+
+.hist-list {
+  max-height: 300px;
+  overflow-y: auto;
+  padding: 6px;
+}
+
+.hist-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: all 0.15s;
+  text-align: left;
+  font-family: inherit;
+}
+
+.hist-item:hover {
+  background: var(--surface-2);
+}
+
+.hist-icon { font-size: 16px; opacity: 0.8; }
+.hist-name {
+  font-size: 12.5px;
+  color: var(--text-2);
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@keyframes slide-up {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
 
 /* Tool calls */
 .tool-row {

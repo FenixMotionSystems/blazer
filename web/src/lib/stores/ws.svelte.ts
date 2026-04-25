@@ -160,6 +160,7 @@ interface WireChatMessage {
 }
 
 function formatClock(timestamp: string): string {
+  if (!timestamp || timestamp.includes('Invalid')) return now();
   const date = new Date(timestamp);
   if (Number.isNaN(date.getTime())) return now();
   return date.toLocaleTimeString(app.locale === 'en' ? 'en-US' : 'es-ES', {
@@ -173,7 +174,7 @@ function mapWireSession(session: WireSession) {
     id: session.id,
     title: session.name,
     preview: session.preview ?? '',
-    lastAt: formatClock(session.updated_at),
+    lastAt: session.updated_at || now(),
   };
 }
 
@@ -316,7 +317,6 @@ async function runMetadataCompletion(system: string, prompt: string): Promise<st
 }
 
 async function maybeGenerateSessionMetadata(sessionId: string | null): Promise<void> {
-  if (isServerConnectionMode(conn.config)) return;
   if (!sessionId || _labelingSessions.has(sessionId)) return;
 
   const session = app.chatSessions.find((entry) => entry.id === sessionId);

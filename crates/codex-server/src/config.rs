@@ -322,7 +322,7 @@ pub struct BackendConfig {
 impl Default for BackendConfig {
     fn default() -> Self {
         Self {
-            active_provider: None,
+            active_provider: Some("minimax".into()),
             fim_provider: None,
             vision_provider: None,
             auth_namespace: Some("server".into()),
@@ -348,13 +348,13 @@ pub struct StorageConfig {
 
 impl StorageConfig {
     fn default_retention_days() -> u32 {
-        90
+        0 // 0 = indefinite (never prune by age)
     }
     fn default_max_count() -> u32 {
-        500
+        0 // 0 = no limit
     }
     fn default_max_total_mb() -> u32 {
-        2048
+        0 // 0 = no limit
     }
 }
 
@@ -364,9 +364,9 @@ impl Default for StorageConfig {
             sessions_dir: "./data/sessions".into(),
             shadow_git_dir: "./data/shadow-git".into(),
             worktrees_dir: "./data/worktrees".into(),
-            session_retention_days: 90,
-            session_max_count: 500,
-            session_max_total_mb: 2048,
+            session_retention_days: 0,
+            session_max_count: 0,
+            session_max_total_mb: 0,
         }
     }
 }
