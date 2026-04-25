@@ -1484,6 +1484,7 @@ pub struct AgentBuilder {
     agent_definition: Option<AgentDefinition>,
     host_rx: Option<mpsc::UnboundedReceiver<HostMessage>>,
     injection_rx: Option<mpsc::UnboundedReceiver<String>>,
+    cancel_token: Option<CancellationToken>,
 }
 
 impl AgentBuilder {
@@ -1506,6 +1507,7 @@ impl AgentBuilder {
             agent_definition: None,
             host_rx: None,
             injection_rx: None,
+            cancel_token: None,
         }
     }
 
@@ -1516,6 +1518,11 @@ impl AgentBuilder {
 
     pub fn injection_receiver(mut self, rx: mpsc::UnboundedReceiver<String>) -> Self {
         self.injection_rx = Some(rx);
+        self
+    }
+
+    pub fn cancel_token(mut self, token: CancellationToken) -> Self {
+        self.cancel_token = Some(token);
         self
     }
 
@@ -1639,6 +1646,7 @@ impl AgentBuilder {
             agent_definition,
             host_rx,
             injection_rx,
+            cancel_token,
         } = self;
         let main_provider =
             main_provider.ok_or_else(|| anyhow::anyhow!("main_provider is required"))?;
@@ -1734,7 +1742,7 @@ impl AgentBuilder {
             current_tokens,
             hooks,
             pending_system_reminders: Vec::new(),
-            cancel: CancellationToken::new(),
+            cancel: cancel_token.unwrap_or_else(CancellationToken::new),
             injection_rx,
         })
     }

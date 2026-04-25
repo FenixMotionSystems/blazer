@@ -79,6 +79,9 @@ pub struct AppState {
     pub coder_manager: Arc<coder::CoderManager>,
     pub injection_channels:
         Arc<RwLock<std::collections::HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>>>,
+    /// Active cancellation tokens keyed by session_id. Cancelled on StopGeneration.
+    pub cancel_tokens:
+        Arc<RwLock<std::collections::HashMap<String, CancellationToken>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -662,6 +665,7 @@ async fn main() -> Result<()> {
         ))),
         coder_manager: Arc::new(coder::CoderManager::new()),
         injection_channels: Arc::new(RwLock::new(std::collections::HashMap::new())),
+        cancel_tokens: Arc::new(RwLock::new(std::collections::HashMap::new())),
     };
 
     // Background: migrate flat sessions + prune on startup.
@@ -2185,6 +2189,20 @@ async fn handle_client_message(
             )?));
         }
 
+        ClientMessage::StopGeneration => {
+            // Cancel all active sessions on this connection (web has one active at a time).
+            let tokens: Vec<CancellationToken> = state
+                .cancel_tokens
+                .read()
+                .await
+                .values()
+                .cloned()
+                .collect();
+            for token in tokens {
+                token.cancel();
+            }
+        }
+
         ClientMessage::ListSessions { surface } => {
             let sessions =
                 load_protocol_sessions(&sessions_dir_for_surface(&state.config, surface))?;
@@ -2626,7 +2644,13 @@ async fn handle_client_message(
                 builder = builder.with_hook(Arc::new(McpDetectionHook::new(mgr)));
             }
 
-            let agent = builder.build(agent_tx)?;
+            let agent_cancel = CancellationToken::new();
+            state
+                .cancel_tokens
+                .write()
+                .await
+                .insert(session_id.clone(), agent_cancel.clone());
+            let agent = builder.cancel_token(agent_cancel).build(agent_tx)?;
             let mut full_content = content;
             if !effective_attachment_ids.is_empty() {
                 if let Some(note) =
@@ -2644,12 +2668,17 @@ async fn handle_client_message(
                 }
             }
 
-            tokio::spawn(async move {
-                let mut agent = agent;
-                if let Err(e) = agent.run_autonomous_loop(full_content).await {
-                    warn!("Agent execution failed: {}", e);
-                }
-            });
+            {
+                let cancel_tokens = Arc::clone(&state.cancel_tokens);
+                let sid = session_id.clone();
+                tokio::spawn(async move {
+                    let mut agent = agent;
+                    if let Err(e) = agent.run_autonomous_loop(full_content).await {
+                        warn!("Agent execution failed: {}", e);
+                    }
+                    cancel_tokens.write().await.remove(&sid);
+                });
+            }
 
             let state_c = Arc::clone(state);
             let session_id_c = session_id.clone();
