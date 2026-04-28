@@ -391,6 +391,11 @@ pub struct AgentConfig {
     /// Appended after the generated prompt profile if not set empty.
     #[serde(default)]
     pub system_prompt: Option<String>,
+
+    /// System prompt for the FIM endpoint. If empty, falls back to the
+    /// server-level PromptWorkload::Fim profile. ScalePad is the primary consumer.
+    #[serde(default)]
+    pub fim_system_prompt: Option<String>,
 }
 
 impl Default for AgentConfig {
@@ -403,6 +408,7 @@ impl Default for AgentConfig {
             default_surface: ClientSurface::Web,
             default_workload: PromptWorkload::Chat,
             system_prompt: None,
+            fim_system_prompt: None,
         }
     }
 }
@@ -572,6 +578,12 @@ impl Config {
             .map(|value| expand_env_placeholders(&value))
             .filter(|value| !value.trim().is_empty());
         self.agent.assistant_name = expand_env_placeholders(&self.agent.assistant_name);
+        self.agent.fim_system_prompt = self
+            .agent
+            .fim_system_prompt
+            .take()
+            .map(|value| expand_env_placeholders(&value))
+            .filter(|value| !value.trim().is_empty());
     }
 }
 

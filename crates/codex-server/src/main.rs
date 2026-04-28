@@ -928,6 +928,7 @@ async fn available_server_tools(state: &AppState) -> Vec<ToolType> {
         ToolType::Git,
         ToolType::WorkspaceExec,
         ToolType::ArtifactList,
+        ToolType::ArtifactRead,
         ToolType::ArtifactPublish,
         ToolType::WebFetch,
         ToolType::WebSearch,
@@ -1813,16 +1814,26 @@ async fn fim_handler(
 
     let provider = create_provider(cfg.to_provider_config());
     let suffix = request.suffix.unwrap_or_default();
-    let prompt = prompt_for(
-        &state.config,
-        request
-            .surface
-            .unwrap_or(state.config.agent.default_surface),
-        PromptWorkload::Fim,
-        PromptExecutionMode::Server,
-        None,
-        true,
-    );
+    let prompt = if let Some(fim_sp) = state
+        .config
+        .agent
+        .fim_system_prompt
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        fim_sp.to_string()
+    } else {
+        prompt_for(
+            &state.config,
+            request
+                .surface
+                .unwrap_or(state.config.agent.default_surface),
+            PromptWorkload::Fim,
+            PromptExecutionMode::Server,
+            None,
+            true,
+        )
+    };
     let input = ChatInput {
         system: prompt,
         messages: vec![LlmChatMessage::text(
@@ -2618,7 +2629,15 @@ async fn handle_client_message(
                 .session_id(session_id.clone())
                 .with_ask_user_tool_enabled(true)
                 .injection_receiver(injection_rx);
-            if backend_routes.vision.config.vision_supported {
+            // Enable ImageAnalysis only when the vision route explicitly supports vision
+            // AND the main agent model does NOT have native vision (or a dedicated vision
+            // provider is configured). If the agent already handles images natively there
+            // is no need for the separate tool endpoint.
+            let dedicated_vision = backend_routes.configured_vision_provider_id.is_some();
+            let agent_has_native_vision = backend_routes.agent.config.vision_supported;
+            if backend_routes.vision.config.vision_supported
+                && (dedicated_vision || !agent_has_native_vision)
+            {
                 builder = builder.image_analysis_runtime(
                     codex_core::tools::image::ImageAnalysisRuntime {
                         provider: Arc::clone(&backend_routes.vision.client),

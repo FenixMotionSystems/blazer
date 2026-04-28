@@ -75,6 +75,9 @@ pub struct Agent {
 
     // Mid-session message injection
     injection_rx: Option<mpsc::UnboundedReceiver<String>>,
+
+    // Tracks paths read this session so EditFile can auto-read before editing
+    files_read_this_session: std::collections::HashSet<String>,
 }
 
 #[async_trait]
@@ -944,11 +947,53 @@ impl Agent {
                         Err(error) => format!("Error: {}", error),
                     }
                 } else {
-                    match self
+                    // ReadFile-before-EditFile/WriteFile: auto-read if not yet read this session
+                    if matches!(tool_type, ToolType::EditFile | ToolType::WriteFile) {
+                        if let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) {
+                            if !self.files_read_this_session.contains(path) {
+                                let read_args = serde_json::json!({ "path": path });
+                                if let Ok(read_result) = self
+                                    .tool_executor
+                                    .execute(ToolType::ReadFile, read_args)
+                                    .await
+                                {
+                                    self.files_read_this_session.insert(path.to_string());
+                                    tracing::debug!(
+                                        "auto-read '{}' before {} (not read this session)",
+                                        path,
+                                        call.name
+                                    );
+                                    // Emit a silent tool event so the host can show the auto-read
+                                    let silent_id = format!("auto-read-{}", &tool_id[..8]);
+                                    let _ = self
+                                        .event_tx
+                                        .send(AgentMessage::ToolCompleted {
+                                            tool_id: silent_id,
+                                            result: ToolResult {
+                                                success: true,
+                                                output: read_result.output,
+                                                error: None,
+                                            },
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+
+                    let result = self
                         .tool_executor
                         .execute(tool_type.clone(), call.arguments.clone())
-                        .await
-                    {
+                        .await;
+
+                    // Track ReadFile and ArtifactRead paths for read-before-edit enforcement
+                    if matches!(tool_type, ToolType::ReadFile | ToolType::ArtifactRead) {
+                        if let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) {
+                            self.files_read_this_session.insert(path.to_string());
+                        }
+                    }
+
+                    match result {
                         Ok(r) => r.output,
                         Err(e) => format!("Error: {}", e),
                     }
@@ -1735,11 +1780,37 @@ impl AgentBuilder {
             .as_ref()
             .map(|definition| definition.permission_mode.clone())
             .unwrap_or_else(|| config.permission_mode.clone());
+        let mode_block = match &permission_mode {
+            PermissionMode::Default => concat!(
+                "## Permission mode: default\n",
+                "Read-only tools (read_file, list_dir, grep, glob, tool_search, host_capabilities, artifact_list, artifact_read, memory_index, memory_read) execute automatically.\n",
+                "Write/edit/bash/git tools require explicit user approval for each call.\n",
+                "Work methodically: plan before acting, ask if uncertain, prefer small reversible changes."
+            ),
+            PermissionMode::AcceptEdits => concat!(
+                "## Permission mode: accept-edits\n",
+                "All file reads and edits (read_file, write_file, edit_file, move_file, copy_file) execute automatically without asking.\n",
+                "Bash and git still require user approval.\n",
+                "You may apply changes directly; the user has opted into automatic edits."
+            ),
+            PermissionMode::BypassPermissions => concat!(
+                "## Permission mode: autonomous (bypass-permissions)\n",
+                "ALL tools execute automatically without user approval — you have full agent autonomy.\n",
+                "Work decisively and efficiently. Read, edit, run, and verify without pausing for confirmation.\n",
+                "Still respect security rules (blocked paths, forbidden commands). Always verify before publishing."
+            ),
+            PermissionMode::Plan => concat!(
+                "## Permission mode: plan (read-only)\n",
+                "ONLY read-only inspection tools are available: read_file, list_dir, grep, glob, tool_search, host_capabilities, artifact_list, artifact_read, memory_index, memory_read, ask_user.\n",
+                "Do NOT attempt write_file, edit_file, bash, git, workspace_exec, or any destructive tool — they will be blocked.\n",
+                "Your job is to inspect, analyze, and produce a concrete plan or report. No direct file changes."
+            ),
+        };
         let system_prompt = match &agent_definition {
             Some(definition) if !definition.system_prompt.trim().is_empty() => {
-                format!("{}\n\n{}", definition.system_prompt.trim(), system_prompt)
+                format!("{}\n\n{}\n\n{}", definition.system_prompt.trim(), mode_block, system_prompt)
             }
-            _ => system_prompt,
+            _ => format!("{}\n\n{}", mode_block, system_prompt),
         };
         let prompt_tools = prompt_tools_from_host_manifest(host_capabilities_manifest.as_deref());
 
@@ -1774,6 +1845,7 @@ impl AgentBuilder {
             pending_system_reminders: Vec::new(),
             cancel: cancel_token.unwrap_or_else(CancellationToken::new),
             injection_rx,
+            files_read_this_session: std::collections::HashSet::new(),
         })
     }
 }
