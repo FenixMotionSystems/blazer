@@ -50,7 +50,8 @@ pub fn session_entries_to_context_pairs(entries: &[SessionEntry]) -> Vec<(String
             SessionEntry::Attachment { .. }
             | SessionEntry::Artifact { .. }
             | SessionEntry::SessionStart { .. }
-            | SessionEntry::SessionMeta { .. } => vec![],
+            | SessionEntry::SessionMeta { .. }
+            | SessionEntry::CompactionLink { .. } => vec![],
         })
         .collect()
 }
@@ -152,6 +153,11 @@ mod tests {
             SessionEntry::Assistant {
                 content: "hola, ¿qué necesitas?".into(),
                 ts: "2026-01-01T00:00:02Z".into(),
+                thinking: None,
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
             },
             SessionEntry::Compaction {
                 summary: "Resumen denso".into(),

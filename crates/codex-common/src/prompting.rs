@@ -24,7 +24,7 @@ pub enum ClientSurface {
     Web,
     Tauri,
     Tui,
-    HyprLink,
+    ScalePad,
     BlazerRemote,
     #[default]
     Unknown,
@@ -36,7 +36,7 @@ impl ClientSurface {
             Self::Web => "web",
             Self::Tauri => "tauri",
             Self::Tui => "tui",
-            Self::HyprLink => "hypr_link",
+            Self::ScalePad => "scalepad",
             Self::BlazerRemote => "blazer_remote",
             Self::Unknown => "unknown",
         }
@@ -174,7 +174,7 @@ fn surface_prompt(surface: ClientSurface) -> &'static str {
         ClientSurface::Web => WEB_SURFACE_PROMPT,
         ClientSurface::Tauri => TAURI_SURFACE_PROMPT,
         ClientSurface::Tui => TUI_SURFACE_PROMPT,
-        ClientSurface::HyprLink => HYPR_LINK_SURFACE_PROMPT,
+        ClientSurface::ScalePad => HYPR_LINK_SURFACE_PROMPT,
         ClientSurface::BlazerRemote => BLAZER_REMOTE_SURFACE_PROMPT,
         ClientSurface::Unknown => "",
     }
@@ -224,7 +224,7 @@ mod tests {
     fn fim_prompt_stays_strict() {
         let prompt = PromptProfile {
             assistant_name: "Blazer".into(),
-            surface: ClientSurface::HyprLink,
+            surface: ClientSurface::ScalePad,
             workload: PromptWorkload::Fim,
             execution_mode: PromptExecutionMode::Server,
             additional_instructions: None,

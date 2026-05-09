@@ -248,6 +248,7 @@ mod tests {
             content: content.into(),
             thinking: None,
             tools: Vec::new(),
+            attachments: Vec::new(),
             timestamp,
         }
     }
@@ -325,6 +326,7 @@ mod tests {
                 content: "<workspace_changes>\n- Modified: crates/codex-client/src/tui/mod.rs, README.md\n- Added: docs/notes.md\nAdjust your reasoning to the updated workspace before acting again.\n</workspace_changes>".into(),
                 thinking: None,
                 tools: Vec::new(),
+                attachments: Vec::new(),
                 timestamp: session.updated_at,
             },
         ];
