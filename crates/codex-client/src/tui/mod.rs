@@ -5405,7 +5405,13 @@ impl App {
     }
 
     /// Process a single AgentMessage and update TUI state accordingly.
-    fn handle_agent_message(&mut self, msg: AgentMessage) {
+    fn handle_session_agent_message(&mut self, session_id: &str, msg: AgentMessage) {
+        // Route to the correct session; if it doesn't exist, silently drop
+        if !self.sessions.contains_key(session_id) {
+            return;
+        }
+        let is_active = self.active_session_id.as_deref() == Some(session_id);
+
         match msg {
             AgentMessage::ThinkingChunk(content) => {
                 let should_roll = self.should_roll_stream_after_tool_phase();
@@ -5527,7 +5533,9 @@ impl App {
                         self.auto_execute_or_approve_tool(tool_id2, tool_name2, args2);
                     }
                 }
-                self.status = AppStatus::WaitingApproval;
+                if is_active {
+                    self.status = AppStatus::WaitingApproval;
+                }
                 self.approval_selected = 0;
                 self.deny_input = None;
                 self.deny_input_cursor = 0;
@@ -5606,24 +5614,32 @@ impl App {
                 self.clear_input_selection();
                 self.command_menu_selected = None;
                 self.mention_popup_selected = None;
-                self.status = AppStatus::WaitingUserInput;
+                if is_active {
+                    self.status = AppStatus::WaitingUserInput;
+                }
             }
             AgentMessage::ResponseComplete { tokens_used, .. } => {
                 self.last_response_tokens_used = tokens_used;
                 if let Some(s) = self.active_session_mut() {
                     s.agent_host_tx = None;
                     s.pending_user_question = None;
+                    s.is_agent_running = false;
                 }
                 self.finalize_streaming_message();
-                self.status = AppStatus::Ready;
+                if is_active {
+                    self.status = AppStatus::Ready;
+                }
             }
             AgentMessage::Error { message } => {
                 if let Some(s) = self.active_session_mut() {
                     s.agent_host_tx = None;
                     s.pending_user_question = None;
+                    s.is_agent_running = false;
                 }
                 self.finalize_streaming_message();
-                self.status = AppStatus::Error(message);
+                if is_active {
+                    self.status = AppStatus::Error(message);
+                }
             }
             AgentMessage::SessionMetadataUpdated {
                 session_id,
@@ -7002,17 +7018,14 @@ pub async fn run_app<B: Backend>(
             }
         }
 
-        // Drain session events (keeps TUI responsive during streaming)
+        // Drain unified session events channel (all running agents)
         {
-            let msgs: Vec<AgentMessage> = {
-                let mut collected = Vec::new();
-                while let Ok((_session_id, msg)) = app.session_events_rx.try_recv() {
-                    collected.push(msg);
-                }
-                collected
-            };
-            for msg in msgs {
-                app.handle_agent_message(msg);
+            let mut tagged: Vec<(String, AgentMessage)> = Vec::new();
+            while let Ok(pair) = app.session_events_rx.try_recv() {
+                tagged.push(pair);
+            }
+            for (session_id, msg) in tagged {
+                app.handle_session_agent_message(&session_id, msg);
             }
         }
 
