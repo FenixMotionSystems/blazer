@@ -5280,7 +5280,7 @@ impl App {
         }
 
         // Create event channel shared by real agent or mock forwarder
-        let (tx, rx) = tokio::sync::mpsc::channel::<AgentMessage>(256);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentMessage>(256);
         match connection_mode.as_str() {
             "server" => {
                 let input = user_input.clone();
@@ -5368,13 +5368,25 @@ impl App {
                 };
                 match builder.build(tx) {
                     Ok(mut agent) => {
+                        // Store host_tx in the session state
                         if let Some(s) = self.active_session_mut() {
                             s.agent_host_tx = Some(host_tx);
+                            s.is_agent_running = true;
                         }
                         let input = user_input.clone();
                         let images = pending_images.clone();
                         tokio::spawn(async move {
                             let _ = agent.run_with_images(input, images).await;
+                        });
+                        // Spawn forwarder: agent_rx -> session_events_tx tagged with session_id
+                        let events_tx = self.session_events_tx.clone();
+                        let sid = self.active_session_id.clone().unwrap_or_default();
+                        tokio::spawn(async move {
+                            while let Some(msg) = rx.recv().await {
+                                if events_tx.send((sid.clone(), msg)).is_err() {
+                                    break;
+                                }
+                            }
                         });
                     }
                     Err(e) => {
