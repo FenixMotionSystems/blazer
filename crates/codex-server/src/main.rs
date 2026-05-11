@@ -664,6 +664,8 @@ async fn main() -> Result<()> {
         },
     });
 
+    codex_core::tools::bash::cleanup_old_tmp_files();
+
     let backend = Arc::new(BackendManager::new(&config)?);
     if let Ok(active) = backend.active_provider_handle().await {
         info!(
@@ -2387,8 +2389,10 @@ async fn handle_client_message(
 
         ClientMessage::AnswerUserQuestion { session_id, id: _id, answer } => {
             if let Some(handle) = state.session_manager.get(&session_id).await {
-                if let Err(e) = handle.injection_tx.send(answer) {
-                    warn!("Failed to send agent answer: {}", e);
+                if let Some(ref tx) = handle.host_tx {
+                    if let Err(e) = tx.send(codex_core::protocol::HostMessage::UserInputResponse(answer)) {
+                        warn!("Failed to send user answer to agent: {}", e);
+                    }
                 }
             }
         }
@@ -2711,6 +2715,7 @@ async fn handle_client_message(
                 .session_id(session_id.clone())
                 .with_ask_user_tool_enabled(true)
                 .injection_receiver(injection_rx)
+                .injection_sender(injection_tx.clone())
                 .host_message_receiver(host_rx);
             // Wire model/provider metadata for JSONL persistence
             if let Some(ref mn) = active_backend.config.model_name {
@@ -2850,6 +2855,16 @@ async fn handle_client_message(
                                 id: tool_id,
                                 output: result.output,
                                 session_id: sid,
+                                success: result.success,
+                                error: result.error,
+                            })
+                        }
+                        AgentMessage::ToolProgress { tool_id, percent, message } => {
+                            Some(ServerMessage::ToolProgress {
+                                id: tool_id,
+                                percent,
+                                message,
+                                session_id: sid,
                             })
                         }
                         AgentMessage::AskUserQuestion {
@@ -2910,6 +2925,10 @@ async fn handle_client_message(
                 }
                 state_c.session_manager.remove(&session_id_c).await;
             });
+        }
+
+        ClientMessage::Command { cmd, args } => {
+            warn!("ClientMessage::Command not yet implemented: cmd={cmd} args={args:?}");
         }
 
         _ => {
