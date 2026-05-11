@@ -296,7 +296,6 @@ impl ToolType {
             Self::ReadTaskOutput => "Read output of a background task by task_id",
             Self::WaitTask => "Wait for a background task to complete, returns when done",
             Self::KillTask => "Kill a background task by task_id",
-            Self::Search => "Search file contents (legacy alias for grep)",
         }
     }
 
@@ -1081,7 +1080,7 @@ impl ToolType {
                 },
                 "required": ["source_path"]
             }),
-            Self::ToolSearch | Self::Search | Self::ReadTaskOutput | Self::WaitTask | Self::KillTask => serde_json::json!({
+            Self::ReadTaskOutput | Self::WaitTask | Self::KillTask => serde_json::json!({
                 "type": "object",
                 "properties": {
                     "task_id": {
@@ -1358,7 +1357,6 @@ impl ToolType {
             Self::ReadTaskOutput => "task_id: str, offset?: int",
             Self::WaitTask => "task_id: str",
             Self::KillTask => "task_id: str",
-            Self::Search => "pattern: str, path?: str",
         }
     }
 
@@ -1408,7 +1406,6 @@ impl ToolType {
             Self::ReadTaskOutput => "task_id: str, offset?: int",
             Self::WaitTask => "task_id: str",
             Self::KillTask => "task_id: str",
-            Self::Search => "pattern: str, path?: str",
         };
         format!("{}({}) — {}", self.name(), params, self.description())
     }
