@@ -19,6 +19,9 @@ use crate::tui::tools_ui::render_tool_modal;
 use crate::tui::App;
 use ratatui::{
     layout::{Constraint, Direction, Layout},
+    style::{Style, Color},
+    text::Line,
+    widgets::Paragraph,
     Frame,
 };
 
@@ -46,29 +49,37 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     let images_extra: u16 = if app.active_session().map_or(true, |s| s.pending_images.is_empty()) { 0 } else { 1 };
     let input_height = text_lines + 2 + queue_extra + images_extra; // +2 for top/bottom border
 
-    let chunks = Layout::default()
+    let tab_height: u16 = if app.sessions.len() > 1 { 1 } else { 0 };
+    let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(2),
+            Constraint::Length(tab_height),
             Constraint::Min(0),
             Constraint::Length(input_height),
             Constraint::Length(1),
         ])
         .split(f.size());
 
-    render_top_bar(f, chunks[0], app, &theme);
-    render_chat_area(f, chunks[1], app, &theme);
-    render_input_area(f, chunks[2], app, &theme);
-    render_status_bar(f, chunks[3], app, &theme);
+    render_top_bar(f, layout[0], app, &theme);
+    if tab_height > 0 {
+        render_session_tabs(f, app, layout[1]);
+    }
+    let chat_idx = if tab_height > 0 { 2 } else { 1 };
+    let input_idx = chat_idx + 1;
+    let status_idx = input_idx + 1;
+    render_chat_area(f, layout[chat_idx], app, &theme);
+    render_input_area(f, layout[input_idx], app, &theme);
+    render_status_bar(f, layout[status_idx], app, &theme);
 
     if app.modal.is_none() {
         apply_selection_highlight(f, app, &theme);
     }
 
     // Popups (above input, below modal)
-    render_command_menu(f, chunks[2], app, &theme);
-    render_mention_popup(f, chunks[2], app, &theme);
-    render_mode_popup(f, chunks[2], app, &theme);
+    render_command_menu(f, layout[input_idx], app, &theme);
+    render_mention_popup(f, layout[input_idx], app, &theme);
+    render_mode_popup(f, layout[input_idx], app, &theme);
 
     // Render modal on top if open
     match app.modal.as_ref() {
@@ -92,4 +103,32 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         }
         None => {}
     }
+}
+
+fn render_session_tabs(f: &mut Frame, app: &App, area: ratatui::layout::Rect) {
+    use ratatui::text::Span;
+    let active_id = app.active_session_id.as_deref().unwrap_or("");
+    let sessions = app.session_list();
+    let mut all_spans: Vec<Span> = Vec::new();
+    for (i, s) in sessions.iter().enumerate() {
+        let label = s
+            .session
+            .as_ref()
+            .and_then(|se| se.title.as_deref())
+            .unwrap_or("nueva sesión");
+        let num = i + 1;
+        let text = format!(" [{num}] {label} ");
+        if s.id == active_id {
+            all_spans.push(Span::styled(text, Style::default().fg(Color::Black).bg(Color::White)));
+        } else {
+            let running_marker = if s.is_agent_running { "⬤ " } else { "" };
+            all_spans.push(Span::styled(
+                format!(" [{num}] {running_marker}{label} "),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+    }
+    let tabs = Paragraph::new(Line::from(all_spans))
+        .style(Style::default().bg(Color::Reset));
+    f.render_widget(tabs, area);
 }

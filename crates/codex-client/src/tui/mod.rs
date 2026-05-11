@@ -252,6 +252,30 @@ impl App {
         self.active_session_id.as_deref().and_then(|id| self.sessions.get_mut(id))
     }
 
+    pub(crate) fn new_session(&mut self) {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut state = session_state::TuiSessionState::new(id.clone());
+        state.mode = self.active_session().map_or("chat".into(), |s| s.mode.clone());
+        self.sessions.insert(id.clone(), state);
+        self.active_session_id = Some(id);
+        self.status = AppStatus::Ready;
+    }
+
+    pub(crate) fn switch_to_session(&mut self, index: usize) {
+        let ids: Vec<String> = self.sessions.keys().cloned().collect();
+        if let Some(id) = ids.get(index) {
+            self.active_session_id = Some(id.clone());
+            let running = self.active_session().map_or(false, |s| s.is_agent_running);
+            self.status = if running { AppStatus::Generating } else { AppStatus::Ready };
+        }
+    }
+
+    pub(crate) fn session_list(&self) -> Vec<&session_state::TuiSessionState> {
+        let mut v: Vec<_> = self.sessions.values().collect();
+        v.sort_by_key(|s| &s.id);
+        v
+    }
+
     fn normalize_mode_value(mode: &str) -> String {
         match mode.trim().to_lowercase().as_str() {
             "question" => "chat".to_string(),
@@ -7795,6 +7819,24 @@ pub async fn run_app<B: Backend>(
                             } else {
                                 app.page_scroll_step()
                             });
+                        }
+                        // Ctrl+Shift+N = new session
+                        (KeyCode::Char('N'), modifiers)
+                            if modifiers.contains(KeyModifiers::CONTROL)
+                                && modifiers.contains(KeyModifiers::SHIFT)
+                                && app.modal.is_none() =>
+                        {
+                            app.new_session();
+                        }
+                        // Alt+1 through Alt+9 = switch to session N (0-indexed)
+                        (KeyCode::Char(c), modifiers)
+                            if modifiers.contains(KeyModifiers::ALT)
+                                && c.is_ascii_digit()
+                                && app.modal.is_none() =>
+                        {
+                            if let Some(n) = c.to_digit(10) {
+                                app.switch_to_session((n as usize).saturating_sub(1));
+                            }
                         }
                         _ => {}
                     }
