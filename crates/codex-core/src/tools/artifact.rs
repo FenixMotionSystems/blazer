@@ -167,7 +167,11 @@ pub async fn read(args: &Value, manifest: Option<&str>) -> Result<String> {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("Missing 'path' argument (filename or relative path within artifacts dir)"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Missing 'path' argument (filename or relative path within artifacts dir)"
+            )
+        })?;
 
     let candidate = PathBuf::from(path_arg);
     let resolved = if candidate.is_absolute() {
@@ -190,7 +194,10 @@ pub async fn read(args: &Value, manifest: Option<&str>) -> Result<String> {
     }
 
     let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let limit = args.get("limit").and_then(|v| v.as_u64()).map(|v| v as usize);
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
 
     let content = fs::read_to_string(&resolved)
         .await
@@ -255,7 +262,12 @@ pub async fn publish(args: &Value, manifest: Option<&str>) -> Result<String> {
     let target_path = if path_is_within(&source_path, &manifest.artifacts_dir) {
         source_path.clone()
     } else {
-        let target_name = build_artifact_filename_unique(&artifact_id, &source_path, label, &manifest.artifacts_dir);
+        let target_name = build_artifact_filename_unique(
+            &artifact_id,
+            &source_path,
+            label,
+            &manifest.artifacts_dir,
+        );
         let target = manifest.artifacts_dir.join(target_name);
         if move_source {
             move_file_with_fallback(&source_path, &target).await?;
@@ -347,7 +359,12 @@ fn build_artifact_filename(_artifact_id: &str, source_path: &Path, label: Option
     base
 }
 
-fn build_artifact_filename_unique(artifact_id: &str, source_path: &Path, label: Option<&str>, artifacts_dir: &Path) -> String {
+fn build_artifact_filename_unique(
+    artifact_id: &str,
+    source_path: &Path,
+    label: Option<&str>,
+    artifacts_dir: &Path,
+) -> String {
     let name = build_artifact_filename(artifact_id, source_path, label);
     if !artifacts_dir.join(&name).exists() {
         return name;

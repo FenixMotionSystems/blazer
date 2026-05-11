@@ -1,11 +1,12 @@
 use anyhow::Result;
 use crossterm::{
-    event::{DisableMouseCapture, EnableMouseCapture},
+    event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io;
+use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 mod session;
 mod tui;
@@ -16,14 +17,49 @@ mod demo;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // File logger — writes to ~/.blazer/tui.log so the TUI screen isn't polluted.
+    // Enable with: RUST_LOG=debug cargo run -p codex-client
+    // Tail live:   tail -f ~/.blazer/tui.log
+    let log_path = dirs::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+        .join(".blazer")
+        .join("tui.log");
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(log_file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        // Default to "debug" so logs appear without needing RUST_LOG set.
+        // Override with RUST_LOG=info or RUST_LOG=warn to reduce noise.
+        let filter = EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| EnvFilter::new("debug"));
+        tracing_subscriber::registry()
+            .with(
+                fmt::layer()
+                    .with_writer(std::sync::Mutex::new(log_file))
+                    .with_ansi(false),
+            )
+            .with(filter)
+            .init();
+    }
+
     // Parse args
     let args: Vec<String> = std::env::args().collect();
     let demo_mode = args.contains(&"--demo".to_string());
 
+    // --resume <session-id>
+    let resume_session_id = args
+        .windows(2)
+        .find(|w| w[0] == "--resume")
+        .map(|w| w[1].clone());
+
     // Setup terminal
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -31,15 +67,15 @@ async fn main() -> Result<()> {
     let res = if demo_mode {
         #[cfg(feature = "demo")]
         {
-            demo::run_demo(&mut terminal).await
+            demo::run_demo(&mut terminal).await.map(|_| None)
         }
         #[cfg(not(feature = "demo"))]
         {
             eprintln!("Demo mode not available. Rebuild with --features demo");
-            Ok(())
+            Ok(None)
         }
     } else {
-        tui::run_app(&mut terminal).await
+        tui::run_app(&mut terminal, resume_session_id).await
     };
 
     // Restore terminal
@@ -47,12 +83,18 @@ async fn main() -> Result<()> {
     execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
-        DisableMouseCapture
+        DisableMouseCapture,
+        DisableBracketedPaste
     )?;
     terminal.show_cursor()?;
 
-    if let Err(err) = res {
-        eprintln!("Error: {:?}", err);
+    match res {
+        Ok(Some(session_id)) => {
+            println!("\nResume this session with:");
+            println!("  blazer --resume {}", session_id);
+        }
+        Ok(None) => {}
+        Err(err) => eprintln!("Error: {:?}", err),
     }
 
     Ok(())

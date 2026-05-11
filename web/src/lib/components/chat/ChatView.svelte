@@ -409,14 +409,14 @@
           {/if}
 
           {#if msg.isThinking && msg.thinkingContent}
-            <div class="think-block" class:pulse={!msg.done}>
+            <div class="think-block" class:pulse={!msg.done && !msg.isThinkingDone}>
               <button
                 class="think-toggle"
                 onclick={() => toggleThinking(msg.id)}
               >
                 <span class="think-icon">✦</span>
                 <span class="think-lbl">{expandedThinking.has(msg.id) ? 'Hide' : 'Thinking'}</span>
-                {#if !msg.done}
+                {#if !msg.done && !msg.isThinkingDone}
                   <span class="think-spinner"></span>
                 {/if}
                 <svg class="think-arr" class:open={expandedThinking.has(msg.id)} viewBox="0 0 16 16" fill="currentColor">

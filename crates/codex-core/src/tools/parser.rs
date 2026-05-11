@@ -19,7 +19,25 @@ pub fn parse_tool_calls(text: &str) -> Vec<ToolCallRequest> {
         let after_open = &remaining[start + "<tool_call>".len()..];
         if let Some(end) = after_open.find("</tool_call>") {
             let json_str = after_open[..end].trim();
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) {
+            let parsed = serde_json::from_str::<serde_json::Value>(json_str)
+                .map_err(|e| {
+                    tracing::debug!("tool_call JSON parse failed (trying repair): {}", e);
+                    e
+                })
+                .ok()
+                .or_else(|| {
+                    // LLMs often emit literal newlines inside JSON strings (e.g. write_file
+                    // content). Repair by escaping control chars inside string values.
+                    let repaired = repair_json_strings(json_str);
+                    serde_json::from_str::<serde_json::Value>(&repaired)
+                        .map_err(|e| {
+                            tracing::warn!("tool_call JSON repair also failed: {}", e);
+                            e
+                        })
+                        .ok()
+                });
+            if let Some(val) = parsed {
+                tracing::debug!(name = val["name"].as_str().unwrap_or("?"), "tool_call parsed ok");
                 let name = val["name"].as_str().unwrap_or("").to_string();
                 let args = val
                     .get("arguments")
@@ -40,9 +58,76 @@ pub fn parse_tool_calls(text: &str) -> Vec<ToolCallRequest> {
     calls
 }
 
+/// Escapes literal control characters (newline, carriage return, tab) inside JSON string
+/// values. LLMs frequently emit these unescaped, producing invalid JSON.
+fn repair_json_strings(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 64);
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            out.push(ch);
+            continue;
+        }
+        if ch == '\\' && in_string {
+            escaped = true;
+            out.push(ch);
+            continue;
+        }
+        if ch == '"' {
+            in_string = !in_string;
+            out.push(ch);
+            continue;
+        }
+        if in_string {
+            match ch {
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c => out.push(c),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Maps a tool name string to a ToolType variant.
 pub fn tool_type_from_name(name: &str) -> Option<ToolType> {
     ToolType::from_name(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_write_file_with_literal_newlines() {
+        let text = "<tool_call>{\"name\": \"write_file\", \"arguments\": {\"path\": \"hello.rs\", \"content\": \"fn main() {\n    println!(\\\"hi\\\");\n}\"}}</tool_call>";
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "write_file");
+        let content = calls[0].arguments["content"].as_str().unwrap();
+        assert!(content.contains('\n'), "content should have newlines after repair");
+    }
+
+    #[test]
+    fn parse_normal_tool_call_unaffected() {
+        let text = r#"<tool_call>{"name": "read_file", "arguments": {"path": "src/main.rs"}}</tool_call>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_file");
+    }
+
+    #[test]
+    fn repair_preserves_escaped_sequences() {
+        let input = r#"{"key": "line1\nline2"}"#;
+        let repaired = repair_json_strings(input);
+        // Already valid — should parse the same way
+        assert_eq!(repaired, input);
+    }
 }
 
 /// Returns true if the tool is read-only (safe to auto-approve without user confirmation).

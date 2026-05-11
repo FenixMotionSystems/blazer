@@ -11,7 +11,7 @@ use ratatui::{
     Frame,
 };
 
-pub fn render_input_area(f: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -21,14 +21,29 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let (queue_area, input_area) = if app.command_queue.is_empty() || inner.height <= 1 {
-        (None, inner)
+    let has_images = !app.pending_images.is_empty();
+    let has_queue = !app.command_queue.is_empty();
+    let header_rows = has_queue as u16 + has_images as u16;
+
+    let (queue_area, images_area, input_area) = if header_rows == 0 || inner.height <= 1 {
+        (None, None, inner)
     } else {
+        let mut constraints = vec![];
+        if has_queue {
+            constraints.push(Constraint::Length(1));
+        }
+        if has_images {
+            constraints.push(Constraint::Length(1));
+        }
+        constraints.push(Constraint::Min(1));
         let split = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .constraints(constraints)
             .split(inner);
-        (Some(split[0]), split[1])
+        let mut idx = 0;
+        let qa = if has_queue { let a = Some(split[idx]); idx += 1; a } else { None };
+        let ia = if has_images { let a = Some(split[idx]); idx += 1; a } else { None };
+        (qa, ia, split[idx])
     };
 
     if let Some(queue_area) = queue_area {
@@ -47,6 +62,31 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         f.render_widget(Paragraph::new(queue_line), queue_area);
     }
 
+    if let Some(img_area) = images_area {
+        let mut spans = vec![Span::styled("🖼 ", Style::default().fg(theme.accent))];
+        for (i, img) in app.pending_images.iter().enumerate() {
+            let name = std::path::Path::new(&img.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| img.path.clone());
+            if i > 0 {
+                spans.push(Span::styled("  ", Style::default()));
+            }
+            spans.push(Span::styled(
+                format!("[{}]", name),
+                Style::default().fg(theme.bg).bg(theme.accent),
+            ));
+        }
+        spans.push(Span::styled(
+            "  Esc para quitar",
+            Style::default().fg(theme.fg_dim),
+        ));
+        f.render_widget(Paragraph::new(Line::from(spans)), img_area);
+    }
+
+    let available = input_area.width.saturating_sub(2).max(1) as usize;
+    app.last_input_available_width = available;
+
     let cursor_visible = app.frame_count % 20 < 15;
     let cursor_style = if cursor_visible {
         Style::default().fg(theme.bg).bg(theme.primary)
@@ -57,7 +97,6 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let selection_style = Style::default().fg(theme.bg).bg(theme.accent);
     let prefix_first = "> ";
     let prefix_next = "  ";
-    let available = input_area.width.saturating_sub(2).max(1) as usize;
     let selection_range = app.input_selection_range();
 
     let before = &app.input[..app.input_cursor];
@@ -300,13 +339,10 @@ pub fn render_mode_popup(f: &mut Frame, _input_area: Rect, app: &mut App, theme:
 
     let modes = [
         ("ask", "✋ Ask     - Confirmación UI para cada tool"),
-        ("edit", "✍ Edit    - Lecturas auto, escrituras con revisión"),
+        ("edit", "✍ Edit    - Lecturas y ediciones auto"),
         ("auto", "⚡ Auto    - Ejecución autónoma (sin preguntar)"),
         ("plan", "📋 Plan    - Solo lectura y exploración"),
-        (
-            "question",
-            "💬 Chat    - Conversación pura sin herramientas",
-        ),
+        ("chat", "💬 Chat    - Según tool_permissions"),
     ];
 
     let menu_height = (modes.len() + 2) as u16;

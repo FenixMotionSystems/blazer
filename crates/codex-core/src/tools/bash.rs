@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use tokio::process::Command;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex;
 use tokio::time::{timeout, Duration};
 
 // Lines beyond this threshold trigger truncation + temp file save
@@ -129,6 +132,70 @@ pub struct BashRules {
     pub auto_execute: Vec<String>,
     pub require_confirmation: Vec<String>,
     pub forbidden: Vec<String>,
+}
+
+/// Arguments for the BashWithLog tool.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BashArgs {
+    /// Shell command to execute. Full output goes to a log file on disk.
+    pub command: String,
+    /// Optional command applied to the log file. What this returns is what the model sees.
+    /// Examples: "grep ERROR", "tail -20", "wc -l", "head -5 | cat"
+    #[serde(default)]
+    pub read_after: Option<String>,
+    /// If true, run in background and return a task_id immediately.
+    #[serde(default)]
+    pub background: bool,
+    /// Human-readable description shown in the UI above this tool card.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// A persistent bash shell process that keeps state between tool calls.
+/// Variables, working directory, and background processes persist across calls.
+pub struct PersistentShell {
+    stdin: Arc<Mutex<ChildStdin>>,
+    stdout: Arc<Mutex<BufReader<ChildStdout>>>,
+}
+
+impl PersistentShell {
+    pub async fn new() -> anyhow::Result<Self> {
+        let mut cmd = tokio::process::Command::new("bash");
+        cmd.args(["--norc", "--noprofile"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn()?;
+        let stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("no stdin"))?;
+        let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no stdout"))?;
+        tokio::spawn(async move { let _ = child.wait().await; });
+        Ok(Self {
+            stdin: Arc::new(Mutex::new(stdin)),
+            stdout: Arc::new(Mutex::new(BufReader::new(stdout))),
+        })
+    }
+
+    pub async fn run(&self, command: &str) -> anyhow::Result<String> {
+        let sentinel = format!("__BLAZER_DONE_{}__", uuid::Uuid::new_v4().simple());
+        let full_cmd = format!("{}\necho '{}'\n", command, sentinel);
+
+        let mut stdin = self.stdin.lock().await;
+        stdin.write_all(full_cmd.as_bytes()).await?;
+        stdin.flush().await?;
+        drop(stdin);
+
+        let mut stdout = self.stdout.lock().await;
+        let mut output = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = stdout.read_line(&mut line).await?;
+            if n == 0 { break; }
+            if line.trim() == sentinel { break; }
+            output.push_str(&line);
+        }
+        Ok(output)
+    }
 }
 
 // =============================================================================
@@ -281,6 +348,160 @@ pub async fn execute_git(args: &serde_json::Value, timeout_seconds: u64) -> anyh
     truncate_if_long(raw).await
 }
 
+/// Entry point for the BashWithLog tool.
+/// Full stdout+stderr of `command` goes to a log file; the model never sees raw output.
+/// If `read_after` is set, that command is run against the log and its output is returned.
+/// If `read_after` is absent, the last 20 lines of the log + the log path are returned.
+pub async fn execute_bash_with_log(
+    args: &BashArgs,
+    timeout_seconds: u64,
+    injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> anyhow::Result<String> {
+    let log_path = blazer_tmp_log_path()?;
+    if let Some(parent) = log_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+
+    if args.background {
+        return spawn_background_task(&args.command, log_path, timeout_seconds, injection_tx).await;
+    }
+
+    let log_path_str = log_path.to_string_lossy();
+    let shell_cmd = match ShellKind::detect() {
+        ShellKind::Bash => {
+            format!(
+                "{} > {} 2>&1; echo \"[exit $?]\" >> {}",
+                args.command,
+                shell_escape(&log_path_str),
+                shell_escape(&log_path_str)
+            )
+        }
+        ShellKind::Pwsh | ShellKind::PowerShell => {
+            format!(
+                "pwsh -NoProfile -NonInteractive -Command \"{}\" 2>&1 | Out-File -FilePath '{}' -Encoding utf8",
+                args.command.replace('"', "\\\""),
+                log_path_str
+            )
+        }
+        ShellKind::Cmd => {
+            format!("cmd /C {} > {} 2>&1", args.command, log_path_str)
+        }
+    };
+
+    let _ = tokio::time::timeout(
+        tokio::time::Duration::from_secs(timeout_seconds),
+        run_shell_command(&shell_cmd),
+    ).await;
+
+    if let Some(ref read_cmd) = args.read_after {
+        let full_cmd = format!("{} < {}", read_cmd, shell_escape(&log_path_str));
+        let result = execute_with_timeout(&full_cmd, None, timeout_seconds).await
+            .unwrap_or_else(|e| format!("[read_after error: {}]", e));
+        Ok(format!("{}\n[Full log: {}]", result, log_path.display()))
+    } else {
+        let content = tokio::fs::read_to_string(&log_path).await.unwrap_or_default();
+        let lines: Vec<&str> = content.lines().collect();
+        let tail_start = lines.len().saturating_sub(20);
+        let tail = lines[tail_start..].join("\n");
+        Ok(format!(
+            "{}\n[Log: {} ({} total lines). Use Bash with read_after to filter.]",
+            tail,
+            log_path.display(),
+            lines.len()
+        ))
+    }
+}
+
+fn shell_escape(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+async fn run_shell_command(cmd: &str) -> anyhow::Result<()> {
+    let mut child = match ShellKind::detect() {
+        ShellKind::Bash => {
+            tokio::process::Command::new("bash")
+                .arg("-c")
+                .arg(cmd)
+                .spawn()?
+        }
+        ShellKind::Pwsh => {
+            tokio::process::Command::new("pwsh")
+                .args(["-NoProfile", "-NonInteractive", "-Command", cmd])
+                .spawn()?
+        }
+        ShellKind::PowerShell => {
+            tokio::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", cmd])
+                .spawn()?
+        }
+        ShellKind::Cmd => {
+            tokio::process::Command::new("cmd")
+                .args(["/C", cmd])
+                .spawn()?
+        }
+    };
+    let _ = child.wait().await;
+    Ok(())
+}
+
+/// Generates a unique `.log` path under `~/.blazer/tmp/` for command output.
+pub(crate) fn blazer_tmp_log_path() -> anyhow::Result<PathBuf> {
+    let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?;
+    let id = uuid::Uuid::new_v4();
+    Ok(home.join(".blazer").join("tmp").join(format!("{id}.log")))
+}
+
+async fn spawn_background_task(
+    command: &str,
+    log_path: PathBuf,
+    _timeout_seconds: u64,
+    injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> anyhow::Result<String> {
+    let task_id = uuid::Uuid::new_v4().to_string();
+    let log_path_str = log_path.to_string_lossy().to_string();
+
+    let mut child = match ShellKind::detect() {
+        ShellKind::Bash => tokio::process::Command::new("bash")
+            .args(["-c", &format!("{} > {} 2>&1", command, &log_path_str)])
+            .spawn()?,
+        _ => anyhow::bail!("Background tasks only supported on bash (Linux/Mac)"),
+    };
+
+    let pid = child.id();
+    let task = crate::tools::task_registry::BackgroundTask {
+        id: task_id.clone(),
+        command: command.to_string(),
+        status: crate::tools::task_registry::TaskStatus::Running,
+        log_path: log_path.clone(),
+        pid,
+        started_at: chrono::Utc::now(),
+        completed_at: None,
+    };
+    crate::tools::task_registry::global_registry().insert(task);
+
+    let tid = task_id.clone();
+    tokio::spawn(async move {
+        let status = child.wait().await;
+        let exit_code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
+        let task_status = if exit_code == 0 {
+            crate::tools::task_registry::TaskStatus::Completed(exit_code)
+        } else {
+            crate::tools::task_registry::TaskStatus::Failed(format!("exit code {}", exit_code))
+        };
+        crate::tools::task_registry::global_registry().update_status_with_notification(
+            &tid,
+            task_status,
+            Some(chrono::Utc::now()),
+            injection_tx.as_ref(),
+        );
+    });
+
+    Ok(format!(
+        "Background task started.\ntask_id: {}\nlog: {}\nUse ReadTaskOutput(\"{}\") to check output.",
+        task_id, log_path.display(), task_id
+    ))
+}
+
 /// Execute a shell command with timeout
 async fn execute_with_timeout(
     command: &str,
@@ -348,7 +569,7 @@ async fn execute_with_timeout(
 /// Returns a truncated view of `output` when it exceeds MAX_OUTPUT_LINES.
 /// The full output is persisted to ~/.blazer/tmp/ so the agent can read it
 /// later with ReadFile + offset/limit.
-async fn truncate_if_long(output: String) -> anyhow::Result<String> {
+pub(crate) async fn truncate_if_long(output: String) -> anyhow::Result<String> {
     let lines: Vec<&str> = output.lines().collect();
     if lines.len() <= MAX_OUTPUT_LINES {
         return Ok(output);
@@ -376,7 +597,7 @@ async fn truncate_if_long(output: String) -> anyhow::Result<String> {
 }
 
 /// Generates a unique path under ~/.blazer/tmp/ for storing command output.
-fn blazer_tmp_path() -> anyhow::Result<PathBuf> {
+pub(crate) fn blazer_tmp_path() -> anyhow::Result<PathBuf> {
     let home =
         dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?;
     let id = uuid::Uuid::new_v4();

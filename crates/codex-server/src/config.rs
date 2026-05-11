@@ -311,6 +311,10 @@ pub struct BackendConfig {
     /// Optional dedicated provider key for vision/image analysis.
     #[serde(default)]
     pub vision_provider: Option<String>,
+    /// Optional dedicated provider key for oracle consultations (cloud model).
+    /// When set, enables the oracle_call tool so the local agent can ask for help.
+    #[serde(default)]
+    pub oracle_provider: Option<String>,
     /// Credential namespace used in `~/.blazer/auth.json`.
     #[serde(default)]
     pub auth_namespace: Option<String>,
@@ -325,6 +329,7 @@ impl Default for BackendConfig {
             active_provider: Some("minimax".into()),
             fim_provider: None,
             vision_provider: None,
+            oracle_provider: None,
             auth_namespace: Some("server".into()),
             allow_outbound_api: false,
         }
@@ -396,6 +401,11 @@ pub struct AgentConfig {
     /// server-level PromptWorkload::Fim profile. ScalePad is the primary consumer.
     #[serde(default)]
     pub fim_system_prompt: Option<String>,
+
+    /// How many oracle consultations before generating a human-readable escalation prompt.
+    /// 0 = never escalate. Defaults to 3.
+    #[serde(default = "AgentConfig::default_oracle_escalation_threshold")]
+    pub oracle_escalation_threshold: u32,
 }
 
 impl Default for AgentConfig {
@@ -409,6 +419,7 @@ impl Default for AgentConfig {
             default_workload: PromptWorkload::Chat,
             system_prompt: None,
             fim_system_prompt: None,
+            oracle_escalation_threshold: 3,
         }
     }
 }
@@ -416,6 +427,10 @@ impl Default for AgentConfig {
 impl AgentConfig {
     fn default_assistant_name() -> String {
         "Blazer".into()
+    }
+
+    fn default_oracle_escalation_threshold() -> u32 {
+        3
     }
 }
 
@@ -508,6 +523,10 @@ impl Config {
         self.resolve_provider_id(self.backend.vision_provider.as_deref())
     }
 
+    pub fn oracle_provider_id(&self) -> Option<String> {
+        self.resolve_provider_id(self.backend.oracle_provider.as_deref())
+    }
+
     pub fn auth_namespaces(&self) -> Vec<String> {
         auth_lookup_namespaces(self.backend.auth_namespace.as_deref().or(Some("server")))
     }
@@ -547,6 +566,12 @@ impl Config {
         self.backend.vision_provider = self
             .backend
             .vision_provider
+            .take()
+            .map(|value| expand_env_placeholders(&value))
+            .filter(|value| !value.trim().is_empty());
+        self.backend.oracle_provider = self
+            .backend
+            .oracle_provider
             .take()
             .map(|value| expand_env_placeholders(&value))
             .filter(|value| !value.trim().is_empty());

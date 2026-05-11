@@ -14,6 +14,7 @@ export interface ServerCapabilities {
   providerLabel?: string;
   fimModel?:   string;
   visionModel?: string;
+  oracleModel?: string;
 }
 
 export interface ConnectionConfig {
@@ -43,12 +44,15 @@ export interface BackendProvider {
 }
 
 export interface BackendState {
-  activeProviderId:    string;
-  activeProviderLabel: string;
-  activeProviderKind?: string;
-  activeModel?:        string;
-  allowOutboundApi:    boolean;
-  providers:           BackendProvider[];
+  activeProviderId:          string;
+  activeProviderLabel:       string;
+  activeProviderKind?:       string;
+  activeModel?:              string;
+  allowOutboundApi:          boolean;
+  configuredFimProviderId?:  string;
+  configuredVisionProviderId?: string;
+  configuredOracleProviderId?: string;
+  providers:                 BackendProvider[];
 }
 
 export type CoderJobStatus =
@@ -89,6 +93,7 @@ export interface ChatMessage {
   attachments?: Attachment[];
   toolCalls?: ToolCall[];
   isThinking?: boolean;
+  isThinkingDone?: boolean; // true once first normal chunk arrives after a think block
   thinkingContent?: string;
   done?: boolean; // streaming complete
 }

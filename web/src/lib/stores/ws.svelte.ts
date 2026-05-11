@@ -24,6 +24,9 @@ let _lastSendAt = 0;
 // Tracks whether the current stream is inside a <think>…</think> block.
 // Reset on every new user message so it never leaks between turns.
 let _inThinking = false;
+// True once at least one thinking chunk has been received in the current turn.
+// Used to detect the transition from thinking → normal content and set isThinkingDone.
+let _hadThinkingInTurn = false;
 // When the agent emits a tool request, the next streamed thinking/content should
 // start a fresh assistant message so reasoning after tools doesn't collapse into
 // the previous pre-tool block.
@@ -319,6 +322,11 @@ async function runMetadataCompletion(system: string, prompt: string): Promise<st
 async function maybeGenerateSessionMetadata(sessionId: string | null): Promise<void> {
   if (!sessionId || _labelingSessions.has(sessionId)) return;
 
+  // In server mode the server already generates metadata and sends SessionUpdated.
+  // Running a second client-side completion would race and could overwrite the
+  // server title with template placeholder text, so bail out early.
+  if (conn.config.mode !== 'direct') return;
+
   const session = app.chatSessions.find((entry) => entry.id === sessionId);
   const messages = sessionId === app.activeChatId ? app.messages : (app.chatMessages[sessionId] ?? []);
   const firstUser = messages.find((message) => message.role === 'user' && normalizeWhitespace(message.content).length > 0);
@@ -343,8 +351,14 @@ async function maybeGenerateSessionMetadata(sessionId: string | null): Promise<v
       : `El usuario preguntó:\n${truncate(firstUser.content, 500)}\n\nEl asistente respondió:\n${truncate(firstAssistant.content, 700)}`;
 
     const raw = await runMetadataCompletion(system, prompt);
-    const title = extractTag(raw, 'TITLE');
+    const titleRaw = extractTag(raw, 'TITLE');
     const summary = extractTag(raw, 'SUMMARY');
+
+    // Guard: discard if the model echoed the system-prompt template text verbatim
+    // (e.g. "short chat title, 2 to 6 words, no quotes" or its Spanish equivalent).
+    const isTemplatePlaceholder = (t: string) =>
+      /words|palabras/i.test(t) || t.length > 80;
+    const title = titleRaw && !isTemplatePlaceholder(titleRaw) ? titleRaw : '';
 
     setChatSessionMetadata(sessionId, {
       title: title || rawFallbackTitle || defaultSessionTitle(),
@@ -455,6 +469,7 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
   }
 
   _inThinking = false; // reset thinking state for new turn
+  _hadThinkingInTurn = false;
   _needsAssistantRollover = false;
   addUserMessage(content, attachments);
   updateActiveChatSession();
@@ -626,22 +641,45 @@ async function sendDirectChatMessage(content: string, attachments: Attachment[])
 }
 
 function handleMessage(msg: Record<string, unknown>): void {
+  const msgSessionId = msg.session_id as string | undefined;
+  const isActiveSession = !msgSessionId || msgSessionId === app.activeChatId;
+
   switch (msg.type as string) {
 
     case 'chunk': {
-      routeChunk(msg.content as string);
+      if (msgSessionId && msgSessionId !== app.activeChatId) {
+        const buf = (app.chatMessages[msgSessionId] ??= []);
+        const last = buf.at(-1);
+        if (last?.role === 'assistant' && !last.done) {
+          last.content = (last.content ?? '') + (msg.content as string);
+        } else {
+          buf.push({
+            id: crypto.randomUUID(),
+            role: 'assistant',
+            content: msg.content as string,
+            timestamp: new Date().toISOString(),
+            done: false,
+          } as any);
+        }
+        app.generatingSessions.add(msgSessionId);
+        break;
+      }
+      // Buffer chunk for batched flush via requestAnimationFrame
+      _chunkBuf += (msg.content as string);
+      scheduleStreamFlush();
       break;
     }
 
     case 'thinking': {
-      const last = ensureAssistantStreamMessage();
-      last.isThinking = true;
-      last.thinkingContent = (last.thinkingContent ?? '') + (msg.content as string);
+      if (!isActiveSession) break;
+      // Buffer thinking content for batched flush
+      _thinkBuf += (msg.content as string);
+      scheduleStreamFlush();
       break;
     }
 
     case 'tool_request': {
-      if (_generatingSessionId && _generatingSessionId !== app.activeChatId) break;
+      if (!isActiveSession) break;
       let last = app.messages.at(-1);
       const shouldSplitAssistant =
         !last
@@ -669,6 +707,7 @@ function handleMessage(msg: Record<string, unknown>): void {
     }
 
     case 'tool_result': {
+      if (!isActiveSession) break;
       const targetMessage = [...app.messages]
         .reverse()
         .find((entry) => entry.role === 'assistant' && entry.toolCalls?.some(t => t.id === (msg.id as string)));
@@ -681,10 +720,12 @@ function handleMessage(msg: Record<string, unknown>): void {
     }
 
     case 'done': {
-      if (_generatingSessionId && _generatingSessionId === app.activeChatId) {
-        const last = app.messages.at(-1);
-        if (last?.role === 'assistant') last.done = true;
-      }
+      // Flush any remaining buffered content before marking stream complete
+      flushStreamNow();
+      if (msgSessionId) app.generatingSessions.delete(msgSessionId);
+      if (!isActiveSession) break;
+      const last = app.messages.at(-1);
+      if (last?.role === 'assistant') last.done = true;
       app.isGenerating = false;
       updateActiveChatSession();
       void maybeGenerateSessionMetadata(app.activeChatId);
@@ -746,6 +787,9 @@ function handleMessage(msg: Record<string, unknown>): void {
     }
 
     case 'error': {
+      flushStreamNow();
+      if (msgSessionId) app.generatingSessions.delete(msgSessionId);
+      if (!isActiveSession) break;
       app.isGenerating = false;
       updateActiveChatSession();
       break;
@@ -823,6 +867,70 @@ function handleMessage(msg: Record<string, unknown>): void {
   }
 }
 
+// ── Streaming chunk buffer ────────────────────────────────────────────
+// Batches rapid token deltas via requestAnimationFrame so the UI thread
+// isn't saturated on every individual chunk. Both chunk and thinking
+// content accumulate here and flush together in a single frame callback.
+
+let _chunkBuf = '';
+let _thinkBuf = '';
+let _flushHandle: number | null = null;
+
+/// Immediately flush any buffered streaming content without waiting for
+/// the next animation frame. Called on done/error so no content is lost.
+function flushStreamNow(): void {
+  if (_flushHandle !== null) {
+    cancelAnimationFrame(_flushHandle);
+    _flushHandle = null;
+  }
+  if (_thinkBuf) {
+    const content = _thinkBuf;
+    _thinkBuf = '';
+    const last = ensureAssistantStreamMessage();
+    last.isThinking = true;
+    last.thinkingContent = (last.thinkingContent ?? '') + content;
+    _hadThinkingInTurn = true;
+  }
+  if (_chunkBuf) {
+    const content = _chunkBuf;
+    _chunkBuf = '';
+    // Mark thinking as done the first time normal content arrives after thinking
+    if (_hadThinkingInTurn) {
+      const last = ensureAssistantStreamMessage();
+      last.isThinkingDone = true;
+    }
+    routeChunk(content);
+  }
+}
+
+function scheduleStreamFlush(): void {
+  if (_flushHandle === null) {
+    _flushHandle = requestAnimationFrame(() => {
+      _flushHandle = null;
+      // Flush thinking content
+      if (_thinkBuf) {
+        const content = _thinkBuf;
+        _thinkBuf = '';
+        const last = ensureAssistantStreamMessage();
+        last.isThinking = true;
+        last.thinkingContent = (last.thinkingContent ?? '') + content;
+        _hadThinkingInTurn = true;
+      }
+      // Flush chunk content through the <think> tag parser
+      if (_chunkBuf) {
+        const content = _chunkBuf;
+        _chunkBuf = '';
+        // Mark thinking as done the first time normal content arrives after thinking
+        if (_hadThinkingInTurn) {
+          const last = ensureAssistantStreamMessage();
+          last.isThinkingDone = true;
+        }
+        routeChunk(content);
+      }
+    });
+  }
+}
+
 // ── <think> tag stream parser ──────────────────────────────────────────
 // Routes raw chunk text to msg.content or msg.thinkingContent based on
 // whether we're currently inside a <think>…</think> block.
@@ -843,6 +951,10 @@ function routeChunk(raw: string): void {
         if (!msg.content) {
           rest = rest.replace(/^\s*\n+/, '');
         }
+        // Mark thinking as done the first time real content follows a think block
+        if (_hadThinkingInTurn && !msg.isThinkingDone) {
+          msg.isThinkingDone = true;
+        }
         msg.content += rest;
         break;
       }
@@ -852,9 +964,13 @@ function routeChunk(raw: string): void {
         if (!msg.content) {
           prefix = prefix.replace(/^\s*\n+/, '');
         }
+        if (_hadThinkingInTurn && !msg.isThinkingDone) {
+          msg.isThinkingDone = true;
+        }
         msg.content += prefix;
       }
       _inThinking = true;
+      _hadThinkingInTurn = true;
       msg.isThinking = true;
       rest = rest.slice(idx + 7); // skip '<think>'
     } else {

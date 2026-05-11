@@ -37,6 +37,9 @@ fn should_expose_in_prompt(
             | ToolType::Glob
             | ToolType::Bash
             | ToolType::Git
+            | ToolType::ReadTaskOutput
+            | ToolType::WaitTask
+            | ToolType::KillTask
             | ToolType::WebFetch
             | ToolType::WebSearch
             | ToolType::ImageAnalysis
@@ -146,25 +149,25 @@ Core starter tools in this runtime:
 {tools}
 
 ## Tooling rules
+- IMPORTANT: Every tool call MUST include a "description" field in its arguments. This is a short, human-readable sentence explaining what this specific call does and why. Example: {{"command": "cargo build", "description": "Building the project to check for compile errors"}}. The description is shown to the user in the UI.
 - Use the starter tools listed above.
 - Prefer project-aware tools over Bash when a dedicated tool exists.
+- Prefer narrow inspection before broad dumps: use `list_dir`, `glob`, `grep`, and targeted `read_file` ranges before pulling huge files.
+- `read_file` is intentionally chunked by default. If you need more, request a specific `offset`/`limit` window instead of trying to slurp an entire large file at once.
 - If the task depends on host/server features like attachments, artifacts, memory files, or workspace layout, call `host_capabilities` instead of guessing.
 - Additional host-specific tools may exist even if they are not prelisted here. Discover them through `host_capabilities` and `tool_search`, then call them by exact name only after the host confirms they exist.
 - If a tool is missing, say so plainly instead of pretending it exists.
 - Base your next action on the actual runtime context above (date, shell, environment, available tools).
-- When this run is server-managed, filesystem, git, artifacts, workspace, and network tools operate on the server host/runtime, not on the user's local desktop unless the host explicitly says otherwise.
+- Tools operate in the environment reported by `host_capabilities`. Call it to learn whether you are running locally on the user's machine or inside a server-managed sandbox. Do not assume either without checking.
 - Advanced host features such as artifact publishing, workspace profiles, MCP tools, or specialized server workflows are intentionally discoverable on demand through `host_capabilities` and `tool_search` instead of being exhaustively preloaded here.
 
-## Artifact and output rules
-- **Always verify before publishing.** Before calling `artifact_publish`, confirm the output is correct:
-  - Code/scripts: compile or run them with `workspace_exec` and check for errors.
-  - Documents: inspect the generated file exists and has non-zero size.
-  - 3D/CAD files (STL, STEP, OBJ): render or validate with the appropriate CLI tool if available.
-  - Never publish a file you have not verified yourself in this session.
+## Artifact and output rules (server/web surface only)
+- These rules apply when `host_capabilities` confirms a server-managed sandbox (web or blazer-remote surface). Skip them for local surfaces (TUI, ScalePad).
+- **Always verify before publishing.** Before calling `artifact_publish`, confirm the output is correct.
 - **Workspace exec for generation.** Use `workspace_exec` to run compilers, interpreters, converters, or renderers inside the session sandbox. Available profiles: `git_lab` (Rust/git), `python_lab` (Python/scripts), `docs_lab` (Pandoc/LaTeX/docs), `general` (anything else).
-- **File creation inside workspace_exec.** Write files using simple names only — never absolute paths inside sandbox commands. Example: `cat > report.json << 'EOF' ... EOF` or `python3 script.py > output.csv`. The workspace_exec response includes a `relative_cwd` field — this is the path of the sandbox CWD relative to the workspace root.
-- **Constructing the artifact_publish source_path.** Combine `relative_cwd` + `/` + filename. Example: if `relative_cwd` is `scratch/general/workspace` and you created `report.json`, call `artifact_publish(source_path="scratch/general/workspace/report.json")`. Never pass absolute paths or paths starting with `./data/` to `artifact_publish`.
-- **Publish clean outputs only.** If verification fails, fix the problem first. Do not publish intermediate or broken files and present them as finished work.
+- **File creation inside workspace_exec.** Write files using simple names only — never absolute paths inside sandbox commands. The workspace_exec response includes a `relative_cwd` field.
+- **Constructing the artifact_publish source_path.** Combine `relative_cwd` + `/` + filename. Never pass absolute paths or paths starting with `./data/` to `artifact_publish`.
+- **Publish clean outputs only.** Fix problems before publishing.
 "#
     )
 }

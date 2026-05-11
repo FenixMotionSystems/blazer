@@ -64,6 +64,17 @@ fn memory_title(content: &str, path: &std::path::Path) -> String {
         })
 }
 
+/// True for surfaces that embed codex-core locally (TUI, ScalePad).
+/// These clients store sessions locally (~/.blazer/…), operate directly in
+/// projectRoot, and must NOT see server-internal storage paths or the
+/// blazer-remote session repo worktree.
+fn is_local_client(surface: ClientSurface) -> bool {
+    matches!(
+        surface,
+        ClientSurface::Tui | ClientSurface::ScalePad | ClientSurface::Unknown
+    )
+}
+
 fn configured_mcp_servers() -> (Option<String>, Vec<String>) {
     let config_path = mcp_config::McpConfig::default_path()
         .ok()
@@ -135,10 +146,12 @@ fn available_host_tools_json(
     allow_outbound_api: bool,
     vision_supported: bool,
     has_mcp: bool,
+    has_oracle: bool,
 ) -> Vec<Value> {
     let restrict_web_chat =
         matches!(surface, ClientSurface::Web) && workload == PromptWorkload::Chat;
     let tools = if restrict_web_chat {
+        // Web chat: no oracle (requires interactive agent session)
         vec![
             ToolType::ReadFile,
             ToolType::ListDir,
@@ -177,6 +190,7 @@ fn available_host_tools_json(
             ToolType::WebFetch,
             ToolType::WebSearch,
             ToolType::ImageAnalysis,
+            ToolType::OracleCall,
             ToolType::McpCall,
             ToolType::MemoryIndex,
             ToolType::MemoryRead,
@@ -189,6 +203,7 @@ fn available_host_tools_json(
         .filter(|tool| match tool {
             ToolType::WebFetch | ToolType::WebSearch => allow_outbound_api,
             ToolType::ImageAnalysis => vision_supported,
+            ToolType::OracleCall => has_oracle,
             ToolType::McpCall => has_mcp,
             _ => true,
         })
@@ -206,59 +221,72 @@ fn available_host_tools_json(
         .collect()
 }
 
-fn tool_profiles_json() -> Value {
-    json!({
-        "summary": [
-            "docs_lab: inspect and convert document-style inputs",
-            "python_lab: script-driven analysis, reporting, and file generation",
-            "git_lab: isolated repo worktree for edits, commits, and experimentation",
-            "cad_lab: planned profile for STEP/STL/3MF/CAD workflows"
-        ],
-        "profiles": [
-            {
-                "id": "docs_lab",
-                "status": "available_now",
-                "purpose": "Document inspection, extraction, and conversion around uploaded files.",
-                "bestFor": ["pdf", "docx", "markdown", "text", "csv", "json"],
-                "outputAreas": ["artifacts", "scratch", "logs"],
-                "notes": [
-                    "Use attachment paths and scratch scripts for extraction or conversion work.",
-                    "PDF text extraction is still limited; the host can store PDFs and let tools/scripts inspect them."
-                ]
-            },
-            {
-                "id": "python_lab",
-                "status": "available_now",
-                "purpose": "Generate scripts, reports, structured data outputs, and artifacts.",
-                "bestFor": ["analysis", "report generation", "format conversion", "plots", "automation"],
-                "outputAreas": ["artifacts", "scratch", "logs"],
-                "notes": [
-                    "Prefer scratch for intermediate files and artifacts for user-facing outputs.",
-                    "Useful for turning uploaded structured data into reports or downloadable files."
-                ]
-            },
-            {
-                "id": "git_lab",
-                "status": "available_now",
-                "purpose": "Work on an isolated repo worktree tied to the current session.",
-                "bestFor": ["edits", "tests", "commits", "branch work", "autonomous coding tasks"],
-                "outputAreas": ["repo", "logs"],
-                "notes": [
-                    "When a session repo is present, prefer it over the project root for edits and git operations.",
-                    "This is isolation-by-worktree, not a VM."
-                ]
-            },
-            {
-                "id": "cad_lab",
-                "status": "planned",
-                "purpose": "Future STEP/STL/3MF/CAD generation and inspection workflows.",
-                "bestFor": ["step", "stl", "3mf", "cadquery", "freecad", "openscad"],
-                "outputAreas": ["artifacts", "scratch", "logs"],
-                "notes": [
-                    "Reserved for future CAD-specific toolchains or containerized profiles."
-                ]
-            }
+fn tool_profiles_json(is_local: bool) -> Value {
+    let mut profiles = vec![
+        json!({
+            "id": "docs_lab",
+            "status": "available_now",
+            "purpose": "Document inspection, extraction, and conversion around uploaded files.",
+            "bestFor": ["pdf", "docx", "markdown", "text", "csv", "json"],
+            "outputAreas": ["artifacts", "scratch", "logs"],
+            "notes": [
+                "Use attachment paths and scratch scripts for extraction or conversion work.",
+                "PDF text extraction is still limited; the host can store PDFs and let tools/scripts inspect them."
+            ]
+        }),
+        json!({
+            "id": "python_lab",
+            "status": "available_now",
+            "purpose": "Generate scripts, reports, structured data outputs, and artifacts.",
+            "bestFor": ["analysis", "report generation", "format conversion", "plots", "automation"],
+            "outputAreas": ["artifacts", "scratch", "logs"],
+            "notes": [
+                "Prefer scratch for intermediate files and artifacts for user-facing outputs.",
+                "Useful for turning uploaded structured data into reports or downloadable files."
+            ]
+        }),
+    ];
+
+    // git_lab implies an isolated session repo worktree — only relevant for
+    // server-managed surfaces (web, blazer-remote). Local clients (TUI/ScalePad)
+    // use git directly on the project repo via the Git tool.
+    if !is_local {
+        profiles.push(json!({
+            "id": "git_lab",
+            "status": "available_now",
+            "purpose": "Work on an isolated repo worktree tied to the current session.",
+            "bestFor": ["edits", "tests", "commits", "branch work", "autonomous coding tasks"],
+            "outputAreas": ["repo", "logs"],
+            "notes": [
+                "When a session repo is present, prefer it over the project root for edits and git operations.",
+                "This is isolation-by-worktree, not a VM."
+            ]
+        }));
+    }
+
+    profiles.push(json!({
+        "id": "cad_lab",
+        "status": "planned",
+        "purpose": "Future STEP/STL/3MF/CAD generation and inspection workflows.",
+        "bestFor": ["step", "stl", "3mf", "cadquery", "freecad", "openscad"],
+        "outputAreas": ["artifacts", "scratch", "logs"],
+        "notes": [
+            "Reserved for future CAD-specific toolchains or containerized profiles."
         ]
+    }));
+
+    let mut summary = vec![
+        "docs_lab: inspect and convert document-style inputs",
+        "python_lab: script-driven analysis, reporting, and file generation",
+    ];
+    if !is_local {
+        summary.push("git_lab: isolated repo worktree for edits, commits, and experimentation");
+    }
+    summary.push("cad_lab: planned profile for STEP/STL/3MF/CAD workflows");
+
+    json!({
+        "summary": summary,
+        "profiles": profiles
     })
 }
 
@@ -272,21 +300,32 @@ pub fn build_host_capabilities_manifest(
     let backend = &routes.agent;
     let fim_backend = &routes.fim;
     let vision_backend = &routes.vision;
+    let oracle_backend = &routes.oracle;
     let cwd = std::env::current_dir().ok();
     let project_root = find_project_root(cwd.as_deref());
     let workspace_id = current_workspace_id();
     let (mcp_config_path, mcp_servers) = configured_mcp_servers();
     let has_mcp = !mcp_servers.is_empty();
     let mcp_doc_path = mcp_autoconfig_doc_path(cwd.as_ref());
-    let storage_root = PathBuf::from(&config.storage.worktrees_dir);
+    let storage_root_raw = PathBuf::from(&config.storage.worktrees_dir);
+    let storage_root = if storage_root_raw.is_absolute() {
+        storage_root_raw
+    } else {
+        std::env::current_dir()
+            .unwrap_or_default()
+            .join(&storage_root_raw)
+    };
     let workspace_memory = workspace_memory_dir(&storage_root);
     let platform_memory = platform_memory_dir(&storage_root, surface.as_str());
     let global_memory = global_memory_dir(&storage_root);
     let bubblewrap_available = bubblewrap_available();
     let server_platform = std::env::consts::OS;
+    let is_local = is_local_client(surface);
     let restrict_web_chat =
         matches!(surface, ClientSurface::Web) && workload == PromptWorkload::Chat;
-    let session_repo = if restrict_web_chat {
+    // blazer-remote session repo worktree: only for server-managed autonomous runs,
+    // never exposed to local surfaces (TUI/ScalePad) or plain web chat.
+    let session_repo = if is_local || restrict_web_chat {
         None
     } else {
         session_id.map(|sid| repo_worktree_dir(&storage_root, sid))
@@ -296,35 +335,72 @@ pub fn build_host_capabilities_manifest(
     } else {
         git_info_json(project_root.as_ref(), session_repo.as_ref())
     };
-    let workspace = session_id.map(|sid| {
-        let root = session_workspace_dir(&storage_root, sid);
+
+    // For local surfaces the agent only needs to know projectRoot (where tools
+    // actually operate). Server storage internals are irrelevant and confusing.
+    let workspace = if is_local {
+        let local_session_hint = session_id.map(|sid| {
+            format!(
+                "~/.blazer/workspaces/{}/sessions/{}/",
+                workspace_id, sid
+            )
+        });
         json!({
+            "surface": surface.as_str(),
             "workspaceId": workspace_id,
-            "sessionId": sid,
-            "sessionBound": true,
-            "workspaceRoot": workspace_root_dir(&storage_root).display().to_string(),
-            "root": root.display().to_string(),
-            "repoDir": if restrict_web_chat {
-                Value::Null
-            } else {
-                Value::String(repo_worktree_dir(&storage_root, sid).display().to_string())
-            },
-            "attachmentsDir": attachments_dir(&storage_root, sid).display().to_string(),
-            "artifactsDir": artifacts_dir(&storage_root, sid).display().to_string(),
-            "scratchDir": scratch_dir(&storage_root, sid).display().to_string(),
-            "logsDir": logs_dir(&storage_root, sid).display().to_string(),
+            "sessionId": session_id,
+            "projectRoot": project_root.as_ref().map(|p| p.display().to_string()),
+            "sessionStoredLocally": true,
+            "localSessionDir": local_session_hint,
             "memoryDir": workspace_memory.display().to_string(),
-            "preferredGenerationDir": artifacts_dir(&storage_root, sid).display().to_string(),
-            "projectRoot": if restrict_web_chat {
-                Value::Null
-            } else {
-                project_root
-                    .as_ref()
-                    .map(|path| Value::String(path.display().to_string()))
-                    .unwrap_or(Value::Null)
-            },
+            "note": "Tools operate inside projectRoot. Session transcript is stored locally by the client at localSessionDir. Server storage paths are not relevant for this surface."
         })
-    });
+    } else {
+        session_id.map(|sid| {
+            let root = session_workspace_dir(&storage_root, sid);
+            json!({
+                "workspaceId": workspace_id,
+                "sessionId": sid,
+                "sessionBound": true,
+                "workspaceRoot": workspace_root_dir(&storage_root).display().to_string(),
+                "root": root.display().to_string(),
+                "repoDir": if restrict_web_chat {
+                    Value::Null
+                } else {
+                    Value::String(repo_worktree_dir(&storage_root, sid).display().to_string())
+                },
+                "attachmentsDir": attachments_dir(&storage_root, sid).display().to_string(),
+                "artifactsDir": artifacts_dir(&storage_root, sid).display().to_string(),
+                "scratchDir": scratch_dir(&storage_root, sid).display().to_string(),
+                "logsDir": logs_dir(&storage_root, sid).display().to_string(),
+                "memoryDir": workspace_memory.display().to_string(),
+                "preferredGenerationDir": artifacts_dir(&storage_root, sid).display().to_string(),
+                "projectRoot": if restrict_web_chat {
+                    Value::Null
+                } else {
+                    project_root
+                        .as_ref()
+                        .map(|path| Value::String(path.display().to_string()))
+                        .unwrap_or(Value::Null)
+                },
+            })
+        })
+        .unwrap_or_else(|| json!({
+            "workspaceId": workspace_id,
+            "sessionId": Value::Null,
+            "sessionBound": false,
+            "workspaceRoot": workspace_root_dir(&storage_root).display().to_string(),
+            "root": Value::Null,
+            "repoDir": Value::Null,
+            "attachmentsDir": Value::Null,
+            "artifactsDir": Value::Null,
+            "scratchDir": Value::Null,
+            "logsDir": Value::Null,
+            "memoryDir": workspace_memory.display().to_string(),
+            "preferredGenerationDir": Value::Null,
+            "projectRoot": project_root.as_ref().map(|path| path.display().to_string()),
+        }))
+    };
 
     let memory_files = load_all_memory_files_with_roots(
         project_root.as_deref().or(cwd.as_deref()),
@@ -345,12 +421,14 @@ pub fn build_host_capabilities_manifest(
         })
     })
     .collect::<Vec<_>>();
+    let has_oracle = routes.configured_oracle_provider_id.is_some();
     let tool_inventory = available_host_tools_json(
         surface,
         workload,
         config.backend.allow_outbound_api,
         vision_backend.config.vision_supported,
         has_mcp,
+        has_oracle,
     );
 
     json!({
@@ -418,6 +496,15 @@ pub fn build_host_capabilities_manifest(
                     "baseUrl": vision_backend.config.base_url,
                     "model": vision_backend.config.model_name,
                     "visionSupported": vision_backend.config.vision_supported,
+                },
+                "oracle": {
+                    "configuredProviderId": routes.configured_oracle_provider_id,
+                    "providerId": oracle_backend.id,
+                    "providerKind": oracle_backend.config.provider,
+                    "providerLabel": oracle_backend.config.display_name(&oracle_backend.id),
+                    "baseUrl": oracle_backend.config.base_url,
+                    "model": oracle_backend.config.model_name,
+                    "enabled": routes.configured_oracle_provider_id.is_some(),
                 }
             }
         },
@@ -438,42 +525,46 @@ pub fn build_host_capabilities_manifest(
                 "Large chats are expected to compact automatically rather than forcing a new session."
             ]
         },
-        "workspace": workspace.unwrap_or_else(|| json!({
-            "workspaceId": workspace_id,
-            "sessionId": Value::Null,
-            "sessionBound": false,
-            "workspaceRoot": workspace_root_dir(&storage_root).display().to_string(),
-            "root": Value::Null,
-            "repoDir": Value::Null,
-            "attachmentsDir": Value::Null,
-            "artifactsDir": Value::Null,
-            "scratchDir": Value::Null,
-            "logsDir": Value::Null,
-            "memoryDir": workspace_memory.display().to_string(),
-            "preferredGenerationDir": Value::Null,
-            "projectRoot": project_root.as_ref().map(|path| path.display().to_string()),
-        })),
-        "storage": {
-            "workspaceRoot": workspace_root_dir(&storage_root).display().to_string(),
-            "workspaceMemoryDir": workspace_memory.display().to_string(),
-            "platformMemoryDir": platform_memory.display().to_string(),
-            "globalMemoryDir": global_memory.display().to_string(),
-            "sessionLayout": {
-                "conversation": "conversation.jsonl",
-                "attachments": "session-local uploaded input files",
-                "artifacts": "user-facing generated output files",
-                "scratch": "throwaway intermediate files and experiments",
-                "logs": "execution traces, conversion notes, and diagnostics",
-                "repo": "isolated git worktree for autonomous coding when available"
-            },
-            "notes": [
-                "Attachments are the input side of a session; artifacts are the output side.",
-                "Scratch is the safe place for intermediate conversion steps, extracted files, temporary scripts, and experiments.",
-                "Workspace memory is shared across sessions for the same workspace.",
-                "Platform memory is shared across the same surface on this server.",
-                "Global memory is shared across all server-backed surfaces.",
-                "For the web surface, treat this layout as the primary sandbox boundary."
-            ]
+        "workspace": workspace,
+        "storage": if is_local {
+            json!({
+                "sessionStoredLocally": true,
+                "localLayout": {
+                    "root": format!("~/.blazer/workspaces/{}/sessions/<session_id>/", workspace_id),
+                    "conversation": "conversation.jsonl",
+                    "assets": "assets/ (images and binary files, referenced by relative path)",
+                    "memory": "memory/ (session-scoped memory notes)"
+                },
+                "workspaceMemoryDir": workspace_memory.display().to_string(),
+                "notes": [
+                    "Session transcript and assets are stored locally on the client machine.",
+                    "The server provides LLM inference, MCP relay, and shared memory — not session file storage.",
+                    "File operations target projectRoot directly; no session sandbox applies."
+                ]
+            })
+        } else {
+            json!({
+                "workspaceRoot": workspace_root_dir(&storage_root).display().to_string(),
+                "workspaceMemoryDir": workspace_memory.display().to_string(),
+                "platformMemoryDir": platform_memory.display().to_string(),
+                "globalMemoryDir": global_memory.display().to_string(),
+                "sessionLayout": {
+                    "conversation": "conversation.jsonl",
+                    "attachments": "session-local uploaded input files",
+                    "artifacts": "user-facing generated output files",
+                    "scratch": "throwaway intermediate files and experiments",
+                    "logs": "execution traces, conversion notes, and diagnostics",
+                    "repo": "isolated git worktree for autonomous coding when available"
+                },
+                "notes": [
+                    "Attachments are the input side of a session; artifacts are the output side.",
+                    "Scratch is the safe place for intermediate conversion steps, extracted files, temporary scripts, and experiments.",
+                    "Workspace memory is shared across sessions for the same workspace.",
+                    "Platform memory is shared across the same surface on this server.",
+                    "Global memory is shared across all server-backed surfaces.",
+                    "For the web surface, treat this layout as the primary sandbox boundary."
+                ]
+            })
         },
         "git": git,
         "attachments": {
@@ -547,7 +638,7 @@ pub fn build_host_capabilities_manifest(
             },
             "available": tool_inventory
         },
-        "tool_profiles": tool_profiles_json(),
+        "tool_profiles": tool_profiles_json(is_local),
         "mcp": {
             "supported": true,
             "configPath": mcp_config_path,
@@ -580,7 +671,7 @@ pub fn build_host_capabilities_manifest(
             "defaultWriteScope": match surface {
                 ClientSurface::Web => "platform",
                 ClientSurface::Tauri => "platform",
-                ClientSurface::Tui | ClientSurface::HyprLink | ClientSurface::BlazerRemote => "workspace",
+                ClientSurface::Tui | ClientSurface::ScalePad | ClientSurface::BlazerRemote => "workspace",
                 ClientSurface::Unknown => "workspace",
             },
             "availableWriteScopes": ["workspace", "platform", "global"],
@@ -614,8 +705,64 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
         .and_then(|value| value.get("workload"))
         .and_then(|value| value.as_str())
         .unwrap_or("chat");
+    let is_local = matches!(surface, "tui" | "scalepad" | "unknown");
     let is_web_chat = surface == "web" && workload == "chat";
     let workspace = manifest.get("workspace").unwrap_or(&Value::Null);
+    let provider = manifest
+        .get("backend")
+        .and_then(|value| value.get("providerLabel"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("server backend");
+    let model = manifest
+        .get("backend")
+        .and_then(|value| value.get("model"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("unspecified");
+    let fim_model = manifest
+        .get("backend")
+        .and_then(|value| value.get("routes"))
+        .and_then(|value| value.get("fim"))
+        .and_then(|value| value.get("model"))
+        .and_then(|value| value.as_str())
+        .unwrap_or(model);
+    let vision_model = manifest
+        .get("backend")
+        .and_then(|value| value.get("routes"))
+        .and_then(|value| value.get("vision"))
+        .and_then(|value| value.get("model"))
+        .and_then(|value| value.as_str())
+        .unwrap_or(fim_model);
+    let mcp_servers = manifest
+        .get("mcp")
+        .and_then(|value| value.get("configuredServers"))
+        .and_then(|value| value.as_array())
+        .map(|servers| {
+            servers
+                .iter()
+                .filter_map(|server| server.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mcp_hint = if mcp_servers.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nConfigured MCP servers: {}. If you need MCP details or setup instructions, call host_capabilities(\"mcp\") before relying on them.",
+            mcp_servers.join(", ")
+        )
+    };
+
+    if is_local {
+        let project_root = workspace
+            .get("projectRoot")
+            .and_then(|value| value.as_str())
+            .unwrap_or("(project root not detected)");
+        return format!(
+            "Agent backend: {} / {}. FIM backend model: {}. Vision backend model: {}.\nWorking directory (projectRoot): {}. Use file and git tools directly against projectRoot.\nSession transcript stored locally by the client. Call host_capabilities(topic?) for details on tools, memory, git, mcp, backend.{}",
+            provider, model, fim_model, vision_model, project_root, mcp_hint
+        );
+    }
+
     let artifacts_dir = workspace
         .get("artifactsDir")
         .and_then(|value| value.as_str())
@@ -641,30 +788,6 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
         .and_then(|value| value.get("sessionBranch"))
         .and_then(|value| value.as_str())
         .filter(|value| !value.is_empty());
-    let provider = manifest
-        .get("backend")
-        .and_then(|value| value.get("providerLabel"))
-        .and_then(|value| value.as_str())
-        .unwrap_or("server backend");
-    let model = manifest
-        .get("backend")
-        .and_then(|value| value.get("model"))
-        .and_then(|value| value.as_str())
-        .unwrap_or("unspecified");
-    let fim_model = manifest
-        .get("backend")
-        .and_then(|value| value.get("routes"))
-        .and_then(|value| value.get("fim"))
-        .and_then(|value| value.get("model"))
-        .and_then(|value| value.as_str())
-        .unwrap_or(model);
-    let vision_model = manifest
-        .get("backend")
-        .and_then(|value| value.get("routes"))
-        .and_then(|value| value.get("vision"))
-        .and_then(|value| value.get("model"))
-        .and_then(|value| value.as_str())
-        .unwrap_or(fim_model);
     let isolation_mode = manifest
         .get("runtime")
         .and_then(|value| value.get("isolationMode"))
@@ -675,25 +798,6 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
         .and_then(|value| value.get("bubblewrapAvailable"))
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
-    let mcp_servers = manifest
-        .get("mcp")
-        .and_then(|value| value.get("configuredServers"))
-        .and_then(|value| value.as_array())
-        .map(|servers| {
-            servers
-                .iter()
-                .filter_map(|server| server.as_str().map(str::to_string))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let mcp_hint = if mcp_servers.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\nConfigured MCP servers: {}. If you need MCP details or setup instructions, call host_capabilities(\"mcp\") before relying on them.",
-            mcp_servers.join(", ")
-        )
-    };
     let git_hint = match (repo_dir, session_branch) {
         _ if is_web_chat => String::new(),
         (Some(repo_dir), Some(branch)) => format!(

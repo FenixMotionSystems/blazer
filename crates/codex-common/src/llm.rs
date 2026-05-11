@@ -96,7 +96,7 @@ impl ChatMessage {
             images: vec![],
         }
     }
- 
+
     /// Create a user message that includes image attachments.
     pub fn with_images(
         role: impl Into<String>,
@@ -829,6 +829,8 @@ impl LlmProvider for OpenAiCompatClient {
             let start = Instant::now();
             let mut tok_pred: usize = 0;
             let mut tok_eval: usize = 0;
+            // When the server provides usage counts we trust those and stop counting manually.
+            let mut got_server_usage = false;
 
             let res: Result<(), String> = async {
                 let messages = Self::build_messages(&input, vision_supported);
@@ -863,15 +865,22 @@ impl LlmProvider for OpenAiCompatClient {
                         }
                         item = stream.next() => match item {
                             Some(Ok(response)) => {
-                                // Usage is in the final chunk (most servers)
+                                // Usage arrives in the last chunk on most servers.
+                                // Prefer server-reported counts over our manual fallback.
                                 if let Some(usage) = &response.usage {
                                     tok_eval = usage.prompt_tokens as usize;
                                     tok_pred = usage.completion_tokens as usize;
+                                    got_server_usage = true;
                                 }
                                 for choice in &response.choices {
                                     if let Some(ref content) = choice.delta.content {
                                         if !content.is_empty() {
-                                            tok_pred += 1;
+                                            // Only count manually when server doesn't report usage,
+                                            // to avoid double-counting when usage + content arrive
+                                            // in the same chunk.
+                                            if !got_server_usage {
+                                                tok_pred += 1;
+                                            }
                                             let _ = tx
                                                 .send(StreamEvent::Token { content: content.clone() })
                                                 .await;

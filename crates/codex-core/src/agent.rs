@@ -11,8 +11,19 @@ use crate::compaction::{
     check_compaction, estimate_conversation_tokens, estimate_tokens, parse_compaction_output,
     CompactionConfig, CompactionDecision, COMPACTION_PROMPT,
 };
+use crate::context_metrics::estimate_context_window_tokens;
 use crate::hooks::AgentHook;
 use crate::protocol::{AgentMessage, HostMessage, ToolResult};
+
+/// Decision returned by `wait_for_tool_approval`.
+enum ToolApprovalDecision {
+    /// User (or policy) approved — server should execute the tool.
+    Approved,
+    /// Client executed the tool locally and is providing the result.
+    ApprovedWithResult { result: String, is_error: bool },
+    /// User rejected the tool.
+    Rejected,
+}
 use crate::session::{
     now_ts, session_plans_dir, session_todos_path, workspace_plans_dir, workspace_todos_path,
     SessionEntry, SessionStore,
@@ -78,6 +89,16 @@ pub struct Agent {
 
     // Tracks paths read this session so EditFile can auto-read before editing
     files_read_this_session: std::collections::HashSet<String>,
+
+    // Oracle escalation tracking
+    oracle_call_count: u32,
+
+    // Rewind store for file snapshots
+    rewind_store: crate::tools::rewind::RewindStore,
+
+    // Model/provider metadata for JSONL persistence
+    model_name: Option<String>,
+    provider_id: Option<String>,
 }
 
 #[async_trait]
@@ -118,6 +139,9 @@ pub struct AgentConfig {
     pub auto_approve_read_only: bool,
     pub ask_user_tool_enabled: bool,
     pub permission_mode: PermissionMode,
+    /// Number of oracle consultations after which an escalation prompt is generated.
+    /// 0 = never escalate automatically.
+    pub oracle_escalation_threshold: u32,
 }
 
 impl Default for AgentConfig {
@@ -128,6 +152,7 @@ impl Default for AgentConfig {
             auto_approve_read_only: true,
             ask_user_tool_enabled: true,
             permission_mode: PermissionMode::Default,
+            oracle_escalation_threshold: 3,
         }
     }
 }
@@ -179,11 +204,45 @@ pub struct AskUserResponse {
 // =============================================================================
 
 impl Agent {
+    pub fn permission_mode_system_prompt(mode: &PermissionMode) -> &'static str {
+        match mode {
+            PermissionMode::Default => concat!(
+                "## Permission mode: default\n",
+                "Read-only tools (read_file, list_dir, grep, glob, tool_search, host_capabilities, artifact_list, artifact_read, memory_index, memory_read) execute automatically.\n",
+                "Write/edit/bash/git tools require explicit user approval for each call.\n",
+                "Work methodically: plan before acting, ask if uncertain, prefer small reversible changes."
+            ),
+            PermissionMode::AcceptEdits => concat!(
+                "## Permission mode: accept-edits\n",
+                "All file reads and edits (read_file, write_file, edit_file, move_file, copy_file) execute automatically without asking.\n",
+                "Bash and git still require user approval.\n",
+                "Always inspect the relevant file or range before changing it; prefer focused edits over blind rewrites.\n",
+                "You may apply changes directly; the user has opted into automatic edits."
+            ),
+            PermissionMode::BypassPermissions => concat!(
+                "## Permission mode: autonomous (bypass-permissions)\n",
+                "ALL tools execute automatically without user approval — you have full agent autonomy.\n",
+                "Work decisively and efficiently. Read, edit, run, and verify without pausing for confirmation.\n",
+                "Still respect security rules (blocked paths, forbidden commands). Always verify before publishing."
+            ),
+            PermissionMode::Plan => concat!(
+                "## Permission mode: plan (read-only)\n",
+                "ONLY read-only inspection tools are available: read_file, list_dir, grep, glob, tool_search, host_capabilities, artifact_list, artifact_read, memory_index, memory_read, ask_user.\n",
+                "Do NOT attempt write_file, edit_file, bash, git, workspace_exec, or any destructive tool — they will be blocked.\n",
+                "Your job is to inspect, analyze, and produce a concrete plan or report. No direct file changes."
+            ),
+        }
+    }
+
     pub fn state(&self) -> &AgentState {
         &self.state
     }
 
     fn allows_tool_without_host_approval(&self, tool_type: &ToolType) -> bool {
+        // OracleCall ALWAYS requires user approval — it costs money/tokens even in bypass mode
+        if matches!(tool_type, ToolType::OracleCall) {
+            return false;
+        }
         if matches!(tool_type, ToolType::AskUser) {
             return true;
         }
@@ -245,9 +304,26 @@ impl Agent {
         !self.allows_tool_without_host_approval(tool_type)
     }
 
-    async fn wait_for_tool_approval(&mut self, tool_id: &str) -> anyhow::Result<bool> {
+    fn combined_system_prompt(&self) -> String {
+        format!(
+            "{}\n\n{}",
+            build_tool_definitions(self.tool_runtime_hint.as_deref(), &self.prompt_tools),
+            self.system_prompt
+        )
+    }
+
+    fn estimated_context_tokens_now(&self, next_user_input: Option<&str>) -> usize {
+        let entries = self.session.load().unwrap_or_default();
+        let system_prompt = self.combined_system_prompt();
+        estimate_context_window_tokens(&entries, next_user_input, Some(system_prompt.as_str()))
+    }
+
+    async fn wait_for_tool_approval(
+        &mut self,
+        tool_id: &str,
+    ) -> anyhow::Result<ToolApprovalDecision> {
         let Some(mut host_rx) = self.host_rx.take() else {
-            return Ok(true);
+            return Ok(ToolApprovalDecision::Approved);
         };
 
         self.set_state(AgentState::AwaitingToolApproval {
@@ -265,12 +341,19 @@ impl Agent {
                         Some(HostMessage::ApproveTool {
                             tool_id: approved_id,
                         }) if approved_id == tool_id => {
-                            break Ok(true);
+                            break Ok(ToolApprovalDecision::Approved);
+                        }
+                        Some(HostMessage::ApproveWithResult {
+                            tool_id: approved_id,
+                            result,
+                            is_error,
+                        }) if approved_id == tool_id => {
+                            break Ok(ToolApprovalDecision::ApprovedWithResult { result, is_error });
                         }
                         Some(HostMessage::RejectTool {
                             tool_id: rejected_id,
                         }) if rejected_id == tool_id => {
-                            break Ok(false);
+                            break Ok(ToolApprovalDecision::Rejected);
                         }
                         Some(HostMessage::Cancel) => {
                             self.cancel.cancel();
@@ -537,6 +620,61 @@ impl Agent {
     // Main entry point — called by WS handler / TUI for each user message
     // -------------------------------------------------------------------------
 
+    pub async fn run_with_images(
+        &mut self,
+        user_input: String,
+        images: Vec<codex_common::llm::ImageAttachment>,
+    ) -> anyhow::Result<()> {
+        let ts = now_ts();
+        let assets_dir = self.session.assets_dir();
+        let _ = std::fs::create_dir_all(&assets_dir);
+
+        let mut resolved_images: Vec<codex_common::llm::ImageAttachment> = Vec::new();
+        for img in &images {
+            let src = std::path::Path::new(&img.path);
+            let file_name = src
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("{}.png", uuid::Uuid::new_v4()));
+            // Copy to session assets dir so the image travels with the session
+            let dest = assets_dir.join(&file_name);
+            let stored_path = if std::fs::copy(src, &dest).is_ok() {
+                dest.to_string_lossy().into_owned()
+            } else {
+                img.path.clone()
+            };
+            let size_bytes = std::fs::metadata(&stored_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let _ = self.session.append(&SessionEntry::Attachment {
+                file_id: uuid::Uuid::new_v4().to_string(),
+                original_name: file_name,
+                stored_path: stored_path.clone(),
+                mime_type: img.mime_type.clone(),
+                kind: "image".to_string(),
+                size_bytes,
+                preview: None,
+                ts: ts.clone(),
+            });
+            resolved_images.push(codex_common::llm::ImageAttachment {
+                path: stored_path,
+                mime_type: img.mime_type.clone(),
+            });
+        }
+
+        let _ = self.session.append(&SessionEntry::User {
+            content: user_input.clone(),
+            ts,
+        });
+        if resolved_images.is_empty() {
+            self.history.push(ChatMessage::text("user", &user_input));
+        } else {
+            self.history
+                .push(ChatMessage::with_images("user", &user_input, resolved_images));
+        }
+        self.run_loop_from_history(&user_input).await
+    }
+
     pub async fn run_autonomous_loop(&mut self, user_input: String) -> anyhow::Result<()> {
         // 1. Persist + add to history
         let ts = now_ts();
@@ -545,9 +683,13 @@ impl Agent {
             ts,
         });
         self.history.push(ChatMessage::text("user", &user_input));
+        self.run_loop_from_history(user_input.as_str()).await
+    }
 
+    async fn run_loop_from_history(&mut self, user_input: &str) -> anyhow::Result<()> {
         let max_iter = self.config.max_iterations;
-        let mut total_tokens: usize = 0;
+        let mut total_output_tokens: usize = 0;
+        let mut total_input_tokens: usize = 0;
         let mut total_duration_ms: u64 = 0;
 
         for _iter in 0..max_iter {
@@ -577,11 +719,7 @@ impl Agent {
             }
 
             // 2. Build ChatInput
-            let mut system = format!(
-                "{}\n\n{}",
-                build_tool_definitions(self.tool_runtime_hint.as_deref(), &self.prompt_tools),
-                self.system_prompt
-            );
+            let mut system = self.combined_system_prompt();
             if !dynamic_reminders.is_empty() {
                 system.push_str("\n\n<system_reminders>\n");
                 for rem in dynamic_reminders {
@@ -620,8 +758,8 @@ impl Agent {
                     }
                     StreamEvent::Done {
                         tokens_predicted,
+                        tokens_evaluated,
                         duration_ms,
-                        ..
                     } => {
                         // Flush any buffered content (e.g. partial tag at end of stream)
                         for msg in parser.flush() {
@@ -633,7 +771,21 @@ impl Agent {
                             }
                         }
                         self.current_tokens += tokens_predicted;
-                        total_tokens += tokens_predicted;
+                        total_output_tokens += tokens_predicted;
+                        if tokens_evaluated > 0 {
+                            total_input_tokens += tokens_evaluated;
+                        } else {
+                            // Server omitted usage — estimate from current history so
+                            // ResponseComplete carries a meaningful token count.
+                            let estimated = estimate_conversation_tokens(
+                                &self
+                                    .history
+                                    .iter()
+                                    .map(|m| (m.role.clone(), m.content.clone()))
+                                    .collect::<Vec<_>>(),
+                            );
+                            total_input_tokens = total_input_tokens.max(estimated);
+                        }
                         total_duration_ms += duration_ms;
                         // NOTE: do NOT send ResponseComplete here — the loop may continue
                         // with more tool calls. ResponseComplete is sent only when the
@@ -657,12 +809,13 @@ impl Agent {
 
             if self.cancel.is_cancelled() {
                 tracing::info!("Agent generation cancelled by user.");
+                let estimated_context_tokens = self.estimated_context_tokens_now(None);
                 let _ = self
                     .event_tx
                     .send(AgentMessage::ResponseComplete {
-                        tokens_used: total_tokens,
+                        tokens_used: total_input_tokens + total_output_tokens,
                         duration_ms: total_duration_ms,
-                        estimated_context_tokens: self.current_tokens,
+                        estimated_context_tokens,
                         max_context_tokens: self.compaction_config.max_context_tokens,
                         compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
                     })
@@ -682,6 +835,10 @@ impl Agent {
                 content: full_response.clone(),
                 thinking: thinking_opt.clone(),
                 ts,
+                input_tokens: Some(total_input_tokens as u64),
+                output_tokens: Some(total_output_tokens as u64),
+                model: self.model_name.clone(),
+                provider: self.provider_id.clone(),
             });
             let mut history_msg = ChatMessage::text("assistant", &full_response);
             history_msg.thinking = thinking_opt;
@@ -704,12 +861,13 @@ impl Agent {
                 self.capture_post_model_turn_reminders().await;
                 self.check_and_trigger_compaction().await?;
                 // No more tool calls → agent loop is truly done
+                let estimated_context_tokens = self.estimated_context_tokens_now(None);
                 let _ = self
                     .event_tx
                     .send(AgentMessage::ResponseComplete {
-                        tokens_used: total_tokens,
+                        tokens_used: total_input_tokens + total_output_tokens,
                         duration_ms: total_duration_ms,
-                        estimated_context_tokens: self.current_tokens,
+                        estimated_context_tokens,
                         max_context_tokens: self.compaction_config.max_context_tokens,
                         compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
                     })
@@ -763,9 +921,12 @@ impl Agent {
                     })
                     .await;
 
+                // Precomputed result from client-side execution (ApproveWithResult path).
+                let mut precomputed_result: Option<String> = None;
+
                 if requires_approval {
                     match self.wait_for_tool_approval(&tool_id).await {
-                        Ok(true) => {
+                        Ok(ToolApprovalDecision::Approved) => {
                             self.set_state(AgentState::ExecutingTool {
                                 tool_id: tool_id.clone(),
                             })
@@ -779,7 +940,15 @@ impl Agent {
                                 })
                                 .await;
                         }
-                        Ok(false) => {
+                        Ok(ToolApprovalDecision::ApprovedWithResult { result, .. }) => {
+                            // Client executed the tool locally — skip server execution.
+                            precomputed_result = Some(result);
+                            self.set_state(AgentState::ExecutingTool {
+                                tool_id: tool_id.clone(),
+                            })
+                            .await?;
+                        }
+                        Ok(ToolApprovalDecision::Rejected) => {
                             let reason = "La herramienta fue rechazada por el usuario.".to_string();
                             let _ = self
                                 .event_tx
@@ -816,16 +985,20 @@ impl Agent {
                     .await?;
                 }
 
-                // Hook pre tool
-                for hook in &self.hooks {
-                    let _ = hook.pre_tool_use(crate::hooks::HookToolContext {
-                        name: &call.name,
-                        args: &call.arguments,
-                    });
+                // Hook pre tool (skip if result was pre-computed by client)
+                if precomputed_result.is_none() {
+                    for hook in &self.hooks {
+                        let _ = hook.pre_tool_use(crate::hooks::HookToolContext {
+                            name: &call.name,
+                            args: &call.arguments,
+                        });
+                    }
                 }
 
-                // Execute (no pause-for-approval in Phase 1; host receives ToolRequest for UI only)
-                let result_str = if matches!(
+                // Execute — or use client-provided result if the client already ran the tool.
+                let result_str = if let Some(precomputed) = precomputed_result {
+                    precomputed
+                } else if matches!(
                     tool_type,
                     ToolType::TodoCreate
                         | ToolType::TodoEdit
@@ -946,12 +1119,118 @@ impl Agent {
                         ),
                         Err(error) => format!("Error: {}", error),
                     }
+                } else if tool_type == ToolType::OracleCall {
+                    self.handle_oracle_call(&call.arguments, &tool_id).await
                 } else {
-                    // ReadFile-before-EditFile/WriteFile: auto-read if not yet read this session
+                    // Read before mutating files so the model has concrete context.
                     if matches!(tool_type, ToolType::EditFile | ToolType::WriteFile) {
                         if let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) {
-                            if !self.files_read_this_session.contains(path) {
-                                let read_args = serde_json::json!({ "path": path });
+                            let mut read_args = serde_json::json!({
+                                "path": path,
+                                "offset": 1,
+                                "limit": 250
+                            });
+
+                            if tool_type == ToolType::EditFile {
+                                if let Some(edits) =
+                                    call.arguments.get("edits").and_then(|v| v.as_array())
+                                {
+                                    let min_line = edits
+                                        .iter()
+                                        .filter_map(|edit| {
+                                            edit.get("start_line").and_then(|v| v.as_u64())
+                                        })
+                                        .min()
+                                        .unwrap_or(1)
+                                        .max(1);
+                                    let max_line = edits
+                                        .iter()
+                                        .filter_map(|edit| {
+                                            edit.get("end_line").and_then(|v| v.as_u64())
+                                        })
+                                        .max()
+                                        .unwrap_or(min_line)
+                                        .max(min_line);
+                                    let offset = min_line.saturating_sub(3).max(1);
+                                    let span = max_line.saturating_sub(offset).saturating_add(4);
+                                    let limit = span.max(8).min(250);
+                                    read_args = serde_json::json!({
+                                        "path": path,
+                                        "offset": offset,
+                                        "limit": limit
+                                    });
+                                    if let Ok(read_result) = self
+                                        .tool_executor
+                                        .execute(ToolType::ReadFile, read_args)
+                                        .await
+                                    {
+                                        self.files_read_this_session.insert(path.to_string());
+                                        tracing::debug!(
+                                            "auto-read targeted range in '{}' before edit_file; forcing a second model pass",
+                                            path
+                                        );
+                                        let silent_id = format!("auto-read-{}", &tool_id[..8]);
+                                        let _ = self
+                                            .event_tx
+                                            .send(AgentMessage::ToolCompleted {
+                                                tool_id: silent_id,
+                                                result: ToolResult {
+                                                    success: true,
+                                                    output: read_result.output,
+                                                    error: None,
+                                                },
+                                            })
+                                            .await;
+                                    }
+
+                                    let message = format!(
+                                        "edit_file on '{}' paused after targeted inspection. Review the freshly read lines and retry in a second step with the exact replacement or corrected ranges.",
+                                        path
+                                    );
+                                    let _ = self
+                                        .event_tx
+                                        .send(AgentMessage::ToolCompleted {
+                                            tool_id: tool_id.clone(),
+                                            result: ToolResult {
+                                                success: false,
+                                                output: String::new(),
+                                                error: Some(message.clone()),
+                                            },
+                                        })
+                                        .await;
+                                    tool_results_block.push_str(&format!(
+                                        "[Tool: {}]\nError: {}\n\n",
+                                        call.name, message
+                                    ));
+                                    continue;
+                                } else if !self.files_read_this_session.contains(path) {
+                                    let message = format!(
+                                        "edit_file on '{}' requires inspecting the exact target first. Call read_file for the relevant range, then retry with the exact text or explicit line edits.",
+                                        path
+                                    );
+                                    let _ = self
+                                        .event_tx
+                                        .send(AgentMessage::ToolCompleted {
+                                            tool_id: tool_id.clone(),
+                                            result: ToolResult {
+                                                success: false,
+                                                output: String::new(),
+                                                error: Some(message.clone()),
+                                            },
+                                        })
+                                        .await;
+                                    tool_results_block.push_str(&format!(
+                                        "[Tool: {}]\nError: {}\n\n",
+                                        call.name, message
+                                    ));
+                                    continue;
+                                }
+                            }
+
+                            if matches!(tool_type, ToolType::WriteFile)
+                                || (tool_type == ToolType::EditFile
+                                    && call.arguments.get("edits").is_none())
+                            {
                                 if let Ok(read_result) = self
                                     .tool_executor
                                     .execute(ToolType::ReadFile, read_args)
@@ -959,11 +1238,10 @@ impl Agent {
                                 {
                                     self.files_read_this_session.insert(path.to_string());
                                     tracing::debug!(
-                                        "auto-read '{}' before {} (not read this session)",
+                                        "auto-read '{}' before {} to ground the mutation",
                                         path,
                                         call.name
                                     );
-                                    // Emit a silent tool event so the host can show the auto-read
                                     let silent_id = format!("auto-read-{}", &tool_id[..8]);
                                     let _ = self
                                         .event_tx
@@ -978,6 +1256,13 @@ impl Agent {
                                         .await;
                                 }
                             }
+                        }
+                    }
+
+                    // Snapshot files before write operations for potential rewind
+                    if matches!(tool_type, ToolType::WriteFile | ToolType::EditFile) {
+                        if let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) {
+                            self.rewind_store.snapshot_before(&tool_id, path);
                         }
                     }
 
@@ -1126,6 +1411,11 @@ impl Agent {
             HostMessage::ApproveTool { tool_id } => {
                 self.tool_executor.approve_tool(&tool_id).await?;
             }
+            HostMessage::ApproveWithResult { tool_id, .. } => {
+                // Handled inside wait_for_tool_approval via the channel.
+                // If this arrives out-of-band just treat it as a plain approval.
+                self.tool_executor.approve_tool(&tool_id).await?;
+            }
             HostMessage::RejectTool { tool_id } => {
                 self.tool_executor.reject_tool(&tool_id).await?;
             }
@@ -1150,6 +1440,10 @@ impl Agent {
     // -------------------------------------------------------------------------
 
     async fn check_and_trigger_compaction(&mut self) -> anyhow::Result<()> {
+        if self.estimated_context_tokens_now(None) < self.compaction_config.trigger_threshold() {
+            return Ok(());
+        }
+
         let pairs = self
             .history
             .iter()
@@ -1263,13 +1557,7 @@ impl Agent {
         self.history = std::iter::once(ChatMessage::text("user", compacted_message))
             .chain(recent.into_iter())
             .collect();
-        self.current_tokens = estimate_conversation_tokens(
-            &self
-                .history
-                .iter()
-                .map(|message| (message.role.clone(), message.content.clone()))
-                .collect::<Vec<_>>(),
-        );
+        self.current_tokens = self.estimated_context_tokens_now(None);
 
         let _ = self
             .event_tx
@@ -1326,6 +1614,158 @@ impl Agent {
         let _ = self.persist_plan_markdown(&title, "Approved plan", &plan);
         self.set_state(AgentState::ExecutingPlan).await?;
         Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // OracleCall — local model consults a cloud oracle when stuck
+    // -------------------------------------------------------------------------
+
+    async fn handle_oracle_call(&mut self, args: &serde_json::Value, tool_id: &str) -> String {
+        let stuck_on = args
+            .get("stuck_on")
+            .and_then(|v| v.as_str())
+            .unwrap_or("(not specified)");
+        let question = args
+            .get("question")
+            .and_then(|v| v.as_str())
+            .unwrap_or("(not specified)");
+        let context_summary = args
+            .get("context_summary")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let relevant_files: Vec<String> = args
+            .get("relevant_files")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let oracle = match &self.oracle_provider {
+            Some(p) => Arc::clone(p),
+            None => {
+                return "oracle_call: no oracle provider configured. Add an 'oracle_provider' key to [backend] in your codex-server.toml pointing to a cloud provider (e.g. anthropic, openai).".to_string();
+            }
+        };
+
+        // Read relevant file contents (truncated to avoid burning oracle tokens)
+        let mut file_section = String::new();
+        for path in &relevant_files {
+            match tokio::fs::read_to_string(path).await {
+                Ok(content) => {
+                    let truncated = if content.len() > 6000 {
+                        format!("{}…[truncated at 6000 chars]", &content[..6000])
+                    } else {
+                        content
+                    };
+                    file_section.push_str(&format!("\n\n### {}\n```\n{}\n```", path, truncated));
+                }
+                Err(_) => {
+                    file_section.push_str(&format!("\n\n### {} (could not read)", path));
+                }
+            }
+        }
+
+        let oracle_prompt = format!(
+            "A local coding agent is stuck and needs your guidance. Please provide clear, actionable advice.\n\n## What the agent is stuck on\n{}\n\n## Context / what was already tried\n{}\n\n## Specific question\n{}{}",
+            stuck_on,
+            if context_summary.is_empty() { "(none provided)" } else { context_summary },
+            question,
+            if file_section.is_empty() { String::new() } else { format!("\n\n## Relevant files{}", file_section) }
+        );
+
+        let _ = self
+            .event_tx
+            .send(AgentMessage::ToolProgress {
+                tool_id: tool_id.to_string(),
+                percent: 0,
+                message: "Consulting oracle...".into(),
+            })
+            .await;
+
+        let input = codex_common::llm::ChatInput {
+            system: concat!(
+                "You are a senior software architect being consulted by a local AI coding agent that is stuck.\n",
+                "Provide clear, specific, and actionable guidance.\n",
+                "Focus on the root cause and the most direct path to resolution.\n",
+                "Explain the key insight or approach rather than writing full implementations.\n",
+                "Be concise but complete — the agent needs to understand WHY, not just WHAT."
+            ).to_string(),
+            messages: vec![codex_common::llm::ChatMessage::text("user", &oracle_prompt)],
+        };
+
+        let mut rx = oracle.stream_completion(input, self.cancel.clone());
+        let mut oracle_response = String::new();
+        while let Some(event) = rx.recv().await {
+            match event {
+                codex_common::llm::StreamEvent::Token { content } => {
+                    oracle_response.push_str(&content)
+                }
+                codex_common::llm::StreamEvent::Done { .. } => break,
+                codex_common::llm::StreamEvent::Error { message } => {
+                    return format!("oracle_call error: {}", message);
+                }
+            }
+        }
+
+        self.oracle_call_count += 1;
+
+        let threshold = self.config.oracle_escalation_threshold;
+        if threshold > 0 && self.oracle_call_count >= threshold {
+            let escalation = self.generate_escalation_prompt(
+                stuck_on,
+                question,
+                context_summary,
+                &oracle_response,
+            );
+            return format!(
+                "{}\n\n---\n\n⚠️ **Oracle escalation threshold reached** ({}/{} consultations without resolution).\n\nHere is a ready-to-paste prompt for Claude Code, GitHub Copilot, or another capable agent:\n\n```\n{}\n```\n\nPlease share this with a capable external model or review the problem yourself.",
+                oracle_response,
+                self.oracle_call_count,
+                threshold,
+                escalation
+            );
+        }
+
+        oracle_response
+    }
+
+    fn generate_escalation_prompt(
+        &self,
+        stuck_on: &str,
+        question: &str,
+        context_summary: &str,
+        oracle_response: &str,
+    ) -> String {
+        let history_snippet = self
+            .history
+            .iter()
+            .rev()
+            .take(6)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|m| {
+                let snippet = if m.content.len() > 400 {
+                    format!("{}…", &m.content[..400])
+                } else {
+                    m.content.clone()
+                };
+                format!("[{}]: {}", m.role.to_uppercase(), snippet)
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+
+        format!(
+            "I'm working on a coding problem where my AI assistant has gotten stuck after several attempts, including consulting an oracle model.\n\n## Problem\n{}\n\n## Specific question\n{}\n\n## Context / what was tried\n{}\n\n## What the oracle suggested (did not fully resolve)\n{}\n\n## Recent conversation context\n{}\n\nPlease help me find a definitive solution. I need a concrete, working approach.",
+            stuck_on,
+            question,
+            if context_summary.is_empty() { "(not provided)" } else { context_summary },
+            oracle_response,
+            history_snippet
+        )
     }
 
     pub async fn handle_todo_update(&mut self, args: serde_json::Value) -> anyhow::Result<String> {
@@ -1560,6 +2000,8 @@ pub struct AgentBuilder {
     host_rx: Option<mpsc::UnboundedReceiver<HostMessage>>,
     injection_rx: Option<mpsc::UnboundedReceiver<String>>,
     cancel_token: Option<CancellationToken>,
+    model_name: Option<String>,
+    provider_id: Option<String>,
 }
 
 impl AgentBuilder {
@@ -1583,7 +2025,19 @@ impl AgentBuilder {
             host_rx: None,
             injection_rx: None,
             cancel_token: None,
+            model_name: None,
+            provider_id: None,
         }
+    }
+
+    pub fn model_name(mut self, name: String) -> Self {
+        self.model_name = Some(name);
+        self
+    }
+
+    pub fn provider_id(mut self, id: String) -> Self {
+        self.provider_id = Some(id);
+        self
     }
 
     pub fn host_message_receiver(mut self, rx: mpsc::UnboundedReceiver<HostMessage>) -> Self {
@@ -1676,6 +2130,11 @@ impl AgentBuilder {
         self
     }
 
+    pub fn oracle_escalation_threshold(mut self, threshold: u32) -> Self {
+        self.config.oracle_escalation_threshold = threshold;
+        self
+    }
+
     pub fn agent_definition(mut self, definition: AgentDefinition) -> Self {
         self.config.permission_mode = definition.permission_mode.clone();
         if let Some(max_iterations) = definition.max_iterations {
@@ -1722,6 +2181,8 @@ impl AgentBuilder {
             host_rx,
             injection_rx,
             cancel_token,
+            model_name,
+            provider_id,
         } = self;
         let main_provider =
             main_provider.ok_or_else(|| anyhow::anyhow!("main_provider is required"))?;
@@ -1737,10 +2198,7 @@ impl AgentBuilder {
             }
         };
         let (todo_path, plans_dir) = if let Some(ref ws_root) = workspace_root {
-            (
-                workspace_todos_path(ws_root),
-                workspace_plans_dir(ws_root),
-            )
+            (workspace_todos_path(ws_root), workspace_plans_dir(ws_root))
         } else {
             (
                 session_todos_path(&base_dir, &sid),
@@ -1766,53 +2224,39 @@ impl AgentBuilder {
                 | SessionEntry::Attachment { .. }
                 | SessionEntry::Artifact { .. }
                 | SessionEntry::SessionStart { .. }
-                | SessionEntry::SessionMeta { .. } => None,
+                | SessionEntry::SessionMeta { .. }
+                | SessionEntry::CompactionLink { .. } => None,
             })
             .collect::<Vec<_>>();
-        let current_tokens = estimate_conversation_tokens(
-            &history
-                .iter()
-                .map(|message| (message.role.clone(), message.content.clone()))
-                .collect::<Vec<_>>(),
-        );
+        let persisted_entries = session.load()?;
         let todo_list = TodoList::load_from_path(&todo_path).unwrap_or_default();
         let permission_mode = agent_definition
             .as_ref()
             .map(|definition| definition.permission_mode.clone())
             .unwrap_or_else(|| config.permission_mode.clone());
-        let mode_block = match &permission_mode {
-            PermissionMode::Default => concat!(
-                "## Permission mode: default\n",
-                "Read-only tools (read_file, list_dir, grep, glob, tool_search, host_capabilities, artifact_list, artifact_read, memory_index, memory_read) execute automatically.\n",
-                "Write/edit/bash/git tools require explicit user approval for each call.\n",
-                "Work methodically: plan before acting, ask if uncertain, prefer small reversible changes."
-            ),
-            PermissionMode::AcceptEdits => concat!(
-                "## Permission mode: accept-edits\n",
-                "All file reads and edits (read_file, write_file, edit_file, move_file, copy_file) execute automatically without asking.\n",
-                "Bash and git still require user approval.\n",
-                "You may apply changes directly; the user has opted into automatic edits."
-            ),
-            PermissionMode::BypassPermissions => concat!(
-                "## Permission mode: autonomous (bypass-permissions)\n",
-                "ALL tools execute automatically without user approval — you have full agent autonomy.\n",
-                "Work decisively and efficiently. Read, edit, run, and verify without pausing for confirmation.\n",
-                "Still respect security rules (blocked paths, forbidden commands). Always verify before publishing."
-            ),
-            PermissionMode::Plan => concat!(
-                "## Permission mode: plan (read-only)\n",
-                "ONLY read-only inspection tools are available: read_file, list_dir, grep, glob, tool_search, host_capabilities, artifact_list, artifact_read, memory_index, memory_read, ask_user.\n",
-                "Do NOT attempt write_file, edit_file, bash, git, workspace_exec, or any destructive tool — they will be blocked.\n",
-                "Your job is to inspect, analyze, and produce a concrete plan or report. No direct file changes."
-            ),
-        };
+        let mode_block = Agent::permission_mode_system_prompt(&permission_mode);
         let system_prompt = match &agent_definition {
             Some(definition) if !definition.system_prompt.trim().is_empty() => {
-                format!("{}\n\n{}\n\n{}", definition.system_prompt.trim(), mode_block, system_prompt)
+                format!(
+                    "{}\n\n{}\n\n{}",
+                    definition.system_prompt.trim(),
+                    mode_block,
+                    system_prompt
+                )
             }
             _ => format!("{}\n\n{}", mode_block, system_prompt),
         };
         let prompt_tools = prompt_tools_from_host_manifest(host_capabilities_manifest.as_deref());
+        let full_system_prompt = format!(
+            "{}\n\n{}",
+            build_tool_definitions(tool_runtime_hint.as_deref(), &prompt_tools),
+            system_prompt
+        );
+        let current_tokens = estimate_context_window_tokens(
+            &persisted_entries,
+            None,
+            Some(full_system_prompt.as_str()),
+        );
 
         Ok(Agent {
             config,
@@ -1846,6 +2290,10 @@ impl AgentBuilder {
             cancel: cancel_token.unwrap_or_else(CancellationToken::new),
             injection_rx,
             files_read_this_session: std::collections::HashSet::new(),
+            oracle_call_count: 0,
+            rewind_store: crate::tools::rewind::RewindStore::new(),
+            model_name,
+            provider_id,
         })
     }
 }

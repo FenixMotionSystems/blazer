@@ -13,6 +13,14 @@ pub enum HostMessage {
     /// Approve a tool execution
     ApproveTool { tool_id: String },
 
+    /// Approve tool and provide a pre-computed result (client-side execution).
+    /// The agent will skip its own execution and use this result directly.
+    ApproveWithResult {
+        tool_id: String,
+        result: String,
+        is_error: bool,
+    },
+
     /// Reject a tool execution
     RejectTool { tool_id: String },
 
@@ -78,6 +86,14 @@ pub enum AgentMessage {
 
     /// Error occurred
     Error { message: String },
+
+    /// Session metadata was updated by the server (server mode only).
+    /// The TUI should update its local session name/preview accordingly.
+    SessionMetadataUpdated {
+        session_id: String,
+        name: String,
+        preview: Option<String>,
+    },
 }
 
 /// Result of a tool execution

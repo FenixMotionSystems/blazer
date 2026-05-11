@@ -83,6 +83,7 @@ export const app = $state({
   chatSearchFocusNonce: 0,
   messages:      initialActiveChatId ? cloneMessages(persistedMessages[initialActiveChatId] ?? []) : [],
   isGenerating:  false,
+  generatingSessions: new Set<string>(),
   incognito:     false,
 
   // Coder
@@ -191,12 +192,20 @@ export function setChatSessionMetadata(
   patch: { title?: string; preview?: string },
 ): void {
   const existing = app.chatSessions.find((session) => session.id === id);
-  if (!existing) return;
+  // Upsert: if the session isn't in the local list yet (e.g. server emitted
+  // SessionUpdated before the next session_list arrived), create a placeholder
+  // so the title still lands in the sidebar instead of being silently dropped.
+  const base: ChatSession = existing ?? {
+    id,
+    title: '',
+    preview: '',
+    lastAt: now(),
+  };
 
   const updated: ChatSession = {
-    ...existing,
-    title: patch.title?.trim() || existing.title,
-    preview: patch.preview?.trim() || existing.preview,
+    ...base,
+    title: patch.title?.trim() || base.title,
+    preview: patch.preview?.trim() || base.preview,
     lastAt: now(),
   };
 

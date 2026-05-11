@@ -9,6 +9,7 @@ pub use self::splash::*;
 pub use self::utils::*;
 
 use crate::tui::chrome::{render_status_bar, render_top_bar};
+use crate::tui::messages::wrap_char_ranges;
 use crate::tui::modals::AppModal;
 use crate::tui::modals::{
     render_mcp_action_picker_modal, render_mcp_registry_picker_modal, render_model_picker_modal,
@@ -21,6 +22,14 @@ use ratatui::{
     Frame,
 };
 
+fn input_visual_lines(input: &str, available_width: usize) -> usize {
+    if available_width == 0 {
+        return 1;
+    }
+    let chars: Vec<char> = input.chars().collect();
+    wrap_char_ranges(&chars, available_width).len().max(1)
+}
+
 pub fn ui(f: &mut Frame, app: &mut App) {
     let theme = app.theme.clone();
 
@@ -29,7 +38,11 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         return;
     }
 
-    let input_height = if app.command_queue.is_empty() { 4 } else { 5 };
+    // -4 = 2 border chars + 2 for the "> " prefix
+    let available_input_width = f.size().width.saturating_sub(4) as usize;
+    let text_lines = input_visual_lines(&app.input, available_input_width).min(4).max(1) as u16;
+    let queue_extra: u16 = if app.command_queue.is_empty() { 0 } else { 1 };
+    let input_height = text_lines + 2 + queue_extra; // +2 for top/bottom border
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)

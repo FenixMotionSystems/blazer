@@ -12,20 +12,24 @@ pub use codex_common::protocol::{ToolExecution, ToolExecutionResult, ToolMetadat
 
 pub mod artifact;
 pub mod ask_user;
-pub mod memory;
 /// Tool implementations
 pub mod bash;
 pub mod file;
 pub mod image;
+pub mod memory;
 pub mod parser;
+pub mod rewind;
 pub mod search;
 pub mod system_prompt;
+pub mod task_registry;
 pub mod web;
 pub mod workspace;
 
 pub use ask_user::*;
 pub use bash::*;
 pub use file::*;
+pub use rewind::*;
+pub use task_registry::*;
 pub use image::*;
 pub use parser::*;
 pub use search::*;
@@ -42,6 +46,8 @@ pub struct ToolExecutor {
     pending_approvals: HashMap<String, ToolExecution>,
     host_capabilities_manifest: Option<String>,
     image_analysis_runtime: Option<image::ImageAnalysisRuntime>,
+    pub persistent_shell: std::sync::Arc<tokio::sync::Mutex<Option<bash::PersistentShell>>>,
+    pub injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -253,9 +259,7 @@ fn sanitize_args_for_host_policy(
                 sanitized["to"] = serde_json::Value::String(resolved.display().to_string());
             }
         }
-        ToolType::MoveFile
-        | ToolType::Bash
-        | ToolType::Git => {
+        ToolType::MoveFile | ToolType::Bash | ToolType::Git => {
             return Err(anyhow::anyhow!(
                 "This web/server runtime does not expose raw filesystem mutation or bash/git directly. Use workspace_exec inside the session workspace."
             ));
@@ -290,6 +294,8 @@ impl ToolExecutor {
             pending_approvals: HashMap::new(),
             host_capabilities_manifest: None,
             image_analysis_runtime: None,
+            persistent_shell: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            injection_tx: None,
         }
     }
 
@@ -303,6 +309,8 @@ impl ToolExecutor {
             pending_approvals: HashMap::new(),
             host_capabilities_manifest,
             image_analysis_runtime,
+            persistent_shell: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            injection_tx: None,
         }
     }
 
@@ -486,6 +494,56 @@ impl ToolExecutor {
 
             // Code intelligence
             ToolType::Lsp => Err(anyhow::anyhow!("LSP tool not yet implemented")),
+
+            // OracleCall is handled in agent.rs dispatch loop, never reaches ToolExecutor
+            ToolType::OracleCall => Err(anyhow::anyhow!(
+                "oracle_call must be dispatched via the agent loop, not the tool executor"
+            )),
+
+            // Background task management
+            ToolType::ReadTaskOutput => {
+                let task_id = args.get("task_id").and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing task_id"))?;
+                let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let task = crate::tools::task_registry::global_registry().get(task_id)
+                    .ok_or_else(|| anyhow::anyhow!("Task not found: {}", task_id))?;
+                let content = tokio::fs::read_to_string(&task.log_path).await.unwrap_or_default();
+                let lines: Vec<&str> = content.lines().collect();
+                let slice = &lines[offset.min(lines.len())..];
+                let status_str = serde_json::to_string(&task.status).unwrap_or_default();
+                Ok(format!("Status: {}\n{}", status_str, slice.join("\n")))
+            }
+            ToolType::WaitTask => {
+                let task_id = args.get("task_id").and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing task_id"))?;
+                loop {
+                    let task = crate::tools::task_registry::global_registry().get(task_id)
+                        .ok_or_else(|| anyhow::anyhow!("Task not found: {}", task_id))?;
+                    if !matches!(task.status, crate::tools::task_registry::TaskStatus::Running) {
+                        let status_str = serde_json::to_string(&task.status).unwrap_or_default();
+                        break Ok(format!("Task completed. Status: {}", status_str));
+                    }
+                    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+                }
+            }
+            ToolType::KillTask => {
+                let task_id = args.get("task_id").and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing task_id"))?;
+                let task = crate::tools::task_registry::global_registry().get(task_id)
+                    .ok_or_else(|| anyhow::anyhow!("Task not found: {}", task_id))?;
+                if let Some(pid) = task.pid {
+                    #[cfg(unix)]
+                    unsafe { libc::kill(pid as i32, libc::SIGTERM); }
+                    crate::tools::task_registry::global_registry().update_status(
+                        task_id,
+                        crate::tools::task_registry::TaskStatus::Cancelled,
+                        Some(chrono::Utc::now()),
+                    );
+                    Ok(format!("Sent SIGTERM to PID {}.", pid))
+                } else {
+                    Ok("Task has no PID (already completed or not started).".to_string())
+                }
+            }
         };
 
         let duration_ms = start.elapsed().as_millis() as u64;

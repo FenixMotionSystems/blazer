@@ -22,8 +22,10 @@ pub struct BackendRouteHandles {
     pub agent: BackendProviderHandle,
     pub fim: BackendProviderHandle,
     pub vision: BackendProviderHandle,
+    pub oracle: BackendProviderHandle,
     pub configured_fim_provider_id: Option<String>,
     pub configured_vision_provider_id: Option<String>,
+    pub configured_oracle_provider_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -67,6 +69,7 @@ pub struct BackendRoutesView {
     pub agent: BackendRouteView,
     pub fim: BackendRouteView,
     pub vision: BackendRouteView,
+    pub oracle: BackendRouteView,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -79,6 +82,7 @@ pub struct BackendStateView {
     pub allow_outbound_api: bool,
     pub configured_fim_provider_id: Option<String>,
     pub configured_vision_provider_id: Option<String>,
+    pub configured_oracle_provider_id: Option<String>,
     pub routes: BackendRoutesView,
     pub providers: Vec<BackendProviderView>,
 }
@@ -122,6 +126,8 @@ pub struct UpdateBackendRoutesRequest {
     pub fim_provider_id: Option<String>,
     #[serde(default)]
     pub vision_provider_id: Option<String>,
+    #[serde(default)]
+    pub oracle_provider_id: Option<String>,
 }
 
 pub struct BackendManager {
@@ -129,6 +135,7 @@ pub struct BackendManager {
     active_provider_id: RwLock<String>,
     fim_provider_id: RwLock<Option<String>>,
     vision_provider_id: RwLock<Option<String>>,
+    oracle_provider_id: RwLock<Option<String>>,
     allow_outbound_api: bool,
     auth_namespaces: Vec<String>,
     auth_primary_namespace: String,
@@ -159,6 +166,7 @@ impl BackendManager {
             active_provider_id: RwLock::new(config.active_provider_id()),
             fim_provider_id: RwLock::new(config.fim_provider_id()),
             vision_provider_id: RwLock::new(config.vision_provider_id()),
+            oracle_provider_id: RwLock::new(config.oracle_provider_id()),
             allow_outbound_api: config.backend.allow_outbound_api,
             auth_namespaces,
             auth_primary_namespace,
@@ -215,6 +223,7 @@ impl BackendManager {
         let active_id = self.active_provider_id.read().await.clone();
         let configured_fim_provider_id = self.fim_provider_id.read().await.clone();
         let configured_vision_provider_id = self.vision_provider_id.read().await.clone();
+        let configured_oracle_provider_id = self.oracle_provider_id.read().await.clone();
         let providers = self.providers.read().await;
 
         let agent = Self::provider_handle_from_map(&providers, &active_id)?;
@@ -227,13 +236,21 @@ impl BackendManager {
             .or_else(|| configured_fim_provider_id.clone())
             .unwrap_or_else(|| active_id.clone());
         let vision = Self::provider_handle_from_map(&providers, &resolved_vision_id)?;
+        // Oracle falls back to active provider when not explicitly configured.
+        // The agent loop checks capability flags independently to decide whether to expose the tool.
+        let resolved_oracle_id = configured_oracle_provider_id
+            .clone()
+            .unwrap_or_else(|| active_id.clone());
+        let oracle = Self::provider_handle_from_map(&providers, &resolved_oracle_id)?;
 
         Ok(BackendRouteHandles {
             agent,
             fim,
             vision,
+            oracle,
             configured_fim_provider_id,
             configured_vision_provider_id,
+            configured_oracle_provider_id,
         })
     }
 
@@ -279,6 +296,7 @@ impl BackendManager {
             allow_outbound_api: self.allow_outbound_api,
             configured_fim_provider_id: routes.configured_fim_provider_id.clone(),
             configured_vision_provider_id: routes.configured_vision_provider_id.clone(),
+            configured_oracle_provider_id: routes.configured_oracle_provider_id.clone(),
             routes: BackendRoutesView {
                 agent: Self::route_view("agent", None, &routes.agent),
                 fim: Self::route_view(
@@ -290,6 +308,11 @@ impl BackendManager {
                     "vision",
                     routes.configured_vision_provider_id.clone(),
                     &routes.vision,
+                ),
+                oracle: Self::route_view(
+                    "oracle",
+                    routes.configured_oracle_provider_id.clone(),
+                    &routes.oracle,
                 ),
             },
             providers: views,
@@ -455,6 +478,7 @@ impl BackendManager {
     ) -> Result<BackendStateView> {
         let current_fim_provider_id = self.fim_provider_id.read().await.clone();
         let current_vision_provider_id = self.vision_provider_id.read().await.clone();
+        let current_oracle_provider_id = self.oracle_provider_id.read().await.clone();
         let providers = self.providers.read().await;
 
         let next_active_provider_id = match request.active_provider_id {
@@ -501,6 +525,21 @@ impl BackendManager {
             None => current_vision_provider_id,
         };
 
+        let next_oracle_provider_id = match request.oracle_provider_id {
+            Some(value) => {
+                let trimmed = value.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    if !providers.contains_key(&trimmed) {
+                        return Err(anyhow!("provider '{}' is not configured", trimmed));
+                    }
+                    Some(trimmed)
+                }
+            }
+            None => current_oracle_provider_id,
+        };
+
         drop(providers);
 
         if let Some(active_provider_id) = next_active_provider_id {
@@ -508,6 +547,7 @@ impl BackendManager {
         }
         *self.fim_provider_id.write().await = next_fim_provider_id;
         *self.vision_provider_id.write().await = next_vision_provider_id;
+        *self.oracle_provider_id.write().await = next_oracle_provider_id;
 
         self.snapshot().await
     }

@@ -16,7 +16,7 @@ pub enum ToolType {
     /// Destructive: overwrites existing content.
     WriteFile,
 
-    /// Edit a file with precise string replacements (old_string → new_string).
+    /// Edit a file precisely either by exact string replacement or explicit line ranges.
     /// Safer than WriteFile: only changes what's specified.
     EditFile,
 
@@ -92,6 +92,11 @@ pub enum ToolType {
     /// This allows the LLM to ask questions without breaking its chain of thought.
     AskUser,
 
+    /// Consult a powerful cloud oracle model when stuck on a complex problem.
+    /// ALWAYS requires user approval — costs tokens/money.
+    /// Analogy: the local model is the student, the oracle is the teacher.
+    OracleCall,
+
     // --- Planning & State (CRUD Todo) ---
     /// Add new items to the todo list.
     TodoCreate,
@@ -126,6 +131,14 @@ pub enum ToolType {
     /// Lets the model discover capabilities without loading every detail up front.
     ToolSearch,
 
+    // --- Background task management ---
+    /// Read output of a background task by task_id.
+    ReadTaskOutput,
+    /// Wait for a background task to complete.
+    WaitTask,
+    /// Kill a background task by task_id.
+    KillTask,
+
     // --- Backward compatibility alias ---
     /// Legacy alias for Grep. Will be removed in future.
     #[serde(alias = "search")]
@@ -155,6 +168,7 @@ impl ToolType {
             Self::SubAgent => "sub_agent",
             Self::Lsp => "lsp",
             Self::AskUser => "ask_user",
+            Self::OracleCall => "oracle_call",
             Self::TodoCreate => "todo_create",
             Self::TodoEdit => "todo_edit",
             Self::TodoDelete => "todo_delete",
@@ -167,6 +181,9 @@ impl ToolType {
             Self::McpCall => "mcp_call",
             Self::HostCapabilities => "host_capabilities",
             Self::ToolSearch => "tool_search",
+            Self::ReadTaskOutput => "read_task_output",
+            Self::WaitTask => "wait_task",
+            Self::KillTask => "kill_task",
             Self::Search => "grep", // Legacy → maps to grep
         }
     }
@@ -199,6 +216,7 @@ impl ToolType {
             "sub_agent" | "SubAgent" | "agent" => Some(Self::SubAgent),
             "lsp" | "Lsp" => Some(Self::Lsp),
             "ask_user" | "AskUser" | "question" => Some(Self::AskUser),
+            "oracle_call" | "OracleCall" | "oracle" | "consult_oracle" => Some(Self::OracleCall),
             "todo_create" | "TodoCreate" => Some(Self::TodoCreate),
             "todo_edit" | "TodoEdit" => Some(Self::TodoEdit),
             "todo_delete" | "TodoDelete" => Some(Self::TodoDelete),
@@ -214,6 +232,9 @@ impl ToolType {
             | "server_capabilities"
             | "ServerCapabilities" => Some(Self::HostCapabilities),
             "tool_search" | "ToolSearch" | "tools" | "search_tools" => Some(Self::ToolSearch),
+            "read_task_output" | "ReadTaskOutput" => Some(Self::ReadTaskOutput),
+            "wait_task" | "WaitTask" => Some(Self::WaitTask),
+            "kill_task" | "KillTask" => Some(Self::KillTask),
             _ => None,
         }
     }
@@ -223,7 +244,7 @@ impl ToolType {
             Self::ReadFile => "Read file contents with optional offset/limit for large files",
             Self::WriteFile => "Create or overwrite a file with full content",
             Self::EditFile => {
-                "Edit a file with precise string replacements (old_string → new_string)"
+                "Edit a file precisely using exact string replacement or explicit line ranges"
             }
             Self::ListDir => "List directory contents with name, size, modified date, and type",
             Self::MoveFile => "Move or rename a file or directory (src → dst)",
@@ -253,6 +274,7 @@ impl ToolType {
             Self::Lsp => "Query LSP for code intelligence (hover, definitions, references)",
             Self::Search => "Search file contents (legacy alias for grep)",
             Self::AskUser => "Ask the user a question and get their response",
+            Self::OracleCall => "Consult a powerful cloud oracle model when stuck on a problem the local agent cannot resolve on its own",
             Self::TodoCreate => "Add new items to the todo list",
             Self::TodoEdit => "Modify text, priority, or status of an existing todo item",
             Self::TodoDelete => "Remove specific items from the todo list by ID",
@@ -271,6 +293,10 @@ impl ToolType {
             Self::ToolSearch => {
                 "Search available tools by name or keyword and return matching descriptions or schemas"
             }
+            Self::ReadTaskOutput => "Read output of a background task by task_id",
+            Self::WaitTask => "Wait for a background task to complete, returns when done",
+            Self::KillTask => "Kill a background task by task_id",
+            Self::Search => "Search file contents (legacy alias for grep)",
         }
     }
 
@@ -296,6 +322,7 @@ impl ToolType {
             Self::SubAgent => "🤖",
             Self::Lsp => "💡",
             Self::AskUser => "💬",
+            Self::OracleCall => "🔮",
             Self::TodoCreate => "✅",
             Self::TodoEdit => "✅",
             Self::TodoDelete => "✅",
@@ -308,6 +335,9 @@ impl ToolType {
             Self::McpCall => "🔌",
             Self::HostCapabilities => "🧭",
             Self::ToolSearch => "🧰",
+            Self::ReadTaskOutput => "📋",
+            Self::WaitTask => "⏳",
+            Self::KillTask => "🛑",
             Self::Search => "🔍", // Legacy alias
         }
     }
@@ -390,6 +420,7 @@ impl ToolType {
             Self::SubAgent,
             Self::Lsp,
             Self::AskUser,
+            Self::OracleCall,
             Self::TodoCreate,
             Self::TodoEdit,
             Self::TodoDelete,
@@ -402,6 +433,9 @@ impl ToolType {
             Self::MemoryRead,
             Self::MemorySave,
             Self::McpCall,
+            Self::ReadTaskOutput,
+            Self::WaitTask,
+            Self::KillTask,
         ]
     }
 
@@ -427,7 +461,7 @@ impl ToolType {
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of lines to read. Optional, defaults to entire file."
+                        "description": "Maximum number of lines to read. Optional, defaults to 250. Request a larger window explicitly when needed."
                     }
                 },
                 "required": ["path"]
@@ -449,27 +483,63 @@ impl ToolType {
             }),
 
             Self::EditFile => serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Path to the file to edit"
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "Path to the file to edit"
+                            },
+                            "old_string": {
+                                "type": "string",
+                                "description": "Exact string to find and replace. Prefer copying it exactly from a prior read_file result."
+                            },
+                            "new_string": {
+                                "type": "string",
+                                "description": "Replacement string. Must be different from old_string."
+                            },
+                            "replace_all": {
+                                "type": "boolean",
+                                "description": "Replace all occurrences (default false, only first match).",
+                                "default": false
+                            }
+                        },
+                        "required": ["path", "old_string", "new_string"]
                     },
-                    "old_string": {
-                        "type": "string",
-                        "description": "Exact string to find and replace. Must be unique in the file."
-                    },
-                    "new_string": {
-                        "type": "string",
-                        "description": "Replacement string. Must be different from old_string."
-                    },
-                    "replace_all": {
-                        "type": "boolean",
-                        "description": "Replace all occurrences (default false, only first match).",
-                        "default": false
+                    {
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "Path to the file to edit"
+                            },
+                            "edits": {
+                                "type": "array",
+                                "description": "Precise line-range edits. Line numbers are 1-indexed and inclusive.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "start_line": {
+                                            "type": "integer",
+                                            "description": "First line to replace (1-indexed)."
+                                        },
+                                        "end_line": {
+                                            "type": "integer",
+                                            "description": "Last line to replace (1-indexed, inclusive)."
+                                        },
+                                        "new_content": {
+                                            "type": "string",
+                                            "description": "Replacement content for that range."
+                                        }
+                                    },
+                                    "required": ["start_line", "end_line", "new_content"]
+                                }
+                            }
+                        },
+                        "required": ["path", "edits"]
                     }
-                },
-                "required": ["path", "old_string", "new_string"]
+                ]
             }),
 
             Self::Grep | Self::Search => serde_json::json!({
@@ -522,9 +592,14 @@ impl ToolType {
                         "type": "string",
                         "description": "Shell command to execute. Use && for sequential, ; for independent."
                     },
-                    "cwd": {
+                    "read_after": {
                         "type": "string",
-                        "description": "Optional working directory for the command. Useful for session worktrees, scratch dirs, or artifacts."
+                        "description": "Shell command to run against the output log after execution (e.g. 'tail -n 50' or 'grep ERROR'). If omitted, the last 20 lines of the log are returned."
+                    },
+                    "background": {
+                        "type": "boolean",
+                        "description": "If true, run the command in the background and return a task_id immediately. Use read_task_output/wait_task to get results later.",
+                        "default": false
                     },
                     "timeout_ms": {
                         "type": "integer",
@@ -732,6 +807,30 @@ impl ToolType {
                 "required": ["question"]
             }),
 
+            Self::OracleCall => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "stuck_on": {
+                        "type": "string",
+                        "description": "Brief description of what you are stuck on — what is blocking progress"
+                    },
+                    "question": {
+                        "type": "string",
+                        "description": "Specific question to ask the oracle — be precise about what guidance you need"
+                    },
+                    "context_summary": {
+                        "type": "string",
+                        "description": "Summary of what you have already tried and relevant context. Include error messages, failed approaches, and key constraints."
+                    },
+                    "relevant_files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Absolute paths to files most relevant to the problem. The oracle will receive their content (truncated if large)."
+                    }
+                },
+                "required": ["stuck_on", "question"]
+            }),
+
             Self::TodoCreate => serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -840,11 +939,11 @@ impl ToolType {
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Search query. Use 'select:tool_name' for exact selection, or plain keywords for fuzzy search."
+                        "description": "Optional search query. Omit to list every available tool. Use 'select:tool_name' for exact selection, or plain keywords for fuzzy search."
                     },
                     "max_results": {
                         "type": "integer",
-                        "description": "Maximum number of results to return",
+                        "description": "Maximum results for keyword search (ignored when query is omitted or uses select:)",
                         "default": 5
                     },
                     "include_schema": {
@@ -853,7 +952,7 @@ impl ToolType {
                         "default": false
                     }
                 },
-                "required": ["query"]
+                "required": []
             }),
 
             Self::MemoryIndex => serde_json::json!({
@@ -982,6 +1081,23 @@ impl ToolType {
                 },
                 "required": ["source_path"]
             }),
+            Self::ToolSearch | Self::Search | Self::ReadTaskOutput | Self::WaitTask | Self::KillTask => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "task_id": {
+                        "type": "string",
+                        "description": "Task ID"
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Search query"
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "Line offset"
+                    }
+                }
+            }),
         }
     }
 
@@ -1000,6 +1116,21 @@ impl ToolType {
                 ],
                 "examples": [
                     { "path": "src/main.rs", "offset": 1, "limit": 200 }
+                ]
+            }),
+            Self::EditFile => serde_json::json!({
+                "summary": "Apply precise file edits after inspecting the target content first.",
+                "whenToUse": [
+                    "You already read the relevant file or line range and can replace exact text safely.",
+                    "You want to patch a small range instead of rewriting the entire file."
+                ],
+                "avoidWhen": [
+                    "You have not inspected the exact lines or string you plan to change.",
+                    "You need to regenerate most of the file; use write_file instead."
+                ],
+                "examples": [
+                    { "path": "src/main.rs", "old_string": "fn old()", "new_string": "fn new()" },
+                    { "path": "src/main.rs", "edits": [{ "start_line": 12, "end_line": 14, "new_content": "let answer = 42;" }] }
                 ]
             }),
             Self::ListDir => serde_json::json!({
@@ -1027,17 +1158,20 @@ impl ToolType {
                 ]
             }),
             Self::Bash => serde_json::json!({
-                "summary": "Run shell commands, optionally inside a specific session worktree or scratch directory.",
+                "summary": "Run shell commands in the current environment. Output goes to a log; last 20 lines are returned by default. Use read_after to filter. Use background=true for long-running processes.",
                 "whenToUse": [
-                    "Build, test, inspect tools, convert files, or run scripts.",
-                    "Use cwd to target a session repo, artifacts directory, or scratch area."
+                    "Build, test, run scripts, or inspect the filesystem.",
+                    "Use read_after with a grep/tail command to filter large outputs.",
+                    "Use background=true + read_task_output/wait_task for long commands (builds, servers)."
                 ],
                 "avoidWhen": [
-                    "A dedicated file or git tool would be safer and simpler."
+                    "A dedicated read_file, grep, or git tool would be simpler.",
+                    "The command would exceed the timeout — break it up or use background=true."
                 ],
                 "examples": [
-                    { "command": "cargo check", "cwd": "/abs/path/to/repo" },
-                    { "command": "python3 script.py", "cwd": "/abs/path/to/scratch", "timeout_ms": 120000 }
+                    { "command": "cargo check 2>&1", "description": "Check for compile errors" },
+                    { "command": "cargo test", "read_after": "grep -E 'FAILED|ok|error'", "description": "Run tests and filter results" },
+                    { "command": "python3 server.py", "background": true, "description": "Start server in background" }
                 ]
             }),
             Self::WorkspaceExec => serde_json::json!({
@@ -1162,14 +1296,16 @@ impl ToolType {
                 ]
             }),
             Self::ToolSearch => serde_json::json!({
-                "summary": "Discover tools by keyword or request exact schema/details for named tools.",
+                "summary": "List all available tools (no args), search by keyword, or load exact schema with select:.",
                 "whenToUse": [
-                    "You know the job to do but not the exact tool name or arguments yet."
+                    "Call with no args first to see every available tool.",
+                    "Then use select:tool_name to get the full schema for a specific tool."
                 ],
                 "avoidWhen": [
                     "You already know the exact tool and schema."
                 ],
                 "examples": [
+                    { },
                     { "query": "git branch commit pr", "max_results": 5 },
                     { "query": "select:git,web_fetch", "include_schema": true }
                 ]
@@ -1183,18 +1319,61 @@ impl ToolType {
         }
     }
 
+    /// Short argument hint string: "path: str, offset?: int"
+    pub fn args_hint(&self) -> &'static str {
+        match self {
+            Self::ReadFile => "path: str, offset?: int, limit?: int",
+            Self::WriteFile => "path: str, content: str",
+            Self::EditFile => "path: str, old_string: str, new_string: str, replace_all?: bool",
+            Self::Grep | Self::Search => "pattern: str, path?: str, glob?: str",
+            Self::Glob => "pattern: str, path?: str",
+            Self::Bash => "command: str, read_after?: str, background?: bool, description?: str, timeout_ms?: int",
+            Self::Git => "subcommand: str, args?: [str]",
+            Self::WorkspaceExec => "command: str, profile?: str, cwd?: str",
+            Self::ArtifactList => "path_prefix?: str, kind?: str",
+            Self::ArtifactRead => "path: str, offset?: int, limit?: int",
+            Self::ArtifactPublish => "source_path: str, label?: str",
+            Self::WebFetch => "url: str, format?: str, max_chars?: int",
+            Self::WebSearch => "query: str, max_results?: int",
+            Self::ImageAnalysis => "prompt: str, file_id?: str",
+            Self::SubAgent => "role: str, task: str",
+            Self::Lsp => "action: str, path: str, line?: int",
+            Self::AskUser => "question: str, options?: [str]",
+            Self::OracleCall => "stuck_on: str, question: str",
+            Self::TodoCreate => "items: [{title: str}]",
+            Self::TodoEdit => "item_id: int, title?: str, status?: str",
+            Self::TodoDelete => "item_ids: [int]",
+            Self::TodoComplete => "item_ids: [int]",
+            Self::TodoReorder => "order: [int]",
+            Self::TodoRead => "",
+            Self::McpCall => "server_name: str, tool_name: str, arguments?: object",
+            Self::HostCapabilities => "topic?: str",
+            Self::ToolSearch => "query?: str, include_schema?: bool",
+            Self::ListDir => "path?: str",
+            Self::MoveFile => "from: str, to: str",
+            Self::CopyFile => "from: str, to: str",
+            Self::MemoryIndex => "scope?: str",
+            Self::MemoryRead => "path: str, section?: str",
+            Self::MemorySave => "scope: str, path: str, content: str",
+            Self::ReadTaskOutput => "task_id: str, offset?: int",
+            Self::WaitTask => "task_id: str",
+            Self::KillTask => "task_id: str",
+            Self::Search => "pattern: str, path?: str",
+        }
+    }
+
     /// Generate the tool description for injection into the LLM system prompt.
     /// Format: tool_name(param1: type, param2: type) — description
     pub fn prompt_description(&self) -> String {
         let params = match self {
-            Self::ReadFile => "path: str, offset?: int, limit?: int",
+            Self::ReadFile => "path: str, offset?: int, limit?: int=250",
             Self::WriteFile => "path: str, content: str",
-            Self::EditFile => "path: str, old_string: str, new_string: str, replace_all?: bool",
+            Self::EditFile => "path: str, old_string: str, new_string: str, replace_all?: bool OR edits: [{start_line: int, end_line: int, new_content: str}]",
             Self::Grep | Self::Search => {
                 "pattern: str, path?: str, glob?: str, case_sensitive?: bool"
             }
             Self::Glob => "pattern: str, path?: str",
-            Self::Bash => "command: str, timeout_ms?: int, description?: str",
+            Self::Bash => "command: str, read_after?: str, background?: bool, description?: str, timeout_ms?: int",
             Self::Git => "subcommand: str, args?: [str]",
             Self::WorkspaceExec => "command: str, profile?: str, cwd?: str, timeout_ms?: int",
             Self::ArtifactList => "path_prefix?: str, kind?: str, limit?: int",
@@ -1208,6 +1387,9 @@ impl ToolType {
             Self::SubAgent => "role: str, task: str, context_files?: [str], constraints?: [str]",
             Self::Lsp => "action: str, path: str, line?: int, column?: int",
             Self::AskUser => "question: str, options?: [str], allow_freeform?: bool",
+            Self::OracleCall => {
+                "stuck_on: str, question: str, context_summary?: str, relevant_files?: [str]"
+            }
             Self::TodoCreate => "items: [{title: str, priority?: str}]",
             Self::TodoEdit => "item_id: int, title?: str, priority?: str, status?: str",
             Self::TodoDelete => "item_ids: [int]",
@@ -1216,13 +1398,17 @@ impl ToolType {
             Self::TodoRead => "(no params)",
             Self::McpCall => "server_name: str, tool_name: str, arguments?: object",
             Self::HostCapabilities => "topic?: str",
-            Self::ToolSearch => "query: str, max_results?: int, include_schema?: bool",
+            Self::ToolSearch => "query?: str, max_results?: int, include_schema?: bool",
             Self::ListDir => "path?: str",
             Self::MoveFile => "from: str, to: str",
             Self::CopyFile => "from: str, to: str",
             Self::MemoryIndex => "scope?: str",
             Self::MemoryRead => "path: str, section?: str",
             Self::MemorySave => "scope: str, path: str, content: str",
+            Self::ReadTaskOutput => "task_id: str, offset?: int",
+            Self::WaitTask => "task_id: str",
+            Self::KillTask => "task_id: str",
+            Self::Search => "pattern: str, path?: str",
         };
         format!("{}({}) — {}", self.name(), params, self.description())
     }
@@ -1664,6 +1850,7 @@ impl AppToolConfig {
                 ToolType::ToolSearch,
                 ToolType::SubAgent,
                 ToolType::Lsp,
+                ToolType::OracleCall,
                 ToolType::TodoCreate,
                 ToolType::TodoEdit,
                 ToolType::TodoDelete,
@@ -1673,9 +1860,13 @@ impl AppToolConfig {
                 ToolType::MemoryIndex,
                 ToolType::MemoryRead,
                 ToolType::MemorySave,
+                ToolType::ReadTaskOutput,
+                ToolType::WaitTask,
+                ToolType::KillTask,
             ],
             auto_approve: vec![
                 ToolType::ReadFile,
+                ToolType::ListDir,
                 ToolType::Grep,
                 ToolType::Glob,
                 ToolType::Lsp,
@@ -1686,6 +1877,9 @@ impl AppToolConfig {
                 ToolType::ToolSearch,
                 ToolType::MemoryIndex,
                 ToolType::MemoryRead,
+                ToolType::ReadTaskOutput,
+                ToolType::WaitTask,
+                ToolType::KillTask,
             ],
             settings: AppSettings {
                 edits_block_until_reviewed: true,
@@ -1720,6 +1914,7 @@ impl AppToolConfig {
                 ToolType::ToolSearch,
                 ToolType::SubAgent,
                 ToolType::Lsp,
+                ToolType::OracleCall,
                 ToolType::TodoCreate,
                 ToolType::TodoEdit,
                 ToolType::TodoDelete,
@@ -1778,7 +1973,7 @@ impl AppToolConfig {
                 ToolType::MemoryIndex,
                 ToolType::MemoryRead,
                 ToolType::MemorySave,
-                // NO: WriteFile, EditFile, Bash, Git (security)
+                // NO: WriteFile, EditFile, Bash, Git (security), OracleCall (agentic mode only)
             ],
             auto_approve: vec![
                 ToolType::ReadFile,

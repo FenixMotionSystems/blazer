@@ -14,7 +14,7 @@ pub mod messages;
 pub mod theme;
 pub mod tools_ui;
 
-use crate::tui::messages::truncate_display_text;
+use crate::tui::messages::{truncate_display_text, wrap_char_ranges};
 use crate::tui::render::utils::generate_mock_side_by_side;
 use crate::tui::theme::Theme;
 use crate::tui::tools_ui::{DiffLine, DiffType, ToolModal};
@@ -36,11 +36,13 @@ use codex_common::{
 };
 use codex_common::{expand_env_placeholders, load_dotenv_for_path};
 use codex_core::{
-    build_away_summary, compute_context_window_metrics, estimate_context_window_tokens,
-    estimate_conversation_tokens, load_protocol_session as load_local_protocol_session, now_ts,
-    parse_compaction_output, AgentBuilder, AgentMessage, CommandPriority, CommandQueue,
-    HostMessage, PermissionMode, QueuedCommand, SessionEntry, SessionIndexEntry, SessionStore,
-    ToolResult as CoreToolResult, WorkspaceChangeHook, AWAY_SUMMARY_PREFIX, COMPACTION_PROMPT,
+    blazer_sessions_dir_for_project, build_away_summary, build_tool_definitions,
+    compute_context_window_metrics, estimate_context_window_tokens, estimate_conversation_tokens,
+    load_entries_from_path, load_protocol_session as load_local_protocol_session, now_ts,
+    parse_compaction_output, prompt_tools_from_host_manifest, session_file_path, Agent,
+    AgentBuilder, AgentMessage, CommandPriority, CommandQueue, HostMessage, PermissionMode,
+    QueuedCommand, SessionEntry, SessionIndexEntry, SessionStore, ToolResult as CoreToolResult,
+    WorkspaceChangeHook, AWAY_SUMMARY_PREFIX, COMPACTION_PROMPT,
     DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
@@ -54,6 +56,37 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 use tokio_util::sync::CancellationToken;
+
+// =============================================================================
+// Session metadata — stored in ~/.config/codex/codex/sessions/{uuid}.json
+// Only metadata, never message content. Messages come from the JSONL.
+// =============================================================================
+
+/// Slim metadata file stored in ~/.config/codex/codex/sessions/{uuid}.json.
+/// The JSONL at ~/.blazer/workspaces/.../sessions/{uuid}/conversation.jsonl
+/// is the authoritative source of messages.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+struct SessionMetadata {
+    session_id: String,
+    title: String,
+    #[serde(default)]
+    preview: Option<String>,
+    #[serde(default)]
+    last_opened: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    message_count: usize,
+    /// Pre-computed away summary text; injected on resume if the session was
+    /// idle for more than 10 minutes when it was last saved.
+    #[serde(default)]
+    away_summary: Option<String>,
+    workspace: String,
+}
+
+/// The only thing stored in current_session.json — just the active session ID.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct CurrentSessionRef {
+    session_id: String,
+}
 
 /// Application state
 pub struct App {
@@ -120,6 +153,8 @@ pub struct App {
     // Agent event channel (Some while agent is running, None otherwise)
     agent_rx: Option<tokio::sync::mpsc::Receiver<AgentMessage>>,
     agent_host_tx: Option<tokio::sync::mpsc::UnboundedSender<HostMessage>>,
+    // WebSocket command sender for server mode (used to forward approvals/rejections)
+    server_ws_tx: Option<tokio::sync::mpsc::UnboundedSender<WsMessage>>,
 
     // Tool IDs that the user explicitly denied (ignore their ToolCompleted)
     denied_tool_ids: HashSet<String>,
@@ -158,6 +193,18 @@ pub struct App {
     mouse_dragged: bool,
     input_selection_anchor: Option<usize>,
     mode_menu_selected: Option<usize>,
+    // Last known available width of the input text area (set each render frame)
+    last_input_available_width: usize,
+
+    // Tool executor for client-side tool execution in server mode
+    tool_executor: Arc<codex_core::ToolExecutor>,
+
+    // Undo/redo stacks for the input field: (text, cursor)
+    undo_stack: Vec<(String, usize)>,
+    redo_stack: Vec<(String, usize)>,
+
+    // Images waiting to be sent with the next message
+    pending_images: Vec<codex_common::llm::ImageAttachment>,
 }
 
 impl Default for App {
@@ -169,7 +216,7 @@ impl Default for App {
             scroll_offset: 0,
             show_thinking: true,
             session: None,
-            mode: "question".into(),
+            mode: "chat".into(),
             mode_menu_selected: None,
             status: AppStatus::Starting,
             theme: Theme::default(),
@@ -194,6 +241,7 @@ impl Default for App {
             file_index: vec![],
             agent_rx: None,
             agent_host_tx: None,
+            server_ws_tx: None,
             denied_tool_ids: HashSet::new(),
             active_tool_catalog: BTreeMap::new(),
             exit_prompt_until: None,
@@ -210,6 +258,11 @@ impl Default for App {
             pending_selection_copy: false,
             mouse_dragged: false,
             input_selection_anchor: None,
+            last_input_available_width: 0,
+            tool_executor: Arc::new(codex_core::ToolExecutor::new(30)),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            pending_images: Vec::new(),
         }
     }
 }
@@ -218,8 +271,32 @@ impl App {
     pub fn new() -> Self {
         let mut app = Self::default();
         app.load_permissions();
-        app.load_history();
+        // Sessions are only loaded explicitly (--resume flag or session picker).
+        // Silently auto-loading the last session causes the LLM to start fresh
+        // while the token counter shows stale history — confusing and misleading.
+        app.mode = Self::normalize_mode_value(&app.mode);
         app
+    }
+
+    fn normalize_mode_value(mode: &str) -> String {
+        match mode.trim().to_lowercase().as_str() {
+            "question" => "chat".to_string(),
+            "chat" | "ask" | "edit" | "auto" | "plan" => mode.trim().to_lowercase(),
+            other if !other.is_empty() => other.to_string(),
+            _ => "chat".to_string(),
+        }
+    }
+
+    fn is_chat_mode(&self) -> bool {
+        matches!(self.mode.as_str(), "chat" | "question")
+    }
+
+    fn display_mode_name(&self) -> &str {
+        if self.is_chat_mode() {
+            "chat"
+        } else {
+            self.mode.as_str()
+        }
     }
 
     /// Devuelve la carpeta del proyecto en config dir, creándola si falta.
@@ -370,65 +447,201 @@ impl App {
     }
 
     /// Carga historial desde la última sesión activa del proyecto.
+    /// Los mensajes se leen SIEMPRE del JSONL (fuente de verdad).
+    /// El JSON solo contiene metadatos (título, preview, away_summary…).
     fn load_history(&mut self) {
-        if let Some(current_path) = Self::project_current_session_path() {
-            if let Ok(content) = std::fs::read_to_string(&current_path) {
-                if let Ok(session) = serde_json::from_str::<Session>(&content) {
-                    self.mode = session.mode.clone();
-                    self.session = Some(session.clone());
-                    if let Some(history_path) = Self::project_session_history_path(&session.id) {
-                        if let Ok(history) = std::fs::read_to_string(history_path) {
-                            if let Ok(msgs) = serde_json::from_str::<Vec<ChatMessage>>(&history) {
-                                self.messages = msgs;
-                                self.inject_away_summary_if_needed();
-                                return;
-                            }
+        // Step 1: read current_session.json → get session_id
+        let session_id = if let Some(current_path) = Self::project_current_session_path() {
+            std::fs::read_to_string(&current_path)
+                .ok()
+                .and_then(|content| {
+                    // Try new slim format first
+                    serde_json::from_str::<CurrentSessionRef>(&content)
+                        .map(|r| r.session_id)
+                        .ok()
+                        // Fallback: old format was a full Session JSON
+                        .or_else(|| {
+                            serde_json::from_str::<Session>(&content)
+                                .map(|s| s.id)
+                                .ok()
+                        })
+                })
+        } else {
+            None
+        };
+
+        let Some(session_id) = session_id else {
+            // No current session reference; nothing to load
+            return;
+        };
+
+        // Step 2: read SessionMetadata from sessions/{uuid}.json if it exists
+        let metadata: Option<SessionMetadata> =
+            Self::project_session_history_path(&session_id)
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|content| serde_json::from_str::<SessionMetadata>(&content).ok());
+
+        // Step 3: locate the JSONL
+        let workspace_dir = std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let sessions_base = blazer_sessions_dir_for_project(&workspace_dir);
+        let jsonl_path = session_file_path(&sessions_base, &session_id);
+
+        // Step 4: load entries from JSONL and convert to ChatMessages
+        let entries = if jsonl_path.exists() {
+            load_entries_from_path(&jsonl_path).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let messages = Self::session_entries_to_chat_messages(&entries);
+
+        // Step 5: derive a Session object from the JSONL + metadata
+        let (title, preview, mode, workspace, created_at, updated_at) = {
+            let mut title: Option<String> = None;
+            let mut preview: Option<String> = None;
+            let mut mode: Option<String> = None;
+            let mut created_at = chrono::Utc::now();
+            let mut updated_at = created_at;
+
+            for entry in &entries {
+                match entry {
+                    SessionEntry::SessionStart { ts, .. } => {
+                        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts) {
+                            created_at = dt.with_timezone(&chrono::Utc);
+                            updated_at = created_at;
                         }
                     }
+                    SessionEntry::SessionMeta {
+                        title: t,
+                        preview: p,
+                        mode: m,
+                        ts,
+                    } => {
+                        if t.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+                            title = t.clone();
+                        }
+                        if p.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+                            preview = p.clone();
+                        }
+                        if m.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+                            mode = m.clone();
+                        }
+                        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts) {
+                            updated_at = dt.with_timezone(&chrono::Utc);
+                        }
+                    }
+                    SessionEntry::User { ts, .. }
+                    | SessionEntry::Assistant { ts, .. }
+                    | SessionEntry::ToolCall { ts, .. }
+                    | SessionEntry::Compaction { ts, .. } => {
+                        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts) {
+                            updated_at = dt.with_timezone(&chrono::Utc);
+                        }
+                    }
+                    _ => {}
                 }
             }
-        }
 
-        if let Some(dir) = Self::project_config_dir() {
-            if let Ok(content) = std::fs::read_to_string(dir.join("history.json")) {
-                if let Ok(msgs) = serde_json::from_str::<Vec<ChatMessage>>(&content) {
-                    self.messages = msgs;
-                    self.inject_away_summary_if_needed();
-                }
-            }
+            // Prefer metadata file for title/preview if JSONL didn't have them
+            let title = title
+                .or_else(|| {
+                    metadata.as_ref().and_then(|m| {
+                        if m.title.is_empty() { None } else { Some(m.title.clone()) }
+                    })
+                })
+                .unwrap_or_else(|| "Blazer Session".to_string());
+            let preview = preview.or_else(|| metadata.as_ref().and_then(|m| m.preview.clone()));
+            let mode = mode.unwrap_or_else(|| "chat".to_string());
+            let workspace = metadata
+                .as_ref()
+                .map(|m| m.workspace.clone())
+                .filter(|w| !w.is_empty())
+                .unwrap_or_else(|| workspace_dir.to_string_lossy().to_string());
+
+            (title, preview, mode, workspace, created_at, updated_at)
+        };
+
+        let session = Session {
+            id: session_id.clone(),
+            name: title,
+            preview,
+            mode: mode.clone(),
+            workspace,
+            created_at,
+            updated_at,
+            message_count: messages
+                .iter()
+                .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
+                .count(),
+            ephemeral: false,
+        };
+
+        self.mode = Self::normalize_mode_value(&mode);
+        self.session = Some(session);
+        self.messages = messages;
+
+        // Step 6: away summary — use pre-computed value from metadata if session
+        // was idle ≥10 min when last saved; otherwise fall back to computing it.
+        let precomputed = metadata
+            .as_ref()
+            .and_then(|m| m.away_summary.as_ref())
+            .filter(|s| !s.trim().is_empty());
+        let last_opened = metadata.as_ref().and_then(|m| m.last_opened);
+
+        let idle_long_enough = last_opened.map_or(false, |lo| {
+            chrono::Utc::now().signed_duration_since(lo)
+                >= chrono::Duration::minutes(10)
+        });
+
+        if let Some(summary) = precomputed.filter(|_| idle_long_enough) {
+            // Inject the pre-computed summary directly without recalculating
+            self.messages.retain(|msg| {
+                !matches!(msg.role, MessageRole::System)
+                    || !msg.content.starts_with(AWAY_SUMMARY_PREFIX)
+            });
+            self.push_system_message(summary.clone());
+        } else {
+            self.inject_away_summary_if_needed();
         }
     }
 
-    /// Guarda historial actual en el archivo asociado a la sesión activa.
+    /// Guarda los metadatos de la sesión activa en JSON.
+    /// Los mensajes NO se guardan aquí — solo viven en el JSONL (fuente de verdad).
     fn save_history(&mut self) {
         self.sync_session_metadata();
 
-        if let Some(session) = &self.session {
-            if let Some(current_path) = Self::project_current_session_path() {
-                if let Ok(json) = serde_json::to_string_pretty(session) {
-                    let _ = std::fs::write(current_path, json);
-                }
-            }
-            if let Some(history_path) = Self::project_session_history_path(&session.id) {
-                let persisted_messages = self
-                    .messages
-                    .iter()
-                    .filter(|message| {
-                        !matches!(message.role, MessageRole::System)
-                            || !message.content.starts_with(AWAY_SUMMARY_PREFIX)
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if let Ok(json) = serde_json::to_string_pretty(&persisted_messages) {
-                    let _ = std::fs::write(history_path, json);
-                }
-            }
+        let Some(session) = &self.session else {
             return;
+        };
+
+        // current_session.json: solo el ID de la sesión activa
+        if let Some(current_path) = Self::project_current_session_path() {
+            let slim = CurrentSessionRef {
+                session_id: session.id.clone(),
+            };
+            if let Ok(json) = serde_json::to_string_pretty(&slim) {
+                let _ = std::fs::write(current_path, json);
+            }
         }
 
-        if let Some(dir) = Self::project_config_dir() {
-            if let Ok(json) = serde_json::to_string_pretty(&self.messages) {
-                let _ = std::fs::write(dir.join("history.json"), json);
+        // sessions/{uuid}.json: solo metadatos, sin mensajes
+        if let Some(metadata_path) = Self::project_session_history_path(&session.id) {
+            // Pre-compute the away summary so that on next load we can inject it
+            // instantly without needing an LLM call or expensive computation.
+            let away_summary = build_away_summary(session, &self.messages, chrono::Utc::now());
+
+            let metadata = SessionMetadata {
+                session_id: session.id.clone(),
+                title: session.name.clone(),
+                preview: session.preview.clone(),
+                last_opened: Some(chrono::Utc::now()),
+                message_count: session.message_count,
+                away_summary,
+                workspace: session.workspace.clone(),
+            };
+            if let Ok(json) = serde_json::to_string_pretty(&metadata) {
+                let _ = std::fs::write(metadata_path, json);
             }
         }
     }
@@ -957,6 +1170,47 @@ impl App {
                 let res = reqwest::Client::new()
                     .post(format!("{}/api/backend/refresh-models", base))
                     .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !res.status().is_success() {
+                    return Err(format!("HTTP {}", res.status()));
+                }
+                let value = res
+                    .json::<serde_json::Value>()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+                    return Err(error.to_string());
+                }
+                serde_json::from_value::<ServerBackendStateView>(value).map_err(|e| e.to_string())
+            })
+        })
+    }
+
+    fn update_server_backend_routes(
+        server_url: &str,
+        oracle_provider_id: Option<&str>,
+    ) -> std::result::Result<ServerBackendStateView, String> {
+        let base = Self::server_http_base_url(server_url);
+        let oracle = oracle_provider_id.map(str::to_string);
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let mut payload = serde_json::Map::new();
+                if let Some(id) = oracle {
+                    payload.insert(
+                        "oracleProviderId".to_string(),
+                        serde_json::Value::String(id),
+                    );
+                } else {
+                    payload.insert(
+                        "oracleProviderId".to_string(),
+                        serde_json::Value::String(String::new()),
+                    );
+                }
+                let res = reqwest::Client::new()
+                    .post(format!("{}/api/backend/routes", base))
+                    .json(&serde_json::Value::Object(payload))
                     .send()
                     .await
                     .map_err(|e| e.to_string())?;
@@ -1634,16 +1888,15 @@ impl App {
         match Self::resolved_connection_mode().as_str() {
             "server" => {
                 if let Some(state) = &self.server_backend_state {
-                    let model = state.active_model.clone().unwrap_or_else(|| "—".into());
-                    format!("{} · {}", Self::server_provider_display_name(state), model)
+                    state.active_model.clone().unwrap_or_else(|| "—".into())
                 } else {
-                    "server · sincronizando".into()
+                    "sincronizando...".into()
                 }
             }
             "offline" => "offline".into(),
             _ => Self::llm_from_env()
-                .map(|cfg| format!("direct · {}", cfg.model))
-                .unwrap_or_else(|_| "direct · sin modelo".into()),
+                .map(|cfg| cfg.model)
+                .unwrap_or_else(|_| "sin modelo".into()),
         }
     }
 
@@ -1657,30 +1910,29 @@ impl App {
             DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
             Some(self.last_response_tokens_used),
         );
-        if let Some(last_response_tokens_used) = metrics.last_response_tokens_used {
+        let pct = metrics.auto_compact_percent_of_threshold.min(999);
+        if let Some(last_tok) = metrics.last_response_tokens_used.filter(|&t| t > 0) {
             format!(
-                "~{}/{} ctx · +{} tok · auto {}%",
+                "{}/{} ctx · {}% · +{}",
                 metrics.estimated_context_tokens,
                 metrics.max_context_tokens,
-                last_response_tokens_used,
-                metrics.auto_compact_percent_of_threshold.min(999)
+                pct,
+                last_tok,
             )
         } else {
             format!(
-                "~{}/{} ctx · auto {}%",
+                "{}/{} ctx · {}%",
                 metrics.estimated_context_tokens,
                 metrics.max_context_tokens,
-                metrics.auto_compact_percent_of_threshold.min(999)
+                pct,
             )
         }
     }
 
     fn context_meter_text(&self) -> String {
-        format!(
-            "{} · {}",
-            self.active_model_provider_label(),
-            self.context_usage_text()
-        )
+        let model = self.active_model_provider_label();
+        let ctx = self.context_usage_text();
+        format!("{model} · {ctx}")
     }
 
     fn resolved_max_context_tokens(&self) -> usize {
@@ -1766,6 +2018,18 @@ impl App {
         });
     }
 
+    fn push_user_message(&mut self, content: impl Into<String>) {
+        self.messages.push(ChatMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            role: MessageRole::User,
+            content: content.into(),
+            thinking: None,
+            tools: vec![],
+            attachments: vec![],
+            timestamp: chrono::Local::now().into(),
+        });
+    }
+
     fn inject_away_summary_if_needed(&mut self) {
         let Some(session) = self.session.as_ref() else {
             return;
@@ -1805,6 +2069,7 @@ impl App {
         self.streaming_response = None;
         self.agent_rx = None;
         self.agent_host_tx = None;
+        self.server_ws_tx = None;
         self.pending_approvals.clear();
         self.pending_user_question = None;
         self.command_queue.clear();
@@ -1869,6 +2134,90 @@ impl App {
         }
     }
 
+    /// Push the current input state onto the undo stack and clear redo.
+    /// Call before any destructive edit (paste, cut, delete-word).
+    fn push_undo(&mut self) {
+        const MAX_UNDO: usize = 50;
+        self.undo_stack.push((self.input.clone(), self.input_cursor));
+        if self.undo_stack.len() > MAX_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn undo_input(&mut self) {
+        if let Some((text, cursor)) = self.undo_stack.pop() {
+            self.redo_stack.push((self.input.clone(), self.input_cursor));
+            self.input = text;
+            self.input_cursor = cursor.min(self.input.len());
+            self.clear_input_selection();
+            self.refresh_command_menu();
+        }
+    }
+
+    fn redo_input(&mut self) {
+        if let Some((text, cursor)) = self.redo_stack.pop() {
+            self.undo_stack.push((self.input.clone(), self.input_cursor));
+            self.input = text;
+            self.input_cursor = cursor.min(self.input.len());
+            self.clear_input_selection();
+            self.refresh_command_menu();
+        }
+    }
+
+    /// Insert text at cursor, replacing any active selection. Used for paste.
+    fn insert_text_at_cursor(&mut self, text: &str) {
+        self.delete_input_selection();
+        // Normalise: replace literal newlines with spaces in single-line context,
+        // but preserve them if the text is multi-line (user pasted a block).
+        self.input.insert_str(self.input_cursor, text);
+        self.input_cursor += text.len();
+        self.refresh_command_menu();
+    }
+
+    /// Move the input cursor up (-1) or down (+1) within wrapped lines.
+    /// Returns true if the cursor moved (caller should NOT scroll), false if
+    /// we're already on the first/last visual line (caller should scroll).
+    fn move_input_cursor_vertical(&mut self, delta: i32) -> bool {
+        let available = self.last_input_available_width;
+        if available == 0 {
+            return false;
+        }
+        let chars: Vec<char> = self.input.chars().collect();
+        let ranges = wrap_char_ranges(&chars, available);
+        if ranges.len() <= 1 {
+            return false;
+        }
+        let cursor_char_idx = self.input[..self.input_cursor].chars().count();
+        let current_line = ranges
+            .iter()
+            .position(|&(s, e)| cursor_char_idx >= s && cursor_char_idx <= e)
+            .unwrap_or(0);
+        let col = cursor_char_idx.saturating_sub(ranges[current_line].0);
+        let target_line = if delta < 0 {
+            if current_line == 0 {
+                return false;
+            }
+            current_line - 1
+        } else {
+            if current_line == ranges.len() - 1 {
+                return false;
+            }
+            current_line + 1
+        };
+        let (ts, te) = ranges[target_line];
+        let target_char_idx = (ts + col).min(te);
+        let byte_offset = self
+            .input
+            .char_indices()
+            .nth(target_char_idx)
+            .map(|(b, _)| b)
+            .unwrap_or(self.input.len());
+        self.input_cursor = byte_offset;
+        self.clear_input_selection();
+        true
+    }
+
     fn delete_input_selection(&mut self) -> bool {
         let Some((start, end)) = self.input_selection_range() else {
             return false;
@@ -1923,6 +2272,149 @@ impl App {
                     | SessionEntry::Artifact { .. }
             )
         })
+    }
+
+    /// Convert JSONL SessionEntries to the ChatMessage vec used by the TUI.
+    /// Only produces User, Assistant, ToolCall and Compaction entries as chat
+    /// messages; structural entries (SessionStart, SessionMeta, CompactionLink,
+    /// Attachment, Artifact) are skipped or aggregated.
+    fn session_entries_to_chat_messages(entries: &[SessionEntry]) -> Vec<ChatMessage> {
+        use codex_common::ChatAttachment;
+
+        let mut messages: Vec<ChatMessage> = Vec::new();
+        let mut pending_attachments: Vec<ChatAttachment> = Vec::new();
+
+        for entry in entries {
+            match entry {
+                SessionEntry::User { content, ts } => {
+                    let timestamp = chrono::DateTime::parse_from_rfc3339(ts)
+                        .map(|dt| dt.with_timezone(&chrono::Utc))
+                        .unwrap_or_else(|_| chrono::Utc::now());
+                    messages.push(ChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::User,
+                        content: content.clone(),
+                        thinking: None,
+                        tools: vec![],
+                        attachments: std::mem::take(&mut pending_attachments),
+                        timestamp,
+                    });
+                }
+                SessionEntry::Assistant {
+                    content,
+                    thinking,
+                    ts,
+                    ..
+                } => {
+                    let timestamp = chrono::DateTime::parse_from_rfc3339(ts)
+                        .map(|dt| dt.with_timezone(&chrono::Utc))
+                        .unwrap_or_else(|_| chrono::Utc::now());
+                    messages.push(ChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::Assistant,
+                        content: content.clone(),
+                        thinking: thinking.clone(),
+                        tools: vec![],
+                        attachments: vec![],
+                        timestamp,
+                    });
+                }
+                SessionEntry::ToolCall {
+                    name,
+                    args,
+                    result,
+                    ts,
+                } => {
+                    let timestamp = chrono::DateTime::parse_from_rfc3339(ts)
+                        .map(|dt| dt.with_timezone(&chrono::Utc))
+                        .unwrap_or_else(|_| chrono::Utc::now());
+                    // Attach to the last assistant message if there is one
+                    if let Some(last_assistant) = messages
+                        .iter_mut()
+                        .rev()
+                        .find(|m| matches!(m.role, MessageRole::Assistant))
+                    {
+                        last_assistant.tools.push(ToolExecution {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            tool_name: name.clone(),
+                            args: args.clone(),
+                            status: ToolStatus::Success { duration_ms: 0 },
+                            result: Some(ToolExecutionResult {
+                                success: true,
+                                output: result.clone(),
+                                error: None,
+                                metadata: ToolMetadata {
+                                    duration_ms: 0,
+                                    bytes_read: None,
+                                    bytes_written: None,
+                                    files_affected: vec![],
+                                },
+                            }),
+                        });
+                    } else {
+                        // Orphaned tool call — create a synthetic assistant message
+                        messages.push(ChatMessage {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            role: MessageRole::Assistant,
+                            content: String::new(),
+                            thinking: None,
+                            tools: vec![ToolExecution {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                tool_name: name.clone(),
+                                args: args.clone(),
+                                status: ToolStatus::Success { duration_ms: 0 },
+                                result: Some(ToolExecutionResult {
+                                    success: true,
+                                    output: result.clone(),
+                                    error: None,
+                                    metadata: ToolMetadata {
+                                        duration_ms: 0,
+                                        bytes_read: None,
+                                        bytes_written: None,
+                                        files_affected: vec![],
+                                    },
+                                }),
+                            }],
+                            attachments: vec![],
+                            timestamp,
+                        });
+                    }
+                }
+                SessionEntry::Compaction { summary, .. } => {
+                    messages.push(ChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::System,
+                        content: format!("[Compactado]\n{}", summary),
+                        thinking: None,
+                        tools: vec![],
+                        attachments: vec![],
+                        timestamp: chrono::Utc::now(),
+                    });
+                }
+                SessionEntry::Attachment {
+                    file_id,
+                    original_name,
+                    stored_path,
+                    mime_type,
+                    kind,
+                    size_bytes,
+                    ..
+                } => {
+                    pending_attachments.push(ChatAttachment {
+                        id: file_id.clone(),
+                        name: original_name.clone(),
+                        mime_type: Some(mime_type.clone()),
+                        kind: Some(kind.clone()),
+                        relative_path: Some(stored_path.clone()),
+                        size_bytes: Some(*size_bytes),
+                    });
+                }
+                // SessionStart, SessionMeta, CompactionLink, Artifact → skip
+                _ => {}
+            }
+        }
+
+        messages
     }
 
     fn start_new_session(&mut self, reason: Option<&str>) {
@@ -2148,25 +2640,20 @@ impl App {
             ("edit", "✍ Edit auto"),
             ("auto", "⚡ Auto"),
             ("plan", "📋 Plan"),
-            ("question", "💬 Chat"),
+            ("chat", "💬 Chat"),
         ];
         if let Some(&(new_mode, _)) = modes.get(idx) {
             self.mode = new_mode.to_string();
-            let label = if new_mode == "question" {
-                "chat"
-            } else {
-                new_mode
-            };
-            self.push_system_message(&format!("Modo cambiado a: {}", label));
+            self.push_system_message(&format!("Modo cambiado a: {}", self.display_mode_name()));
         }
         self.mode_menu_selected = None;
     }
 
     fn open_mode_picker(&mut self) {
-        let modes = ["ask", "edit", "auto", "plan", "question"];
+        let modes = ["ask", "edit", "auto", "plan", "chat"];
         let selected = modes
             .iter()
-            .position(|mode| *mode == self.mode)
+            .position(|mode| *mode == self.display_mode_name())
             .unwrap_or(4);
         self.mode_menu_selected = Some(selected);
     }
@@ -2738,6 +3225,29 @@ impl App {
         true
     }
 
+    fn update_session_picker_filter_word(&mut self, backspace: bool) -> bool {
+        let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        if backspace {
+            let cur = modal.filter.len();
+            let start = previous_word_boundary(&modal.filter, cur);
+            delete_range(&mut modal.filter, start, cur);
+        }
+        Self::refilter_session_picker(modal);
+        true
+    }
+
+    fn update_model_picker_filter_word(&mut self, _backspace: bool) -> bool {
+        // Model picker filter doesn't have word-boundary logic yet — no-op placeholder
+        // so Ctrl+Backspace doesn't fall through to the main input.
+        matches!(self.modal, Some(AppModal::ModelPicker(_)))
+    }
+
+    fn update_provider_picker_filter_word(&mut self, _backspace: bool) -> bool {
+        matches!(self.modal, Some(AppModal::ProviderPicker(_)))
+    }
+
     fn move_session_picker_selection(&mut self, delta: isize) -> bool {
         let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() else {
             return false;
@@ -2769,7 +3279,7 @@ impl App {
                         .filter(|value| !value.trim().is_empty())
                         .unwrap_or_else(|| "Sin título".to_string()),
                     preview: entry.preview.clone(),
-                    mode: "question".to_string(),
+                    mode: "chat".to_string(),
                     workspace: std::env::current_dir()
                         .unwrap_or_else(|_| PathBuf::from("."))
                         .display()
@@ -3203,6 +3713,10 @@ impl App {
                     content: message.content.clone(),
                     thinking: None,
                     ts: now_ts(),
+                    input_tokens: None,
+                    output_tokens: None,
+                    model: None,
+                    provider: None,
                 }),
                 MessageRole::System => None,
             })
@@ -3221,9 +3735,21 @@ impl App {
     fn current_system_prompt_for_metrics(&self) -> Option<String> {
         let connection_mode = Self::resolved_connection_mode();
         let cwd = std::env::current_dir().ok();
-        Some(build_system_prompt_with_workspace(
-            &Self::current_prompt_profile(connection_mode.as_str()),
-            cwd.as_deref(),
+        let profile = Self::current_prompt_profile(connection_mode.as_str());
+        let base_prompt = build_system_prompt_with_workspace(&profile, cwd.as_deref());
+        let permission_mode = match self.mode.as_str() {
+            "auto" => PermissionMode::BypassPermissions,
+            "plan" => PermissionMode::Plan,
+            "edit" => PermissionMode::AcceptEdits,
+            "ask" | "chat" | "question" => PermissionMode::Default,
+            _ => PermissionMode::Default,
+        };
+        let prompt_tools = prompt_tools_from_host_manifest(None);
+        Some(format!(
+            "{}\n\n{}\n\n{}",
+            build_tool_definitions(None, &prompt_tools),
+            Agent::permission_mode_system_prompt(&permission_mode),
+            base_prompt
         ))
     }
 
@@ -3356,6 +3882,7 @@ impl App {
                         ts, title, preview, mode
                     ));
                 }
+                SessionEntry::CompactionLink { .. } => {}
             }
         }
 
@@ -3377,7 +3904,8 @@ impl App {
                     | SessionEntry::Attachment { .. }
                     | SessionEntry::Artifact { .. }
                     | SessionEntry::SessionStart { .. }
-                    | SessionEntry::SessionMeta { .. } => None,
+                    | SessionEntry::SessionMeta { .. }
+                    | SessionEntry::CompactionLink { .. } => None,
                 })
                 .collect::<Vec<_>>(),
         );
@@ -3573,6 +4101,7 @@ impl App {
         content: String,
         session_id: Option<String>,
         tx: tokio::sync::mpsc::Sender<AgentMessage>,
+        mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<WsMessage>,
     ) -> std::result::Result<(), String> {
         let ws_url = Self::server_chat_ws_url(&server_url);
         let (mut socket, _) = connect_async(&ws_url)
@@ -3598,109 +4127,165 @@ impl App {
             .map_err(|e| format!("No se pudo enviar el mensaje al server: {}", e))?;
 
         let mut saw_terminal = false;
-        while let Some(frame) = socket.next().await {
-            let message = frame.map_err(|e| format!("WS error: {}", e))?;
-            let text = match message {
-                WsMessage::Text(text) => text,
-                WsMessage::Close(_) => break,
-                _ => continue,
-            };
-
-            let server_msg =
-                serde_json::from_str::<ServerMessage>(&text).map_err(|e| e.to_string())?;
-
-            let mapped = match server_msg {
-                ServerMessage::Connected { .. }
-                | ServerMessage::Pong
-                | ServerMessage::SessionCreated { .. }
-                | ServerMessage::SessionLoaded { .. }
-                | ServerMessage::SessionList { .. }
-                | ServerMessage::SessionUpdated { .. }
-                | ServerMessage::SessionDeleted { .. }
-                | ServerMessage::ModeChanged { .. }
-                | ServerMessage::UserMessageInjected { .. }
-                | ServerMessage::CoderJobStarted { .. }
-                | ServerMessage::CoderJobProgress { .. }
-                | ServerMessage::CoderJobDone { .. }
-                | ServerMessage::CoderJobError { .. }
-                | ServerMessage::GithubDeviceCode { .. }
-                | ServerMessage::GithubAuthed { .. }
-                | ServerMessage::GithubLogout { .. }
-                | ServerMessage::GithubAccountList { .. }
-                | ServerMessage::RepoList { .. } => None,
-                ServerMessage::Chunk { content } => Some(AgentMessage::ResponseChunk(content)),
-                ServerMessage::Thinking { content } => Some(AgentMessage::ThinkingChunk(content)),
-                ServerMessage::ToolRequest {
-                    id,
-                    name,
-                    args,
-                    requires_approval,
-                } => Some(AgentMessage::ToolRequest {
-                    tool_id: id,
-                    tool_name: name,
-                    args,
-                    requires_approval,
-                }),
-                ServerMessage::ToolProgress {
-                    id,
-                    percent,
-                    message,
-                } => Some(AgentMessage::ToolProgress {
-                    tool_id: id,
-                    percent,
-                    message,
-                }),
-                ServerMessage::ToolResult { id, output } => Some(AgentMessage::ToolCompleted {
-                    tool_id: id,
-                    result: CoreToolResult {
-                        success: true,
-                        output,
-                        error: None,
-                    },
-                }),
-                ServerMessage::Done {
-                    tokens_used,
-                    duration_ms,
-                    estimated_context_tokens,
-                    max_context_tokens,
-                    compaction_trigger_tokens,
-                    ..
-                } => {
-                    saw_terminal = true;
-                    Some(AgentMessage::ResponseComplete {
-                        tokens_used,
-                        duration_ms,
-                        estimated_context_tokens,
-                        max_context_tokens,
-                        compaction_trigger_tokens,
-                    })
+        loop {
+            tokio::select! {
+                // Outgoing commands (approvals / rejections) from the TUI
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(msg) => {
+                            let _ = socket.send(msg).await;
+                        }
+                        None => break,
+                    }
                 }
-                ServerMessage::Error { message } => {
-                    saw_terminal = true;
-                    Some(AgentMessage::Error { message })
-                }
-                ServerMessage::AskUserQuestion {
-                    question,
-                    options,
-                    allow_freeform,
-                    ..
-                } => Some(AgentMessage::AskUserQuestion {
-                    question,
-                    options,
-                    allow_freeform,
-                }),
-            };
+                // Incoming messages from the server
+                frame = socket.next() => {
+                    let frame = match frame {
+                        Some(f) => f,
+                        None => break,
+                    };
+                    let message = frame.map_err(|e| format!("WS error: {}", e))?;
+                    let text = match message {
+                        WsMessage::Text(text) => text,
+                        WsMessage::Close(_) => break,
+                        _ => continue,
+                    };
 
-            if let Some(agent_msg) = mapped {
-                let terminal = matches!(
-                    agent_msg,
-                    AgentMessage::ResponseComplete { .. } | AgentMessage::Error { .. }
-                );
-                tx.send(agent_msg)
-                    .await
-                    .map_err(|e| format!("No se pudo actualizar la TUI: {}", e))?;
-                if terminal {
-                    break;
+                    let server_msg =
+                        serde_json::from_str::<ServerMessage>(&text).map_err(|e| e.to_string())?;
+
+                    let mapped = match server_msg {
+                        ServerMessage::SessionUpdated { session } => {
+                            Some(AgentMessage::SessionMetadataUpdated {
+                                session_id: session.id.clone(),
+                                name: session.name.clone(),
+                                preview: session.preview.clone(),
+                            })
+                        }
+                        ServerMessage::Connected { .. }
+                        | ServerMessage::Pong
+                        | ServerMessage::SessionCreated { .. }
+                        | ServerMessage::SessionLoaded { .. }
+                        | ServerMessage::SessionList { .. }
+                        | ServerMessage::SessionDeleted { .. }
+                        | ServerMessage::ModeChanged { .. }
+                        | ServerMessage::UserMessageInjected { .. }
+                        | ServerMessage::CoderJobStarted { .. }
+                        | ServerMessage::CoderJobProgress { .. }
+                        | ServerMessage::CoderJobDone { .. }
+                        | ServerMessage::CoderJobError { .. }
+                        | ServerMessage::GithubDeviceCode { .. }
+                        | ServerMessage::GithubAuthed { .. }
+                        | ServerMessage::GithubLogout { .. }
+                        | ServerMessage::GithubAccountList { .. }
+                        | ServerMessage::RepoList { .. } => None,
+                        ServerMessage::Chunk { content, .. } => Some(AgentMessage::ResponseChunk(content)),
+                        ServerMessage::Thinking { content, .. } => Some(AgentMessage::ThinkingChunk(content)),
+                        ServerMessage::ToolRequest {
+                            id,
+                            name,
+                            args,
+                            requires_approval,
+                            ..
+                        } => Some(AgentMessage::ToolRequest {
+                            tool_id: id,
+                            tool_name: name,
+                            args,
+                            requires_approval,
+                        }),
+                        ServerMessage::ToolProgress {
+                            id,
+                            percent,
+                            message,
+                            ..
+                        } => Some(AgentMessage::ToolProgress {
+                            tool_id: id,
+                            percent,
+                            message,
+                        }),
+                        ServerMessage::ToolResult { id, output, .. } => Some(AgentMessage::ToolCompleted {
+                            tool_id: id,
+                            result: CoreToolResult {
+                                success: true,
+                                output,
+                                error: None,
+                            },
+                        }),
+                        ServerMessage::Done {
+                            tokens_used,
+                            duration_ms,
+                            estimated_context_tokens,
+                            max_context_tokens,
+                            compaction_trigger_tokens,
+                            ..
+                        } => {
+                            saw_terminal = true;
+                            Some(AgentMessage::ResponseComplete {
+                                tokens_used,
+                                duration_ms,
+                                estimated_context_tokens,
+                                max_context_tokens,
+                                compaction_trigger_tokens,
+                            })
+                        }
+                        ServerMessage::Error { message, .. } => {
+                            saw_terminal = true;
+                            Some(AgentMessage::Error { message })
+                        }
+                        ServerMessage::AskUserQuestion {
+                            question,
+                            options,
+                            allow_freeform,
+                            ..
+                        } => Some(AgentMessage::AskUserQuestion {
+                            question,
+                            options,
+                            allow_freeform,
+                        }),
+                    };
+
+                    if let Some(agent_msg) = mapped {
+                        let terminal = matches!(
+                            agent_msg,
+                            AgentMessage::ResponseComplete { .. } | AgentMessage::Error { .. }
+                        );
+                        tx.send(agent_msg)
+                            .await
+                            .map_err(|e| format!("No se pudo actualizar la TUI: {}", e))?;
+                        if terminal {
+                            saw_terminal = true;
+                            // Don't close immediately — server may send SessionUpdated
+                            // with generated title/preview shortly after Done.
+                            // Drain for up to 4 seconds then close.
+                            let deadline = tokio::time::Instant::now()
+                                + tokio::time::Duration::from_secs(4);
+                            loop {
+                                let remaining = deadline.saturating_duration_since(
+                                    tokio::time::Instant::now(),
+                                );
+                                if remaining.is_zero() {
+                                    break;
+                                }
+                                match tokio::time::timeout(remaining, socket.next()).await {
+                                    Ok(Some(Ok(WsMessage::Text(t)))) => {
+                                        if let Ok(m) = serde_json::from_str::<ServerMessage>(&t) {
+                                            if let ServerMessage::SessionUpdated { session } = m {
+                                                let _ = tx
+                                                    .send(AgentMessage::SessionMetadataUpdated {
+                                                        session_id: session.id,
+                                                        name: session.name,
+                                                        preview: session.preview,
+                                                    })
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -3925,9 +4510,13 @@ impl App {
                 "write_file" => {
                     is_diff = true;
                     is_creation = true;
-                    // Creation is just right side, full green
-                    right_lines = result
-                        .output
+                    // Show the written content (args.content), not just the success message
+                    let written = tool
+                        .args
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(result.output.as_str());
+                    right_lines = written
                         .lines()
                         .enumerate()
                         .map(|(i, line)| DiffLine {
@@ -4055,31 +4644,97 @@ impl App {
         let selected = self.mention_popup_selected.unwrap_or(0);
         if let Some(&file_idx) = mentions.get(selected) {
             let file_path = self.file_index[file_idx].clone();
-            let before = &self.input[..self.input_cursor];
-            if let Some(at_pos) = before.rfind('@') {
-                let new_input = format!(
-                    "{}{}{}",
-                    &self.input[..at_pos + 1],
-                    file_path,
-                    &self.input[self.input_cursor..]
-                );
-                self.input_cursor = at_pos + 1 + file_path.len();
-                self.input = new_input;
+            if is_image_path(&file_path) {
+                // Remove the @... fragment from the input and attach as image chip
+                let before = &self.input[..self.input_cursor];
+                if let Some(at_pos) = before.rfind('@') {
+                    let after = self.input[self.input_cursor..].to_string();
+                    self.input = format!("{}{}", &self.input[..at_pos], after.trim_start());
+                    self.input_cursor = at_pos;
+                }
+                let abs_path = if std::path::Path::new(&file_path).is_absolute() {
+                    file_path.clone()
+                } else {
+                    std::env::current_dir()
+                        .ok()
+                        .map(|d| d.join(&file_path).to_string_lossy().into_owned())
+                        .unwrap_or(file_path.clone())
+                };
+                self.pending_images
+                    .push(codex_common::llm::ImageAttachment::from_path(abs_path));
+            } else {
+                let before = &self.input[..self.input_cursor];
+                if let Some(at_pos) = before.rfind('@') {
+                    let new_input = format!(
+                        "{}{}{}",
+                        &self.input[..at_pos + 1],
+                        file_path,
+                        &self.input[self.input_cursor..]
+                    );
+                    self.input_cursor = at_pos + 1 + file_path.len();
+                    self.input = new_input;
+                }
             }
         }
         self.mention_popup_selected = None;
     }
 
-    async fn approve_pending_tool(&mut self) {
+    fn approve_pending_tool(&mut self) {
         if self.pending_approvals.is_empty() {
             return;
         }
         let approval = self.pending_approvals.remove(0);
+        tracing::debug!(
+            tool = %approval.tool_name,
+            id = %approval.id,
+            has_agent_tx = self.agent_host_tx.is_some(),
+            has_ws_tx = self.server_ws_tx.is_some(),
+            "approve_pending_tool called"
+        );
+
+        // Direct mode: send ApproveTool to the local agent — it executes server-side.
         if let Some(tx) = &self.agent_host_tx {
             let _ = tx.send(HostMessage::ApproveTool {
                 tool_id: approval.id.clone(),
             });
         }
+
+        // Server mode: execute the tool locally in a spawned task so the event
+        // loop (and WS keepalives) are never blocked while the tool runs.
+        if let Some(ws_tx) = self.server_ws_tx.clone() {
+            if let Some(tool_type) = ToolType::from_name(&approval.tool_name) {
+                let executor = Arc::clone(&self.tool_executor);
+                let id = approval.id.clone();
+                let args = approval.args.clone();
+                let tool_name_log = approval.tool_name.clone();
+                tokio::spawn(async move {
+                    tracing::debug!(tool = %tool_name_log, id = %id, "local tool execution starting");
+                    let (output, is_error) = match executor.execute(tool_type, args).await {
+                        Ok(r) => (r.output, false),
+                        Err(e) => {
+                            tracing::warn!(tool = %tool_name_log, id = %id, error = %e, "local tool execution error");
+                            (format!("Error: {}", e), true)
+                        }
+                    };
+                    tracing::debug!(tool = %tool_name_log, id = %id, is_error, output_len = output.len(), "local tool execution done, sending ToolResult");
+                    if let Ok(json) = serde_json::to_string(&ClientMessage::ToolResult {
+                        id,
+                        output,
+                        is_error,
+                    }) {
+                        let _ = ws_tx.send(WsMessage::Text(json.into()));
+                    }
+                });
+            } else {
+                // Unknown tool type — fall back to plain approval so agent executes it.
+                if let Ok(json) = serde_json::to_string(&ClientMessage::ApproveToolExecution {
+                    id: approval.id.clone(),
+                }) {
+                    let _ = ws_tx.send(WsMessage::Text(json.into()));
+                }
+            }
+        }
+
         if self.pending_approvals.is_empty() {
             self.status = AppStatus::Generating;
         }
@@ -4096,6 +4751,13 @@ impl App {
                 tool_id: approval.id.clone(),
             });
         }
+        if let Some(ws_tx) = &self.server_ws_tx {
+            if let Ok(json) = serde_json::to_string(&ClientMessage::RejectToolExecution {
+                id: approval.id.clone(),
+            }) {
+                let _ = ws_tx.send(WsMessage::Text(json.into()));
+            }
+        }
         self.denied_tool_ids.insert(approval.id.clone());
         if let Some(ref mut stream) = self.streaming_response {
             if let Some(tool) = stream.tool_results.iter_mut().find(|t| t.id == approval.id) {
@@ -4108,11 +4770,59 @@ impl App {
         self.save_history();
     }
 
+    /// Auto-approve a tool that doesn't require user confirmation.
+    ///
+    /// Direct mode: send ApproveTool so the local agent proceeds.
+    /// Server mode: execute the tool locally and send the result back, so the
+    /// server agent skips its own execution and continues immediately.
+    fn auto_execute_or_approve_tool(
+        &self,
+        tool_id: String,
+        tool_name: String,
+        args: serde_json::Value,
+    ) {
+        // Direct mode — local agent handles execution after approval.
+        if let Some(tx) = &self.agent_host_tx {
+            let _ = tx.send(HostMessage::ApproveTool {
+                tool_id: tool_id.clone(),
+            });
+        }
+
+        // Server mode — execute locally and return the result.
+        if let Some(ws_tx) = self.server_ws_tx.clone() {
+            if let Some(tool_type) = ToolType::from_name(&tool_name) {
+                let executor = Arc::clone(&self.tool_executor);
+                let id = tool_id.clone();
+                tokio::spawn(async move {
+                    let (output, is_error) = match executor.execute(tool_type, args).await {
+                        Ok(r) => (r.output, false),
+                        Err(e) => (format!("Error: {}", e), true),
+                    };
+                    if let Ok(json) = serde_json::to_string(&ClientMessage::ToolResult {
+                        id,
+                        output,
+                        is_error,
+                    }) {
+                        let _ = ws_tx.send(WsMessage::Text(json.into()));
+                    }
+                });
+            } else {
+                // Unknown tool type — fall back to plain approval.
+                if let Ok(json) =
+                    serde_json::to_string(&ClientMessage::ApproveToolExecution { id: tool_id })
+                {
+                    let _ = ws_tx.send(WsMessage::Text(json.into()));
+                }
+            }
+        }
+    }
+
     fn submit_pending_user_answer(&mut self) {
         let Some(question) = self.pending_user_question.as_ref() else {
             return;
         };
 
+        let question_text = question.question.trim().to_string();
         let typed_answer = self.input.trim();
         let answer = if !typed_answer.is_empty() {
             typed_answer.to_string()
@@ -4128,9 +4838,11 @@ impl App {
         }
 
         if let Some(tx) = &self.agent_host_tx {
-            let _ = tx.send(HostMessage::UserInputResponse(answer));
+            let _ = tx.send(HostMessage::UserInputResponse(answer.clone()));
         }
 
+        self.push_system_message(format!("Pregunta del agente: {}", question_text));
+        self.push_user_message(answer);
         self.pending_user_question = None;
         self.input.clear();
         self.input_cursor = 0;
@@ -4294,6 +5006,7 @@ impl App {
         let user_input = self.input.trim().to_string();
         self.input.clear();
         self.input_cursor = 0;
+        let pending_images = std::mem::take(&mut self.pending_images);
 
         let first_token = user_input.split_whitespace().next().unwrap_or_default();
         if resolve_command_token(first_token).is_some() {
@@ -4312,6 +5025,13 @@ impl App {
             );
             return;
         }
+
+        // Finalize any orphaned streaming response (e.g. thinking with no content)
+        // before starting a new turn, so no thinking blocks are left dangling.
+        if self.streaming_response.is_some() {
+            self.finalize_streaming_message();
+        }
+
         let connection_mode = Self::resolved_connection_mode();
 
         if connection_mode == "offline" {
@@ -4352,9 +5072,11 @@ impl App {
                 let input = user_input.clone();
                 let session_id = session_id.clone();
                 let server_url = Self::resolved_server_url();
+                let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
+                self.server_ws_tx = Some(cmd_tx);
                 tokio::spawn(async move {
                     if let Err(message) =
-                        Self::stream_via_server(server_url, input, Some(session_id), tx.clone())
+                        Self::stream_via_server(server_url, input, Some(session_id), tx.clone(), cmd_rx)
                             .await
                     {
                         let _ = tx.send(AgentMessage::Error { message }).await;
@@ -4412,7 +5134,7 @@ impl App {
                     .workspace_root(workspace_root)
                     .workspace_dir(workspace_dir)
                     .host_message_receiver(host_rx)
-                    .with_auto_approve_read_only(self.mode != "ask")
+                    .with_auto_approve_read_only(self.is_chat_mode())
                     .permission_mode(permission_mode)
                     .with_hook(Arc::new(WorkspaceChangeHook::new(
                         session_store_dir,
@@ -4423,14 +5145,16 @@ impl App {
                     "plan" => builder.use_builtin_agent("plan"),
                     "edit" => builder.permission_mode(PermissionMode::AcceptEdits),
                     "ask" => builder.permission_mode(PermissionMode::Default),
+                    "chat" | "question" => builder.permission_mode(PermissionMode::Default),
                     _ => builder,
                 };
                 match builder.build(tx) {
                     Ok(mut agent) => {
                         self.agent_host_tx = Some(host_tx);
                         let input = user_input.clone();
+                        let images = pending_images.clone();
                         tokio::spawn(async move {
-                            let _ = agent.run_autonomous_loop(input).await;
+                            let _ = agent.run_with_images(input, images).await;
                         });
                     }
                     Err(e) => {
@@ -4452,6 +5176,8 @@ impl App {
             AgentMessage::ThinkingChunk(content) => {
                 if self.should_roll_stream_after_tool_phase() {
                     self.finalize_streaming_message();
+                }
+                if self.streaming_response.is_none() {
                     self.begin_streaming_segment();
                 }
                 if let Some(ref mut stream) = self.streaming_response {
@@ -4461,6 +5187,8 @@ impl App {
             AgentMessage::ResponseChunk(content) => {
                 if self.should_roll_stream_after_tool_phase() {
                     self.finalize_streaming_message();
+                }
+                if self.streaming_response.is_none() {
                     self.begin_streaming_segment();
                 }
                 if let Some(ref mut stream) = self.streaming_response {
@@ -4473,13 +5201,22 @@ impl App {
                 args,
                 requires_approval,
             } => {
+                tracing::debug!(
+                    tool = %tool_name,
+                    id = %tool_id,
+                    requires_approval,
+                    mode = %self.mode,
+                    "ToolRequest received"
+                );
+                let tt = ToolType::from_name(&tool_name).unwrap_or(ToolType::Bash);
                 let needs_approval = if self.session_approved.contains(&tool_name) {
                     false
                 } else if self.mode == "ask" {
                     true
-                } else if self.mode == "question" {
-                    if let Some(perms) = &self.permissions {
-                        let tt = ToolType::from_name(&tool_name).unwrap_or(ToolType::Bash);
+                } else if self.is_chat_mode() {
+                    if tt.is_read_only() {
+                        false
+                    } else if let Some(perms) = &self.permissions {
                         perms.should_approve(&tt, &args)
                     } else {
                         requires_approval
@@ -4513,6 +5250,12 @@ impl App {
                     };
                 }
 
+                tracing::debug!(
+                    tool = %tool_name,
+                    needs_approval,
+                    is_chat_mode = self.is_chat_mode(),
+                    "ToolRequest needs_approval decision"
+                );
                 if needs_approval {
                     self.pending_approvals.push(PendingApproval {
                         id: tool_id,
@@ -4523,6 +5266,8 @@ impl App {
                     self.approval_selected = 0;
                     self.deny_input = None;
                     self.deny_input_cursor = 0;
+                } else {
+                    self.auto_execute_or_approve_tool(tool_id, tool_name, args);
                 }
             }
             AgentMessage::ToolProgress {
@@ -4603,6 +5348,16 @@ impl App {
                 self.finalize_streaming_message();
                 self.status = AppStatus::Error(message);
             }
+            AgentMessage::SessionMetadataUpdated {
+                session_id,
+                name,
+                preview,
+            } => {
+                if self.session.as_ref().map_or(false, |s| s.id == session_id) {
+                    self.apply_local_session_metadata(Some(name), preview);
+                    self.save_history();
+                }
+            }
             _ => {}
         }
     }
@@ -4649,9 +5404,49 @@ impl App {
         }
         self.active_tool_catalog.clear();
         self.scroll_to_bottom();
+        // In server mode the agent runs remotely and never writes to the local JSONL.
+        // Persist the completed turn (last user + last assistant message) locally so
+        // the session can be resumed later from the /sessions picker.
+        if Self::resolved_connection_mode() == "server" {
+            self.persist_server_mode_turn_to_jsonl();
+        }
         self.save_history();
         self.maybe_generate_local_session_metadata();
         self.save_history();
+    }
+
+    /// Append the most recent user + assistant exchange to the local JSONL so
+    /// server-mode sessions are preserved for later /sessions loading.
+    fn persist_server_mode_turn_to_jsonl(&self) {
+        let Some(session) = &self.session else { return; };
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut store = match SessionStore::new_for_project(&cwd, &session.id) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let ts = now_ts();
+        // Find the last user message and last assistant message.
+        let last_user = self.messages.iter().rev()
+            .find(|m| matches!(m.role, MessageRole::User));
+        let last_assistant = self.messages.iter().rev()
+            .find(|m| matches!(m.role, MessageRole::Assistant));
+        if let Some(user_msg) = last_user {
+            let _ = store.append(&SessionEntry::User {
+                content: user_msg.content.clone(),
+                ts: ts.clone(),
+            });
+        }
+        if let Some(asst_msg) = last_assistant {
+            let _ = store.append(&SessionEntry::Assistant {
+                content: asst_msg.content.clone(),
+                thinking: asst_msg.thinking.clone(),
+                ts: ts.clone(),
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+            });
+        }
     }
 
     fn begin_streaming_segment(&mut self) {
@@ -4757,7 +5552,10 @@ impl App {
 
         match command {
             "/clear" | "/c" => {
-                self.start_new_session(Some("Chat limpiado."));
+                self.messages.clear();
+                self.streaming_response = None;
+                self.last_response_tokens_used = 0;
+                self.push_system_message("Buffer visual limpiado. El agente conserva su contexto.");
             }
             "/new" | "/n" => {
                 self.start_new_session(Some("Sesión nueva lista."));
@@ -4773,17 +5571,17 @@ impl App {
                     Some(&"ask") | Some(&"plan") | Some(&"auto") | Some(&"edit")
                     | Some(&"question") | Some(&"chat") => {
                         let icons = [
-                            (
-                                "question",
-                                "💬 chat con autoaprobación según tool_permissions",
-                            ),
+                            ("chat", "💬 chat con autoaprobación según tool_permissions"),
                             ("ask", "✋ pide confirmación UI para cada tool"),
-                            ("edit", "✍ lecturas automáticas, escrituras con revisión UI"),
+                            (
+                                "edit",
+                                "✍ lecturas y ediciones automáticas; bash/git con revisión UI",
+                            ),
                             ("auto", "⚡ bypass permissions"),
                             ("plan", "📋 solo lectura y planificación"),
                         ];
-                        let new_mode = if parts[1] == "chat" {
-                            "question"
+                        let new_mode = if parts[1] == "question" {
+                            "chat"
                         } else {
                             parts[1]
                         };
@@ -4793,15 +5591,7 @@ impl App {
                             .find(|(n, _)| *n == new_mode)
                             .map(|(_, d)| *d)
                             .unwrap_or("");
-                        format!(
-                            "Modo activado: {}  —  {}",
-                            if new_mode == "question" {
-                                "chat"
-                            } else {
-                                new_mode
-                            },
-                            desc
-                        )
+                        format!("Modo activado: {}  —  {}", self.display_mode_name(), desc)
                     }
                     Some(other) => format!(
                         "Modo '{}' inválido. Opciones: chat | ask | edit | auto | plan",
@@ -4890,6 +5680,73 @@ impl App {
                             Err(error) => {
                                 format!("No se pudieron leer los modelos del server: {}", error)
                             }
+                        }
+                    }
+                    ("server", Some("oracle")) => {
+                        let server_url = Self::resolved_server_url();
+                        let oracle_id = parts.get(2).copied();
+                        // Current oracle info from cached state
+                        let current = self
+                            .server_backend_state
+                            .as_ref()
+                            .and_then(|s| s.configured_oracle_provider_id.clone());
+                        let available = self
+                            .server_backend_state
+                            .as_ref()
+                            .map(|s| {
+                                s.providers
+                                    .iter()
+                                    .map(|p| format!("  • {} ({})", p.label, p.id))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                            .unwrap_or_default();
+                        match oracle_id {
+                            None => {
+                                // Status display
+                                let status = match current {
+                                    Some(ref id) => format!("Oracle provider: {}", id),
+                                    None => "Oracle provider: no configurado (deshabilitado)".into(),
+                                };
+                                if available.is_empty() {
+                                    status
+                                } else {
+                                    format!(
+                                        "{}\n\nProviders disponibles:\n{}\n\n/provider oracle <id>  — activar\n/provider oracle clear — deshabilitar",
+                                        status, available
+                                    )
+                                }
+                            }
+                            Some("clear") | Some("none") | Some("disable") => {
+                                match Self::update_server_backend_routes(&server_url, None) {
+                                    Ok(updated) => {
+                                        self.update_server_backend_cache(updated);
+                                        "Oracle provider deshabilitado.".into()
+                                    }
+                                    Err(error) => {
+                                        format!("No se pudo deshabilitar el oracle: {}", error)
+                                    }
+                                }
+                            }
+                            Some(id) if !id.trim().is_empty() => {
+                                match Self::update_server_backend_routes(
+                                    &server_url,
+                                    Some(id.trim()),
+                                ) {
+                                    Ok(updated) => {
+                                        self.update_server_backend_cache(updated.clone());
+                                        let configured = updated
+                                            .configured_oracle_provider_id
+                                            .as_deref()
+                                            .unwrap_or(id.trim());
+                                        format!("Oracle provider configurado: {}", configured)
+                                    }
+                                    Err(error) => {
+                                        format!("No se pudo configurar el oracle: {}", error)
+                                    }
+                                }
+                            }
+                            _ => "Usa /provider oracle <provider_id> o /provider oracle clear".into(),
                         }
                     }
                     ("server", Some(provider_id)) if !provider_id.trim().is_empty() => {
@@ -5333,8 +6190,8 @@ impl App {
                     role: MessageRole::System,
                     content: format!(
                         "Comandos:\n\
-                         /clear /c      — Limpiar chat (reinicia la sesión)\n\
-                         /new /n        — Crear una sesión nueva\n\
+                        /clear /c      — Limpiar buffer visual (el agente conserva su contexto)\n\
+                        /new /n        — Crear una sesión nueva (pide confirmación si hay mensajes)\n\
                          /sessions /ls  — Abrir selector de sesiones guardadas\n\
                          /compact /cmp  — Compactar historial y saltar de sesión\n\
                          /mcp ...       — Hub MCP con picker, registry y acciones del server\n\
@@ -5343,13 +6200,14 @@ impl App {
                          /provider      — Abrir selector de providers\n\
                          /provider ...  — Configurar provider / credenciales\n\
                          /provider models — Listar modelos del provider activo\n\
+                         /provider oracle [id|clear] — Ver/cambiar oracle provider (server mode)\n\
                          /server <url>  — Guardar URL del codex-server\n\
                          /thinking /t   — Toggle pensamiento\n\
                          /help /h /?    — Este mensaje\n\n\
                          Modos:\n\
                          chat           — Según tool_permissions.json\n\
                          ask            — Pide confirmación UI para cada herramienta\n\
-                         edit           — Lecturas automáticas, escrituras con revisión UI\n\
+                         edit           — Lecturas y ediciones automáticas; bash/git con revisión UI\n\
                          auto           — Bypass permissions\n\
                          plan           — Solo lectura y planificación\n\n\
                          Atajos:\n\
@@ -5357,11 +6215,7 @@ impl App {
                          Esc            — Cerrar modal / menu / cancelar approval\n\
                          ↑↓             — Navegar menu\n\
                          1/2/3          — Aprobar / Aprobar sesión / Denegar tool",
-                        if self.mode == "question" {
-                            "chat"
-                        } else {
-                            self.mode.as_str()
-                        }
+                        self.display_mode_name()
                     ),
                     thinking: None,
                     tools: vec![],
@@ -5565,9 +6419,126 @@ fn try_copy_to_clipboard(text: &str) -> bool {
     false
 }
 
-pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
+fn is_image_path(path: &str) -> bool {
+    matches!(
+        path.rsplit('.').next().unwrap_or("").to_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif"
+    )
+}
+
+/// Try to read an image from the clipboard and save it to a temp file.
+/// Returns the path to the saved file on success.
+fn try_paste_image_from_clipboard() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        // wl-paste can output image/png directly
+        for (program, args, ext) in &[
+            ("wl-paste", vec!["--type", "image/png"], "png"),
+            ("xclip", vec!["-selection", "clipboard", "-t", "image/png", "-o"], "png"),
+        ] {
+            if let Ok(out) = std::process::Command::new(program)
+                .args(args)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .output()
+            {
+                if out.status.success() && !out.stdout.is_empty() {
+                    let path = format!("/tmp/blazer-paste-{}.{}", uuid::Uuid::new_v4(), ext);
+                    if std::fs::write(&path, &out.stdout).is_ok() {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        // pngpaste (brew install pngpaste) or osascript fallback
+        let path = format!("/tmp/blazer-paste-{}.png", uuid::Uuid::new_v4());
+        if std::process::Command::new("pngpaste")
+            .arg(&path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return Some(path);
+        }
+    }
+
+    None
+}
+
+fn try_paste_from_clipboard() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Get-Clipboard"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string();
+                return Some(text);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("pbpaste")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for (program, args) in &[
+            ("wl-paste", vec!["--no-newline"]),
+            ("xclip", vec!["-selection", "clipboard", "-o"]),
+            ("xsel", vec!["--clipboard", "--output"]),
+        ] {
+            if let Ok(out) = std::process::Command::new(program)
+                .args(args)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+                }
+            }
+        }
+    }
+
+    None
+}
+
+pub async fn run_app<B: Backend>(
+    terminal: &mut Terminal<B>,
+    resume_session_id: Option<String>,
+) -> Result<Option<String>> {
     let mut app = App::new();
+
+    // Resume a previous session if requested via --resume <id>
+    if let Some(ref id) = resume_session_id {
+        let sessions_dir = App::local_sessions_dir();
+        if let Ok(entries) = codex_core::load_session_index_in_dir(&sessions_dir) {
+            if let Some(entry) = entries.into_iter().find(|e| &e.id == id) {
+                let _ = app.load_session_from_picker_entry(&entry);
+            }
+        }
+    }
+
     let start_time = Instant::now();
+    let mut last_draw_time = Instant::now();
 
     loop {
         app.frame_count = app.frame_count.wrapping_add(1);
@@ -5636,13 +6607,13 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
             app.approval_selected = opt;
             match opt {
                 0 => {
-                    app.approve_pending_tool().await;
+                    app.approve_pending_tool();
                 }
                 1 => {
                     if let Some(a) = app.pending_approvals.first() {
                         app.session_approved.insert(a.tool_name.clone());
                     }
-                    app.approve_pending_tool().await;
+                    app.approve_pending_tool();
                 }
                 _ => {
                     app.deny_input = Some(String::new());
@@ -5653,7 +6624,14 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
 
         app.process_next_queued_command().await;
 
-        terminal.draw(|f| render::ui(f, &mut app))?;
+        // During streaming throttle redraws to ~100ms so fast token streams
+        // don't cause unnecessary flicker; always draw when idle.
+        let should_draw = app.streaming_response.is_none()
+            || last_draw_time.elapsed() >= Duration::from_millis(100);
+        if should_draw {
+            terminal.draw(|f| render::ui(f, &mut app))?;
+            last_draw_time = Instant::now();
+        }
 
         if app.pending_selection_copy {
             if !app.selection_text.trim().is_empty() {
@@ -5685,15 +6663,64 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                 continue;
                             }
                             if app.exit_prompt_until.map_or(false, |t| Instant::now() < t) {
-                                return Ok(()); // second Ctrl+C within window → exit
+                                let last_session_id =
+                                    app.session.as_ref().map(|s| s.id.clone());
+                                return Ok(last_session_id); // second Ctrl+C within window → exit
                             }
                             // First Ctrl+C → open 2-second confirmation window
                             app.exit_prompt_until = Some(Instant::now() + Duration::from_secs(2));
+                        }
+                        (KeyCode::Char('x'), modifiers)
+                            if modifiers.contains(KeyModifiers::CONTROL) && app.modal.is_none() =>
+                        {
+                            if let Some(sel) = app.input_selection_text() {
+                                if !sel.is_empty() {
+                                    let _ = try_copy_to_clipboard(&sel);
+                                    app.push_undo();
+                                    app.delete_input_selection();
+                                }
+                            }
+                        }
+                        (KeyCode::Char('v'), modifiers)
+                            if modifiers.contains(KeyModifiers::CONTROL) && app.modal.is_none() =>
+                        {
+                            if let Some(img_path) = try_paste_image_from_clipboard() {
+                                app.pending_images.push(
+                                    codex_common::llm::ImageAttachment::from_path(img_path),
+                                );
+                            } else if let Some(text) = try_paste_from_clipboard() {
+                                app.push_undo();
+                                app.insert_text_at_cursor(&text);
+                            }
+                        }
+                        (KeyCode::Char('z'), modifiers)
+                            if modifiers.contains(KeyModifiers::CONTROL) && app.modal.is_none() =>
+                        {
+                            if modifiers.contains(KeyModifiers::SHIFT) {
+                                app.redo_input();
+                            } else {
+                                app.undo_input();
+                            }
+                        }
+                        (KeyCode::Char('y'), modifiers)
+                            if modifiers.contains(KeyModifiers::CONTROL) && app.modal.is_none() =>
+                        {
+                            app.redo_input();
                         }
                         (KeyCode::Char('m'), modifiers)
                             if modifiers.contains(KeyModifiers::CONTROL) && app.modal.is_none() =>
                         {
                             app.open_mode_picker();
+                        }
+                        (KeyCode::Char('a'), modifiers)
+                            if modifiers.contains(KeyModifiers::CONTROL)
+                                && app.modal.is_none()
+                                && app.deny_input.is_none() =>
+                        {
+                            if !app.input.is_empty() {
+                                app.input_selection_anchor = Some(0);
+                                app.input_cursor = app.input.len();
+                            }
                         }
                         (KeyCode::Char('t'), modifiers)
                             if modifiers.contains(KeyModifiers::CONTROL)
@@ -5813,14 +6840,14 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                     } else {
                                         match app.approval_selected {
                                             0 => {
-                                                app.approve_pending_tool().await;
+                                                app.approve_pending_tool();
                                             }
                                             1 => {
                                                 if let Some(a) = app.pending_approvals.first() {
                                                     app.session_approved
                                                         .insert(a.tool_name.clone());
                                                 }
-                                                app.approve_pending_tool().await;
+                                                app.approve_pending_tool();
                                             }
                                             _ => {
                                                 // Open deny-with-reason input box
@@ -5879,7 +6906,7 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                     match c {
                                         '1' => {
                                             app.approval_selected = 0;
-                                            app.approve_pending_tool().await;
+                                            app.approve_pending_tool();
                                             continue;
                                         }
                                         '2' => {
@@ -5887,7 +6914,7 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                             if let Some(a) = app.pending_approvals.first() {
                                                 app.session_approved.insert(a.tool_name.clone());
                                             }
-                                            app.approve_pending_tool().await;
+                                            app.approve_pending_tool();
                                             continue;
                                         }
                                         '3' => {
@@ -5929,8 +6956,21 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                             }
                         }
                         (KeyCode::Backspace, modifiers)
-                            if modifiers.contains(KeyModifiers::CONTROL) && app.modal.is_none() =>
+                            if modifiers.contains(KeyModifiers::CONTROL) =>
                         {
+                            // Word-delete in modal filters
+                            if app.update_session_picker_filter_word(true) {
+                                continue;
+                            }
+                            if app.update_model_picker_filter_word(true) {
+                                continue;
+                            }
+                            if app.update_provider_picker_filter_word(true) {
+                                continue;
+                            }
+                            if app.modal.is_some() {
+                                continue;
+                            }
                             if app.deny_input.is_some() {
                                 if let Some(ref mut di) = app.deny_input {
                                     let start = previous_word_boundary(di, app.deny_input_cursor);
@@ -5943,6 +6983,7 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                 continue;
                             }
                             if app.input_cursor > 0 {
+                                app.push_undo();
                                 let start = previous_word_boundary(&app.input, app.input_cursor);
                                 delete_range(&mut app.input, start, app.input_cursor);
                                 app.input_cursor = start;
@@ -6003,8 +7044,25 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                 continue;
                             }
                             if app.input_cursor < app.input.len() {
+                                app.push_undo();
                                 let end = next_word_boundary(&app.input, app.input_cursor);
                                 delete_range(&mut app.input, app.input_cursor, end);
+                                app.refresh_command_menu();
+                            }
+                        }
+                        (KeyCode::Delete, _) if app.modal.is_none() => {
+                            if app.deny_input.is_some() {
+                                if let Some(ref mut di) = app.deny_input {
+                                    if app.deny_input_cursor < di.len() {
+                                        let end = next_char_boundary(di, app.deny_input_cursor);
+                                        di.drain(app.deny_input_cursor..end);
+                                    }
+                                }
+                                continue;
+                            }
+                            if app.modal.is_none() && app.input_cursor < app.input.len() {
+                                let end = next_char_boundary(&app.input, app.input_cursor);
+                                app.input.drain(app.input_cursor..end);
                                 app.refresh_command_menu();
                             }
                         }
@@ -6015,6 +7073,7 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                 continue;
                             }
                             if app.input_cursor > 0 {
+                                app.push_undo();
                                 let start = previous_word_boundary(&app.input, app.input_cursor);
                                 delete_range(&mut app.input, start, app.input_cursor);
                                 app.input_cursor = start;
@@ -6134,6 +7193,19 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                 }
                             }
                         }
+                        (KeyCode::Home, modifiers)
+                            if app.modal.is_none() && app.deny_input.is_none() =>
+                        {
+                            app.set_input_cursor(0, modifiers.contains(KeyModifiers::SHIFT));
+                        }
+                        (KeyCode::End, modifiers)
+                            if app.modal.is_none() && app.deny_input.is_none() =>
+                        {
+                            app.set_input_cursor(
+                                app.input.len(),
+                                modifiers.contains(KeyModifiers::SHIFT),
+                            );
+                        }
                         (KeyCode::Up, _) => {
                             if app.move_model_picker_selection(-1) {
                                 continue;
@@ -6185,7 +7257,7 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                 } else {
                                     app.approval_selected - 1
                                 };
-                            } else {
+                            } else if !app.move_input_cursor_vertical(-1) {
                                 app.scroll_up();
                             }
                         }
@@ -6231,7 +7303,7 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                             {
                                 // Navigate approval options
                                 app.approval_selected = (app.approval_selected + 1) % 3;
-                            } else {
+                            } else if !app.move_input_cursor_vertical(1) {
                                 app.scroll_down();
                             }
                         }
@@ -6243,6 +7315,12 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                             });
                         }
                         _ => {}
+                    }
+                }
+                Event::Paste(text) => {
+                    if app.modal.is_none() && app.startup_complete {
+                        app.push_undo();
+                        app.insert_text_at_cursor(&text);
                     }
                 }
                 Event::Mouse(mouse) => match mouse.kind {
@@ -6278,6 +7356,14 @@ pub async fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                                     .clamp(area.y, area.y + area.height.saturating_sub(1));
                                 app.selection_focus = Some((clamped_col, clamped_row));
                                 app.mouse_dragged = true;
+
+                                // Edge-scroll: if dragging near top/bottom of chat area, scroll
+                                const EDGE_ROWS: u16 = 3;
+                                if mouse.row <= area.y + EDGE_ROWS {
+                                    app.scroll_up_by(1);
+                                } else if mouse.row >= area.y + area.height.saturating_sub(EDGE_ROWS + 1) {
+                                    app.scroll_down_by(1);
+                                }
                             }
                         }
                     }

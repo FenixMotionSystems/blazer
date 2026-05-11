@@ -16,8 +16,9 @@ use codex_common::{
     PromptWorkload, ServerMessage, ToolType,
 };
 use codex_core::{
-    find_project_root, load_protocol_session, load_protocol_sessions, run_git, AgentBuilder,
-    AgentMessage, SessionStore, WorkspaceChangeHook, Worktree, WorktreeManager, WorktreeStatus,
+    find_project_root, load_protocol_session, load_protocol_sessions, run_git,
+    session_has_generated_meta, AgentBuilder, AgentMessage, SessionStore, WorkspaceChangeHook,
+    Worktree, WorktreeManager, WorktreeStatus,
 };
 use futures::{SinkExt, StreamExt};
 use std::path::PathBuf;
@@ -37,6 +38,7 @@ mod files;
 mod github;
 mod host_capabilities;
 mod mcp_config;
+mod session_manager;
 mod sessions;
 
 use backend::{
@@ -52,6 +54,7 @@ use files::{
     workspace_sessions_dir,
 };
 use host_capabilities::{build_host_capabilities_manifest, build_host_capabilities_prompt_hint};
+use session_manager::{AgentHandle, SessionManager};
 use sessions::{
     delete_session_handler, export_session_handler, import_session_handler, list_sessions_handler,
 };
@@ -77,11 +80,7 @@ pub struct AppState {
     pub mcp_manager: Arc<RwLock<Option<Arc<codex_mcp::McpConnectionManager>>>>,
     pub github: Arc<RwLock<github::GithubState>>,
     pub coder_manager: Arc<coder::CoderManager>,
-    pub injection_channels:
-        Arc<RwLock<std::collections::HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>>>,
-    /// Active cancellation tokens keyed by session_id. Cancelled on StopGeneration.
-    pub cancel_tokens:
-        Arc<RwLock<std::collections::HashMap<String, CancellationToken>>>,
+    pub session_manager: Arc<SessionManager>,
 }
 
 #[derive(Clone, Debug)]
@@ -281,6 +280,28 @@ fn truncate_inline(value: &str, max_chars: usize) -> String {
             .collect::<String>()
             .trim()
     )
+}
+
+/// Try to extract a value from a line like "Title: some text" or "TITLE: some text".
+fn extract_labeled_line(raw: &str, label: &str) -> Option<String> {
+    let label_lower = label.to_lowercase();
+    for line in raw.lines() {
+        let lower = line.to_lowercase();
+        let has_label = lower
+            .strip_prefix(&label_lower)
+            .or_else(|| lower.strip_prefix(&format!("**{}**", label_lower)))
+            .and_then(|s| s.strip_prefix(':'))
+            .is_some();
+        if has_label {
+            if let Some(colon_pos) = line.find(':') {
+                let content = normalize_inline_text(line[colon_pos + 1..].trim());
+                if !content.is_empty() {
+                    return Some(content);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn extract_meta_tag(raw: &str, tag: &str) -> Option<String> {
@@ -556,6 +577,9 @@ async fn ensure_session_metadata(
     surface: ClientSurface,
 ) -> Result<()> {
     let dir = sessions_dir_for_surface(&state.config, Some(surface));
+    if session_has_generated_meta(&dir, &session_id) {
+        return Ok(());
+    }
     let Some((session, messages)) = load_protocol_session(&dir, &session_id)? else {
         return Ok(());
     };
@@ -565,34 +589,48 @@ async fn ensure_session_metadata(
         .find(|message| matches!(message.role, codex_common::MessageRole::User))
         .map(|message| message.content.trim())
         .filter(|content| !content.is_empty());
-    let first_assistant = messages
+    // Use the LAST assistant message for the preview (most recent context).
+    let last_assistant = messages
         .iter()
+        .rev()
         .find(|message| matches!(message.role, codex_common::MessageRole::Assistant))
         .map(|message| message.content.trim())
         .filter(|content| !content.is_empty());
+    // Use the LAST user message for context if available, else first.
+    let last_user = messages
+        .iter()
+        .rev()
+        .find(|message| matches!(message.role, codex_common::MessageRole::User))
+        .map(|message| message.content.trim())
+        .filter(|content| !content.is_empty())
+        .or(first_user);
 
-    let (Some(first_user), Some(first_assistant)) = (first_user, first_assistant) else {
+    let (Some(representative_user), Some(last_assistant)) = (last_user, last_assistant) else {
         return Ok(());
     };
+    let first_user_for_fallback = first_user.unwrap_or(representative_user);
 
-    if !metadata_needs_refresh(&session.name, session.preview.as_deref(), first_user) {
+    if !metadata_needs_refresh(&session.name, session.preview.as_deref(), first_user_for_fallback) {
         return Ok(());
     }
 
-    let system = "Generate chat session metadata. Return EXACTLY this XML and nothing else: <META><TITLE>2 to 6 words, useful and specific, never just a raw greeting like hola/hello</TITLE><SUMMARY>one-line summary, max 90 characters</SUMMARY></META>".to_string();
+    let system = "Generate chat session metadata. Respond with ONLY this XML, no other text: <META><TITLE>2 to 6 words describing the topic</TITLE><SUMMARY>one sentence, max 90 characters</SUMMARY></META>".to_string();
     let prompt = format!(
-        "User asked:\n{}\n\nAssistant replied:\n{}",
-        truncate_inline(first_user, 500),
-        truncate_inline(first_assistant, 700),
+        "Last user message:\n{}\n\nLast assistant reply:\n{}",
+        truncate_inline(representative_user, 500),
+        truncate_inline(last_assistant, 700),
     );
 
     let raw = complete_with_backend(state.clone(), system, prompt, 120, 0.2).await?;
+    // Try XML tags first; also accept "Title: ..." / "Summary: ..." lines as fallback.
     let title = extract_meta_tag(&raw, "TITLE")
+        .or_else(|| extract_labeled_line(&raw, "title"))
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| fallback_session_title(first_user));
+        .unwrap_or_else(|| fallback_session_title(first_user_for_fallback));
     let preview = extract_meta_tag(&raw, "SUMMARY")
+        .or_else(|| extract_labeled_line(&raw, "summary"))
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| truncate_inline(first_assistant, 90));
+        .unwrap_or_else(|| truncate_inline(last_assistant, 90));
 
     let mut store = SessionStore::new_in_dir(dir, &session_id)?;
     store.append_metadata(Some(&title), Some(&preview), None)?;
@@ -664,8 +702,7 @@ async fn main() -> Result<()> {
                 .join(".blazer/github_accounts.json"),
         ))),
         coder_manager: Arc::new(coder::CoderManager::new()),
-        injection_channels: Arc::new(RwLock::new(std::collections::HashMap::new())),
-        cancel_tokens: Arc::new(RwLock::new(std::collections::HashMap::new())),
+        session_manager: Arc::new(SessionManager::new()),
     };
 
     // Background: migrate flat sessions + prune on startup.
@@ -849,6 +886,8 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
     let active = routes.agent;
     let fim = routes.fim;
     let vision = routes.vision;
+    let oracle = routes.oracle;
+    let has_oracle = routes.configured_oracle_provider_id.is_some();
 
     let agent_model = active
         .config
@@ -865,6 +904,7 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
         .model_name
         .clone()
         .unwrap_or_else(|| vision.config.provider.clone());
+    let oracle_model = oracle.config.model_name.clone();
 
     axum::Json(serde_json::json!({
         "chat":        true,
@@ -872,16 +912,19 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
         "fim":         true,
         "vision":      vision.config.vision_supported,
         "webSearch":   state.backend.allow_outbound_api(),
-        "oracleCall":  state.backend.allow_outbound_api(),
+        "oracleCall":  has_oracle,
         "agentModel":  agent_model,
         "fimModel":    fim_model,
         "visionModel": vision_model,
+        "oracleModel": oracle_model,
         "providerId":  active.id,
         "providerLabel": active.config.display_name(&active.id),
         "fimProviderId": fim.id,
         "fimProviderLabel": fim.config.display_name(&fim.id),
         "visionProviderId": vision.id,
         "visionProviderLabel": vision.config.display_name(&vision.id),
+        "oracleProviderId": if has_oracle { serde_json::Value::String(oracle.id.clone()) } else { serde_json::Value::Null },
+        "oracleProviderLabel": if has_oracle { serde_json::Value::String(oracle.config.display_name(&oracle.id)) } else { serde_json::Value::Null },
         "assistantName": state.config.agent.assistant_name,
         "defaultSurface": state.config.agent.default_surface.as_str(),
         "defaultWorkload": state.config.agent.default_workload.as_str(),
@@ -2201,17 +2244,7 @@ async fn handle_client_message(
         }
 
         ClientMessage::StopGeneration => {
-            // Cancel all active sessions on this connection (web has one active at a time).
-            let tokens: Vec<CancellationToken> = state
-                .cancel_tokens
-                .read()
-                .await
-                .values()
-                .cloned()
-                .collect();
-            for token in tokens {
-                token.cancel();
-            }
+            state.session_manager.cancel_all().await;
         }
 
         ClientMessage::ListSessions { surface } => {
@@ -2233,6 +2266,7 @@ async fn handle_client_message(
                     let _ = tx.send(WsMessage::Text(serde_json::to_string(
                         &ServerMessage::Error {
                             message: format!("Session '{}' not found", id),
+                            session_id: String::new(),
                         },
                     )?));
                 }
@@ -2273,6 +2307,7 @@ async fn handle_client_message(
                 let _ = tx.send(WsMessage::Text(serde_json::to_string(
                     &ServerMessage::Error {
                         message: format!("Session '{}' not found", id),
+                        session_id: String::new(),
                     },
                 )?));
                 return Ok(());
@@ -2306,8 +2341,7 @@ async fn handle_client_message(
             content,
             attachment_ids,
         } => {
-            let channels = state.injection_channels.read().await;
-            if let Some(ch) = channels.get(&session_id) {
+            if let Some(handle) = state.session_manager.get(&session_id).await {
                 let worktrees_root = PathBuf::from(&state.config.storage.worktrees_dir);
                 let mut injected_content = content.clone();
                 if !attachment_ids.is_empty() {
@@ -2325,11 +2359,12 @@ async fn handle_client_message(
                         };
                     }
                 }
-                if let Err(e) = ch.send(injected_content) {
+                if let Err(e) = handle.injection_tx.send(injected_content) {
                     warn!("Failed to send injection: {}", e);
                     let _ = tx.send(WsMessage::Text(serde_json::to_string(
                         &ServerMessage::Error {
                             message: "Agent session ended or channel closed".into(),
+                            session_id: String::new(),
                         },
                     )?));
                 } else {
@@ -2344,16 +2379,61 @@ async fn handle_client_message(
                 let _ = tx.send(WsMessage::Text(serde_json::to_string(
                     &ServerMessage::Error {
                         message: "No active agent found for this session".into(),
+                        session_id: String::new(),
                     },
                 )?));
             }
         }
 
         ClientMessage::AnswerUserQuestion { session_id, id: _id, answer } => {
-            let channels = state.injection_channels.read().await;
-            if let Some(tx_chan) = channels.get(&session_id) {
-                if let Err(e) = tx_chan.send(answer) {
+            if let Some(handle) = state.session_manager.get(&session_id).await {
+                if let Err(e) = handle.injection_tx.send(answer) {
                     warn!("Failed to send agent answer: {}", e);
+                }
+            }
+        }
+
+        ClientMessage::ApproveToolExecution { id } => {
+            // Find the active session — the id here is the tool_id, not a session_id.
+            // We broadcast to all active sessions; only the one awaiting this tool_id will act.
+            let active_ids = state.session_manager.active_ids().await;
+            for session_id in active_ids {
+                if let Some(handle) = state.session_manager.get(&session_id).await {
+                    if let Some(tx) = &handle.host_tx {
+                        let _ = tx.send(codex_core::protocol::HostMessage::ApproveTool {
+                            tool_id: id.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        ClientMessage::RejectToolExecution { id } => {
+            let active_ids = state.session_manager.active_ids().await;
+            for session_id in active_ids {
+                if let Some(handle) = state.session_manager.get(&session_id).await {
+                    if let Some(tx) = &handle.host_tx {
+                        let _ = tx.send(codex_core::protocol::HostMessage::RejectTool {
+                            tool_id: id.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        ClientMessage::ToolResult { id, output, is_error } => {
+            // Client executed a tool locally and is returning the result.
+            // Forward as ApproveWithResult so the agent skips server-side execution.
+            let active_ids = state.session_manager.active_ids().await;
+            for session_id in active_ids {
+                if let Some(handle) = state.session_manager.get(&session_id).await {
+                    if let Some(tx) = &handle.host_tx {
+                        let _ = tx.send(codex_core::protocol::HostMessage::ApproveWithResult {
+                            tool_id: id.clone(),
+                            result: output.clone(),
+                            is_error,
+                        });
+                    }
                 }
             }
         }
@@ -2400,6 +2480,7 @@ async fn handle_client_message(
                 let _ = tx.send(WsMessage::Text(serde_json::to_string(
                     &ServerMessage::Error {
                         message: e.to_string(),
+                        session_id: String::new(),
                     },
                 )?));
             }
@@ -2425,6 +2506,7 @@ async fn handle_client_message(
                         let _ = tx.send(WsMessage::Text(serde_json::to_string(
                             &ServerMessage::Error {
                                 message: e.to_string(),
+                                session_id: String::new(),
                             },
                         )?));
                     }
@@ -2469,6 +2551,7 @@ async fn handle_client_message(
                         let _ = tx.send(WsMessage::Text(serde_json::to_string(
                             &ServerMessage::Error {
                                 message: e.to_string(),
+                                session_id: String::new(),
                             },
                         )?));
                     }
@@ -2477,6 +2560,7 @@ async fn handle_client_message(
                 let _ = tx.send(WsMessage::Text(serde_json::to_string(
                     &ServerMessage::Error {
                         message: "No GitHub account connected".into(),
+                        session_id: String::new(),
                     },
                 )?));
             }
@@ -2571,6 +2655,8 @@ async fn handle_client_message(
 
             let session_workspace_root =
                 crate::files::session_workspace_dir(&worktrees_root, &session_id);
+            // Ensure workspace subdirectories (attachments, artifacts, scratch, logs) exist
+            let _ = crate::files::ensure_session_workspace(&worktrees_root, &session_id).await;
             let current_project_root = current_project_root();
             let restrict_web_chat = matches!(resolved_surface, ClientSurface::Web)
                 && matches!(resolved_workload, PromptWorkload::Chat);
@@ -2604,11 +2690,7 @@ async fn handle_client_message(
             let host_manifest_str = serde_json::to_string_pretty(&host_capabilities_manifest)?;
 
             let (injection_tx, injection_rx) = mpsc::unbounded_channel::<String>();
-            state
-                .injection_channels
-                .write()
-                .await
-                .insert(session_id.clone(), injection_tx);
+            let (host_tx, host_rx) = mpsc::unbounded_channel::<codex_core::protocol::HostMessage>();
             let workspace_dir = if restrict_web_chat {
                 Some(session_workspace_root.clone())
             } else {
@@ -2628,7 +2710,13 @@ async fn handle_client_message(
                 .system_prompt(system_prompt)
                 .session_id(session_id.clone())
                 .with_ask_user_tool_enabled(true)
-                .injection_receiver(injection_rx);
+                .injection_receiver(injection_rx)
+                .host_message_receiver(host_rx);
+            // Wire model/provider metadata for JSONL persistence
+            if let Some(ref mn) = active_backend.config.model_name {
+                builder = builder.model_name(mn.clone());
+            }
+            builder = builder.provider_id(active_backend.id.clone());
             // Enable ImageAnalysis only when the vision route explicitly supports vision
             // AND the main agent model does NOT have native vision (or a dedicated vision
             // provider is configured). If the agent already handles images natively there
@@ -2649,6 +2737,14 @@ async fn handle_client_message(
                     },
                 );
             }
+            // Wire oracle provider: use the live runtime route so the user can switch it at runtime.
+            // Only expose if the operator explicitly configured an oracle provider (not just the
+            // active-provider fallback) — oracle calls always cost tokens/money.
+            if backend_routes.configured_oracle_provider_id.is_some() {
+                builder = builder.oracle_provider(Arc::clone(&backend_routes.oracle.client));
+            }
+            builder = builder.oracle_escalation_threshold(state.config.agent.oracle_escalation_threshold);
+
             if let Some(workspace_dir) = workspace_dir {
                 builder = builder.workspace_dir(workspace_dir).with_hook(Arc::new(
                     WorkspaceChangeHook::new(session_store_dir.clone(), session_id.clone()),
@@ -2664,11 +2760,12 @@ async fn handle_client_message(
             }
 
             let agent_cancel = CancellationToken::new();
-            state
-                .cancel_tokens
-                .write()
-                .await
-                .insert(session_id.clone(), agent_cancel.clone());
+            state.session_manager.insert(AgentHandle {
+                injection_tx: injection_tx.clone(),
+                cancel: agent_cancel.clone(),
+                session_id: session_id.clone(),
+                host_tx: Some(host_tx),
+            }).await;
             let agent = builder.cancel_token(agent_cancel).build(agent_tx)?;
             let mut full_content = content;
             if !effective_attachment_ids.is_empty() {
@@ -2688,118 +2785,131 @@ async fn handle_client_message(
             }
 
             {
-                let cancel_tokens = Arc::clone(&state.cancel_tokens);
+                let session_mgr = Arc::clone(&state.session_manager);
                 let sid = session_id.clone();
                 tokio::spawn(async move {
                     let mut agent = agent;
                     if let Err(e) = agent.run_autonomous_loop(full_content).await {
                         warn!("Agent execution failed: {}", e);
                     }
-                    cancel_tokens.write().await.remove(&sid);
+                    session_mgr.remove(&sid).await;
                 });
             }
 
+            // Spawn the agent-message forwarding loop as a separate task so the WS
+            // read loop remains unblocked and can process ClientMessage::ToolResult
+            // (and other control messages) while the agent is running.
             let state_c = Arc::clone(state);
             let session_id_c = session_id.clone();
             let tx_c = tx.clone();
 
-            while let Some(agent_msg) = agent_rx.recv().await {
-                let server_msg = match agent_msg {
-                    AgentMessage::ResponseChunk(content) => Some(ServerMessage::Chunk { content }),
-                    AgentMessage::ThinkingChunk(content) => {
-                        Some(ServerMessage::Thinking { content })
-                    }
-                    AgentMessage::ResponseComplete {
-                        tokens_used,
-                        duration_ms,
-                        estimated_context_tokens,
-                        max_context_tokens,
-                        compaction_trigger_tokens,
-                    } => {
-                        let tps = if duration_ms > 0 {
-                            tokens_used as f32 / (duration_ms as f32 / 1000.0)
-                        } else {
-                            0.0
-                        };
-                        Some(ServerMessage::Done {
+            tokio::spawn(async move {
+                while let Some(agent_msg) = agent_rx.recv().await {
+                    let sid = session_id_c.clone();
+                    let server_msg = match agent_msg {
+                        AgentMessage::ResponseChunk(content) => Some(ServerMessage::Chunk { content, session_id: sid }),
+                        AgentMessage::ThinkingChunk(content) => {
+                            Some(ServerMessage::Thinking { content, session_id: sid })
+                        }
+                        AgentMessage::ResponseComplete {
                             tokens_used,
                             duration_ms,
-                            tokens_per_sec: tps,
                             estimated_context_tokens,
                             max_context_tokens,
                             compaction_trigger_tokens,
-                        })
-                    }
-                    AgentMessage::ToolRequest {
-                        tool_id,
-                        tool_name,
-                        args,
-                        requires_approval,
-                    } => Some(ServerMessage::ToolRequest {
-                        id: tool_id,
-                        name: tool_name,
-                        args,
-                        requires_approval,
-                    }),
-                    AgentMessage::ToolCompleted { tool_id, result } => {
-                        Some(ServerMessage::ToolResult {
+                        } => {
+                            let tps = if duration_ms > 0 {
+                                tokens_used as f32 / (duration_ms as f32 / 1000.0)
+                            } else {
+                                0.0
+                            };
+                            Some(ServerMessage::Done {
+                                tokens_used,
+                                duration_ms,
+                                tokens_per_sec: tps,
+                                estimated_context_tokens,
+                                max_context_tokens,
+                                compaction_trigger_tokens,
+                                session_id: sid,
+                            })
+                        }
+                        AgentMessage::ToolRequest {
+                            tool_id,
+                            tool_name,
+                            args,
+                            requires_approval,
+                        } => Some(ServerMessage::ToolRequest {
                             id: tool_id,
-                            output: result.output,
-                        })
-                    }
-                    AgentMessage::AskUserQuestion {
-                        question,
-                        options,
-                        allow_freeform,
-                    } => Some(ServerMessage::AskUserQuestion {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        question,
-                        options,
-                        allow_freeform,
-                    }),
-                    AgentMessage::Error { message } => Some(ServerMessage::Error { message }),
-                    _ => None,
-                };
+                            name: tool_name,
+                            args,
+                            requires_approval,
+                            session_id: sid,
+                        }),
+                        AgentMessage::ToolCompleted { tool_id, result } => {
+                            Some(ServerMessage::ToolResult {
+                                id: tool_id,
+                                output: result.output,
+                                session_id: sid,
+                            })
+                        }
+                        AgentMessage::AskUserQuestion {
+                            question,
+                            options,
+                            allow_freeform,
+                        } => Some(ServerMessage::AskUserQuestion {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            question,
+                            options,
+                            allow_freeform,
+                        }),
+                        AgentMessage::Error { message } => Some(ServerMessage::Error { message, session_id: sid }),
+                        _ => None,
+                    };
 
-                if let Some(m) = server_msg {
-                    let should_refresh_session_metadata = matches!(m, ServerMessage::Done { .. });
-                    let is_terminal =
-                        matches!(m, ServerMessage::Done { .. } | ServerMessage::Error { .. });
-                    let _ = tx_c.send(WsMessage::Text(serde_json::to_string(&m)?));
+                    if let Some(m) = server_msg {
+                        let should_refresh_session_metadata = matches!(m, ServerMessage::Done { .. });
+                        let is_terminal =
+                            matches!(m, ServerMessage::Done { .. } | ServerMessage::Error { .. });
+                        let json = match serde_json::to_string(&m) {
+                            Ok(j) => j,
+                            Err(e) => { warn!("Failed to serialize agent message: {}", e); break; }
+                        };
+                        let _ = tx_c.send(WsMessage::Text(json.into()));
 
-                    if should_refresh_session_metadata {
-                        let inner_state = state_c.clone();
-                        let inner_sid = session_id_c.clone();
-                        let inner_tx = tx_c.clone();
-                        tokio::spawn(async move {
-                            let _ = ensure_session_metadata(
-                                inner_state.clone(),
-                                inner_sid.clone(),
-                                resolved_surface,
-                            )
-                            .await;
-                            if let Ok(Some((session, _))) = load_protocol_session(
-                                &sessions_dir_for_surface(
-                                    &inner_state.config,
-                                    Some(resolved_surface),
-                                ),
-                                &inner_sid,
-                            ) {
-                                let _ = inner_tx.send(WsMessage::Text(
-                                    serde_json::to_string(&ServerMessage::SessionUpdated {
-                                        session,
-                                    })
-                                    .unwrap_or_default(),
-                                ));
-                            }
-                        });
-                    }
-                    if is_terminal {
-                        break;
+                        if should_refresh_session_metadata {
+                            let inner_state = state_c.clone();
+                            let inner_sid = session_id_c.clone();
+                            let inner_tx = tx_c.clone();
+                            tokio::spawn(async move {
+                                let _ = ensure_session_metadata(
+                                    inner_state.clone(),
+                                    inner_sid.clone(),
+                                    resolved_surface,
+                                )
+                                .await;
+                                if let Ok(Some((session, _))) = load_protocol_session(
+                                    &sessions_dir_for_surface(
+                                        &inner_state.config,
+                                        Some(resolved_surface),
+                                    ),
+                                    &inner_sid,
+                                ) {
+                                    let _ = inner_tx.send(WsMessage::Text(
+                                        serde_json::to_string(&ServerMessage::SessionUpdated {
+                                            session,
+                                        })
+                                        .unwrap_or_default(),
+                                    ));
+                                }
+                            });
+                        }
+                        if is_terminal {
+                            break;
+                        }
                     }
                 }
-            }
-            state.injection_channels.write().await.remove(&session_id);
+                state_c.session_manager.remove(&session_id_c).await;
+            });
         }
 
         _ => {

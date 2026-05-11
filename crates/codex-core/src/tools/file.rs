@@ -2,10 +2,12 @@ use serde_json::Value;
 use std::path::Path;
 use tokio::fs;
 
+pub const DEFAULT_READ_FILE_LINE_LIMIT: usize = 250;
+
 /// Read a file's contents, with optional line offset and limit.
 ///
 /// - `offset`: 1-indexed line to start from (default: 1)
-/// - `limit`:  maximum number of lines to return (default: all)
+/// - `limit`:  maximum number of lines to return (default: 250)
 ///
 /// Always prepends a header like:
 ///   `[Lines 1-100 of 847 total — use offset/limit to read other ranges]`
@@ -25,7 +27,8 @@ pub async fn read_file(args: &Value) -> anyhow::Result<String> {
     let limit = args
         .get("limit")
         .and_then(|v| v.as_u64())
-        .map(|v| v as usize);
+        .map(|v| v as usize)
+        .or(Some(DEFAULT_READ_FILE_LINE_LIMIT));
 
     let content = fs::read_to_string(path).await?;
     let total_lines: Vec<&str> = content.lines().collect();
@@ -89,45 +92,82 @@ pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'path' argument"))?;
 
-    let edits = args
-        .get("edits")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| anyhow::anyhow!("Missing 'edits' argument"))?;
-
     let content = fs::read_to_string(path).await?;
-    let lines: Vec<&str> = content.lines().collect();
-    let mut new_lines = lines.clone();
+    if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
+        let lines: Vec<&str> = content.lines().collect();
+        let mut new_lines = lines.clone();
 
-    // Apply edits in reverse order to preserve line numbers
-    for edit in edits.iter().rev() {
-        let start_line =
-            edit.get("start_line")
+        // Apply edits in reverse order to preserve line numbers
+        for edit in edits.iter().rev() {
+            let start_line = edit
+                .get("start_line")
                 .and_then(|v| v.as_u64())
-                .ok_or_else(|| anyhow::anyhow!("Missing 'start_line'"))? as usize;
+                .ok_or_else(|| anyhow::anyhow!("Missing 'start_line'"))?
+                .max(1) as usize;
 
-        let end_line = edit
-            .get("end_line")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| anyhow::anyhow!("Missing 'end_line'"))? as usize;
+            let end_line = edit
+                .get("end_line")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| anyhow::anyhow!("Missing 'end_line'"))?
+                .max(start_line as u64) as usize;
 
-        let new_content = edit
-            .get("new_content")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("Missing 'new_content'"))?;
+            let new_content = edit
+                .get("new_content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("Missing 'new_content'"))?;
 
-        // Remove old lines
-        new_lines.drain(start_line..=end_line);
-        // Insert new content
-        let new_content_lines: Vec<&str> = new_content.lines().collect();
-        for (i, line) in new_content_lines.iter().enumerate() {
-            new_lines.insert(start_line + i, line);
+            let start_idx = start_line.saturating_sub(1).min(new_lines.len());
+            let end_idx = end_line.min(new_lines.len());
+
+            new_lines.drain(start_idx..end_idx);
+
+            let new_content_lines: Vec<&str> = new_content.lines().collect();
+            for (i, line) in new_content_lines.iter().enumerate() {
+                new_lines.insert(start_idx + i, line);
+            }
         }
+
+        let new_content = new_lines.join("\n");
+        fs::write(path, new_content).await?;
+        return Ok(format!("File edited by line ranges: {}", path));
     }
 
-    let new_content = new_lines.join("\n");
-    fs::write(path, new_content).await?;
+    let old_string = args
+        .get("old_string")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Missing 'edits' or 'old_string' argument"))?;
+    let new_string = args
+        .get("new_string")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Missing 'new_string' argument"))?;
+    let replace_all = args
+        .get("replace_all")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
-    Ok(format!("File edited: {}", path))
+    if old_string == new_string {
+        anyhow::bail!("'new_string' must be different from 'old_string'");
+    }
+
+    let occurrences = content.matches(old_string).count();
+    if occurrences == 0 {
+        anyhow::bail!("Exact target string not found in file");
+    }
+    if occurrences > 1 && !replace_all {
+        anyhow::bail!(
+            "Target string appears {} times; inspect the file and use a more specific string or set replace_all=true",
+            occurrences
+        );
+    }
+
+    let updated = if replace_all {
+        content.replace(old_string, new_string)
+    } else {
+        content.replacen(old_string, new_string, 1)
+    };
+
+    fs::write(path, updated).await?;
+    Ok(format!("File edited by exact replacement: {}", path))
 }
 
 /// List directory contents with metadata.

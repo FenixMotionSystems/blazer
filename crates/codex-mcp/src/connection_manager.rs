@@ -8,6 +8,7 @@
 
 use crate::client::McpClient;
 use crate::expand_server_config;
+use crate::mcp_result_to_string;
 use crate::types::McpServerConfig;
 use async_trait::async_trait;
 use codex_core::agent::McpToolExecutor;
@@ -73,6 +74,16 @@ pub struct McpConnectionManager {
 }
 
 impl McpConnectionManager {
+    async fn connect_client(config: &McpServerConfig) -> anyhow::Result<McpClient> {
+        match config.server_type.as_str() {
+            "stdio" => McpClient::connect_stdio(config).await,
+            other => Err(anyhow::anyhow!(
+                "MCP transport '{}' is not wired yet in the Blazer runtime. Today, stdio servers work end-to-end; http/sse are still pending.",
+                other
+            )),
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Construction
     // -----------------------------------------------------------------------
@@ -131,9 +142,15 @@ impl McpConnectionManager {
             expand_server_config(&st.config)
         };
 
-        debug!(server = %name, command = ?config.command, "Connecting to MCP server via stdio");
+        debug!(
+            server = %name,
+            transport = %config.server_type,
+            command = ?config.command,
+            url = ?config.url,
+            "Connecting to MCP server"
+        );
 
-        match McpClient::connect_stdio(&config).await {
+        match Self::connect_client(&config).await {
             Ok(client) => {
                 let tool_count = client.tools.len();
                 let client_arc = Arc::new(client);
@@ -330,7 +347,7 @@ impl McpConnectionManager {
 
             info!(server = %name, attempt_backoff_secs = backoff.as_secs(), "Attempting MCP reconnect");
 
-            match McpClient::connect_stdio(&config).await {
+            match Self::connect_client(&config).await {
                 Ok(client) => {
                     let tool_count = client.tools.len();
                     let client_arc = Arc::new(client);
@@ -437,18 +454,6 @@ impl McpToolExecutor for McpConnectionManager {
             return Err(anyhow::anyhow!("Tool returned an error."));
         }
 
-        let mut out = String::new();
-        for content in res.content {
-            match content {
-                crate::types::McpContent::Text { text } => {
-                    out.push_str(&text);
-                    out.push('\n');
-                }
-                _ => {
-                    out.push_str("[Non-text output omitted]\n");
-                }
-            }
-        }
-        Ok(out)
+        Ok(mcp_result_to_string(&res))
     }
 }

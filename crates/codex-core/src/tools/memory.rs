@@ -7,7 +7,9 @@ use serde_json::Value;
 // Helpers — extract memory dir paths from host manifest
 // =============================================================================
 
-fn memory_dirs_from_manifest(manifest: Option<&str>) -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
+fn memory_dirs_from_manifest(
+    manifest: Option<&str>,
+) -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
     let Some(manifest) = manifest else {
         return (None, None, None);
     };
@@ -33,7 +35,10 @@ fn resolve_scope_dir(scope: &str, manifest: Option<&str>) -> Result<PathBuf> {
         "workspace" => ws.ok_or_else(|| anyhow::anyhow!("workspace memory dir not available")),
         "platform" => plat.ok_or_else(|| anyhow::anyhow!("platform memory dir not available")),
         "global" => global.ok_or_else(|| anyhow::anyhow!("global memory dir not available")),
-        other => bail!("unknown scope '{}', use: workspace | platform | global", other),
+        other => bail!(
+            "unknown scope '{}', use: workspace | platform | global",
+            other
+        ),
     }
 }
 
@@ -69,10 +74,7 @@ fn index_directory(dir: &Path) -> Vec<FileEntry> {
         return entries;
     };
 
-    let mut paths: Vec<PathBuf> = read_dir
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .collect();
+    let mut paths: Vec<PathBuf> = read_dir.filter_map(|e| e.ok()).map(|e| e.path()).collect();
     paths.sort();
 
     for path in paths {
@@ -128,7 +130,7 @@ fn parse_sections(content: &str) -> Vec<SectionEntry> {
             header,
             level,
             line_start: i + 1, // 1-indexed
-            line_end: 0,        // will be filled in
+            line_end: 0,       // will be filled in
         });
     }
 
@@ -143,10 +145,7 @@ fn parse_sections(content: &str) -> Vec<SectionEntry> {
 }
 
 pub async fn memory_index(args: &Value, manifest: Option<&str>) -> Result<String> {
-    let scope = args
-        .get("scope")
-        .and_then(|s| s.as_str())
-        .unwrap_or("all");
+    let scope = args.get("scope").and_then(|s| s.as_str()).unwrap_or("all");
 
     let (ws_dir, plat_dir, global_dir) = memory_dirs_from_manifest(manifest);
 
@@ -188,7 +187,10 @@ pub async fn memory_index(args: &Value, manifest: Option<&str>) -> Result<String
                 result.insert("global".into(), serde_json::to_value(idx)?);
             }
         }
-        other => bail!("unknown scope '{}', use: workspace | platform | global | all", other),
+        other => bail!(
+            "unknown scope '{}', use: workspace | platform | global | all",
+            other
+        ),
     }
 
     if result.is_empty() {
@@ -225,9 +227,11 @@ pub async fn memory_read(args: &Value) -> Result<String> {
         let lines: Vec<&str> = content.lines().collect();
         let sections = parse_sections(&content);
 
-        let hit = sections
-            .iter()
-            .find(|s| s.header.to_lowercase().contains(&header_query.to_lowercase()));
+        let hit = sections.iter().find(|s| {
+            s.header
+                .to_lowercase()
+                .contains(&header_query.to_lowercase())
+        });
 
         match hit {
             Some(s) => {
@@ -256,10 +260,9 @@ pub async fn memory_read(args: &Value) -> Result<String> {
 // =============================================================================
 
 pub async fn memory_save(args: &Value, manifest: Option<&str>) -> Result<String> {
-    let scope = args
-        .get("scope")
-        .and_then(|s| s.as_str())
-        .ok_or_else(|| anyhow::anyhow!("missing 'scope' argument (workspace | platform | global)"))?;
+    let scope = args.get("scope").and_then(|s| s.as_str()).ok_or_else(|| {
+        anyhow::anyhow!("missing 'scope' argument (workspace | platform | global)")
+    })?;
 
     let rel_path = args
         .get("path")
@@ -275,15 +278,13 @@ pub async fn memory_save(args: &Value, manifest: Option<&str>) -> Result<String>
     let target = base_dir.join(rel_path);
 
     if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| anyhow::anyhow!("cannot create directory '{}': {}", parent.display(), e))?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            anyhow::anyhow!("cannot create directory '{}': {}", parent.display(), e)
+        })?;
     }
 
     std::fs::write(&target, content)
         .map_err(|e| anyhow::anyhow!("cannot write '{}': {}", target.display(), e))?;
 
-    Ok(format!(
-        "Memory saved to [{scope}] {}",
-        target.display()
-    ))
+    Ok(format!("Memory saved to [{scope}] {}", target.display()))
 }

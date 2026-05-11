@@ -23,7 +23,7 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &App, them
         "edit" => "✍ edit",
         "auto" => "⚡ auto",
         "plan" => "📋 plan",
-        "question" => "💬 chat",
+        "chat" | "question" => "💬 chat",
         _ => &app.mode,
     };
     let mode_color = match app.mode.as_str() {
@@ -162,30 +162,14 @@ fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::s
     }
 }
 
-fn shortcut_text(app: &App, width: u16) -> String {
+fn shortcut_text(app: &App, _width: u16) -> String {
     if matches!(app.status, AppStatus::WaitingApproval) {
-        if width >= 90 {
-            "↑↓ navegar · Enter confirmar · 1/2/3 atajo · Esc cancelar".to_string()
-        } else {
-            "↑↓ mover · Enter ok · 1/2/3 · Esc".to_string()
-        }
+        "↑↓ navegar · Enter confirmar · 1/2/3 atajo · Esc cancelar".to_string()
     } else if matches!(app.status, AppStatus::WaitingUserInput) {
-        if width >= 90 {
-            "↑↓ opciones · Enter responder · 1..9 atajo · Esc cancelar".to_string()
-        } else {
-            "↑↓ · Enter · 1..9 · Esc".to_string()
-        }
-    } else if !app.command_queue.is_empty() && width >= 120 {
-        "Ctrl+M modo · Ctrl+T cola · Ctrl+Shift+T vaciar · Ctrl+C×2 salir · Tab · PgUp/PgDn"
-            .to_string()
-    } else if !app.command_queue.is_empty() && width >= 90 {
-        "Ctrl+M · Ctrl+T · Ctrl+Shift+T · Ctrl+C×2 · Tab".to_string()
-    } else if width >= 120 {
-        "Ctrl+M modo · Ctrl+C×2 salir · Ctrl+Backspace palabra · Tab completa · PgUp/PgDn scroll"
-            .to_string()
-    } else if width >= 90 {
-        "Ctrl+M · Ctrl+C×2 · Tab · PgUp/PgDn".to_string()
+        "↑↓ opciones · Enter responder · 1..9 · Esc cancelar".to_string()
+    } else if !app.command_queue.is_empty() {
+        format!("{} en cola · Ctrl+T editar · Ctrl+Shift+T vaciar", app.command_queue.len())
     } else {
-        "Ctrl+M · Ctrl+C×2 · Tab".to_string()
+        "/help".to_string()
     }
 }

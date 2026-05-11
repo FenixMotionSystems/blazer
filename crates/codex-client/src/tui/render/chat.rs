@@ -208,13 +208,13 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             // Clickable regions at actual character positions (not hardcoded to right edge)
             let screen_y = current_y as i32 - app.scroll_offset as i32;
             if screen_y >= 0 && (screen_y as u16) < inner.height {
-                if is_read_only {
-                    app.clickable_regions.push(ClickableRegion {
-                        rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
-                        action: ClickAction::OpenToolModal(tool.clone()),
-                    });
-                } else {
-                    // Toggle region: everything before "  [diff]"
+                // All tool results are clickable to open the full modal
+                app.clickable_regions.push(ClickableRegion {
+                    rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
+                    action: ClickAction::OpenToolModal(tool.clone()),
+                });
+                // Non-read-only tools also get a toggle region for inline expand
+                if !is_read_only {
                     let toggle_width = diff_x_offset.saturating_sub(2);
                     app.clickable_regions.push(ClickableRegion {
                         rect: Rect::new(
@@ -224,11 +224,6 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                             1,
                         ),
                         action: ClickAction::ToggleTool(tool.id.clone()),
-                    });
-                    // Diff modal region: "[diff]" text at its actual column
-                    app.clickable_regions.push(ClickableRegion {
-                        rect: Rect::new(inner.x + diff_x_offset, inner.y + screen_y as u16, 6, 1),
-                        action: ClickAction::OpenToolModal(tool.clone()),
                     });
                 }
             }
@@ -642,18 +637,21 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 Span::styled("  ↳ ¿Por qué no? ", Style::default().fg(theme.warning)),
                 Span::styled(input_display, Style::default().fg(theme.fg)),
             ]));
+            current_y += 1;
             lines.push(Line::from(vec![Span::styled(
                 "    Enter enviar  Esc cancelar",
                 Style::default()
                     .fg(theme.fg_dim)
                     .add_modifier(Modifier::ITALIC),
             )]));
+            current_y += 1;
         }
 
         lines.push(Line::from(vec![Span::styled(
             "   Esc Cancel             ",
             Style::default().fg(theme.fg_dim),
         )]));
+        current_y += 1;
     } else if let Some(question) = &app.pending_user_question {
         lines.push(Line::from(""));
         current_y += 1;
@@ -833,7 +831,7 @@ fn compact_inline_diff() -> Vec<(char, String)> {
 
 pub fn push_wrapped_prefixed_lines(
     lines: &mut Vec<Line<'_>>,
-    _current_y: &mut u16,
+    current_y: &mut u16,
     prefix: &str,
     prefix_style: Style,
     text: &str,
@@ -848,5 +846,6 @@ pub fn push_wrapped_prefixed_lines(
             Span::styled(prefix.to_string(), prefix_style),
             Span::styled(wrapped_line, text_style),
         ]));
+        *current_y += 1;
     }
 }

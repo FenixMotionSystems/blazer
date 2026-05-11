@@ -4,6 +4,8 @@ use std::collections::HashSet;
 use std::process::Command;
 use walkdir::WalkDir;
 
+use super::bash::truncate_if_long;
+
 /// Search for text in files using ripgrep.
 ///
 /// Arguments:
@@ -67,7 +69,7 @@ async fn search_with_rg(
         if out.is_empty() {
             Ok("No matches found".to_string())
         } else {
-            Ok(out)
+            truncate_if_long(out).await
         }
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -111,7 +113,7 @@ pub async fn glob_files(args: &Value) -> anyhow::Result<String> {
     if files.is_empty() {
         Ok(format!("No files matching '{}'", pattern))
     } else {
-        Ok(files.join("\n"))
+        truncate_if_long(files.join("\n")).await
     }
 }
 
@@ -176,7 +178,7 @@ pub async fn search_fallback(args: &Value) -> anyhow::Result<String> {
     if results.is_empty() {
         Ok("No matches found".to_string())
     } else {
-        Ok(results.join("\n"))
+        truncate_if_long(results.join("\n")).await
     }
 }
 
@@ -268,6 +270,12 @@ const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
         keywords: &["ask", "user", "question", "clarify", "choice"],
     },
     ToolSearchEntry {
+        tool: ToolType::OracleCall,
+        keywords: &[
+            "oracle", "consult", "stuck", "escalate", "help", "cloud", "teacher",
+        ],
+    },
+    ToolSearchEntry {
         tool: ToolType::TodoCreate,
         keywords: &["todo", "task", "plan", "checklist", "create"],
     },
@@ -323,20 +331,33 @@ const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
     },
 ];
 
-fn render_tool_summary(tool: ToolType, include_schema: bool) -> Value {
+fn render_tool_line(tool: ToolType) -> String {
+    let args = tool.args_hint();
+    let mut flags = String::new();
+    if tool.is_destructive() {
+        flags.push_str(" [!]");
+    } else if !tool.is_read_only() {
+        flags.push_str(" [w]");
+    }
+    if tool.is_network() {
+        flags.push_str(" [net]");
+    }
+    format!(
+        "{}({}){}  —  {}",
+        tool.name(),
+        args,
+        flags,
+        tool.description()
+    )
+}
+
+fn render_tool_summary_json(tool: ToolType) -> Value {
     let mut item = json!({
         "name": tool.name(),
         "description": tool.description(),
-        "guidance": tool.guidance(),
-        "read_only": tool.is_read_only(),
-        "destructive": tool.is_destructive(),
-        "network": tool.is_network(),
+        "parameters": tool.parameters_schema(),
     });
-
-    if include_schema {
-        item["parameters"] = tool.parameters_schema();
-    }
-
+    item["guidance"] = tool.guidance();
     item
 }
 
@@ -365,21 +386,33 @@ pub async fn tool_search_filtered(args: &Value, manifest: Option<&str>) -> anyho
         .get("query")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("Missing 'query' argument"))?;
+        .filter(|value| !value.is_empty());
 
-    let max_results = args
+    let explicit_max = args
         .get("max_results")
         .and_then(|v| v.as_u64())
-        .map(|value| value as usize)
-        .unwrap_or(5)
-        .clamp(1, 20);
+        .map(|value| value as usize);
 
     let include_schema = args
         .get("include_schema")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let allowed_names = allowed_tool_names_from_manifest(manifest);
+
+    // No query → compact list of every available tool, one line each
+    let Some(query) = query else {
+        let mut lines = vec!["# Available tools  (use select:<name> to get full schema)\n".to_string()];
+        for entry in TOOL_SEARCH_CATALOG {
+            if allowed_names
+                .as_ref()
+                .map(|allowed| allowed.contains(entry.tool.name()))
+                .unwrap_or(true)
+            {
+                lines.push(render_tool_line(entry.tool.clone()));
+            }
+        }
+        return Ok(lines.join("\n"));
+    };
 
     if let Some(selection) = query.strip_prefix("select:") {
         let names = selection
@@ -397,23 +430,18 @@ pub async fn tool_search_filtered(args: &Value, manifest: Option<&str>) -> anyho
                 continue;
             }
             if let Some(tool) = ToolType::from_name(requested) {
-                matches.push(render_tool_summary(tool, include_schema));
+                matches.push(render_tool_summary_json(tool));
             }
         }
 
         if matches.is_empty() {
-            return Ok(json!({
-                "query": query,
-                "matches": [],
-                "message": "No matching tools found. Try a broader keyword search or a canonical tool name."
-            })
-            .to_string());
+            return Ok(
+                "No matching tools. Try a keyword search or check the tool name spelling."
+                    .to_string(),
+            );
         }
 
-        return Ok(serde_json::to_string_pretty(&json!({
-            "query": query,
-            "matches": matches
-        }))?);
+        return Ok(serde_json::to_string_pretty(&matches)?);
     }
 
     let terms = query
@@ -460,16 +488,18 @@ pub async fn tool_search_filtered(args: &Value, manifest: Option<&str>) -> anyho
         .collect::<Vec<_>>();
 
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name().cmp(b.1.name())));
-    scored.truncate(max_results);
+    scored.truncate(explicit_max.unwrap_or(5).clamp(1, 20));
 
-    let matches = scored
+    if scored.is_empty() {
+        return Ok(format!(
+            "No tools matched '{query}'. Try broader keywords or call tool_search() with no args."
+        ));
+    }
+
+    let lines: Vec<String> = scored
         .into_iter()
-        .map(|(_, tool)| render_tool_summary(tool, include_schema))
-        .collect::<Vec<_>>();
+        .map(|(_, tool)| render_tool_line(tool))
+        .collect();
 
-    Ok(serde_json::to_string_pretty(&json!({
-        "query": query,
-        "matches": matches,
-        "hint": "Use select:tool_name to request exact tool details, or call host_capabilities(topic) for runtime-specific server information."
-    }))?)
+    Ok(lines.join("\n"))
 }

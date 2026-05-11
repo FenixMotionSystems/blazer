@@ -115,6 +115,15 @@ pub enum ClientMessage {
         id: String,
         answer: String,
     },
+
+    /// Client-executed tool result — sent when the client runs a tool locally
+    /// and returns the result to the server so the agent can continue without
+    /// re-executing the tool server-side.
+    ToolResult {
+        id: String,
+        output: String,
+        is_error: bool,
+    },
 }
 
 /// Messages sent from server to client (web UI / TUI)
@@ -145,28 +154,32 @@ pub enum ServerMessage {
         id: String,
     },
 
-    // Streaming response — { "type": "chunk", "content": "..." }
+    // Streaming response — { "type": "chunk", "content": "...", "session_id": "..." }
     Chunk {
         content: String,
+        session_id: String,
     },
 
-    // Thinking / reasoning — { "type": "thinking", "content": "..." }
+    // Thinking / reasoning — { "type": "thinking", "content": "...", "session_id": "..." }
     Thinking {
         content: String,
+        session_id: String,
     },
 
-    // Server notifies about tool being executed — { "type": "tool_request", "id": "...", "name": "ReadFile", "args": {...}, "requires_approval": true }
+    // Server notifies about tool being executed — { "type": "tool_request", "id": "...", "name": "ReadFile", "args": {...}, "requires_approval": true, "session_id": "..." }
     ToolRequest {
         id: String,
         name: String,
         args: serde_json::Value,
         requires_approval: bool,
+        session_id: String,
     },
 
-    // Tool execution result — { "type": "tool_result", "id": "...", "output": "..." }
+    // Tool execution result — { "type": "tool_result", "id": "...", "output": "...", "session_id": "..." }
     ToolResult {
         id: String,
         output: String,
+        session_id: String,
     },
 
     // Tool progress update
@@ -174,9 +187,10 @@ pub enum ServerMessage {
         id: String,
         percent: u8,
         message: String,
+        session_id: String,
     },
 
-    // Generation complete — { "type": "done", "tokens_used": 123, "duration_ms": 456, "tokens_per_sec": 7.8, "estimated_context_tokens": 2048, ... }
+    // Generation complete — { "type": "done", "tokens_used": 123, "duration_ms": 456, "tokens_per_sec": 7.8, "estimated_context_tokens": 2048, ..., "session_id": "..." }
     Done {
         tokens_used: usize,
         duration_ms: u64,
@@ -184,6 +198,7 @@ pub enum ServerMessage {
         estimated_context_tokens: usize,
         max_context_tokens: usize,
         compaction_trigger_tokens: usize,
+        session_id: String,
     },
 
     // Mode changed
@@ -191,9 +206,10 @@ pub enum ServerMessage {
         mode: String,
     },
 
-    // Error — { "type": "error", "message": "..." }
+    // Error — { "type": "error", "message": "...", "session_id": "..." }
     Error {
         message: String,
+        session_id: String,
     },
 
     // ─── Mid-session injection ───────────────────────────────────────────────

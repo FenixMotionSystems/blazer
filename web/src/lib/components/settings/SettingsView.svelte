@@ -11,6 +11,7 @@
     persistConfig,
     refreshBackendModels,
     updateBackendConfig,
+    updateBackendRoutes,
   } from '$lib/stores/connection.svelte';
   import type { ConnectionMode }              from '$lib/types';
 
@@ -64,6 +65,10 @@
   let backendApiKeyEnvDraft = $state('');
   let backendSecretMode = $state<'keep' | 'inline' | 'env'>('keep');
   let backendSyncedProviderId = $state('');
+  let oracleProviderDraft = $state('');
+  let oracleRouteBusy = $state(false);
+  let oracleRouteMsg = $state('');
+  let oracleRouteMsgKind = $state<'idle' | 'ok' | 'error'>('idle');
 
   const BACKEND_CUSTOM_MODEL = '__custom__';
 
@@ -165,6 +170,27 @@
       backendMsgKind = 'error';
     } finally {
       backendBusy = false;
+    }
+  }
+
+  $effect(() => {
+    const configured = conn.backend?.configuredOracleProviderId;
+    oracleProviderDraft = configured ?? '';
+  });
+
+  async function applyOracleRoute() {
+    oracleRouteBusy = true;
+    oracleRouteMsg = '';
+    oracleRouteMsgKind = 'idle';
+    try {
+      await updateBackendRoutes({ oracleProviderId: oracleProviderDraft });
+      oracleRouteMsg = 'Oracle provider actualizado';
+      oracleRouteMsgKind = 'ok';
+    } catch (error) {
+      oracleRouteMsg = (error as Error).message;
+      oracleRouteMsgKind = 'error';
+    } finally {
+      oracleRouteBusy = false;
     }
   }
 </script>
@@ -550,7 +576,53 @@
             <span class="model-v">{conn.caps.visionModel}</span>
           </div>
         {/if}
+        {#if conn.caps.oracleCall && conn.caps.oracleModel}
+          <div class="model-row">
+            <span class="model-k">Oracle</span>
+            <span class="model-v">{conn.caps.oracleModel}</span>
+          </div>
+        {/if}
       </section>
+
+      {#if isServerMode && conn.backend}
+        <section class="card">
+          <div class="card-label">Oracle provider</div>
+          <p class="hint-box" style="margin:0">
+            The oracle is a powerful cloud model the agent can consult when stuck.
+            Select which provider handles oracle calls (always requires user approval).
+            Leave empty to disable.
+          </p>
+          <div class="field">
+            <label class="flabel" for="oracle-provider-select">Provider</label>
+            <div class="select-wrap">
+              <select
+                id="oracle-provider-select"
+                class="finput"
+                bind:value={oracleProviderDraft}
+              >
+                <option value="">— disabled —</option>
+                {#each conn.backend.providers as p}
+                  <option value={p.id}>{p.label} ({p.id})</option>
+                {/each}
+              </select>
+            </div>
+          </div>
+          <div class="input-row">
+            <button
+              class="test-btn"
+              onclick={applyOracleRoute}
+              disabled={oracleRouteBusy}
+            >
+              {oracleRouteBusy ? 'Applying…' : 'Apply oracle route'}
+            </button>
+          </div>
+          {#if oracleRouteMsg}
+            <div class="conn-status" class:s-ok={oracleRouteMsgKind === 'ok'} class:s-err={oracleRouteMsgKind === 'error'}>
+              {oracleRouteMsg}
+            </div>
+          {/if}
+        </section>
+      {/if}
     {/if}
 
   </div>

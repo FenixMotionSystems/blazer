@@ -35,6 +35,14 @@ pub enum SessionEntry {
         #[serde(default)]
         thinking: Option<String>,
         ts: String,
+        #[serde(default)]
+        input_tokens: Option<u64>,
+        #[serde(default)]
+        output_tokens: Option<u64>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        provider: Option<String>,
     },
     ToolCall {
         name: String,
@@ -82,6 +90,12 @@ pub enum SessionEntry {
         part: u32,
         ts: String,
     },
+    /// Links this session to a parent session created before compaction.
+    /// Used to load the full conversation chain across compaction boundaries.
+    CompactionLink {
+        parent_session_id: String,
+        ts: String,
+    },
 }
 
 // =============================================================================
@@ -91,9 +105,12 @@ pub enum SessionEntry {
 /// Append-only JSONL session store.
 /// Each session is one file: `~/.blazer/sessions/{session_id}.jsonl`
 /// The first line is always a `SessionStart` entry (written only when creating).
+/// Directories are NOT created until the first write — prevents empty dirs.
 pub struct SessionStore {
     path: PathBuf,
-    writer: BufWriter<File>,
+    base_dir: PathBuf,
+    session_id: String,
+    writer: Option<BufWriter<File>>,
 }
 
 impl SessionStore {
@@ -105,52 +122,80 @@ impl SessionStore {
 
     /// Opens (or creates) the session file inside the provided base directory.
     /// Layout: `base_dir/<session_id>/conversation.jsonl`
+    /// NOTE: Does NOT touch the filesystem until the first `append` or `append_metadata`.
     pub fn new_in_dir(base_dir: impl AsRef<Path>, session_id: &str) -> anyhow::Result<Self> {
-        let dir = base_dir.as_ref().to_path_buf();
-        // Ensure both the sessions root and the per-session subdir exist.
-        let sess_dir = session_dir(&dir, session_id);
-        std::fs::create_dir_all(&sess_dir)?;
-        // Also pre-create asset and memory subdirs.
-        let _ = std::fs::create_dir_all(session_assets_dir(&dir, session_id));
-        let _ = std::fs::create_dir_all(session_memory_dir(&dir, session_id));
-        let _ = std::fs::create_dir_all(session_state_dir(&dir, session_id));
-        let _ = std::fs::create_dir_all(session_plans_dir(&dir, session_id));
+        let base_dir = base_dir.as_ref().to_path_buf();
+        let path = session_file_path(&base_dir, session_id);
+        Ok(Self {
+            path,
+            base_dir,
+            session_id: session_id.to_string(),
+            writer: None,
+        })
+    }
 
-        let path = session_file_path(&dir, session_id);
-        let is_new = !path.exists()
-            || std::fs::metadata(&path)
+    /// Lazily create the session directory tree and open the file for appending.
+    /// On first creation also writes a `SessionStart` entry and updates the index.
+    fn ensure_open(&mut self) -> anyhow::Result<()> {
+        if self.writer.is_some() {
+            return Ok(());
+        }
+
+        let sess_dir = session_dir(&self.base_dir, &self.session_id);
+        std::fs::create_dir_all(&sess_dir)?;
+        let _ = std::fs::create_dir_all(session_assets_dir(&self.base_dir, &self.session_id));
+        let _ = std::fs::create_dir_all(session_memory_dir(&self.base_dir, &self.session_id));
+        let _ = std::fs::create_dir_all(session_state_dir(&self.base_dir, &self.session_id));
+        let _ = std::fs::create_dir_all(session_plans_dir(&self.base_dir, &self.session_id));
+
+        let path_exists = self.path.exists();
+        let is_new = !path_exists
+            || std::fs::metadata(&self.path)
                 .map(|m| m.len() == 0)
                 .unwrap_or(true);
 
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
-        let mut store = Self {
-            path,
-            writer: BufWriter::new(file),
-        };
+        let file = OpenOptions::new().create(true).append(true).open(&self.path)?;
+        let mut writer = BufWriter::new(file);
 
         if is_new {
             let project_dir = find_project_root(std::env::current_dir().ok().as_deref())
                 .map(|p| p.to_string_lossy().to_string());
 
-            store.append(&SessionEntry::SessionStart {
-                session_id: session_id.to_string(),
+            let line = serde_json::to_string(&SessionEntry::SessionStart {
+                session_id: self.session_id.clone(),
                 project_dir: project_dir.clone(),
                 ts: now_ts(),
             })?;
+            writeln!(writer, "{}", line)?;
+            writer.flush()?;
 
-            // Update the local index
-            update_session_index_in_dir(&dir, session_id, project_dir.as_deref(), None, None)?;
+            update_session_index_in_dir(
+                &self.base_dir,
+                &self.session_id,
+                project_dir.as_deref(),
+                None,
+                None,
+            )?;
         }
 
-        Ok(store)
+        self.writer = Some(writer);
+        Ok(())
     }
 
     /// Append one entry to the session file (flushed immediately).
+    /// Creates directories and session file on first call.
     pub fn append(&mut self, entry: &SessionEntry) -> anyhow::Result<()> {
+        self.ensure_open()?;
+        let w = self.writer.as_mut().unwrap();
         let line = serde_json::to_string(entry)?;
-        writeln!(self.writer, "{}", line)?;
-        self.writer.flush()?;
+        writeln!(w, "{}", line)?;
+        w.flush()?;
         Ok(())
+    }
+
+    /// Returns the assets directory for this session (for storing images etc.).
+    pub fn assets_dir(&self) -> std::path::PathBuf {
+        session_assets_dir(&self.base_dir, &self.session_id)
     }
 
     /// Load all entries from the session file (for resuming a session).
@@ -318,9 +363,12 @@ pub fn remove_from_session_index_in_dir(
     Ok(())
 }
 
-/// Load the session index. Returns empty vec if index doesn't exist yet.
+/// Load the session index for the current working directory.
+/// Returns empty vec if index doesn't exist yet.
+/// Prefer `load_session_index_in_dir` with an explicit path for non-CWD contexts.
 pub fn load_session_index() -> anyhow::Result<Vec<SessionIndexEntry>> {
-    load_session_index_in_dir(blazer_sessions_dir_for_project(Path::new("."))) // WARNING: Need to fix caller to pass correct path
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    load_session_index_in_dir(blazer_sessions_dir_for_project(&cwd))
 }
 
 pub fn load_session_index_in_dir(
@@ -507,6 +555,23 @@ pub fn load_protocol_session(
     Ok(Some((session, messages)))
 }
 
+/// Returns true if the JSONL already contains a `SessionMeta` entry with a non-empty title.
+/// Used to skip redundant AI title generation for sessions that already have one.
+pub fn session_has_generated_meta(base_dir: &Path, session_id: &str) -> bool {
+    let path = session_file_path(base_dir, session_id);
+    if !path.exists() {
+        return false;
+    }
+    load_entries_from_path(&path).ok().is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            matches!(
+                entry,
+                SessionEntry::SessionMeta { title: Some(t), .. } if !t.trim().is_empty()
+            )
+        })
+    })
+}
+
 // =============================================================================
 // Project root detection — walks up from `from` looking for .blazer/config.toml
 // or .git/ as fallback. Used for Ring 3 config and session metadata.
@@ -674,7 +739,7 @@ pub fn migrate_flat_sessions(base_dir: &Path) -> anyhow::Result<usize> {
     Ok(migrated)
 }
 
-fn load_entries_from_path(path: &Path) -> Result<Vec<SessionEntry>> {
+pub fn load_entries_from_path(path: &Path) -> Result<Vec<SessionEntry>> {
     let reader = BufReader::new(File::open(path)?);
     let mut entries = Vec::new();
     for line in reader.lines() {
@@ -687,6 +752,78 @@ fn load_entries_from_path(path: &Path) -> Result<Vec<SessionEntry>> {
         }
     }
     Ok(entries)
+}
+
+const MAX_CHAIN_DEPTH: usize = 50;
+
+/// Load all entries from a session and its parent chain recursively.
+/// Returns parent entries first, then child entries, with `CompactionLink`
+/// entries removed (they are structural, not content).
+/// Stops after MAX_CHAIN_DEPTH to prevent infinite loops on corrupt data.
+pub fn load_session_chain(
+    base_dir: &Path,
+    session_id: &str,
+) -> anyhow::Result<Vec<SessionEntry>> {
+    load_chain_recursive(base_dir, session_id, 0)
+}
+
+fn load_chain_recursive(
+    base_dir: &Path,
+    session_id: &str,
+    depth: usize,
+) -> anyhow::Result<Vec<SessionEntry>> {
+    if depth >= MAX_CHAIN_DEPTH {
+        return Ok(Vec::new());
+    }
+    let path = session_file_path(base_dir, session_id);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let entries = load_entries_from_path(&path)?;
+
+    let parent_id = entries.iter().find_map(|e| {
+        if let SessionEntry::CompactionLink { parent_session_id, .. } = e {
+            Some(parent_session_id.clone())
+        } else {
+            None
+        }
+    });
+
+    let own_entries: Vec<SessionEntry> = entries
+        .into_iter()
+        .filter(|e| !matches!(e, SessionEntry::CompactionLink { .. }))
+        .collect();
+
+    if let Some(pid) = parent_id {
+        let mut parent_entries = load_chain_recursive(base_dir, &pid, depth + 1)?;
+        parent_entries.extend(own_entries);
+        Ok(parent_entries)
+    } else {
+        Ok(own_entries)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionTokenTotals {
+    pub total_input: u64,
+    pub total_output: u64,
+}
+
+/// Sum all token counts from `SessionEntry::Assistant` entries.
+/// Only sums the CURRENT session's entries (after the last Compaction).
+pub fn session_token_totals(entries: &[SessionEntry]) -> SessionTokenTotals {
+    let start = entries.iter().rposition(|e| matches!(e, SessionEntry::Compaction { .. }))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+
+    let mut totals = SessionTokenTotals::default();
+    for entry in &entries[start..] {
+        if let SessionEntry::Assistant { input_tokens, output_tokens, .. } = entry {
+            totals.total_input += input_tokens.unwrap_or(0);
+            totals.total_output += output_tokens.unwrap_or(0);
+        }
+    }
+    totals
 }
 
 fn protocol_session_from_entries(
@@ -756,6 +893,7 @@ fn protocol_session_from_entries(
                 content,
                 thinking,
                 ts,
+                ..
             } => {
                 updated_at = parse_rfc3339_ts(&ts);
                 messages.push(ProtocolChatMessage {
@@ -844,7 +982,7 @@ fn protocol_session_from_entries(
                     });
                 }
             }
-            SessionEntry::Compaction { .. } => {}
+            SessionEntry::Compaction { .. } | SessionEntry::CompactionLink { .. } => {}
         }
     }
 

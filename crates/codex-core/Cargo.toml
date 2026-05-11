@@ -45,5 +45,8 @@ async-trait = "0.1"
 default = []
 mock = []  # Enable mock agent for testing
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tokio-test = "0.4"

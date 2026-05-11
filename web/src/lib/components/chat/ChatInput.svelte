@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { copyFor } from '$lib/i18n';
   import AttachPopover      from '$lib/components/ui/AttachPopover.svelte';
   import { sendChatMessage, stopGeneration } from '$lib/stores/ws.svelte';
@@ -8,6 +9,41 @@
   let text = $state('');
   let pending: Attachment[] = $state([]);
   let taEl = $state<HTMLTextAreaElement | null>(null);
+
+  // "Type anywhere" — when a printable key is pressed while no input/textarea/
+  // contenteditable has focus, redirect focus to the chat input.
+  onMount(() => {
+    function onDocKeydown(e: KeyboardEvent) {
+      // Only single printable characters (length === 1), no modifier combos
+      if (e.key.length !== 1) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      // Don't steal focus if another interactive element already has it
+      const active = document.activeElement;
+      if (active && (
+        active.tagName === 'INPUT' ||
+        active.tagName === 'TEXTAREA' ||
+        (active as HTMLElement).isContentEditable
+      )) return;
+
+      // Don't redirect if a modal is open
+      if (app.modal !== null) return;
+
+      // Don't redirect if currently generating (user may want to stop with keyboard)
+      if (app.isGenerating) return;
+
+      if (!taEl) return;
+      e.preventDefault();
+      taEl.focus();
+      // Append the pressed character so the user doesn't have to re-type it
+      text += e.key;
+      // Trigger height recalculation
+      setTimeout(() => autoGrow(), 0);
+    }
+
+    document.addEventListener('keydown', onDocKeydown);
+    return () => document.removeEventListener('keydown', onDocKeydown);
+  });
 
   function addAttachment(att: Attachment) {
     pending = [...pending, att];

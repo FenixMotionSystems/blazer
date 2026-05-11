@@ -116,6 +116,12 @@ pub struct ServerBackendStateView {
     #[serde(default)]
     pub active_provider_kind: String,
     pub active_model: Option<String>,
+    #[serde(default)]
+    pub configured_fim_provider_id: Option<String>,
+    #[serde(default)]
+    pub configured_vision_provider_id: Option<String>,
+    #[serde(default)]
+    pub configured_oracle_provider_id: Option<String>,
     pub providers: Vec<ServerBackendProviderView>,
 }
 

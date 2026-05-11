@@ -308,6 +308,29 @@ export async function updateBackendConfig(
   await probeServer();
 }
 
+export async function updateBackendRoutes(patch: {
+  activeProviderId?: string;
+  fimProviderId?: string;
+  visionProviderId?: string;
+  oracleProviderId?: string;
+}): Promise<void> {
+  const baseUrl = serverBaseUrl();
+  if (!baseUrl) return;
+
+  const res = await fetch(`${baseUrl}/api/backend/routes`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(patch),
+    signal: AbortSignal.timeout(10000),
+  });
+
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json() as BackendState & { error?: string };
+  if (data.error) throw new Error(data.error);
+  conn.backend = data;
+  await probeServer();
+}
+
 export async function probeServer(): Promise<void> {
   if (conn.config.mode === 'direct') {
     if (!SUPPORTS_DIRECT_PROVIDER) {

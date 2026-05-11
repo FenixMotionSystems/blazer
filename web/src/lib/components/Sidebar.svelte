@@ -212,6 +212,9 @@
             >
               <span class="sess-dot dot-dim"></span>
               <span class="sess-title">{sess.title}</span>
+              {#if app.generatingSessions.has(sess.id)}
+                <span class="generating-dot" title="Generando...">●</span>
+              {/if}
               <span class="sess-time" title={sess.lastAt}>
                 {(() => {
                   if (!sess.lastAt) return '';
@@ -606,5 +609,14 @@
     box-shadow: 8px 0 32px rgba(0,0,0,0.4);
   }
 }
+
+.generating-dot {
+  animation: pulse 1s infinite;
+  color: var(--accent, #4a9eff);
+  font-size: 0.6em;
+  margin-left: auto;
+  padding-right: 4px;
+}
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
 </style>
 
