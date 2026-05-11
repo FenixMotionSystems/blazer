@@ -4282,11 +4282,29 @@ impl App {
         session_id: Option<String>,
         tx: tokio::sync::mpsc::Sender<AgentMessage>,
         mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<WsMessage>,
+        tool_executor: Arc<codex_core::ToolExecutor>,
+        ws_tx: tokio::sync::mpsc::UnboundedSender<WsMessage>,
     ) -> std::result::Result<(), String> {
         let ws_url = Self::server_chat_ws_url(&server_url);
         let (mut socket, _) = connect_async(&ws_url)
             .await
             .map_err(|e| format!("No se pudo conectar al server {}: {}", ws_url, e))?;
+
+        // Send Hello to declare local tool execution capability
+        let hello = ClientMessage::Hello {
+            capabilities: codex_common::ClientCapabilities {
+                executes_tools: true,
+                surface: Some(ClientSurface::Tui),
+            },
+        };
+        socket
+            .send(WsMessage::Text(
+                serde_json::to_string(&hello)
+                    .map_err(|e| e.to_string())?
+                    .into(),
+            ))
+            .await
+            .map_err(|e| format!("No se pudo enviar Hello al server: {}", e))?;
 
         let request = ClientMessage::Message {
             content,
@@ -4366,13 +4384,40 @@ impl App {
                             name,
                             args,
                             requires_approval,
-                            ..
-                        } => Some(AgentMessage::ToolRequest {
-                            tool_id: id,
-                            tool_name: name,
-                            args,
-                            requires_approval,
-                        }),
+                            session_id: req_session_id,
+                        } => {
+                            // Execute tool locally and send ToolResult back through WS
+                            let tool_id = id.clone();
+                            let tool_name = name.clone();
+                            let executor = Arc::clone(&tool_executor);
+                            let ws_tx = ws_tx.clone();
+                            let tool_type = codex_common::ToolType::from_name(&name);
+                            tokio::spawn(async move {
+                                let result = match tool_type {
+                                    Some(tt) => executor.execute(tt, args).await,
+                                    None => Err(anyhow::anyhow!("Unknown tool: {}", tool_name)),
+                                };
+                                let (output, is_error) = match result {
+                                    Ok(r) => (r.output, false),
+                                    Err(e) => (e.to_string(), true),
+                                };
+                                let msg = ClientMessage::ToolResult {
+                                    id: tool_id,
+                                    output,
+                                    is_error,
+                                };
+                                if let Ok(json) = serde_json::to_string(&msg) {
+                                    let _ = ws_tx.send(WsMessage::Text(json.into()));
+                                }
+                            });
+                            // Still forward as ToolRequest for TUI display
+                            Some(AgentMessage::ToolRequest {
+                                tool_id: id,
+                                tool_name: name,
+                                args: serde_json::Value::Null,
+                                requires_approval,
+                            })
+                        }
                         ServerMessage::ToolProgress {
                             id,
                             percent,
@@ -5311,10 +5356,11 @@ impl App {
                 let session_id = session_id.clone();
                 let server_url = Self::resolved_server_url();
                 let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
-                self.server_ws_tx = Some(cmd_tx);
+                self.server_ws_tx = Some(cmd_tx.clone());
+                let tool_executor = Arc::clone(&self.tool_executor);
                 tokio::spawn(async move {
                     if let Err(message) =
-                        Self::stream_via_server(server_url, input, Some(session_id), tx.clone(), cmd_rx)
+                        Self::stream_via_server(server_url, input, Some(session_id), tx.clone(), cmd_rx, tool_executor, cmd_tx)
                             .await
                     {
                         let _ = tx.send(AgentMessage::Error { message }).await;
