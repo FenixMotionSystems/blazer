@@ -2867,7 +2867,6 @@ async fn handle_client_message(
                             let handle = state_c.session_manager.get(&sid).await;
                             let client_runs = handle.as_ref().map_or(false, |h| h.client_executes_tools);
 
-                            // Always send ToolRequest to the WS client (for display)
                             let server_msg = ServerMessage::ToolRequest {
                                 id: tool_id,
                                 name: tool_name,
@@ -2875,17 +2874,17 @@ async fn handle_client_message(
                                 requires_approval,
                                 session_id: sid,
                             };
-                            let json = match serde_json::to_string(&server_msg) {
-                                Ok(j) => j,
-                                Err(e) => { warn!("Failed to serialize ToolRequest: {}", e); break; }
-                            };
-                            let _ = tx_c.send(WsMessage::Text(json.into()));
 
                             if client_runs {
-                                // Don't execute locally — client will send ToolResult back
-                                None  // already sent above, skip the normal Some(ServerMessage) path
+                                // Send to client for local execution; the outer block must not re-send
+                                let json = match serde_json::to_string(&server_msg) {
+                                    Ok(j) => j,
+                                    Err(e) => { warn!("Failed to serialize ToolRequest: {}", e); break; }
+                                };
+                                let _ = tx_c.send(WsMessage::Text(json.into()));
+                                None  // already sent, skip the normal Some(ServerMessage) path
                             } else {
-                                Some(server_msg)
+                                Some(server_msg)  // the outer block sends it exactly once
                             }
                         }
                         AgentMessage::ToolCompleted { tool_id, result } => {

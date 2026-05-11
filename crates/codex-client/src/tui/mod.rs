@@ -262,7 +262,11 @@ impl App {
     }
 
     pub(crate) fn switch_to_session(&mut self, index: usize) {
-        let ids: Vec<String> = self.sessions.keys().cloned().collect();
+        let ids: Vec<String> = {
+            let mut v: Vec<String> = self.sessions.keys().cloned().collect();
+            v.sort();
+            v
+        };
         if let Some(id) = ids.get(index) {
             self.active_session_id = Some(id.clone());
             let running = self.active_session().map_or(false, |s| s.is_agent_running);
@@ -4392,9 +4396,10 @@ impl App {
                             let executor = Arc::clone(&tool_executor);
                             let ws_tx = ws_tx.clone();
                             let tool_type = codex_common::ToolType::from_name(&name);
+                            let args_for_spawn = args.clone();
                             tokio::spawn(async move {
                                 let result = match tool_type {
-                                    Some(tt) => executor.execute(tt, args).await,
+                                    Some(tt) => executor.execute(tt, args_for_spawn).await,
                                     None => Err(anyhow::anyhow!("Unknown tool: {}", tool_name)),
                                 };
                                 let (output, is_error) = match result {
@@ -4415,7 +4420,7 @@ impl App {
                             Some(AgentMessage::ToolRequest {
                                 tool_id: id,
                                 tool_name: name,
-                                args: serde_json::Value::Null,
+                                args,
                                 requires_approval,
                             })
                         }
@@ -5489,36 +5494,102 @@ impl App {
 
         match msg {
             AgentMessage::ThinkingChunk(content) => {
-                let should_roll = self.should_roll_stream_after_tool_phase();
+                // Check if we need to roll the stream (inspect the target session, not active)
+                let should_roll = self.sessions.get(session_id).and_then(|s| s.streaming_response.as_ref()).is_some_and(|stream| {
+                    !stream.tool_results.is_empty()
+                        && stream.thinking.trim().is_empty()
+                        && stream.content.trim().is_empty()
+                });
                 if should_roll {
-                    self.finalize_streaming_message();
-                }
-                if let Some(s) = self.active_session_mut() {
-                    if s.streaming_response.is_none() {
-                        drop(s);
-                        self.begin_streaming_segment();
-                    }
-                    if let Some(s) = self.active_session_mut() {
-                        if let Some(ref mut stream) = s.streaming_response {
-                            stream.thinking.push_str(&content);
+                    if is_active {
+                        self.finalize_streaming_message();
+                    } else {
+                        // Finalize streaming for this background session directly
+                        let stream = self.sessions.get_mut(session_id).and_then(|s| s.streaming_response.take());
+                        if let Some(stream) = stream {
+                            if let Some(s) = self.sessions.get_mut(session_id) {
+                                let id = uuid::Uuid::new_v4().to_string();
+                                s.collapsed_thinking.insert(id.clone());
+                                for tool in &stream.tool_results {
+                                    if !matches!(tool.status, ToolStatus::AwaitingApproval) {
+                                        s.collapsed_tools.insert(tool.id.clone());
+                                    }
+                                }
+                                s.messages.push(ChatMessage {
+                                    id,
+                                    role: MessageRole::Assistant,
+                                    content: stream.content,
+                                    thinking: if stream.thinking.is_empty() { None } else { Some(stream.thinking) },
+                                    tools: stream.tool_results,
+                                    attachments: vec![],
+                                    timestamp: chrono::Local::now().into(),
+                                });
+                                s.active_tool_catalog.clear();
+                                s.tool_start_times.clear();
+                            }
                         }
+                    }
+                }
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    if s.streaming_response.is_none() {
+                        s.streaming_response = Some(StreamingResponse {
+                            thinking: String::new(),
+                            content: String::new(),
+                            tool_results: vec![],
+                            partial_tool: None,
+                        });
+                    }
+                    if let Some(ref mut stream) = s.streaming_response {
+                        stream.thinking.push_str(&content);
                     }
                 }
             }
             AgentMessage::ResponseChunk(content) => {
-                let should_roll = self.should_roll_stream_after_tool_phase();
+                let should_roll = self.sessions.get(session_id).and_then(|s| s.streaming_response.as_ref()).is_some_and(|stream| {
+                    !stream.tool_results.is_empty()
+                        && stream.thinking.trim().is_empty()
+                        && stream.content.trim().is_empty()
+                });
                 if should_roll {
-                    self.finalize_streaming_message();
-                }
-                if let Some(s) = self.active_session_mut() {
-                    if s.streaming_response.is_none() {
-                        drop(s);
-                        self.begin_streaming_segment();
-                    }
-                    if let Some(s) = self.active_session_mut() {
-                        if let Some(ref mut stream) = s.streaming_response {
-                            stream.content.push_str(&content);
+                    if is_active {
+                        self.finalize_streaming_message();
+                    } else {
+                        let stream = self.sessions.get_mut(session_id).and_then(|s| s.streaming_response.take());
+                        if let Some(stream) = stream {
+                            if let Some(s) = self.sessions.get_mut(session_id) {
+                                let id = uuid::Uuid::new_v4().to_string();
+                                s.collapsed_thinking.insert(id.clone());
+                                for tool in &stream.tool_results {
+                                    if !matches!(tool.status, ToolStatus::AwaitingApproval) {
+                                        s.collapsed_tools.insert(tool.id.clone());
+                                    }
+                                }
+                                s.messages.push(ChatMessage {
+                                    id,
+                                    role: MessageRole::Assistant,
+                                    content: stream.content,
+                                    thinking: if stream.thinking.is_empty() { None } else { Some(stream.thinking) },
+                                    tools: stream.tool_results,
+                                    attachments: vec![],
+                                    timestamp: chrono::Local::now().into(),
+                                });
+                                s.active_tool_catalog.clear();
+                                s.tool_start_times.clear();
+                            }
                         }
+                    }
+                }
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    if s.streaming_response.is_none() {
+                        s.streaming_response = Some(StreamingResponse {
+                            thinking: String::new(),
+                            content: String::new(),
+                            tool_results: vec![],
+                            partial_tool: None,
+                        });
+                    }
+                    if let Some(ref mut stream) = s.streaming_response {
+                        stream.content.push_str(&content);
                     }
                 }
             }
@@ -5529,7 +5600,7 @@ impl App {
                 requires_approval,
             } => {
                 let (mode, session_approved_contains) = {
-                    let s = match self.active_session() {
+                    let s = match self.sessions.get(session_id) {
                         Some(s) => s,
                         None => return,
                     };
@@ -5543,7 +5614,8 @@ impl App {
                     "ToolRequest received"
                 );
                 let tt = ToolType::from_name(&tool_name).unwrap_or(ToolType::Bash);
-                let is_chat_mode = self.is_chat_mode();
+                // is_chat_mode is based on the target session's mode, not the active one
+                let is_chat_mode = matches!(mode.as_str(), "chat" | "question");
                 let needs_approval = if session_approved_contains {
                     false
                 } else if mode == "ask" {
@@ -5560,13 +5632,49 @@ impl App {
                     requires_approval
                 };
 
-                let should_roll = self.should_roll_stream_before_tool();
+                // Roll stream before tool if needed (for the target session)
+                let should_roll = self.sessions.get(session_id).and_then(|s| s.streaming_response.as_ref()).is_some_and(|stream| {
+                    !stream.thinking.trim().is_empty() || !stream.content.trim().is_empty()
+                });
                 if should_roll {
-                    self.finalize_streaming_message();
-                    self.begin_streaming_segment();
+                    if is_active {
+                        self.finalize_streaming_message();
+                        self.begin_streaming_segment();
+                    } else {
+                        let stream = self.sessions.get_mut(session_id).and_then(|s| s.streaming_response.take());
+                        if let Some(stream) = stream {
+                            if let Some(s) = self.sessions.get_mut(session_id) {
+                                let id = uuid::Uuid::new_v4().to_string();
+                                s.collapsed_thinking.insert(id.clone());
+                                for tool in &stream.tool_results {
+                                    if !matches!(tool.status, ToolStatus::AwaitingApproval) {
+                                        s.collapsed_tools.insert(tool.id.clone());
+                                    }
+                                }
+                                s.messages.push(ChatMessage {
+                                    id,
+                                    role: MessageRole::Assistant,
+                                    content: stream.content,
+                                    thinking: if stream.thinking.is_empty() { None } else { Some(stream.thinking) },
+                                    tools: stream.tool_results,
+                                    attachments: vec![],
+                                    timestamp: chrono::Local::now().into(),
+                                });
+                                s.active_tool_catalog.clear();
+                                s.tool_start_times.clear();
+                                // Begin a new streaming segment for the tool
+                                s.streaming_response = Some(StreamingResponse {
+                                    thinking: String::new(),
+                                    content: String::new(),
+                                    tool_results: vec![],
+                                    partial_tool: None,
+                                });
+                            }
+                        }
+                    }
                 }
 
-                if let Some(s) = self.active_session_mut() {
+                if let Some(s) = self.sessions.get_mut(session_id) {
                     s.active_tool_catalog.insert(
                         tool_id.clone(),
                         ToolStub {
@@ -5618,7 +5726,7 @@ impl App {
             AgentMessage::ToolProgress {
                 tool_id, percent, ..
             } => {
-                if let Some(s) = self.active_session_mut() {
+                if let Some(s) = self.sessions.get_mut(session_id) {
                     if let Some(ref mut stream) = s.streaming_response {
                         let fallback = s.active_tool_catalog.get(&tool_id).cloned();
                         let tool = Self::ensure_tool_entry_from_stub(stream, &tool_id, fallback);
@@ -5634,7 +5742,7 @@ impl App {
                 }
             }
             AgentMessage::ToolCompleted { tool_id, result } => {
-                if let Some(s) = self.active_session_mut() {
+                if let Some(s) = self.sessions.get_mut(session_id) {
                     if s.denied_tool_ids.contains(&tool_id) {
                         s.active_tool_catalog.remove(&tool_id);
                         s.tool_start_times.remove(&tool_id);
@@ -5676,7 +5784,7 @@ impl App {
                 options,
                 allow_freeform,
             } => {
-                if let Some(s) = self.active_session_mut() {
+                if let Some(s) = self.sessions.get_mut(session_id) {
                     s.pending_user_question = Some(PendingUserQuestion {
                         question,
                         selected_option: if options.is_empty() { None } else { Some(0) },
@@ -5695,33 +5803,73 @@ impl App {
             }
             AgentMessage::ResponseComplete { tokens_used, .. } => {
                 self.last_response_tokens_used = tokens_used;
-                if let Some(s) = self.active_session_mut() {
+                if let Some(s) = self.sessions.get_mut(session_id) {
                     s.agent_host_tx = None;
                     s.pending_user_question = None;
                     s.is_agent_running = false;
                 }
-                self.finalize_streaming_message();
                 if is_active {
+                    self.finalize_streaming_message();
                     self.status = AppStatus::Ready;
+                } else {
+                    // Finalize streaming for background session directly
+                    let stream = self.sessions.get_mut(session_id).and_then(|s| s.streaming_response.take());
+                    if let Some(mut stream) = stream {
+                        if stream.content.trim().is_empty() && !stream.tool_results.is_empty() {
+                            stream.content = Self::summarize_tool_activity(&stream.tool_results);
+                        }
+                        let has_visible_payload = !stream.content.trim().is_empty()
+                            || stream.thinking.chars().any(|ch| !ch.is_whitespace())
+                            || !stream.tool_results.is_empty();
+                        if has_visible_payload {
+                            if let Some(s) = self.sessions.get_mut(session_id) {
+                                let id = uuid::Uuid::new_v4().to_string();
+                                s.collapsed_thinking.insert(id.clone());
+                                for tool in &stream.tool_results {
+                                    if !matches!(tool.status, ToolStatus::AwaitingApproval) {
+                                        s.collapsed_tools.insert(tool.id.clone());
+                                    }
+                                }
+                                s.messages.push(ChatMessage {
+                                    id,
+                                    role: MessageRole::Assistant,
+                                    content: stream.content,
+                                    thinking: if stream.thinking.is_empty() { None } else { Some(stream.thinking) },
+                                    tools: stream.tool_results,
+                                    attachments: vec![],
+                                    timestamp: chrono::Local::now().into(),
+                                });
+                                s.active_tool_catalog.clear();
+                                s.tool_start_times.clear();
+                            }
+                        }
+                    }
                 }
             }
             AgentMessage::Error { message } => {
-                if let Some(s) = self.active_session_mut() {
+                if let Some(s) = self.sessions.get_mut(session_id) {
                     s.agent_host_tx = None;
                     s.pending_user_question = None;
                     s.is_agent_running = false;
                 }
-                self.finalize_streaming_message();
                 if is_active {
+                    self.finalize_streaming_message();
                     self.status = AppStatus::Error(message);
+                } else {
+                    // Discard any partial streaming state for the background session
+                    if let Some(s) = self.sessions.get_mut(session_id) {
+                        s.streaming_response = None;
+                        s.active_tool_catalog.clear();
+                        s.tool_start_times.clear();
+                    }
                 }
             }
             AgentMessage::SessionMetadataUpdated {
-                session_id,
+                session_id: meta_session_id,
                 name,
                 preview,
             } => {
-                if self.active_session().and_then(|s| s.session.as_ref()).map_or(false, |sess| sess.id == session_id) {
+                if self.active_session().and_then(|s| s.session.as_ref()).map_or(false, |sess| sess.id == meta_session_id) {
                     self.apply_local_session_metadata(Some(name), preview);
                     self.save_history();
                 }
