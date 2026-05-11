@@ -42,3 +42,6 @@ pub use todo::*;
 pub use tools::*;
 pub use workspace_change_hook::*;
 pub use worktree::*;
+
+pub mod session_manager;
+pub use session_manager::{AgentHandle, SessionManager};
