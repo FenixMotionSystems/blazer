@@ -3,10 +3,25 @@ use uuid::Uuid;
 
 use crate::prompting::{ClientSurface, PromptWorkload};
 
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct ClientCapabilities {
+    /// True when this client will execute tools locally and return results via ToolResult messages.
+    /// False for web browsers and server-side surfaces that rely on server-side execution.
+    pub executes_tools: bool,
+    /// Which surface this client represents.
+    #[serde(default)]
+    pub surface: Option<ClientSurface>,
+}
+
 /// Messages sent from client (web UI / TUI) to server
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
+    /// First message sent after WebSocket connect. Declares client identity and capabilities.
+    Hello {
+        capabilities: ClientCapabilities,
+    },
+
     // Session management
     CreateSession {
         name: String,
@@ -175,11 +190,13 @@ pub enum ServerMessage {
         session_id: String,
     },
 
-    // Tool execution result — { "type": "tool_result", "id": "...", "output": "...", "session_id": "..." }
+    // Tool execution result — { "type": "tool_result", "id": "...", "output": "...", "session_id": "...", "success": true, "error": null }
     ToolResult {
         id: String,
         output: String,
         session_id: String,
+        success: bool,
+        error: Option<String>,
     },
 
     // Tool progress update
