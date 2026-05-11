@@ -10,6 +10,7 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
     Frame,
 };
+use unicode_width::UnicodeWidthStr;
 
 pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     let block = Block::default()
@@ -21,7 +22,7 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let has_images = !app.pending_images.is_empty();
+    let has_images = app.active_session().map_or(false, |s| !s.pending_images.is_empty());
     let has_queue = !app.command_queue.is_empty();
     let header_rows = has_queue as u16 + has_images as u16;
 
@@ -63,22 +64,35 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     }
 
     if let Some(img_area) = images_area {
-        let mut spans = vec![Span::styled("🖼 ", Style::default().fg(theme.accent))];
-        for (i, img) in app.pending_images.iter().enumerate() {
+        let prefix = "🖼 ";
+        let mut x_offset: u16 = img_area.x + UnicodeWidthStr::width(prefix) as u16;
+        let mut spans = vec![Span::styled(prefix, Style::default().fg(theme.accent))];
+
+        let pending_images: Vec<_> = app.active_session().map_or(Vec::new(), |s| s.pending_images.clone());
+        for (i, img) in pending_images.iter().enumerate() {
             let name = std::path::Path::new(&img.path)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| img.path.clone());
             if i > 0 {
-                spans.push(Span::styled("  ", Style::default()));
+                let sep = " ";
+                spans.push(Span::styled(sep, Style::default()));
+                x_offset += UnicodeWidthStr::width(sep) as u16;
             }
+            let chip_text = format!(" {} ×", name);
+            let chip_width = UnicodeWidthStr::width(chip_text.as_str()) as u16;
             spans.push(Span::styled(
-                format!("[{}]", name),
+                chip_text,
                 Style::default().fg(theme.bg).bg(theme.accent),
             ));
+            app.clickable_regions.push(ClickableRegion {
+                rect: Rect::new(x_offset, img_area.y, chip_width, 1),
+                action: ClickAction::RemoveImage(i),
+            });
+            x_offset += chip_width;
         }
         spans.push(Span::styled(
-            "  Esc para quitar",
+            "  Esc quita último",
             Style::default().fg(theme.fg_dim),
         ));
         f.render_widget(Paragraph::new(Line::from(spans)), img_area);
@@ -86,6 +100,9 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
 
     let available = input_area.width.saturating_sub(2).max(1) as usize;
     app.last_input_available_width = available;
+
+    let session_input = app.active_session().map_or(String::new(), |s| s.input.clone());
+    let session_cursor = app.active_session().map_or(0, |s| s.input_cursor);
 
     let cursor_visible = app.frame_count % 20 < 15;
     let cursor_style = if cursor_visible {
@@ -99,10 +116,10 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     let prefix_next = "  ";
     let selection_range = app.input_selection_range();
 
-    let before = &app.input[..app.input_cursor];
-    let cursor_char = app.input[app.input_cursor..].chars().next().unwrap_or(' ');
-    let after = if app.input_cursor < app.input.len() {
-        &app.input[app.input_cursor + cursor_char.len_utf8()..]
+    let before = &session_input[..session_cursor];
+    let cursor_char = session_input[session_cursor..].chars().next().unwrap_or(' ');
+    let after = if session_cursor < session_input.len() {
+        &session_input[session_cursor + cursor_char.len_utf8()..]
     } else {
         ""
     };
@@ -121,7 +138,7 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
         byte_index += ch.len_utf8();
     }
     let cursor_in_selection = selection_range
-        .is_some_and(|(start, end)| app.input_cursor >= start && app.input_cursor < end);
+        .is_some_and(|(start, end)| session_cursor >= start && session_cursor < end);
     styled_chars.push((
         cursor_char,
         if cursor_in_selection {
@@ -130,7 +147,7 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
             cursor_style
         },
     ));
-    byte_index = app.input_cursor + cursor_char.len_utf8();
+    byte_index = session_cursor + cursor_char.len_utf8();
     for ch in after.chars() {
         let style = if selection_range
             .is_some_and(|(start, end)| byte_index >= start && byte_index < end)

@@ -4,6 +4,7 @@ use crate::tui::messages::{
 };
 use crate::tui::models::*;
 use crate::tui::render::utils::format_tool_args_summary;
+use crate::tui::session_state::TuiSessionState;
 use crate::tui::theme::Theme;
 use crate::tui::utils::*;
 use crate::tui::App;
@@ -17,6 +18,8 @@ use ratatui::{
 };
 
 pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
+    let session_id = app.active_session_id.clone();
+    let session = session_id.as_ref().and_then(|id| app.sessions.get(id));
     app.chat_area = Some(area);
     app.selectable_chat_area = None;
     app.clickable_regions.clear();
@@ -36,8 +39,13 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     let mut lines: Vec<Line> = Vec::new();
     let mut current_y: u16 = 0;
     app.selectable_chat_area = Some(inner);
+    let messages: Vec<_> = session.map(|s| s.messages.clone()).unwrap_or_default();
+    let show_thinking = session.map_or(false, |s| s.show_thinking);
+    let collapsed_thinking: std::collections::HashSet<String> = session.map_or(std::collections::HashSet::new(), |s| s.collapsed_thinking.clone());
+    let collapsed_tools: std::collections::HashSet<String> = session.map_or(std::collections::HashSet::new(), |s| s.collapsed_tools.clone());
+    drop(session);
 
-    for msg in &app.messages {
+    for msg in &messages {
         // Separator between messages
         if !lines.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -91,16 +99,17 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         current_y += 1;
 
         // Thinking (collapsible) - only add clickable region if visible on screen
-        if app.show_thinking {
+        if session.map_or(false, |s| s.show_thinking) {
             if let Some(thinking) = &msg.thinking {
-                let is_collapsed = app.collapsed_thinking.contains(&msg.id);
+                let is_collapsed = collapsed_thinking.contains(&msg.id);
                 let header_text = if is_collapsed {
                     "▶ Thinking..."
                 } else {
                     "▼ Thinking..."
                 };
 
-                let screen_y = current_y as i32 - app.scroll_offset as i32;
+                let scroll_offset = session.map_or(0, |s| s.scroll_offset);
+                let screen_y = current_y as i32 - scroll_offset as i32;
                 if screen_y >= 0 && (screen_y as u16) < inner.height {
                     app.clickable_regions.push(ClickableRegion {
                         rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
@@ -147,7 +156,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
 
         // Tools
         for tool in &msg.tools {
-            let is_collapsed = app.collapsed_tools.contains(&tool.id);
+            let is_collapsed = collapsed_tools.contains(&tool.id);
             let actual_path = tool.args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let path_or_summary = format_tool_args_summary(&tool.args);
             let is_read_only = tool.tool_name == "read_file";
@@ -206,7 +215,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             let tool_line = Line::from(header_spans);
 
             // Clickable regions at actual character positions (not hardcoded to right edge)
-            let screen_y = current_y as i32 - app.scroll_offset as i32;
+            let screen_y = current_y as i32 - app.active_session().map_or(0, |s| s.scroll_offset) as i32;
             if screen_y >= 0 && (screen_y as u16) < inner.height {
                 // All tool results are clickable to open the full modal
                 app.clickable_regions.push(ClickableRegion {
@@ -415,7 +424,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     }
 
     // Streaming — only show block when there is actually something to display
-    if let Some(stream) = &app.streaming_response {
+    if let Some(stream) = app.active_session().and_then(|s| s.streaming_response.as_ref()) {
         let has_content = !stream.thinking.is_empty()
             || !stream.tool_results.is_empty()
             || !stream.content.is_empty();
@@ -440,7 +449,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             ]));
             current_y += 1;
 
-            if app.show_thinking && !stream.thinking.is_empty() {
+            if app.active_session().map_or(false, |s| s.show_thinking) && !stream.thinking.is_empty() {
                 // First line: "▼ Thinking..." header
                 lines.push(Line::from(vec![
                     Span::styled("▌ ", Style::default().fg(theme.accent)),
@@ -555,9 +564,10 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     }
 
     // ── Pending approval prompt (estilo Gemini CLI) ──────────────────
-    if !app.pending_approvals.is_empty() {
+    if app.active_session().map_or(true, |s| s.pending_approvals.is_empty()) {
+    } else {
         let (tool_name, tool_icon, path) = {
-            let a = &app.pending_approvals[0];
+            let a = &app.active_session().unwrap().pending_approvals[0];
             let icon = ToolType::from_name(&a.tool_name)
                 .map(|t| t.icon().to_string())
                 .unwrap_or_else(|| "⚙".to_string());
@@ -612,7 +622,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 )])
             };
             // Register click region for this option
-            let screen_y = current_y as i32 - app.scroll_offset as i32;
+            let screen_y = current_y as i32 - app.active_session().map_or(0, |s| s.scroll_offset) as i32;
             if screen_y >= 0 && (screen_y as u16) < inner.height {
                 app.clickable_regions.push(ClickableRegion {
                     rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
@@ -652,7 +662,9 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             Style::default().fg(theme.fg_dim),
         )]));
         current_y += 1;
-    } else if let Some(question) = &app.pending_user_question {
+    }
+    let question_opt = app.active_session().and_then(|s| s.pending_user_question.as_ref().cloned());
+    if let Some(question) = question_opt {
         lines.push(Line::from(""));
         current_y += 1;
         lines.push(Line::from(Span::styled(
@@ -694,7 +706,8 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                         Style::default().fg(theme.fg),
                     )])
                 };
-                let screen_y = current_y as i32 - app.scroll_offset as i32;
+                let scroll_offset = app.active_session().map_or(0, |s| s.scroll_offset);
+                let screen_y = current_y as i32 - scroll_offset as i32;
                 if screen_y >= 0 && (screen_y as u16) < inner.height {
                     app.clickable_regions.push(ClickableRegion {
                         rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
@@ -712,8 +725,10 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             } else {
                 " "
             };
-            let before = &app.input[..app.input_cursor];
-            let after = &app.input[app.input_cursor..];
+            let session_input = app.active_session().map_or(String::new(), |s| s.input.clone());
+            let session_cursor = app.active_session().map_or(0, |s| s.input_cursor);
+            let before = &session_input[..session_cursor];
+            let after = &session_input[session_cursor..];
             let input_display = format!("{}{}{}", before, cursor_char, after);
             lines.push(Line::from(vec![
                 Span::styled("  ↳ Respuesta ", Style::default().fg(theme.warning)),
@@ -750,22 +765,40 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
 
     // If we were at the bottom before (e.g. after resize), stay at the bottom
     let prev_max = app.scroll_area.as_ref().map(|s| s.max_scroll);
+    let current_scroll = {
+        let s = app.active_session();
+        s.map_or(0, |sess| sess.scroll_offset)
+    };
     if let Some(pm) = prev_max {
-        if app.scroll_offset >= pm {
-            app.scroll_offset = max_scroll;
+        if current_scroll >= pm {
+            if let Some(s) = app.active_session_mut() {
+                s.scroll_offset = max_scroll;
+            }
         }
     }
 
-    if app.scroll_offset == usize::MAX {
-        app.scroll_offset = max_scroll;
+    let current_scroll = {
+        let s = app.active_session();
+        s.map_or(0, |sess| sess.scroll_offset)
+    };
+    if current_scroll == usize::MAX {
+        if let Some(s) = app.active_session_mut() {
+            s.scroll_offset = max_scroll;
+        }
     } else {
-        app.scroll_offset = app.scroll_offset.min(max_scroll);
+        if let Some(s) = app.active_session_mut() {
+            s.scroll_offset = s.scroll_offset.min(max_scroll);
+        }
     }
 
+    let final_scroll = {
+        let s = app.active_session();
+        s.map_or(0, |sess| sess.scroll_offset)
+    };
     f.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .scroll((app.scroll_offset.min(u16::MAX as usize) as u16, 0)),
+            .scroll((final_scroll.min(u16::MAX as usize) as u16, 0)),
         inner,
     );
 
@@ -783,10 +816,11 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         let track_height = area.height.saturating_sub(2) as usize; // sin ▲▼
         if track_height > 0 {
             let thumb_height = ((track_height * visible_height) / total_visual_lines).max(1);
+            let final_scroll = app.active_session().map_or(0, |s| s.scroll_offset);
             let thumb_pos = if max_scroll == 0 {
                 0
             } else {
-                (track_height.saturating_sub(thumb_height)) * app.scroll_offset / max_scroll
+                (track_height.saturating_sub(thumb_height)) * final_scroll / max_scroll
             };
 
             // ▲ top button

@@ -40,9 +40,11 @@ pub fn ui(f: &mut Frame, app: &mut App) {
 
     // -4 = 2 border chars + 2 for the "> " prefix
     let available_input_width = f.size().width.saturating_sub(4) as usize;
-    let text_lines = input_visual_lines(&app.input, available_input_width).min(4).max(1) as u16;
+    let session_input = app.active_session().map_or(String::new(), |s| s.input.clone());
+    let text_lines = input_visual_lines(&session_input, available_input_width).min(4).max(1) as u16;
     let queue_extra: u16 = if app.command_queue.is_empty() { 0 } else { 1 };
-    let input_height = text_lines + 2 + queue_extra; // +2 for top/bottom border
+    let images_extra: u16 = if app.active_session().map_or(true, |s| s.pending_images.is_empty()) { 0 } else { 1 };
+    let input_height = text_lines + 2 + queue_extra + images_extra; // +2 for top/bottom border
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)

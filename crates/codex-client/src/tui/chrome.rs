@@ -12,21 +12,22 @@ use crate::tui::theme::Theme;
 
 pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Theme) {
     let session_name = app
-        .session
-        .as_ref()
-        .map(|s| s.name.as_str())
+        .active_session()
+        .and_then(|s| s.session.as_ref())
+        .and_then(|s| s.title.as_deref())
         .unwrap_or("Sin sesion");
     let time_str = chrono::Local::now().format("%H:%M").to_string();
 
-    let mode_label = match app.mode.as_str() {
+    let mode = app.active_session().map_or("chat".to_string(), |s| s.mode.clone());
+    let mode_label = match mode.as_str() {
         "ask" => "✋ ask",
         "edit" => "✍ edit",
         "auto" => "⚡ auto",
         "plan" => "📋 plan",
         "chat" | "question" => "💬 chat",
-        _ => &app.mode,
+        _ => &mode,
     };
-    let mode_color = match app.mode.as_str() {
+    let mode_color = match mode.as_str() {
         "ask" => theme.warning,
         "edit" => theme.primary,
         "auto" => theme.success,
@@ -103,7 +104,8 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &App, t
     };
     let shortcuts = shortcut_text(app, area.width);
 
-    let mode_label = match app.mode.as_str() {
+    let mode = app.active_session().map_or("chat".to_string(), |s| s.mode.clone());
+    let mode_label = match mode.as_str() {
         "ask" => "✋ Ask",
         "edit" => "✍ Edit",
         "auto" => "⚡ Auto",
@@ -135,7 +137,7 @@ fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::s
         AppStatus::Connecting => ("◌", "Conectando...".to_string(), theme.warning),
         AppStatus::Connected => ("◎", "Conectado".to_string(), theme.primary),
         AppStatus::Generating => {
-            let ctx = if let Some(ref stream) = app.streaming_response {
+            let ctx = if let Some(ref stream) = app.active_session().and_then(|s| s.streaming_response.as_ref()) {
                 if let Some(last_tool) = stream.tool_results.last() {
                     match last_tool.tool_name.as_str() {
                         "read_file" => "Leyendo archivo...",

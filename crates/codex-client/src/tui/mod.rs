@@ -92,38 +92,16 @@ struct CurrentSessionRef {
 
 /// Application state
 pub struct App {
-    // UI state
-    input: String,
-    input_cursor: usize,
-    messages: Vec<ChatMessage>,
-    scroll_offset: usize,
-    show_thinking: bool,
-
-    // Session
-    session: Option<Session>,
-    mode: String,
-
     // Connection state
     status: AppStatus,
 
     // Theme
     theme: Theme,
 
-    // Pending tool approvals
-    pending_approvals: Vec<PendingApproval>,
-    pending_user_question: Option<PendingUserQuestion>,
-
-    // Current streaming response
-    streaming_response: Option<StreamingResponse>,
-
     // Animation state
     frame_count: u64,
     startup_complete: bool,
     startup_frame: usize,
-
-    // Collapsed state for thinking blocks (by message id)
-    collapsed_thinking: HashSet<String>,
-    collapsed_tools: HashSet<String>,
 
     // Clickable regions for mouse interaction
     clickable_regions: Vec<ClickableRegion>,
@@ -145,28 +123,12 @@ pub struct App {
     // Command menu (open with /, selected index)
     command_menu_selected: Option<usize>,
 
-    // Tools aprobados para toda la sesión (opción "2")
-    session_approved: HashSet<String>,
-
     // @ mentions popup
     mention_popup_selected: Option<usize>,
     file_index: Vec<String>,
 
-    // Agent event channel (Some while agent is running, None otherwise)
-    agent_rx: Option<tokio::sync::mpsc::Receiver<AgentMessage>>,
-    agent_host_tx: Option<tokio::sync::mpsc::UnboundedSender<HostMessage>>,
     // WebSocket command sender for server mode (used to forward approvals/rejections)
     server_ws_tx: Option<tokio::sync::mpsc::UnboundedSender<WsMessage>>,
-
-    // Tool IDs that the user explicitly denied (ignore their ToolCompleted)
-    denied_tool_ids: HashSet<String>,
-
-    // Tool metadata kept for the active turn so progress/completion events can
-    // recover even if the placeholder card arrives out of order.
-    active_tool_catalog: BTreeMap<String, ToolStub>,
-
-    // Wall-clock start time per tool_id, used to compute real duration_ms on completion.
-    tool_start_times: HashMap<String, Instant>,
 
     // Exit confirmation: set on first Ctrl+C, exit on second within 2 s
     exit_prompt_until: Option<Instant>,
@@ -208,31 +170,29 @@ pub struct App {
     undo_stack: Vec<(String, usize)>,
     redo_stack: Vec<(String, usize)>,
 
-    // Images waiting to be sent with the next message
-    pending_images: Vec<codex_common::llm::ImageAttachment>,
+    // --- Parallel session management ---
+    pub(crate) sessions: std::collections::HashMap<String, session_state::TuiSessionState>,
+    pub(crate) active_session_id: Option<String>,
+    /// Unified channel: every running agent forwards (session_id, AgentMessage) here.
+    /// The event loop drains this each frame instead of polling a single agent_rx.
+    pub(crate) session_events_tx: tokio::sync::mpsc::UnboundedSender<(String, codex_core::protocol::AgentMessage)>,
+    pub(crate) session_events_rx: tokio::sync::mpsc::UnboundedReceiver<(String, codex_core::protocol::AgentMessage)>,
 }
 
 impl Default for App {
     fn default() -> Self {
+        let (session_events_tx, session_events_rx) = tokio::sync::mpsc::unbounded_channel();
+        // Create the initial default session
+        let initial_id = uuid::Uuid::new_v4().to_string();
+        let mut sessions = std::collections::HashMap::new();
+        sessions.insert(initial_id.clone(), session_state::TuiSessionState::new(initial_id.clone()));
         Self {
-            input: String::new(),
-            input_cursor: 0,
-            messages: vec![],
-            scroll_offset: 0,
-            show_thinking: true,
-            session: None,
-            mode: "chat".into(),
             mode_menu_selected: None,
             status: AppStatus::Starting,
             theme: Theme::default(),
-            pending_approvals: vec![],
-            pending_user_question: None,
-            streaming_response: None,
             frame_count: 0,
             startup_complete: false,
             startup_frame: 0,
-            collapsed_thinking: HashSet::new(),
-            collapsed_tools: HashSet::new(),
             clickable_regions: vec![],
             chat_area: None,
             selectable_chat_area: None,
@@ -241,15 +201,9 @@ impl Default for App {
             modal_scroll: 0,
             permissions: None,
             command_menu_selected: None,
-            session_approved: HashSet::new(),
             mention_popup_selected: None,
             file_index: vec![],
-            agent_rx: None,
-            agent_host_tx: None,
             server_ws_tx: None,
-            denied_tool_ids: HashSet::new(),
-            active_tool_catalog: BTreeMap::new(),
-            tool_start_times: HashMap::new(),
             exit_prompt_until: None,
             command_queue: CommandQueue::new(),
             last_response_tokens_used: 0,
@@ -268,7 +222,10 @@ impl Default for App {
             tool_executor: Arc::new(codex_core::ToolExecutor::new(30)),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            pending_images: Vec::new(),
+            sessions,
+            active_session_id: Some(initial_id),
+            session_events_tx,
+            session_events_rx,
         }
     }
 }
@@ -280,8 +237,19 @@ impl App {
         // Sessions are only loaded explicitly (--resume flag or session picker).
         // Silently auto-loading the last session causes the LLM to start fresh
         // while the token counter shows stale history — confusing and misleading.
-        app.mode = Self::normalize_mode_value(&app.mode);
+        let mode = Self::normalize_mode_value("chat");
+        if let Some(s) = app.active_session_mut() {
+            s.mode = mode;
+        }
         app
+    }
+
+    pub(crate) fn active_session(&self) -> Option<&session_state::TuiSessionState> {
+        self.active_session_id.as_deref().and_then(|id| self.sessions.get(id))
+    }
+
+    pub(crate) fn active_session_mut(&mut self) -> Option<&mut session_state::TuiSessionState> {
+        self.active_session_id.as_deref().and_then(|id| self.sessions.get_mut(id))
     }
 
     fn normalize_mode_value(mode: &str) -> String {
@@ -294,14 +262,17 @@ impl App {
     }
 
     fn is_chat_mode(&self) -> bool {
-        matches!(self.mode.as_str(), "chat" | "question")
+        self.active_session()
+            .map_or(false, |s| matches!(s.mode.as_str(), "chat" | "question"))
     }
 
     fn display_mode_name(&self) -> &str {
         if self.is_chat_mode() {
             "chat"
+        } else if let Some(s) = self.active_session() {
+            s.mode.as_str()
         } else {
-            self.mode.as_str()
+            "chat"
         }
     }
 
@@ -333,15 +304,10 @@ impl App {
     }
 
     fn sync_session_metadata(&mut self) {
-        if let Some(session) = self.session.as_mut() {
-            session.message_count = self
-                .messages
-                .iter()
-                .filter(|message| {
-                    matches!(message.role, MessageRole::User | MessageRole::Assistant)
-                })
-                .count();
-            session.updated_at = chrono::Utc::now();
+        if let Some(s) = self.active_session_mut() {
+            if let Some(session) = s.session.as_mut() {
+                session.last_updated = chrono::Utc::now().to_rfc3339();
+            }
         }
     }
 
@@ -357,22 +323,26 @@ impl App {
             .filter(|value| !value.is_empty())
             .map(str::to_string);
 
-        if let Some(session) = self.session.as_mut() {
-            if let Some(title) = title.clone() {
-                session.name = title;
+        if let Some(s) = self.active_session_mut() {
+            if let Some(session) = s.session.as_mut() {
+                if let Some(title) = title.clone() {
+                    session.title = Some(title);
+                }
+                if preview.is_some() {
+                    session.preview = preview.clone();
+                }
+                session.last_updated = chrono::Utc::now().to_rfc3339();
             }
-            if preview.is_some() {
-                session.preview = preview.clone();
-            }
-            session.updated_at = chrono::Utc::now();
         }
 
-        if let Some(session) = &self.session {
-            if let Ok(mut store) = SessionStore::new_for_project(
-                &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-                &session.id,
-            ) {
-                let _ = store.append_metadata(title.as_deref(), preview.as_deref(), None);
+        if let Some(s) = self.active_session() {
+            if let Some(session) = &s.session {
+                if let Ok(mut store) = SessionStore::new_for_project(
+                    &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+                    &session.id,
+                ) {
+                    let _ = store.append_metadata(title.as_deref(), preview.as_deref(), None);
+                }
             }
         }
     }
@@ -382,17 +352,22 @@ impl App {
             return;
         }
 
-        let Some(session) = self.session.as_ref() else {
+        let s = match self.active_session() {
+            Some(s) => s,
+            None => return,
+        };
+
+        let Some(session) = s.session.as_ref() else {
             return;
         };
 
-        let first_user = self
+        let first_user = s
             .messages
             .iter()
             .find(|message| matches!(message.role, MessageRole::User))
             .map(|message| message.content.trim().to_string())
             .filter(|content| !content.is_empty());
-        let first_assistant = self
+        let first_assistant = s
             .messages
             .iter()
             .find(|message| matches!(message.role, MessageRole::Assistant))
@@ -403,7 +378,7 @@ impl App {
             return;
         };
 
-        if !metadata_needs_refresh(&session.name, session.preview.as_deref(), &first_user) {
+        if !metadata_needs_refresh(&session.title.as_deref().unwrap_or(""), session.preview.as_deref(), &first_user) {
             return;
         }
 
@@ -568,10 +543,19 @@ impl App {
             (title, preview, mode, workspace, created_at, updated_at)
         };
 
-        let session = Session {
+        let session_entry = SessionIndexEntry {
+            id: session_id.clone(),
+            title: Some(title.clone()),
+            preview,
+            project_dir: Some(workspace_dir.to_string_lossy().to_string()),
+            created_at: created_at.to_rfc3339(),
+            last_updated: updated_at.to_rfc3339(),
+        };
+
+        let session_for_summary = Session {
             id: session_id.clone(),
             name: title,
-            preview,
+            preview: session_entry.preview.clone(),
             mode: mode.clone(),
             workspace,
             created_at,
@@ -583,9 +567,11 @@ impl App {
             ephemeral: false,
         };
 
-        self.mode = Self::normalize_mode_value(&mode);
-        self.session = Some(session);
-        self.messages = messages;
+        if let Some(s) = self.active_session_mut() {
+            s.mode = Self::normalize_mode_value(&mode);
+            s.session = Some(session_entry);
+            s.messages = messages;
+        }
 
         // Step 6: away summary — use pre-computed value from metadata if session
         // was idle ≥10 min when last saved; otherwise fall back to computing it.
@@ -602,10 +588,12 @@ impl App {
 
         if let Some(summary) = precomputed.filter(|_| idle_long_enough) {
             // Inject the pre-computed summary directly without recalculating
-            self.messages.retain(|msg| {
-                !matches!(msg.role, MessageRole::System)
-                    || !msg.content.starts_with(AWAY_SUMMARY_PREFIX)
-            });
+            if let Some(s) = self.active_session_mut() {
+                s.messages.retain(|msg| {
+                    !matches!(msg.role, MessageRole::System)
+                        || !msg.content.starts_with(AWAY_SUMMARY_PREFIX)
+                });
+            }
             self.push_system_message(summary.clone());
         } else {
             self.inject_away_summary_if_needed();
@@ -617,7 +605,11 @@ impl App {
     fn save_history(&mut self) {
         self.sync_session_metadata();
 
-        let Some(session) = &self.session else {
+        let s = match self.active_session() {
+            Some(s) => s,
+            None => return,
+        };
+        let Some(session) = &s.session else {
             return;
         };
 
@@ -633,18 +625,42 @@ impl App {
 
         // sessions/{uuid}.json: solo metadatos, sin mensajes
         if let Some(metadata_path) = Self::project_session_history_path(&session.id) {
+            // Build a temporary Session for away_summary computation
+            let updated_at = chrono::DateTime::parse_from_rfc3339(&session.last_updated)
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| chrono::Utc::now());
+            let created_at = chrono::DateTime::parse_from_rfc3339(&session.created_at)
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| updated_at);
+            let msg_count = s
+                .messages
+                .iter()
+                .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
+                .count();
+            let temp_session = Session {
+                id: session.id.clone(),
+                name: session.title.clone().unwrap_or_else(|| "Blazer Session".into()),
+                preview: session.preview.clone(),
+                mode: s.mode.clone(),
+                workspace: session.project_dir.clone().unwrap_or_else(|| ".".into()),
+                created_at,
+                updated_at,
+                message_count: msg_count,
+                ephemeral: false,
+            };
+
             // Pre-compute the away summary so that on next load we can inject it
             // instantly without needing an LLM call or expensive computation.
-            let away_summary = build_away_summary(session, &self.messages, chrono::Utc::now());
+            let away_summary = build_away_summary(&temp_session, &s.messages, chrono::Utc::now());
 
             let metadata = SessionMetadata {
                 session_id: session.id.clone(),
-                title: session.name.clone(),
+                title: session.title.clone().unwrap_or_default(),
                 preview: session.preview.clone(),
                 last_opened: Some(chrono::Utc::now()),
-                message_count: session.message_count,
+                message_count: msg_count,
                 away_summary,
-                workspace: session.workspace.clone(),
+                workspace: session.project_dir.clone().unwrap_or_default(),
             };
             if let Ok(json) = serde_json::to_string_pretty(&metadata) {
                 let _ = std::fs::write(metadata_path, json);
@@ -2012,45 +2028,80 @@ impl App {
     }
 
     fn push_system_message(&mut self, content: impl Into<String>) {
-        self.messages.push(ChatMessage {
-            id: uuid::Uuid::new_v4().to_string(),
-            role: MessageRole::System,
-            content: content.into(),
-            thinking: None,
-            tools: vec![],
-            attachments: vec![],
+        if let Some(s) = self.active_session_mut() {
+            s.messages.push(ChatMessage {
+                id: uuid::Uuid::new_v4().to_string(),
+                role: MessageRole::System,
+                content: content.into(),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
 
-            timestamp: chrono::Local::now().into(),
-        });
+                timestamp: chrono::Local::now().into(),
+            });
+        }
     }
 
     fn push_user_message(&mut self, content: impl Into<String>) {
-        self.messages.push(ChatMessage {
-            id: uuid::Uuid::new_v4().to_string(),
-            role: MessageRole::User,
-            content: content.into(),
-            thinking: None,
-            tools: vec![],
-            attachments: vec![],
-            timestamp: chrono::Local::now().into(),
-        });
+        if let Some(s) = self.active_session_mut() {
+            s.messages.push(ChatMessage {
+                id: uuid::Uuid::new_v4().to_string(),
+                role: MessageRole::User,
+                content: content.into(),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                timestamp: chrono::Local::now().into(),
+            });
+        }
     }
 
     fn inject_away_summary_if_needed(&mut self) {
-        let Some(session) = self.session.as_ref() else {
+        let s = match self.active_session_mut() {
+            Some(s) => s,
+            None => return,
+        };
+
+        let Some(session_entry) = s.session.as_ref() else {
             return;
         };
 
-        self.messages.retain(|message| {
+        s.messages.retain(|message| {
             !matches!(message.role, MessageRole::System)
                 || !message.content.starts_with(AWAY_SUMMARY_PREFIX)
         });
 
-        let Some(summary) = build_away_summary(session, &self.messages, chrono::Utc::now()) else {
+        let updated_at = chrono::DateTime::parse_from_rfc3339(&session_entry.last_updated)
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .unwrap_or_else(|_| chrono::Utc::now());
+        let created_at = chrono::DateTime::parse_from_rfc3339(&session_entry.created_at)
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .unwrap_or_else(|_| updated_at);
+        let temp_session = Session {
+            id: session_entry.id.clone(),
+            name: session_entry.title.clone().unwrap_or_else(|| "Blazer Session".into()),
+            preview: session_entry.preview.clone(),
+            mode: s.mode.clone(),
+            workspace: session_entry.project_dir.clone().unwrap_or_else(|| ".".into()),
+            created_at,
+            updated_at,
+            message_count: s.messages.iter().filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant)).count(),
+            ephemeral: false,
+        };
+
+        let Some(summary) = build_away_summary(&temp_session, &s.messages, chrono::Utc::now()) else {
             return;
         };
 
-        self.push_system_message(summary);
+        s.messages.push(ChatMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            role: MessageRole::System,
+            content: summary,
+            thinking: None,
+            tools: vec![],
+            attachments: vec![],
+            timestamp: chrono::Local::now().into(),
+        });
     }
 }
 
@@ -2058,38 +2109,47 @@ impl App {
 /// E.g. "hace 2h", "hace 3d", "hace 1s", "ahora mismo".
 
 impl App {
-    fn ensure_session(&mut self) -> &Session {
-        if self.session.is_none() {
-            self.session = Some(Session::new(
-                "Blazer Session".into(),
-                self.mode.clone(),
-                ".".to_string(),
-            ));
+    fn ensure_session(&mut self) -> &SessionIndexEntry {
+        if self.active_session().and_then(|s| s.session.as_ref()).is_none() {
+            if let Some(s) = self.active_session_mut() {
+                let now = chrono::Utc::now().to_rfc3339();
+                s.session = Some(SessionIndexEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    title: Some("Blazer Session".into()),
+                    preview: None,
+                    project_dir: Some(".".into()),
+                    created_at: now.clone(),
+                    last_updated: now,
+                });
+            }
         }
-        self.session.as_ref().expect("session must exist")
+        self.active_session()
+            .and_then(|s| s.session.as_ref())
+            .expect("session must exist")
     }
 
     fn reset_runtime_state(&mut self) {
-        self.messages.clear();
-        self.scroll_offset = 0;
-        self.streaming_response = None;
-        self.agent_rx = None;
-        self.agent_host_tx = None;
+        if let Some(s) = self.active_session_mut() {
+            s.messages.clear();
+            s.scroll_offset = 0;
+            s.streaming_response = None;
+            s.agent_host_tx = None;
+            s.pending_approvals.clear();
+            s.pending_user_question = None;
+            s.denied_tool_ids.clear();
+            s.active_tool_catalog.clear();
+            s.tool_start_times.clear();
+            s.collapsed_thinking.clear();
+            s.collapsed_tools.clear();
+            s.session_approved.clear();
+        }
         self.server_ws_tx = None;
-        self.pending_approvals.clear();
-        self.pending_user_question = None;
         self.command_queue.clear();
         self.last_response_tokens_used = 0;
         self.modal = None;
         self.modal_scroll = 0;
         self.command_menu_selected = None;
         self.mention_popup_selected = None;
-        self.denied_tool_ids.clear();
-        self.active_tool_catalog.clear();
-        self.tool_start_times.clear();
-        self.collapsed_thinking.clear();
-        self.collapsed_tools.clear();
-        self.session_approved.clear();
         self.pending_approval_click = None;
         self.deny_input = None;
         self.deny_input_cursor = 0;
@@ -2114,29 +2174,35 @@ impl App {
 
     fn input_selection_range(&self) -> Option<(usize, usize)> {
         let anchor = self.input_selection_anchor?;
-        if anchor == self.input_cursor {
+        let cursor = self.active_session().map(|s| s.input_cursor)?;
+        if anchor == cursor {
             return None;
         }
-        Some((anchor.min(self.input_cursor), anchor.max(self.input_cursor)))
+        Some((anchor.min(cursor), anchor.max(cursor)))
     }
 
     fn input_selection_text(&self) -> Option<String> {
         let (start, end) = self.input_selection_range()?;
-        self.input.get(start..end).map(str::to_string)
+        self.active_session()?.input.get(start..end).map(str::to_string)
     }
 
     fn set_input_cursor(&mut self, new_cursor: usize, extend_selection: bool) {
-        let new_cursor = new_cursor.min(self.input.len());
+        let input_len = self.active_session().map_or(0, |s| s.input.len());
+        let old_cursor = self.active_session().map_or(0, |s| s.input_cursor);
+        let new_cursor = new_cursor.min(input_len);
         if extend_selection {
             if self.input_selection_anchor.is_none() {
-                self.input_selection_anchor = Some(self.input_cursor);
+                self.input_selection_anchor = Some(old_cursor);
             }
-            self.input_cursor = new_cursor;
-            if self.input_selection_anchor == Some(self.input_cursor) {
+        }
+        if let Some(s) = self.active_session_mut() {
+            s.input_cursor = new_cursor;
+        }
+        if extend_selection {
+            if self.input_selection_anchor == Some(new_cursor) {
                 self.clear_input_selection();
             }
         } else {
-            self.input_cursor = new_cursor;
             self.clear_input_selection();
         }
     }
@@ -2145,7 +2211,9 @@ impl App {
     /// Call before any destructive edit (paste, cut, delete-word).
     fn push_undo(&mut self) {
         const MAX_UNDO: usize = 50;
-        self.undo_stack.push((self.input.clone(), self.input_cursor));
+        if let Some(s) = self.active_session() {
+            self.undo_stack.push((s.input.clone(), s.input_cursor));
+        }
         if self.undo_stack.len() > MAX_UNDO {
             self.undo_stack.remove(0);
         }
@@ -2154,9 +2222,13 @@ impl App {
 
     fn undo_input(&mut self) {
         if let Some((text, cursor)) = self.undo_stack.pop() {
-            self.redo_stack.push((self.input.clone(), self.input_cursor));
-            self.input = text;
-            self.input_cursor = cursor.min(self.input.len());
+            let old_input = self.active_session().map(|s| s.input.clone()).unwrap_or_default();
+            let old_cursor = self.active_session().map(|s| s.input_cursor).unwrap_or(0);
+            self.redo_stack.push((old_input, old_cursor));
+            if let Some(s) = self.active_session_mut() {
+                s.input = text;
+                s.input_cursor = cursor.min(s.input.len());
+            }
             self.clear_input_selection();
             self.refresh_command_menu();
         }
@@ -2164,9 +2236,13 @@ impl App {
 
     fn redo_input(&mut self) {
         if let Some((text, cursor)) = self.redo_stack.pop() {
-            self.undo_stack.push((self.input.clone(), self.input_cursor));
-            self.input = text;
-            self.input_cursor = cursor.min(self.input.len());
+            let old_input = self.active_session().map(|s| s.input.clone()).unwrap_or_default();
+            let old_cursor = self.active_session().map(|s| s.input_cursor).unwrap_or(0);
+            self.undo_stack.push((old_input, old_cursor));
+            if let Some(s) = self.active_session_mut() {
+                s.input = text;
+                s.input_cursor = cursor.min(s.input.len());
+            }
             self.clear_input_selection();
             self.refresh_command_menu();
         }
@@ -2177,8 +2253,10 @@ impl App {
         self.delete_input_selection();
         // Normalise: replace literal newlines with spaces in single-line context,
         // but preserve them if the text is multi-line (user pasted a block).
-        self.input.insert_str(self.input_cursor, text);
-        self.input_cursor += text.len();
+        if let Some(s) = self.active_session_mut() {
+            s.input.insert_str(s.input_cursor, text);
+            s.input_cursor += text.len();
+        }
         self.refresh_command_menu();
     }
 
@@ -2190,37 +2268,43 @@ impl App {
         if available == 0 {
             return false;
         }
-        let chars: Vec<char> = self.input.chars().collect();
-        let ranges = wrap_char_ranges(&chars, available);
-        if ranges.len() <= 1 {
-            return false;
+        {
+            let s = match self.active_session_mut() {
+                Some(s) => s,
+                None => return false,
+            };
+            let chars: Vec<char> = s.input.chars().collect();
+            let ranges = wrap_char_ranges(&chars, available);
+            if ranges.len() <= 1 {
+                return false;
+            }
+            let cursor_char_idx = s.input[..s.input_cursor].chars().count();
+            let current_line = ranges
+                .iter()
+                .position(|&(s, e)| cursor_char_idx >= s && cursor_char_idx <= e)
+                .unwrap_or(0);
+            let col = cursor_char_idx.saturating_sub(ranges[current_line].0);
+            let target_line = if delta < 0 {
+                if current_line == 0 {
+                    return false;
+                }
+                current_line - 1
+            } else {
+                if current_line == ranges.len() - 1 {
+                    return false;
+                }
+                current_line + 1
+            };
+            let (ts, te) = ranges[target_line];
+            let target_char_idx = (ts + col).min(te);
+            let byte_offset = s
+                .input
+                .char_indices()
+                .nth(target_char_idx)
+                .map(|(b, _)| b)
+                .unwrap_or(s.input.len());
+            s.input_cursor = byte_offset;
         }
-        let cursor_char_idx = self.input[..self.input_cursor].chars().count();
-        let current_line = ranges
-            .iter()
-            .position(|&(s, e)| cursor_char_idx >= s && cursor_char_idx <= e)
-            .unwrap_or(0);
-        let col = cursor_char_idx.saturating_sub(ranges[current_line].0);
-        let target_line = if delta < 0 {
-            if current_line == 0 {
-                return false;
-            }
-            current_line - 1
-        } else {
-            if current_line == ranges.len() - 1 {
-                return false;
-            }
-            current_line + 1
-        };
-        let (ts, te) = ranges[target_line];
-        let target_char_idx = (ts + col).min(te);
-        let byte_offset = self
-            .input
-            .char_indices()
-            .nth(target_char_idx)
-            .map(|(b, _)| b)
-            .unwrap_or(self.input.len());
-        self.input_cursor = byte_offset;
         self.clear_input_selection();
         true
     }
@@ -2230,15 +2314,19 @@ impl App {
             return false;
         };
 
-        delete_range(&mut self.input, start, end);
-        self.input_cursor = start;
+        if let Some(s) = self.active_session_mut() {
+            delete_range(&mut s.input, start, end);
+            s.input_cursor = start;
+        }
         self.clear_input_selection();
         self.refresh_command_menu();
 
         if self.mention_popup_selected.is_some() {
-            let before = &self.input[..self.input_cursor];
-            if !before.contains('@') || self.filtered_mentions().is_empty() {
-                self.mention_popup_selected = None;
+            if let Some(s) = self.active_session() {
+                let before = &s.input[..s.input_cursor];
+                if !before.contains('@') || self.filtered_mentions().is_empty() {
+                    self.mention_popup_selected = None;
+                }
             }
         }
 
@@ -2429,11 +2517,17 @@ impl App {
 
     fn start_new_session(&mut self, reason: Option<&str>) {
         let name = format!("Blazer Session {}", chrono::Local::now().format("%H:%M"));
-        self.session = Some(Session::new(
-            name.clone(),
-            self.mode.clone(),
-            ".".to_string(),
-        ));
+        let now = chrono::Utc::now().to_rfc3339();
+        if let Some(s) = self.active_session_mut() {
+            s.session = Some(SessionIndexEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                title: Some(name.clone()),
+                preview: None,
+                project_dir: Some(".".into()),
+                created_at: now.clone(),
+                last_updated: now,
+            });
+        }
         self.reset_runtime_state();
         self.add_welcome_message();
         if let Some(reason) = reason {
@@ -2443,7 +2537,8 @@ impl App {
     }
 
     fn refresh_command_menu(&mut self) {
-        if slash_menu_query(&self.input).is_none() {
+        let input_empty = self.active_session().map_or(true, |s| slash_menu_query(&s.input).is_none());
+        if input_empty {
             self.command_menu_selected = None;
             return;
         }
@@ -2488,8 +2583,10 @@ impl App {
         match next {
             QueuedCommand::SlashCommand(cmd) => self.handle_command_async(&cmd).await,
             QueuedCommand::UserMessage(message) => {
-                self.input = message;
-                self.input_cursor = self.input.len();
+                if let Some(s) = self.active_session_mut() {
+                    s.input = message;
+                    s.input_cursor = s.input.len();
+                }
                 self.handle_submit().await;
             }
         }
@@ -2653,7 +2750,9 @@ impl App {
             ("chat", "💬 Chat"),
         ];
         if let Some(&(new_mode, _)) = modes.get(idx) {
-            self.mode = new_mode.to_string();
+            if let Some(s) = self.active_session_mut() {
+                s.mode = new_mode.to_string();
+            }
             self.push_system_message(&format!("Modo cambiado a: {}", self.display_mode_name()));
         }
         self.mode_menu_selected = None;
@@ -3151,8 +3250,8 @@ impl App {
                 }
 
                 let selected = self
-                    .session
-                    .as_ref()
+                    .active_session()
+                    .and_then(|s| s.session.as_ref())
                     .and_then(|session| entries.iter().position(|entry| entry.id == session.id))
                     .unwrap_or(0);
 
@@ -3321,9 +3420,40 @@ impl App {
         }
 
         self.reset_runtime_state();
-        self.mode = session.mode.clone();
-        self.session = Some(session);
-        self.messages = messages;
+        if let Some(s) = self.active_session_mut() {
+            s.mode = session.mode.clone();
+            s.session = Some(SessionIndexEntry {
+                id: session.id.clone(),
+                title: Some(session.name.clone()),
+                preview: session.preview.clone(),
+                project_dir: Some(session.workspace.clone()),
+                created_at: session.created_at.to_rfc3339(),
+                last_updated: session.updated_at.to_rfc3339(),
+            });
+            s.messages = messages;
+        }
+        // Build a temp Session for away_summary/save_history
+        let temp_session = session;
+        if let Some(s) = self.active_session() {
+            let session_entry = s.session.as_ref().unwrap();
+            let updated_at = chrono::DateTime::parse_from_rfc3339(&session_entry.last_updated)
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| chrono::Utc::now());
+            let created_at = chrono::DateTime::parse_from_rfc3339(&session_entry.created_at)
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| updated_at);
+            let _temp = Session {
+                id: session_entry.id.clone(),
+                name: session_entry.title.clone().unwrap_or_else(|| "Blazer Session".into()),
+                preview: session_entry.preview.clone(),
+                mode: s.mode.clone(),
+                workspace: session_entry.project_dir.clone().unwrap_or_else(|| ".".into()),
+                created_at,
+                updated_at,
+                message_count: s.messages.iter().filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant)).count(),
+                ephemeral: false,
+            };
+        }
         self.inject_away_summary_if_needed();
         self.save_history();
 
@@ -3594,8 +3724,10 @@ impl App {
     }
 
     fn prefill_input(&mut self, value: String) {
-        self.input = value;
-        self.input_cursor = self.input.len();
+        if let Some(s) = self.active_session_mut() {
+            s.input = value;
+            s.input_cursor = s.input.len();
+        }
         self.clear_input_selection();
         self.command_menu_selected = None;
         self.mention_popup_selected = None;
@@ -3699,38 +3831,43 @@ impl App {
     }
 
     fn session_entries_for_current_context(&self) -> Vec<SessionEntry> {
-        if let Some(session) = &self.session {
-            if let Ok(store) = SessionStore::new_for_project(
-                &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-                &session.id,
-            ) {
-                if let Ok(entries) = store.load() {
-                    if Self::has_persisted_context_entries(&entries) {
-                        return entries;
+        if let Some(s) = self.active_session() {
+            if let Some(session) = &s.session {
+                if let Ok(store) = SessionStore::new_for_project(
+                    &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+                    &session.id,
+                ) {
+                    if let Ok(entries) = store.load() {
+                        if Self::has_persisted_context_entries(&entries) {
+                            return entries;
+                        }
                     }
                 }
             }
         }
 
-        self.messages
-            .iter()
-            .filter_map(|message| match message.role {
-                MessageRole::User => Some(SessionEntry::User {
-                    content: message.content.clone(),
-                    ts: now_ts(),
-                }),
-                MessageRole::Assistant => Some(SessionEntry::Assistant {
-                    content: message.content.clone(),
-                    thinking: None,
-                    ts: now_ts(),
-                    input_tokens: None,
-                    output_tokens: None,
-                    model: None,
-                    provider: None,
-                }),
-                MessageRole::System => None,
+        self.active_session()
+            .map_or(Vec::new(), |s| {
+                s.messages
+                    .iter()
+                    .filter_map(|message| match message.role {
+                        MessageRole::User => Some(SessionEntry::User {
+                            content: message.content.clone(),
+                            ts: now_ts(),
+                        }),
+                        MessageRole::Assistant => Some(SessionEntry::Assistant {
+                            content: message.content.clone(),
+                            thinking: None,
+                            ts: now_ts(),
+                            input_tokens: None,
+                            output_tokens: None,
+                            model: None,
+                            provider: None,
+                        }),
+                        MessageRole::System => None,
+                    })
+                    .collect()
             })
-            .collect()
     }
 
     fn estimated_context_tokens(&self, next_user_input: Option<&str>) -> usize {
@@ -3747,7 +3884,7 @@ impl App {
         let cwd = std::env::current_dir().ok();
         let profile = Self::current_prompt_profile(connection_mode.as_str());
         let base_prompt = build_system_prompt_with_workspace(&profile, cwd.as_deref());
-        let permission_mode = match self.mode.as_str() {
+        let permission_mode = match self.active_session().map_or("chat".to_string(), |s| s.mode.clone()).as_str() {
             "auto" => PermissionMode::BypassPermissions,
             "plan" => PermissionMode::Plan,
             "edit" => PermissionMode::AcceptEdits,
@@ -3776,10 +3913,8 @@ impl App {
         )
         .auto_compact_threshold_tokens;
         let enough_history = self
-            .messages
-            .iter()
-            .filter(|message| matches!(message.role, MessageRole::User | MessageRole::Assistant))
-            .count()
+            .active_session()
+            .map_or(0, |s| s.messages.iter().filter(|message| matches!(message.role, MessageRole::User | MessageRole::Assistant)).count())
             >= 4;
 
         if enough_history && current_tokens >= threshold {
@@ -4008,7 +4143,7 @@ impl App {
             return Err("No hay historial suficiente para compactar.".into());
         }
 
-        let old_session = self.session.clone();
+        let old_session = self.active_session().and_then(|s| s.session.clone());
         let old_store = old_session.as_ref().and_then(|session| {
             SessionStore::new_for_project(
                 &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
@@ -4018,7 +4153,7 @@ impl App {
         });
         let original_jsonl = old_store
             .as_ref()
-            .map(|store| store.path().display().to_string())
+            .map(|store: &SessionStore| store.path().display().to_string())
             .unwrap_or_else(|| "history.json".to_string());
         let max_context_tokens = self.resolved_max_context_tokens();
         let (prompt, compacted_messages, original_tokens, part) =
@@ -4044,10 +4179,19 @@ impl App {
 
         let previous_session = old_session
             .as_ref()
-            .map(|session| session.name.clone())
+            .and_then(|s| s.title.as_ref())
+            .cloned()
             .unwrap_or_else(|| "sesión anterior".into());
         let new_session_name = format!("Blazer Session {}", chrono::Local::now().format("%H:%M"));
-        let new_session = Session::new(new_session_name, self.mode.clone(), ".".to_string());
+        let now = chrono::Utc::now().to_rfc3339();
+        let new_session = SessionIndexEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: Some(new_session_name),
+            preview: None,
+            project_dir: Some(".".into()),
+            created_at: now.clone(),
+            last_updated: now,
+        };
         let summary_message = if automatic {
             format!(
                 "Auto-compactación activada ({}/{} tokens, umbral {}).\nSesión origen: {}\n\n{}",
@@ -4067,7 +4211,9 @@ impl App {
             )
         };
 
-        self.session = Some(new_session.clone());
+        if let Some(s) = self.active_session_mut() {
+            s.session = Some(new_session.clone());
+        }
         self.reset_runtime_state();
         self.add_welcome_message();
         self.push_system_message("----------- contexto compactado -----------");
@@ -4462,21 +4608,23 @@ impl App {
                 ),
             },
         };
-        self.messages.push(ChatMessage {
-            id: "welcome".into(),
-            role: MessageRole::System,
-            content: format!(
-                "Blazer listo.  {}\n\n\
-                Escribe lo que necesitas en lenguaje natural.\n\
-                Escribe / para ver los comandos disponibles.",
-                llm_info
-            ),
-            thinking: None,
-            tools: vec![],
-            attachments: vec![],
+        if let Some(s) = self.active_session_mut() {
+            s.messages.push(ChatMessage {
+                id: "welcome".into(),
+                role: MessageRole::System,
+                content: format!(
+                    "Blazer listo.  {}\n\n\
+                    Escribe lo que necesitas en lenguaje natural.\n\
+                    Escribe / para ver los comandos disponibles.",
+                    llm_info
+                ),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
 
-            timestamp: chrono::Local::now().into(),
-        });
+                timestamp: chrono::Local::now().into(),
+            });
+        }
         self.status = status;
     }
 
@@ -4580,7 +4728,8 @@ impl App {
 
     /// Indices into COMMANDS that match the current input prefix (after `/`)
     fn filtered_commands(&self) -> Vec<usize> {
-        let Some(prefix) = slash_menu_query(&self.input) else {
+        let input = self.active_session().map_or(String::new(), |s| s.input.clone());
+        let Some(prefix) = slash_menu_query(&input) else {
             return vec![];
         };
         COMMANDS
@@ -4628,7 +4777,9 @@ impl App {
 
     /// Text after the last '@' up to cursor (the mention filter)
     fn get_mention_filter(&self) -> String {
-        let before = &self.input[..self.input_cursor];
+        let input = self.active_session().map_or(String::new(), |s| s.input.clone());
+        let cursor = self.active_session().map_or(0, |s| s.input_cursor);
+        let before = &input[..cursor];
         if let Some(at_pos) = before.rfind('@') {
             before[at_pos + 1..].to_string()
         } else {
@@ -4656,54 +4807,61 @@ impl App {
             let file_path = self.file_index[file_idx].clone();
             if is_image_path(&file_path) {
                 // Remove the @... fragment from the input and attach as image chip
-                let before = &self.input[..self.input_cursor];
-                if let Some(at_pos) = before.rfind('@') {
-                    let after = self.input[self.input_cursor..].to_string();
-                    self.input = format!("{}{}", &self.input[..at_pos], after.trim_start());
-                    self.input_cursor = at_pos;
+                if let Some(s) = self.active_session_mut() {
+                    let before = &s.input[..s.input_cursor];
+                    if let Some(at_pos) = before.rfind('@') {
+                        let after = s.input[s.input_cursor..].to_string();
+                        s.input = format!("{}{}", &s.input[..at_pos], after.trim_start());
+                        s.input_cursor = at_pos;
+                    }
+                    let abs_path = if std::path::Path::new(&file_path).is_absolute() {
+                        file_path.clone()
+                    } else {
+                        std::env::current_dir()
+                            .ok()
+                            .map(|d| d.join(&file_path).to_string_lossy().into_owned())
+                            .unwrap_or(file_path.clone())
+                    };
+                    s.pending_images
+                        .push(codex_common::llm::ImageAttachment::from_path(abs_path));
                 }
-                let abs_path = if std::path::Path::new(&file_path).is_absolute() {
-                    file_path.clone()
-                } else {
-                    std::env::current_dir()
-                        .ok()
-                        .map(|d| d.join(&file_path).to_string_lossy().into_owned())
-                        .unwrap_or(file_path.clone())
-                };
-                self.pending_images
-                    .push(codex_common::llm::ImageAttachment::from_path(abs_path));
             } else {
-                let before = &self.input[..self.input_cursor];
-                if let Some(at_pos) = before.rfind('@') {
-                    let new_input = format!(
-                        "{}{}{}",
-                        &self.input[..at_pos + 1],
-                        file_path,
-                        &self.input[self.input_cursor..]
-                    );
-                    self.input_cursor = at_pos + 1 + file_path.len();
-                    self.input = new_input;
+                if let Some(s) = self.active_session_mut() {
+                    let before = &s.input[..s.input_cursor];
+                    if let Some(at_pos) = before.rfind('@') {
+                        let new_input = format!(
+                            "{}{}{}",
+                            &s.input[..at_pos + 1],
+                            file_path,
+                            &s.input[s.input_cursor..]
+                        );
+                        s.input_cursor = at_pos + 1 + file_path.len();
+                        s.input = new_input;
+                    }
                 }
             }
         }
-        self.mention_popup_selected = None;
     }
 
     fn approve_pending_tool(&mut self) {
-        if self.pending_approvals.is_empty() {
+        let s = match self.active_session_id.as_ref().and_then(|id| self.sessions.get_mut(id)) {
+            Some(s) => s,
+            None => return,
+        };
+        if s.pending_approvals.is_empty() {
             return;
         }
-        let approval = self.pending_approvals.remove(0);
+        let approval = s.pending_approvals.remove(0);
         tracing::debug!(
             tool = %approval.tool_name,
             id = %approval.id,
-            has_agent_tx = self.agent_host_tx.is_some(),
+            has_agent_tx = s.agent_host_tx.is_some(),
             has_ws_tx = self.server_ws_tx.is_some(),
             "approve_pending_tool called"
         );
 
         // Direct mode: send ApproveTool to the local agent — it executes server-side.
-        if let Some(tx) = &self.agent_host_tx {
+        if let Some(tx) = &s.agent_host_tx {
             let _ = tx.send(HostMessage::ApproveTool {
                 tool_id: approval.id.clone(),
             });
@@ -4745,18 +4903,22 @@ impl App {
             }
         }
 
-        if self.pending_approvals.is_empty() {
+        if s.pending_approvals.is_empty() {
             self.status = AppStatus::Generating;
         }
         self.save_history();
     }
 
     async fn deny_pending_tool(&mut self) {
-        if self.pending_approvals.is_empty() {
+        let s = match self.active_session_id.as_ref().and_then(|id| self.sessions.get_mut(id)) {
+            Some(s) => s,
+            None => return,
+        };
+        if s.pending_approvals.is_empty() {
             return;
         }
-        let approval = self.pending_approvals.remove(0);
-        if let Some(tx) = &self.agent_host_tx {
+        let approval = s.pending_approvals.remove(0);
+        if let Some(tx) = &s.agent_host_tx {
             let _ = tx.send(HostMessage::RejectTool {
                 tool_id: approval.id.clone(),
             });
@@ -4768,13 +4930,13 @@ impl App {
                 let _ = ws_tx.send(WsMessage::Text(json.into()));
             }
         }
-        self.denied_tool_ids.insert(approval.id.clone());
-        if let Some(ref mut stream) = self.streaming_response {
+        s.denied_tool_ids.insert(approval.id.clone());
+        if let Some(ref mut stream) = s.streaming_response {
             if let Some(tool) = stream.tool_results.iter_mut().find(|t| t.id == approval.id) {
                 tool.status = ToolStatus::Rejected;
             }
         }
-        if self.pending_approvals.is_empty() {
+        if s.pending_approvals.is_empty() {
             self.status = AppStatus::Generating;
         }
         self.save_history();
@@ -4791,8 +4953,12 @@ impl App {
         tool_name: String,
         args: serde_json::Value,
     ) {
+        let s = match self.active_session_id.as_ref().and_then(|id| self.sessions.get(id)) {
+            Some(s) => s,
+            None => return,
+        };
         // Direct mode — local agent handles execution after approval.
-        if let Some(tx) = &self.agent_host_tx {
+        if let Some(tx) = &s.agent_host_tx {
             let _ = tx.send(HostMessage::ApproveTool {
                 tool_id: tool_id.clone(),
             });
@@ -4828,14 +4994,14 @@ impl App {
     }
 
     fn submit_pending_user_answer(&mut self) {
-        let Some(question) = self.pending_user_question.as_ref() else {
+        let Some(question) = self.active_session().and_then(|s| s.pending_user_question.as_ref()) else {
             return;
         };
 
         let question_text = question.question.trim().to_string();
-        let typed_answer = self.input.trim();
+        let typed_answer = self.active_session().map_or(String::new(), |s| s.input.clone()).trim().to_string();
         let answer = if !typed_answer.is_empty() {
-            typed_answer.to_string()
+            typed_answer
         } else if let Some(index) = question.selected_option {
             question.options.get(index).cloned().unwrap_or_default()
         } else {
@@ -4847,15 +5013,19 @@ impl App {
             return;
         }
 
-        if let Some(tx) = &self.agent_host_tx {
-            let _ = tx.send(HostMessage::UserInputResponse(answer.clone()));
+        if let Some(s) = self.active_session_mut() {
+            if let Some(tx) = &s.agent_host_tx {
+                let _ = tx.send(HostMessage::UserInputResponse(answer.clone()));
+            }
         }
 
         self.push_system_message(format!("Pregunta del agente: {}", question_text));
         self.push_user_message(answer);
-        self.pending_user_question = None;
-        self.input.clear();
-        self.input_cursor = 0;
+        if let Some(s) = self.active_session_mut() {
+            s.pending_user_question = None;
+            s.input.clear();
+            s.input_cursor = 0;
+        }
         self.clear_input_selection();
         self.status = AppStatus::Generating;
         self.save_history();
@@ -4897,8 +5067,10 @@ impl App {
                     {
                         let cmd_name = COMMANDS[*cmd_idx].0;
                         self.execute_or_queue_command(format!("/{}", cmd_name));
-                        self.input.clear();
-                        self.input_cursor = 0;
+                        if let Some(s) = self.active_session_mut() {
+                            s.input.clear();
+                            s.input_cursor = 0;
+                        }
                         self.command_menu_selected = None;
                         return;
                     }
@@ -4937,12 +5109,16 @@ impl App {
 
                 // Top button (▲)
                 if relative_y == 0 {
-                    self.scroll_offset = self.scroll_offset.saturating_sub(3);
+                    if let Some(s) = self.active_session_mut() {
+                        s.scroll_offset = s.scroll_offset.saturating_sub(3);
+                    }
                     return;
                 }
                 // Bottom button (▼)
                 if relative_y == area.height - 1 {
-                    self.scroll_offset = (self.scroll_offset + 3).min(scroll_area.max_scroll);
+                    if let Some(s) = self.active_session_mut() {
+                        s.scroll_offset = (s.scroll_offset + 3).min(scroll_area.max_scroll);
+                    }
                     return;
                 }
                 // Click on track - jump to position
@@ -4950,7 +5126,9 @@ impl App {
                 if track_height > 0 {
                     let click_pos = (relative_y - 1) as usize; // -1 for top button
                     let new_scroll = (click_pos * scroll_area.max_scroll) / track_height;
-                    self.scroll_offset = new_scroll.min(scroll_area.max_scroll);
+                    if let Some(s) = self.active_session_mut() {
+                        s.scroll_offset = new_scroll.min(scroll_area.max_scroll);
+                    }
                 }
                 return;
             }
@@ -4973,17 +5151,21 @@ impl App {
             {
                 match &region.action {
                     ClickAction::ToggleThinking(id) => {
-                        if self.collapsed_thinking.contains(id) {
-                            self.collapsed_thinking.remove(id);
-                        } else {
-                            self.collapsed_thinking.insert(id.clone());
+                        if let Some(s) = self.active_session_mut() {
+                            if s.collapsed_thinking.contains(id) {
+                                s.collapsed_thinking.remove(id);
+                            } else {
+                                s.collapsed_thinking.insert(id.clone());
+                            }
                         }
                     }
                     ClickAction::ToggleTool(id) => {
-                        if self.collapsed_tools.contains(id) {
-                            self.collapsed_tools.remove(id);
-                        } else {
-                            self.collapsed_tools.insert(id.clone());
+                        if let Some(s) = self.active_session_mut() {
+                            if s.collapsed_tools.contains(id) {
+                                s.collapsed_tools.remove(id);
+                            } else {
+                                s.collapsed_tools.insert(id.clone());
+                            }
                         }
                     }
                     ClickAction::OpenToolModal(tool) => {
@@ -4993,13 +5175,17 @@ impl App {
                         self.pending_approval_click = Some(*opt);
                     }
                     ClickAction::SelectUserQuestionOption(idx) => {
-                        if let Some(question) = self.pending_user_question.as_mut() {
-                            question.selected_option = Some(*idx);
+                        if let Some(s) = self.active_session_mut() {
+                            if let Some(question) = s.pending_user_question.as_mut() {
+                                question.selected_option = Some(*idx);
+                            }
                         }
                     }
                     ClickAction::RemoveImage(idx) => {
-                        if *idx < self.pending_images.len() {
-                            self.pending_images.remove(*idx);
+                        if let Some(s) = self.active_session_mut() {
+                            if *idx < s.pending_images.len() {
+                                s.pending_images.remove(*idx);
+                            }
                         }
                     }
                     ClickAction::SelectCommand(_)
@@ -5014,14 +5200,21 @@ impl App {
     }
 
     async fn handle_submit(&mut self) {
-        if self.input.trim().is_empty() {
-            return;
-        }
-
-        let user_input = self.input.trim().to_string();
-        self.input.clear();
-        self.input_cursor = 0;
-        let pending_images = std::mem::take(&mut self.pending_images);
+        // Stage 1: extract input data from session
+        let (user_input, pending_images) = {
+            let s = match self.active_session_mut() {
+                Some(s) => s,
+                None => return,
+            };
+            if s.input.trim().is_empty() {
+                return;
+            }
+            let user_input = s.input.trim().to_string();
+            s.input.clear();
+            s.input_cursor = 0;
+            let pending_images = std::mem::take(&mut s.pending_images);
+            (user_input, pending_images)
+        };
 
         let first_token = user_input.split_whitespace().next().unwrap_or_default();
         if resolve_command_token(first_token).is_some() {
@@ -5041,10 +5234,12 @@ impl App {
             return;
         }
 
-        // Finalize any orphaned streaming response (e.g. thinking with no content)
-        // before starting a new turn, so no thinking blocks are left dangling.
-        if self.streaming_response.is_some() {
-            self.finalize_streaming_message();
+        // Finalize any orphaned streaming response before starting a new turn
+        {
+            let has_stream = self.active_session().map_or(false, |s| s.streaming_response.is_some());
+            if has_stream {
+                self.finalize_streaming_message();
+            }
         }
 
         let connection_mode = Self::resolved_connection_mode();
@@ -5067,18 +5262,22 @@ impl App {
             }
         }
 
-        self.messages
-            .push(ChatMessage::new_user(user_input.clone()));
+        // Push user message
+        if let Some(s) = self.active_session_mut() {
+            s.messages.push(ChatMessage::new_user(user_input.clone()));
+        }
 
         let session_id = self.ensure_session().id.clone();
 
         self.status = AppStatus::Generating;
-        self.streaming_response = Some(StreamingResponse {
-            thinking: String::new(),
-            content: String::new(),
-            tool_results: vec![],
-            partial_tool: None,
-        });
+        if let Some(s) = self.active_session_mut() {
+            s.streaming_response = Some(StreamingResponse {
+                thinking: String::new(),
+                content: String::new(),
+                tool_results: vec![],
+                partial_tool: None,
+            });
+        }
 
         // Create event channel shared by real agent or mock forwarder
         let (tx, rx) = tokio::sync::mpsc::channel::<AgentMessage>(256);
@@ -5103,7 +5302,9 @@ impl App {
                     Ok(cfg) => cfg,
                     Err(err) => {
                         self.status = AppStatus::Error(format!("LLM no configurado: {}", err));
-                        self.streaming_response = None;
+                        if let Some(s) = self.active_session_mut() {
+                            s.streaming_response = None;
+                        }
                         return;
                     }
                 };
@@ -5121,7 +5322,8 @@ impl App {
                     &Self::current_prompt_profile(connection_mode.as_str()),
                     cwd.as_deref(),
                 );
-                let permission_mode = match self.mode.as_str() {
+                let mode_str = self.active_session().map_or("chat".to_string(), |s| s.mode.clone());
+                let permission_mode = match mode_str.as_str() {
                     "auto" => PermissionMode::BypassPermissions,
                     "plan" => PermissionMode::Plan,
                     "edit" => PermissionMode::AcceptEdits,
@@ -5155,7 +5357,8 @@ impl App {
                         session_store_dir,
                         session_id.clone(),
                     )));
-                builder = match self.mode.as_str() {
+                let builder_mode = self.active_session().map_or("chat".to_string(), |s| s.mode.clone());
+                builder = match builder_mode.as_str() {
                     "auto" => builder.use_builtin_agent("build"),
                     "plan" => builder.use_builtin_agent("plan"),
                     "edit" => builder.permission_mode(PermissionMode::AcceptEdits),
@@ -5165,7 +5368,9 @@ impl App {
                 };
                 match builder.build(tx) {
                     Ok(mut agent) => {
-                        self.agent_host_tx = Some(host_tx);
+                        if let Some(s) = self.active_session_mut() {
+                            s.agent_host_tx = Some(host_tx);
+                        }
                         let input = user_input.clone();
                         let images = pending_images.clone();
                         tokio::spawn(async move {
@@ -5174,14 +5379,16 @@ impl App {
                     }
                     Err(e) => {
                         self.status = AppStatus::Error(e.to_string());
-                        self.streaming_response = None;
+                        if let Some(s) = self.active_session_mut() {
+                            s.streaming_response = None;
+                        }
                         return;
                     }
                 }
             }
         }
 
-        self.agent_rx = Some(rx);
+        // agent_rx no longer exists on App; events come through session_events_rx
         self.scroll_to_bottom();
     }
 
@@ -5189,25 +5396,37 @@ impl App {
     fn handle_agent_message(&mut self, msg: AgentMessage) {
         match msg {
             AgentMessage::ThinkingChunk(content) => {
-                if self.should_roll_stream_after_tool_phase() {
+                let should_roll = self.should_roll_stream_after_tool_phase();
+                if should_roll {
                     self.finalize_streaming_message();
                 }
-                if self.streaming_response.is_none() {
-                    self.begin_streaming_segment();
-                }
-                if let Some(ref mut stream) = self.streaming_response {
-                    stream.thinking.push_str(&content);
+                if let Some(s) = self.active_session_mut() {
+                    if s.streaming_response.is_none() {
+                        drop(s);
+                        self.begin_streaming_segment();
+                    }
+                    if let Some(s) = self.active_session_mut() {
+                        if let Some(ref mut stream) = s.streaming_response {
+                            stream.thinking.push_str(&content);
+                        }
+                    }
                 }
             }
             AgentMessage::ResponseChunk(content) => {
-                if self.should_roll_stream_after_tool_phase() {
+                let should_roll = self.should_roll_stream_after_tool_phase();
+                if should_roll {
                     self.finalize_streaming_message();
                 }
-                if self.streaming_response.is_none() {
-                    self.begin_streaming_segment();
-                }
-                if let Some(ref mut stream) = self.streaming_response {
-                    stream.content.push_str(&content);
+                if let Some(s) = self.active_session_mut() {
+                    if s.streaming_response.is_none() {
+                        drop(s);
+                        self.begin_streaming_segment();
+                    }
+                    if let Some(s) = self.active_session_mut() {
+                        if let Some(ref mut stream) = s.streaming_response {
+                            stream.content.push_str(&content);
+                        }
+                    }
                 }
             }
             AgentMessage::ToolRequest {
@@ -5216,19 +5435,27 @@ impl App {
                 args,
                 requires_approval,
             } => {
+                let (mode, session_approved_contains) = {
+                    let s = match self.active_session() {
+                        Some(s) => s,
+                        None => return,
+                    };
+                    (s.mode.clone(), s.session_approved.contains(&tool_name))
+                };
                 tracing::debug!(
                     tool = %tool_name,
                     id = %tool_id,
                     requires_approval,
-                    mode = %self.mode,
+                    mode = %mode,
                     "ToolRequest received"
                 );
                 let tt = ToolType::from_name(&tool_name).unwrap_or(ToolType::Bash);
-                let needs_approval = if self.session_approved.contains(&tool_name) {
+                let is_chat_mode = self.is_chat_mode();
+                let needs_approval = if session_approved_contains {
                     false
-                } else if self.mode == "ask" {
+                } else if mode == "ask" {
                     true
-                } else if self.is_chat_mode() {
+                } else if is_chat_mode {
                     if tt.is_read_only() {
                         false
                     } else if let Some(perms) = &self.permissions {
@@ -5240,117 +5467,130 @@ impl App {
                     requires_approval
                 };
 
-                if self.should_roll_stream_before_tool() {
+                let should_roll = self.should_roll_stream_before_tool();
+                if should_roll {
                     self.finalize_streaming_message();
                     self.begin_streaming_segment();
                 }
 
-                self.active_tool_catalog.insert(
-                    tool_id.clone(),
-                    ToolStub {
-                        tool_name: tool_name.clone(),
-                        args: args.clone(),
-                    },
-                );
-                self.tool_start_times.insert(tool_id.clone(), Instant::now());
+                if let Some(s) = self.active_session_mut() {
+                    s.active_tool_catalog.insert(
+                        tool_id.clone(),
+                        ToolStub {
+                            tool_name: tool_name.clone(),
+                            args: args.clone(),
+                        },
+                    );
+                    s.tool_start_times.insert(tool_id.clone(), Instant::now());
 
-                if let Some(ref mut stream) = self.streaming_response {
-                    let tool = Self::ensure_tool_entry(stream, &tool_id, &tool_name, args.clone());
-                    tool.status = if needs_approval {
-                        ToolStatus::AwaitingApproval
+                    if let Some(ref mut stream) = s.streaming_response {
+                        let tool = Self::ensure_tool_entry(stream, &tool_id, &tool_name, args.clone());
+                        tool.status = if needs_approval {
+                            ToolStatus::AwaitingApproval
+                        } else {
+                            ToolStatus::Running {
+                                percent: 0,
+                                elapsed_ms: 0,
+                            }
+                        };
+                    }
+
+                    tracing::debug!(
+                        tool = %tool_name,
+                        needs_approval,
+                        is_chat_mode,
+                        "ToolRequest needs_approval decision"
+                    );
+                    if needs_approval {
+                        s.pending_approvals.push(PendingApproval {
+                            id: tool_id,
+                            tool_name,
+                            args,
+                        });
                     } else {
-                        ToolStatus::Running {
-                            percent: 0,
-                            elapsed_ms: 0,
-                        }
-                    };
+                        let tool_id2 = tool_id.clone();
+                        let tool_name2 = tool_name.clone();
+                        let args2 = args.clone();
+                        drop(s);
+                        self.auto_execute_or_approve_tool(tool_id2, tool_name2, args2);
+                    }
                 }
-
-                tracing::debug!(
-                    tool = %tool_name,
-                    needs_approval,
-                    is_chat_mode = self.is_chat_mode(),
-                    "ToolRequest needs_approval decision"
-                );
-                if needs_approval {
-                    self.pending_approvals.push(PendingApproval {
-                        id: tool_id,
-                        tool_name,
-                        args,
-                    });
-                    self.status = AppStatus::WaitingApproval;
-                    self.approval_selected = 0;
-                    self.deny_input = None;
-                    self.deny_input_cursor = 0;
-                } else {
-                    self.auto_execute_or_approve_tool(tool_id, tool_name, args);
-                }
+                self.status = AppStatus::WaitingApproval;
+                self.approval_selected = 0;
+                self.deny_input = None;
+                self.deny_input_cursor = 0;
             }
             AgentMessage::ToolProgress {
                 tool_id, percent, ..
             } => {
-                if let Some(ref mut stream) = self.streaming_response {
-                    let fallback = self.active_tool_catalog.get(&tool_id).cloned();
-                    let tool = Self::ensure_tool_entry_from_stub(stream, &tool_id, fallback);
-                    let elapsed = match &tool.status {
-                        ToolStatus::Running { elapsed_ms, .. } => *elapsed_ms,
-                        _ => 0,
-                    };
-                    tool.status = ToolStatus::Running {
-                        percent,
-                        elapsed_ms: elapsed,
-                    };
+                if let Some(s) = self.active_session_mut() {
+                    if let Some(ref mut stream) = s.streaming_response {
+                        let fallback = s.active_tool_catalog.get(&tool_id).cloned();
+                        let tool = Self::ensure_tool_entry_from_stub(stream, &tool_id, fallback);
+                        let elapsed = match &tool.status {
+                            ToolStatus::Running { elapsed_ms, .. } => *elapsed_ms,
+                            _ => 0,
+                        };
+                        tool.status = ToolStatus::Running {
+                            percent,
+                            elapsed_ms: elapsed,
+                        };
+                    }
                 }
             }
             AgentMessage::ToolCompleted { tool_id, result } => {
-                if self.denied_tool_ids.contains(&tool_id) {
-                    self.active_tool_catalog.remove(&tool_id);
-                    self.tool_start_times.remove(&tool_id);
-                    return;
-                }
-                let duration_ms = self
-                    .tool_start_times
-                    .remove(&tool_id)
-                    .map(|t| t.elapsed().as_millis() as u64)
-                    .unwrap_or(0);
-                let status = if result.success {
-                    ToolStatus::Success { duration_ms }
-                } else {
-                    ToolStatus::Error {
-                        message: result.error.clone().unwrap_or_default(),
+                if let Some(s) = self.active_session_mut() {
+                    if s.denied_tool_ids.contains(&tool_id) {
+                        s.active_tool_catalog.remove(&tool_id);
+                        s.tool_start_times.remove(&tool_id);
+                        return;
                     }
-                };
-                if let Some(ref mut stream) = self.streaming_response {
-                    let fallback = self.active_tool_catalog.get(&tool_id).cloned();
-                    let tool = Self::ensure_tool_entry_from_stub(stream, &tool_id, fallback);
-                    tool.status = status;
-                    tool.result = Some(ToolExecutionResult {
-                        success: result.success,
-                        output: result.output,
-                        error: result.error,
-                        metadata: ToolMetadata {
-                            duration_ms,
-                            bytes_read: None,
-                            bytes_written: None,
-                            files_affected: vec![],
-                        },
-                    });
+                    let duration_ms = s
+                        .tool_start_times
+                        .remove(&tool_id)
+                        .map(|t| t.elapsed().as_millis() as u64)
+                        .unwrap_or(0);
+                    let status = if result.success {
+                        ToolStatus::Success { duration_ms }
+                    } else {
+                        ToolStatus::Error {
+                            message: result.error.clone().unwrap_or_default(),
+                        }
+                    };
+                    if let Some(ref mut stream) = s.streaming_response {
+                        let fallback = s.active_tool_catalog.get(&tool_id).cloned();
+                        let tool = Self::ensure_tool_entry_from_stub(stream, &tool_id, fallback);
+                        tool.status = status;
+                        tool.result = Some(ToolExecutionResult {
+                            success: result.success,
+                            output: result.output,
+                            error: result.error,
+                            metadata: ToolMetadata {
+                                duration_ms,
+                                bytes_read: None,
+                                bytes_written: None,
+                                files_affected: vec![],
+                            },
+                        });
+                    }
+                    s.active_tool_catalog.remove(&tool_id);
                 }
-                self.active_tool_catalog.remove(&tool_id);
             }
             AgentMessage::AskUserQuestion {
                 question,
                 options,
                 allow_freeform,
             } => {
-                self.pending_user_question = Some(PendingUserQuestion {
-                    question,
-                    selected_option: if options.is_empty() { None } else { Some(0) },
-                    options,
-                    allow_freeform,
-                });
-                self.input.clear();
-                self.input_cursor = 0;
+                if let Some(s) = self.active_session_mut() {
+                    s.pending_user_question = Some(PendingUserQuestion {
+                        question,
+                        selected_option: if options.is_empty() { None } else { Some(0) },
+                        options,
+                        allow_freeform,
+                    });
+                    s.input.clear();
+                    s.input_cursor = 0;
+                }
                 self.clear_input_selection();
                 self.command_menu_selected = None;
                 self.mention_popup_selected = None;
@@ -5358,16 +5598,18 @@ impl App {
             }
             AgentMessage::ResponseComplete { tokens_used, .. } => {
                 self.last_response_tokens_used = tokens_used;
-                self.agent_rx = None;
-                self.agent_host_tx = None;
-                self.pending_user_question = None;
+                if let Some(s) = self.active_session_mut() {
+                    s.agent_host_tx = None;
+                    s.pending_user_question = None;
+                }
                 self.finalize_streaming_message();
                 self.status = AppStatus::Ready;
             }
             AgentMessage::Error { message } => {
-                self.agent_rx = None;
-                self.agent_host_tx = None;
-                self.pending_user_question = None;
+                if let Some(s) = self.active_session_mut() {
+                    s.agent_host_tx = None;
+                    s.pending_user_question = None;
+                }
                 self.finalize_streaming_message();
                 self.status = AppStatus::Error(message);
             }
@@ -5376,7 +5618,7 @@ impl App {
                 name,
                 preview,
             } => {
-                if self.session.as_ref().map_or(false, |s| s.id == session_id) {
+                if self.active_session().and_then(|s| s.session.as_ref()).map_or(false, |sess| sess.id == session_id) {
                     self.apply_local_session_metadata(Some(name), preview);
                     self.save_history();
                 }
@@ -5387,7 +5629,14 @@ impl App {
 
     /// Move the current streaming_response into messages list.
     fn finalize_streaming_message(&mut self) {
-        if let Some(mut stream) = self.streaming_response.take() {
+        let stream = {
+            let s = match self.active_session_mut() {
+                Some(s) => s,
+                None => return,
+            };
+            s.streaming_response.take()
+        };
+        if let Some(mut stream) = stream {
             if stream.content.trim().is_empty() && !stream.tool_results.is_empty() {
                 stream.content = Self::summarize_tool_activity(&stream.tool_results);
             }
@@ -5405,28 +5654,32 @@ impl App {
             }
 
             let id = uuid::Uuid::new_v4().to_string();
-            self.collapsed_thinking.insert(id.clone());
-            for tool in &stream.tool_results {
-                if !matches!(tool.status, ToolStatus::AwaitingApproval) {
-                    self.collapsed_tools.insert(tool.id.clone());
+            if let Some(s) = self.active_session_mut() {
+                s.collapsed_thinking.insert(id.clone());
+                for tool in &stream.tool_results {
+                    if !matches!(tool.status, ToolStatus::AwaitingApproval) {
+                        s.collapsed_tools.insert(tool.id.clone());
+                    }
                 }
+                s.messages.push(ChatMessage {
+                    id,
+                    role: MessageRole::Assistant,
+                    content: stream.content,
+                    thinking: if stream.thinking.is_empty() {
+                        None
+                    } else {
+                        Some(stream.thinking)
+                    },
+                    tools: stream.tool_results,
+                    attachments: vec![],
+                    timestamp: chrono::Local::now().into(),
+                });
             }
-            self.messages.push(ChatMessage {
-                id,
-                role: MessageRole::Assistant,
-                content: stream.content,
-                thinking: if stream.thinking.is_empty() {
-                    None
-                } else {
-                    Some(stream.thinking)
-                },
-                tools: stream.tool_results,
-                attachments: vec![],
-                timestamp: chrono::Local::now().into(),
-            });
         }
-        self.active_tool_catalog.clear();
-        self.tool_start_times.clear();
+        if let Some(s) = self.active_session_mut() {
+            s.active_tool_catalog.clear();
+            s.tool_start_times.clear();
+        }
         self.scroll_to_bottom();
         // In server mode the agent runs remotely and never writes to the local JSONL.
         // Persist the completed turn (last user + last assistant message) locally so
@@ -5442,7 +5695,11 @@ impl App {
     /// Append the most recent user + assistant exchange to the local JSONL so
     /// server-mode sessions are preserved for later /sessions loading.
     fn persist_server_mode_turn_to_jsonl(&self) {
-        let Some(session) = &self.session else { return; };
+        let s = match self.active_session() {
+            Some(s) => s,
+            None => return,
+        };
+        let Some(session) = &s.session else { return; };
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let mut store = match SessionStore::new_for_project(&cwd, &session.id) {
             Ok(s) => s,
@@ -5450,9 +5707,9 @@ impl App {
         };
         let ts = now_ts();
         // Find the last user message and last assistant message.
-        let last_user = self.messages.iter().rev()
+        let last_user = s.messages.iter().rev()
             .find(|m| matches!(m.role, MessageRole::User));
-        let last_assistant = self.messages.iter().rev()
+        let last_assistant = s.messages.iter().rev()
             .find(|m| matches!(m.role, MessageRole::Assistant));
         if let Some(user_msg) = last_user {
             let _ = store.append(&SessionEntry::User {
@@ -5474,24 +5731,26 @@ impl App {
     }
 
     fn begin_streaming_segment(&mut self) {
-        if self.streaming_response.is_none() {
-            self.streaming_response = Some(StreamingResponse {
-                thinking: String::new(),
-                content: String::new(),
-                tool_results: vec![],
-                partial_tool: None,
-            });
+        if let Some(s) = self.active_session_mut() {
+            if s.streaming_response.is_none() {
+                s.streaming_response = Some(StreamingResponse {
+                    thinking: String::new(),
+                    content: String::new(),
+                    tool_results: vec![],
+                    partial_tool: None,
+                });
+            }
         }
     }
 
     fn should_roll_stream_before_tool(&self) -> bool {
-        self.streaming_response.as_ref().is_some_and(|stream| {
+        self.active_session().and_then(|s| s.streaming_response.as_ref()).is_some_and(|stream| {
             !stream.thinking.trim().is_empty() || !stream.content.trim().is_empty()
         })
     }
 
     fn should_roll_stream_after_tool_phase(&self) -> bool {
-        self.streaming_response.as_ref().is_some_and(|stream| {
+        self.active_session().and_then(|s| s.streaming_response.as_ref()).is_some_and(|stream| {
             !stream.tool_results.is_empty()
                 && stream.thinking.trim().is_empty()
                 && stream.content.trim().is_empty()
@@ -5576,8 +5835,10 @@ impl App {
 
         match command {
             "/clear" | "/c" => {
-                self.messages.clear();
-                self.streaming_response = None;
+                if let Some(s) = self.active_session_mut() {
+                    s.messages.clear();
+                    s.streaming_response = None;
+                }
                 self.last_response_tokens_used = 0;
                 self.push_system_message("Buffer visual limpiado. El agente conserva su contexto.");
             }
@@ -5609,7 +5870,9 @@ impl App {
                         } else {
                             parts[1]
                         };
-                        self.mode = new_mode.to_string();
+                        if let Some(s) = self.active_session_mut() {
+                            s.mode = new_mode.to_string();
+                        }
                         let desc = icons
                             .iter()
                             .find(|(n, _)| *n == new_mode)
@@ -5627,15 +5890,17 @@ impl App {
                     }
                 };
                 if !msg.trim().is_empty() {
-                    self.messages.push(ChatMessage {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        role: MessageRole::System,
-                        content: msg,
-                        thinking: None,
-                        tools: vec![],
-                        attachments: vec![],
-                        timestamp: chrono::Local::now().into(),
-                    });
+                    if let Some(s) = self.active_session_mut() {
+                        s.messages.push(ChatMessage {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            role: MessageRole::System,
+                            content: msg,
+                            thinking: None,
+                            tools: vec![],
+                            attachments: vec![],
+                            timestamp: chrono::Local::now().into(),
+                        });
+                    }
                 }
             }
             "/model" | "/lm" => {
@@ -6080,15 +6345,17 @@ impl App {
                         }
                     }
                 };
-                self.messages.push(ChatMessage {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    role: MessageRole::System,
-                    content: msg,
-                    thinking: None,
-                    tools: vec![],
-                    attachments: vec![],
-                    timestamp: chrono::Local::now().into(),
-                });
+                if let Some(s) = self.active_session_mut() {
+                    s.messages.push(ChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::System,
+                        content: msg,
+                        thinking: None,
+                        tools: vec![],
+                        attachments: vec![],
+                        timestamp: chrono::Local::now().into(),
+                    });
+                }
             }
             "/apiformat" | "/af" => {
                 let msg = match parts.get(1).copied() {
@@ -6189,25 +6456,31 @@ impl App {
                         Err(error) => format!("No se pudo leer server_url: {}", error),
                     },
                 };
-                self.messages.push(ChatMessage {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    role: MessageRole::System,
-                    content: msg,
-                    thinking: None,
-                    tools: vec![],
-                    attachments: vec![],
-                    timestamp: chrono::Local::now().into(),
-                });
+                if let Some(s) = self.active_session_mut() {
+                    s.messages.push(ChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::System,
+                        content: msg,
+                        thinking: None,
+                        tools: vec![],
+                        attachments: vec![],
+                        timestamp: chrono::Local::now().into(),
+                    });
+                }
             }
             "/thinking" | "/t" => {
-                self.show_thinking = !self.show_thinking;
+                if let Some(s) = self.active_session_mut() {
+                    s.show_thinking = !s.show_thinking;
+                }
             }
             "/attach" | "/att" => {
                 let path_arg = parts.get(1).copied();
                 match attach_image(path_arg) {
                     Ok(path) => {
-                        self.pending_images
-                            .push(codex_common::llm::ImageAttachment::from_path(path));
+                        if let Some(s) = self.active_session_mut() {
+                            s.pending_images
+                                .push(codex_common::llm::ImageAttachment::from_path(path));
+                        }
                     }
                     Err(e) => self.push_system_message(e),
                 }
@@ -6219,10 +6492,11 @@ impl App {
                 }
             }
             "/help" | "/h" | "/?" => {
-                self.messages.push(ChatMessage {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    role: MessageRole::System,
-                    content: format!(
+                let mode_name = {
+                    let n = self.display_mode_name();
+                    n
+                };
+                let content = format!(
                         "Comandos:\n\
                         /clear /c      — Limpiar buffer visual (el agente conserva su contexto)\n\
                         /new /n        — Crear una sesión nueva (pide confirmación si hay mensajes)\n\
@@ -6251,13 +6525,9 @@ impl App {
                          Esc            — Cerrar modal / menu / cancelar approval\n\
                          ↑↓             — Navegar menu\n\
                          1/2/3          — Aprobar / Aprobar sesión / Denegar tool",
-                        self.display_mode_name()
-                    ),
-                    thinking: None,
-                    tools: vec![],
-                    attachments: vec![],
-                    timestamp: chrono::Local::now().into(),
-                });
+                         mode_name
+                      );
+                self.push_system_message(content);
             }
             _ => {}
         }
@@ -6265,7 +6535,9 @@ impl App {
     }
 
     fn scroll_to_bottom(&mut self) {
-        self.scroll_offset = usize::MAX;
+        if let Some(s) = self.active_session_mut() {
+            s.scroll_offset = usize::MAX;
+        }
     }
 
     fn line_scroll_step(&self) -> usize {
@@ -6301,7 +6573,9 @@ impl App {
         } else if self.modal.is_some() {
             self.modal_scroll = self.modal_scroll.saturating_sub(lines.max(1));
         } else {
-            self.scroll_offset = self.scroll_offset.saturating_sub(lines.max(1));
+            if let Some(s) = self.active_session_mut() {
+                s.scroll_offset = s.scroll_offset.saturating_sub(lines.max(1));
+            }
         }
     }
 
@@ -6320,7 +6594,9 @@ impl App {
         } else if self.modal.is_some() {
             self.modal_scroll = self.modal_scroll.saturating_add(lines.max(1));
         } else {
-            self.scroll_offset = self.scroll_offset.saturating_add(lines.max(1));
+            if let Some(s) = self.active_session_mut() {
+                s.scroll_offset = s.scroll_offset.saturating_add(lines.max(1));
+            }
         }
     }
 
@@ -6487,13 +6763,16 @@ fn word_delete_left(app: &mut App) {
     if app.delete_input_selection() {
         return;
     }
-    if app.input_cursor > 0 {
-        app.push_undo();
-        let start = previous_word_boundary(&app.input, app.input_cursor);
-        delete_range(&mut app.input, start, app.input_cursor);
-        app.input_cursor = start;
-        app.refresh_command_menu();
+    if let Some(s) = app.active_session_mut() {
+        if s.input_cursor > 0 {
+            let start = previous_word_boundary(&s.input, s.input_cursor);
+            let new_cursor = start;
+            delete_range(&mut s.input, start, s.input_cursor);
+            s.input_cursor = new_cursor;
+        }
     }
+    app.push_undo();
+    app.refresh_command_menu();
 }
 
 /// Try to read an image from the clipboard and save it to a temp file.
@@ -6682,7 +6961,7 @@ pub async fn run_app<B: Backend>(
                 || (elapsed > Duration::from_millis(1500) && anim_done)
             {
                 app.startup_complete = true;
-                if app.messages.is_empty() {
+                if app.active_session().map_or(true, |s| s.messages.is_empty()) {
                     app.add_welcome_message();
                 } else {
                     app.status = match App::resolved_connection_mode().as_str() {
@@ -6711,14 +6990,12 @@ pub async fn run_app<B: Backend>(
             }
         }
 
-        // Drain non-blocking agent events (keeps TUI responsive during streaming)
+        // Drain session events (keeps TUI responsive during streaming)
         {
             let msgs: Vec<AgentMessage> = {
                 let mut collected = Vec::new();
-                if let Some(ref mut rx) = app.agent_rx {
-                    while let Ok(msg) = rx.try_recv() {
-                        collected.push(msg);
-                    }
+                while let Ok((_session_id, msg)) = app.session_events_rx.try_recv() {
+                    collected.push(msg);
                 }
                 collected
             };
@@ -6735,8 +7012,14 @@ pub async fn run_app<B: Backend>(
                     app.approve_pending_tool();
                 }
                 1 => {
-                    if let Some(a) = app.pending_approvals.first() {
-                        app.session_approved.insert(a.tool_name.clone());
+                    if let Some(s) = app.active_session() {
+                        if let Some(a) = s.pending_approvals.first() {
+                            let tool_name = a.tool_name.clone();
+                            drop(s);
+                            if let Some(sess) = app.active_session_mut() {
+                                sess.session_approved.insert(tool_name);
+                            }
+                        }
                     }
                     app.approve_pending_tool();
                 }
@@ -6751,7 +7034,7 @@ pub async fn run_app<B: Backend>(
 
         // During streaming throttle redraws to ~100ms so fast token streams
         // don't cause unnecessary flicker; always draw when idle.
-        let should_draw = app.streaming_response.is_none()
+        let should_draw = app.active_session().and_then(|s| s.streaming_response.as_ref()).is_none()
             || last_draw_time.elapsed() >= Duration::from_millis(100);
         if should_draw {
             terminal.draw(|f| render::ui(f, &mut app))?;
@@ -6789,7 +7072,7 @@ pub async fn run_app<B: Backend>(
                             }
                             if app.exit_prompt_until.map_or(false, |t| Instant::now() < t) {
                                 let last_session_id =
-                                    app.session.as_ref().map(|s| s.id.clone());
+                                    app.active_session().and_then(|s| s.session.as_ref()).map(|s| s.id.clone());
                                 return Ok(last_session_id); // second Ctrl+C within window → exit
                             }
                             // First Ctrl+C → open 2-second confirmation window
@@ -6824,9 +7107,11 @@ pub async fn run_app<B: Backend>(
                             // Ctrl+Shift+V: explicit image paste for terminals that
                             // don't trigger a bracketed-paste event on Ctrl+V
                             if let Ok(path) = attach_image(None) {
-                                app.pending_images.push(
-                                    codex_common::llm::ImageAttachment::from_path(path),
-                                );
+                                if let Some(s) = app.active_session_mut() {
+                                    s.pending_images.push(
+                                        codex_common::llm::ImageAttachment::from_path(path),
+                                    );
+                                }
                             }
                         }
                         (KeyCode::Char('z'), modifiers)
@@ -6853,9 +7138,13 @@ pub async fn run_app<B: Backend>(
                                 && app.modal.is_none()
                                 && app.deny_input.is_none() =>
                         {
-                            if !app.input.is_empty() {
-                                app.input_selection_anchor = Some(0);
-                                app.input_cursor = app.input.len();
+                            if let Some(s) = app.active_session() {
+                                if !s.input.is_empty() {
+                                    app.input_selection_anchor = Some(0);
+                                    if let Some(sess) = app.active_session_mut() {
+                                        sess.input_cursor = sess.input.len();
+                                    }
+                                }
                             }
                         }
                         (KeyCode::Char('t'), modifiers)
@@ -6878,20 +7167,21 @@ pub async fn run_app<B: Backend>(
                             }
                         }
                         (KeyCode::Esc, _) => {
-                            if app.agent_rx.is_some()
+                            let is_running = app.active_session().map_or(false, |s| s.agent_host_tx.is_some() || s.is_agent_running)
                                 || app.status == AppStatus::Generating
                                 || app.status == AppStatus::WaitingApproval
-                                || app.status == AppStatus::WaitingUserInput
-                            {
-                                if let Some(tx) = &app.agent_host_tx {
-                                    let _ = tx.send(HostMessage::Cancel);
+                                || app.status == AppStatus::WaitingUserInput;
+                            if is_running {
+                                if let Some(s) = app.active_session_mut() {
+                                    if let Some(tx) = &s.agent_host_tx {
+                                        let _ = tx.send(HostMessage::Cancel);
+                                    }
+                                    s.agent_host_tx = None;
+                                    s.pending_approvals.clear();
+                                    s.pending_user_question = None;
+                                    s.streaming_response = None;
                                 }
-                                app.agent_rx = None;
-                                app.agent_host_tx = None;
-                                app.pending_approvals.clear();
-                                app.pending_user_question = None;
                                 app.status = AppStatus::Ready;
-                                app.streaming_response = None;
                                 app.deny_input = None;
                                 app.push_system_message("Generación cancelada por el usuario.");
                             } else if let Some(AppModal::ProviderPicker(modal)) = app.modal.as_mut()
@@ -6905,15 +7195,21 @@ pub async fn run_app<B: Backend>(
                                 app.mention_popup_selected = None;
                             } else if app.command_menu_selected.is_some() {
                                 app.command_menu_selected = None;
-                                app.input.clear();
-                                app.input_cursor = 0;
+                                if let Some(s) = app.active_session_mut() {
+                                    s.input.clear();
+                                    s.input_cursor = 0;
+                                }
                             } else if app.mode_menu_selected.is_some() {
                                 app.mode_menu_selected = None;
-                            } else if !app.pending_images.is_empty() {
-                                app.pending_images.pop(); // LIFO
+                            } else if app.active_session().map_or(false, |s| !s.pending_images.is_empty()) {
+                                if let Some(s) = app.active_session_mut() {
+                                    s.pending_images.pop(); // LIFO
+                                }
                             } else {
-                                app.input.clear();
-                                app.input_cursor = 0;
+                                if let Some(s) = app.active_session_mut() {
+                                    s.input.clear();
+                                    s.input_cursor = 0;
+                                }
                             }
                         }
                         (KeyCode::Enter, KeyModifiers::NONE) => {
@@ -6942,14 +7238,16 @@ pub async fn run_app<B: Backend>(
                                         let cmd_name = COMMANDS[cmd_idx].0;
                                         app.execute_or_queue_command(format!("/{}", cmd_name));
                                     }
-                                    app.input.clear();
-                                    app.input_cursor = 0;
+                                    if let Some(s) = app.active_session_mut() {
+                                        s.input.clear();
+                                        s.input_cursor = 0;
+                                    }
                                     app.command_menu_selected = None;
                                 } else if let Some(selected) = app.mode_menu_selected {
                                     app.apply_mode_selection(selected);
-                                } else if app.pending_user_question.is_some() {
+                                } else if app.active_session().map_or(false, |s| s.pending_user_question.is_some()) {
                                     app.submit_pending_user_answer();
-                                } else if !app.pending_approvals.is_empty() {
+                                } else if app.active_session().map_or(true, |s| s.pending_approvals.is_empty()) {
                                     if app.deny_input.is_some() {
                                         // Submit deny with optional reason
                                         let reason = app.deny_input.take().unwrap_or_default();
@@ -6966,13 +7264,14 @@ pub async fn run_app<B: Backend>(
                                         }
 
                                         // Abort current generation immediately so the queued rejection takes effect!
-                                        if let Some(tx) = &app.agent_host_tx {
-                                            let _ = tx.send(HostMessage::Cancel);
+                                        if let Some(s) = app.active_session_mut() {
+                                            if let Some(tx) = &s.agent_host_tx {
+                                                let _ = tx.send(HostMessage::Cancel);
+                                            }
+                                            s.agent_host_tx = None;
+                                            s.streaming_response = None;
+                                            s.pending_approvals.clear();
                                         }
-                                        app.agent_rx = None;
-                                        app.agent_host_tx = None;
-                                        app.streaming_response = None;
-                                        app.pending_approvals.clear();
                                         app.status = AppStatus::Ready;
                                         app.push_system_message("Generación detenida por rechazo de herramienta. Redirigiendo orden...");
                                     } else {
@@ -6981,9 +7280,11 @@ pub async fn run_app<B: Backend>(
                                                 app.approve_pending_tool();
                                             }
                                             1 => {
-                                                if let Some(a) = app.pending_approvals.first() {
-                                                    app.session_approved
-                                                        .insert(a.tool_name.clone());
+                                                let tool_name = app.active_session().and_then(|s| s.pending_approvals.first().map(|a| a.tool_name.clone()));
+                                                if let Some(tn) = tool_name {
+                                                    if let Some(sess) = app.active_session_mut() {
+                                                        sess.session_approved.insert(tn);
+                                                    }
                                                 }
                                                 app.approve_pending_tool();
                                             }
@@ -7023,7 +7324,7 @@ pub async fn run_app<B: Backend>(
                                     }
                                     continue;
                                 }
-                                if let Some(question) = app.pending_user_question.as_mut() {
+                                if let Some(question) = app.active_session_mut().and_then(|s| s.pending_user_question.as_mut()) {
                                     if !question.allow_freeform {
                                         if let Some(index) = c.to_digit(10).map(|n| n as usize) {
                                             if index >= 1 && index <= question.options.len() {
@@ -7033,14 +7334,18 @@ pub async fn run_app<B: Backend>(
                                         continue;
                                     }
                                 }
-                                if app.pending_user_question.is_some() {
+                                if app.active_session().map_or(false, |s| s.pending_user_question.is_some()) {
                                     app.delete_input_selection();
-                                    app.input.insert(app.input_cursor, c);
-                                    app.input_cursor += c.len_utf8();
+                                    if let Some(s) = app.active_session_mut() {
+                                        s.input.insert(s.input_cursor, c);
+                                        s.input_cursor += c.len_utf8();
+                                    }
                                     continue;
                                 }
                                 // Approval keys: 1/2/3 when pending and input empty
-                                if !app.pending_approvals.is_empty() && app.input.is_empty() {
+                                if app.active_session().map_or(true, |s| s.pending_approvals.is_empty())
+                                    || app.active_session().map_or(false, |s| !s.input.is_empty()) {
+                                } else {
                                     match c {
                                         '1' => {
                                             app.approval_selected = 0;
@@ -7049,8 +7354,11 @@ pub async fn run_app<B: Backend>(
                                         }
                                         '2' => {
                                             app.approval_selected = 1;
-                                            if let Some(a) = app.pending_approvals.first() {
-                                                app.session_approved.insert(a.tool_name.clone());
+                                            let tool_name = app.active_session().and_then(|s| s.pending_approvals.first().map(|a| a.tool_name.clone()));
+                                            if let Some(tn) = tool_name {
+                                                if let Some(sess) = app.active_session_mut() {
+                                                    sess.session_approved.insert(tn);
+                                                }
                                             }
                                             app.approve_pending_tool();
                                             continue;
@@ -7065,8 +7373,10 @@ pub async fn run_app<B: Backend>(
                                     }
                                 }
                                 app.delete_input_selection();
-                                app.input.insert(app.input_cursor, c);
-                                app.input_cursor += c.len_utf8();
+                                if let Some(s) = app.active_session_mut() {
+                                    s.input.insert(s.input_cursor, c);
+                                    s.input_cursor += c.len_utf8();
+                                }
                                 app.refresh_command_menu();
                                 // Open / update @ mention popup
                                 if c == '@' && app.command_menu_selected.is_none() {
@@ -7075,8 +7385,8 @@ pub async fn run_app<B: Backend>(
                                     app.mention_popup_selected =
                                         if mentions.is_empty() { None } else { Some(0) };
                                 } else if app.mention_popup_selected.is_some() {
-                                    let before = &app.input[..app.input_cursor];
-                                    if !before.contains('@') {
+                                    let input = app.active_session().map_or(String::new(), |s| s.input.clone());
+                                    if !input.contains('@') {
                                         app.mention_popup_selected = None;
                                     } else {
                                         let mentions = app.filtered_mentions();
@@ -7133,15 +7443,20 @@ pub async fn run_app<B: Backend>(
                             if app.modal.is_none() && app.delete_input_selection() {
                                 continue;
                             }
-                            if app.modal.is_none() && app.input_cursor > 0 {
-                                let new_cur = prev_char_boundary(&app.input, app.input_cursor);
-                                app.input.remove(new_cur);
-                                app.input_cursor = new_cur;
+                            let modal_none = app.modal.is_none();
+                            if let Some(s) = app.active_session_mut() {
+                                if modal_none && s.input_cursor > 0 {
+                                    let new_cur = prev_char_boundary(&s.input, s.input_cursor);
+                                    s.input.remove(new_cur);
+                                    s.input_cursor = new_cur;
+                                }
+                            }
+                            if modal_none {
                                 app.refresh_command_menu();
                                 // Update mention popup on backspace
                                 if app.mention_popup_selected.is_some() {
-                                    let before = &app.input[..app.input_cursor];
-                                    if !before.contains('@') || app.filtered_mentions().is_empty() {
+                                    let input = app.active_session().map_or(String::new(), |s| s.input.clone());
+                                    if !input.contains('@') || app.filtered_mentions().is_empty() {
                                         app.mention_popup_selected = None;
                                     }
                                 }
@@ -7160,12 +7475,14 @@ pub async fn run_app<B: Backend>(
                             if app.delete_input_selection() {
                                 continue;
                             }
-                            if app.input_cursor < app.input.len() {
-                                app.push_undo();
-                                let end = next_word_boundary(&app.input, app.input_cursor);
-                                delete_range(&mut app.input, app.input_cursor, end);
-                                app.refresh_command_menu();
+                            if let Some(s) = app.active_session_mut() {
+                                if s.input_cursor < s.input.len() {
+                                    let end = next_word_boundary(&s.input, s.input_cursor);
+                                    delete_range(&mut s.input, s.input_cursor, end);
+                                }
                             }
+                            app.push_undo();
+                            app.refresh_command_menu();
                         }
                         (KeyCode::Delete, _) if app.modal.is_none() => {
                             if app.deny_input.is_some() {
@@ -7177,9 +7494,14 @@ pub async fn run_app<B: Backend>(
                                 }
                                 continue;
                             }
-                            if app.modal.is_none() && app.input_cursor < app.input.len() {
-                                let end = next_char_boundary(&app.input, app.input_cursor);
-                                app.input.drain(app.input_cursor..end);
+                            let modal_none = app.modal.is_none();
+                            if let Some(s) = app.active_session_mut() {
+                                if modal_none && s.input_cursor < s.input.len() {
+                                    let end = next_char_boundary(&s.input, s.input_cursor);
+                                    s.input.drain(s.input_cursor..end);
+                                }
+                            }
+                            if modal_none {
                                 app.refresh_command_menu();
                             }
                         }
@@ -7189,20 +7511,24 @@ pub async fn run_app<B: Backend>(
                             if app.delete_input_selection() {
                                 continue;
                             }
-                            if app.input_cursor > 0 {
-                                app.push_undo();
-                                let start = previous_word_boundary(&app.input, app.input_cursor);
-                                delete_range(&mut app.input, start, app.input_cursor);
-                                app.input_cursor = start;
-                                app.refresh_command_menu();
+                            if let Some(s) = app.active_session_mut() {
+                                if s.input_cursor > 0 {
+                                    let start = previous_word_boundary(&s.input, s.input_cursor);
+                                    delete_range(&mut s.input, start, s.input_cursor);
+                                    s.input_cursor = start;
+                                }
                             }
+                            app.push_undo();
+                            app.refresh_command_menu();
                         }
                         (KeyCode::Left, modifiers)
                             if app.modal.is_none()
                                 && app.deny_input.is_none()
                                 && modifiers.contains(KeyModifiers::CONTROL) =>
                         {
-                            let new_cursor = previous_word_boundary(&app.input, app.input_cursor);
+                            let input = app.active_session().map_or(String::new(), |s| s.input.clone());
+                            let cursor = app.active_session().map_or(0, |s| s.input_cursor);
+                            let new_cursor = previous_word_boundary(&input, cursor);
                             app.set_input_cursor(
                                 new_cursor,
                                 modifiers.contains(KeyModifiers::SHIFT),
@@ -7213,12 +7539,16 @@ pub async fn run_app<B: Backend>(
                                 && app.deny_input.is_none()
                                 && modifiers.contains(KeyModifiers::SHIFT) =>
                         {
-                            let new_cursor = prev_char_boundary(&app.input, app.input_cursor);
+                            let input = app.active_session().map_or(String::new(), |s| s.input.clone());
+                            let cursor = app.active_session().map_or(0, |s| s.input_cursor);
+                            let new_cursor = prev_char_boundary(&input, cursor);
                             app.set_input_cursor(new_cursor, true);
                         }
                         (KeyCode::Left, KeyModifiers::NONE) => {
                             if app.modal.is_none() {
-                                let new_cursor = prev_char_boundary(&app.input, app.input_cursor);
+                                let input = app.active_session().map_or(String::new(), |s| s.input.clone());
+                                let cursor = app.active_session().map_or(0, |s| s.input_cursor);
+                                let new_cursor = prev_char_boundary(&input, cursor);
                                 app.set_input_cursor(new_cursor, false);
                             }
                         }
@@ -7264,8 +7594,10 @@ pub async fn run_app<B: Backend>(
                                 let filtered = app.filtered_commands();
                                 if let Some(&cmd_idx) = filtered.get(sel) {
                                     let cmd_name = COMMANDS[cmd_idx].0;
-                                    app.input = format!("/{} ", cmd_name);
-                                    app.input_cursor = app.input.len();
+                                    if let Some(s) = app.active_session_mut() {
+                                        s.input = format!("/{} ", cmd_name);
+                                        s.input_cursor = s.input.len();
+                                    }
                                     app.command_menu_selected = None;
                                 }
                             }
@@ -7275,7 +7607,9 @@ pub async fn run_app<B: Backend>(
                                 && app.deny_input.is_none()
                                 && modifiers.contains(KeyModifiers::CONTROL) =>
                         {
-                            let new_cursor = next_word_boundary(&app.input, app.input_cursor);
+                            let input = app.active_session().map_or(String::new(), |s| s.input.clone());
+                            let cursor = app.active_session().map_or(0, |s| s.input_cursor);
+                            let new_cursor = next_word_boundary(&input, cursor);
                             app.set_input_cursor(
                                 new_cursor,
                                 modifiers.contains(KeyModifiers::SHIFT),
@@ -7286,26 +7620,31 @@ pub async fn run_app<B: Backend>(
                                 && app.deny_input.is_none()
                                 && modifiers.contains(KeyModifiers::SHIFT) =>
                         {
-                            let new_cursor = next_char_boundary(&app.input, app.input_cursor);
+                            let input = app.active_session().map_or(String::new(), |s| s.input.clone());
+                            let cursor = app.active_session().map_or(0, |s| s.input_cursor);
+                            let new_cursor = next_char_boundary(&input, cursor);
                             app.set_input_cursor(new_cursor, true);
                         }
                         (KeyCode::Right, KeyModifiers::NONE) => {
                             if app.modal.is_none() {
+                                let input = app.active_session().map_or(String::new(), |s| s.input.clone());
+                                let cursor = app.active_session().map_or(0, |s| s.input_cursor);
                                 // If command menu open and cursor is already at end → autocomplete (like Tab)
                                 if app.command_menu_selected.is_some()
-                                    && app.input_cursor == app.input.len()
+                                    && cursor == input.len()
                                 {
                                     let filtered = app.filtered_commands();
                                     let sel = app.command_menu_selected.unwrap_or(0);
                                     if let Some(&cmd_idx) = filtered.get(sel) {
                                         let cmd_name = COMMANDS[cmd_idx].0;
-                                        app.input = format!("/{} ", cmd_name);
-                                        app.input_cursor = app.input.len();
+                                        if let Some(s) = app.active_session_mut() {
+                                            s.input = format!("/{} ", cmd_name);
+                                            s.input_cursor = s.input.len();
+                                        }
                                         app.command_menu_selected = None;
                                     }
                                 } else {
-                                    let new_cursor =
-                                        next_char_boundary(&app.input, app.input_cursor);
+                                    let new_cursor = next_char_boundary(&input, cursor);
                                     app.set_input_cursor(new_cursor, false);
                                 }
                             }
@@ -7318,8 +7657,9 @@ pub async fn run_app<B: Backend>(
                         (KeyCode::End, modifiers)
                             if app.modal.is_none() && app.deny_input.is_none() =>
                         {
+                            let input_len = app.active_session().map_or(0, |s| s.input.len());
                             app.set_input_cursor(
-                                app.input.len(),
+                                input_len,
                                 modifiers.contains(KeyModifiers::SHIFT),
                             );
                         }
@@ -7357,7 +7697,7 @@ pub async fn run_app<B: Backend>(
                                 let mode_count = 5;
                                 app.mode_menu_selected =
                                     Some(if cur == 0 { mode_count - 1 } else { cur - 1 });
-                            } else if let Some(question) = app.pending_user_question.as_mut() {
+                            } else if let Some(question) = app.active_session_mut().and_then(|s| s.pending_user_question.as_mut()) {
                                 if !question.options.is_empty() {
                                     let cur = question.selected_option.unwrap_or(0);
                                     question.selected_option = Some(if cur == 0 {
@@ -7366,7 +7706,7 @@ pub async fn run_app<B: Backend>(
                                         cur - 1
                                     });
                                 }
-                            } else if !app.pending_approvals.is_empty() && app.deny_input.is_none()
+                            } else if app.active_session().map_or(true, |s| s.pending_approvals.is_empty()) && app.deny_input.is_none()
                             {
                                 // Navigate approval options
                                 app.approval_selected = if app.approval_selected == 0 {
@@ -7410,13 +7750,13 @@ pub async fn run_app<B: Backend>(
                                 let cur = app.mode_menu_selected.unwrap_or(0);
                                 let mode_count = 5;
                                 app.mode_menu_selected = Some((cur + 1) % mode_count);
-                            } else if let Some(question) = app.pending_user_question.as_mut() {
+                            } else if let Some(question) = app.active_session_mut().and_then(|s| s.pending_user_question.as_mut()) {
                                 if !question.options.is_empty() {
                                     let cur = question.selected_option.unwrap_or(0);
                                     question.selected_option =
                                         Some((cur + 1) % question.options.len());
                                 }
-                            } else if !app.pending_approvals.is_empty() && app.deny_input.is_none()
+                            } else if app.active_session().map_or(true, |s| s.pending_approvals.is_empty()) && app.deny_input.is_none()
                             {
                                 // Navigate approval options
                                 app.approval_selected = (app.approval_selected + 1) % 3;
@@ -7439,9 +7779,11 @@ pub async fn run_app<B: Backend>(
                         // Check clipboard for image first — if found, attach it and
                         // discard the text (which would be binary garbage from the terminal)
                         if let Ok(path) = attach_image(None) {
-                            app.pending_images.push(
-                                codex_common::llm::ImageAttachment::from_path(path),
-                            );
+                            if let Some(s) = app.active_session_mut() {
+                                s.pending_images.push(
+                                    codex_common::llm::ImageAttachment::from_path(path),
+                                );
+                            }
                         } else {
                             app.push_undo();
                             app.insert_text_at_cursor(&text);
