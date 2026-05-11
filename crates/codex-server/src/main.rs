@@ -2146,6 +2146,13 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
 
+    // Per-connection state for server relay architecture
+    let mut client_executes_tools = false;
+    let (forward_tool_tx, mut forward_tool_rx): (
+        tokio::sync::mpsc::UnboundedSender<String>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) = tokio::sync::mpsc::unbounded_channel();
+
     // Spawn a dedicated task to forward channel messages to the actual WebSocket sender
     tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
@@ -2161,11 +2168,19 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
         }
     });
 
+    // Spawn task to forward ToolRequest JSON to WS when client_executes_tools
+    let tx_clone = tx.clone();
+    tokio::spawn(async move {
+        while let Some(json) = forward_tool_rx.recv().await {
+            let _ = tx_clone.send(WsMessage::Text(json.into()));
+        }
+    });
+
     while let Some(msg) = receiver.next().await {
         match msg {
             Ok(WsMessage::Text(text)) => {
                 if let Ok(client_msg) = serde_json::from_str::<ClientMessage>(&text) {
-                    if let Err(e) = handle_client_message(&state, client_msg, &tx).await {
+                    if let Err(e) = handle_client_message(&state, client_msg, &tx, &mut client_executes_tools, &forward_tool_tx).await {
                         warn!("Error handling message: {}", e);
                     }
                 }
@@ -2237,8 +2252,14 @@ async fn handle_client_message(
     state: &Arc<AppState>,
     msg: ClientMessage,
     tx: &tokio::sync::mpsc::UnboundedSender<WsMessage>,
+    client_executes_tools: &mut bool,
+    forward_tool_tx: &tokio::sync::mpsc::UnboundedSender<String>,
 ) -> Result<()> {
     match msg {
+        ClientMessage::Hello { capabilities } => {
+            *client_executes_tools = capabilities.executes_tools;
+        }
+
         ClientMessage::Ping => {
             let _ = tx.send(WsMessage::Text(serde_json::to_string(
                 &ServerMessage::Pong,
@@ -2770,8 +2791,8 @@ async fn handle_client_message(
                 cancel: agent_cancel.clone(),
                 session_id: session_id.clone(),
                 host_tx: Some(host_tx),
-                client_executes_tools: false,  // updated after Hello is processed
-                forward_tool_tx: None,
+                client_executes_tools: *client_executes_tools,
+                forward_tool_tx: if *client_executes_tools { Some(forward_tool_tx.clone()) } else { None },
             }).await;
             let agent = builder.cancel_token(agent_cancel).build(agent_tx)?;
             let mut full_content = content;
