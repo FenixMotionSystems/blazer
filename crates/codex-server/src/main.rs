@@ -2866,13 +2866,31 @@ async fn handle_client_message(
                             tool_name,
                             args,
                             requires_approval,
-                        } => Some(ServerMessage::ToolRequest {
-                            id: tool_id,
-                            name: tool_name,
-                            args,
-                            requires_approval,
-                            session_id: sid,
-                        }),
+                        } => {
+                            let handle = state_c.session_manager.get(&sid).await;
+                            let client_runs = handle.as_ref().map_or(false, |h| h.client_executes_tools);
+
+                            // Always send ToolRequest to the WS client (for display)
+                            let server_msg = ServerMessage::ToolRequest {
+                                id: tool_id,
+                                name: tool_name,
+                                args,
+                                requires_approval,
+                                session_id: sid,
+                            };
+                            let json = match serde_json::to_string(&server_msg) {
+                                Ok(j) => j,
+                                Err(e) => { warn!("Failed to serialize ToolRequest: {}", e); break; }
+                            };
+                            let _ = tx_c.send(WsMessage::Text(json.into()));
+
+                            if client_runs {
+                                // Don't execute locally — client will send ToolResult back
+                                None  // already sent above, skip the normal Some(ServerMessage) path
+                            } else {
+                                Some(server_msg)
+                            }
+                        }
                         AgentMessage::ToolCompleted { tool_id, result } => {
                             Some(ServerMessage::ToolResult {
                                 id: tool_id,
