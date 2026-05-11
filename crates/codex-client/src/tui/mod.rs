@@ -4914,7 +4914,8 @@ impl App {
     }
 
     fn approve_pending_tool(&mut self) {
-        let s = match self.active_session_id.as_ref().and_then(|id| self.sessions.get_mut(id)) {
+        let session_id = self.active_session_id.clone();
+        let s = match session_id.as_ref().and_then(|id| self.sessions.get_mut(id)) {
             Some(s) => s,
             None => return,
         };
@@ -4959,7 +4960,7 @@ impl App {
                         id,
                         output,
                         is_error,
-                        session_id: self.active_session_id.clone().unwrap_or_default(),
+                        session_id: session_id.clone().unwrap_or_default(),
                     }) {
                         let _ = ws_tx.send(WsMessage::Text(json.into()));
                     }
