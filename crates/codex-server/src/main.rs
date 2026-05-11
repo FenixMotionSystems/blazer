@@ -2446,19 +2446,16 @@ async fn handle_client_message(
             }
         }
 
-        ClientMessage::ToolResult { id, output, is_error } => {
+        ClientMessage::ToolResult { id, output, is_error, session_id } => {
             // Client executed a tool locally and is returning the result.
             // Forward as ApproveWithResult so the agent skips server-side execution.
-            let active_ids = state.session_manager.active_ids().await;
-            for session_id in active_ids {
-                if let Some(handle) = state.session_manager.get(&session_id).await {
-                    if let Some(tx) = &handle.host_tx {
-                        let _ = tx.send(codex_core::protocol::HostMessage::ApproveWithResult {
-                            tool_id: id.clone(),
-                            result: output.clone(),
-                            is_error,
-                        });
-                    }
+            if let Some(handle) = state.session_manager.get(&session_id).await {
+                if let Some(tx) = &handle.host_tx {
+                    let _ = tx.send(codex_core::protocol::HostMessage::ApproveWithResult {
+                        tool_id: id,
+                        result: output,
+                        is_error,
+                    });
                 }
             }
         }

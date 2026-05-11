@@ -138,6 +138,8 @@ pub enum ClientMessage {
         id: String,
         output: String,
         is_error: bool,
+        /// Session that owns this tool call — must match the session_id from ToolRequest.
+        session_id: String,
     },
 }
 

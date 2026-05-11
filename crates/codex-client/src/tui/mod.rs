@@ -4405,6 +4405,7 @@ impl App {
                                     id: tool_id,
                                     output,
                                     is_error,
+                                    session_id: req_session_id,
                                 };
                                 if let Ok(json) = serde_json::to_string(&msg) {
                                     let _ = ws_tx.send(WsMessage::Text(json.into()));
@@ -4958,6 +4959,7 @@ impl App {
                         id,
                         output,
                         is_error,
+                        session_id: self.active_session_id.clone().unwrap_or_default(),
                     }) {
                         let _ = ws_tx.send(WsMessage::Text(json.into()));
                     }
@@ -5038,6 +5040,7 @@ impl App {
             if let Some(tool_type) = ToolType::from_name(&tool_name) {
                 let executor = Arc::clone(&self.tool_executor);
                 let id = tool_id.clone();
+                let session_id = self.active_session_id.clone().unwrap_or_default();
                 tokio::spawn(async move {
                     let (output, is_error) = match executor.execute(tool_type, args).await {
                         Ok(r) => (r.output, false),
@@ -5047,6 +5050,7 @@ impl App {
                         id,
                         output,
                         is_error,
+                        session_id,
                     }) {
                         let _ = ws_tx.send(WsMessage::Text(json.into()));
                     }
