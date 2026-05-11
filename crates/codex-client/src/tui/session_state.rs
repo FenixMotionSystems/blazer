@@ -1,0 +1,60 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Instant;
+use tokio::sync::mpsc;
+
+use codex_common::llm::ImageAttachment;
+use codex_core::protocol::HostMessage;
+use codex_common::ChatMessage;
+
+use super::models::{PendingApproval, PendingUserQuestion, StreamingResponse, ToolStub};
+
+/// All state that belongs to one running (or paused) agent session in the TUI.
+pub struct TuiSessionState {
+    pub id: String,
+    pub session: Option<codex_core::SessionIndexEntry>,
+    pub mode: String,
+    pub messages: Vec<ChatMessage>,
+    pub input: String,
+    pub input_cursor: usize,
+    pub scroll_offset: usize,
+    pub show_thinking: bool,
+    pub pending_approvals: Vec<PendingApproval>,
+    pub pending_user_question: Option<PendingUserQuestion>,
+    pub streaming_response: Option<StreamingResponse>,
+    pub collapsed_thinking: HashSet<String>,
+    pub collapsed_tools: HashSet<String>,
+    pub agent_host_tx: Option<mpsc::UnboundedSender<HostMessage>>,
+    pub denied_tool_ids: HashSet<String>,
+    pub active_tool_catalog: BTreeMap<String, ToolStub>,
+    pub tool_start_times: HashMap<String, Instant>,
+    pub session_approved: HashSet<String>,
+    pub pending_images: Vec<ImageAttachment>,
+    pub is_agent_running: bool,
+}
+
+impl TuiSessionState {
+    pub fn new(id: String) -> Self {
+        Self {
+            id,
+            session: None,
+            mode: "chat".into(),
+            messages: vec![],
+            input: String::new(),
+            input_cursor: 0,
+            scroll_offset: 0,
+            show_thinking: true,
+            pending_approvals: vec![],
+            pending_user_question: None,
+            streaming_response: None,
+            collapsed_thinking: HashSet::new(),
+            collapsed_tools: HashSet::new(),
+            agent_host_tx: None,
+            denied_tool_ids: HashSet::new(),
+            active_tool_catalog: BTreeMap::new(),
+            tool_start_times: HashMap::new(),
+            session_approved: HashSet::new(),
+            pending_images: vec![],
+            is_agent_running: false,
+        }
+    }
+}

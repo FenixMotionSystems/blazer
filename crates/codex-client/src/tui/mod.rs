@@ -7,6 +7,8 @@ pub use self::models::*;
 pub mod modals;
 pub use self::modals::*;
 
+pub mod session_state;
+
 pub mod render;
 
 pub mod chrome;
@@ -50,7 +52,7 @@ use futures::{SinkExt, StreamExt};
 use ratatui::{backend::Backend, layout::Rect, Terminal};
 use regex::RegexBuilder;
 use std::collections::BTreeMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -163,6 +165,9 @@ pub struct App {
     // recover even if the placeholder card arrives out of order.
     active_tool_catalog: BTreeMap<String, ToolStub>,
 
+    // Wall-clock start time per tool_id, used to compute real duration_ms on completion.
+    tool_start_times: HashMap<String, Instant>,
+
     // Exit confirmation: set on first Ctrl+C, exit on second within 2 s
     exit_prompt_until: Option<Instant>,
 
@@ -244,6 +249,7 @@ impl Default for App {
             server_ws_tx: None,
             denied_tool_ids: HashSet::new(),
             active_tool_catalog: BTreeMap::new(),
+            tool_start_times: HashMap::new(),
             exit_prompt_until: None,
             command_queue: CommandQueue::new(),
             last_response_tokens_used: 0,
@@ -2080,6 +2086,7 @@ impl App {
         self.mention_popup_selected = None;
         self.denied_tool_ids.clear();
         self.active_tool_catalog.clear();
+        self.tool_start_times.clear();
         self.collapsed_thinking.clear();
         self.collapsed_tools.clear();
         self.session_approved.clear();
@@ -2380,7 +2387,10 @@ impl App {
                         });
                     }
                 }
-                SessionEntry::Compaction { summary, .. } => {
+                SessionEntry::Compaction { summary, ts, .. } => {
+                    let timestamp = chrono::DateTime::parse_from_rfc3339(&ts)
+                        .map(|dt| dt.with_timezone(&chrono::Utc))
+                        .unwrap_or_else(|_| chrono::Utc::now());
                     messages.push(ChatMessage {
                         id: uuid::Uuid::new_v4().to_string(),
                         role: MessageRole::System,
@@ -2388,7 +2398,7 @@ impl App {
                         thinking: None,
                         tools: vec![],
                         attachments: vec![],
-                        timestamp: chrono::Utc::now(),
+                        timestamp,
                     });
                 }
                 SessionEntry::Attachment {
@@ -4987,6 +4997,11 @@ impl App {
                             question.selected_option = Some(*idx);
                         }
                     }
+                    ClickAction::RemoveImage(idx) => {
+                        if *idx < self.pending_images.len() {
+                            self.pending_images.remove(*idx);
+                        }
+                    }
                     ClickAction::SelectCommand(_)
                     | ClickAction::SelectMention(_)
                     | ClickAction::SelectMode(_) => {
@@ -5237,6 +5252,7 @@ impl App {
                         args: args.clone(),
                     },
                 );
+                self.tool_start_times.insert(tool_id.clone(), Instant::now());
 
                 if let Some(ref mut stream) = self.streaming_response {
                     let tool = Self::ensure_tool_entry(stream, &tool_id, &tool_name, args.clone());
@@ -5288,10 +5304,17 @@ impl App {
             }
             AgentMessage::ToolCompleted { tool_id, result } => {
                 if self.denied_tool_ids.contains(&tool_id) {
+                    self.active_tool_catalog.remove(&tool_id);
+                    self.tool_start_times.remove(&tool_id);
                     return;
                 }
+                let duration_ms = self
+                    .tool_start_times
+                    .remove(&tool_id)
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(0);
                 let status = if result.success {
-                    ToolStatus::Success { duration_ms: 0 }
+                    ToolStatus::Success { duration_ms }
                 } else {
                     ToolStatus::Error {
                         message: result.error.clone().unwrap_or_default(),
@@ -5306,7 +5329,7 @@ impl App {
                         output: result.output,
                         error: result.error,
                         metadata: ToolMetadata {
-                            duration_ms: 0,
+                            duration_ms,
                             bytes_read: None,
                             bytes_written: None,
                             files_affected: vec![],
@@ -5403,6 +5426,7 @@ impl App {
             });
         }
         self.active_tool_catalog.clear();
+        self.tool_start_times.clear();
         self.scroll_to_bottom();
         // In server mode the agent runs remotely and never writes to the local JSONL.
         // Persist the completed turn (last user + last assistant message) locally so
@@ -6178,6 +6202,16 @@ impl App {
             "/thinking" | "/t" => {
                 self.show_thinking = !self.show_thinking;
             }
+            "/attach" | "/att" => {
+                let path_arg = parts.get(1).copied();
+                match attach_image(path_arg) {
+                    Ok(path) => {
+                        self.pending_images
+                            .push(codex_common::llm::ImageAttachment::from_path(path));
+                    }
+                    Err(e) => self.push_system_message(e),
+                }
+            }
             "/sessions" | "/ls" => {
                 let message = self.open_session_picker();
                 if !message.trim().is_empty() {
@@ -6203,6 +6237,8 @@ impl App {
                          /provider oracle [id|clear] — Ver/cambiar oracle provider (server mode)\n\
                          /server <url>  — Guardar URL del codex-server\n\
                          /thinking /t   — Toggle pensamiento\n\
+                         /attach /att   — Adjuntar imagen del portapapeles\n\
+                         /attach <ruta> — Adjuntar imagen desde ruta de archivo\n\
                          /help /h /?    — Este mensaje\n\n\
                          Modos:\n\
                          chat           — Según tool_permissions.json\n\
@@ -6426,6 +6462,40 @@ fn is_image_path(path: &str) -> bool {
     )
 }
 
+/// Delete the word to the left of the cursor. Handles modal filters and deny input.
+fn word_delete_left(app: &mut App) {
+    if app.update_session_picker_filter_word(true) {
+        return;
+    }
+    if app.update_model_picker_filter_word(true) {
+        return;
+    }
+    if app.update_provider_picker_filter_word(true) {
+        return;
+    }
+    if app.modal.is_some() {
+        return;
+    }
+    if app.deny_input.is_some() {
+        if let Some(ref mut di) = app.deny_input {
+            let start = previous_word_boundary(di, app.deny_input_cursor);
+            delete_range(di, start, app.deny_input_cursor);
+            app.deny_input_cursor = start;
+        }
+        return;
+    }
+    if app.delete_input_selection() {
+        return;
+    }
+    if app.input_cursor > 0 {
+        app.push_undo();
+        let start = previous_word_boundary(&app.input, app.input_cursor);
+        delete_range(&mut app.input, start, app.input_cursor);
+        app.input_cursor = start;
+        app.refresh_command_menu();
+    }
+}
+
 /// Try to read an image from the clipboard and save it to a temp file.
 /// Returns the path to the saved file on success.
 fn try_paste_image_from_clipboard() -> Option<String> {
@@ -6467,6 +6537,61 @@ fn try_paste_image_from_clipboard() -> Option<String> {
     }
 
     None
+}
+
+/// `/attach [path]` — attach from clipboard (no arg) or from a file path.
+/// Returns Ok(tmp_path) or Err(user-facing message).
+fn attach_image(path_arg: Option<&str>) -> Result<String, String> {
+    if let Some(path) = path_arg {
+        // Explicit file path
+        let p = std::path::Path::new(path);
+        if !p.exists() {
+            return Err(format!("Archivo no encontrado: {}", path));
+        }
+        return Ok(path.to_string());
+    }
+
+    // No path: read image from clipboard
+    #[cfg(target_os = "linux")]
+    {
+        for (program, args, ext) in &[
+            ("wl-paste", vec!["--type", "image/png"], "png"),
+            ("wl-paste", vec!["--type", "image/jpeg"], "jpg"),
+            ("xclip", vec!["-selection", "clipboard", "-t", "image/png", "-o"], "png"),
+        ] {
+            if let Ok(out) = std::process::Command::new(program)
+                .args(args)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .output()
+            {
+                if out.status.success() && !out.stdout.is_empty() {
+                    let dest = format!("/tmp/blazer-paste-{}.{}", uuid::Uuid::new_v4(), ext);
+                    if std::fs::write(&dest, &out.stdout).is_ok() {
+                        return Ok(dest);
+                    }
+                }
+            }
+        }
+        return Err(
+            "No hay imagen en el portapapeles. Copia una imagen y vuelve a intentarlo, o usa /attach /ruta/imagen.png".to_string(),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let dest = format!("/tmp/blazer-paste-{}.png", uuid::Uuid::new_v4());
+        if std::process::Command::new("pngpaste")
+            .arg(&dest)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return Ok(dest);
+        }
+        return Err("No hay imagen en el portapapeles (instala pngpaste con brew).".to_string());
+    }
+    #[allow(unreachable_code)]
+    Err("/attach no está soportado en este sistema operativo.".to_string())
 }
 
 fn try_paste_from_clipboard() -> Option<String> {
@@ -6684,13 +6809,24 @@ pub async fn run_app<B: Backend>(
                         (KeyCode::Char('v'), modifiers)
                             if modifiers.contains(KeyModifiers::CONTROL) && app.modal.is_none() =>
                         {
-                            if let Some(img_path) = try_paste_image_from_clipboard() {
-                                app.pending_images.push(
-                                    codex_common::llm::ImageAttachment::from_path(img_path),
-                                );
-                            } else if let Some(text) = try_paste_from_clipboard() {
+                            // Ctrl+V raw key: text only. Image paste is handled in
+                            // Event::Paste (bracketed paste) and /attach command.
+                            if let Some(text) = try_paste_from_clipboard() {
                                 app.push_undo();
                                 app.insert_text_at_cursor(&text);
+                            }
+                        }
+                        (KeyCode::Char('V'), modifiers)
+                            if modifiers.contains(KeyModifiers::CONTROL)
+                                && modifiers.contains(KeyModifiers::SHIFT)
+                                && app.modal.is_none() =>
+                        {
+                            // Ctrl+Shift+V: explicit image paste for terminals that
+                            // don't trigger a bracketed-paste event on Ctrl+V
+                            if let Ok(path) = attach_image(None) {
+                                app.pending_images.push(
+                                    codex_common::llm::ImageAttachment::from_path(path),
+                                );
                             }
                         }
                         (KeyCode::Char('z'), modifiers)
@@ -6773,6 +6909,8 @@ pub async fn run_app<B: Backend>(
                                 app.input_cursor = 0;
                             } else if app.mode_menu_selected.is_some() {
                                 app.mode_menu_selected = None;
+                            } else if !app.pending_images.is_empty() {
+                                app.pending_images.pop(); // LIFO
                             } else {
                                 app.input.clear();
                                 app.input_cursor = 0;
@@ -6955,40 +7093,19 @@ pub async fn run_app<B: Backend>(
                                 }
                             }
                         }
+                        // Ctrl+Backspace — most terminals send \x08 as KeyCode::Char('h')+CONTROL
+                        // Match both forms to handle all terminals correctly.
                         (KeyCode::Backspace, modifiers)
                             if modifiers.contains(KeyModifiers::CONTROL) =>
                         {
-                            // Word-delete in modal filters
-                            if app.update_session_picker_filter_word(true) {
-                                continue;
-                            }
-                            if app.update_model_picker_filter_word(true) {
-                                continue;
-                            }
-                            if app.update_provider_picker_filter_word(true) {
-                                continue;
-                            }
-                            if app.modal.is_some() {
-                                continue;
-                            }
-                            if app.deny_input.is_some() {
-                                if let Some(ref mut di) = app.deny_input {
-                                    let start = previous_word_boundary(di, app.deny_input_cursor);
-                                    delete_range(di, start, app.deny_input_cursor);
-                                    app.deny_input_cursor = start;
-                                }
-                                continue;
-                            }
-                            if app.delete_input_selection() {
-                                continue;
-                            }
-                            if app.input_cursor > 0 {
-                                app.push_undo();
-                                let start = previous_word_boundary(&app.input, app.input_cursor);
-                                delete_range(&mut app.input, start, app.input_cursor);
-                                app.input_cursor = start;
-                                app.refresh_command_menu();
-                            }
+                            word_delete_left(&mut app);
+                        }
+                        (KeyCode::Char('h'), modifiers)
+                            if modifiers.contains(KeyModifiers::CONTROL)
+                                && !modifiers.contains(KeyModifiers::SHIFT)
+                                && app.modal.is_none() =>
+                        {
+                            word_delete_left(&mut app);
                         }
                         (KeyCode::Backspace, _) => {
                             if app.update_model_picker_filter(None, true) {
@@ -7319,8 +7436,16 @@ pub async fn run_app<B: Backend>(
                 }
                 Event::Paste(text) => {
                     if app.modal.is_none() && app.startup_complete {
-                        app.push_undo();
-                        app.insert_text_at_cursor(&text);
+                        // Check clipboard for image first — if found, attach it and
+                        // discard the text (which would be binary garbage from the terminal)
+                        if let Ok(path) = attach_image(None) {
+                            app.pending_images.push(
+                                codex_common::llm::ImageAttachment::from_path(path),
+                            );
+                        } else {
+                            app.push_undo();
+                            app.insert_text_at_cursor(&text);
+                        }
                     }
                 }
                 Event::Mouse(mouse) => match mouse.kind {
