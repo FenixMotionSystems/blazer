@@ -9,6 +9,12 @@ pub struct AgentHandle {
     pub cancel: CancellationToken,
     pub session_id: String,
     pub host_tx: Option<mpsc::UnboundedSender<HostMessage>>,
+    /// If true, the client that owns this session executes tools locally.
+    /// The server forwards ToolRequest to the client instead of running server-side.
+    pub client_executes_tools: bool,
+    /// Channel to send a forwarded ToolRequest JSON string to the WS writer task.
+    /// Set when client_executes_tools is true; None otherwise.
+    pub forward_tool_tx: Option<mpsc::UnboundedSender<String>>,
 }
 
 pub struct SessionManager {

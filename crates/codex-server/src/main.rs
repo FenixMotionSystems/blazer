@@ -2770,6 +2770,8 @@ async fn handle_client_message(
                 cancel: agent_cancel.clone(),
                 session_id: session_id.clone(),
                 host_tx: Some(host_tx),
+                client_executes_tools: false,  // updated after Hello is processed
+                forward_tool_tx: None,
             }).await;
             let agent = builder.cancel_token(agent_cancel).build(agent_tx)?;
             let mut full_content = content;
