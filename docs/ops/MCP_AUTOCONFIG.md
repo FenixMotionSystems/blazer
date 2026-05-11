@@ -2,6 +2,32 @@
 
 Blazer usa una TUI como interfaz principal. La forma preferida de configurar MCP es mediante slash commands desde la propia TUI.
 
+## Estado real del runtime
+
+- `stdio`: soportado de punta a punta hoy.
+- `http` / `sse`: la configuración existe y se persiste, pero el runtime compartido todavía no los conecta de verdad. Si se configuran, el error actual debería dejarlo claro.
+
+Si quieres usar un MCP potente hoy mismo, como uno de KiCad, la ruta recomendada es empaquetarlo como servidor `stdio`.
+
+## Topologías MCP que queremos soportar
+
+No todos los MCP deben vivir en el mismo sitio:
+
+- **Server-side MCP**: buenos para servicios compartidos, headless y ligeros.
+  Ejemplos: docs, GitHub, buscadores, indexadores, automatizaciones de backend, utilidades de servidor.
+- **Client-side / app-local MCP**: mejores cuando dependen de software pesado o UI local.
+  Ejemplos: KiCad, CAD, DCC, herramientas creativas, automatización del navegador local, integración con apps instaladas en el PC.
+
+Regla práctica:
+- si el MCP depende de un binario/servicio que tiene sentido en el host compartido, puede vivir en `codex-server`
+- si el MCP depende de software grande instalado en la máquina del usuario o de una sesión gráfica local, debe vivir en el **core embebido por la app cliente** (TUI/Tauri/Hypr-Link), no en el server remoto
+
+Hoy el camino más maduro es:
+- `stdio` local para MCPs cliente-side
+- `stdio` headless para MCPs server-side
+
+`http/sse` siguen siendo una siguiente fase del runtime compartido.
+
 ## Ruta de config
 
 La configuración persistente vive en:

@@ -33,8 +33,8 @@ cargo build --release --features demo
 ```
 ┌─────────────────┐                    ┌──────────────────┐
 │  Client (TUI)   │◄───WebSocket──────►│  Server (GPU)    │
-│  - Your PC      │                    │  - 2x Tesla P100 │
-│  - Tools Exec   │                    │  - Ollama/LMStudio
+│  - Your PC      │                    │  - MI50 GPU      │
+│  - Tools Exec   │                    │  - llama.cpp     │
 │  - Sessions     │                    │  - Agent Logic   │
 └─────────────────┘                    └──────────────────┘
 ```
@@ -44,7 +44,7 @@ cargo build --release --features demo
 ### Prerequisites
 
 - **Rust** 1.75+ (install from [rustup.rs](https://rustup.rs))
-- **Server**: Ollama or LMStudio with a model like `april-v1.6` or `glm-4.7b-flash-reap`
+- **Server**: Native `llama.cpp` running on a MI50 GPU.
 - **Client**: Any machine with terminal access
 
 ### Build from Source
@@ -76,14 +76,11 @@ bun run dev
 
 ### 1. Start the Server (GPU Machine)
 
-First, ensure Ollama is running with your model:
+First, ensure `llama.cpp` is running with your model on your server:
 
 ```bash
-# Pull the model (if not already)
-ollama pull april-v1.6
-
-# Start Ollama (it runs on localhost:11434 by default)
-ollama serve
+# Start llama.cpp server
+./llama-server -m your-model.gguf --host 0.0.0.0 --port 8081
 ```
 
 Then start the Codex server:
@@ -165,9 +162,8 @@ port = 8080
 
 # Legacy single-provider mode still works:
 [llm]
-provider = "ollama"  # or "llamacpp" / "openai_compat"
-base_url = "http://localhost:11434"
-model_name = "april-v1.6"
+provider = "llamacpp"
+base_url = "http://localhost:8081"
 temperature = 0.2
 max_tokens = 4096
 top_p = 0.95
@@ -380,9 +376,18 @@ server_url = "http://localhost:8080"
 provider = "openrouter"
 ```
 
-## Claurst Reference
+## Hardware Target
 
-`claurst/` is now cloned inside this repo as a permanent reference. The current shortlist of ports worth bringing over lives in [docs/porting/CLAURST_PORTING.md](./docs/porting/CLAURST_PORTING.md), and the file-by-file tracker lives in [docs/porting/to-migrate.md](./docs/porting/to-migrate.md).
+- **Hardware**: 1x MI50 GPU, Linux Server
+- **Stack**: llama.cpp direct (CUDA/ROCm build)
+- **Model**: Large agent models (fits within VRAM depending on quantization)
+
+---
+
+## Testing Plan
+
+- **LM Studio on Windows**: Concluded. Served as initial validation for agent loop and UI.
+- **MI50 on Linux**: Current stage. Full stack: server → agent loop → tool calls → JSONL → autonomous PR generation via `blazer-remote`.r lives in [docs/porting/CLAURST_PORTING.md](./docs/porting/CLAURST_PORTING.md), and the file-by-file tracker lives in [docs/porting/to-migrate.md](./docs/porting/to-migrate.md).
 
 ## Agent Modes
 

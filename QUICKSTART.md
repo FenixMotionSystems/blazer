@@ -22,16 +22,10 @@ Los binarios estarán en `target/release/`:
 ### 3. Configurar el Servidor (Máquina con GPUs)
 
 ```bash
-# 1. Instala Ollama
-curl -fsSL https://ollama.com/install.sh | sh
+# 1. Asegúrate de tener llama.cpp compilado y tu modelo descargado (.gguf)
 
-# 2. Descarga el modelo
-ollama pull april-v1.6
-# O si prefieres:
-# ollama pull glm-4-7b-flash
-
-# 3. Inicia Ollama (se queda corriendo)
-ollama serve
+# 2. Inicia el servidor de llama.cpp
+./llama-server -m modelo.gguf --host 0.0.0.0 --port 8081
 ```
 
 En otra terminal:
@@ -128,9 +122,8 @@ cp server.example.toml ~/.config/codex/server.toml
 
 ```toml
 [llm]
-provider = "ollama"
-base_url = "http://localhost:11434"
-model = "april-v1.6"
+provider = "llamacpp"
+base_url = "http://localhost:8081"
 temperature = 0.2
 max_tokens = 4096
 

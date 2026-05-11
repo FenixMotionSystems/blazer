@@ -182,9 +182,9 @@ run_autonomous_loop(user_input)
 File: `crates/codex-core/src/session.rs`
 
 - Session transcript format: append-only JSONL
-- Current layout: each session lives in its own directory with `conversation.jsonl`
-- Core/project layout: `~/.blazer/workspaces/<workspace_id>/sessions/<session_id>/conversation.jsonl`
-- Server/web layout: `<worktrees_dir>/workspaces/<workspace_id>/sessions/<surface>/<session_id>/conversation.jsonl`
+- **Local Storage (TUI & ScalePad)**: `~/.blazer/workspaces/<workspace_id>/<session_id>/conversation.jsonl` (with an `assets/` subfolder for raw images/files, avoiding base64).
+- **Server Storage (Web & blazer-remote)**: Managed on the server. Web uses a scratching system with temp directories per session to deliver artifacts. blazer-remote clones repos into a workspace and works autonomously.
+- **Global Memory**: A shared memory store exists (e.g., `~/.blazer/` for local surfaces, or server-side memory) allowing sessions to be passed from local to server or shared across devices by linking project names.
 - Entry types include `user`, `assistant`, `tool_call`, `compaction`, `attachment`
 - Sessions stay provider-agnostic; provider selection is runtime/backend state, not session identity
 - Session folders can also hold attachments, artifacts, scratch data, and logs next to the transcript
@@ -379,26 +379,17 @@ The server no longer needs to rely on a single flat `system_prompt`. The prompt 
 
 ## Hardware Target
 
-- **Available now**: 1x Tesla P100 (16GB VRAM), Ubuntu Server 24.04 LTS
-- **Model**: April v1.6 15B Q4 (fits in 16GB with `--cache-type-k q8_0`)
-- **Stack**: llama.cpp direct (NOT Ollama), CUDA build
-- **Future**: 2x P100 (32GB) → 31B agent + Gemma 3n for FIM/vision
+- **Hardware**: The server target is a single **MI50 GPU**. (Previous 2x P100 plans have been discarded).
+- **Stack**: Native `llama.cpp` is the primary path. OpenAI and Anthropic compatible APIs are supported as alternatives/fallbacks.
+- **Model**: Large agent models + FIM/vision.
 
 ---
 
 ## Testing Plan
 
-### Stage 1 — LM Studio on Windows (this week)
-- LM Studio → any small model (Qwen2.5 3B, Phi-3 mini)
-- `codex-server.toml`: `provider = "openai_compat"`, `base_url = "http://localhost:1234"`
-- `cargo run -p codex-server` → connect TUI or web UI → verify agent loop + tool calls
-- What can't be tested: performance, FIM with 31B, blazer-remote autonomous
-
-### Stage 2 — P100 on Linux (soon)
-- Docker: llama.cpp CUDA build + April v1.6 15B
-- `docker-compose.yml` already in repo
-- Full stack: server → agent loop → tool calls → JSONL → PR
-- First real test of blazer-remote
+- **LM Studio**: Previous testing using LM Studio on Windows has been successfully concluded. It was a temporary test that is now finished.
+- **Current Stage**: Moving towards native `llama.cpp` on the MI50 on Linux.
+- **blazer-remote**: Autonomous testing in isolated worktrees cloning repos and delivering PRs.
 
 ---
 
