@@ -18,6 +18,13 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing = "0.1"
 
+# Base64 encoding (for screenshots data URLs and image attachments)
+base64 = "0.22"
+
+# Computer-use optional deps
+xcap = { version = "0.9.4", optional = true }
+enigo = { version = "0.6.1", optional = true }
+
 # Diff computation
 similar = "2.4"
 
@@ -44,6 +51,7 @@ async-trait = "0.1"
 [features]
 default = []
 mock = []  # Enable mock agent for testing
+computer-use = ["xcap", "enigo"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -18,6 +18,7 @@ pub mod ask_user;
 pub mod bash_classifier;
 /// Tool implementations
 pub mod bash;
+pub mod computer_use;
 pub mod file;
 pub mod image;
 pub mod memory;
