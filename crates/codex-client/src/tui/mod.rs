@@ -5426,6 +5426,10 @@ impl App {
                     .map(|p| p.to_path_buf())
                     .unwrap_or_else(|| session_store_dir.clone());
                 let (host_tx, host_rx) = tokio::sync::mpsc::unbounded_channel::<HostMessage>();
+                let user_hooks = codex_core::UserConfigurableHook::new(
+                    session_id.clone(),
+                    Some(workspace_dir.clone()),
+                );
                 let mut builder = AgentBuilder::new()
                     .main_provider(provider)
                     .system_prompt(system_prompt)
@@ -5439,7 +5443,8 @@ impl App {
                     .with_hook(Arc::new(WorkspaceChangeHook::new(
                         session_store_dir,
                         session_id.clone(),
-                    )));
+                    )))
+                    .with_hook(Arc::new(user_hooks));
                 let builder_mode = self.active_session().map_or("chat".to_string(), |s| s.mode.clone());
                 builder = match builder_mode.as_str() {
                     "auto" => builder.use_builtin_agent("build"),
