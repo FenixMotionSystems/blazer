@@ -51,6 +51,9 @@ pub fn screenshot_filename() -> String {
     format!("screenshot-{}.png", uuid::Uuid::new_v4())
 }
 
+/// Resolve output path for a screenshot.
+/// `assets_dir` should be the SESSION ASSETS ROOT (e.g. `~/.blazer/sessions/abc/assets`),
+/// NOT the computer_use subdir — this function appends `computer_use/` automatically.
 pub fn resolve_output_path(args: &ScreenshotArgs) -> PathBuf {
     if let Some(p) = &args.output_path {
         return PathBuf::from(p);
@@ -138,7 +141,8 @@ pub async fn take_screenshot(args: serde_json::Value) -> anyhow::Result<String> 
         .save(&output_path)
         .map_err(|e| anyhow::anyhow!("Failed to save screenshot to {:?}: {}", output_path, e))?;
 
-    let bytes = tokio::fs::read(&output_path).await?;
+    let bytes = tokio::fs::read(&output_path).await
+        .map_err(|e| anyhow::anyhow!("Failed to read screenshot from {:?}: {}", output_path, e))?;
     let name = output_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -200,26 +204,29 @@ pub async fn key_press(args: serde_json::Value) -> anyhow::Result<String> {
         .map_err(|e| anyhow::anyhow!("Enigo init failed: {}", e))?;
 
     let parts: Vec<&str> = args.key.split('+').collect();
-    let modifiers: Vec<Key> = parts[..parts.len().saturating_sub(1)]
-        .iter()
-        .filter_map(|m| match m.to_lowercase().as_str() {
-            "ctrl" | "control" => Some(Key::Control),
-            "alt" => Some(Key::Alt),
-            "shift" => Some(Key::Shift),
-            "meta" | "super" | "win" => Some(Key::Meta),
-            _ => None,
-        })
-        .collect();
+    let mut modifiers: Vec<Key> = Vec::new();
+    for m in &parts[..parts.len().saturating_sub(1)] {
+        match m.to_lowercase().as_str() {
+            "ctrl" | "control" => modifiers.push(Key::Control),
+            "alt" => modifiers.push(Key::Alt),
+            "shift" => modifiers.push(Key::Shift),
+            "meta" | "super" | "win" => modifiers.push(Key::Meta),
+            unknown => return Err(anyhow::anyhow!("Unknown modifier key: '{}'", unknown)),
+        }
+    }
 
     let main_key = parts.last().copied().unwrap_or("");
     let key = parse_key(main_key);
 
     for m in &modifiers {
-        let _ = enigo.key(*m, enigo::Direction::Press);
+        enigo.key(*m, enigo::Direction::Press)
+            .map_err(|e| anyhow::anyhow!("Failed to press modifier key: {}", e))?;
     }
-    let _ = enigo.key(key, enigo::Direction::Click);
+    enigo.key(key, enigo::Direction::Click)
+        .map_err(|e| anyhow::anyhow!("Failed to press key '{}': {}", args.key, e))?;
     for m in modifiers.iter().rev() {
-        let _ = enigo.key(*m, enigo::Direction::Release);
+        enigo.key(*m, enigo::Direction::Release)
+            .map_err(|e| anyhow::anyhow!("Failed to release modifier key: {}", e))?;
     }
 
     Ok(format!("Key pressed: {}", args.key))
@@ -271,20 +278,28 @@ pub async fn take_screenshot(_args: serde_json::Value) -> anyhow::Result<String>
 
 #[cfg(not(feature = "computer-use"))]
 pub async fn mouse_move(_args: serde_json::Value) -> anyhow::Result<String> {
-    Err(anyhow::anyhow!("computer-use feature is not enabled"))
+    Err(anyhow::anyhow!(
+        "computer-use feature is not enabled. Rebuild codex-core with --features computer-use"
+    ))
 }
 
 #[cfg(not(feature = "computer-use"))]
 pub async fn mouse_click(_args: serde_json::Value) -> anyhow::Result<String> {
-    Err(anyhow::anyhow!("computer-use feature is not enabled"))
+    Err(anyhow::anyhow!(
+        "computer-use feature is not enabled. Rebuild codex-core with --features computer-use"
+    ))
 }
 
 #[cfg(not(feature = "computer-use"))]
 pub async fn key_press(_args: serde_json::Value) -> anyhow::Result<String> {
-    Err(anyhow::anyhow!("computer-use feature is not enabled"))
+    Err(anyhow::anyhow!(
+        "computer-use feature is not enabled. Rebuild codex-core with --features computer-use"
+    ))
 }
 
 #[cfg(not(feature = "computer-use"))]
 pub async fn type_text(_args: serde_json::Value) -> anyhow::Result<String> {
-    Err(anyhow::anyhow!("computer-use feature is not enabled"))
+    Err(anyhow::anyhow!(
+        "computer-use feature is not enabled. Rebuild codex-core with --features computer-use"
+    ))
 }
