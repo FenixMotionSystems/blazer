@@ -56,6 +56,17 @@ impl TaskRegistry {
         self.tasks.lock().unwrap().values().cloned().collect()
     }
 
+    pub fn evict_completed(&self, max_age_secs: u64) {
+        let cutoff = chrono::Utc::now() - chrono::Duration::seconds(max_age_secs as i64);
+        let mut tasks = self.tasks.lock().unwrap();
+        tasks.retain(|_, task| {
+            match task.completed_at {
+                Some(t) => t > cutoff,
+                None => true,
+            }
+        });
+    }
+
     pub fn update_status_with_notification(
         &self,
         id: &str,
@@ -89,4 +100,79 @@ static GLOBAL_REGISTRY: OnceLock<TaskRegistry> = OnceLock::new();
 
 pub fn global_registry() -> &'static TaskRegistry {
     GLOBAL_REGISTRY.get_or_init(TaskRegistry::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_registry_insert_get() {
+        let reg = TaskRegistry::new();
+        let task = BackgroundTask {
+            id: "t1".to_string(),
+            command: "sleep 1".to_string(),
+            status: TaskStatus::Running,
+            log_path: PathBuf::from("/tmp/t1.log"),
+            pid: Some(12345),
+            started_at: Utc::now(),
+            completed_at: None,
+        };
+        reg.insert(task.clone());
+        let got = reg.get("t1").unwrap();
+        assert_eq!(got.command, "sleep 1");
+        assert!(reg.get("nonexistent").is_none());
+    }
+
+    #[test]
+    fn task_registry_update_status() {
+        let reg = TaskRegistry::new();
+        reg.insert(BackgroundTask {
+            id: "t2".to_string(),
+            command: "echo hi".to_string(),
+            status: TaskStatus::Running,
+            log_path: PathBuf::from("/tmp/t2.log"),
+            pid: None,
+            started_at: Utc::now(),
+            completed_at: None,
+        });
+        reg.update_status("t2", TaskStatus::Completed(0), Some(Utc::now()));
+        let task = reg.get("t2").unwrap();
+        assert!(matches!(task.status, TaskStatus::Completed(0)));
+        assert!(task.completed_at.is_some());
+    }
+
+    #[test]
+    fn task_status_serializes() {
+        let s = TaskStatus::Completed(0);
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(json, r#"{"completed":0}"#);
+        let s2 = TaskStatus::Failed("oops".to_string());
+        let json2 = serde_json::to_string(&s2).unwrap();
+        assert!(json2.contains("failed"));
+    }
+
+    #[tokio::test]
+    async fn completion_callback_fires() {
+        use tokio::sync::mpsc;
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let reg = TaskRegistry::new();
+        reg.insert(BackgroundTask {
+            id: "t3".to_string(),
+            command: "echo test".to_string(),
+            status: TaskStatus::Running,
+            log_path: PathBuf::from("/tmp/t3.log"),
+            pid: None,
+            started_at: Utc::now(),
+            completed_at: None,
+        });
+        reg.update_status_with_notification(
+            "t3",
+            TaskStatus::Completed(0),
+            Some(Utc::now()),
+            Some(&tx),
+        );
+        let msg = rx.try_recv().unwrap();
+        assert!(msg.contains("t3") || msg.contains("completed") || msg.contains("Background"), "notification: {msg}");
+    }
 }
