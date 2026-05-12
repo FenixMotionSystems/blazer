@@ -61,3 +61,66 @@ impl RewindStore {
         self.snapshots.keys().cloned().collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn snapshot_and_revert_existing_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("test.txt");
+        fs::write(&path, "original content").unwrap();
+
+        let mut store = RewindStore::new();
+        store.snapshot_before("tool-1", path.to_str().unwrap());
+
+        // Simulate write
+        fs::write(&path, "modified content").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "modified content");
+
+        // Revert
+        let reverted = store.revert("tool-1");
+        assert_eq!(reverted.len(), 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original content");
+    }
+
+    #[test]
+    fn snapshot_and_revert_new_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("new_file.txt");
+        // File does not exist yet
+        assert!(!path.exists());
+
+        let mut store = RewindStore::new();
+        store.snapshot_before("tool-2", path.to_str().unwrap());
+
+        // Simulate create
+        fs::write(&path, "new content").unwrap();
+        assert!(path.exists());
+
+        // Revert should delete it
+        let reverted = store.revert("tool-2");
+        assert!(!reverted.is_empty());
+        assert!(!path.exists(), "file should be deleted on revert");
+    }
+
+    #[test]
+    fn revert_many_reverses_in_order() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("f.txt");
+        fs::write(&path, "v1").unwrap();
+
+        let mut store = RewindStore::new();
+        store.snapshot_before("t1", path.to_str().unwrap());
+        fs::write(&path, "v2").unwrap();
+        store.snapshot_before("t2", path.to_str().unwrap());
+        fs::write(&path, "v3").unwrap();
+
+        // Revert t1 and t2 — should get back to v1
+        store.revert_many(&["t1".to_string(), "t2".to_string()]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "v1");
+    }
+}
