@@ -87,6 +87,9 @@ pub struct Agent {
     // Mid-session message injection
     injection_rx: Option<mpsc::UnboundedReceiver<String>>,
 
+    // Tool-generated mid-session injections (background task completions, etc.)
+    tool_injection_rx: Option<mpsc::UnboundedReceiver<String>>,
+
     // Tracks paths read this session so EditFile can auto-read before editing
     files_read_this_session: std::collections::HashSet<String>,
 
@@ -99,6 +102,9 @@ pub struct Agent {
     // Model/provider metadata for JSONL persistence
     model_name: Option<String>,
     provider_id: Option<String>,
+
+    // Cached token estimate (avoids O(N) disk read per turn)
+    cached_context_token_estimate: usize,
 }
 
 #[async_trait]
@@ -121,9 +127,6 @@ pub enum AgentState {
     Processing,
     AwaitingToolApproval { tool_id: String },
     ExecutingTool { tool_id: String },
-    Planning,
-    AwaitingPlanApproval,
-    ExecutingPlan,
     AwaitingUserInput,
     Error { message: String },
 }
@@ -313,9 +316,35 @@ impl Agent {
     }
 
     fn estimated_context_tokens_now(&self, next_user_input: Option<&str>) -> usize {
-        let entries = self.session.load().unwrap_or_default();
-        let system_prompt = self.combined_system_prompt();
-        estimate_context_window_tokens(&entries, next_user_input, Some(system_prompt.as_str()))
+        let input_tokens = next_user_input
+            .map(|input| estimate_tokens(input))
+            .unwrap_or(0);
+        self.cached_context_token_estimate + input_tokens
+    }
+
+    /// Append an entry to the session and update the cached token estimate.
+    fn append_session_entry(&mut self, entry: &SessionEntry) -> anyhow::Result<()> {
+        // Estimate tokens for this entry (rough: text.len() / 4)
+        let entry_text = match entry {
+            SessionEntry::User { content, .. } => content.clone(),
+            SessionEntry::Assistant { content, .. } => content.clone(),
+            SessionEntry::ToolCall {
+                name, args, result, ..
+            } => {
+                format!(
+                    "{} {} {}",
+                    name,
+                    serde_json::to_string(args).unwrap_or_default(),
+                    result
+                )
+            }
+            SessionEntry::Compaction { summary, .. } => summary.clone(),
+            _ => String::new(),
+        };
+        let entry_tokens = estimate_tokens(&entry_text);
+        self.session.append(entry)?;
+        self.cached_context_token_estimate += entry_tokens;
+        Ok(())
     }
 
     async fn wait_for_tool_approval(
@@ -607,12 +636,6 @@ impl Agent {
 
     async fn set_state(&mut self, new_state: AgentState) -> anyhow::Result<()> {
         self.state = new_state;
-        let _ = self
-            .event_tx
-            .send(AgentMessage::StateChanged {
-                state: format!("{:?}", self.state),
-            })
-            .await;
         Ok(())
     }
 
@@ -646,7 +669,7 @@ impl Agent {
             let size_bytes = std::fs::metadata(&stored_path)
                 .map(|m| m.len())
                 .unwrap_or(0);
-            let _ = self.session.append(&SessionEntry::Attachment {
+            let _ = self.append_session_entry(&SessionEntry::Attachment {
                 file_id: uuid::Uuid::new_v4().to_string(),
                 original_name: file_name,
                 stored_path: stored_path.clone(),
@@ -662,7 +685,7 @@ impl Agent {
             });
         }
 
-        let _ = self.session.append(&SessionEntry::User {
+        let _ = self.append_session_entry(&SessionEntry::User {
             content: user_input.clone(),
             ts,
         });
@@ -678,7 +701,7 @@ impl Agent {
     pub async fn run_autonomous_loop(&mut self, user_input: String) -> anyhow::Result<()> {
         // 1. Persist + add to history
         let ts = now_ts();
-        let _ = self.session.append(&SessionEntry::User {
+        let _ = self.append_session_entry(&SessionEntry::User {
             content: user_input.clone(),
             ts,
         });
@@ -693,20 +716,32 @@ impl Agent {
         let mut total_duration_ms: u64 = 0;
 
         for _iter in 0..max_iter {
-            // Check for injected user messages
-            if let Some(ref mut rx) = self.injection_rx {
-                while let Ok(injected) = rx.try_recv() {
-                    let ts = now_ts();
-                    let _ = self.session.append(&SessionEntry::User {
-                        content: format!("[Injected] {}", injected),
-                        ts,
-                    });
-                    self.history.push(ChatMessage::text(
-                        "user",
-                        format!("[Injected mid-session] {}", injected),
-                    ));
-                    tracing::info!("Injected user message into active agent turn");
+            // Check for injected user messages (external channel + tool-generated channel)
+            let injected_messages: Vec<String> = {
+                let mut messages = Vec::new();
+                if let Some(ref mut rx) = self.injection_rx {
+                    while let Ok(injected) = rx.try_recv() {
+                        messages.push(injected);
+                    }
                 }
+                if let Some(ref mut rx) = self.tool_injection_rx {
+                    while let Ok(injected) = rx.try_recv() {
+                        messages.push(injected);
+                    }
+                }
+                messages
+            };
+            for injected in injected_messages {
+                let ts = now_ts();
+                let _ = self.append_session_entry(&SessionEntry::User {
+                    content: format!("[Injected] {}", injected),
+                    ts,
+                });
+                self.history.push(ChatMessage::text(
+                    "user",
+                    format!("[Injected mid-session] {}", injected),
+                ));
+                tracing::info!("Injected user message into active agent turn");
             }
 
             // Run pre-turn hooks
@@ -831,7 +866,7 @@ impl Agent {
             } else {
                 Some(full_thinking.clone())
             };
-            let _ = self.session.append(&SessionEntry::Assistant {
+            let _ = self.append_session_entry(&SessionEntry::Assistant {
                 content: full_response.clone(),
                 thinking: thinking_opt.clone(),
                 ts,
@@ -1304,7 +1339,7 @@ impl Agent {
 
                 // Persist
                 let ts = now_ts();
-                let _ = self.session.append(&SessionEntry::ToolCall {
+                let _ = self.append_session_entry(&SessionEntry::ToolCall {
                     name: call.name.clone(),
                     args: call.arguments,
                     result: result_str.clone(),
@@ -1346,7 +1381,7 @@ impl Agent {
                             kind,
                             size_bytes,
                         ) {
-                            let _ = self.session.append(&SessionEntry::Artifact {
+                            let _ = self.append_session_entry(&SessionEntry::Artifact {
                                 artifact_id,
                                 original_name,
                                 stored_path,
@@ -1396,42 +1431,6 @@ impl Agent {
             message: "Max iterations reached".into(),
         })
         .await?;
-        Ok(())
-    }
-
-    // -------------------------------------------------------------------------
-    // Host message routing (for WS / TUI dispatch)
-    // -------------------------------------------------------------------------
-
-    pub async fn process_message(&mut self, message: HostMessage) -> anyhow::Result<()> {
-        match message {
-            HostMessage::UserInput { content, .. } => {
-                self.run_autonomous_loop(content).await?;
-            }
-            HostMessage::ApproveTool { tool_id } => {
-                self.tool_executor.approve_tool(&tool_id).await?;
-            }
-            HostMessage::ApproveWithResult { tool_id, .. } => {
-                // Handled inside wait_for_tool_approval via the channel.
-                // If this arrives out-of-band just treat it as a plain approval.
-                self.tool_executor.approve_tool(&tool_id).await?;
-            }
-            HostMessage::RejectTool { tool_id } => {
-                self.tool_executor.reject_tool(&tool_id).await?;
-            }
-            HostMessage::Cancel => {
-                self.cancel.cancel();
-                self.tool_executor.cancel_all().await?;
-                self.set_state(AgentState::Idle).await?;
-            }
-            HostMessage::Configure { .. } => {}
-            HostMessage::ApprovePlan => {
-                self.execute_plan("approved".into()).await?;
-            }
-            HostMessage::UserInputResponse(r) => {
-                self.handle_user_response(r).await?;
-            }
-        }
         Ok(())
     }
 
@@ -1506,13 +1505,6 @@ impl Agent {
             )
         };
 
-        let _ = self
-            .event_tx
-            .send(AgentMessage::StateChanged {
-                state: "compacting".to_string(),
-            })
-            .await;
-
         let mut rx = self.main_provider.stream_completion(
             ChatInput {
                 system: COMPACTION_PROMPT.to_string(),
@@ -1549,22 +1541,16 @@ impl Agent {
         };
 
         let compacted_message = format!("[Session summary]\n{}", summary.to_system_message());
-        let _ = self.session.append(&SessionEntry::Compaction {
+        let _ = self.append_session_entry(&SessionEntry::Compaction {
             summary: summary.to_system_message(),
             part,
             ts: now_ts(),
         });
-        self.history = std::iter::once(ChatMessage::text("user", compacted_message))
+        self.history = std::iter::once(ChatMessage::text("system", compacted_message))
             .chain(recent.into_iter())
             .collect();
         self.current_tokens = self.estimated_context_tokens_now(None);
 
-        let _ = self
-            .event_tx
-            .send(AgentMessage::StateChanged {
-                state: "processing".to_string(),
-            })
-            .await;
         Ok(())
     }
 
@@ -1579,40 +1565,14 @@ impl Agent {
         Ok(())
     }
 
-    pub async fn start_planning(&mut self, user_message: String) -> anyhow::Result<()> {
-        self.set_state(AgentState::Planning).await?;
-        let title = self
-            .agent_definition
-            .as_ref()
-            .map(|definition| format!("{} draft", definition.name))
-            .unwrap_or_else(|| "planning draft".to_string());
-        let body = "Planning session started. Waiting for a concrete plan to be persisted.";
-        let _ = self.persist_plan_markdown(&title, &user_message, body);
-        Ok(())
-    }
-
     pub async fn handle_user_response(&mut self, _response: String) -> anyhow::Result<()> {
         match &self.state {
-            AgentState::AwaitingPlanApproval => {
-                self.set_state(AgentState::ExecutingPlan).await?;
-            }
             AgentState::AwaitingUserInput => {
                 self.pending_user_response = Some(_response);
                 self.set_state(AgentState::Processing).await?;
             }
             _ => {}
         }
-        Ok(())
-    }
-
-    pub async fn execute_plan(&mut self, plan: String) -> anyhow::Result<()> {
-        let title = self
-            .agent_definition
-            .as_ref()
-            .map(|definition| format!("{} execution", definition.name))
-            .unwrap_or_else(|| "plan execution".to_string());
-        let _ = self.persist_plan_markdown(&title, "Approved plan", &plan);
-        self.set_state(AgentState::ExecutingPlan).await?;
         Ok(())
     }
 
@@ -1999,6 +1959,7 @@ pub struct AgentBuilder {
     agent_definition: Option<AgentDefinition>,
     host_rx: Option<mpsc::UnboundedReceiver<HostMessage>>,
     injection_rx: Option<mpsc::UnboundedReceiver<String>>,
+    injection_tx: Option<mpsc::UnboundedSender<String>>,
     cancel_token: Option<CancellationToken>,
     model_name: Option<String>,
     provider_id: Option<String>,
@@ -2024,6 +1985,7 @@ impl AgentBuilder {
             agent_definition: None,
             host_rx: None,
             injection_rx: None,
+            injection_tx: None,
             cancel_token: None,
             model_name: None,
             provider_id: None,
@@ -2047,6 +2009,11 @@ impl AgentBuilder {
 
     pub fn injection_receiver(mut self, rx: mpsc::UnboundedReceiver<String>) -> Self {
         self.injection_rx = Some(rx);
+        self
+    }
+
+    pub fn injection_sender(mut self, tx: mpsc::UnboundedSender<String>) -> Self {
+        self.injection_tx = Some(tx);
         self
     }
 
@@ -2180,6 +2147,7 @@ impl AgentBuilder {
             agent_definition,
             host_rx,
             injection_rx,
+            injection_tx: _injection_tx,
             cancel_token,
             model_name,
             provider_id,
@@ -2208,26 +2176,37 @@ impl AgentBuilder {
         std::fs::create_dir_all(&plans_dir)?;
         let session = SessionStore::new_in_dir(&base_dir, &sid)?;
         let tool_timeout = config.tool_timeout_seconds;
-        let history = session
-            .load()?
-            .into_iter()
-            .filter_map(|entry| match entry {
-                SessionEntry::User { content, .. } => Some(ChatMessage::text("user", content)),
-                SessionEntry::Assistant { content, .. } => {
-                    Some(ChatMessage::text("assistant", content))
+        let entries = session.load()?;
+        let mut history = Vec::new();
+        for entry in entries {
+            match entry {
+                SessionEntry::User { content, .. } => {
+                    history.push(ChatMessage::text("user", content));
                 }
-                SessionEntry::Compaction { summary, .. } => Some(ChatMessage::text(
-                    "user",
-                    format!("[Session summary]\n{}", summary),
-                )),
-                SessionEntry::ToolCall { .. }
-                | SessionEntry::Attachment { .. }
+                SessionEntry::Assistant { content, .. } => {
+                    history.push(ChatMessage::text("assistant", content));
+                }
+                SessionEntry::ToolCall {
+                    name, result, ..
+                } => {
+                    history.push(ChatMessage::text(
+                        "user",
+                        format!("[Tool: {}]\n{}\n\n", name, result),
+                    ));
+                }
+                SessionEntry::Compaction { summary, .. } => {
+                    history.push(ChatMessage::text(
+                        "user",
+                        format!("[Session summary]\n{}", summary),
+                    ));
+                }
+                SessionEntry::Attachment { .. }
                 | SessionEntry::Artifact { .. }
                 | SessionEntry::SessionStart { .. }
                 | SessionEntry::SessionMeta { .. }
-                | SessionEntry::CompactionLink { .. } => None,
-            })
-            .collect::<Vec<_>>();
+                | SessionEntry::CompactionLink { .. } => {}
+            }
+        }
         let persisted_entries = session.load()?;
         let todo_list = TodoList::load_from_path(&todo_path).unwrap_or_default();
         let permission_mode = agent_definition
@@ -2258,16 +2237,24 @@ impl AgentBuilder {
             Some(full_system_prompt.as_str()),
         );
 
+        // Create internal channel for tool-generated notifications (background task completions).
+        // The builder's external injection_tx (if any) is kept separate for other use cases.
+        let (tool_tx, tool_rx) = mpsc::unbounded_channel::<String>();
+
         Ok(Agent {
             config,
             state: AgentState::Idle,
             main_provider,
             oracle_provider,
-            tool_executor: ToolExecutor::new_with_host_capabilities(
-                tool_timeout,
-                host_capabilities_manifest,
-                image_analysis_runtime,
-            ),
+            tool_executor: {
+                let mut te = ToolExecutor::new_with_host_capabilities(
+                    tool_timeout,
+                    host_capabilities_manifest,
+                    image_analysis_runtime,
+                );
+                te.injection_tx = Some(tool_tx);
+                te
+            },
             mcp_executor,
             event_tx,
             host_rx,
@@ -2289,11 +2276,13 @@ impl AgentBuilder {
             pending_system_reminders: Vec::new(),
             cancel: cancel_token.unwrap_or_else(CancellationToken::new),
             injection_rx,
+            tool_injection_rx: Some(tool_rx),
             files_read_this_session: std::collections::HashSet::new(),
             oracle_call_count: 0,
             rewind_store: crate::tools::rewind::RewindStore::new(),
             model_name,
             provider_id,
+            cached_context_token_estimate: current_tokens,
         })
     }
 }
@@ -2349,7 +2338,7 @@ impl Agent {
             lines.push(format!("- {}: {}", role, snippet));
         }
 
-        Some(ChatMessage::text("assistant", lines.join("\n")))
+        Some(ChatMessage::text("user", lines.join("\n")))
     }
 
     fn windowed_history(&self) -> Vec<ChatMessage> {
@@ -2408,6 +2397,20 @@ impl Agent {
         for (index, message) in self.history.iter().enumerate() {
             if included[index] {
                 windowed.push(message.clone());
+            }
+        }
+
+        // Ensure the history never starts with an assistant message (invalid for LLM APIs).
+        // If the first message is assistant, prepend a synthetic user context message.
+        if let Some(first) = windowed.first() {
+            if first.role == "assistant" {
+                windowed.insert(
+                    0,
+                    ChatMessage::text(
+                        "user",
+                        "[Context from prior conversation]",
+                    ),
+                );
             }
         }
 
