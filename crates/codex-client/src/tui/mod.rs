@@ -32,9 +32,10 @@ use codex_common::{
     store_provider_api_key,
 };
 use codex_common::{
-    build_system_prompt_with_workspace, ChatMessage, ClientMessage, MessageRole,
-    PromptExecutionMode, PromptProfile, PromptWorkload, ServerMessage, Session, ToolExecution,
-    ToolExecutionResult, ToolMetadata, ToolPermissions, ToolStatus, ToolType,
+    build_memory_prompt_with_roots, build_system_prompt_with_workspace, ChatMessage, ClientMessage,
+    MemoryRoot, MemoryScope, MessageRole, PromptExecutionMode, PromptProfile, PromptWorkload,
+    ServerMessage, Session, ToolExecution, ToolExecutionResult, ToolMetadata, ToolPermissions,
+    ToolStatus, ToolType,
 };
 use codex_common::{expand_env_placeholders, load_dotenv_for_path};
 use codex_core::{
@@ -5440,10 +5441,6 @@ impl App {
                 };
                 let provider = create_provider(config);
                 let cwd = std::env::current_dir().ok();
-                let system_prompt = build_system_prompt_with_workspace(
-                    &Self::current_prompt_profile(connection_mode.as_str()),
-                    cwd.as_deref(),
-                );
                 let mode_str = self.active_session().map_or("chat".to_string(), |s| s.mode.clone());
                 let permission_mode = match mode_str.as_str() {
                     "auto" => PermissionMode::BypassPermissions,
@@ -5459,6 +5456,41 @@ impl App {
                             .or_else(|| Some(path.to_path_buf()))
                     })
                     .unwrap_or_else(|| std::path::PathBuf::from("."));
+
+                // Set up memory directories
+                let global_memory_dir = dirs::home_dir()
+                    .map(|h| h.join(".blazer").join("memory"))
+                    .unwrap_or_else(|| std::path::PathBuf::from(".blazer/memory"));
+                let _ = std::fs::create_dir_all(&global_memory_dir);
+                let workspace_memory_dir = workspace_dir.join(".blazer").join("memory");
+                let _ = std::fs::create_dir_all(&workspace_memory_dir);
+
+                let base_system_prompt = build_system_prompt_with_workspace(
+                    &Self::current_prompt_profile(connection_mode.as_str()),
+                    cwd.as_deref(),
+                );
+
+                // Build memory prompt from all memory roots
+                let memory_prompt = build_memory_prompt_with_roots(
+                    cwd.as_deref(),
+                    &[
+                        MemoryRoot::new(workspace_memory_dir.clone(), MemoryScope::Workspace),
+                        MemoryRoot::new(
+                            global_memory_dir.join("platform").join("tui"),
+                            MemoryScope::Platform,
+                        ),
+                        MemoryRoot::new(global_memory_dir.clone(), MemoryScope::Global),
+                    ],
+                );
+                let system_prompt = if memory_prompt.is_empty() {
+                    base_system_prompt
+                } else {
+                    format!("{}\n\n{}", base_system_prompt, memory_prompt)
+                };
+
+                let local_memory_manifest =
+                    build_local_memory_manifest(&workspace_dir, &global_memory_dir);
+
                 let session_store_dir = codex_core::blazer_sessions_dir_for_project(&workspace_dir);
                 let workspace_root = session_store_dir
                     .parent()
@@ -5472,6 +5504,7 @@ impl App {
                 let mut builder = AgentBuilder::new()
                     .main_provider(provider)
                     .system_prompt(system_prompt)
+                    .host_capabilities_manifest(local_memory_manifest)
                     .session_id(session_id.clone())
                     .session_store_dir(session_store_dir.clone())
                     .workspace_root(workspace_root)
@@ -7158,6 +7191,24 @@ fn try_paste_image_from_clipboard() -> Option<String> {
     None
 }
 
+/// Build a minimal host capabilities manifest JSON for local TUI usage.
+/// Only includes the `memory` section — enough for memory_index/read/save to work.
+fn build_local_memory_manifest(
+    workspace_dir: &std::path::Path,
+    global_memory_dir: &std::path::Path,
+) -> String {
+    let workspace_memory = workspace_dir.join(".blazer").join("memory");
+    let platform_memory = global_memory_dir.join("platform").join("tui");
+    serde_json::json!({
+        "memory": {
+            "workspace": workspace_memory.display().to_string(),
+            "platform": platform_memory.display().to_string(),
+            "global": global_memory_dir.display().to_string(),
+        }
+    })
+    .to_string()
+}
+
 /// `/attach [path]` — attach from clipboard (no arg) or from a file path.
 /// Returns Ok(tmp_path) or Err(user-facing message).
 fn attach_image(path_arg: Option<&str>) -> Result<String, String> {
@@ -8218,5 +8269,26 @@ mod server_attachment_tests {
         let result = super::images_to_data_urls_sync(&[("/tmp/test.png", bytes)]);
         assert_eq!(result.len(), 1);
         assert!(result[0].starts_with("data:image/png;name=test.png;base64,"));
+    }
+}
+
+#[cfg(test)]
+mod memory_manifest_tests {
+    #[test]
+    fn build_local_memory_manifest_json_has_memory_section() {
+        let manifest = super::build_local_memory_manifest(
+            std::path::Path::new("/tmp/workspace"),
+            std::path::Path::new("/tmp/global_memory"),
+        );
+        let v: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        assert!(v.get("memory").is_some());
+        assert_eq!(
+            v["memory"]["workspace"].as_str().unwrap(),
+            "/tmp/workspace/.blazer/memory"
+        );
+        assert_eq!(
+            v["memory"]["global"].as_str().unwrap(),
+            "/tmp/global_memory"
+        );
     }
 }
