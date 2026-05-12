@@ -42,8 +42,8 @@ mod session_manager;
 mod sessions;
 
 use backend::{
-    BackendManager, RefreshModelsRequest, SelectBackendRequest, UpdateBackendRequest,
-    UpdateBackendRoutesRequest,
+    AddProviderRequest, BackendManager, RefreshModelsRequest, SelectBackendRequest,
+    UpdateBackendRequest, UpdateBackendRoutesRequest,
 };
 use codex_mcp::McpDetectionHook;
 use config::Config;
@@ -768,6 +768,7 @@ async fn main() -> Result<()> {
         .route("/api/backend/update", post(update_backend_handler))
         .route("/api/backend/routes", post(update_backend_routes_handler))
         .route("/api/backend/refresh-models", post(refresh_models_handler))
+        .route("/api/backend/add-provider", post(add_provider_handler))
         .route("/api/backend/complete", post(backend_complete_handler))
         .route("/api/tools", get(tools_handler))
         .route("/api/tools/schema", get(tool_schema_handler))
@@ -1061,6 +1062,16 @@ async fn refresh_models_handler(
     Json(request): Json<RefreshModelsRequest>,
 ) -> impl IntoResponse {
     match state.backend.refresh_models(request).await {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+async fn add_provider_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<AddProviderRequest>,
+) -> impl IntoResponse {
+    match state.backend.add_provider(request).await {
         Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
         Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
     }

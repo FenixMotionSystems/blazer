@@ -24,7 +24,7 @@ use anyhow::Result;
 use codex_common::llm::{
     create_provider, fetch_openai_compat_models, load_direct_provider_catalog,
     resolve_direct_provider, ChatInput, ChatMessage as LlmChatMessage, ProviderConfig,
-    ProviderKind, StreamEvent,
+    ProviderKind, StreamEvent, DIRECT_PROVIDER_PRESETS,
 };
 use codex_common::ClientSurface;
 use codex_common::{
@@ -3061,6 +3061,8 @@ impl App {
             if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() {
                 modal.api_key_step = Some(ApiKeyStep {
                     provider_id: entry.provider_id.clone(),
+                    label: entry.label.clone(),
+                    api_key_env: entry.api_key_env.clone(),
                     source: entry.source,
                     input: String::new(),
                     cursor: 0,
@@ -3143,6 +3145,29 @@ impl App {
                     }
                 }
             }
+            ProviderPickerSource::ServerAddable => {
+                let server_url = Self::resolved_server_url();
+                match Self::add_server_provider(&server_url, &provider_id, &api_key) {
+                    Ok(()) => {
+                        self.close_modal();
+                        // Refrescar el estado del server con el nuevo provider
+                        if let Ok(updated) = self.refresh_server_backend_state() {
+                            let _ = self.remember_server_backend_selection(
+                                &updated.active_provider_id,
+                                updated.active_model.as_deref(),
+                            );
+                        }
+                        format!(
+                            "Provider '{}' añadido al server y API key guardada.",
+                            provider_id
+                        )
+                    }
+                    Err(error) => {
+                        self.close_modal();
+                        format!("No se pudo añadir el provider al server: {}", error)
+                    }
+                }
+            }
         };
 
         self.push_system_message(msg);
@@ -3184,6 +3209,42 @@ impl App {
         })
     }
 
+    /// Añade un preset conocido al server enviando su API key vía `/api/backend/add-provider`.
+    fn add_server_provider(
+        server_url: &str,
+        provider_id: &str,
+        api_key: &str,
+    ) -> std::result::Result<(), String> {
+        let base = Self::server_http_base_url(server_url);
+        let provider_id = provider_id.trim().to_string();
+        let api_key = api_key.trim().to_string();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let payload = serde_json::json!({
+                    "id": provider_id,
+                    "apiKey": api_key,
+                });
+                let res = reqwest::Client::new()
+                    .post(format!("{}/api/backend/add-provider", base))
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !res.status().is_success() {
+                    return Err(format!("HTTP {}", res.status()));
+                }
+                let value = res
+                    .json::<serde_json::Value>()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+                    return Err(error.to_string());
+                }
+                Ok(())
+            })
+        })
+    }
+
     fn open_provider_picker(&mut self) -> String {
         match Self::resolved_connection_mode().as_str() {
             "server" => {
@@ -3191,13 +3252,21 @@ impl App {
                 match self.refresh_server_backend_state() {
                     Ok(state) => {
                         let active = state.active_provider_id.clone();
-                        let entries = state
+                        // IDs ya configurados en el server
+                        let configured_ids: std::collections::HashSet<String> = state
+                            .providers
+                            .iter()
+                            .map(|p| p.id.clone())
+                            .collect();
+
+                        let mut entries: Vec<ProviderPickerEntry> = state
                             .providers
                             .iter()
                             .map(|provider| ProviderPickerEntry {
-                                label: provider_kind_label(&provider.provider).to_string(),
+                                label: provider.label.clone(),
                                 detail: format!(
-                                    "{} · {}",
+                                    "{} · {} · {}",
+                                    provider_kind_label(&provider.provider),
                                     provider
                                         .active_model
                                         .clone()
@@ -3208,8 +3277,25 @@ impl App {
                                 current: provider.id == active,
                                 source: ProviderPickerSource::Server,
                                 api_key_configured: provider.api_key_configured,
+                                api_key_env: provider.api_key_env.clone(),
                             })
-                            .collect::<Vec<_>>();
+                            .collect();
+
+                        // Añadir presets conocidos que no están configurados en el server
+                        for preset in DIRECT_PROVIDER_PRESETS {
+                            if !configured_ids.contains(preset.id) {
+                                entries.push(ProviderPickerEntry {
+                                    label: preset.label.to_string(),
+                                    detail: preset.base_url.to_string(),
+                                    provider_id: preset.id.to_string(),
+                                    current: false,
+                                    source: ProviderPickerSource::ServerAddable,
+                                    api_key_configured: false,
+                                    api_key_env: preset.api_key_env.map(|s| s.to_string()),
+                                });
+                            }
+                        }
+
                         self.open_provider_picker_modal(
                             "Providers",
                             format!("Server {}", server_url),
@@ -3252,6 +3338,7 @@ impl App {
                                     .unwrap_or_else(|| "sin modelo por defecto".into())
                             ),
                             current: current_provider.as_deref() == Some(entry.id.as_str()),
+                            api_key_env: entry.api_key_env.clone(),
                             provider_id: entry.id,
                             source: ProviderPickerSource::Direct,
                             api_key_configured,
@@ -4331,9 +4418,11 @@ impl App {
         ws_tx: tokio::sync::mpsc::UnboundedSender<WsMessage>,
     ) -> std::result::Result<(), String> {
         let ws_url = Self::server_chat_ws_url(&server_url);
+        tracing::info!(url = %ws_url, "connecting to server WS");
         let (mut socket, _) = connect_async(&ws_url)
             .await
             .map_err(|e| format!("No se pudo conectar al server {}: {}", ws_url, e))?;
+        tracing::info!(url = %ws_url, "WS connected");
 
         // Send Hello to declare local tool execution capability
         let hello = ClientMessage::Hello {
@@ -4386,17 +4475,32 @@ impl App {
                 frame = socket.next() => {
                     let frame = match frame {
                         Some(f) => f,
-                        None => break,
+                        None => {
+                            tracing::warn!("WS stream ended (server closed connection)");
+                            break;
+                        }
                     };
-                    let message = frame.map_err(|e| format!("WS error: {}", e))?;
+                    let message = frame.map_err(|e| {
+                        tracing::error!(error = %e, "WS frame error");
+                        format!("WS error: {}", e)
+                    })?;
                     let text = match message {
                         WsMessage::Text(text) => text,
-                        WsMessage::Close(_) => break,
-                        _ => continue,
+                        WsMessage::Close(frame) => {
+                            tracing::info!(frame = ?frame, "WS Close frame received");
+                            break;
+                        }
+                        other => {
+                            tracing::debug!(kind = ?std::mem::discriminant(&other), "non-text WS frame, skipping");
+                            continue;
+                        }
                     };
 
                     let server_msg =
-                        serde_json::from_str::<ServerMessage>(&text).map_err(|e| e.to_string())?;
+                        serde_json::from_str::<ServerMessage>(&text).map_err(|e| {
+                            tracing::error!(error = %e, raw = %text, "failed to parse server message");
+                            e.to_string()
+                        })?;
 
                     let mapped = match server_msg {
                         ServerMessage::SessionUpdated { session } => {
@@ -4522,9 +4626,13 @@ impl App {
                             agent_msg,
                             AgentMessage::ResponseComplete { .. } | AgentMessage::Error { .. }
                         );
+                        tracing::debug!(msg_type = ?std::mem::discriminant(&agent_msg), terminal, "sending agent event to TUI");
                         tx.send(agent_msg)
                             .await
-                            .map_err(|e| format!("No se pudo actualizar la TUI: {}", e))?;
+                            .map_err(|e| {
+                                tracing::error!(error = %e, "failed to send agent event to TUI channel");
+                                format!("No se pudo actualizar la TUI: {}", e)
+                            })?;
                         if terminal {
                             saw_terminal = true;
                             // Don't close immediately — server may send SessionUpdated
@@ -5440,17 +5548,38 @@ impl App {
                 let input = user_input.clone();
                 let session_id = session_id.clone();
                 let server_url = Self::resolved_server_url();
+                tracing::info!(server_url = %server_url, session_id = %session_id, "sending message via server WS");
                 let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
                 self.server_ws_tx = Some(cmd_tx.clone());
                 let tool_executor = Arc::clone(&self.tool_executor);
                 let images = pending_images.clone();
                 tokio::spawn(async move {
+                    tracing::debug!("stream_via_server task started");
                     if let Err(message) =
                         Self::stream_via_server(server_url, input, Some(session_id), images, tx.clone(), cmd_rx, tool_executor, cmd_tx)
                             .await
                     {
+                        tracing::error!(error = %message, "stream_via_server error");
                         let _ = tx.send(AgentMessage::Error { message }).await;
+                    } else {
+                        tracing::debug!("stream_via_server completed ok");
                     }
+                });
+                // Forward events from rx to session_events_tx (same pattern as direct mode)
+                let events_tx = self.session_events_tx.clone();
+                let sid = self.active_session_id.clone().unwrap_or_default();
+                tokio::spawn(async move {
+                    tracing::debug!(session = %sid, "server-mode event forwarder started");
+                    let mut count = 0usize;
+                    while let Some(msg) = rx.recv().await {
+                        count += 1;
+                        tracing::debug!(session = %sid, n = count, msg_type = ?std::mem::discriminant(&msg), "forwarding agent event");
+                        if events_tx.send((sid.clone(), msg)).is_err() {
+                            tracing::warn!(session = %sid, "session_events_tx closed, stopping forwarder");
+                            break;
+                        }
+                    }
+                    tracing::debug!(session = %sid, total = count, "server-mode event forwarder done");
                 });
             }
             _ => {
@@ -5601,9 +5730,11 @@ impl App {
     fn handle_session_agent_message(&mut self, session_id: &str, msg: AgentMessage) {
         // Route to the correct session; if it doesn't exist, silently drop
         if !self.sessions.contains_key(session_id) {
+            tracing::warn!(session_id = %session_id, "received agent event for unknown session, dropping");
             return;
         }
         let is_active = self.active_session_id.as_deref() == Some(session_id);
+        tracing::debug!(session_id = %session_id, is_active, msg_type = ?std::mem::discriminant(&msg), "agent event received");
 
         match msg {
             AgentMessage::ThinkingChunk(content) => {
@@ -7722,6 +7853,14 @@ pub async fn run_app<B: Backend>(
                                 }
                             }
                         }
+                        (KeyCode::Enter, KeyModifiers::SHIFT) => {
+                            if app.modal.is_none() && app.startup_complete {
+                                if let Some(s) = app.active_session_mut() {
+                                    s.input.insert(s.input_cursor, '\n');
+                                    s.input_cursor += 1;
+                                }
+                            }
+                        }
                         (KeyCode::Enter, KeyModifiers::NONE) => {
                             if app.modal.is_some() && app.startup_complete {
                                 if app.confirm_model_picker().await {
@@ -7757,7 +7896,7 @@ pub async fn run_app<B: Backend>(
                                     app.apply_mode_selection(selected);
                                 } else if app.active_session().map_or(false, |s| s.pending_user_question.is_some()) {
                                     app.submit_pending_user_answer();
-                                } else if app.active_session().map_or(true, |s| s.pending_approvals.is_empty()) {
+                                } else if app.active_session().map_or(false, |s| !s.pending_approvals.is_empty()) {
                                     if app.deny_input.is_some() {
                                         // Submit deny with optional reason
                                         let reason = app.deny_input.take().unwrap_or_default();
@@ -7805,7 +7944,9 @@ pub async fn run_app<B: Backend>(
                                             }
                                         }
                                     }
-                                } else {
+                                } else if app.active_session().map_or(true, |s| s.pending_approvals.is_empty()) {
+                                    let input_preview = app.active_session().map(|s| s.input.chars().take(60).collect::<String>()).unwrap_or_default();
+                                    tracing::info!(input = %input_preview, "Enter pressed → handle_submit");
                                     app.handle_submit().await;
                                 }
                             }
@@ -7853,9 +7994,8 @@ pub async fn run_app<B: Backend>(
                                     continue;
                                 }
                                 // Approval keys: 1/2/3 when pending and input empty
-                                if app.active_session().map_or(true, |s| s.pending_approvals.is_empty())
-                                    || app.active_session().map_or(false, |s| !s.input.is_empty()) {
-                                } else {
+                                if app.active_session().map_or(false, |s| !s.pending_approvals.is_empty())
+                                    && app.active_session().map_or(true, |s| s.input.is_empty()) {
                                     match c {
                                         '1' => {
                                             app.approval_selected = 0;
@@ -8216,7 +8356,7 @@ pub async fn run_app<B: Backend>(
                                         cur - 1
                                     });
                                 }
-                            } else if app.active_session().map_or(true, |s| s.pending_approvals.is_empty()) && app.deny_input.is_none()
+                            } else if app.active_session().map_or(false, |s| !s.pending_approvals.is_empty()) && app.deny_input.is_none()
                             {
                                 // Navigate approval options
                                 app.approval_selected = if app.approval_selected == 0 {
@@ -8266,7 +8406,7 @@ pub async fn run_app<B: Backend>(
                                     question.selected_option =
                                         Some((cur + 1) % question.options.len());
                                 }
-                            } else if app.active_session().map_or(true, |s| s.pending_approvals.is_empty()) && app.deny_input.is_none()
+                            } else if app.active_session().map_or(false, |s| !s.pending_approvals.is_empty()) && app.deny_input.is_none()
                             {
                                 // Navigate approval options
                                 app.approval_selected = (app.approval_selected + 1) % 3;

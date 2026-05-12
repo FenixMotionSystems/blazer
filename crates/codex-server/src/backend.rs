@@ -5,7 +5,9 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use codex_common::llm::{create_provider, fetch_openai_compat_models, LlmProvider};
+use codex_common::llm::{
+    create_provider, fetch_openai_compat_models, LlmProvider, DIRECT_PROVIDER_PRESETS,
+};
 use codex_common::{remove_provider_credential, resolve_provider_api_key, store_provider_api_key};
 
 use crate::config::{Config, LlmConfig, ProviderSource};
@@ -115,6 +117,14 @@ pub struct UpdateBackendRequest {
     pub api_key: Option<String>,
     #[serde(default)]
     pub api_key_env: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddProviderRequest {
+    pub id: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -554,6 +564,64 @@ impl BackendManager {
 
     pub fn allow_outbound_api(&self) -> bool {
         self.allow_outbound_api
+    }
+
+    /// Añade un preset conocido (de `DIRECT_PROVIDER_PRESETS`) al runtime del server,
+    /// guardando la API key en el auth store.
+    pub async fn add_provider(&self, request: AddProviderRequest) -> Result<BackendStateView> {
+        let id = request.id.trim().to_lowercase();
+        if id.is_empty() {
+            return Err(anyhow!("provider id cannot be empty"));
+        }
+
+        // Buscar el preset
+        let preset = DIRECT_PROVIDER_PRESETS
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| anyhow!("no known preset for provider id '{}'", id))?;
+
+        // Guardar la API key si se proporcionó
+        let api_key = request.api_key.as_deref().unwrap_or("").trim().to_string();
+        if !api_key.is_empty() {
+            let _ = store_provider_api_key(&self.auth_primary_namespace, &id, &api_key);
+        }
+
+        // Construir el LlmConfig a partir del preset
+        let mut config = crate::config::LlmConfig {
+            label: Some(preset.label.to_string()),
+            provider: "openai_compat".to_string(),
+            source: crate::config::ProviderSource::Cloud,
+            base_url: preset.base_url.to_string(),
+            model_name: Some(preset.default_model.to_string()),
+            models: vec![preset.default_model.to_string()],
+            api_key: if api_key.is_empty() { None } else { Some(api_key) },
+            api_key_env: preset.api_key_env.map(|s| s.to_string()),
+            context_size: preset.context_size.unwrap_or(4096),
+            temperature: 0.7,
+            max_tokens: 4096,
+            top_p: 0.95,
+            stop_sequences: vec![],
+            vision_supported: false,
+        };
+
+        // Intentar resolver API key desde env si no se dio una
+        if config.api_key.is_none() {
+            if let Some(key) = resolve_provider_api_key(&self.auth_namespaces, &id) {
+                config.api_key = Some(key);
+            }
+        }
+
+        let runtime = Self::build_runtime_provider(&id, config, &self.auth_namespaces)?;
+
+        {
+            let mut providers = self.providers.write().await;
+            providers.insert(id.clone(), runtime);
+        }
+
+        // Activar el nuevo provider
+        *self.active_provider_id.write().await = id;
+
+        self.snapshot().await
     }
 }
 

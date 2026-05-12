@@ -106,6 +106,8 @@ pub struct ProviderPickerModal {
 #[derive(Clone)]
 pub struct ApiKeyStep {
     pub provider_id: String,
+    pub label: String,
+    pub api_key_env: Option<String>,
     pub source: ProviderPickerSource,
     pub input: String,
     pub cursor: usize,
@@ -120,12 +122,16 @@ pub struct ProviderPickerEntry {
     pub source: ProviderPickerSource,
     /// False when the provider is known to require an API key but none is configured.
     pub api_key_configured: bool,
+    /// Env var name that holds the API key, shown as hint during key entry.
+    pub api_key_env: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ProviderPickerSource {
     Server,
     Direct,
+    /// Preset conocido que aún no está configurado en el server.
+    ServerAddable,
 }
 
 pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
@@ -225,26 +231,37 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
 
     if let Some(step) = &modal.api_key_step {
         // Render API key input mode
+        let env_hint = step
+            .api_key_env
+            .as_deref()
+            .map(|e| format!("  o bien: export {}=<tu-key>", e))
+            .unwrap_or_default();
+        let info_text = format!(
+            "Provider: {}  ({})\nPega tu API key y pulsa Enter{}",
+            step.label, step.provider_id, env_hint
+        );
+        let info_lines = info_text.lines().count() as u16;
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(2), // Info
-                Constraint::Length(3), // Input
-                Constraint::Min(0),    // Help
+                Constraint::Length(info_lines.max(2)), // Info
+                Constraint::Length(3),                 // Input
+                Constraint::Min(0),                    // Help
             ])
             .split(inner);
 
         f.render_widget(
-            Paragraph::new(format!(
-                "Configurando API key para: {}\nUsa el formato: <API_KEY>",
-                step.provider_id
-            ))
-            .style(Style::default().fg(theme.fg)),
+            Paragraph::new(info_text).style(Style::default().fg(theme.fg)),
             chunks[0],
         );
 
+        let masked: String = if step.input.len() > 8 {
+            format!("{}…{}", &step.input[..4], &step.input[step.input.len()-4..])
+        } else {
+            "*".repeat(step.input.len())
+        };
         f.render_widget(
-            Paragraph::new(step.input.clone())
+            Paragraph::new(if step.input.is_empty() { step.input.clone() } else { masked })
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
@@ -256,7 +273,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
         );
 
         f.render_widget(
-            Paragraph::new("\n[Enter] Guardar  [Esc] Cancelar")
+            Paragraph::new("[Enter] Guardar y activar  [Esc] Cancelar")
                 .style(Style::default().fg(theme.fg_dim)),
             chunks[2],
         );
@@ -287,13 +304,35 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
             chunks[1],
         );
 
+        // Determinar si hay algún entry ServerAddable para insertar separador
+        let first_addable_pos = modal
+            .filtered_indices
+            .iter()
+            .enumerate()
+            .find(|(_, &idx)| {
+                modal.entries[idx].source == ProviderPickerSource::ServerAddable
+            })
+            .map(|(pos, _)| pos);
+
         let items: Vec<ListItem> = modal
             .filtered_indices
             .iter()
             .enumerate()
-            .map(|(i, &idx)| {
+            .flat_map(|(i, &idx)| {
                 let entry = &modal.entries[idx];
                 let is_selected = i == modal.selected;
+
+                // Insertar separador antes del primer ServerAddable
+                let separator: Option<ListItem> = if Some(i) == first_addable_pos {
+                    Some(ListItem::new(vec![
+                        Line::from(vec![Span::styled(
+                            "  ── Providers disponibles para añadir ──────────────",
+                            Style::default().fg(theme.fg_dim),
+                        )]),
+                    ]))
+                } else {
+                    None
+                };
 
                 let mut spans = vec![
                     Span::styled(
@@ -316,30 +355,43 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                     ),
                 ];
 
-                if entry.current {
+                if entry.source == ProviderPickerSource::ServerAddable {
                     spans.push(Span::styled(
-                        " [ACTIVO] ",
+                        " [+AÑADIR] ",
                         if is_selected {
                             Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
                         } else {
                             Style::default()
-                                .fg(Color::Green)
+                                .fg(theme.accent)
                                 .add_modifier(Modifier::BOLD)
                         },
                     ));
-                }
+                } else {
+                    if entry.current {
+                        spans.push(Span::styled(
+                            " [ACTIVO] ",
+                            if is_selected {
+                                Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default()
+                                    .fg(Color::Green)
+                                    .add_modifier(Modifier::BOLD)
+                            },
+                        ));
+                    }
 
-                if !entry.api_key_configured {
-                    spans.push(Span::styled(
-                        " NO KEY! ",
-                        if is_selected {
-                            Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default()
-                                .fg(theme.error)
-                                .add_modifier(Modifier::BOLD)
-                        },
-                    ));
+                    if !entry.api_key_configured {
+                        spans.push(Span::styled(
+                            " NO KEY! ",
+                            if is_selected {
+                                Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default()
+                                    .fg(theme.error)
+                                    .add_modifier(Modifier::BOLD)
+                            },
+                        ));
+                    }
                 }
 
                 let detail_style = if is_selected {
@@ -348,7 +400,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                     Style::default().fg(theme.fg_dim)
                 };
 
-                ListItem::new(vec![
+                let item = ListItem::new(vec![
                     Line::from(spans),
                     Line::from(vec![Span::styled(
                         format!("  {}", entry.detail),
@@ -359,7 +411,13 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                     Style::default().bg(theme.primary).fg(theme.bg)
                 } else {
                     Style::default()
-                })
+                });
+
+                if let Some(sep) = separator {
+                    vec![sep, item]
+                } else {
+                    vec![item]
+                }
             })
             .collect();
 

@@ -200,6 +200,7 @@ pub struct DirectProviderPreset {
     pub base_url: &'static str,
     pub default_model: &'static str,
     pub context_size: Option<u32>,
+    pub api_key_env: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -251,6 +252,7 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
         base_url: "https://openrouter.ai/api/v1",
         default_model: "anthropic/claude-sonnet-4",
         context_size: None,
+        api_key_env: Some("OPENROUTER_API_KEY"),
     },
     DirectProviderPreset {
         id: "minimax",
@@ -258,6 +260,7 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
         base_url: "https://api.minimax.io/v1",
         default_model: "minimax-m2.7",
         context_size: Some(200_000),
+        api_key_env: Some("MINIMAX_API_KEY"),
     },
     DirectProviderPreset {
         id: "openai",
@@ -265,6 +268,7 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
         base_url: "https://api.openai.com/v1",
         default_model: "gpt-4o-mini",
         context_size: None,
+        api_key_env: Some("OPENAI_API_KEY"),
     },
     DirectProviderPreset {
         id: "ollama",
@@ -272,6 +276,7 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
         base_url: "http://localhost:11434",
         default_model: "llama3.2",
         context_size: None,
+        api_key_env: None,
     },
     DirectProviderPreset {
         id: "lmstudio",
@@ -279,6 +284,7 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
         base_url: "http://localhost:1234",
         default_model: "local-model",
         context_size: None,
+        api_key_env: None,
     },
     DirectProviderPreset {
         id: "llamacpp",
@@ -286,6 +292,39 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
         base_url: "http://localhost:8081",
         default_model: "local-model",
         context_size: None,
+        api_key_env: None,
+    },
+    DirectProviderPreset {
+        id: "opencode-go",
+        label: "OpenCode Go",
+        base_url: "https://opencode.ai/zen/go/v1",
+        default_model: "opencode-go/kimi-k2.6",
+        context_size: Some(131_072),
+        api_key_env: Some("OPENCODE_API_KEY"),
+    },
+    DirectProviderPreset {
+        id: "deepseek",
+        label: "DeepSeek",
+        base_url: "https://api.deepseek.com/v1",
+        default_model: "deepseek-chat",
+        context_size: None,
+        api_key_env: Some("DEEPSEEK_API_KEY"),
+    },
+    DirectProviderPreset {
+        id: "anthropic",
+        label: "Anthropic",
+        base_url: "https://api.anthropic.com/v1",
+        default_model: "claude-sonnet-4-5",
+        context_size: None,
+        api_key_env: Some("ANTHROPIC_API_KEY"),
+    },
+    DirectProviderPreset {
+        id: "groq",
+        label: "Groq",
+        base_url: "https://api.groq.com/openai/v1",
+        default_model: "llama-3.3-70b-versatile",
+        context_size: None,
+        api_key_env: Some("GROQ_API_KEY"),
     },
 ];
 
@@ -336,7 +375,7 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             base_url: preset.base_url.to_string(),
             default_model: Some(preset.default_model.to_string()),
             models: vec![preset.default_model.to_string()],
-            api_key_env: None,
+            api_key_env: preset.api_key_env.map(|s| s.to_string()),
             api_key: None,
             provider: Some("openai_compat".to_string()),
             source: None,
