@@ -1,5 +1,8 @@
 use std::path::PathBuf;
-use tokio::process::Command;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex;
 use tokio::time::{timeout, Duration};
 
 use codex_common::tools::{BashConfig, BashPermission};
@@ -499,6 +502,60 @@ pub fn cleanup_old_tmp_files() {
     }
 }
 
+// =============================================================================
+// PersistentShell — keeps a bash process alive between tool calls
+// =============================================================================
+
+/// A persistent bash shell process that keeps state between tool calls.
+/// Variables, working directory, and background processes persist across calls.
+pub struct PersistentShell {
+    stdin: Arc<Mutex<ChildStdin>>,
+    stdout: Arc<Mutex<BufReader<ChildStdout>>>,
+}
+
+impl PersistentShell {
+    pub async fn new() -> anyhow::Result<Self> {
+        let mut cmd = tokio::process::Command::new("bash");
+        cmd.args(["--norc", "--noprofile"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn()?;
+        let stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("no stdin"))?;
+        let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no stdout"))?;
+        // Detach: don't wait for child, it runs as long as the shell is alive
+        tokio::spawn(async move { let _ = child.wait().await; });
+        Ok(Self {
+            stdin: Arc::new(Mutex::new(stdin)),
+            stdout: Arc::new(Mutex::new(BufReader::new(stdout))),
+        })
+    }
+
+    /// Run a command in the persistent shell. Returns stdout output.
+    /// Uses a unique sentinel to detect end-of-output.
+    pub async fn run(&self, command: &str) -> anyhow::Result<String> {
+        let sentinel = format!("__BLAZER_DONE_{}__", uuid::Uuid::new_v4().simple());
+        let full_cmd = format!("{}\necho '{}'\n", command, sentinel);
+
+        let mut stdin = self.stdin.lock().await;
+        stdin.write_all(full_cmd.as_bytes()).await?;
+        stdin.flush().await?;
+        drop(stdin);
+
+        let mut stdout = self.stdout.lock().await;
+        let mut output = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = stdout.read_line(&mut line).await?;
+            if n == 0 { break; } // EOF
+            if line.trim() == sentinel { break; }
+            output.push_str(&line);
+        }
+        Ok(output)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,6 +613,14 @@ mod tests {
             config.check_permission("sudo apt-get update"),
             BashPermission::Forbidden
         );
+    }
+
+    #[tokio::test]
+    async fn persistent_shell_state_persists() {
+        let shell = PersistentShell::new().await.unwrap();
+        shell.run("export BLAZER_TEST_VAR=hello42").await.unwrap();
+        let out = shell.run("echo $BLAZER_TEST_VAR").await.unwrap();
+        assert!(out.contains("hello42"), "env var not persisted: {out}");
     }
 
     #[test]
