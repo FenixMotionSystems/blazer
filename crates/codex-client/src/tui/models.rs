@@ -276,4 +276,6 @@ pub enum ClickAction {
     SelectMention(usize),
     SelectApproval(usize),
     SelectUserQuestionOption(usize),
+    RemoveImage(usize),
+    PreviewImage(usize),
 }

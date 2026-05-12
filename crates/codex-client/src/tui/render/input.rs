@@ -199,17 +199,27 @@ pub fn render_image_chips_modal(f: &mut Frame, input_area: Rect, app: &mut App, 
             spans.push(Span::styled(sep, Style::default()));
             x_offset += UnicodeWidthStr::width(sep) as u16;
         }
-        let chip_text = format!(" {} ×", name);
-        let chip_width = UnicodeWidthStr::width(chip_text.as_str()) as u16;
+        // Body: " name " → opens preview modal
+        let body_text = format!(" {} ", name);
+        let body_width = UnicodeWidthStr::width(body_text.as_str()) as u16;
         spans.push(Span::styled(
-            chip_text,
+            body_text,
             Style::default().fg(theme.bg).bg(theme.accent),
         ));
         app.clickable_regions.push(ClickableRegion {
-            rect: Rect::new(x_offset, inner.y, chip_width, 1),
+            rect: Rect::new(x_offset, inner.y, body_width, 1),
+            action: ClickAction::PreviewImage(i),
+        });
+        x_offset += body_width;
+
+        // × → removes the image
+        let x_width = 1u16;
+        spans.push(Span::styled("×", Style::default().fg(theme.warning).bg(theme.accent)));
+        app.clickable_regions.push(ClickableRegion {
+            rect: Rect::new(x_offset, inner.y, x_width, 1),
             action: ClickAction::RemoveImage(i),
         });
-        x_offset += chip_width;
+        x_offset += x_width;
     }
     spans.push(Span::styled(
         "  Esc quita último",

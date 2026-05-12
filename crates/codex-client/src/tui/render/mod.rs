@@ -12,8 +12,8 @@ use crate::tui::chrome::{render_status_bar, render_top_bar};
 use crate::tui::messages::wrap_char_ranges;
 use crate::tui::modals::AppModal;
 use crate::tui::modals::{
-    render_mcp_action_picker_modal, render_mcp_registry_picker_modal, render_model_picker_modal,
-    render_provider_picker_modal, render_session_picker_modal,
+    render_image_preview_modal, render_mcp_action_picker_modal, render_mcp_registry_picker_modal,
+    render_model_picker_modal, render_provider_picker_modal, render_session_picker_modal,
 };
 use crate::tui::tools_ui::render_tool_modal;
 use crate::tui::App;
@@ -99,6 +99,10 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         }
         Some(AppModal::McpRegistryPicker(_)) => {
             render_mcp_registry_picker_modal(f, app, &theme);
+        }
+        Some(AppModal::ImagePreview(path)) => {
+            let path = path.clone();
+            render_image_preview_modal(f, &path, &theme);
         }
         None => {}
     }

@@ -22,6 +22,7 @@ pub enum AppModal {
     SessionPicker(SessionPickerModal),
     McpActionPicker(McpActionPickerModal),
     McpRegistryPicker(McpRegistryPickerModal),
+    ImagePreview(String),
 }
 
 #[derive(Clone)]
@@ -657,6 +658,58 @@ pub fn render_mcp_registry_picker_modal(f: &mut Frame, app: &mut App, theme: &Th
 
     let mut state = ListState::default().with_selected(Some(modal.selected));
     f.render_stateful_widget(List::new(items), chunks[2], &mut state);
+}
+
+pub fn render_image_preview_modal(f: &mut Frame, path: &str, theme: &Theme) {
+    let size = f.size();
+    let modal_width = 64u16.min(size.width);
+    let modal_height = 7u16;
+    let modal_x = (size.width.saturating_sub(modal_width)) / 2;
+    let modal_y = (size.height.saturating_sub(modal_height)).saturating_sub(2); // above input
+    let modal_area = Rect::new(modal_x, modal_y, modal_width, modal_height);
+
+    f.render_widget(Clear, modal_area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.accent))
+        .title(Span::styled(
+            " Vista previa de imagen ",
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(modal_area);
+    f.render_widget(block, modal_area);
+
+    let file_name = std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string());
+    let file_size = std::fs::metadata(path)
+        .map(|m| {
+            let b = m.len();
+            if b >= 1_048_576 { format!("{:.1} MB", b as f64 / 1_048_576.0) }
+            else if b >= 1_024 { format!("{:.1} KB", b as f64 / 1_024.0) }
+            else { format!("{} B", b) }
+        })
+        .unwrap_or_else(|_| "desconocido".to_string());
+
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("  Archivo:  ", Style::default().fg(theme.fg_dim)),
+            Span::styled(file_name, Style::default().fg(theme.fg)),
+        ]),
+        Line::from(vec![
+            Span::styled("  Tamaño:   ", Style::default().fg(theme.fg_dim)),
+            Span::styled(file_size, Style::default().fg(theme.fg)),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  Esc cerrar  ·  haz clic en × para quitar la imagen",
+            Style::default().fg(theme.fg_dim),
+        )),
+    ];
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 /// Helper function to create a centered rect using up certain percentage of the available rect `r`

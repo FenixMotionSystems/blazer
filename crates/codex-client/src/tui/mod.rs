@@ -5255,6 +5255,37 @@ impl App {
             }
         }
 
+        // Image chip regions are rendered outside the chat area — check them globally first
+        for region in &self.clickable_regions.clone() {
+            if x >= region.rect.x
+                && x < region.rect.x + region.rect.width
+                && y >= region.rect.y
+                && y < region.rect.y + region.rect.height
+            {
+                match &region.action {
+                    ClickAction::RemoveImage(idx) => {
+                        if let Some(s) = self.active_session_mut() {
+                            if *idx < s.pending_images.len() {
+                                s.pending_images.remove(*idx);
+                            }
+                        }
+                        return;
+                    }
+                    ClickAction::PreviewImage(idx) => {
+                        let path = self
+                            .active_session()
+                            .and_then(|s| s.pending_images.get(*idx))
+                            .map(|img| img.path.clone());
+                        if let Some(path) = path {
+                            self.modal = Some(AppModal::ImagePreview(path));
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         // Check clickable regions (only if click is within chat area)
         let in_chat_area = self.chat_area.map_or(false, |area| {
             x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height
@@ -5311,8 +5342,10 @@ impl App {
                     }
                     ClickAction::SelectCommand(_)
                     | ClickAction::SelectMention(_)
-                    | ClickAction::SelectMode(_) => {
-                        // Handled in their respective popup blocks above
+                    | ClickAction::SelectMode(_)
+                    | ClickAction::RemoveImage(_)
+                    | ClickAction::PreviewImage(_) => {
+                        // Handled in the global first-pass or their respective popup blocks
                     }
                 }
                 break;
@@ -7148,6 +7181,39 @@ fn word_delete_left(app: &mut App) {
     app.refresh_command_menu();
 }
 
+/// Returns true if the clipboard currently contains image data (not text).
+/// Used by the smart Ctrl+V handler to decide whether to attach an image or paste text.
+fn clipboard_has_image() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // Wayland: check MIME types via wl-paste --list-types
+        if let Ok(out) = std::process::Command::new("wl-paste")
+            .arg("--list-types")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let types = String::from_utf8_lossy(&out.stdout);
+                return types.lines().any(|t| t.trim().starts_with("image/"));
+            }
+        }
+        // X11: check via xclip TARGETS
+        if let Ok(out) = std::process::Command::new("xclip")
+            .args(["-selection", "clipboard", "-t", "TARGETS", "-o"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let types = String::from_utf8_lossy(&out.stdout);
+                return types.lines().any(|t| t.trim().starts_with("image/"));
+            }
+        }
+    }
+    false
+}
+
 /// Try to read an image from the clipboard and save it to a temp file.
 /// Returns the path to the saved file on success.
 fn try_paste_image_from_clipboard() -> Option<String> {
@@ -7307,7 +7373,11 @@ fn try_paste_from_clipboard() -> Option<String> {
                 .output()
             {
                 if out.status.success() {
-                    return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+                    // Silently drop binary content (e.g. image bytes) — caller uses Ctrl+V image path
+                    if let Ok(text) = String::from_utf8(out.stdout) {
+                        return Some(text);
+                    }
+                    return None;
                 }
             }
         }
@@ -7478,28 +7548,22 @@ pub async fn run_app<B: Backend>(
                             }
                         }
                         (KeyCode::Char('v'), modifiers)
-                            if modifiers.contains(KeyModifiers::CONTROL) && app.modal.is_none() =>
-                        {
-                            // Ctrl+V raw key: text only. Image paste is handled in
-                            // Event::Paste (bracketed paste) and /attach command.
-                            if let Some(text) = try_paste_from_clipboard() {
-                                app.push_undo();
-                                app.insert_text_at_cursor(&text);
-                            }
-                        }
-                        (KeyCode::Char('V'), modifiers)
                             if modifiers.contains(KeyModifiers::CONTROL)
-                                && modifiers.contains(KeyModifiers::SHIFT)
+                                && !modifiers.contains(KeyModifiers::SHIFT)
                                 && app.modal.is_none() =>
                         {
-                            // Ctrl+Shift+V: explicit image paste for terminals that
-                            // don't trigger a bracketed-paste event on Ctrl+V
-                            if let Ok(path) = attach_image(None) {
-                                if let Some(s) = app.active_session_mut() {
-                                    s.pending_images.push(
-                                        codex_common::llm::ImageAttachment::from_path(path),
-                                    );
+                            // Smart paste: attach image if clipboard has image data, else paste text
+                            if clipboard_has_image() {
+                                if let Ok(path) = attach_image(None) {
+                                    if let Some(s) = app.active_session_mut() {
+                                        s.pending_images.push(
+                                            codex_common::llm::ImageAttachment::from_path(path),
+                                        );
+                                    }
                                 }
+                            } else if let Some(text) = try_paste_from_clipboard() {
+                                app.push_undo();
+                                app.insert_text_at_cursor(&text);
                             }
                         }
                         (KeyCode::Char('z'), modifiers)
