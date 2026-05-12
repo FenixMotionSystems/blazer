@@ -256,6 +256,80 @@ pub async fn memory_read(args: &Value) -> Result<String> {
 }
 
 // =============================================================================
+// H1 extraction + MEMORY.md index helpers
+// =============================================================================
+
+/// Extract the text of the first H1 heading from markdown content.
+/// Returns None if there is no `# Title` line.
+pub fn extract_h1_title(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            let title = rest.trim();
+            if !title.is_empty() {
+                return Some(title.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Add or update an entry in `<scope_dir>/MEMORY.md`.
+/// Entry format: `- [rel_path](rel_path) — title`
+/// If MEMORY.md doesn't exist, creates it with a header.
+/// If the entry for `rel_path` already exists, updates its title in-place (no duplicate).
+pub fn upsert_memory_index_entry(
+    scope_dir: &std::path::Path,
+    rel_path: &str,
+    title: &str,
+) -> anyhow::Result<()> {
+    let memory_md_path = scope_dir.join("MEMORY.md");
+    let entry_line = format!("- [{}]({}) — {}", rel_path, rel_path, title);
+
+    let existing = if memory_md_path.exists() {
+        std::fs::read_to_string(&memory_md_path)
+            .map_err(|e| anyhow::anyhow!("cannot read MEMORY.md: {}", e))?
+    } else {
+        "# MEMORY.md\n\n".to_string()
+    };
+
+    let link_target = format!("]({})", rel_path);
+    let has_entry = existing
+        .lines()
+        .any(|l| l.trim_start_matches('-').trim().contains(&link_target));
+
+    let updated = if has_entry {
+        let lines: Vec<String> = existing
+            .lines()
+            .map(|l| {
+                if l.trim_start_matches('-').trim().contains(&link_target) {
+                    entry_line.clone()
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect();
+        let mut out = lines.join("\n");
+        if existing.ends_with('\n') {
+            out.push('\n');
+        }
+        out
+    } else {
+        let mut out = existing;
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&entry_line);
+        out.push('\n');
+        out
+    };
+
+    std::fs::write(&memory_md_path, updated)
+        .map_err(|e| anyhow::anyhow!("cannot write MEMORY.md: {}", e))?;
+    Ok(())
+}
+
+// =============================================================================
 // memory_save — write a markdown file to the correct scope directory
 // =============================================================================
 
@@ -286,5 +360,69 @@ pub async fn memory_save(args: &Value, manifest: Option<&str>) -> Result<String>
     std::fs::write(&target, content)
         .map_err(|e| anyhow::anyhow!("cannot write '{}': {}", target.display(), e))?;
 
+    // Auto-update MEMORY.md index with this file's H1 title
+    if let Some(title) = extract_h1_title(content) {
+        let _ = upsert_memory_index_entry(&base_dir, rel_path, &title);
+    }
+
     Ok(format!("Memory saved to [{scope}] {}", target.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn h1_extracted_from_first_heading() {
+        let content = "# My Great Feature\n\nSome content here.\n\n## Subsection\n\nMore.";
+        assert_eq!(extract_h1_title(content), Some("My Great Feature".to_string()));
+    }
+
+    #[test]
+    fn h1_skips_h2_and_higher() {
+        let content = "## H2 header\n\n# Actual H1";
+        assert_eq!(extract_h1_title(content), Some("Actual H1".to_string()));
+    }
+
+    #[test]
+    fn h1_none_when_no_heading() {
+        let content = "Just prose, no headings here.";
+        assert_eq!(extract_h1_title(content), None);
+    }
+
+    #[test]
+    fn upsert_creates_memory_md_when_absent() {
+        let dir = TempDir::new().unwrap();
+        upsert_memory_index_entry(dir.path(), "feature.md", "My Feature").unwrap();
+        let content = fs::read_to_string(dir.path().join("MEMORY.md")).unwrap();
+        assert!(content.contains("- [feature.md](feature.md) — My Feature"));
+    }
+
+    #[test]
+    fn upsert_adds_entry_to_existing_memory_md() {
+        let dir = TempDir::new().unwrap();
+        let memory_md = dir.path().join("MEMORY.md");
+        fs::write(&memory_md, "# MEMORY.md\n\n- [old.md](old.md) — Old thing\n").unwrap();
+        upsert_memory_index_entry(dir.path(), "new.md", "New thing").unwrap();
+        let content = fs::read_to_string(&memory_md).unwrap();
+        assert!(content.contains("- [old.md](old.md) — Old thing"));
+        assert!(content.contains("- [new.md](new.md) — New thing"));
+    }
+
+    #[test]
+    fn upsert_updates_existing_entry_not_duplicates() {
+        let dir = TempDir::new().unwrap();
+        let memory_md = dir.path().join("MEMORY.md");
+        fs::write(&memory_md, "# MEMORY.md\n\n- [feature.md](feature.md) — Old title\n").unwrap();
+        upsert_memory_index_entry(dir.path(), "feature.md", "New title").unwrap();
+        let content = fs::read_to_string(&memory_md).unwrap();
+        assert_eq!(
+            content.lines().filter(|l| l.contains("feature.md")).count(),
+            1
+        );
+        assert!(content.contains("New title"));
+        assert!(!content.contains("Old title"));
+    }
 }
