@@ -131,6 +131,101 @@ pub fn compute_context_window_metrics(
     }
 }
 
+/// The 3-level compaction scale. Higher levels are more aggressive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionLevel {
+    /// Micro (75%): prune verbose tool outputs in-place. No LLM call.
+    Micro,
+    /// Auto (90%): full LLM summary. Existing behavior.
+    Auto,
+    /// Emergency (97%): no LLM. Discard all but the last N messages.
+    Emergency,
+}
+
+/// Configurable thresholds for 3-level compaction.
+#[derive(Debug, Clone)]
+pub struct CompactionThresholds {
+    pub micro_pct: f32,
+    pub auto_pct: f32,
+    pub emergency_pct: f32,
+    pub emergency_keep_messages: usize,
+    pub micro_prune_threshold_chars: usize,
+    pub micro_prune_target_chars: usize,
+    pub micro_prune_oldest_fraction: f32,
+}
+
+impl Default for CompactionThresholds {
+    fn default() -> Self {
+        Self {
+            micro_pct: 0.75,
+            auto_pct: 0.90,
+            emergency_pct: 0.97,
+            emergency_keep_messages: 10,
+            micro_prune_threshold_chars: 1_500,
+            micro_prune_target_chars: 500,
+            micro_prune_oldest_fraction: 0.5,
+        }
+    }
+}
+
+/// Determine which compaction level is needed, if any.
+pub fn check_compaction_level(
+    current_tokens: usize,
+    max_tokens: usize,
+    thresholds: &CompactionThresholds,
+) -> Option<CompactionLevel> {
+    if max_tokens == 0 {
+        return None;
+    }
+    let ratio = current_tokens as f32 / max_tokens as f32;
+    if ratio >= thresholds.emergency_pct {
+        Some(CompactionLevel::Emergency)
+    } else if ratio >= thresholds.auto_pct {
+        Some(CompactionLevel::Auto)
+    } else if ratio >= thresholds.micro_pct {
+        Some(CompactionLevel::Micro)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod compaction_level_tests {
+    use super::*;
+
+    #[test]
+    fn compaction_level_none_when_below_micro() {
+        let level = check_compaction_level(7_000, 10_000, &CompactionThresholds::default());
+        assert_eq!(level, None);
+    }
+
+    #[test]
+    fn compaction_level_micro_at_75_pct() {
+        let level = check_compaction_level(7_600, 10_000, &CompactionThresholds::default());
+        assert_eq!(level, Some(CompactionLevel::Micro));
+    }
+
+    #[test]
+    fn compaction_level_auto_at_90_pct() {
+        let level = check_compaction_level(9_100, 10_000, &CompactionThresholds::default());
+        assert_eq!(level, Some(CompactionLevel::Auto));
+    }
+
+    #[test]
+    fn compaction_level_emergency_at_97_pct() {
+        let level = check_compaction_level(9_750, 10_000, &CompactionThresholds::default());
+        assert_eq!(level, Some(CompactionLevel::Emergency));
+    }
+
+    #[test]
+    fn compaction_thresholds_default_values() {
+        let t = CompactionThresholds::default();
+        assert_eq!(t.micro_pct, 0.75);
+        assert_eq!(t.auto_pct, 0.90);
+        assert_eq!(t.emergency_pct, 0.97);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

@@ -487,6 +487,75 @@ fn extract_tag(xml: &str, tag: &str) -> Result<String, String> {
 }
 
 // =============================================================================
+// Multi-level Compaction Functions
+// =============================================================================
+
+/// Prune verbose tool outputs from the oldest fraction of session entries.
+pub fn micro_compact_entries(
+    entries: &[crate::SessionEntry],
+    thresholds: &crate::context_metrics::CompactionThresholds,
+) -> Vec<crate::SessionEntry> {
+    let cutoff =
+        ((entries.len() as f32) * thresholds.micro_prune_oldest_fraction).floor() as usize;
+    entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            if i >= cutoff {
+                return entry.clone();
+            }
+            match entry {
+                crate::SessionEntry::ToolCall {
+                    name,
+                    args,
+                    result,
+                    ts,
+                } => {
+                    if result.len() > thresholds.micro_prune_threshold_chars {
+                        let truncated = format!(
+                            "{}[…truncated by micro-compact, {} chars omitted]",
+                            &result[..thresholds.micro_prune_target_chars.min(result.len())],
+                            result
+                                .len()
+                                .saturating_sub(thresholds.micro_prune_target_chars),
+                        );
+                        crate::SessionEntry::ToolCall {
+                            name: name.clone(),
+                            args: args.clone(),
+                            result: truncated,
+                            ts: ts.clone(),
+                        }
+                    } else {
+                        entry.clone()
+                    }
+                }
+                _ => entry.clone(),
+            }
+        })
+        .collect()
+}
+
+/// Emergency compact: keep only the most recent N session entries + a header.
+pub fn emergency_compact_entries(
+    entries: &[crate::SessionEntry],
+    thresholds: &crate::context_metrics::CompactionThresholds,
+) -> Vec<crate::SessionEntry> {
+    let keep = thresholds.emergency_keep_messages.min(entries.len());
+    let discarded = entries.len().saturating_sub(keep);
+    let header = crate::SessionEntry::User {
+        content: format!(
+            "[emergency compaction: {} messages discarded, keeping the {} most recent. \
+             Full history is preserved on disk in the session JSONL file.]",
+            discarded, keep
+        ),
+        ts: chrono::Utc::now().to_rfc3339(),
+    };
+    let mut result = vec![header];
+    result.extend_from_slice(&entries[entries.len() - keep..]);
+    result
+}
+
+// =============================================================================
 // Tests
 // =============================================================================
 
@@ -742,5 +811,85 @@ For full conversation: {jsonl_path}
             info.current_path(),
             "/data/sessions/session_abc123_part2.jsonl"
         );
+    }
+}
+
+#[cfg(test)]
+mod multinivel_tests {
+    use super::*;
+    use crate::context_metrics::CompactionThresholds;
+
+    fn make_tool_entry(result: &str) -> crate::SessionEntry {
+        crate::SessionEntry::ToolCall {
+            name: "bash".into(),
+            args: serde_json::json!({"command": "ls"}),
+            result: result.to_string(),
+            ts: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    fn make_user_entry(content: &str) -> crate::SessionEntry {
+        crate::SessionEntry::User {
+            content: content.to_string(),
+            ts: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn micro_compact_prunes_long_tool_outputs_in_oldest_half() {
+        let long_result = "x".repeat(2_000);
+        let entries = vec![
+            make_tool_entry(&long_result),
+            make_tool_entry(&long_result),
+            make_tool_entry(&long_result),
+            make_tool_entry(&long_result),
+        ];
+        let thresholds = CompactionThresholds::default();
+        let compacted = micro_compact_entries(&entries, &thresholds);
+
+        if let crate::SessionEntry::ToolCall { result, .. } = &compacted[0] {
+            assert!(result.len() <= 560);
+        } else {
+            panic!("Expected ToolCall");
+        }
+        if let crate::SessionEntry::ToolCall { result, .. } = &compacted[2] {
+            assert_eq!(result.len(), 2_000);
+        } else {
+            panic!("Expected ToolCall");
+        }
+    }
+
+    #[test]
+    fn micro_compact_leaves_short_outputs_alone() {
+        let short_result = "y".repeat(100);
+        let entries = vec![make_tool_entry(&short_result)];
+        let thresholds = CompactionThresholds::default();
+        let compacted = micro_compact_entries(&entries, &thresholds);
+        if let crate::SessionEntry::ToolCall { result, .. } = &compacted[0] {
+            assert_eq!(result.len(), 100);
+        }
+    }
+
+    #[test]
+    fn emergency_compact_keeps_last_n_messages() {
+        let entries: Vec<crate::SessionEntry> = (0..20)
+            .map(|i| make_user_entry(&format!("message {}", i)))
+            .collect();
+        let thresholds = CompactionThresholds {
+            emergency_keep_messages: 5,
+            ..Default::default()
+        };
+        let compacted = emergency_compact_entries(&entries, &thresholds);
+        assert_eq!(compacted.len(), 6);
+        if let crate::SessionEntry::User { content, .. } = &compacted[0] {
+            assert!(content.contains("emergency"));
+        } else {
+            panic!("Expected User (header)");
+        }
+        if let crate::SessionEntry::User { content, .. } = &compacted[5] {
+            assert!(content.contains("message 19"));
+        } else {
+            panic!("Expected User");
+        }
     }
 }
