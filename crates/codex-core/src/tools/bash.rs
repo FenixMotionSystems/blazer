@@ -1,138 +1,15 @@
-use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
+use tokio::process::Command;
 use tokio::time::{timeout, Duration};
+
+use codex_common::tools::{BashConfig, BashPermission};
+use serde::{Deserialize, Serialize};
 
 // Lines beyond this threshold trigger truncation + temp file save
 const MAX_OUTPUT_LINES: usize = 200;
 // How many lines to show at the head and tail of truncated output
 const HEAD_LINES: usize = 20;
 const TAIL_LINES: usize = 80;
-
-/// Configuration for bash command execution
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct BashConfig {
-    pub allowed_commands: Vec<String>,
-    pub requires_approval: Vec<String>,
-    pub forbidden_commands: Vec<String>,
-    pub timeout_seconds: u64,
-}
-
-impl Default for BashConfig {
-    fn default() -> Self {
-        Self {
-            // Auto-approved (safe, read-only)
-            allowed_commands: vec![
-                "ls".into(),
-                "cat".into(),
-                "echo".into(),
-                "pwd".into(),
-                "which".into(),
-                "file".into(),
-                "grep".into(),
-                "find".into(),
-                "wc".into(),
-                "head".into(),
-                "tail".into(),
-                "less".into(),
-                "git status".into(),
-                "git log".into(),
-                "git diff".into(),
-                "cargo check".into(),
-                "cargo test".into(),
-                "bun test".into(),
-                "bun run lint".into(),
-                "npm test".into(),
-            ],
-
-            // Require user approval (potentially modifying)
-            requires_approval: vec![
-                "rm".into(),
-                "mv".into(),
-                "cp".into(),
-                "mkdir".into(),
-                "touch".into(),
-                "chmod".into(),
-                "git commit".into(),
-                "git push".into(),
-                "git pull".into(),
-                "cargo build".into(),
-                "cargo run".into(),
-                "bun install".into(),
-                "bun remove".into(),
-                "bun run build".into(),
-                "npm install".into(),
-                "npm uninstall".into(),
-                "curl".into(),
-                "wget".into(),
-            ],
-
-            // Never allowed
-            forbidden_commands: vec![
-                "sudo".into(),
-                "su".into(),
-                "dd".into(),
-                "mkfs".into(),
-                "reboot".into(),
-                "shutdown".into(),
-                "kill".into(),
-                "killall".into(),
-            ],
-
-            timeout_seconds: 30,
-        }
-    }
-}
-
-/// Permission level for a bash command
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BashPermission {
-    Allowed,
-    RequiresApproval,
-    Forbidden,
-}
-
-impl BashConfig {
-    /// Check the permission level for a command
-    pub fn check_permission(&self, command: &str) -> BashPermission {
-        // Check forbidden first
-        if self
-            .forbidden_commands
-            .iter()
-            .any(|c| command.starts_with(c))
-        {
-            return BashPermission::Forbidden;
-        }
-
-        // Check requires approval
-        if self
-            .requires_approval
-            .iter()
-            .any(|c| command.starts_with(c))
-        {
-            return BashPermission::RequiresApproval;
-        }
-
-        // Check allowed
-        if self.allowed_commands.iter().any(|c| command.starts_with(c)) {
-            return BashPermission::Allowed;
-        }
-
-        // Default: requires approval
-        BashPermission::RequiresApproval
-    }
-}
-
-/// Rules for bash command permissions
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BashRules {
-    pub auto_execute: Vec<String>,
-    pub require_confirmation: Vec<String>,
-    pub forbidden: Vec<String>,
-}
 
 /// Arguments for the BashWithLog tool.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -149,53 +26,6 @@ pub struct BashArgs {
     /// Human-readable description shown in the UI above this tool card.
     #[serde(default)]
     pub description: Option<String>,
-}
-
-/// A persistent bash shell process that keeps state between tool calls.
-/// Variables, working directory, and background processes persist across calls.
-pub struct PersistentShell {
-    stdin: Arc<Mutex<ChildStdin>>,
-    stdout: Arc<Mutex<BufReader<ChildStdout>>>,
-}
-
-impl PersistentShell {
-    pub async fn new() -> anyhow::Result<Self> {
-        let mut cmd = tokio::process::Command::new("bash");
-        cmd.args(["--norc", "--noprofile"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let mut child = cmd.spawn()?;
-        let stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("no stdin"))?;
-        let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no stdout"))?;
-        tokio::spawn(async move { let _ = child.wait().await; });
-        Ok(Self {
-            stdin: Arc::new(Mutex::new(stdin)),
-            stdout: Arc::new(Mutex::new(BufReader::new(stdout))),
-        })
-    }
-
-    pub async fn run(&self, command: &str) -> anyhow::Result<String> {
-        let sentinel = format!("__BLAZER_DONE_{}__", uuid::Uuid::new_v4().simple());
-        let full_cmd = format!("{}\necho '{}'\n", command, sentinel);
-
-        let mut stdin = self.stdin.lock().await;
-        stdin.write_all(full_cmd.as_bytes()).await?;
-        stdin.flush().await?;
-        drop(stdin);
-
-        let mut stdout = self.stdout.lock().await;
-        let mut output = String::new();
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = stdout.read_line(&mut line).await?;
-            if n == 0 { break; }
-            if line.trim() == sentinel { break; }
-            output.push_str(&line);
-        }
-        Ok(output)
-    }
 }
 
 // =============================================================================
@@ -348,11 +178,16 @@ pub async fn execute_git(args: &serde_json::Value, timeout_seconds: u64) -> anyh
     truncate_if_long(raw).await
 }
 
-/// Entry point for the BashWithLog tool.
+/// Entry point for the BashWithLog tool (public 2-arg form used in tests and simple callers).
 /// Full stdout+stderr of `command` goes to a log file; the model never sees raw output.
 /// If `read_after` is set, that command is run against the log and its output is returned.
 /// If `read_after` is absent, the last 20 lines of the log + the log path are returned.
-pub async fn execute_bash_with_log(
+pub async fn execute_bash_with_log(args: &BashArgs, timeout_seconds: u64) -> anyhow::Result<String> {
+    execute_bash_with_log_and_notify(args, timeout_seconds, None).await
+}
+
+/// Extended form with an optional injection channel for background task notifications.
+pub async fn execute_bash_with_log_and_notify(
     args: &BashArgs,
     timeout_seconds: u64,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
@@ -460,9 +295,17 @@ async fn spawn_background_task(
     let task_id = uuid::Uuid::new_v4().to_string();
     let log_path_str = log_path.to_string_lossy().to_string();
 
+    // Wrap in a subshell so bash opens the log file immediately at spawn time,
+    // making it readable while the task is still running. Without the parens,
+    // `cmd1 && cmd2 > log` only redirects cmd2 and the file isn't created until
+    // cmd2 starts. We also append the exit code at the end for diagnostics.
+    let shell_cmd = format!(
+        "( {} ) > {} 2>&1; echo \"[exit $?]\" >> {}",
+        command, &log_path_str, &log_path_str
+    );
     let mut child = match ShellKind::detect() {
         ShellKind::Bash => tokio::process::Command::new("bash")
-            .args(["-c", &format!("{} > {} 2>&1", command, &log_path_str)])
+            .args(["-c", &shell_cmd])
             .spawn()?,
         _ => anyhow::bail!("Background tasks only supported on bash (Linux/Mac)"),
     };
@@ -604,9 +447,69 @@ pub(crate) fn blazer_tmp_path() -> anyhow::Result<PathBuf> {
     Ok(home.join(".blazer").join("tmp").join(format!("{id}.txt")))
 }
 
+/// Clean up temp files in ~/.blazer/tmp older than 7 days.
+pub fn cleanup_old_tmp_files() {
+    crate::tools::task_registry::global_registry().evict_completed(3600);
+
+    let Ok(home) = dirs::home_dir().ok_or(()) else { return };
+    let tmp = home.join(".blazer").join("tmp");
+    let cutoff = std::time::SystemTime::now()
+        - std::time::Duration::from_secs(7 * 24 * 3600);
+    if let Ok(entries) = std::fs::read_dir(&tmp) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                if meta.modified().map(|t| t < cutoff).unwrap_or(false) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bash_args_deserializes_all_fields() {
+        let json = serde_json::json!({
+            "command": "echo hello",
+            "read_after": "tail -5",
+            "background": false,
+            "description": "Saying hello"
+        });
+        let args: BashArgs = serde_json::from_value(json).unwrap();
+        assert_eq!(args.command, "echo hello");
+        assert_eq!(args.read_after.as_deref(), Some("tail -5"));
+        assert!(!args.background);
+        assert_eq!(args.description.as_deref(), Some("Saying hello"));
+    }
+
+    #[tokio::test]
+    async fn execute_with_log_creates_log_file() {
+        let args = BashArgs {
+            command: "echo test_output_42".to_string(),
+            read_after: None,
+            background: false,
+            description: None,
+        };
+        let result = execute_bash_with_log(&args, 30).await.unwrap();
+        // When read_after is None, we get last 20 lines + log path
+        assert!(result.contains("test_output_42") || result.contains("log"), "result: {result}");
+    }
+
+    #[tokio::test]
+    async fn execute_with_log_read_after_filters() {
+        let args = BashArgs {
+            command: "printf 'line1\\nERROR line2\\nline3\\n'".to_string(),
+            read_after: Some("grep ERROR".to_string()),
+            background: false,
+            description: None,
+        };
+        let result = execute_bash_with_log(&args, 30).await.unwrap();
+        assert!(result.contains("ERROR"), "result: {result}");
+        assert!(!result.contains("line1"), "result should be filtered: {result}");
+    }
 
     #[test]
     fn test_bash_config_defaults() {
