@@ -178,6 +178,7 @@ impl AgentHook for WorkspaceChangeHook {
     ) -> Result<HookPreToolUseResult> {
         Ok(HookPreToolUseResult {
             system_reminder: None,
+            blocked: None,
         })
     }
 

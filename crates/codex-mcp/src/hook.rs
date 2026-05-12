@@ -55,6 +55,7 @@ impl AgentHook for McpDetectionHook {
     fn pre_tool_use(&self, _context: HookToolContext) -> anyhow::Result<HookPreToolUseResult> {
         Ok(HookPreToolUseResult {
             system_reminder: None,
+            blocked: None,
         })
     }
 

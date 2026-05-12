@@ -12,6 +12,9 @@ pub struct HookPreToolUseResult {
     /// Optional payload to append directly into the agent's context
     /// immediately before the tool is executed.
     pub system_reminder: Option<String>,
+    /// If Some, the tool is blocked from executing.
+    /// The string is the reason returned to the agent as a tool error.
+    pub blocked: Option<String>,
 }
 
 /// The result returned by a `PostModelTurn` hook.
@@ -38,6 +41,7 @@ pub trait AgentHook: Send + Sync {
     fn pre_tool_use(&self, _context: HookToolContext) -> Result<HookPreToolUseResult> {
         Ok(HookPreToolUseResult {
             system_reminder: None,
+            blocked: None,
         })
     }
 
@@ -53,5 +57,28 @@ pub trait AgentHook: Send + Sync {
         Ok(HookPostModelTurnResult {
             system_reminder: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_pre_tool_use_result_blocked_defaults_none() {
+        let result = HookPreToolUseResult {
+            system_reminder: None,
+            blocked: None,
+        };
+        assert!(result.blocked.is_none());
+    }
+
+    #[test]
+    fn hook_pre_tool_use_result_blocked_some() {
+        let result = HookPreToolUseResult {
+            system_reminder: None,
+            blocked: Some("Security policy: this tool is not allowed".to_string()),
+        };
+        assert!(result.blocked.is_some());
     }
 }
