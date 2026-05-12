@@ -143,7 +143,17 @@ impl SessionStore {
 
         let sess_dir = session_dir(&self.base_dir, &self.session_id);
         std::fs::create_dir_all(&sess_dir)?;
-        let _ = std::fs::create_dir_all(session_assets_dir(&self.base_dir, &self.session_id));
+        let assets = session_assets_dir(&self.base_dir, &self.session_id);
+        let _ = std::fs::create_dir_all(&assets);
+        for kind in &[
+            AssetKind::User,
+            AssetKind::ComputerUse,
+            AssetKind::Browser,
+            AssetKind::Adb,
+            AssetKind::System,
+        ] {
+            let _ = std::fs::create_dir_all(assets.join(kind.dir_name()));
+        }
         let _ = std::fs::create_dir_all(session_memory_dir(&self.base_dir, &self.session_id));
         let _ = std::fs::create_dir_all(session_state_dir(&self.base_dir, &self.session_id));
         let _ = std::fs::create_dir_all(session_plans_dir(&self.base_dir, &self.session_id));
@@ -662,6 +672,39 @@ pub fn session_assets_dir(base_dir: &Path, session_id: &str) -> PathBuf {
     session_dir(base_dir, session_id).join("assets")
 }
 
+/// Asset source kind — used to place images in the correct subdirectory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssetKind {
+    /// Images pasted or attached by the user (Ctrl+V, /attach).
+    User,
+    /// Screenshots captured by the computer_use tool.
+    ComputerUse,
+    /// Screenshots captured by the browser CDP tool.
+    Browser,
+    /// Screenshots captured via ADB (Android Debug Bridge).
+    Adb,
+    /// System-generated images (not fitting other categories).
+    System,
+}
+
+impl AssetKind {
+    pub fn dir_name(&self) -> &str {
+        match self {
+            Self::User => "user",
+            Self::ComputerUse => "computer_use",
+            Self::Browser => "browser",
+            Self::Adb => "adb",
+            Self::System => "system",
+        }
+    }
+}
+
+/// Returns the asset subdirectory for a given source kind.
+/// Layout: `base_dir/<session_id>/assets/<kind>/`
+pub fn session_asset_dir(base_dir: &Path, session_id: &str, kind: AssetKind) -> PathBuf {
+    session_assets_dir(base_dir, session_id).join(kind.dir_name())
+}
+
 /// Returns the memory directory for a session.
 /// Layout: `base_dir/<session_id>/memory/`
 pub fn session_memory_dir(base_dir: &Path, session_id: &str) -> PathBuf {
@@ -1080,4 +1123,36 @@ fn truncate(content: &str, max_chars: usize) -> String {
             .collect::<String>()
             .trim()
     )
+}
+
+#[cfg(test)]
+mod asset_dir_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn asset_subdirs_correct_paths() {
+        let base = Path::new("/tmp/test_sessions");
+        let id = "sess-123";
+        assert_eq!(
+            session_asset_dir(base, id, AssetKind::User),
+            base.join("sess-123/assets/user")
+        );
+        assert_eq!(
+            session_asset_dir(base, id, AssetKind::ComputerUse),
+            base.join("sess-123/assets/computer_use")
+        );
+        assert_eq!(
+            session_asset_dir(base, id, AssetKind::Browser),
+            base.join("sess-123/assets/browser")
+        );
+        assert_eq!(
+            session_asset_dir(base, id, AssetKind::Adb),
+            base.join("sess-123/assets/adb")
+        );
+        assert_eq!(
+            session_asset_dir(base, id, AssetKind::System),
+            base.join("sess-123/assets/system")
+        );
+    }
 }
