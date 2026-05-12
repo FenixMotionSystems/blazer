@@ -37,15 +37,15 @@ impl TaskRegistry {
     }
 
     pub fn insert(&self, task: BackgroundTask) {
-        self.tasks.lock().unwrap().insert(task.id.clone(), task);
+        self.tasks.lock().unwrap_or_else(|e| e.into_inner()).insert(task.id.clone(), task);
     }
 
     pub fn get(&self, id: &str) -> Option<BackgroundTask> {
-        self.tasks.lock().unwrap().get(id).cloned()
+        self.tasks.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
     }
 
     pub fn update_status(&self, id: &str, status: TaskStatus, completed_at: Option<DateTime<Utc>>) {
-        let mut tasks = self.tasks.lock().unwrap();
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(task) = tasks.get_mut(id) {
             task.status = status;
             task.completed_at = completed_at;
@@ -53,12 +53,12 @@ impl TaskRegistry {
     }
 
     pub fn list(&self) -> Vec<BackgroundTask> {
-        self.tasks.lock().unwrap().values().cloned().collect()
+        self.tasks.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect()
     }
 
     pub fn evict_completed(&self, max_age_secs: u64) {
         let cutoff = chrono::Utc::now() - chrono::Duration::seconds(max_age_secs as i64);
-        let mut tasks = self.tasks.lock().unwrap();
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         tasks.retain(|_, task| {
             match task.completed_at {
                 Some(t) => t > cutoff,
@@ -74,24 +74,30 @@ impl TaskRegistry {
         completed_at: Option<DateTime<Utc>>,
         injection_tx: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
     ) {
-        let mut tasks = self.tasks.lock().unwrap();
-        if let Some(task) = tasks.get_mut(id) {
-            task.status = status.clone();
-            task.completed_at = completed_at;
-            if let Some(tx) = injection_tx {
-                let lines = std::fs::read_to_string(&task.log_path)
-                    .map(|c| c.lines().count())
-                    .unwrap_or(0);
-                let msg = format!(
-                    "[Sistema] Tarea en background '{}' completada (status: {:?}).\n{} líneas disponibles en {}.\nUsa ReadTaskOutput(\"{}\") o Bash con read_after para inspeccionar el resultado.",
-                    task.command,
-                    status,
-                    lines,
-                    task.log_path.display(),
-                    id
-                );
-                let _ = tx.send(msg);
+        let task_info = {
+            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(task) = tasks.get_mut(id) {
+                task.status = status.clone();
+                task.completed_at = completed_at;
+                Some((task.command.clone(), task.log_path.clone()))
+            } else {
+                None
             }
+        }; // lock released here
+
+        if let (Some((command, log_path)), Some(tx)) = (task_info, injection_tx) {
+            let lines = std::fs::read_to_string(&log_path)
+                .map(|c| c.lines().count())
+                .unwrap_or(0);
+            let msg = format!(
+                "[Sistema] Tarea en background '{}' completada (status: {:?}).\n{} líneas disponibles en {}.\nUsa ReadTaskOutput(\"{}\") o Bash con read_after para inspeccionar el resultado.",
+                command,
+                status,
+                lines,
+                log_path.display(),
+                id
+            );
+            let _ = tx.send(msg);
         }
     }
 }
