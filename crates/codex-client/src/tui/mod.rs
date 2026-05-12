@@ -7211,6 +7211,41 @@ fn clipboard_has_image() -> bool {
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        // osascript clipboard info returns type names — fast, no temp file needed
+        if let Ok(out) = std::process::Command::new("osascript")
+            .args(["-e", "clipboard info"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let info = String::from_utf8_lossy(&out.stdout).to_lowercase();
+                if info.contains("png") || info.contains("jpeg") || info.contains("tiff") {
+                    return true;
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // PowerShell: returns "True" if clipboard has an image object
+        if let Ok(out) = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "if ((Get-Clipboard -Format Image) -ne $null) { 'true' } else { 'false' }",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                return String::from_utf8_lossy(&out.stdout).trim() == "true";
+            }
+        }
+    }
     false
 }
 
@@ -7326,6 +7361,26 @@ fn attach_image(path_arg: Option<&str>) -> Result<String, String> {
         }
         return Err("No hay imagen en el portapapeles (instala pngpaste con brew).".to_string());
     }
+    #[cfg(target_os = "windows")]
+    {
+        let temp = std::env::var("TEMP").unwrap_or_else(|_| "C:\\Temp".to_string());
+        let dest = format!("{}\\blazer-paste-{}.png", temp, uuid::Uuid::new_v4());
+        // PowerShell saves the clipboard image; exits 0 only if the file was written
+        let script = format!(
+            "$img = Get-Clipboard -Format Image; if ($img -ne $null) {{ $img.Save('{}'); exit 0 }} exit 1",
+            dest.replace('\\', "\\\\")
+        );
+        if std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+            && std::path::Path::new(&dest).exists()
+        {
+            return Ok(dest);
+        }
+        return Err("No hay imagen en el portapapeles o PowerShell no disponible.".to_string());
+    }
     #[allow(unreachable_code)]
     Err("/attach no está soportado en este sistema operativo.".to_string())
 }
@@ -7341,7 +7396,10 @@ fn try_paste_from_clipboard() -> Option<String> {
         {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string();
-                return Some(text);
+                // Empty result means clipboard has non-text content (e.g. an image)
+                if !text.is_empty() {
+                    return Some(text);
+                }
             }
         }
     }
