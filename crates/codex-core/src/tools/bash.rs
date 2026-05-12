@@ -519,7 +519,7 @@ impl PersistentShell {
         cmd.args(["--norc", "--noprofile"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .stderr(std::process::Stdio::null()); // discard stderr — avoids pipe buffer deadlock
         let mut child = cmd.spawn()?;
         let stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no stdout"))?;
@@ -533,6 +533,7 @@ impl PersistentShell {
 
     /// Run a command in the persistent shell. Returns stdout output.
     /// Uses a unique sentinel to detect end-of-output.
+    /// Times out after 30 seconds and returns `Err` if the sentinel never appears.
     pub async fn run(&self, command: &str) -> anyhow::Result<String> {
         let sentinel = format!("__BLAZER_DONE_{}__", uuid::Uuid::new_v4().simple());
         let full_cmd = format!("{}\necho '{}'\n", command, sentinel);
@@ -545,14 +546,27 @@ impl PersistentShell {
         let mut stdout = self.stdout.lock().await;
         let mut output = String::new();
         let mut line = String::new();
-        loop {
-            line.clear();
-            let n = stdout.read_line(&mut line).await?;
-            if n == 0 { break; } // EOF
-            if line.trim() == sentinel { break; }
-            output.push_str(&line);
+
+        let read_result = timeout(
+            Duration::from_secs(30),
+            async {
+                loop {
+                    line.clear();
+                    let n = stdout.read_line(&mut line).await?;
+                    if n == 0 { break; } // EOF
+                    if line.trim() == sentinel { break; }
+                    output.push_str(&line);
+                }
+                anyhow::Ok(())
+            },
+        )
+        .await;
+
+        match read_result {
+            Ok(Ok(())) => Ok(output),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(anyhow::anyhow!("PersistentShell::run timed out after 30s")),
         }
-        Ok(output)
     }
 }
 

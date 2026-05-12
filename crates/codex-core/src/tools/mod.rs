@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use crate::tools::bash::PersistentShell;
@@ -52,7 +51,8 @@ pub struct ToolExecutor {
     host_capabilities_manifest: Option<String>,
     image_analysis_runtime: Option<image::ImageAnalysisRuntime>,
     pub injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-    persistent_shell: Arc<Mutex<Option<PersistentShell>>>,
+    #[allow(dead_code)]
+    persistent_shell: Mutex<Option<PersistentShell>>,
 }
 
 #[derive(Clone, Debug)]
@@ -310,7 +310,7 @@ impl ToolExecutor {
             host_capabilities_manifest: None,
             image_analysis_runtime: None,
             injection_tx: None,
-            persistent_shell: Arc::new(Mutex::new(None)),
+            persistent_shell: Mutex::new(None),
         }
     }
 
@@ -324,7 +324,7 @@ impl ToolExecutor {
             host_capabilities_manifest,
             image_analysis_runtime,
             injection_tx: None,
-            persistent_shell: Arc::new(Mutex::new(None)),
+            persistent_shell: Mutex::new(None),
         }
     }
 
