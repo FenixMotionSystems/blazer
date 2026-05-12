@@ -391,6 +391,27 @@ impl ToolExecutor {
                         background: false,
                         description: None,
                     });
+                let risk = bash_classifier::classify_bash_command(&bash_args.command);
+                if risk == bash_classifier::RiskLevel::Critical {
+                    return Ok(ToolExecutionResult {
+                        success: false,
+                        output: format!(
+                            "⛔ Command blocked: classified as Critical risk.\n\
+                             Command: {}\n\
+                             Critical commands that destroy system data or escalate to shell \
+                             are never executed, regardless of permission mode. \
+                             Use a safer alternative.",
+                            bash_args.command
+                        ),
+                        error: Some("Critical risk command blocked".to_string()),
+                        metadata: ToolMetadata {
+                            duration_ms: 0,
+                            bytes_read: None,
+                            bytes_written: None,
+                            files_affected: vec![],
+                        },
+                    });
+                }
                 bash::execute_bash_with_log(&bash_args, self.timeout_seconds, self.injection_tx.clone()).await
             }
             ToolType::Git => bash::execute_git(&args, self.timeout_seconds).await,
@@ -589,4 +610,18 @@ impl ToolExecutor {
         })
     }
 
+}
+
+#[cfg(test)]
+mod bash_classifier_integration_tests {
+    use super::*;
+
+    #[test]
+    fn critical_bash_command_is_classified_correctly() {
+        assert_eq!(
+            bash_classifier::classify_bash_command("rm -rf /"),
+            bash_classifier::RiskLevel::Critical
+        );
+        assert!(!bash_classifier::is_auto_approvable("rm -rf /", &crate::PermissionMode::BypassPermissions));
+    }
 }
