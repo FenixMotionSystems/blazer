@@ -205,7 +205,7 @@ pub async fn execute_bash_with_log_and_notify(
     let shell_cmd = match ShellKind::detect() {
         ShellKind::Bash => {
             format!(
-                "{} > {} 2>&1; echo \"[exit $?]\" >> {}",
+                "( {} ) > {} 2>&1; echo \"[exit $?]\" >> {}",
                 args.command,
                 shell_escape(&log_path_str),
                 shell_escape(&log_path_str)
@@ -223,15 +223,46 @@ pub async fn execute_bash_with_log_and_notify(
         }
     };
 
-    let _ = tokio::time::timeout(
-        tokio::time::Duration::from_secs(timeout_seconds),
-        run_shell_command(&shell_cmd),
-    ).await;
+    // Spawn the child and wait with a timeout. On timeout, kill the child
+    // explicitly so it doesn't become an orphan process.
+    match spawn_shell_child(&shell_cmd) {
+        Ok(mut child) => {
+            match tokio::time::timeout(
+                tokio::time::Duration::from_secs(timeout_seconds),
+                child.wait(),
+            ).await {
+                Ok(_) => {}
+                Err(_) => {
+                    // Timeout: kill the child to avoid orphaning it.
+                    let _ = child.kill().await;
+                }
+            }
+        }
+        Err(e) => {
+            return Err(e);
+        }
+    }
 
     if let Some(ref read_cmd) = args.read_after {
-        let full_cmd = format!("{} < {}", read_cmd, shell_escape(&log_path_str));
-        let result = execute_with_timeout(&full_cmd, None, timeout_seconds).await
-            .unwrap_or_else(|e| format!("[read_after error: {}]", e));
+        // Pass the log path as a positional argument ($1) via bash's "--" separator.
+        // This prevents the log path — and any shell metacharacters in read_cmd —
+        // from being double-interpreted. The command sees the log path as a literal
+        // argument, not an interpolated string.
+        let result = {
+            let child_result = tokio::process::Command::new("bash")
+                .args([
+                    "-c",
+                    &format!("{} \"$1\"", read_cmd),
+                    "--",
+                    log_path.to_str().unwrap_or_default(),
+                ])
+                .output()
+                .await;
+            match child_result {
+                Ok(output) => String::from_utf8_lossy(&output.stdout).to_string(),
+                Err(e) => format!("[read_after error: {}]", e),
+            }
+        };
         Ok(format!("{}\n[Full log: {}]", result, log_path.display()))
     } else {
         let content = tokio::fs::read_to_string(&log_path).await.unwrap_or_default();
@@ -251,8 +282,10 @@ fn shell_escape(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-async fn run_shell_command(cmd: &str) -> anyhow::Result<()> {
-    let mut child = match ShellKind::detect() {
+/// Spawns a shell child process for the given command string without waiting.
+/// Returns the `Child` handle so the caller can wait on it (and kill it if needed).
+fn spawn_shell_child(cmd: &str) -> anyhow::Result<tokio::process::Child> {
+    let child = match ShellKind::detect() {
         ShellKind::Bash => {
             tokio::process::Command::new("bash")
                 .arg("-c")
@@ -275,9 +308,9 @@ async fn run_shell_command(cmd: &str) -> anyhow::Result<()> {
                 .spawn()?
         }
     };
-    let _ = child.wait().await;
-    Ok(())
+    Ok(child)
 }
+
 
 /// Generates a unique `.log` path under `~/.blazer/tmp/` for command output.
 pub(crate) fn blazer_tmp_log_path() -> anyhow::Result<PathBuf> {
