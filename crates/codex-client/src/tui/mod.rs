@@ -3928,28 +3928,25 @@ impl App {
         ))
     }
 
-    fn should_auto_compact(&self, next_user_input: &str) -> Option<(usize, usize)> {
+    fn should_auto_compact(&self, next_user_input: &str) -> Option<(codex_core::CompactionLevel, usize, usize)> {
         let current_tokens = self.estimated_context_tokens(Some(next_user_input));
         let max_context_tokens = self.resolved_max_context_tokens();
-        let threshold = compute_context_window_metrics(
-            &self.session_entries_for_current_context(),
-            max_context_tokens,
-            Some(next_user_input),
-            self.current_system_prompt_for_metrics().as_deref(),
-            DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
-            None,
-        )
-        .auto_compact_threshold_tokens;
         let enough_history = self
             .active_session()
             .map_or(0, |s| s.messages.iter().filter(|message| matches!(message.role, MessageRole::User | MessageRole::Assistant)).count())
             >= 4;
 
-        if enough_history && current_tokens >= threshold {
-            Some((current_tokens, threshold))
-        } else {
-            None
+        if !enough_history {
+            return None;
         }
+
+        let level = codex_core::check_compaction_level(
+            current_tokens,
+            max_context_tokens,
+            &codex_core::CompactionThresholds::default(),
+        )?;
+
+        Some((level, current_tokens, max_context_tokens))
     }
 
     fn compaction_prompt_payload(
@@ -4158,7 +4155,19 @@ impl App {
         automatic: bool,
         current_tokens: Option<usize>,
         threshold: Option<usize>,
+        level: Option<codex_core::CompactionLevel>,
     ) -> std::result::Result<String, String> {
+        // Fast path: micro-compact (no LLM required)
+        if matches!(level, Some(codex_core::CompactionLevel::Micro)) {
+            return self.micro_compact_current_session();
+        }
+
+        // Fast path: emergency compact (no LLM required)
+        if matches!(level, Some(codex_core::CompactionLevel::Emergency)) {
+            return self.emergency_compact_current_session();
+        }
+        // Auto-compact falls through to the existing LLM-based path below.
+
         if matches!(
             self.status,
             AppStatus::Generating | AppStatus::WaitingApproval | AppStatus::WaitingUserInput
@@ -4264,9 +4273,39 @@ impl App {
         Ok(summary.ui_marker().collapsed_text)
     }
 
+    fn micro_compact_current_session(&mut self) -> std::result::Result<String, String> {
+        let entries = self.session_entries_for_current_context();
+        if entries.is_empty() {
+            return Err("No hay historial suficiente para micro-compactar.".into());
+        }
+        let thresholds = codex_core::CompactionThresholds::default();
+        let compacted = codex_core::micro_compact_entries(&entries, &thresholds);
+        let messages = Self::session_entries_to_chat_messages(&compacted);
+        if let Some(s) = self.active_session_mut() {
+            s.messages = messages;
+        }
+        self.push_system_message("Micro-compactación completada (sin llamada LLM).".to_string());
+        Ok("Micro-compactación completada.".into())
+    }
+
+    fn emergency_compact_current_session(&mut self) -> std::result::Result<String, String> {
+        let entries = self.session_entries_for_current_context();
+        if entries.is_empty() {
+            return Err("No hay historial suficiente para compactación de emergencia.".into());
+        }
+        let thresholds = codex_core::CompactionThresholds::default();
+        let compacted = codex_core::emergency_compact_entries(&entries, &thresholds);
+        let messages = Self::session_entries_to_chat_messages(&compacted);
+        if let Some(s) = self.active_session_mut() {
+            s.messages = messages;
+        }
+        self.push_system_message("Compactación de emergencia completada (mensajes antiguos descartados, historial completo en disco).".to_string());
+        Ok("Compactación de emergencia completada.".into())
+    }
+
     async fn handle_command_async(&mut self, cmd: &str) {
         match cmd.split_whitespace().next().unwrap_or_default() {
-            "/compact" | "/cmp" => match self.compact_current_session(false, None, None).await {
+            "/compact" | "/cmp" => match self.compact_current_session(false, None, None, None).await {
                 Ok(_) => {}
                 Err(error) => self.push_system_message(error),
             },
@@ -5330,9 +5369,9 @@ impl App {
             return;
         }
 
-        if let Some((current_tokens, threshold)) = self.should_auto_compact(&user_input) {
+        if let Some((level, current_tokens, max_tokens)) = self.should_auto_compact(&user_input) {
             match self
-                .compact_current_session(true, Some(current_tokens), Some(threshold))
+                .compact_current_session(true, Some(current_tokens), Some(max_tokens), Some(level))
                 .await
             {
                 Ok(_) => {}
