@@ -45,3 +45,6 @@ pub use worktree::*;
 
 pub mod session_manager;
 pub use session_manager::{AgentHandle, SessionManager};
+
+pub mod user_hooks;
+pub use user_hooks::UserConfigurableHook;
