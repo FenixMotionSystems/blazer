@@ -4284,6 +4284,7 @@ impl App {
         server_url: String,
         content: String,
         session_id: Option<String>,
+        images: Vec<codex_common::llm::ImageAttachment>,
         tx: tokio::sync::mpsc::Sender<AgentMessage>,
         mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<WsMessage>,
         tool_executor: Arc<codex_core::ToolExecutor>,
@@ -4310,10 +4311,11 @@ impl App {
             .await
             .map_err(|e| format!("No se pudo enviar Hello al server: {}", e))?;
 
+        let attachment_data_urls = pending_images_to_data_urls(&images).await;
         let request = ClientMessage::Message {
             content,
             session_id,
-            attachments: vec![],
+            attachments: attachment_data_urls,
             attachment_ids: vec![],
             surface: Some(ClientSurface::Tui),
             workload: Some(PromptWorkload::Coding),
@@ -5368,9 +5370,10 @@ impl App {
                 let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
                 self.server_ws_tx = Some(cmd_tx.clone());
                 let tool_executor = Arc::clone(&self.tool_executor);
+                let images = pending_images.clone();
                 tokio::spawn(async move {
                     if let Err(message) =
-                        Self::stream_via_server(server_url, input, Some(session_id), tx.clone(), cmd_rx, tool_executor, cmd_tx)
+                        Self::stream_via_server(server_url, input, Some(session_id), images, tx.clone(), cmd_rx, tool_executor, cmd_tx)
                             .await
                     {
                         let _ = tx.send(AgentMessage::Error { message }).await;
@@ -6989,6 +6992,48 @@ fn is_image_path(path: &str) -> bool {
     )
 }
 
+/// Encode image bytes as base64 data URLs for server upload.
+/// Input: slice of (path_str, bytes) pairs.
+pub fn images_to_data_urls_sync(items: &[(&str, &[u8])]) -> Vec<String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    items
+        .iter()
+        .map(|(path, bytes)| {
+            let name = std::path::Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("image.png");
+            let mime = match name.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
+                "jpg" | "jpeg" => "image/jpeg",
+                "webp" => "image/webp",
+                "gif" => "image/gif",
+                _ => "image/png",
+            };
+            let encoded = STANDARD.encode(bytes);
+            format!("data:{};name={};base64,{}", mime, name, encoded)
+        })
+        .collect()
+}
+
+/// Read image files from disk and return them as base64 data URLs.
+async fn pending_images_to_data_urls(
+    images: &[codex_common::llm::ImageAttachment],
+) -> Vec<String> {
+    let mut result = Vec::with_capacity(images.len());
+    for img in images {
+        match tokio::fs::read(&img.path).await {
+            Ok(bytes) => {
+                let path_ref: &str = &img.path;
+                let items: Vec<(&str, &[u8])> = vec![(path_ref, &bytes)];
+                let mut urls = images_to_data_urls_sync(&items);
+                result.append(&mut urls);
+            }
+            Err(_) => continue,
+        }
+    }
+    result
+}
+
 /// Delete the word to the left of the cursor. Handles modal filters and deny input.
 fn word_delete_left(app: &mut App) {
     if app.update_session_picker_filter_word(true) {
@@ -8118,5 +8163,16 @@ pub async fn run_app<B: Backend>(
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod server_attachment_tests {
+    #[test]
+    fn image_to_data_url_png() {
+        let bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00";
+        let result = super::images_to_data_urls_sync(&[("/tmp/test.png", bytes)]);
+        assert_eq!(result.len(), 1);
+        assert!(result[0].starts_with("data:image/png;name=test.png;base64,"));
     }
 }
