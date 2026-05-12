@@ -46,10 +46,11 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     let session_input = app.active_session().map_or(String::new(), |s| s.input.clone());
     let text_lines = input_visual_lines(&session_input, available_input_width).min(4).max(1) as u16;
     let queue_extra: u16 = if app.command_queue.is_empty() { 0 } else { 1 };
-    let images_extra: u16 = if app.active_session().map_or(true, |s| s.pending_images.is_empty()) { 0 } else { 1 };
-    let input_height = text_lines + 2 + queue_extra + images_extra; // +2 for top/bottom border
+    let input_height = text_lines + 2 + queue_extra; // +2 for top/bottom border; images shown as floating modal
 
     let tab_height: u16 = if app.sessions.len() > 1 { 1 } else { 0 };
+    // Layout slots are always: [0]=topbar [1]=tabs [2]=chat [3]=input [4]=status
+    // tab slot is 0-height when not needed — indices never change.
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -65,21 +66,19 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     if tab_height > 0 {
         render_session_tabs(f, app, layout[1]);
     }
-    let chat_idx = if tab_height > 0 { 2 } else { 1 };
-    let input_idx = chat_idx + 1;
-    let status_idx = input_idx + 1;
-    render_chat_area(f, layout[chat_idx], app, &theme);
-    render_input_area(f, layout[input_idx], app, &theme);
-    render_status_bar(f, layout[status_idx], app, &theme);
+    render_chat_area(f, layout[2], app, &theme);
+    render_input_area(f, layout[3], app, &theme);
+    render_status_bar(f, layout[4], app, &theme);
 
     if app.modal.is_none() {
         apply_selection_highlight(f, app, &theme);
     }
 
     // Popups (above input, below modal)
-    render_command_menu(f, layout[input_idx], app, &theme);
-    render_mention_popup(f, layout[input_idx], app, &theme);
-    render_mode_popup(f, layout[input_idx], app, &theme);
+    render_image_chips_modal(f, layout[3], app, &theme);
+    render_command_menu(f, layout[3], app, &theme);
+    render_mention_popup(f, layout[3], app, &theme);
+    render_mode_popup(f, layout[3], app, &theme);
 
     // Render modal on top if open
     match app.modal.as_ref() {

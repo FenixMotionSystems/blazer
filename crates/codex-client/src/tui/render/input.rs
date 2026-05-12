@@ -22,29 +22,16 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let has_images = app.active_session().map_or(false, |s| !s.pending_images.is_empty());
     let has_queue = !app.command_queue.is_empty();
-    let header_rows = has_queue as u16 + has_images as u16;
 
-    let (queue_area, images_area, input_area) = if header_rows == 0 || inner.height <= 1 {
-        (None, None, inner)
+    let (queue_area, input_area) = if !has_queue || inner.height <= 1 {
+        (None, inner)
     } else {
-        let mut constraints = vec![];
-        if has_queue {
-            constraints.push(Constraint::Length(1));
-        }
-        if has_images {
-            constraints.push(Constraint::Length(1));
-        }
-        constraints.push(Constraint::Min(1));
         let split = Layout::default()
             .direction(Direction::Vertical)
-            .constraints(constraints)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
             .split(inner);
-        let mut idx = 0;
-        let qa = if has_queue { let a = Some(split[idx]); idx += 1; a } else { None };
-        let ia = if has_images { let a = Some(split[idx]); idx += 1; a } else { None };
-        (qa, ia, split[idx])
+        (Some(split[0]), split[1])
     };
 
     if let Some(queue_area) = queue_area {
@@ -61,41 +48,6 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
             ),
         ]);
         f.render_widget(Paragraph::new(queue_line), queue_area);
-    }
-
-    if let Some(img_area) = images_area {
-        let prefix = "🖼 ";
-        let mut x_offset: u16 = img_area.x + UnicodeWidthStr::width(prefix) as u16;
-        let mut spans = vec![Span::styled(prefix, Style::default().fg(theme.accent))];
-
-        let pending_images: Vec<_> = app.active_session().map_or(Vec::new(), |s| s.pending_images.clone());
-        for (i, img) in pending_images.iter().enumerate() {
-            let name = std::path::Path::new(&img.path)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| img.path.clone());
-            if i > 0 {
-                let sep = " ";
-                spans.push(Span::styled(sep, Style::default()));
-                x_offset += UnicodeWidthStr::width(sep) as u16;
-            }
-            let chip_text = format!(" {} ×", name);
-            let chip_width = UnicodeWidthStr::width(chip_text.as_str()) as u16;
-            spans.push(Span::styled(
-                chip_text,
-                Style::default().fg(theme.bg).bg(theme.accent),
-            ));
-            app.clickable_regions.push(ClickableRegion {
-                rect: Rect::new(x_offset, img_area.y, chip_width, 1),
-                action: ClickAction::RemoveImage(i),
-            });
-            x_offset += chip_width;
-        }
-        spans.push(Span::styled(
-            "  Esc quita último",
-            Style::default().fg(theme.fg_dim),
-        ));
-        f.render_widget(Paragraph::new(Line::from(spans)), img_area);
     }
 
     let available = input_area.width.saturating_sub(2).max(1) as usize;
@@ -205,6 +157,65 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     let start = wrapped.len().saturating_sub(visible_count);
     let visible = wrapped.into_iter().skip(start).collect::<Vec<_>>();
     f.render_widget(Paragraph::new(visible), input_area);
+}
+
+pub fn render_image_chips_modal(f: &mut Frame, input_area: Rect, app: &mut App, theme: &Theme) {
+    let pending_images: Vec<_> = app
+        .active_session()
+        .map_or(Vec::new(), |s| s.pending_images.clone());
+    if pending_images.is_empty() {
+        return;
+    }
+
+    let modal_height = 3u16;
+    let modal_width = input_area.width;
+    let modal_y = input_area.y.saturating_sub(modal_height);
+    let modal_area = Rect::new(input_area.x, modal_y, modal_width, modal_height);
+
+    f.render_widget(Clear, modal_area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.accent))
+        .title(Span::styled(
+            " Imágenes ",
+            Style::default().fg(theme.accent),
+        ));
+    let inner = block.inner(modal_area);
+    f.render_widget(block, modal_area);
+
+    let prefix = "🖼 ";
+    let mut x_offset: u16 = inner.x + UnicodeWidthStr::width(prefix) as u16;
+    let mut spans = vec![Span::styled(prefix, Style::default().fg(theme.accent))];
+
+    for (i, img) in pending_images.iter().enumerate() {
+        let name = std::path::Path::new(&img.path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| img.path.clone());
+        if i > 0 {
+            let sep = " ";
+            spans.push(Span::styled(sep, Style::default()));
+            x_offset += UnicodeWidthStr::width(sep) as u16;
+        }
+        let chip_text = format!(" {} ×", name);
+        let chip_width = UnicodeWidthStr::width(chip_text.as_str()) as u16;
+        spans.push(Span::styled(
+            chip_text,
+            Style::default().fg(theme.bg).bg(theme.accent),
+        ));
+        app.clickable_regions.push(ClickableRegion {
+            rect: Rect::new(x_offset, inner.y, chip_width, 1),
+            action: ClickAction::RemoveImage(i),
+        });
+        x_offset += chip_width;
+    }
+    spans.push(Span::styled(
+        "  Esc quita último",
+        Style::default().fg(theme.fg_dim),
+    ));
+    f.render_widget(Paragraph::new(Line::from(spans)), inner);
 }
 
 pub fn render_command_menu(f: &mut Frame, input_area: Rect, app: &mut App, theme: &Theme) {
