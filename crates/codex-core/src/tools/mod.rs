@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 // Re-export tool types from codex-common (single source of truth)
@@ -12,6 +12,7 @@ pub use codex_common::protocol::{ToolExecution, ToolExecutionResult, ToolMetadat
 
 pub mod artifact;
 pub mod ask_user;
+pub mod bash_classifier;
 /// Tool implementations
 pub mod bash;
 pub mod file;
@@ -27,6 +28,7 @@ pub mod workspace;
 
 pub use ask_user::*;
 pub use bash::*;
+pub use bash_classifier::{RiskLevel, classify_bash_command, is_auto_approvable};
 pub use file::*;
 pub use rewind::*;
 pub use task_registry::*;
@@ -43,10 +45,8 @@ pub use web::*;
 /// Manages tool execution lifecycle
 pub struct ToolExecutor {
     timeout_seconds: u64,
-    pending_approvals: HashMap<String, ToolExecution>,
     host_capabilities_manifest: Option<String>,
     image_analysis_runtime: Option<image::ImageAnalysisRuntime>,
-    pub persistent_shell: std::sync::Arc<tokio::sync::Mutex<Option<bash::PersistentShell>>>,
     pub injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 }
 
@@ -127,22 +127,30 @@ impl HostPathPolicy {
     }
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
+fn normalize_path(path: &Path) -> anyhow::Result<PathBuf> {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                normalized.pop();
+                if !normalized.pop() {
+                    return Err(anyhow::anyhow!(
+                        "Path traversal detected: {} would escape the root",
+                        path.display()
+                    ));
+                }
             }
             other => normalized.push(other.as_os_str()),
         }
     }
-    normalized
+    Ok(normalized)
 }
 
 fn path_is_within(path: &Path, root: &Path) -> bool {
-    normalize_path(path).starts_with(normalize_path(root))
+    match (normalize_path(path), normalize_path(root)) {
+        (Ok(path), Ok(root)) => path.starts_with(root),
+        _ => false,
+    }
 }
 
 fn resolve_policy_path(raw: &str, policy: &HostPathPolicy) -> anyhow::Result<PathBuf> {
@@ -156,7 +164,7 @@ fn resolve_policy_path(raw: &str, policy: &HostPathPolicy) -> anyhow::Result<Pat
             .map(|root| root.join(raw_path))
             .ok_or_else(|| anyhow::anyhow!("Missing workspace root for server artifact policy"))?
     };
-    Ok(normalize_path(&path))
+    normalize_path(&path)
 }
 
 fn ensure_policy_path(
@@ -165,10 +173,13 @@ fn ensure_policy_path(
     policy: &HostPathPolicy,
 ) -> anyhow::Result<PathBuf> {
     let path = resolve_policy_path(raw, policy)?;
-    if allowed_roots
-        .iter()
-        .any(|root| path_is_within(&path, root) || normalize_path(root) == path)
-    {
+    let normalized_path = normalize_path(&path)?;
+    if allowed_roots.iter().any(|root| {
+        match normalize_path(root) {
+            Ok(normalized_root) => normalized_path.starts_with(&normalized_root) || normalized_root == normalized_path,
+            Err(_) => false,
+        }
+    }) {
         Ok(path)
     } else {
         let dirs_list = allowed_roots
@@ -291,10 +302,8 @@ impl ToolExecutor {
     pub fn new(timeout_seconds: u64) -> Self {
         Self {
             timeout_seconds,
-            pending_approvals: HashMap::new(),
             host_capabilities_manifest: None,
             image_analysis_runtime: None,
-            persistent_shell: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             injection_tx: None,
         }
     }
@@ -306,10 +315,8 @@ impl ToolExecutor {
     ) -> Self {
         Self {
             timeout_seconds,
-            pending_approvals: HashMap::new(),
             host_capabilities_manifest,
             image_analysis_runtime,
-            persistent_shell: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             injection_tx: None,
         }
     }
@@ -372,7 +379,20 @@ impl ToolExecutor {
             }
 
             // Terminal
-            ToolType::Bash => bash::execute(&args, self.timeout_seconds).await,
+            ToolType::Bash => {
+                let bash_args: bash::BashArgs = serde_json::from_value(args.clone())
+                    .unwrap_or_else(|_| bash::BashArgs {
+                        command: args
+                            .get("command")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        read_after: None,
+                        background: false,
+                        description: None,
+                    });
+                bash::execute_bash_with_log(&bash_args, self.timeout_seconds, self.injection_tx.clone()).await
+            }
             ToolType::Git => bash::execute_git(&args, self.timeout_seconds).await,
             ToolType::WorkspaceExec => {
                 workspace::execute(
@@ -516,7 +536,15 @@ impl ToolExecutor {
             ToolType::WaitTask => {
                 let task_id = args.get("task_id").and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("Missing task_id"))?;
+                let deadline = tokio::time::Instant::now()
+                    + tokio::time::Duration::from_secs(self.timeout_seconds);
                 loop {
+                    if tokio::time::Instant::now() >= deadline {
+                        break Err(anyhow::anyhow!(
+                            "WaitTask timed out after {}s waiting for task {}",
+                            self.timeout_seconds, task_id
+                        ));
+                    }
                     let task = crate::tools::task_registry::global_registry().get(task_id)
                         .ok_or_else(|| anyhow::anyhow!("Task not found: {}", task_id))?;
                     if !matches!(task.status, crate::tools::task_registry::TaskStatus::Running) {
@@ -561,20 +589,4 @@ impl ToolExecutor {
         })
     }
 
-    pub async fn approve_tool(&mut self, tool_id: &str) -> anyhow::Result<()> {
-        if let Some(_execution) = self.pending_approvals.remove(tool_id) {
-            // Execute the approved tool
-        }
-        Ok(())
-    }
-
-    pub async fn reject_tool(&mut self, tool_id: &str) -> anyhow::Result<()> {
-        self.pending_approvals.remove(tool_id);
-        Ok(())
-    }
-
-    pub async fn cancel_all(&mut self) -> anyhow::Result<()> {
-        self.pending_approvals.clear();
-        Ok(())
-    }
 }
