@@ -637,6 +637,18 @@ mod tests {
         assert!(out.contains("hello42"), "env var not persisted: {out}");
     }
 
+    #[tokio::test]
+    async fn background_bash_returns_task_id() {
+        let args = BashArgs {
+            command: "sleep 0.1 && echo done".to_string(),
+            read_after: None,
+            background: true,
+            description: None,
+        };
+        let result = execute_bash_with_log(&args, 30).await.unwrap();
+        assert!(result.contains("task_id"), "should return task_id: {result}");
+    }
+
     #[test]
     fn test_bash_config_custom() {
         let config = BashConfig {
