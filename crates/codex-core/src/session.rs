@@ -144,7 +144,9 @@ impl SessionStore {
         let sess_dir = session_dir(&self.base_dir, &self.session_id);
         std::fs::create_dir_all(&sess_dir)?;
         let assets = session_assets_dir(&self.base_dir, &self.session_id);
-        let _ = std::fs::create_dir_all(&assets);
+        if let Err(e) = std::fs::create_dir_all(&assets) {
+            eprintln!("[blazer] Warning: failed to create assets dir {:?}: {}", assets, e);
+        }
         for kind in &[
             AssetKind::User,
             AssetKind::ComputerUse,
@@ -152,11 +154,23 @@ impl SessionStore {
             AssetKind::Adb,
             AssetKind::System,
         ] {
-            let _ = std::fs::create_dir_all(assets.join(kind.dir_name()));
+            let subdir = assets.join(kind.dir_name());
+            if let Err(e) = std::fs::create_dir_all(&subdir) {
+                eprintln!("[blazer] Warning: failed to create asset subdir {:?}: {}", subdir, e);
+            }
         }
-        let _ = std::fs::create_dir_all(session_memory_dir(&self.base_dir, &self.session_id));
-        let _ = std::fs::create_dir_all(session_state_dir(&self.base_dir, &self.session_id));
-        let _ = std::fs::create_dir_all(session_plans_dir(&self.base_dir, &self.session_id));
+        let memory_dir = session_memory_dir(&self.base_dir, &self.session_id);
+        if let Err(e) = std::fs::create_dir_all(&memory_dir) {
+            eprintln!("[blazer] Warning: failed to create memory dir {:?}: {}", memory_dir, e);
+        }
+        let state_dir = session_state_dir(&self.base_dir, &self.session_id);
+        if let Err(e) = std::fs::create_dir_all(&state_dir) {
+            eprintln!("[blazer] Warning: failed to create state dir {:?}: {}", state_dir, e);
+        }
+        let plans_dir = session_plans_dir(&self.base_dir, &self.session_id);
+        if let Err(e) = std::fs::create_dir_all(&plans_dir) {
+            eprintln!("[blazer] Warning: failed to create plans dir {:?}: {}", plans_dir, e);
+        }
 
         let path_exists = self.path.exists();
         let is_new = !path_exists
