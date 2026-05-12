@@ -1022,11 +1022,39 @@ impl Agent {
 
                 // Hook pre tool (skip if result was pre-computed by client)
                 if precomputed_result.is_none() {
+                    let mut hook_blocked: Option<String> = None;
                     for hook in &self.hooks {
-                        let _ = hook.pre_tool_use(crate::hooks::HookToolContext {
+                        match hook.pre_tool_use(crate::hooks::HookToolContext {
                             name: &call.name,
                             args: &call.arguments,
-                        });
+                        }) {
+                            Ok(result) => {
+                                if let Some(reason) = result.blocked {
+                                    hook_blocked = Some(reason);
+                                    break;
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    if let Some(reason) = hook_blocked {
+                        let _ = self
+                            .event_tx
+                            .send(AgentMessage::ToolCompleted {
+                                tool_id: tool_id.clone(),
+                                result: ToolResult {
+                                    success: false,
+                                    output: String::new(),
+                                    error: Some(reason.clone()),
+                                },
+                            })
+                            .await;
+                        tool_results_block.push_str(&format!(
+                            "[Tool: {}]\nBlocked by hook: {}\n\n",
+                            call.name, reason
+                        ));
+                        self.set_state(AgentState::Processing).await?;
+                        continue;
                     }
                 }
 
