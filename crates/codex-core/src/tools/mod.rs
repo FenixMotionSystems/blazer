@@ -606,15 +606,12 @@ impl ToolExecutor {
                 }
             }
 
-            // Computer Use — not yet implemented (stub)
-            ToolType::Screenshot
-            | ToolType::MouseMove
-            | ToolType::MouseClick
-            | ToolType::KeyPress
-            | ToolType::TypeText => Err(anyhow::anyhow!(
-                "Computer-use tool '{}' is not yet implemented in this runtime",
-                tool.name()
-            )),
+            // Computer Use
+            ToolType::Screenshot => computer_use::take_screenshot(args).await,
+            ToolType::MouseMove => computer_use::mouse_move(args).await,
+            ToolType::MouseClick => computer_use::mouse_click(args).await,
+            ToolType::KeyPress => computer_use::key_press(args).await,
+            ToolType::TypeText => computer_use::type_text(args).await,
         };
 
         let duration_ms = start.elapsed().as_millis() as u64;
