@@ -591,6 +591,10 @@ impl ToolExecutor {
                 if let Some(pid) = task.pid {
                     #[cfg(unix)]
                     unsafe { libc::kill(pid as i32, libc::SIGTERM); }
+                    #[cfg(not(unix))]
+                    {
+                        return Ok(format!("Kill not supported on this platform (PID {}).", pid));
+                    }
                     crate::tools::task_registry::global_registry().update_status(
                         task_id,
                         crate::tools::task_registry::TaskStatus::Cancelled,

@@ -337,7 +337,9 @@ async fn spawn_background_task(
     // cmd2 starts. We also append the exit code at the end for diagnostics.
     let shell_cmd = format!(
         "( {} ) > {} 2>&1; echo \"[exit $?]\" >> {}",
-        command, &log_path_str, &log_path_str
+        command,
+        shell_escape(&log_path_str),
+        shell_escape(&log_path_str)
     );
     let mut child = match ShellKind::detect() {
         ShellKind::Bash => tokio::process::Command::new("bash")
