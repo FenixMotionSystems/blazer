@@ -424,6 +424,11 @@ impl ToolType {
                 | Self::ArtifactPublish
                 | Self::SubAgent
                 | Self::McpCall // Depending on the MCP server, this might be destructive, err on side of caution
+                | Self::Screenshot   // leaks screen content
+                | Self::MouseMove    // moves physical mouse
+                | Self::MouseClick   // clicks arbitrary UI elements
+                | Self::KeyPress     // sends arbitrary keyboard input
+                | Self::TypeText     // types arbitrary text
         )
     }
 
@@ -1400,6 +1405,69 @@ impl ToolType {
                     { },
                     { "query": "git branch commit pr", "max_results": 5 },
                     { "query": "select:git,web_fetch", "include_schema": true }
+                ]
+            }),
+            Self::Screenshot => serde_json::json!({
+                "summary": "Capture the current state of the screen when visual feedback is needed.",
+                "whenToUse": [
+                    "Verify a UI change was applied.",
+                    "Inspect the current visual state before deciding where to click."
+                ],
+                "avoidWhen": [
+                    "The task doesn't require seeing the screen."
+                ],
+                "examples": [
+                    {}
+                ]
+            }),
+            Self::MouseMove => serde_json::json!({
+                "summary": "Position the mouse cursor before a click or drag operation.",
+                "whenToUse": [
+                    "Hover over a menu item to reveal a submenu.",
+                    "Position before a drag operation."
+                ],
+                "avoidWhen": [
+                    "You can use mouse_click directly (it moves the mouse automatically)."
+                ],
+                "examples": [
+                    { "x": 500, "y": 300 }
+                ]
+            }),
+            Self::MouseClick => serde_json::json!({
+                "summary": "Click a UI element at known screen coordinates.",
+                "whenToUse": [
+                    "Press a button, select an item, or activate a UI control at a specific position."
+                ],
+                "avoidWhen": [
+                    "The element is not visible on screen — take a screenshot first to confirm."
+                ],
+                "examples": [
+                    { "x": 100, "y": 200, "button": "left" }
+                ]
+            }),
+            Self::KeyPress => serde_json::json!({
+                "summary": "Send a key or modifier combination (e.g. ctrl+c, Return, Escape).",
+                "whenToUse": [
+                    "Trigger shortcuts, confirm dialogs, or navigate UI with keyboard."
+                ],
+                "avoidWhen": [
+                    "You need to type longer text — use type_text instead."
+                ],
+                "examples": [
+                    { "key": "ctrl+s" },
+                    { "key": "Return" }
+                ]
+            }),
+            Self::TypeText => serde_json::json!({
+                "summary": "Type a string of characters into the focused input field.",
+                "whenToUse": [
+                    "Fill a search box, form field, or text editor with a string of text."
+                ],
+                "avoidWhen": [
+                    "The text contains non-printable characters — use key_press instead."
+                ],
+                "examples": [
+                    { "text": "hello world" }
                 ]
             }),
             _ => serde_json::json!({
