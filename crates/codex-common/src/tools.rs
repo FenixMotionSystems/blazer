@@ -139,6 +139,27 @@ pub enum ToolType {
     /// Kill a background task by task_id.
     KillTask,
 
+    // --- Computer Use (desktop control) ---
+    /// Capture a screenshot of the entire screen.
+    /// Requires `computer-use` feature. Returns path + base64 data URL.
+    Screenshot,
+
+    /// Move the mouse cursor to absolute screen coordinates.
+    /// Requires `computer-use` feature.
+    MouseMove,
+
+    /// Click the mouse at absolute screen coordinates.
+    /// Requires `computer-use` feature.
+    MouseClick,
+
+    /// Press a keyboard key or combination (e.g. "ctrl+c", "Return", "Escape").
+    /// Requires `computer-use` feature.
+    KeyPress,
+
+    /// Type a string of text as keyboard input.
+    /// Requires `computer-use` feature.
+    TypeText,
+
     // --- Backward compatibility alias ---
     /// Legacy alias for Grep. Will be removed in future.
     #[serde(alias = "search")]
@@ -184,6 +205,11 @@ impl ToolType {
             Self::ReadTaskOutput => "read_task_output",
             Self::WaitTask => "wait_task",
             Self::KillTask => "kill_task",
+            Self::Screenshot => "screenshot",
+            Self::MouseMove => "mouse_move",
+            Self::MouseClick => "mouse_click",
+            Self::KeyPress => "key_press",
+            Self::TypeText => "type_text",
             Self::Search => "grep", // Legacy → maps to grep
         }
     }
@@ -235,6 +261,11 @@ impl ToolType {
             "read_task_output" | "ReadTaskOutput" => Some(Self::ReadTaskOutput),
             "wait_task" | "WaitTask" => Some(Self::WaitTask),
             "kill_task" | "KillTask" => Some(Self::KillTask),
+            "screenshot" | "Screenshot" => Some(Self::Screenshot),
+            "mouse_move" | "MouseMove" => Some(Self::MouseMove),
+            "mouse_click" | "MouseClick" => Some(Self::MouseClick),
+            "key_press" | "KeyPress" => Some(Self::KeyPress),
+            "type_text" | "TypeText" => Some(Self::TypeText),
             _ => None,
         }
     }
@@ -296,6 +327,11 @@ impl ToolType {
             Self::ReadTaskOutput => "Read output of a background task by task_id",
             Self::WaitTask => "Wait for a background task to complete, returns when done",
             Self::KillTask => "Kill a background task by task_id",
+            Self::Screenshot => "Capture a screenshot of the entire screen and return a base64 data URL",
+            Self::MouseMove => "Move the mouse cursor to absolute screen coordinates",
+            Self::MouseClick => "Click the mouse at absolute screen coordinates",
+            Self::KeyPress => "Press a keyboard key or combination (e.g. 'ctrl+c', 'Return', 'Escape')",
+            Self::TypeText => "Type a string of text as keyboard input",
         }
     }
 
@@ -337,6 +373,11 @@ impl ToolType {
             Self::ReadTaskOutput => "📋",
             Self::WaitTask => "⏳",
             Self::KillTask => "🛑",
+            Self::Screenshot => "📸",
+            Self::MouseMove => "🖱",
+            Self::MouseClick => "🖱",
+            Self::KeyPress => "⌨",
+            Self::TypeText => "⌨",
             Self::Search => "🔍", // Legacy alias
         }
     }
@@ -435,6 +476,11 @@ impl ToolType {
             Self::ReadTaskOutput,
             Self::WaitTask,
             Self::KillTask,
+            Self::Screenshot,
+            Self::MouseMove,
+            Self::MouseClick,
+            Self::KeyPress,
+            Self::TypeText,
         ]
     }
 
@@ -1097,6 +1143,53 @@ impl ToolType {
                     }
                 }
             }),
+            Self::Screenshot => serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+            Self::MouseMove => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "x": { "type": "integer", "description": "Absolute X coordinate in pixels" },
+                    "y": { "type": "integer", "description": "Absolute Y coordinate in pixels" }
+                },
+                "required": ["x", "y"]
+            }),
+            Self::MouseClick => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "x": { "type": "integer", "description": "Absolute X coordinate in pixels" },
+                    "y": { "type": "integer", "description": "Absolute Y coordinate in pixels" },
+                    "button": {
+                        "type": "string",
+                        "enum": ["left", "right", "middle"],
+                        "description": "Mouse button to click (default: left)",
+                        "default": "left"
+                    }
+                },
+                "required": ["x", "y"]
+            }),
+            Self::KeyPress => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "key": {
+                        "type": "string",
+                        "description": "Key or combination to press (e.g. 'ctrl+c', 'Return', 'Escape', 'alt+F4')"
+                    }
+                },
+                "required": ["key"]
+            }),
+            Self::TypeText => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "Text string to type as keyboard input"
+                    }
+                },
+                "required": ["text"]
+            }),
         }
     }
 
@@ -1357,6 +1450,11 @@ impl ToolType {
             Self::ReadTaskOutput => "task_id: str, offset?: int",
             Self::WaitTask => "task_id: str",
             Self::KillTask => "task_id: str",
+            Self::Screenshot => "",
+            Self::MouseMove => "x: int, y: int",
+            Self::MouseClick => "x: int, y: int, button?: str",
+            Self::KeyPress => "key: str",
+            Self::TypeText => "text: str",
         }
     }
 
@@ -1406,8 +1504,35 @@ impl ToolType {
             Self::ReadTaskOutput => "task_id: str, offset?: int",
             Self::WaitTask => "task_id: str",
             Self::KillTask => "task_id: str",
+            Self::Screenshot => "(no params)",
+            Self::MouseMove => "x: int, y: int",
+            Self::MouseClick => "x: int, y: int, button?: str",
+            Self::KeyPress => "key: str",
+            Self::TypeText => "text: str",
         };
         format!("{}({}) — {}", self.name(), params, self.description())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computer_use_tool_names() {
+        assert_eq!(ToolType::Screenshot.name(), "screenshot");
+        assert_eq!(ToolType::MouseMove.name(), "mouse_move");
+        assert_eq!(ToolType::MouseClick.name(), "mouse_click");
+        assert_eq!(ToolType::KeyPress.name(), "key_press");
+        assert_eq!(ToolType::TypeText.name(), "type_text");
+    }
+
+    #[test]
+    fn computer_use_serde_roundtrip() {
+        let t: ToolType = serde_json::from_str("\"screenshot\"").unwrap();
+        assert_eq!(t, ToolType::Screenshot);
+        let t: ToolType = serde_json::from_str("\"type_text\"").unwrap();
+        assert_eq!(t, ToolType::TypeText);
     }
 }
 

@@ -412,7 +412,7 @@ impl ToolExecutor {
                         },
                     });
                 }
-                bash::execute_bash_with_log(&bash_args, self.timeout_seconds, self.injection_tx.clone()).await
+                bash::execute_bash_with_log_and_notify(&bash_args, self.timeout_seconds, self.injection_tx.clone()).await
             }
             ToolType::Git => bash::execute_git(&args, self.timeout_seconds).await,
             ToolType::WorkspaceExec => {
@@ -593,6 +593,16 @@ impl ToolExecutor {
                     Ok("Task has no PID (already completed or not started).".to_string())
                 }
             }
+
+            // Computer Use — not yet implemented (stub)
+            ToolType::Screenshot
+            | ToolType::MouseMove
+            | ToolType::MouseClick
+            | ToolType::KeyPress
+            | ToolType::TypeText => Err(anyhow::anyhow!(
+                "Computer-use tool '{}' is not yet implemented in this runtime",
+                tool.name()
+            )),
         };
 
         let duration_ms = start.elapsed().as_millis() as u64;
