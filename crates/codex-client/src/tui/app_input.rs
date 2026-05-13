@@ -1,0 +1,146 @@
+use super::*;
+
+impl App {
+    pub(super) fn clear_selection(&mut self) {
+        self.selection_anchor = None;
+        self.selection_focus = None;
+        self.selection_text.clear();
+    }
+
+    pub(super) fn clear_input_selection(&mut self) {
+        self.input_selection_anchor = None;
+    }
+
+    pub(super) fn input_selection_range(&self) -> Option<(usize, usize)> {
+        let anchor = self.input_selection_anchor?;
+        let cursor = self.active_session().map(|s| s.input_cursor)?;
+        if anchor == cursor {
+            return None;
+        }
+        Some((anchor.min(cursor), anchor.max(cursor)))
+    }
+
+    pub(super) fn input_selection_text(&self) -> Option<String> {
+        let (start, end) = self.input_selection_range()?;
+        self.active_session()?
+            .input
+            .get(start..end)
+            .map(str::to_string)
+    }
+
+    pub(super) fn set_input_cursor(&mut self, new_cursor: usize, extend_selection: bool) {
+        let input_len = self.active_session().map_or(0, |s| s.input.len());
+        let old_cursor = self.active_session().map_or(0, |s| s.input_cursor);
+        let new_cursor = new_cursor.min(input_len);
+        if extend_selection {
+            if self.input_selection_anchor.is_none() {
+                self.input_selection_anchor = Some(old_cursor);
+            }
+        }
+        if let Some(s) = self.active_session_mut() {
+            s.input_cursor = new_cursor;
+        }
+        if extend_selection {
+            if self.input_selection_anchor == Some(new_cursor) {
+                self.clear_input_selection();
+            }
+        } else {
+            self.clear_input_selection();
+        }
+    }
+
+    /// Move the input cursor up (-1) or down (+1) within wrapped lines.
+    /// Returns true if the cursor moved (caller should NOT scroll), false if
+    /// we're already on the first/last visual line (caller should scroll).
+    pub(super) fn move_input_cursor_vertical(&mut self, delta: i32) -> bool {
+        let available = self.last_input_available_width;
+        if available == 0 {
+            return false;
+        }
+        {
+            let s = match self.active_session_mut() {
+                Some(s) => s,
+                None => return false,
+            };
+            let chars: Vec<char> = s.input.chars().collect();
+            let ranges = wrap_char_ranges(&chars, available);
+            if ranges.len() <= 1 {
+                return false;
+            }
+            let cursor_char_idx = s.input[..s.input_cursor].chars().count();
+            let current_line = ranges
+                .iter()
+                .position(|&(s, e)| cursor_char_idx >= s && cursor_char_idx <= e)
+                .unwrap_or(0);
+            let col = cursor_char_idx.saturating_sub(ranges[current_line].0);
+            let target_line = if delta < 0 {
+                if current_line == 0 {
+                    return false;
+                }
+                current_line - 1
+            } else {
+                if current_line == ranges.len() - 1 {
+                    return false;
+                }
+                current_line + 1
+            };
+            let (ts, te) = ranges[target_line];
+            let target_char_idx = (ts + col).min(te);
+            let byte_offset = s
+                .input
+                .char_indices()
+                .nth(target_char_idx)
+                .map(|(b, _)| b)
+                .unwrap_or(s.input.len());
+            s.input_cursor = byte_offset;
+        }
+        self.clear_input_selection();
+        true
+    }
+
+    pub(super) fn delete_input_selection(&mut self) -> bool {
+        let Some((start, end)) = self.input_selection_range() else {
+            return false;
+        };
+
+        if let Some(s) = self.active_session_mut() {
+            delete_range(&mut s.input, start, end);
+            s.input_cursor = start;
+        }
+        self.clear_input_selection();
+        self.refresh_command_menu();
+
+        if self.mention_popup_selected.is_some() {
+            if let Some(s) = self.active_session() {
+                let before = &s.input[..s.input_cursor];
+                if !before.contains('@') || self.filtered_mentions().is_empty() {
+                    self.mention_popup_selected = None;
+                }
+            }
+        }
+
+        true
+    }
+
+    pub(super) fn queued_command_preview(&self) -> Option<String> {
+        let queued = self.command_queue.peek()?;
+        let summary = match queued {
+            QueuedCommand::SlashCommand(cmd) => format!("slash {}", cmd),
+            QueuedCommand::UserMessage(message) => message,
+        };
+        Some(truncate_inline(&summary, 120))
+    }
+
+    pub(super) fn queue_next_command_into_input(&mut self) -> bool {
+        let Some(next) = self.command_queue.pop() else {
+            return false;
+        };
+
+        match next {
+            QueuedCommand::SlashCommand(cmd) | QueuedCommand::UserMessage(cmd) => {
+                self.prefill_input(cmd);
+            }
+        }
+        true
+    }
+}
