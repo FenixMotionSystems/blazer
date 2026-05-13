@@ -1,0 +1,132 @@
+# =============================================================================
+# server — Codex + llama.cpp (MI50 32GB)
+#
+# Servicios:
+#   llama-mi50    — llama.cpp servidor, modelo Qwen3.6-35B-A3B, ROCm gfx906
+#   codex-server  — Servidor Rust del agente, conecta a llama-mi50
+#
+# ANTES DE ARRANCAR:
+#   1. Identificar el renderD correcto de la MI50 (ver README.md)
+#   2. Ajustar LLAMA_RENDER_DEVICE en .env o en la variable de entorno
+#   3. Descargar el modelo GGUF en /srv/models/
+#   4. docker compose build codex-server
+#   5. docker compose up -d
+# =============================================================================
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # llama-mi50: llama.cpp con ROCm 7.2.1 para AMD gfx906 (MI50 32GB)
+  # ---------------------------------------------------------------------------
+  llama-mi50:
+    image: docker.io/mixa3607/llama.cpp-gfx906:b5710-rocm-7.2.1
+    container_name: llama-mi50
+    restart: unless-stopped
+
+    ports:
+      - "8080:8080"
+
+    volumes:
+      # Directorio de modelos GGUF en el host
+      - /srv/models:/models:ro
+
+    environment:
+      # Forzar gfx906 aunque el driver reporte otra versión
+      HSA_OVERRIDE_GFX_VERSION: "9.0.6"
+      # Solo ver la MI50, no la P100 ni la iGPU
+      # ROCR_VISIBLE_DEVICES usa el índice dentro de los dispositivos ROCm
+      # Valor correcto: el índice de la MI50 en la lista HSA (ver README)
+      ROCR_VISIBLE_DEVICES: "${MI50_ROCR_INDEX:-0}"
+      # Parámetros del servidor llama.cpp
+      LLAMA_ARG_MODEL: /models/${LLAMA_MODEL:-Qwen3.6-35B-A3B-IQ4_NL.gguf}
+      LLAMA_ARG_HOST: 0.0.0.0
+      LLAMA_ARG_PORT: "8080"
+      LLAMA_ARG_N_GPU_LAYERS: "99"
+      LLAMA_ARG_CTX_SIZE: "32768"
+      LLAMA_ARG_PARALLEL: "4"
+      LLAMA_ARG_CONT_BATCHING: "1"
+      LLAMA_ARG_FLASH_ATTN: "1"
+      LLAMA_ARG_METRICS: "1"
+
+    # Pasar solo el renderD de la MI50 al contenedor
+    # Ajustar /dev/dri/renderDXXX según el resultado del script de identificación
+    devices:
+      - "${MI50_RENDER_DEVICE:-/dev/dri/renderD128}:/dev/dri/renderD128"
+
+    # Necesario para que ROCm acceda al hardware
+    group_add:
+      - video
+      - render
+
+    security_opt:
+      - seccomp:unconfined
+
+    # El servidor llama.cpp tarda en cargar el modelo (~2-3 min para 20GB)
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 180s
+
+    networks:
+      - aura-net
+
+  # ---------------------------------------------------------------------------
+  # codex-server: agente autónomo Rust, usa llama-mi50 como backend LLM
+  # ---------------------------------------------------------------------------
+  codex-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.codex-server
+    image: codex/codex-server:aura
+    container_name: codex-server
+    restart: unless-stopped
+
+    depends_on:
+      llama-mi50:
+        condition: service_healthy
+
+    ports:
+      - "3000:3000"
+
+    volumes:
+      # Persistencia de sesiones y shadow-git
+      - codex-sessions:/opt/codex/data/sessions
+      - codex-shadow-git:/opt/codex/data/shadow-git
+      - codex-worktrees:/opt/codex/data/worktrees
+      # Config montada en lectura; edita deploy/codex-server.toml y reinicia
+      - ./codex-server.toml:/opt/codex/config/codex-server.toml:ro
+
+    environment:
+      RUST_LOG: codex_server=info,tower_http=warn
+      # El provider activo apunta a la MI50 local
+      CODEX_ACTIVE_PROVIDER: mi50-local
+
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:3000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+    networks:
+      - aura-net
+
+# =============================================================================
+# Volumes
+# =============================================================================
+volumes:
+  codex-sessions:
+    driver: local
+  codex-shadow-git:
+    driver: local
+  codex-worktrees:
+    driver: local
+
+# =============================================================================
+# Networks
+# =============================================================================
+networks:
+  aura-net:
+    driver: bridge
