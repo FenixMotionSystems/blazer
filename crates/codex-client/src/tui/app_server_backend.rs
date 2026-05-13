@@ -1,0 +1,336 @@
+use super::*;
+
+impl App {
+    pub(super) fn resolved_server_url() -> String {
+        Self::current_client_connection()
+            .ok()
+            .and_then(|connection| connection.server_url)
+            .map(|url| url.trim().trim_end_matches('/').to_string())
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| "http://localhost:8080".into())
+    }
+
+    pub(super) fn preferred_server_provider_id() -> Option<String> {
+        Self::current_client_connection()
+            .ok()
+            .and_then(|connection| connection.server_provider)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+
+    pub(super) fn preferred_server_model() -> Option<String> {
+        Self::current_client_connection()
+            .ok()
+            .and_then(|connection| connection.server_model)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+
+    pub(super) fn remember_server_backend_selection(
+        &mut self,
+        provider_id: &str,
+        model_name: Option<&str>,
+    ) -> std::result::Result<(), String> {
+        let provider_id = provider_id.trim().to_string();
+        let model_name = model_name
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        self.update_client_connection(|connection| {
+            connection.server_provider = Some(provider_id);
+            connection.server_model = model_name;
+        })
+        .map(|_| ())
+    }
+
+    pub(super) fn current_server_provider_kind(state: &ServerBackendStateView) -> String {
+        state
+            .providers
+            .iter()
+            .find(|provider| provider.id == state.active_provider_id)
+            .map(|provider| provider.provider.clone())
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| state.active_provider_kind.clone())
+    }
+
+    pub(super) fn server_provider_display_name(state: &ServerBackendStateView) -> String {
+        provider_kind_label(&Self::current_server_provider_kind(state)).to_string()
+    }
+
+    pub(super) fn server_chat_ws_url(server_url: &str) -> String {
+        let normalized = server_url.trim().trim_end_matches('/');
+        let with_scheme = if normalized.starts_with("ws://")
+            || normalized.starts_with("wss://")
+            || normalized.starts_with("http://")
+            || normalized.starts_with("https://")
+        {
+            normalized.to_string()
+        } else {
+            format!("http://{}", normalized)
+        };
+
+        if with_scheme.ends_with("/ws/chat") {
+            return with_scheme
+                .replacen("https://", "wss://", 1)
+                .replacen("http://", "ws://", 1);
+        }
+
+        let ws_base = with_scheme
+            .replacen("https://", "wss://", 1)
+            .replacen("http://", "ws://", 1);
+        format!("{}/ws/chat", ws_base)
+    }
+
+    pub(super) fn active_provider_config() -> std::result::Result<ProviderConfig, String> {
+        let llm = Self::llm_from_env()?;
+        Ok(ProviderConfig {
+            provider: Self::resolved_provider_kind(),
+            base_url: llm.endpoint,
+            api_key: llm.api_key,
+            model_name: Some(llm.model),
+            reasoning_effort: llm.reasoning_effort,
+            ..ProviderConfig::default()
+        })
+    }
+
+    pub(super) fn server_http_base_url(server_url: &str) -> String {
+        let trimmed = server_url.trim().trim_end_matches('/');
+        if trimmed.ends_with("/ws/chat") {
+            return trimmed
+                .trim_end_matches("/ws/chat")
+                .replacen("ws://", "http://", 1)
+                .replacen("wss://", "https://", 1);
+        }
+        trimmed
+            .replacen("ws://", "http://", 1)
+            .replacen("wss://", "https://", 1)
+    }
+
+    pub(super) fn fetch_server_backend_state(
+        server_url: &str,
+    ) -> std::result::Result<ServerBackendStateView, String> {
+        let base = Self::server_http_base_url(server_url);
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let res = reqwest::Client::new()
+                    .get(format!("{}/api/backend", base))
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !res.status().is_success() {
+                    return Err(format!("HTTP {}", res.status()));
+                }
+                let value = res
+                    .json::<serde_json::Value>()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+                    return Err(error.to_string());
+                }
+                serde_json::from_value::<ServerBackendStateView>(value).map_err(|e| e.to_string())
+            })
+        })
+    }
+
+    pub(super) fn select_server_backend(
+        server_url: &str,
+        provider_id: &str,
+        model_name: Option<&str>,
+    ) -> std::result::Result<ServerBackendStateView, String> {
+        let base = Self::server_http_base_url(server_url);
+        let provider_id = provider_id.trim().to_string();
+        let model_name = model_name
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let payload = serde_json::json!({
+                    "providerId": provider_id,
+                    "modelName": model_name,
+                });
+                let res = reqwest::Client::new()
+                    .post(format!("{}/api/backend/select", base))
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !res.status().is_success() {
+                    return Err(format!("HTTP {}", res.status()));
+                }
+                let value = res
+                    .json::<serde_json::Value>()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+                    return Err(error.to_string());
+                }
+                serde_json::from_value::<ServerBackendStateView>(value).map_err(|e| e.to_string())
+            })
+        })
+    }
+
+    pub(super) fn refresh_server_backend_models(
+        server_url: &str,
+        provider_id: &str,
+    ) -> std::result::Result<ServerBackendStateView, String> {
+        let base = Self::server_http_base_url(server_url);
+        let provider_id = provider_id.trim().to_string();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let payload = serde_json::json!({
+                    "providerId": provider_id,
+                });
+                let res = reqwest::Client::new()
+                    .post(format!("{}/api/backend/refresh-models", base))
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !res.status().is_success() {
+                    return Err(format!("HTTP {}", res.status()));
+                }
+                let value = res
+                    .json::<serde_json::Value>()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+                    return Err(error.to_string());
+                }
+                serde_json::from_value::<ServerBackendStateView>(value).map_err(|e| e.to_string())
+            })
+        })
+    }
+
+    pub(super) fn update_server_backend_routes(
+        server_url: &str,
+        oracle_provider_id: Option<&str>,
+    ) -> std::result::Result<ServerBackendStateView, String> {
+        let base = Self::server_http_base_url(server_url);
+        let oracle = oracle_provider_id.map(str::to_string);
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let mut payload = serde_json::Map::new();
+                if let Some(id) = oracle {
+                    payload.insert(
+                        "oracleProviderId".to_string(),
+                        serde_json::Value::String(id),
+                    );
+                } else {
+                    payload.insert(
+                        "oracleProviderId".to_string(),
+                        serde_json::Value::String(String::new()),
+                    );
+                }
+                let res = reqwest::Client::new()
+                    .post(format!("{}/api/backend/routes", base))
+                    .json(&serde_json::Value::Object(payload))
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !res.status().is_success() {
+                    return Err(format!("HTTP {}", res.status()));
+                }
+                let value = res
+                    .json::<serde_json::Value>()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+                    return Err(error.to_string());
+                }
+                serde_json::from_value::<ServerBackendStateView>(value).map_err(|e| e.to_string())
+            })
+        })
+    }
+
+    pub(super) fn update_server_backend_reasoning_effort(
+        server_url: &str,
+        provider_id: &str,
+        reasoning_effort: Option<&str>,
+    ) -> std::result::Result<ServerBackendStateView, String> {
+        let base = Self::server_http_base_url(server_url);
+        let provider_id = provider_id.trim().to_string();
+        let reasoning_effort = reasoning_effort
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("")
+            .to_string();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let payload = serde_json::json!({
+                    "providerId": provider_id,
+                    "reasoningEffort": reasoning_effort,
+                });
+                let res = reqwest::Client::new()
+                    .post(format!("{}/api/backend/update", base))
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !res.status().is_success() {
+                    return Err(format!("HTTP {}", res.status()));
+                }
+                let value = res
+                    .json::<serde_json::Value>()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+                    return Err(error.to_string());
+                }
+                serde_json::from_value::<ServerBackendStateView>(value).map_err(|e| e.to_string())
+            })
+        })
+    }
+
+    pub(super) fn update_server_backend_cache(&mut self, state: ServerBackendStateView) {
+        self.server_backend_state = Some(state);
+    }
+
+    pub(super) fn clear_server_backend_cache(&mut self) {
+        self.server_backend_state = None;
+    }
+
+    pub(super) fn refresh_server_backend_state(
+        &mut self,
+    ) -> std::result::Result<ServerBackendStateView, String> {
+        if Self::resolved_connection_mode() != "server" {
+            self.clear_server_backend_cache();
+            return Err("modo directo activo".into());
+        }
+
+        let server_url = Self::resolved_server_url();
+        let mut state = Self::fetch_server_backend_state(&server_url)?;
+        if let Some(preferred_provider_id) = Self::preferred_server_provider_id() {
+            let preferred_model = Self::preferred_server_model();
+            let provider_exists = state
+                .providers
+                .iter()
+                .any(|provider| provider.id == preferred_provider_id);
+            let current_model = state
+                .providers
+                .iter()
+                .find(|provider| provider.id == state.active_provider_id)
+                .and_then(|provider| provider.active_model.clone())
+                .or_else(|| state.active_model.clone());
+            let provider_differs = state.active_provider_id != preferred_provider_id;
+            let model_differs = preferred_model
+                .as_deref()
+                .is_some_and(|model| current_model.as_deref() != Some(model));
+
+            if provider_exists && (provider_differs || model_differs) {
+                state = Self::select_server_backend(
+                    &server_url,
+                    &preferred_provider_id,
+                    preferred_model.as_deref(),
+                )?;
+            }
+        }
+
+        self.update_server_backend_cache(state.clone());
+        let _ = self.remember_server_backend_selection(
+            &state.active_provider_id,
+            state.active_model.as_deref(),
+        );
+        Ok(state)
+    }
+}

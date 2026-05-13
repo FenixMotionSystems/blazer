@@ -1,0 +1,432 @@
+use super::*;
+
+use super::text_utils::prev_char_boundary;
+use codex_common::llm::{load_direct_provider_catalog, DIRECT_PROVIDER_PRESETS};
+use codex_common::{auth_lookup_namespaces, resolve_provider_api_key, store_provider_api_key};
+use regex::RegexBuilder;
+
+impl App {
+    pub(super) fn open_provider_picker_modal(
+        &mut self,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        entries: Vec<ProviderPickerEntry>,
+    ) -> String {
+        if entries.is_empty() {
+            return "No hay providers disponibles para mostrar.".into();
+        }
+
+        let selected = entries.iter().position(|entry| entry.current).unwrap_or(0);
+        self.modal = Some(AppModal::ProviderPicker(ProviderPickerModal {
+            title: title.into(),
+            subtitle: subtitle.into(),
+            filtered_indices: (0..entries.len()).collect(),
+            entries,
+            filter: String::new(),
+            regex_error: None,
+            selected,
+            scroll: 0,
+            api_key_step: None,
+        }));
+        self.modal_scroll = 0;
+        String::new()
+    }
+
+    pub(super) fn refilter_provider_picker(modal: &mut ProviderPickerModal) {
+        let filter = modal.filter.trim();
+        modal.regex_error = None;
+
+        if filter.is_empty() {
+            modal.filtered_indices = (0..modal.entries.len()).collect();
+        } else {
+            let regexes = filter
+                .split_whitespace()
+                .map(|fragment| RegexBuilder::new(fragment).case_insensitive(true).build())
+                .collect::<std::result::Result<Vec<_>, _>>();
+
+            match regexes {
+                Ok(regexes) => {
+                    modal.filtered_indices = modal
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| {
+                            let haystack =
+                                format!("{} {} {}", entry.label, entry.detail, entry.provider_id);
+                            regexes.iter().all(|regex| regex.is_match(&haystack))
+                        })
+                        .map(|(idx, _)| idx)
+                        .collect();
+                }
+                Err(error) => {
+                    modal.filtered_indices.clear();
+                    modal.regex_error = Some(error.to_string());
+                }
+            }
+        }
+
+        if modal.filtered_indices.is_empty() {
+            modal.selected = 0;
+            modal.scroll = 0;
+        } else {
+            modal.selected = modal.selected.min(modal.filtered_indices.len() - 1);
+            modal.scroll = modal.scroll.min(modal.selected);
+        }
+    }
+
+    pub(super) fn update_provider_picker_filter(&mut self, push: Option<char>, backspace: bool) -> bool {
+        let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+
+        // When in API key step, route input to the key field instead of the filter.
+        if let Some(ref mut step) = modal.api_key_step {
+            if let Some(ch) = push {
+                step.input.insert(step.cursor, ch);
+                step.cursor += ch.len_utf8();
+            } else if backspace && step.cursor > 0 {
+                let new_cur = prev_char_boundary(&step.input, step.cursor);
+                step.input.remove(new_cur);
+                step.cursor = new_cur;
+            }
+            return true;
+        }
+
+        if let Some(ch) = push {
+            modal.filter.push(ch);
+        } else if backspace {
+            modal.filter.pop();
+        }
+
+        Self::refilter_provider_picker(modal);
+        true
+    }
+
+    pub(super) fn move_provider_picker_selection(&mut self, delta: isize) -> bool {
+        let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        if modal.filtered_indices.is_empty() {
+            return true;
+        }
+
+        let len = modal.filtered_indices.len() as isize;
+        let current = modal.selected as isize;
+        modal.selected = (current + delta).clamp(0, len - 1) as usize;
+        true
+    }
+
+    pub(super) fn current_provider_picker_entry(&self) -> Option<ProviderPickerEntry> {
+        let Some(AppModal::ProviderPicker(modal)) = self.modal.as_ref() else {
+            return None;
+        };
+        let idx = *modal.filtered_indices.get(modal.selected)?;
+        modal.entries.get(idx).cloned()
+    }
+
+    pub(super) async fn confirm_provider_picker(&mut self) -> bool {
+        // If we're already in the API key step, confirm the key.
+        if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_ref() {
+            if modal.api_key_step.is_some() {
+                return self.confirm_api_key_step().await;
+            }
+        }
+
+        let Some(entry) = self.current_provider_picker_entry() else {
+            return false;
+        };
+
+        if entry.requires_api_key() && !entry.api_key_configured {
+            // Provider needs a key — switch to API key input step instead of confirming.
+            if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() {
+                modal.api_key_step = Some(ApiKeyStep {
+                    provider_id: entry.provider_id.clone(),
+                    label: entry.label.clone(),
+                    api_key_env: entry.api_key_env.clone(),
+                    source: entry.source,
+                    input: String::new(),
+                    cursor: 0,
+                });
+            }
+            return true;
+        }
+
+        self.close_modal();
+        self.handle_command(&format!("/provider {}", entry.provider_id));
+        true
+    }
+
+    pub(super) async fn confirm_api_key_step(&mut self) -> bool {
+        let step = match self.modal.as_mut() {
+            Some(AppModal::ProviderPicker(modal)) => modal.api_key_step.take(),
+            _ => None,
+        };
+        let Some(step) = step else {
+            return false;
+        };
+
+        let provider_id = step.provider_id.clone();
+        let api_key = step.input.trim().to_string();
+
+        if api_key.is_empty() {
+            // User pressed Enter on empty input — cancel, go back to list.
+            return true;
+        }
+
+        let msg = match step.source {
+            ProviderPickerSource::Server => {
+                let server_url = Self::resolved_server_url();
+                match Self::update_server_backend_api_key(&server_url, &provider_id, &api_key) {
+                    Ok(()) => {
+                        // Now select the provider.
+                        match Self::select_server_backend(&server_url, &provider_id, None) {
+                            Ok(updated) => {
+                                self.update_server_backend_cache(updated.clone());
+                                let _ = self.remember_server_backend_selection(
+                                    &updated.active_provider_id,
+                                    updated.active_model.as_deref(),
+                                );
+                                self.close_modal();
+                                format!(
+                                    "API key guardada y provider activo en server: {}\nModelo: {}",
+                                    Self::server_provider_display_name(&updated),
+                                    updated.active_model.unwrap_or_else(|| "—".into())
+                                )
+                            }
+                            Err(error) => {
+                                self.close_modal();
+                                format!(
+                                    "API key guardada pero no se pudo cambiar el provider: {}",
+                                    error
+                                )
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.close_modal();
+                        format!("No se pudo guardar la API key en el server: {}", error)
+                    }
+                }
+            }
+            ProviderPickerSource::Direct => {
+                let auth_namespace = Self::current_client_connection()
+                    .ok()
+                    .and_then(|c| c.auth_namespace)
+                    .unwrap_or_else(|| "tui".into());
+                match store_provider_api_key(&auth_namespace, &provider_id, &api_key) {
+                    Ok(_) => {
+                        self.close_modal();
+                        self.handle_command(&format!("/provider {}", provider_id));
+                        format!("API key guardada para {} y provider activado.", provider_id)
+                    }
+                    Err(error) => {
+                        self.close_modal();
+                        format!("No se pudo guardar la API key: {}", error)
+                    }
+                }
+            }
+            ProviderPickerSource::ServerAddable => {
+                let server_url = Self::resolved_server_url();
+                match Self::add_server_provider(&server_url, &provider_id, &api_key) {
+                    Ok(()) => {
+                        self.close_modal();
+                        // Refrescar el estado del server con el nuevo provider
+                        if let Ok(updated) = self.refresh_server_backend_state() {
+                            let _ = self.remember_server_backend_selection(
+                                &updated.active_provider_id,
+                                updated.active_model.as_deref(),
+                            );
+                        }
+                        format!(
+                            "Provider '{}' añadido al server y API key guardada.",
+                            provider_id
+                        )
+                    }
+                    Err(error) => {
+                        self.close_modal();
+                        format!("No se pudo añadir el provider al server: {}", error)
+                    }
+                }
+            }
+        };
+
+        self.push_system_message(msg);
+        true
+    }
+
+    pub(super) fn update_server_backend_api_key(
+        server_url: &str,
+        provider_id: &str,
+        api_key: &str,
+    ) -> std::result::Result<(), String> {
+        let base = Self::server_http_base_url(server_url);
+        let provider_id = provider_id.trim().to_string();
+        let api_key = api_key.trim().to_string();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let payload = serde_json::json!({
+                    "providerId": provider_id,
+                    "apiKey": api_key,
+                });
+                let res = reqwest::Client::new()
+                    .post(format!("{}/api/backend/update", base))
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !res.status().is_success() {
+                    return Err(format!("HTTP {}", res.status()));
+                }
+                let value = res
+                    .json::<serde_json::Value>()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+                    return Err(error.to_string());
+                }
+                Ok(())
+            })
+        })
+    }
+
+    /// Añade un preset conocido al server enviando su API key vía `/api/backend/add-provider`.
+    pub(super) fn add_server_provider(
+        server_url: &str,
+        provider_id: &str,
+        api_key: &str,
+    ) -> std::result::Result<(), String> {
+        let base = Self::server_http_base_url(server_url);
+        let provider_id = provider_id.trim().to_string();
+        let api_key = api_key.trim().to_string();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let payload = serde_json::json!({
+                    "id": provider_id,
+                    "apiKey": api_key,
+                });
+                let res = reqwest::Client::new()
+                    .post(format!("{}/api/backend/add-provider", base))
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !res.status().is_success() {
+                    return Err(format!("HTTP {}", res.status()));
+                }
+                let value = res
+                    .json::<serde_json::Value>()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+                    return Err(error.to_string());
+                }
+                Ok(())
+            })
+        })
+    }
+
+    pub(super) fn open_provider_picker(&mut self) -> String {
+        match Self::resolved_connection_mode().as_str() {
+            "server" => {
+                let server_url = Self::resolved_server_url();
+                match self.refresh_server_backend_state() {
+                    Ok(state) => {
+                        let active = state.active_provider_id.clone();
+                        // IDs ya configurados en el server
+                        let configured_ids: std::collections::HashSet<String> =
+                            state.providers.iter().map(|p| p.id.clone()).collect();
+
+                        let mut entries: Vec<ProviderPickerEntry> = state
+                            .providers
+                            .iter()
+                            .map(|provider| ProviderPickerEntry {
+                                label: provider.label.clone(),
+                                detail: format!(
+                                    "{} · {}",
+                                    provider
+                                        .active_model
+                                        .clone()
+                                        .unwrap_or_else(|| "sin modelo".into()),
+                                    provider.base_url
+                                ),
+                                provider_id: provider.id.clone(),
+                                current: provider.id == active,
+                                source: ProviderPickerSource::Server,
+                                api_key_configured: provider.api_key_configured,
+                                api_key_env: provider.api_key_env.clone(),
+                            })
+                            .collect();
+
+                        // Añadir presets conocidos que no están configurados en el server
+                        for preset in DIRECT_PROVIDER_PRESETS {
+                            if !configured_ids.contains(preset.id) {
+                                entries.push(ProviderPickerEntry {
+                                    label: preset.label.to_string(),
+                                    detail: preset.base_url.to_string(),
+                                    provider_id: preset.id.to_string(),
+                                    current: false,
+                                    source: ProviderPickerSource::ServerAddable,
+                                    api_key_configured: false,
+                                    api_key_env: preset.api_key_env.map(|s| s.to_string()),
+                                });
+                            }
+                        }
+
+                        self.open_provider_picker_modal(
+                            "Providers",
+                            format!("Server {}", server_url),
+                            entries,
+                        )
+                    }
+                    Err(error) => format!("No se pudo leer el backend del server: {}", error),
+                }
+            }
+            _ => {
+                let cwd = std::env::current_dir().ok();
+                let current_provider = Self::current_client_connection()
+                    .ok()
+                    .and_then(|connection| connection.provider);
+                let auth_namespaces = auth_lookup_namespaces(Some("tui"));
+                let entries = load_direct_provider_catalog(cwd.as_deref())
+                    .into_iter()
+                    .map(|entry| {
+                        // Only flag as unconfigured when the catalog entry explicitly declares
+                        // an api_key_env (i.e., it's a cloud provider) but we can't resolve it.
+                        let api_key_configured = if let Some(ref k) = entry.api_key {
+                            !k.trim().is_empty()
+                        } else if let Some(ref env_var) = entry.api_key_env {
+                            std::env::var(env_var)
+                                .map(|v| !v.trim().is_empty())
+                                .unwrap_or(false)
+                                || resolve_provider_api_key(&auth_namespaces, &entry.id).is_some()
+                        } else {
+                            // No key info in catalog — assume local provider, no key needed
+                            resolve_provider_api_key(&auth_namespaces, &entry.id).is_some() || true
+                        };
+                        ProviderPickerEntry {
+                            label: entry.label.clone().unwrap_or_else(|| entry.id.clone()),
+                            detail: format!(
+                                "{} · {}",
+                                entry.base_url,
+                                entry
+                                    .default_model
+                                    .clone()
+                                    .unwrap_or_else(|| "sin modelo por defecto".into())
+                            ),
+                            current: current_provider.as_deref() == Some(entry.id.as_str()),
+                            api_key_env: entry.api_key_env.clone(),
+                            provider_id: entry.id,
+                            source: ProviderPickerSource::Direct,
+                            api_key_configured,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                self.open_provider_picker_modal("Providers", "Modo directo", entries)
+            }
+        }
+    }
+
+    pub(super) fn update_provider_picker_filter_word(&mut self, _backspace: bool) -> bool {
+        matches!(self.modal, Some(AppModal::ProviderPicker(_)))
+    }
+}
