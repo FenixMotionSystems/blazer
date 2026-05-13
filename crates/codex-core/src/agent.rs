@@ -20,7 +20,11 @@ enum ToolApprovalDecision {
     /// User (or policy) approved — server should execute the tool.
     Approved,
     /// Client executed the tool locally and is providing the result.
-    ApprovedWithResult { result: String, is_error: bool },
+    ApprovedWithResult {
+        result: String,
+        is_error: bool,
+        approval_origin: Option<String>,
+    },
     /// User rejected the tool.
     Rejected,
 }
@@ -215,6 +219,12 @@ impl Agent {
                 "Write/edit/bash/git tools require explicit user approval for each call.\n",
                 "Work methodically: plan before acting, ask if uncertain, prefer small reversible changes."
             ),
+            PermissionMode::Ask => concat!(
+                "## Permission mode: ask\n",
+                "Every normal tool call requires explicit user approval before it runs, including read-only tools and bash.\n",
+                "The ask_user tool itself is available so you can ask the user a question when you genuinely need clarification.\n",
+                "Do not assume a tool ran because you requested it; wait for the tool result."
+            ),
             PermissionMode::AcceptEdits => concat!(
                 "## Permission mode: accept-edits\n",
                 "All file reads and edits (read_file, write_file, edit_file, move_file, copy_file) execute automatically without asking.\n",
@@ -251,6 +261,7 @@ impl Agent {
         }
         match self.permission_mode {
             PermissionMode::BypassPermissions => true,
+            PermissionMode::Ask => matches!(tool_type, ToolType::AskUser),
             PermissionMode::AcceptEdits => matches!(
                 tool_type,
                 ToolType::ReadFile
@@ -376,8 +387,13 @@ impl Agent {
                             tool_id: approved_id,
                             result,
                             is_error,
+                            approval_origin,
                         }) if approved_id == tool_id => {
-                            break Ok(ToolApprovalDecision::ApprovedWithResult { result, is_error });
+                            break Ok(ToolApprovalDecision::ApprovedWithResult {
+                                result,
+                                is_error,
+                                approval_origin,
+                            });
                         }
                         Some(HostMessage::RejectTool {
                             tool_id: rejected_id,
@@ -692,8 +708,11 @@ impl Agent {
         if resolved_images.is_empty() {
             self.history.push(ChatMessage::text("user", &user_input));
         } else {
-            self.history
-                .push(ChatMessage::with_images("user", &user_input, resolved_images));
+            self.history.push(ChatMessage::with_images(
+                "user",
+                &user_input,
+                resolved_images,
+            ));
         }
         self.run_loop_from_history(&user_input).await
     }
@@ -893,8 +912,11 @@ impl Agent {
                         .unwrap_or_else(|| "plan".to_string());
                     let _ = self.persist_plan_markdown(&title, &user_input, &full_response);
                 }
-                self.capture_post_model_turn_reminders().await;
+                let force_new_turn = self.capture_post_model_turn_reminders().await;
                 self.check_and_trigger_compaction().await?;
+                if force_new_turn {
+                    continue;
+                }
                 // No more tool calls → agent loop is truly done
                 let estimated_context_tokens = self.estimated_context_tokens_now(None);
                 let _ = self
@@ -944,6 +966,11 @@ impl Agent {
                 }
 
                 let requires_approval = self.tool_requires_approval(&tool_type);
+                let mut approval_origin = if requires_approval {
+                    "pending_user_approval".to_string()
+                } else {
+                    format!("autoapproved_by_mode:{}", self.permission_mode.as_str())
+                };
 
                 // Notify host of tool request
                 let _ = self
@@ -958,10 +985,12 @@ impl Agent {
 
                 // Precomputed result from client-side execution (ApproveWithResult path).
                 let mut precomputed_result: Option<String> = None;
+                let mut precomputed_is_error = false;
 
                 if requires_approval {
                     match self.wait_for_tool_approval(&tool_id).await {
                         Ok(ToolApprovalDecision::Approved) => {
+                            approval_origin = "approved_by_user".to_string();
                             self.set_state(AgentState::ExecutingTool {
                                 tool_id: tool_id.clone(),
                             })
@@ -975,9 +1004,16 @@ impl Agent {
                                 })
                                 .await;
                         }
-                        Ok(ToolApprovalDecision::ApprovedWithResult { result, .. }) => {
+                        Ok(ToolApprovalDecision::ApprovedWithResult {
+                            result,
+                            is_error,
+                            approval_origin: origin,
+                        }) => {
                             // Client executed the tool locally — skip server execution.
                             precomputed_result = Some(result);
+                            precomputed_is_error = is_error;
+                            approval_origin =
+                                origin.unwrap_or_else(|| "approved_by_user".to_string());
                             self.set_state(AgentState::ExecutingTool {
                                 tool_id: tool_id.clone(),
                             })
@@ -1353,9 +1389,9 @@ impl Agent {
                     .send(AgentMessage::ToolCompleted {
                         tool_id: tool_id.clone(),
                         result: ToolResult {
-                            success: true,
+                            success: !precomputed_is_error,
                             output: result_str.clone(),
-                            error: None,
+                            error: precomputed_is_error.then(|| result_str.clone()),
                         },
                     })
                     .await;
@@ -1434,7 +1470,10 @@ impl Agent {
                     }
                 }
 
-                tool_results_block.push_str(&format!("[Tool: {}]\n{}\n\n", call.name, result_str));
+                tool_results_block.push_str(&format!(
+                    "[Tool: {}]\nApproval: {}\n{}\n\n",
+                    call.name, approval_origin, result_str
+                ));
             }
 
             // 7. Feed tool results back to model
@@ -1445,7 +1484,7 @@ impl Agent {
             self.check_and_trigger_compaction().await?;
 
             // 9. Post model turn hook
-            self.capture_post_model_turn_reminders().await;
+            let _force = self.capture_post_model_turn_reminders().await;
         }
 
         // Max iterations reached
@@ -1656,11 +1695,42 @@ impl Agent {
             }
         }
 
+        let lsp_section = {
+            let diags_json = args.get("lsp_diagnostics").and_then(|v| v.as_array());
+            match diags_json {
+                Some(arr) if !arr.is_empty() => {
+                    let diags: Vec<crate::lsp::Diagnostic> = arr
+                        .iter()
+                        .filter_map(|d| {
+                            Some(crate::lsp::Diagnostic {
+                                file: d.get("file").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                line: d.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                                col: d.get("col").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                                code: d.get("code").and_then(|v| v.as_str()).map(str::to_string),
+                                message: d.get("message").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                surrounding_lines: d.get("surrounding_lines")
+                                    .and_then(|v| v.as_array())
+                                    .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+                                    .unwrap_or_default(),
+                                related: d.get("related")
+                                    .and_then(|v| v.as_array())
+                                    .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+                                    .unwrap_or_default(),
+                            })
+                        })
+                        .collect();
+                    format!("\n\n{}", crate::lsp::format_lsp_diagnostics_for_oracle(&diags))
+                }
+                _ => String::new(),
+            }
+        };
+
         let oracle_prompt = format!(
-            "A local coding agent is stuck and needs your guidance. Please provide clear, actionable advice.\n\n## What the agent is stuck on\n{}\n\n## Context / what was already tried\n{}\n\n## Specific question\n{}{}",
+            "A local coding agent is stuck and needs your guidance. Please provide clear, actionable advice.\n\n## What the agent is stuck on\n{}\n\n## Context / what was already tried\n{}\n\n## Specific question\n{}{}{}",
             stuck_on,
             if context_summary.is_empty() { "(none provided)" } else { context_summary },
             question,
+            lsp_section,
             if file_section.is_empty() { String::new() } else { format!("\n\n## Relevant files{}", file_section) }
         );
 
@@ -1804,7 +1874,8 @@ impl Agent {
         self.execute_todo_tool(tool_type, &args)
     }
 
-    async fn capture_post_model_turn_reminders(&mut self) {
+    /// Returns true if any hook requested a forced new turn.
+    async fn capture_post_model_turn_reminders(&mut self) -> bool {
         let session_id_str = self
             .session
             .path()
@@ -1812,8 +1883,14 @@ impl Agent {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_string();
+        let mut force_new_turn = false;
         for hook in &self.hooks {
-            if let Ok(result) = hook.post_model_turn(&session_id_str) {
+            // Hooks may do blocking I/O (LSP stdio). block_in_place lets Tokio move
+            // other tasks to different threads while this thread blocks.
+            if let Ok(result) = tokio::task::block_in_place(|| hook.post_model_turn(&session_id_str)) {
+                if result.force_new_turn {
+                    force_new_turn = true;
+                }
                 if let Some(reminder) = result
                     .system_reminder
                     .map(|value| value.trim().to_string())
@@ -1823,6 +1900,7 @@ impl Agent {
                 }
             }
         }
+        force_new_turn
     }
 }
 
@@ -2214,9 +2292,7 @@ impl AgentBuilder {
                 SessionEntry::Assistant { content, .. } => {
                     history.push(ChatMessage::text("assistant", content));
                 }
-                SessionEntry::ToolCall {
-                    name, result, ..
-                } => {
+                SessionEntry::ToolCall { name, result, .. } => {
                     history.push(ChatMessage::text(
                         "user",
                         format!("[Tool: {}]\n{}\n\n", name, result),
@@ -2434,14 +2510,53 @@ impl Agent {
             if first.role == "assistant" {
                 windowed.insert(
                     0,
-                    ChatMessage::text(
-                        "user",
-                        "[Context from prior conversation]",
-                    ),
+                    ChatMessage::text("user", "[Context from prior conversation]"),
                 );
             }
         }
 
         windowed
+    }
+}
+
+#[cfg(test)]
+mod lsp_force_turn_tests {
+    use super::*;
+    use crate::hooks::{AgentHook, HookPostModelTurnResult, HookToolContext, HookPreToolUseResult};
+
+    struct ForceNewTurnHook;
+    impl AgentHook for ForceNewTurnHook {
+        fn name(&self) -> &str { "force_test" }
+        fn post_model_turn(&self, _: &str) -> anyhow::Result<HookPostModelTurnResult> {
+            Ok(HookPostModelTurnResult {
+                system_reminder: Some("forced reminder".into()),
+                force_new_turn: true,
+            })
+        }
+    }
+
+    #[test]
+    fn force_new_turn_result_is_true() {
+        let hook = ForceNewTurnHook;
+        let result = hook.post_model_turn("test-session").unwrap();
+        assert!(result.force_new_turn);
+        assert_eq!(result.system_reminder.unwrap(), "forced reminder");
+    }
+
+    #[test]
+    fn oracle_prompt_includes_lsp_section_when_provided() {
+        use crate::lsp::format_lsp_diagnostics_for_oracle;
+        use crate::lsp::Diagnostic;
+        let diags = vec![Diagnostic {
+            file: "src/main.rs".into(),
+            line: 42, col: 1,
+            code: Some("E0308".into()),
+            message: "type mismatch".into(),
+            surrounding_lines: vec!["42: let x = foo();".into()],
+            related: vec![],
+        }];
+        let section = format_lsp_diagnostics_for_oracle(&diags);
+        assert!(section.contains("E0308"));
+        assert!(section.contains("type mismatch"));
     }
 }
