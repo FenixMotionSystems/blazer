@@ -1,0 +1,173 @@
+use super::*;
+
+impl App {
+    pub(super) fn current_prompt_profile(connection_mode: &str) -> PromptProfile {
+        PromptProfile {
+            assistant_name: "Blazer".into(),
+            surface: ClientSurface::Tui,
+            workload: PromptWorkload::Coding,
+            execution_mode: if connection_mode == "server" {
+                PromptExecutionMode::Server
+            } else {
+                PromptExecutionMode::Direct
+            },
+            additional_instructions: None,
+        }
+    }
+
+    pub(super) fn client_config_path_for_write() -> std::result::Result<std::path::PathBuf, String> {
+        if let Some(path) = find_client_config_path() {
+            return Ok(path);
+        }
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+        Ok(cwd.join("codex-client.toml"))
+    }
+
+    pub(super) fn load_client_toml_for_write(
+    ) -> std::result::Result<(std::path::PathBuf, CodexClientToml), String> {
+        let path = Self::client_config_path_for_write()?;
+        let config = if path.exists() {
+            let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            toml::from_str::<CodexClientToml>(&content).map_err(|e| e.to_string())?
+        } else {
+            let current = Self::llm_from_env().ok();
+            CodexClientToml {
+                connection: Some(CodexClientTomlConnection {
+                    mode: Some("direct".into()),
+                    provider: Some("custom".into()),
+                    auth_namespace: Some("tui".into()),
+                    server_url: Some("http://localhost:8080".into()),
+                    server_provider: None,
+                    server_model: None,
+                    base_url: current.as_ref().map(|cfg| cfg.endpoint.clone()),
+                    model: current.as_ref().map(|cfg| cfg.model.clone()),
+                    model_name: None,
+                    api_key: None,
+                    api_key_env: None,
+                    api_format: None,
+                    reasoning_effort: current
+                        .as_ref()
+                        .and_then(|cfg| cfg.reasoning_effort.clone()),
+                }),
+                workspace: None,
+            }
+        };
+        Ok((path, config))
+    }
+
+    pub(super) fn save_client_toml(
+        path: &std::path::Path,
+        config: &CodexClientToml,
+    ) -> std::result::Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let rendered = toml::to_string_pretty(config).map_err(|e| e.to_string())?;
+        std::fs::write(path, rendered).map_err(|e| e.to_string())
+    }
+
+    pub(super) fn apply_connection_runtime_overrides(connection: &CodexClientTomlConnection) {
+        if let Some(endpoint) = connection
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            std::env::set_var("CODEX_LLM_ENDPOINT", endpoint);
+        }
+        if let Some(model) = connection
+            .model
+            .as_deref()
+            .or(connection.model_name.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            std::env::set_var("CODEX_LLM_MODEL", model);
+        }
+        match connection
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(api_key) => std::env::set_var("CODEX_LLM_API_KEY", api_key),
+            None => std::env::remove_var("CODEX_LLM_API_KEY"),
+        }
+    }
+
+    pub(super) fn update_client_connection<F>(&mut self, mutator: F) -> std::result::Result<String, String>
+    where
+        F: FnOnce(&mut CodexClientTomlConnection),
+    {
+        let (path, mut config) = Self::load_client_toml_for_write()?;
+        let connection = config
+            .connection
+            .get_or_insert_with(|| CodexClientTomlConnection {
+                mode: Some("direct".into()),
+                provider: Some("openai_compat".into()),
+                server_url: Some("http://localhost:8080".into()),
+                ..CodexClientTomlConnection::default()
+            });
+        mutator(connection);
+        Self::apply_connection_runtime_overrides(connection);
+        Self::save_client_toml(&path, &config)?;
+        Ok(path.display().to_string())
+    }
+
+    pub(super) fn add_welcome_message(&mut self) {
+        let connection_mode = Self::resolved_connection_mode();
+        let (llm_info, status) = match connection_mode.as_str() {
+            "server" => {
+                let server_url = Self::resolved_server_url();
+                match self.refresh_server_backend_state() {
+                    Ok(state) => {
+                        let active_model = state.active_model.clone().unwrap_or_else(|| "—".into());
+                        (
+                            format!("[server  {}  {}]", server_url, active_model),
+                            AppStatus::Ready,
+                        )
+                    }
+                    Err(error) => {
+                        self.clear_server_backend_cache();
+                        (
+                            format!("[server  {}  sin backend: {}]", server_url, error),
+                            AppStatus::Error(format!("No se pudo conectar al server: {}", error)),
+                        )
+                    }
+                }
+            }
+            "offline" => ("[offline]".into(), AppStatus::Ready),
+            _ => match Self::llm_from_env() {
+                Ok(cfg) => (
+                    format!("[{}  {}]", cfg.model, cfg.endpoint),
+                    AppStatus::Ready,
+                ),
+                Err(err) => (
+                    format!("[LLM no configurado: {}]", err),
+                    AppStatus::Error(
+                        "Crea codex-client.toml, ~/.blazer/client.toml o codex-server.toml"
+                            .to_string(),
+                    ),
+                ),
+            },
+        };
+        if let Some(s) = self.active_session_mut() {
+            s.messages.push(ChatMessage {
+                id: "welcome".into(),
+                role: MessageRole::System,
+                content: format!(
+                    "Blazer listo.  {}\n\n\
+                    Escribe lo que necesitas en lenguaje natural.\n\
+                    Escribe / para ver los comandos disponibles.",
+                    llm_info
+                ),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+
+                timestamp: chrono::Local::now().into(),
+            });
+        }
+        self.status = status;
+    }
+}

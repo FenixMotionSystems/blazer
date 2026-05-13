@@ -1,0 +1,210 @@
+use super::*;
+
+impl App {
+    pub(super) async fn backend_complete(
+        system: String,
+        prompt: String,
+        max_tokens: u32,
+    ) -> std::result::Result<String, String> {
+        match Self::resolved_connection_mode().as_str() {
+            "server" => {
+                let base = Self::server_http_base_url(&Self::resolved_server_url());
+                let response = reqwest::Client::new()
+                    .post(format!("{}/api/backend/complete", base))
+                    .json(&serde_json::json!({
+                        "system": system,
+                        "prompt": prompt,
+                        "maxTokens": max_tokens,
+                        "temperature": 0.2,
+                    }))
+                    .send()
+                    .await
+                    .map_err(|error| error.to_string())?;
+
+                if !response.status().is_success() {
+                    return Err(format!("HTTP {}", response.status()));
+                }
+
+                let payload = response
+                    .json::<BackendCompletionResponse>()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(payload.content)
+            }
+            _ => {
+                let mut config = Self::active_provider_config()?;
+                config.temperature = 0.2;
+                config.max_tokens = max_tokens;
+                let provider = create_provider(config);
+                let input = ChatInput {
+                    system,
+                    messages: vec![LlmChatMessage::text("user", prompt)],
+                };
+                let cancel = CancellationToken::new();
+                let mut rx = provider.stream_completion(input, cancel);
+                let mut content = String::new();
+                while let Some(event) = rx.recv().await {
+                    match event {
+                        StreamEvent::Token { content: chunk } => content.push_str(&chunk),
+                        StreamEvent::Done { .. } => break,
+                        StreamEvent::Error { message } => return Err(message),
+                    }
+                }
+                Ok(content)
+            }
+        }
+    }
+
+    pub(super) async fn compact_current_session(
+        &mut self,
+        automatic: bool,
+        current_tokens: Option<usize>,
+        threshold: Option<usize>,
+        level: Option<codex_core::CompactionLevel>,
+    ) -> std::result::Result<String, String> {
+        // Fast path: micro-compact (no LLM required)
+        if matches!(level, Some(codex_core::CompactionLevel::Micro)) {
+            return self.micro_compact_current_session();
+        }
+
+        // Fast path: emergency compact (no LLM required)
+        if matches!(level, Some(codex_core::CompactionLevel::Emergency)) {
+            return self.emergency_compact_current_session();
+        }
+        // Auto-compact falls through to the existing LLM-based path below.
+
+        if matches!(
+            self.status,
+            AppStatus::Generating | AppStatus::WaitingApproval | AppStatus::WaitingUserInput
+        ) {
+            return Err("No se puede compactar mientras hay una respuesta en curso.".into());
+        }
+
+        let entries = self.session_entries_for_current_context();
+        if entries.is_empty() {
+            return Err("No hay historial suficiente para compactar.".into());
+        }
+
+        let old_session = self.active_session().and_then(|s| s.session.clone());
+        let old_store = old_session.as_ref().and_then(|session| {
+            SessionStore::new_for_project(
+                &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+                &session.id,
+            )
+            .ok()
+        });
+        let original_jsonl = old_store
+            .as_ref()
+            .map(|store: &SessionStore| store.path().display().to_string())
+            .unwrap_or_else(|| "history.json".to_string());
+        let max_context_tokens = self.resolved_max_context_tokens();
+        let (prompt, compacted_messages, original_tokens, part) =
+            Self::compaction_prompt_payload(&entries, &original_jsonl, max_context_tokens);
+        if compacted_messages < 2 {
+            return Err("No hay suficiente conversación acumulada para compactar todavía.".into());
+        }
+        let raw_summary = Self::backend_complete(
+            COMPACTION_PROMPT.to_string(),
+            prompt,
+            COMPACTION_RESPONSE_MAX_TOKENS,
+        )
+        .await?;
+        let summary = parse_compaction_output(
+            &raw_summary,
+            compacted_messages,
+            original_tokens,
+            part,
+            &original_jsonl,
+            None,
+        )
+        .map_err(|error| format!("La respuesta de compactación no fue válida: {}", error))?;
+
+        let previous_session = old_session
+            .as_ref()
+            .and_then(|s| s.title.as_ref())
+            .cloned()
+            .unwrap_or_else(|| "sesión anterior".into());
+        let new_session_name = format!("Blazer Session {}", chrono::Local::now().format("%H:%M"));
+        let now = chrono::Utc::now().to_rfc3339();
+        let new_session = SessionIndexEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: Some(new_session_name),
+            preview: None,
+            project_dir: Some(".".into()),
+            created_at: now.clone(),
+            last_updated: now,
+        };
+        let summary_message = if automatic {
+            format!(
+                "Auto-compactación activada ({}/{} tokens, umbral {}).\nSesión origen: {}\n\n{}",
+                current_tokens.unwrap_or(original_tokens),
+                max_context_tokens,
+                threshold.unwrap_or_else(|| {
+                    ((max_context_tokens as f32) * DEFAULT_AUTO_COMPACT_THRESHOLD_PCT) as usize
+                }),
+                previous_session,
+                summary.to_system_message()
+            )
+        } else {
+            format!(
+                "Compactación manual completada.\nSesión origen: {}\n\n{}",
+                previous_session,
+                summary.to_system_message()
+            )
+        };
+
+        if let Some(s) = self.active_session_mut() {
+            s.session = Some(new_session.clone());
+        }
+        self.reset_runtime_state();
+        self.add_welcome_message();
+        self.push_system_message("----------- contexto compactado -----------");
+        self.push_system_message(summary_message);
+
+        let mut store = SessionStore::new_for_project(
+            &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+            &new_session.id,
+        )
+        .map_err(|error| error.to_string())?;
+        store
+            .append(&SessionEntry::Compaction {
+                summary: summary.to_system_message(),
+                part: summary.part,
+                ts: now_ts(),
+            })
+            .map_err(|error| error.to_string())?;
+        self.save_history();
+
+        Ok(summary.ui_marker().collapsed_text)
+    }
+
+    pub(super) fn micro_compact_current_session(&mut self) -> std::result::Result<String, String> {
+        let entries = self.session_entries_for_current_context();
+        if entries.is_empty() {
+            return Err("No hay historial suficiente para micro-compactar.".into());
+        }
+        let thresholds = codex_core::CompactionThresholds::default();
+        let compacted = codex_core::micro_compact_entries(&entries, &thresholds);
+        let messages = Self::session_entries_to_chat_messages(&compacted);
+        if let Some(s) = self.active_session_mut() {
+            s.messages = messages;
+        }
+        self.push_system_message("Micro-compactación completada (sin llamada LLM).".to_string());
+        Ok("Micro-compactación completada.".into())
+    }
+
+    pub(super) fn emergency_compact_current_session(&mut self) -> std::result::Result<String, String> {
+        let entries = self.session_entries_for_current_context();
+        if entries.is_empty() {
+            return Err("No hay historial suficiente para compactación de emergencia.".into());
+        }
+        let thresholds = codex_core::CompactionThresholds::default();
+        let compacted = codex_core::emergency_compact_entries(&entries, &thresholds);
+        let messages = Self::session_entries_to_chat_messages(&compacted);
+        if let Some(s) = self.active_session_mut() {
+            s.messages = messages;
+        }
+        self.push_system_message("Compactación de emergencia completada (mensajes antiguos descartados, historial completo en disco).".to_string());
+        Ok("Compactación de emergencia completada.".into())
+    }
+}
