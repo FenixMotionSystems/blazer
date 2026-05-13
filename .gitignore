@@ -26,6 +26,13 @@ codex-client.toml
 # Runtime data (sessions, memory, worktrees) — machine-local, never in git
 /data/
 
+# Runtime-generated provider cache
+codex-providers.json
+
+# QA / test scratch files
+qa_blazer_*.md
+qa_blazer_*.json
+
 # Web build output and dev cache
 /web/build/
 /web/.svelte-kit/

@@ -18,10 +18,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/sessions/{id}", get(sessions::get_session))
         .route("/api/sessions/{id}", delete(sessions::delete_session))
         // Messages (triggers LLM streaming)
-        .route(
-            "/api/sessions/{id}/messages",
-            post(messages::send_message),
-        )
+        .route("/api/sessions/{id}/messages", post(messages::send_message))
         // Dispatch to codex-server
         .route("/api/dispatch", post(dispatch::create_dispatch))
         .route(

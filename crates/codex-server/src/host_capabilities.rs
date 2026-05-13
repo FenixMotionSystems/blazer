@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use dirs;
+
 use codex_common::{
     load_all_memory_files_with_roots, ClientSurface, MemoryRoot, MemoryScope, PromptWorkload,
     ToolType,
@@ -161,6 +163,7 @@ fn available_host_tools_json(
             ToolType::ArtifactPublish,
             ToolType::ToolSearch,
             ToolType::HostCapabilities,
+            ToolType::AskUser,
             ToolType::WebFetch,
             ToolType::WebSearch,
             ToolType::ImageAnalysis,
@@ -187,6 +190,7 @@ fn available_host_tools_json(
             ToolType::ArtifactPublish,
             ToolType::ToolSearch,
             ToolType::HostCapabilities,
+            ToolType::AskUser,
             ToolType::WebFetch,
             ToolType::WebSearch,
             ToolType::ImageAnalysis,
@@ -315,12 +319,24 @@ pub fn build_host_capabilities_manifest(
             .unwrap_or_default()
             .join(&storage_root_raw)
     };
-    let workspace_memory = workspace_memory_dir(&storage_root);
     let platform_memory = platform_memory_dir(&storage_root, surface.as_str());
     let global_memory = global_memory_dir(&storage_root);
     let bubblewrap_available = bubblewrap_available();
     let server_platform = std::env::consts::OS;
     let is_local = is_local_client(surface);
+    // For local clients (TUI/ScalePad) workspace memory is stored on the client
+    // machine alongside sessions: ~/.blazer/workspaces/{id}/memory/.
+    // Server-managed surfaces (web, blazer-remote) use server storage.
+    let workspace_memory = if is_local {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".blazer")
+            .join("workspaces")
+            .join(&workspace_id)
+            .join("memory")
+    } else {
+        workspace_memory_dir(&storage_root)
+    };
     let restrict_web_chat =
         matches!(surface, ClientSurface::Web) && workload == PromptWorkload::Chat;
     // blazer-remote session repo worktree: only for server-managed autonomous runs,
@@ -339,12 +355,8 @@ pub fn build_host_capabilities_manifest(
     // For local surfaces the agent only needs to know projectRoot (where tools
     // actually operate). Server storage internals are irrelevant and confusing.
     let workspace = if is_local {
-        let local_session_hint = session_id.map(|sid| {
-            format!(
-                "~/.blazer/workspaces/{}/sessions/{}/",
-                workspace_id, sid
-            )
-        });
+        let local_session_hint = session_id
+            .map(|sid| format!("~/.blazer/workspaces/{}/sessions/{}/", workspace_id, sid));
         json!({
             "surface": surface.as_str(),
             "workspaceId": workspace_id,
@@ -426,7 +438,7 @@ pub fn build_host_capabilities_manifest(
         surface,
         workload,
         config.backend.allow_outbound_api,
-        vision_backend.config.vision_supported,
+        vision_backend.config.vision_supported_for_active_model(),
         has_mcp,
         has_oracle,
     );
@@ -466,8 +478,8 @@ pub fn build_host_capabilities_manifest(
             "providerLabel": backend.config.display_name(&backend.id),
             "baseUrl": backend.config.base_url,
             "model": backend.config.model_name,
-            "contextSize": backend.config.context_size,
-            "visionSupported": backend.config.vision_supported,
+            "contextSize": backend.config.context_size_for_active_model(),
+            "visionSupported": backend.config.vision_supported_for_active_model(),
             "allowOutboundApi": config.backend.allow_outbound_api,
             "routes": {
                 "agent": {
@@ -477,7 +489,7 @@ pub fn build_host_capabilities_manifest(
                     "providerLabel": backend.config.display_name(&backend.id),
                     "baseUrl": backend.config.base_url,
                     "model": backend.config.model_name,
-                    "visionSupported": backend.config.vision_supported,
+                    "visionSupported": backend.config.vision_supported_for_active_model(),
                 },
                 "fim": {
                     "configuredProviderId": routes.configured_fim_provider_id,
@@ -486,7 +498,7 @@ pub fn build_host_capabilities_manifest(
                     "providerLabel": fim_backend.config.display_name(&fim_backend.id),
                     "baseUrl": fim_backend.config.base_url,
                     "model": fim_backend.config.model_name,
-                    "visionSupported": fim_backend.config.vision_supported,
+                    "visionSupported": fim_backend.config.vision_supported_for_active_model(),
                 },
                 "vision": {
                     "configuredProviderId": routes.configured_vision_provider_id,
@@ -495,7 +507,7 @@ pub fn build_host_capabilities_manifest(
                     "providerLabel": vision_backend.config.display_name(&vision_backend.id),
                     "baseUrl": vision_backend.config.base_url,
                     "model": vision_backend.config.model_name,
-                    "visionSupported": vision_backend.config.vision_supported,
+                    "visionSupported": vision_backend.config.vision_supported_for_active_model(),
                 },
                 "oracle": {
                     "configuredProviderId": routes.configured_oracle_provider_id,
@@ -509,9 +521,9 @@ pub fn build_host_capabilities_manifest(
             }
         },
         "limits": {
-            "contextSize": backend.config.context_size,
+            "contextSize": backend.config.context_size_for_active_model(),
             "allowOutboundApi": config.backend.allow_outbound_api,
-            "visionSupported": vision_backend.config.vision_supported,
+            "visionSupported": vision_backend.config.vision_supported_for_active_model(),
             "hardIsolation": restrict_web_chat && bubblewrap_available,
             "notes": [
                 "The host uses per-session workspaces and optional repo worktrees, not VM-grade isolation.",
@@ -575,7 +587,7 @@ pub fn build_host_capabilities_manifest(
                 "spreadsheet": true,
                 "docx": true,
                 "pdf": true,
-                "image": vision_backend.config.vision_supported,
+                "image": vision_backend.config.vision_supported_for_active_model(),
                 "audio": false,
                 "video": false,
             },
@@ -586,7 +598,7 @@ pub fn build_host_capabilities_manifest(
                 "spreadsheet": "text preview for text-like inputs",
                 "docx": "basic text extraction",
                 "pdf": "text extraction via pdf-extract when parsing succeeds",
-                "image": if vision_backend.config.vision_supported { "can be sent to the configured vision-capable backend" } else { "stored only; no configured backend currently supports vision" },
+                "image": if vision_backend.config.vision_supported_for_active_model() { "can be sent to the configured vision-capable backend" } else { "stored only; no configured backend currently supports vision" },
                 "audio": "not supported yet",
                 "video": "not supported yet",
             },
@@ -596,7 +608,7 @@ pub fn build_host_capabilities_manifest(
             ]
         },
         "multimodal": {
-            "imageInput": vision_backend.config.vision_supported,
+            "imageInput": vision_backend.config.vision_supported_for_active_model(),
             "audioInput": false,
             "videoInput": false,
             "notes": [
@@ -667,6 +679,7 @@ pub fn build_host_capabilities_manifest(
                 "workspace": workspace_memory.display().to_string(),
                 "platform": platform_memory.display().to_string(),
                 "global": global_memory.display().to_string(),
+                "project_root": project_root.as_ref().map(|p| p.display().to_string()),
             },
             "defaultWriteScope": match surface {
                 ClientSurface::Web => "platform",
@@ -677,8 +690,8 @@ pub fn build_host_capabilities_manifest(
             "availableWriteScopes": ["workspace", "platform", "global"],
             "files": memory_files,
             "notes": [
-                "Write/save tools are not wired yet; this section currently exposes the canonical memory layers and an index of readable files.",
-                "Use workspace memory for project-specific shared context, platform memory for app/surface-level preferences, and global memory only when the user explicitly wants cross-surface carry-over."
+                "Use workspace memory for project-specific shared context, platform memory for app/surface-level preferences, and global memory only when the user explicitly wants cross-surface carry-over.",
+                "Call memory_index(scope) to browse files with section line ranges. Call memory_read(path, section?) to load a file or a specific section. Call memory_save(scope, path, content) to persist notes."
             ]
         },
         "policy": {

@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use codex_common::llm::{ChatInput, ChatMessage as LlmMessage, StreamEvent};
 use crate::state::{AppState, WsEvent};
+use codex_common::llm::{ChatInput, ChatMessage as LlmMessage, StreamEvent};
 
 // ---------------------------------------------------------------------------
 // Request / Response types
@@ -41,14 +41,10 @@ pub async fn send_message(
     Json(req): Json<SendMessageRequest>,
 ) -> Result<(StatusCode, Json<SendMessageResponse>), (StatusCode, String)> {
     // 1. Validate session exists
-    let _session = state
-        .sessions
-        .get_session(&session_id)
-        .await
-        .ok_or((
-            StatusCode::NOT_FOUND,
-            format!("Session {} not found", session_id),
-        ))?;
+    let _session = state.sessions.get_session(&session_id).await.ok_or((
+        StatusCode::NOT_FOUND,
+        format!("Session {} not found", session_id),
+    ))?;
 
     // 2. Create and persist user message
     let user_msg = ChatMessage::new_user(req.content);
@@ -87,7 +83,10 @@ pub async fn send_message(
         })
         .collect();
 
-    let chat_input = ChatInput { system: system_prompt, messages: history };
+    let chat_input = ChatInput {
+        system: system_prompt,
+        messages: history,
+    };
 
     // 5. Create cancellation token
     let cancel = CancellationToken::new();

@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use codex_common::protocol::{ChatMessage, Session};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tokio::sync::RwLock;
-use std::collections::HashMap;
 use tracing::debug;
 
 /// JSONL-based session persistence.

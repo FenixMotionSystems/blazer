@@ -23,10 +23,7 @@ enum WsClientMessage {
 // Handler
 // =============================================================================
 
-pub async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<AppState>,
-) -> impl IntoResponse {
+pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_ws(socket, state))
 }
 
@@ -85,7 +82,9 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
                                                 break;
                                             }
                                         }
-                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(
+                                            n,
+                                        )) => {
                                             warn!("WS subscriber lagged by {} messages", n);
                                         }
                                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {

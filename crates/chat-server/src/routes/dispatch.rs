@@ -67,12 +67,10 @@ pub async fn get_dispatch_status(
     Path(task_id): Path<String>,
 ) -> Result<Json<DispatchTask>, (StatusCode, String)> {
     let tasks = state.dispatch_tasks.read().await;
-    let task = tasks
-        .get(&task_id)
-        .ok_or((
-            StatusCode::NOT_FOUND,
-            format!("Dispatch task {} not found", task_id),
-        ))?;
+    let task = tasks.get(&task_id).ok_or((
+        StatusCode::NOT_FOUND,
+        format!("Dispatch task {} not found", task_id),
+    ))?;
 
     Ok(Json(task.clone()))
 }

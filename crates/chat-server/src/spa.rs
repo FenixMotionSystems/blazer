@@ -11,7 +11,6 @@ use crate::state::AppState;
 pub fn spa_router(static_dir: PathBuf) -> Router<AppState> {
     let index_path = static_dir.join("index.html");
 
-    Router::new().fallback_service(
-        ServeDir::new(&static_dir).not_found_service(ServeFile::new(index_path)),
-    )
+    Router::new()
+        .fallback_service(ServeDir::new(&static_dir).not_found_service(ServeFile::new(index_path)))
 }

@@ -2,8 +2,8 @@ use axum::extract::State;
 use axum::Json;
 use serde::Serialize;
 
-use codex_common::llm::LlmHealth;
 use crate::state::AppState;
+use codex_common::llm::LlmHealth;
 
 #[derive(Serialize)]
 pub struct HealthResponse {
@@ -28,7 +28,11 @@ pub async fn health_check(State(state): State<AppState>) -> Json<HealthResponse>
     };
 
     Json(HealthResponse {
-        status: if reachable { "ok".into() } else { "degraded".into() },
+        status: if reachable {
+            "ok".into()
+        } else {
+            "degraded".into()
+        },
         version: env!("CARGO_PKG_VERSION").to_string(),
         llm: LlmStatus {
             reachable,

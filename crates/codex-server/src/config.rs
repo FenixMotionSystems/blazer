@@ -91,6 +91,12 @@ pub struct LlmConfig {
     /// Optional set of advertised models for UI pickers.
     #[serde(default)]
     pub models: Vec<String>,
+    /// Per-model context windows, when a provider exposes mixed limits.
+    #[serde(default)]
+    pub model_context_sizes: BTreeMap<String, u32>,
+    /// Per-model vision capability, when a provider exposes mixed modalities.
+    #[serde(default)]
+    pub model_vision_support: BTreeMap<String, bool>,
     /// Optional inline API key. Prefer `api_key_env` for real deployments.
     #[serde(default)]
     pub api_key: Option<String>,
@@ -102,6 +108,9 @@ pub struct LlmConfig {
     pub max_tokens: u32,
     pub top_p: f32,
     pub stop_sequences: Vec<String>,
+    /// Optional OpenAI-compatible reasoning effort ("low", "medium", "high", "max", ...).
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     /// Set true for vision-capable models (GLM-4V, Gemma3n, Qwen-VL…)
     #[serde(default)]
     pub vision_supported: bool,
@@ -142,6 +151,55 @@ impl LlmConfig {
         models
     }
 
+    pub fn context_size_for_active_model(&self) -> u32 {
+        let Some(model) = self
+            .model_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return self.context_size;
+        };
+
+        if let Some(size) =
+            Self::lookup_model_value(&self.model_context_sizes, model).filter(|size| *size > 0)
+        {
+            return size;
+        }
+
+        self.context_size
+    }
+
+    pub fn vision_supported_for_active_model(&self) -> bool {
+        let Some(model) = self
+            .model_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return self.vision_supported;
+        };
+
+        Self::lookup_model_value(&self.model_vision_support, model).unwrap_or(self.vision_supported)
+    }
+
+    fn lookup_model_value<T: Copy>(values: &BTreeMap<String, T>, model: &str) -> Option<T> {
+        values.get(model).copied().or_else(|| {
+            values.iter().find_map(|(known_model, value)| {
+                let matches = known_model
+                    .rsplit_once('/')
+                    .map(|(_, suffix)| suffix == model)
+                    .or_else(|| {
+                        model
+                            .rsplit_once('/')
+                            .map(|(_, suffix)| suffix == known_model.as_str())
+                    })
+                    .unwrap_or(false);
+                matches.then_some(*value)
+            })
+        })
+    }
+
     pub fn display_name(&self, fallback_id: &str) -> String {
         self.label
             .clone()
@@ -149,17 +207,49 @@ impl LlmConfig {
             .unwrap_or_else(|| fallback_id.to_string())
     }
 
+    /// Strip the `{provider_id}/` prefix from the active model name so it is
+    /// sent to the upstream API without the provider namespace. This handles the
+    /// common pattern where TOML entries use `opencode-go/kimi-k2.6` for unique
+    /// identification but the API expects just `kimi-k2.6`.
+    ///
+    /// Also handles sub-provider suffixes: `opencode-go-minimax` (provider_id)
+    /// strips the `opencode-go/` namespace from `opencode-go/minimax-m2.7`
+    /// because `provider_id.starts_with("opencode-go")`.
+    pub fn api_model_name(&self, provider_id: &str) -> Option<String> {
+        self.model_name.as_deref().map(|name| {
+            // 1. Exact prefix match: "opencode-go/model" with provider "opencode-go"
+            let exact_prefix = format!("{}/", provider_id);
+            if let Some(stripped) = name.strip_prefix(exact_prefix.as_str()) {
+                return stripped.to_string();
+            }
+            // 2. Namespace prefix match: "opencode-go/model" with provider "opencode-go-minimax"
+            // Handles sub-providers that share the same model namespace as their parent.
+            if let Some((namespace, model)) = name.split_once('/') {
+                let namespace_is_simple = namespace.chars().all(|c| c.is_alphanumeric() || c == '-');
+                if namespace_is_simple && !model.contains('/') && provider_id.starts_with(namespace) {
+                    return model.to_string();
+                }
+            }
+            name.to_string()
+        })
+    }
+
     pub fn to_provider_config(&self) -> codex_common::llm::ProviderConfig {
+        self.to_provider_config_for("")
+    }
+
+    pub fn to_provider_config_for(&self, provider_id: &str) -> codex_common::llm::ProviderConfig {
         codex_common::llm::ProviderConfig {
             provider: codex_common::llm::ProviderKind::from_str(&self.provider),
             base_url: self.base_url.clone(),
             api_key: self.resolved_api_key(),
-            model_name: self.model_name.clone(),
+            model_name: self.api_model_name(provider_id),
             temperature: self.temperature,
             max_tokens: self.max_tokens,
             top_p: self.top_p,
             stop_sequences: self.stop_sequences.clone(),
-            vision_supported: self.vision_supported,
+            reasoning_effort: self.reasoning_effort.clone(),
+            vision_supported: self.vision_supported_for_active_model(),
         }
     }
 
@@ -181,6 +271,21 @@ impl LlmConfig {
             .map(|value| expand_env_placeholders(value))
             .filter(|value| !value.trim().is_empty())
             .collect();
+        self.model_context_sizes = std::mem::take(&mut self.model_context_sizes)
+            .into_iter()
+            .map(|(model, size)| (expand_env_placeholders(&model).trim().to_string(), size))
+            .filter(|(model, size)| !model.is_empty() && *size > 0)
+            .collect();
+        self.model_vision_support = std::mem::take(&mut self.model_vision_support)
+            .into_iter()
+            .map(|(model, supported)| {
+                (
+                    expand_env_placeholders(&model).trim().to_string(),
+                    supported,
+                )
+            })
+            .filter(|(model, _)| !model.is_empty())
+            .collect();
         self.api_key = self
             .api_key
             .take()
@@ -196,6 +301,11 @@ impl LlmConfig {
             .iter()
             .map(|value| expand_env_placeholders(value))
             .collect();
+        self.reasoning_effort = self
+            .reasoning_effort
+            .take()
+            .map(|value| expand_env_placeholders(&value))
+            .filter(|value| !value.trim().is_empty());
     }
 
     fn from_catalog_entry(
@@ -216,12 +326,17 @@ impl LlmConfig {
         config.base_url = entry.base_url;
         config.model_name = entry.default_model;
         config.models = entry.models;
+        config.model_context_sizes = entry.model_context_sizes;
+        config.model_vision_support = entry.model_vision_support;
         config.api_key = entry.api_key;
         config.api_key_env = entry.api_key_env;
         config.context_size = entry.context_size.unwrap_or(defaults.context_size);
         config.temperature = entry.temperature.unwrap_or(defaults.temperature);
         config.max_tokens = entry.max_tokens.unwrap_or(defaults.max_tokens);
         config.top_p = entry.top_p.unwrap_or(defaults.top_p);
+        config.reasoning_effort = entry
+            .reasoning_effort
+            .or_else(|| defaults.reasoning_effort.clone());
         if !entry.stop_sequences.is_empty() {
             config.stop_sequences = entry.stop_sequences;
         }
@@ -239,6 +354,8 @@ impl Default for LlmConfig {
             base_url: "http://localhost:8081".into(),
             model_name: None,
             models: Vec::new(),
+            model_context_sizes: BTreeMap::new(),
+            model_vision_support: BTreeMap::new(),
             api_key: None,
             api_key_env: None,
             context_size: 16384,
@@ -246,13 +363,14 @@ impl Default for LlmConfig {
             max_tokens: 8192,
             top_p: 0.95,
             stop_sequences: vec!["<|im_end|>".into()],
+            reasoning_effort: None,
             vision_supported: false,
         }
     }
 }
 
 impl ProviderSource {
-    fn from_hint(value: &str) -> Option<Self> {
+    pub(crate) fn from_hint(value: &str) -> Option<Self> {
         match value.trim().to_lowercase().as_str() {
             "local" => Some(Self::Local),
             "lan" => Some(Self::Lan),
@@ -261,7 +379,7 @@ impl ProviderSource {
         }
     }
 
-    fn infer_from_base_url(base_url: &str) -> Self {
+    pub(crate) fn infer_from_base_url(base_url: &str) -> Self {
         let normalized = base_url.trim().to_lowercase();
         if normalized.contains("://localhost")
             || normalized.contains("://127.")

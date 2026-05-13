@@ -198,7 +198,7 @@ async fn run_coder_job_pipeline(
 
     let mut builder = AgentBuilder::new()
         .main_provider(provider)
-        .context_window_tokens(active_backend.config.context_size as usize)
+        .context_window_tokens(active_backend.config.context_size_for_active_model() as usize)
         .session_store_dir(session_store_dir.clone())
         .workspace_dir(repo_dir.clone())
         .tool_runtime_hint(host_capabilities_prompt_hint)
@@ -211,7 +211,11 @@ async fn run_coder_job_pipeline(
             session_store_dir,
             session_id.clone(),
         )));
-    if backend_routes.vision.config.vision_supported {
+    if backend_routes
+        .vision
+        .config
+        .vision_supported_for_active_model()
+    {
         builder = builder.image_analysis_runtime(codex_core::tools::image::ImageAnalysisRuntime {
             provider: Arc::clone(&backend_routes.vision.client),
             provider_label: backend_routes

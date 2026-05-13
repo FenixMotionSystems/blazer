@@ -17,9 +17,10 @@ use codex_common::{
 };
 use codex_core::{
     find_project_root, load_protocol_session, load_protocol_sessions, run_git,
-    session_has_generated_meta, AgentBuilder, AgentMessage, SessionStore, WorkspaceChangeHook,
-    Worktree, WorktreeManager, WorktreeStatus,
+    session_has_generated_meta, AgentBuilder, AgentMessage, PermissionMode, SessionStore,
+    WorkspaceChangeHook, Worktree, WorktreeManager, WorktreeStatus,
 };
+use codex_core::lsp::hook::LspDiagnosticsHook;
 use futures::{SinkExt, StreamExt};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -48,10 +49,10 @@ use backend::{
 use codex_mcp::McpDetectionHook;
 use config::Config;
 use files::{
-    attachment_context_note, ensure_session_workspace, global_memory_dir, list_session_artifacts,
-    list_session_files, load_session_artifact, load_session_file, platform_memory_dir,
-    publish_artifact, repo_worktree_dir, save_base64_uploads, save_uploads, workspace_memory_dir,
-    workspace_sessions_dir,
+    attachment_context_note, current_workspace_id, ensure_session_workspace, global_memory_dir,
+    list_session_artifacts, list_session_files, load_session_artifact, load_session_file,
+    platform_memory_dir, publish_artifact, repo_worktree_dir, save_base64_uploads, save_uploads,
+    workspace_memory_dir, workspace_sessions_dir,
 };
 use host_capabilities::{build_host_capabilities_manifest, build_host_capabilities_prompt_hint};
 use session_manager::{AgentHandle, SessionManager};
@@ -547,7 +548,7 @@ async fn complete_with_backend(
     temperature: f32,
 ) -> Result<String> {
     let active = state.backend.active_provider_handle().await?;
-    let mut config = active.config.to_provider_config();
+    let mut config = active.config.to_provider_config_for(&active.id);
     config.max_tokens = max_tokens;
     config.temperature = temperature;
     let provider = create_provider(config);
@@ -610,11 +611,15 @@ async fn ensure_session_metadata(
     };
     let first_user_for_fallback = first_user.unwrap_or(representative_user);
 
-    if !metadata_needs_refresh(&session.name, session.preview.as_deref(), first_user_for_fallback) {
+    if !metadata_needs_refresh(
+        &session.name,
+        session.preview.as_deref(),
+        first_user_for_fallback,
+    ) {
         return Ok(());
     }
 
-    let system = "Generate chat session metadata. Respond with ONLY this XML, no other text: <META><TITLE>2 to 6 words describing the topic</TITLE><SUMMARY>one sentence, max 90 characters</SUMMARY></META>".to_string();
+    let system = "Generate chat session metadata. Respond with ONLY this XML, no other text — replace the placeholders with real content: <META><TITLE>{{2-6 word title specific to the topic}}</TITLE><SUMMARY>{{one-line summary, max 90 characters}}</SUMMARY></META>".to_string();
     let prompt = format!(
         "Last user message:\n{}\n\nLast assistant reply:\n{}",
         truncate_inline(representative_user, 500),
@@ -913,7 +918,7 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
         "chat":        true,
         "coder":       true,
         "fim":         true,
-        "vision":      vision.config.vision_supported,
+        "vision":      vision.config.vision_supported_for_active_model(),
         "webSearch":   state.backend.allow_outbound_api(),
         "oracleCall":  has_oracle,
         "agentModel":  agent_model,
@@ -934,7 +939,7 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
         "hostToolDiscovery": true,
         "serverToolFamilies": ["workspace", "attachments", "artifacts", "execution", "memory", "policy"],
         "attachments": {
-            "image": vision.config.vision_supported,
+            "image": vision.config.vision_supported_for_active_model(),
             "audio": false,
             "video": false,
             "document": true,
@@ -950,11 +955,23 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
 }
 
 async fn available_server_tools(state: &AppState) -> Vec<ToolType> {
-    let vision = state.backend.vision_provider_handle().await.ok();
-    let vision_supported = vision
+    let routes = state.backend.route_handles().await.ok();
+    let dedicated_vision = routes
         .as_ref()
-        .map(|provider| provider.config.vision_supported)
+        .map(|r| r.configured_vision_provider_id.is_some())
         .unwrap_or(false);
+    let agent_has_native_vision = routes
+        .as_ref()
+        .map(|r| r.agent.config.vision_supported_for_active_model())
+        .unwrap_or(false);
+    let vision_supported = routes
+        .as_ref()
+        .map(|r| r.vision.config.vision_supported_for_active_model())
+        .unwrap_or(false);
+    // image_analysis tool is only useful when the agent cannot see images natively
+    // OR when a dedicated vision provider is configured (separate model for image analysis).
+    let image_analysis_available =
+        vision_supported && (dedicated_vision || !agent_has_native_vision);
     let allow_outbound_api = state.backend.allow_outbound_api();
     let has_mcp = active_mcp_manager(state)
         .await
@@ -981,11 +998,12 @@ async fn available_server_tools(state: &AppState) -> Vec<ToolType> {
         ToolType::ImageAnalysis,
         ToolType::HostCapabilities,
         ToolType::ToolSearch,
+        ToolType::AskUser,
         ToolType::McpCall,
     ]
     .iter()
     .filter(|tool| match *tool {
-        ToolType::ImageAnalysis => vision_supported,
+        ToolType::ImageAnalysis => image_analysis_available,
         ToolType::WebFetch | ToolType::WebSearch => allow_outbound_api,
         ToolType::McpCall => has_mcp,
         _ => true,
@@ -1118,7 +1136,7 @@ async fn backend_complete_handler(
         }
     };
 
-    let mut config = active.config.to_provider_config();
+    let mut config = active.config.to_provider_config_for(&active.id);
     if let Some(max_tokens) = request.max_tokens.filter(|value| *value > 0) {
         config.max_tokens = max_tokens;
     }
@@ -1868,7 +1886,7 @@ async fn fim_handler(
         cfg.stop_sequences = request.stop.clone();
     }
 
-    let provider = create_provider(cfg.to_provider_config());
+    let provider = create_provider(cfg.to_provider_config_for(&fim_backend.id));
     let suffix = request.suffix.unwrap_or_default();
     let prompt = if let Some(fim_sp) = state
         .config
@@ -2191,7 +2209,15 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
         match msg {
             Ok(WsMessage::Text(text)) => {
                 if let Ok(client_msg) = serde_json::from_str::<ClientMessage>(&text) {
-                    if let Err(e) = handle_client_message(&state, client_msg, &tx, &mut client_executes_tools, &forward_tool_tx).await {
+                    if let Err(e) = handle_client_message(
+                        &state,
+                        client_msg,
+                        &tx,
+                        &mut client_executes_tools,
+                        &forward_tool_tx,
+                    )
+                    .await
+                    {
                         warn!("Error handling message: {}", e);
                     }
                 }
@@ -2239,8 +2265,24 @@ fn prompt_for(
     }
 
     let storage_root = PathBuf::from(&config.storage.worktrees_dir);
+    let is_local_surface = matches!(
+        surface,
+        ClientSurface::Tui | ClientSurface::ScalePad | ClientSurface::Unknown
+    );
+    // Local clients store workspace memory at ~/.blazer/workspaces/{id}/memory/
+    // alongside sessions. Don't include server-storage workspace memory for them.
+    let effective_workspace_memory = if is_local_surface {
+        dirs::home_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join(".blazer")
+            .join("workspaces")
+            .join(current_workspace_id())
+            .join("memory")
+    } else {
+        workspace_memory_dir(&storage_root)
+    };
     let extra_memory_roots = vec![
-        MemoryRoot::new(workspace_memory_dir(&storage_root), MemoryScope::Workspace),
+        MemoryRoot::new(effective_workspace_memory, MemoryScope::Workspace),
         MemoryRoot::new(
             platform_memory_dir(&storage_root, surface.as_str()),
             MemoryScope::Platform,
@@ -2256,6 +2298,31 @@ fn prompt_for(
         prompt
     } else {
         format!("{}\n\nProject memory:\n{}", prompt, memory_prompt.trim())
+    }
+}
+
+fn normalize_client_mode(mode: Option<&str>) -> String {
+    match mode
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "question" => "chat".to_string(),
+        "chat" | "ask" | "edit" | "auto" | "plan" => {
+            mode.unwrap_or("chat").trim().to_ascii_lowercase()
+        }
+        _ => "chat".to_string(),
+    }
+}
+
+fn permission_mode_for_client_mode(mode: &str) -> PermissionMode {
+    match mode {
+        "ask" => PermissionMode::Ask,
+        "edit" => PermissionMode::AcceptEdits,
+        "auto" => PermissionMode::BypassPermissions,
+        "plan" => PermissionMode::Plan,
+        _ => PermissionMode::Default,
     }
 }
 
@@ -2419,10 +2486,16 @@ async fn handle_client_message(
             }
         }
 
-        ClientMessage::AnswerUserQuestion { session_id, id: _id, answer } => {
+        ClientMessage::AnswerUserQuestion {
+            session_id,
+            id: _id,
+            answer,
+        } => {
             if let Some(handle) = state.session_manager.get(&session_id).await {
                 if let Some(ref tx) = handle.host_tx {
-                    if let Err(e) = tx.send(codex_core::protocol::HostMessage::UserInputResponse(answer)) {
+                    if let Err(e) =
+                        tx.send(codex_core::protocol::HostMessage::UserInputResponse(answer))
+                    {
                         warn!("Failed to send user answer to agent: {}", e);
                     }
                 }
@@ -2457,17 +2530,50 @@ async fn handle_client_message(
             }
         }
 
-        ClientMessage::ToolResult { id, output, is_error, session_id } => {
+        ClientMessage::ToolResult {
+            id,
+            output,
+            is_error,
+            approval_origin,
+            session_id,
+        } => {
             // Client executed a tool locally and is returning the result.
             // Forward as ApproveWithResult so the agent skips server-side execution.
+            let host_msg = codex_core::protocol::HostMessage::ApproveWithResult {
+                tool_id: id.clone(),
+                result: output,
+                is_error,
+                approval_origin,
+            };
+            let mut delivered = false;
             if let Some(handle) = state.session_manager.get(&session_id).await {
                 if let Some(tx) = &handle.host_tx {
-                    let _ = tx.send(codex_core::protocol::HostMessage::ApproveWithResult {
-                        tool_id: id,
-                        result: output,
-                        is_error,
-                    });
+                    delivered = tx.send(host_msg.clone()).is_ok();
                 }
+            }
+            if !delivered {
+                // Older TUI builds sent their local session id here. Broadcast as a
+                // fallback; only the agent awaiting this tool_id will consume it.
+                for active_id in state.session_manager.active_ids().await {
+                    if let Some(handle) = state.session_manager.get(&active_id).await {
+                        if let Some(tx) = &handle.host_tx {
+                            if tx.send(host_msg.clone()).is_ok() {
+                                delivered = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !delivered {
+                warn!(
+                    tool_id = %id,
+                    session_id = %session_id,
+                    "ToolResult could not be delivered to any active agent"
+                );
+            } else if session_id.trim().is_empty() {
+                debug!(tool_id = %id, "ToolResult delivered via active-session fallback");
+            } else {
+                debug!(tool_id = %id, session_id = %session_id, "ToolResult delivered");
             }
         }
 
@@ -2617,6 +2723,7 @@ async fn handle_client_message(
         ClientMessage::Message {
             content,
             session_id,
+            mode,
             surface,
             workload,
             attachments,
@@ -2624,6 +2731,7 @@ async fn handle_client_message(
         } => {
             let resolved_surface = surface.unwrap_or(state.config.agent.default_surface);
             let resolved_workload = workload.unwrap_or(state.config.agent.default_workload);
+            let resolved_mode = normalize_client_mode(mode.as_deref());
 
             let (agent_tx, mut agent_rx) = mpsc::channel::<AgentMessage>(64);
             let backend_routes = state.backend.route_handles().await?;
@@ -2660,12 +2768,30 @@ async fn handle_client_message(
                 let _ = std::fs::create_dir_all(&session_worktree_dir);
             }
 
+            // Determine early whether the agent model has native vision support,
+            // so we can route uploaded images accordingly before building the agent.
+            let agent_has_native_vision_early = backend_routes
+                .agent
+                .config
+                .vision_supported_for_active_model();
+
             let mut effective_attachment_ids = attachment_ids;
+            // Images destined for direct injection into the first user message when
+            // the active agent model supports vision natively (no image_analysis tool needed).
+            let mut native_vision_images: Vec<codex_common::llm::ImageAttachment> = Vec::new();
             if !attachments.is_empty() {
                 let upload_res =
                     save_base64_uploads(&worktrees_root, &session_id, attachments).await?;
                 for att in upload_res.files {
-                    effective_attachment_ids.push(att.id.clone());
+                    if agent_has_native_vision_early && att.kind == "image" {
+                        // Embed directly in the LLM message; skip the attachment_context_note path.
+                        native_vision_images.push(codex_common::llm::ImageAttachment {
+                            path: att.absolute_path.clone(),
+                            mime_type: att.mime_type.clone(),
+                        });
+                    } else {
+                        effective_attachment_ids.push(att.id.clone());
+                    }
                     let _ = store.append(&codex_core::SessionEntry::Attachment {
                         file_id: att.id,
                         original_name: att.original_name,
@@ -2735,7 +2861,9 @@ async fn handle_client_message(
 
             let mut builder = AgentBuilder::new()
                 .main_provider(provider)
-                .context_window_tokens(active_backend.config.context_size as usize)
+                .context_window_tokens(
+                    active_backend.config.context_size_for_active_model() as usize
+                )
                 .session_store_dir(session_store_dir.clone())
                 .workspace_root(crate::files::workspace_root_dir(&worktrees_root))
                 .tool_runtime_hint(host_capabilities_prompt_hint)
@@ -2745,7 +2873,15 @@ async fn handle_client_message(
                 .with_ask_user_tool_enabled(true)
                 .injection_receiver(injection_rx)
                 .injection_sender(injection_tx.clone())
-                .host_message_receiver(host_rx);
+                .host_message_receiver(host_rx)
+                .permission_mode(permission_mode_for_client_mode(&resolved_mode));
+            builder = match resolved_mode.as_str() {
+                "auto" => builder.use_builtin_agent("build"),
+                "plan" => builder.use_builtin_agent("plan"),
+                "edit" => builder.permission_mode(PermissionMode::AcceptEdits),
+                "ask" => builder.permission_mode(PermissionMode::Ask),
+                _ => builder,
+            };
             // Wire model/provider metadata for JSONL persistence
             if let Some(ref mn) = active_backend.config.model_name {
                 builder = builder.model_name(mn.clone());
@@ -2756,8 +2892,14 @@ async fn handle_client_message(
             // provider is configured). If the agent already handles images natively there
             // is no need for the separate tool endpoint.
             let dedicated_vision = backend_routes.configured_vision_provider_id.is_some();
-            let agent_has_native_vision = backend_routes.agent.config.vision_supported;
-            if backend_routes.vision.config.vision_supported
+            let agent_has_native_vision = backend_routes
+                .agent
+                .config
+                .vision_supported_for_active_model();
+            if backend_routes
+                .vision
+                .config
+                .vision_supported_for_active_model()
                 && (dedicated_vision || !agent_has_native_vision)
             {
                 builder = builder.image_analysis_runtime(
@@ -2777,11 +2919,18 @@ async fn handle_client_message(
             if backend_routes.configured_oracle_provider_id.is_some() {
                 builder = builder.oracle_provider(Arc::clone(&backend_routes.oracle.client));
             }
-            builder = builder.oracle_escalation_threshold(state.config.agent.oracle_escalation_threshold);
+            builder =
+                builder.oracle_escalation_threshold(state.config.agent.oracle_escalation_threshold);
 
             if let Some(workspace_dir) = workspace_dir {
+                let lsp_hook_dir = workspace_dir.clone();
                 builder = builder.workspace_dir(workspace_dir).with_hook(Arc::new(
                     WorkspaceChangeHook::new(session_store_dir.clone(), session_id.clone()),
+                ));
+                builder = builder.with_hook(LspDiagnosticsHook::new(
+                    lsp_hook_dir,
+                    3,
+                    3000,
                 ));
             }
 
@@ -2794,14 +2943,21 @@ async fn handle_client_message(
             }
 
             let agent_cancel = CancellationToken::new();
-            state.session_manager.insert(AgentHandle {
-                injection_tx: injection_tx.clone(),
-                cancel: agent_cancel.clone(),
-                session_id: session_id.clone(),
-                host_tx: Some(host_tx),
-                client_executes_tools: *client_executes_tools,
-                forward_tool_tx: if *client_executes_tools { Some(forward_tool_tx.clone()) } else { None },
-            }).await;
+            state
+                .session_manager
+                .insert(AgentHandle {
+                    injection_tx: injection_tx.clone(),
+                    cancel: agent_cancel.clone(),
+                    session_id: session_id.clone(),
+                    host_tx: Some(host_tx),
+                    client_executes_tools: *client_executes_tools,
+                    forward_tool_tx: if *client_executes_tools {
+                        Some(forward_tool_tx.clone())
+                    } else {
+                        None
+                    },
+                })
+                .await;
             let agent = builder.cancel_token(agent_cancel).build(agent_tx)?;
             let mut full_content = content;
             if !effective_attachment_ids.is_empty() {
@@ -2825,7 +2981,12 @@ async fn handle_client_message(
                 let sid = session_id.clone();
                 tokio::spawn(async move {
                     let mut agent = agent;
-                    if let Err(e) = agent.run_autonomous_loop(full_content).await {
+                    let run_result = if native_vision_images.is_empty() {
+                        agent.run_autonomous_loop(full_content).await
+                    } else {
+                        agent.run_with_images(full_content, native_vision_images).await
+                    };
+                    if let Err(e) = run_result {
                         warn!("Agent execution failed: {}", e);
                     }
                     session_mgr.remove(&sid).await;
@@ -2843,10 +3004,14 @@ async fn handle_client_message(
                 while let Some(agent_msg) = agent_rx.recv().await {
                     let sid = session_id_c.clone();
                     let server_msg = match agent_msg {
-                        AgentMessage::ResponseChunk(content) => Some(ServerMessage::Chunk { content, session_id: sid }),
-                        AgentMessage::ThinkingChunk(content) => {
-                            Some(ServerMessage::Thinking { content, session_id: sid })
-                        }
+                        AgentMessage::ResponseChunk(content) => Some(ServerMessage::Chunk {
+                            content,
+                            session_id: sid,
+                        }),
+                        AgentMessage::ThinkingChunk(content) => Some(ServerMessage::Thinking {
+                            content,
+                            session_id: sid,
+                        }),
                         AgentMessage::ResponseComplete {
                             tokens_used,
                             duration_ms,
@@ -2876,7 +3041,8 @@ async fn handle_client_message(
                             requires_approval,
                         } => {
                             let handle = state_c.session_manager.get(&sid).await;
-                            let client_runs = handle.as_ref().map_or(false, |h| h.client_executes_tools);
+                            let client_runs =
+                                handle.as_ref().map_or(false, |h| h.client_executes_tools);
 
                             let server_msg = ServerMessage::ToolRequest {
                                 id: tool_id,
@@ -2890,12 +3056,15 @@ async fn handle_client_message(
                                 // Send to client for local execution; the outer block must not re-send
                                 let json = match serde_json::to_string(&server_msg) {
                                     Ok(j) => j,
-                                    Err(e) => { warn!("Failed to serialize ToolRequest: {}", e); break; }
+                                    Err(e) => {
+                                        warn!("Failed to serialize ToolRequest: {}", e);
+                                        break;
+                                    }
                                 };
                                 let _ = tx_c.send(WsMessage::Text(json.into()));
-                                None  // already sent, skip the normal Some(ServerMessage) path
+                                None // already sent, skip the normal Some(ServerMessage) path
                             } else {
-                                Some(server_msg)  // the outer block sends it exactly once
+                                Some(server_msg) // the outer block sends it exactly once
                             }
                         }
                         AgentMessage::ToolCompleted { tool_id, result } => {
@@ -2907,14 +3076,16 @@ async fn handle_client_message(
                                 error: result.error,
                             })
                         }
-                        AgentMessage::ToolProgress { tool_id, percent, message } => {
-                            Some(ServerMessage::ToolProgress {
-                                id: tool_id,
-                                percent,
-                                message,
-                                session_id: sid,
-                            })
-                        }
+                        AgentMessage::ToolProgress {
+                            tool_id,
+                            percent,
+                            message,
+                        } => Some(ServerMessage::ToolProgress {
+                            id: tool_id,
+                            percent,
+                            message,
+                            session_id: sid,
+                        }),
                         AgentMessage::AskUserQuestion {
                             question,
                             options,
@@ -2925,17 +3096,24 @@ async fn handle_client_message(
                             options,
                             allow_freeform,
                         }),
-                        AgentMessage::Error { message } => Some(ServerMessage::Error { message, session_id: sid }),
+                        AgentMessage::Error { message } => Some(ServerMessage::Error {
+                            message,
+                            session_id: sid,
+                        }),
                         _ => None,
                     };
 
                     if let Some(m) = server_msg {
-                        let should_refresh_session_metadata = matches!(m, ServerMessage::Done { .. });
+                        let should_refresh_session_metadata =
+                            matches!(m, ServerMessage::Done { .. });
                         let is_terminal =
                             matches!(m, ServerMessage::Done { .. } | ServerMessage::Error { .. });
                         let json = match serde_json::to_string(&m) {
                             Ok(j) => j,
-                            Err(e) => { warn!("Failed to serialize agent message: {}", e); break; }
+                            Err(e) => {
+                                warn!("Failed to serialize agent message: {}", e);
+                                break;
+                            }
                         };
                         let _ = tx_c.send(WsMessage::Text(json.into()));
 

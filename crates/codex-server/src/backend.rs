@@ -47,6 +47,7 @@ pub struct BackendProviderView {
     pub active_model: Option<String>,
     pub models: Vec<String>,
     pub context_size: u32,
+    pub reasoning_effort: Option<String>,
     pub vision_supported: bool,
     pub api_key_configured: bool,
     pub api_key_env: Option<String>,
@@ -117,6 +118,8 @@ pub struct UpdateBackendRequest {
     pub api_key: Option<String>,
     #[serde(default)]
     pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -124,7 +127,19 @@ pub struct UpdateBackendRequest {
 pub struct AddProviderRequest {
     pub id: String,
     #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub source: Option<ProviderSource>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub model_name: Option<String>,
+    #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -193,7 +208,7 @@ impl BackendManager {
                 config.api_key = Some(key);
             }
         }
-        let client = create_provider(config.to_provider_config());
+        let client = create_provider(config.to_provider_config_for(provider_id));
         Ok(RuntimeProvider { config, client })
     }
 
@@ -225,7 +240,7 @@ impl BackendManager {
             provider_kind: handle.config.provider.clone(),
             base_url: handle.config.base_url.clone(),
             model: handle.config.model_name.clone(),
-            vision_supported: handle.config.vision_supported,
+            vision_supported: handle.config.vision_supported_for_active_model(),
         }
     }
 
@@ -291,8 +306,9 @@ impl BackendManager {
                 base_url: runtime.config.base_url.clone(),
                 active_model: runtime.config.model_name.clone(),
                 models: runtime.config.advertised_models(),
-                context_size: runtime.config.context_size,
-                vision_supported: runtime.config.vision_supported,
+                context_size: runtime.config.context_size_for_active_model(),
+                reasoning_effort: runtime.config.reasoning_effort.clone(),
+                vision_supported: runtime.config.vision_supported_for_active_model(),
                 api_key_configured: runtime.config.resolved_api_key().is_some(),
                 api_key_env: runtime.config.api_key_env.clone(),
             })
@@ -353,7 +369,7 @@ impl BackendManager {
                     models.insert(0, model_name);
                 }
                 runtime.config.models = dedupe_models(models);
-                runtime.client = create_provider(runtime.config.to_provider_config());
+                runtime.client = create_provider(runtime.config.to_provider_config_for(&provider_id));
             }
         }
 
@@ -377,7 +393,7 @@ impl BackendManager {
         };
 
         let fetched_models =
-            fetch_openai_compat_models(&provider_config.to_provider_config()).await?;
+            fetch_openai_compat_models(&provider_config.to_provider_config_for(&provider_id)).await?;
 
         {
             let mut providers = self.providers.write().await;
@@ -387,9 +403,14 @@ impl BackendManager {
 
             // Merge: keep models already in config (from TOML) + add any new ones from the API.
             // This way hardcoded fallbacks survive even if the API returns a narrow list.
+            // Also skip API models that are unprefixed duplicates of prefixed TOML models
+            // (e.g. API returns "deepseek-v4-pro" but TOML has "opencode-go/deepseek-v4-pro").
             let mut merged = runtime.config.models.clone();
             for model in fetched_models {
-                if !merged.iter().any(|m| m == &model) {
+                let already_present = merged
+                    .iter()
+                    .any(|m| m == &model || m.ends_with(&format!("/{}", model)));
+                if !already_present {
                     merged.push(model);
                 }
             }
@@ -469,13 +490,18 @@ impl BackendManager {
                 }
             }
 
+            if let Some(reasoning_effort) = request.reasoning_effort {
+                let trimmed = reasoning_effort.trim().to_string();
+                runtime.config.reasoning_effort = (!trimmed.is_empty()).then_some(trimmed);
+            }
+
             if runtime.config.resolved_api_key().is_none() {
                 if let Some(key) = resolve_provider_api_key(&self.auth_namespaces, &provider_id) {
                     runtime.config.api_key = Some(key);
                 }
             }
 
-            runtime.client = create_provider(runtime.config.to_provider_config());
+            runtime.client = create_provider(runtime.config.to_provider_config_for(&provider_id));
         }
 
         *self.active_provider_id.write().await = provider_id;
@@ -567,44 +593,139 @@ impl BackendManager {
     }
 
     /// Añade un preset conocido (de `DIRECT_PROVIDER_PRESETS`) al runtime del server,
-    /// guardando la API key en el auth store.
+    /// o crea un provider custom/local/LAN con endpoint configurable.
     pub async fn add_provider(&self, request: AddProviderRequest) -> Result<BackendStateView> {
         let id = request.id.trim().to_lowercase();
         if id.is_empty() {
             return Err(anyhow!("provider id cannot be empty"));
         }
-
-        // Buscar el preset
-        let preset = DIRECT_PROVIDER_PRESETS
-            .iter()
-            .find(|p| p.id == id)
-            .ok_or_else(|| anyhow!("no known preset for provider id '{}'", id))?;
-
-        // Guardar la API key si se proporcionó
-        let api_key = request.api_key.as_deref().unwrap_or("").trim().to_string();
-        if !api_key.is_empty() {
-            let _ = store_provider_api_key(&self.auth_primary_namespace, &id, &api_key);
+        if !id
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_')
+        {
+            return Err(anyhow!(
+                "provider id must use lowercase letters, digits, '-' or '_'"
+            ));
         }
 
-        // Construir el LlmConfig a partir del preset
-        let mut config = crate::config::LlmConfig {
-            label: Some(preset.label.to_string()),
-            provider: "openai_compat".to_string(),
-            source: crate::config::ProviderSource::Cloud,
-            base_url: preset.base_url.to_string(),
-            model_name: Some(preset.default_model.to_string()),
-            models: vec![preset.default_model.to_string()],
-            api_key: if api_key.is_empty() { None } else { Some(api_key) },
-            api_key_env: preset.api_key_env.map(|s| s.to_string()),
-            context_size: preset.context_size.unwrap_or(4096),
-            temperature: 0.7,
-            max_tokens: 4096,
-            top_p: 0.95,
-            stop_sequences: vec![],
-            vision_supported: false,
+        {
+            let providers = self.providers.read().await;
+            if providers.contains_key(&id) {
+                return Err(anyhow!("provider '{}' already exists", id));
+            }
+        }
+
+        let label = request
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+        let provider_kind = request
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+        let base_url = request
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.trim_end_matches('/').to_string());
+        let model_name = request
+            .model_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+        let api_key_env = request
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+        let api_key = request
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+
+        let manual_provider =
+            label.is_some() || provider_kind.is_some() || request.source.is_some() || base_url.is_some()
+                || model_name.is_some() || api_key_env.is_some();
+
+        if let Some(ref key) = api_key {
+            let _ = store_provider_api_key(&self.auth_primary_namespace, &id, key);
+        }
+
+        let mut config = if manual_provider {
+            let base_url =
+                base_url.ok_or_else(|| anyhow!("base_url is required when creating a custom provider"))?;
+            let model_name =
+                model_name.ok_or_else(|| anyhow!("model_name is required when creating a custom provider"))?;
+            let source = request
+                .source
+                .unwrap_or_else(|| ProviderSource::infer_from_base_url(&base_url));
+
+            let mut config = crate::config::LlmConfig {
+                label,
+                provider: provider_kind.unwrap_or_else(|| "openai_compat".to_string()),
+                source,
+                base_url,
+                model_name: Some(model_name.clone()),
+                models: vec![model_name],
+                model_context_sizes: BTreeMap::new(),
+                model_vision_support: BTreeMap::new(),
+                api_key: api_key.clone(),
+                api_key_env,
+                context_size: 16384,
+                temperature: 0.2,
+                max_tokens: 8192,
+                top_p: 0.95,
+                stop_sequences: vec!["<|im_end|>".into()],
+                reasoning_effort: None,
+                vision_supported: false,
+            };
+
+            if config.api_key.is_some() {
+                config.api_key_env = None;
+            }
+
+            config
+        } else {
+            let preset = DIRECT_PROVIDER_PRESETS
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or_else(|| anyhow!("no known preset for provider id '{}'", id))?;
+
+            crate::config::LlmConfig {
+                label: Some(preset.label.to_string()),
+                provider: "openai_compat".to_string(),
+                source: crate::config::ProviderSource::Cloud,
+                base_url: preset.base_url.to_string(),
+                model_name: Some(preset.default_model.to_string()),
+                models: vec![preset.default_model.to_string()],
+                model_context_sizes: BTreeMap::new(),
+                model_vision_support: BTreeMap::new(),
+                api_key: api_key.clone(),
+                api_key_env: api_key_env.or_else(|| preset.api_key_env.map(|s| s.to_string())),
+                context_size: preset.context_size.unwrap_or(4096),
+                temperature: 0.7,
+                max_tokens: 4096,
+                top_p: 0.95,
+                stop_sequences: vec![],
+                reasoning_effort: None,
+                vision_supported: false,
+            }
         };
 
-        // Intentar resolver API key desde env si no se dio una
+        if config.api_key.is_some() {
+            config.api_key_env = None;
+        }
+
+        // Intentar resolver API key desde auth/env si no se dio una inline.
         if config.api_key.is_none() {
             if let Some(key) = resolve_provider_api_key(&self.auth_namespaces, &id) {
                 config.api_key = Some(key);

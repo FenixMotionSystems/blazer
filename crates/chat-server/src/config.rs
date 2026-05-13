@@ -62,6 +62,7 @@ impl LlmConfig {
             max_tokens: self.max_tokens,
             top_p: self.top_p,
             stop_sequences: self.stop_sequences.clone(),
+            reasoning_effort: None,
             vision_supported: false, // chat-server: set via config when model supports vision
         }
     }

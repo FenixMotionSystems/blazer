@@ -48,6 +48,18 @@ max_tokens = 8192
 top_p = 0.95
 stop_sequences = []
 
+[providers.openrouter.model_context_sizes]
+"arcee-ai/trinity-large-preview:free" = 131072
+"anthropic/claude-sonnet-4" = 200000
+"openai/gpt-4o-mini" = 128000
+"google/gemini-2.5-flash" = 1048576
+
+[providers.openrouter.model_vision_support]
+"arcee-ai/trinity-large-preview:free" = false
+"anthropic/claude-sonnet-4" = true
+"openai/gpt-4o-mini" = true
+"google/gemini-2.5-flash" = true
+
 [providers.minimax]
 label = "MiniMax"
 provider = "openai_compat"
@@ -70,18 +82,107 @@ max_tokens = 8192
 top_p = 0.95
 stop_sequences = []
 
-[providers.p100-local]
-label = "llama.cpp LAN"
-provider = "llamacpp"
-source = "lan"
-base_url = "${P100_BASE_URL:-http://192.168.1.50:8081}"
-model_name = "${P100_MODEL:-qwen-coder-32b}"
-models = ["qwen-coder-32b", "qwen-coder-14b"]
-context_size = 32768
+[providers.minimax.model_context_sizes]
+"MiniMax-M2.7" = 204800
+"MiniMax-M2.7-highspeed" = 204800
+"MiniMax-M2.5" = 204800
+"MiniMax-M2.5-highspeed" = 204800
+"MiniMax-M2.1" = 204800
+"MiniMax-M2.1-highspeed" = 204800
+"MiniMax-M2" = 196608
+
+[providers.opencode-go]
+label = "OpenCode Go"
+provider = "openai_compat"
+source = "cloud"
+base_url = "${OPENCODE_BASE_URL:-https://opencode.ai/zen/go/v1}"
+api_key_env = "OPENCODE_API_KEY"
+model_name = "${OPENCODE_MODEL:-opencode-go/kimi-k2.6}"
+models = [
+  "opencode-go/kimi-k2.6",
+  "opencode-go/kimi-k2.5",
+  "opencode-go/deepseek-v4-pro",
+  "opencode-go/deepseek-v4-flash",
+  "opencode-go/qwen3.6-plus",
+  "opencode-go/qwen3.5-plus",
+  "opencode-go/glm-5.1",
+  "opencode-go/glm-5",
+  "opencode-go/mimo-v2.5-pro",
+  "opencode-go/mimo-v2.5",
+]
+context_size = 1000000
 temperature = 0.2
 max_tokens = 8192
 top_p = 0.95
-stop_sequences = ["<|im_end|>"]
+stop_sequences = []
+
+[providers.opencode-go.model_context_sizes]
+"opencode-go/kimi-k2.6" = 262144
+"opencode-go/kimi-k2.5" = 262144
+"opencode-go/deepseek-v4-pro" = 1000000
+"opencode-go/deepseek-v4-flash" = 1000000
+"opencode-go/qwen3.6-plus" = 1048576
+"opencode-go/qwen3.5-plus" = 1048576
+"opencode-go/glm-5.1" = 204800
+"opencode-go/glm-5" = 204800
+"opencode-go/mimo-v2.5-pro" = 1048576
+"opencode-go/mimo-v2.5" = 262144
+
+[providers.opencode-go.model_vision_support]
+"opencode-go/kimi-k2.6" = true
+"opencode-go/kimi-k2.5" = true
+"opencode-go/deepseek-v4-pro" = false
+"opencode-go/deepseek-v4-flash" = false
+"opencode-go/qwen3.6-plus" = false
+"opencode-go/qwen3.5-plus" = false
+"opencode-go/glm-5.1" = false
+"opencode-go/glm-5" = false
+"opencode-go/mimo-v2.5-pro" = true
+"opencode-go/mimo-v2.5" = true
+
+# MiniMax via OpenCode Go uses Anthropic-compatible protocol (/messages endpoint)
+[providers.opencode-go-minimax]
+label = "OpenCode Go / MiniMax"
+provider = "anthropic_compat"
+source = "cloud"
+base_url = "${OPENCODE_BASE_URL:-https://opencode.ai/zen/go/v1}"
+api_key_env = "OPENCODE_API_KEY"
+model_name = "opencode-go/minimax-m2.7"
+models = [
+  "opencode-go/minimax-m2.7",
+  "opencode-go/minimax-m2.5",
+]
+context_size = 204800
+temperature = 0.2
+max_tokens = 8192
+top_p = 0.95
+stop_sequences = []
+
+[providers.opencode-go-minimax.model_context_sizes]
+"opencode-go/minimax-m2.7" = 204800
+"opencode-go/minimax-m2.5" = 204800
+
+
+[providers.aura-local]
+label = "Aura — Qwen 3.6 35B (MI50)"
+provider = "openai_compat"
+source = "local"
+base_url = "http://server:11434/v1"
+api_key_env = ""
+model_name = "qwen3.6-35b"
+models = ["qwen3.6-35b"]
+context_size = 262144
+temperature = 0.6
+max_tokens = 32768
+top_p = 0.95
+stop_sequences = []
+reasoning_effort = "none"
+
+[providers.aura-local.model_context_sizes]
+"qwen3.6-35b" = 262144
+
+[providers.aura-local.model_vision_support]
+"qwen3.6-35b" = false
 
 [storage]
 sessions_dir = "./data/sessions"

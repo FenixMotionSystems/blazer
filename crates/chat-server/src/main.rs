@@ -41,7 +41,10 @@ async fn main() -> Result<()> {
 
     // Initialize components
     let llm = llm::create_provider(config.llm.to_provider_config());
-    info!("LLM provider: {} @ {}", config.llm.provider, config.llm.base_url);
+    info!(
+        "LLM provider: {} @ {}",
+        config.llm.provider, config.llm.base_url
+    );
 
     let sessions_dir = std::path::PathBuf::from(&config.storage.sessions_dir);
     let sessions = Arc::new(session_store::SessionStore::new(&sessions_dir).await?);
