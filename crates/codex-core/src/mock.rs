@@ -101,6 +101,11 @@ impl MockAgent {
                 .send(AgentMessage::ResponseComplete {
                     tokens_used: response.content.len() / 4,
                     duration_ms: 1500,
+                    estimated_context_tokens: 0,
+                    max_context_tokens: 0,
+                    compaction_trigger_tokens: 0,
+                    last_input_tokens: 0,
+                    last_output_tokens: 0,
                 })
                 .await;
         });

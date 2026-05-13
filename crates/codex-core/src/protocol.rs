@@ -81,6 +81,10 @@ pub enum AgentMessage {
         estimated_context_tokens: usize,
         max_context_tokens: usize,
         compaction_trigger_tokens: usize,
+        /// Input tokens of the LAST LLM call (= current context size, not cumulative).
+        last_input_tokens: u64,
+        /// Output tokens of the LAST LLM call.
+        last_output_tokens: u64,
     },
 
     /// Error occurred

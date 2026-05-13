@@ -733,6 +733,8 @@ impl Agent {
         let mut total_output_tokens: usize = 0;
         let mut total_input_tokens: usize = 0;
         let mut total_duration_ms: u64 = 0;
+        let mut last_call_input_tokens: u64 = 0;
+        let mut last_call_output_tokens: u64 = 0;
 
         for _iter in 0..max_iter {
             // Check for injected user messages (external channel + tool-generated channel)
@@ -826,8 +828,10 @@ impl Agent {
                         }
                         self.current_tokens += tokens_predicted;
                         total_output_tokens += tokens_predicted;
+                        last_call_output_tokens = tokens_predicted as u64;
                         if tokens_evaluated > 0 {
                             total_input_tokens += tokens_evaluated;
+                            last_call_input_tokens = tokens_evaluated as u64;
                         } else {
                             // Server omitted usage — estimate from current history so
                             // ResponseComplete carries a meaningful token count.
@@ -872,6 +876,8 @@ impl Agent {
                         estimated_context_tokens,
                         max_context_tokens: self.compaction_config.max_context_tokens,
                         compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
+                        last_input_tokens: last_call_input_tokens,
+                        last_output_tokens: last_call_output_tokens,
                     })
                     .await;
                 let _ = self.set_state(AgentState::Idle).await;
@@ -927,6 +933,8 @@ impl Agent {
                         estimated_context_tokens,
                         max_context_tokens: self.compaction_config.max_context_tokens,
                         compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
+                        last_input_tokens: last_call_input_tokens,
+                        last_output_tokens: last_call_output_tokens,
                     })
                     .await;
                 self.set_state(AgentState::Idle).await?;

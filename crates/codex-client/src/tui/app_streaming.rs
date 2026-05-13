@@ -181,6 +181,8 @@ impl App {
                             estimated_context_tokens,
                             max_context_tokens,
                             compaction_trigger_tokens,
+                            last_input_tokens,
+                            last_output_tokens,
                             ..
                         } => {
                             saw_terminal = true;
@@ -190,6 +192,8 @@ impl App {
                                 estimated_context_tokens,
                                 max_context_tokens,
                                 compaction_trigger_tokens,
+                                last_input_tokens,
+                                last_output_tokens,
                             })
                         }
                         ServerMessage::Error { message, .. } => {
@@ -266,6 +270,8 @@ impl App {
                     estimated_context_tokens: 0,
                     max_context_tokens: 0,
                     compaction_trigger_tokens: 0,
+                    last_input_tokens: 0,
+                    last_output_tokens: 0,
                 })
                 .await;
         }

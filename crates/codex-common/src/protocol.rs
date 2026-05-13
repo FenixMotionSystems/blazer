@@ -221,6 +221,12 @@ pub enum ServerMessage {
         estimated_context_tokens: usize,
         max_context_tokens: usize,
         compaction_trigger_tokens: usize,
+        /// Input tokens of the last LLM call (= real context size, not cumulative).
+        #[serde(default)]
+        last_input_tokens: u64,
+        /// Output tokens of the last LLM call.
+        #[serde(default)]
+        last_output_tokens: u64,
         session_id: String,
     },
 

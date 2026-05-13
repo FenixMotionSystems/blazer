@@ -137,7 +137,7 @@ impl App {
             return;
         }
 
-        let system = "You generate chat session metadata. Given a conversation, output ONLY the following XML with no other text — replace the placeholders with real content:\n<META><TITLE>{{2-6 word title specific to the topic, never repeat a generic greeting}}</TITLE><SUMMARY>{{one-line summary, max 90 characters}}</SUMMARY></META>".to_string();
+        let system = "/no_think You generate chat session metadata. Given a conversation, output ONLY the following XML with no other text — replace the placeholders with real content:\n<META><TITLE>{{2-6 word title specific to the topic, never repeat a generic greeting}}</TITLE><SUMMARY>{{one-line summary, max 90 characters}}</SUMMARY></META>".to_string();
         let prompt = format!(
             "User asked:\n{}\n\nAssistant replied:\n{}",
             truncate_inline(&first_user, 500),
@@ -145,7 +145,7 @@ impl App {
         );
 
         let raw = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(Self::backend_complete(system, prompt, 120))
+            tokio::runtime::Handle::current().block_on(Self::backend_complete(system, prompt, 512))
         });
 
         let metadata_xml = raw.ok();

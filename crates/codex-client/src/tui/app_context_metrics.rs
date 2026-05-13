@@ -28,43 +28,41 @@ impl App {
     }
 
     pub(super) fn context_usage_text(&self) -> String {
+        let max_ctx = self.resolved_max_context_tokens();
+
+        // Use real API token counts when available (like OpenCode).
+        // last_input_tokens = prompt tokens of the last LLM call = real context in use.
+        if self.last_input_tokens > 0 {
+            let pct = ((self.last_input_tokens as f64 / max_ctx as f64) * 100.0).round() as usize;
+            let pct = pct.min(999);
+            return format!(
+                "{}/{} · {}% · in {} out {}",
+                compact_token_count(self.last_input_tokens),
+                compact_token_count(max_ctx as u64),
+                pct,
+                compact_token_count(self.last_input_tokens),
+                compact_token_count(self.last_output_tokens),
+            );
+        }
+
+        // Fallback: estimation before first real response.
         let entries = self.session_entries_for_current_context();
         let system_prompt = self.current_system_prompt_for_metrics();
         let metrics = compute_context_window_metrics(
             &entries,
-            self.resolved_max_context_tokens(),
+            max_ctx,
             None,
             system_prompt.as_deref(),
             DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
             Some(self.last_response_tokens_used),
         );
-        let latest_usage = latest_assistant_token_usage(&entries);
         let pct = metrics.auto_compact_percent_of_threshold.min(999);
-        if let (Some(last_in), Some(last_out)) = (latest_usage.input, latest_usage.output) {
-            format!(
-                "{}/{} ctx est · {}% · in {} · out {}",
-                compact_token_count(metrics.estimated_context_tokens as u64),
-                compact_token_count(metrics.max_context_tokens as u64),
-                pct,
-                compact_token_count(last_in),
-                compact_token_count(last_out),
-            )
-        } else if let Some(last_tok) = metrics.last_response_tokens_used.filter(|&t| t > 0) {
-            format!(
-                "{}/{} ctx est · {}% · +{}",
-                compact_token_count(metrics.estimated_context_tokens as u64),
-                compact_token_count(metrics.max_context_tokens as u64),
-                pct,
-                compact_token_count(last_tok as u64),
-            )
-        } else {
-            format!(
-                "{}/{} ctx est · {}%",
-                compact_token_count(metrics.estimated_context_tokens as u64),
-                compact_token_count(metrics.max_context_tokens as u64),
-                pct,
-            )
-        }
+        format!(
+            "{}/{} ctx est · {}%",
+            compact_token_count(metrics.estimated_context_tokens as u64),
+            compact_token_count(metrics.max_context_tokens as u64),
+            pct,
+        )
     }
 
     pub(super) fn context_meter_text(&self) -> String {

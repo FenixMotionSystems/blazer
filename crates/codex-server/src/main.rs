@@ -619,14 +619,14 @@ async fn ensure_session_metadata(
         return Ok(());
     }
 
-    let system = "Generate chat session metadata. Respond with ONLY this XML, no other text — replace the placeholders with real content: <META><TITLE>{{2-6 word title specific to the topic}}</TITLE><SUMMARY>{{one-line summary, max 90 characters}}</SUMMARY></META>".to_string();
+    let system = "/no_think Generate chat session metadata. Respond with ONLY this XML, no other text — replace the placeholders with real content: <META><TITLE>{{2-6 word title specific to the topic}}</TITLE><SUMMARY>{{one-line summary, max 90 characters}}</SUMMARY></META>".to_string();
     let prompt = format!(
         "Last user message:\n{}\n\nLast assistant reply:\n{}",
         truncate_inline(representative_user, 500),
         truncate_inline(last_assistant, 700),
     );
 
-    let raw = complete_with_backend(state.clone(), system, prompt, 120, 0.2).await?;
+    let raw = complete_with_backend(state.clone(), system, prompt, 512, 0.2).await?;
     // Try XML tags first; also accept "Title: ..." / "Summary: ..." lines as fallback.
     let title = extract_meta_tag(&raw, "TITLE")
         .or_else(|| extract_labeled_line(&raw, "title"))
@@ -3018,6 +3018,8 @@ async fn handle_client_message(
                             estimated_context_tokens,
                             max_context_tokens,
                             compaction_trigger_tokens,
+                            last_input_tokens,
+                            last_output_tokens,
                         } => {
                             let tps = if duration_ms > 0 {
                                 tokens_used as f32 / (duration_ms as f32 / 1000.0)
@@ -3031,6 +3033,8 @@ async fn handle_client_message(
                                 estimated_context_tokens,
                                 max_context_tokens,
                                 compaction_trigger_tokens,
+                                last_input_tokens,
+                                last_output_tokens,
                                 session_id: sid,
                             })
                         }

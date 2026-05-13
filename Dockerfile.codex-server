@@ -9,7 +9,7 @@
 # =============================================================================
 
 # ------- Builder stage -------------------------------------------------------
-FROM rust:1.82-slim-bookworm AS builder
+FROM rust:1.88-slim-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
@@ -24,6 +24,7 @@ COPY crates/codex-core/Cargo.toml     crates/codex-core/Cargo.toml
 COPY crates/codex-server/Cargo.toml   crates/codex-server/Cargo.toml
 COPY crates/codex-client/Cargo.toml   crates/codex-client/Cargo.toml
 COPY crates/chat-server/Cargo.toml    crates/chat-server/Cargo.toml
+COPY crates/codex-mcp/Cargo.toml      crates/codex-mcp/Cargo.toml
 
 RUN mkdir -p \
     crates/codex-common/src \
@@ -31,15 +32,18 @@ RUN mkdir -p \
     crates/codex-server/src \
     crates/codex-client/src \
     crates/chat-server/src \
+    crates/codex-mcp/src \
     && echo 'fn main() {}' > crates/codex-server/src/main.rs \
     && echo '' > crates/codex-common/src/lib.rs \
     && echo '' > crates/codex-core/src/lib.rs \
+    && echo '' > crates/codex-mcp/src/lib.rs \
     && echo 'fn main() {}' > crates/chat-server/src/main.rs \
     && echo 'fn main() {}' > crates/codex-client/src/main.rs
 
 RUN cargo fetch
 
 COPY crates/ crates/
+COPY prompts/ prompts/
 RUN cargo build --release -p codex-server
 
 # ------- Runtime stage -------------------------------------------------------

@@ -172,6 +172,9 @@ pub struct App {
 
     // Last usage reported by the backend/model for the completed response.
     last_response_tokens_used: usize,
+    // Real token counts from the last LLM call (from API usage field).
+    last_input_tokens: u64,
+    last_output_tokens: u64,
 
     // Cached backend state while running in server mode
     server_backend_state: Option<ServerBackendStateView>,
@@ -248,6 +251,8 @@ impl Default for App {
             exit_prompt_until: None,
             command_queue: CommandQueue::new(),
             last_response_tokens_used: 0,
+            last_input_tokens: 0,
+            last_output_tokens: 0,
             server_backend_state: None,
             approval_selected: 0,
             deny_input: None,
@@ -1056,8 +1061,12 @@ impl App {
                     self.status = AppStatus::WaitingUserInput;
                 }
             }
-            AgentMessage::ResponseComplete { tokens_used, .. } => {
+            AgentMessage::ResponseComplete { tokens_used, last_input_tokens, last_output_tokens, .. } => {
                 self.last_response_tokens_used = tokens_used;
+                if last_input_tokens > 0 {
+                    self.last_input_tokens = last_input_tokens;
+                    self.last_output_tokens = last_output_tokens;
+                }
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     s.agent_host_tx = None;
                     s.pending_user_question = None;
