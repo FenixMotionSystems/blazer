@@ -34,6 +34,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "Cambiar modo (chat / ask / edit / auto / plan)",
     ),
     ("model", "lm", "Cambiar modelo LLM en caliente"),
+    ("effort", "e", "Cambiar thinking effort del modelo"),
     (
         "provider",
         "p",
@@ -46,6 +47,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     ("server", "srv", "Guardar URL del server para apps remotas"),
     ("thinking", "t", "Toggle bloque de pensamiento"),
+    ("attach", "att", "Adjuntar imagen del portapapeles o ruta"),
     ("help", "h", "Mostrar comandos disponibles"),
 ];
 

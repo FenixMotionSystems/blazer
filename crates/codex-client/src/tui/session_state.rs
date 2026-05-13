@@ -3,8 +3,8 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 
 use codex_common::llm::ImageAttachment;
-use codex_core::protocol::HostMessage;
 use codex_common::ChatMessage;
+use codex_core::protocol::HostMessage;
 
 use super::models::{PendingApproval, PendingUserQuestion, StreamingResponse, ToolStub};
 
@@ -30,6 +30,7 @@ pub struct TuiSessionState {
     pub session_approved: HashSet<String>,
     pub pending_images: Vec<ImageAttachment>,
     pub is_agent_running: bool,
+    pub suppress_next_empty_stream_warning: bool,
 }
 
 impl TuiSessionState {
@@ -55,6 +56,7 @@ impl TuiSessionState {
             session_approved: HashSet::new(),
             pending_images: vec![],
             is_agent_running: false,
+            suppress_next_empty_stream_warning: false,
         }
     }
 }

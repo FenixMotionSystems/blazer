@@ -19,7 +19,7 @@ use crate::tui::tools_ui::render_tool_modal;
 use crate::tui::App;
 use ratatui::{
     layout::{Constraint, Direction, Layout},
-    style::{Style, Color},
+    style::{Color, Style},
     text::Line,
     widgets::Paragraph,
     Frame,
@@ -43,8 +43,12 @@ pub fn ui(f: &mut Frame, app: &mut App) {
 
     // -4 = 2 border chars + 2 for the "> " prefix
     let available_input_width = f.size().width.saturating_sub(4) as usize;
-    let session_input = app.active_session().map_or(String::new(), |s| s.input.clone());
-    let text_lines = input_visual_lines(&session_input, available_input_width).min(4).max(1) as u16;
+    let session_input = app
+        .active_session()
+        .map_or(String::new(), |s| s.input.clone());
+    let text_lines = input_visual_lines(&session_input, available_input_width)
+        .min(4)
+        .max(1) as u16;
     let queue_extra: u16 = if app.command_queue.is_empty() { 0 } else { 1 };
     let input_height = text_lines + 2 + queue_extra; // +2 for top/bottom border; images shown as floating modal
 
@@ -122,7 +126,10 @@ fn render_session_tabs(f: &mut Frame, app: &App, area: ratatui::layout::Rect) {
         let num = i + 1;
         let text = format!(" [{num}] {label} ");
         if s.id == active_id {
-            all_spans.push(Span::styled(text, Style::default().fg(Color::Black).bg(Color::White)));
+            all_spans.push(Span::styled(
+                text,
+                Style::default().fg(Color::Black).bg(Color::White),
+            ));
         } else {
             let running_marker = if s.is_agent_running { "⬤ " } else { "" };
             all_spans.push(Span::styled(
@@ -131,7 +138,6 @@ fn render_session_tabs(f: &mut Frame, app: &App, area: ratatui::layout::Rect) {
             ));
         }
     }
-    let tabs = Paragraph::new(Line::from(all_spans))
-        .style(Style::default().bg(Color::Reset));
+    let tabs = Paragraph::new(Line::from(all_spans)).style(Style::default().bg(Color::Reset));
     f.render_widget(tabs, area);
 }

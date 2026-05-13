@@ -8,6 +8,7 @@
 //!
 //! Use `create_provider(config)` to get an `Arc<dyn LlmProvider>` at runtime.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -15,22 +16,19 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
-use async_openai::{
-    config::OpenAIConfig,
-    types::chat::{
-        ChatCompletionRequestAssistantMessageArgs, ChatCompletionRequestMessage,
-        ChatCompletionRequestMessageContentPartImage, ChatCompletionRequestMessageContentPartText,
-        ChatCompletionRequestSystemMessageArgs, ChatCompletionRequestUserMessageArgs,
-        ChatCompletionRequestUserMessageContent, ChatCompletionRequestUserMessageContentPart,
-        CreateChatCompletionRequestArgs, ImageUrl, StopConfiguration,
-    },
-    Client as OaiClient,
+use async_openai::types::chat::{
+    ChatCompletionRequestAssistantMessageArgs, ChatCompletionRequestMessage,
+    ChatCompletionRequestMessageContentPartImage, ChatCompletionRequestMessageContentPartText,
+    ChatCompletionRequestSystemMessageArgs, ChatCompletionRequestUserMessageArgs,
+    ChatCompletionRequestUserMessageContent, ChatCompletionRequestUserMessageContentPart,
+    CreateChatCompletionRequestArgs, ImageUrl, StopConfiguration,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
+use tokio::time::{sleep, Duration};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -187,6 +185,9 @@ pub struct ProviderConfig {
     pub max_tokens: u32,
     pub top_p: f32,
     pub stop_sequences: Vec<String>,
+    /// Optional OpenAI-compatible reasoning effort ("low", "medium", "high", "max", ...).
+    /// When omitted, known models that require it may choose a conservative default.
+    pub reasoning_effort: Option<String>,
     /// Whether the loaded model supports vision (image) inputs.
     /// When false, attached images generate a warning text instead of being sent.
     /// Set true only for models like GLM-4V, Gemma3n, Qwen-VL, etc.
@@ -225,6 +226,8 @@ pub struct DirectProviderCatalogEntry {
     #[serde(default)]
     pub context_size: Option<u32>,
     #[serde(default)]
+    pub model_context_sizes: BTreeMap<String, u32>,
+    #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
@@ -233,7 +236,11 @@ pub struct DirectProviderCatalogEntry {
     #[serde(default)]
     pub stop_sequences: Vec<String>,
     #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
     pub vision_supported: Option<bool>,
+    #[serde(default)]
+    pub model_vision_support: BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -299,7 +306,7 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
         label: "OpenCode Go",
         base_url: "https://opencode.ai/zen/go/v1",
         default_model: "opencode-go/kimi-k2.6",
-        context_size: Some(131_072),
+        context_size: Some(1_000_000),
         api_key_env: Some("OPENCODE_API_KEY"),
     },
     DirectProviderPreset {
@@ -380,11 +387,14 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             provider: Some("openai_compat".to_string()),
             source: None,
             context_size: preset.context_size,
+            model_context_sizes: BTreeMap::new(),
             temperature: None,
             max_tokens: None,
             top_p: None,
             stop_sequences: Vec::new(),
+            reasoning_effort: None,
             vision_supported: None,
+            model_vision_support: BTreeMap::new(),
         })
         .collect()
 }
@@ -447,6 +457,34 @@ fn normalize_direct_provider_entry(
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .collect();
+    entry.model_context_sizes = entry
+        .model_context_sizes
+        .into_iter()
+        .map(|(model, size)| {
+            (
+                crate::expand_env_placeholders(&model).trim().to_string(),
+                size,
+            )
+        })
+        .filter(|(model, size)| !model.is_empty() && *size > 0)
+        .collect();
+    entry.model_vision_support = entry
+        .model_vision_support
+        .into_iter()
+        .map(|(model, supported)| {
+            (
+                crate::expand_env_placeholders(&model).trim().to_string(),
+                supported,
+            )
+        })
+        .filter(|(model, _)| !model.is_empty())
+        .collect();
+    entry.reasoning_effort = entry
+        .reasoning_effort
+        .take()
+        .map(|value| crate::expand_env_placeholders(&value))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
 
     if entry.id.is_empty() || entry.base_url.is_empty() {
         return None;
@@ -530,6 +568,7 @@ impl Default for ProviderConfig {
             max_tokens: 4096,
             top_p: 0.95,
             stop_sequences: vec!["<|im_end|>".into()],
+            reasoning_effort: None,
             vision_supported: false,
         }
     }
@@ -654,34 +693,13 @@ pub fn create_provider(config: ProviderConfig) -> Arc<dyn LlmProvider> {
 
 pub struct OpenAiCompatClient {
     config: ProviderConfig,
-    oai: OaiClient<OpenAIConfig>,
-    http: Client, // for health check only
+    http: Client,
 }
 
 impl OpenAiCompatClient {
     pub fn new(config: ProviderConfig) -> Self {
-        let base = config.base_url.trim_end_matches('/').to_string();
-        // async-openai appends the endpoint path to api_base, so we need /v1 here.
-        // If user already passed "http://host:port/v1" we don't double it.
-        let api_base = if base.ends_with("/v1") {
-            base.clone()
-        } else {
-            format!("{}/v1", base)
-        };
-
-        let api_key = config
-            .api_key
-            .clone()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| "blazer-local".into());
-
-        let oai_cfg = OpenAIConfig::new()
-            .with_api_base(api_base)
-            .with_api_key(api_key);
-
         Self {
             config,
-            oai: OaiClient::with_config(oai_cfg),
             http: Client::new(),
         }
     }
@@ -702,6 +720,30 @@ impl OpenAiCompatClient {
         }
     }
 
+    fn chat_completions_url(&self) -> String {
+        let base = self.config.base_url.trim_end_matches('/');
+        if base.ends_with("/v1") {
+            format!("{}/chat/completions", base)
+        } else {
+            format!("{}/v1/chat/completions", base)
+        }
+    }
+
+    fn reasoning_effort_for_model(&self, model: &str) -> Option<String> {
+        // "none" explicitly disables reasoning — don't fall through to model defaults.
+        // Empty/absent means "use model defaults".
+        match self.config.reasoning_effort.as_deref().map(str::trim) {
+            Some("none") => return None,
+            Some(v) if !v.is_empty() => return Some(v.to_string()),
+            _ => {}
+        }
+        let id = model.to_ascii_lowercase();
+        // OpenCode exposes deepseek-v4 OpenAI-compatible variants with
+        // low/medium/high/max reasoning_effort. Without an explicit knob
+        // these models can reject or hide thinking output.
+        id.contains("deepseek-v4").then(|| "high".to_string())
+    }
+
     fn normalize_stream_error(error: &str) -> String {
         let lowered = error.to_ascii_lowercase();
         if error.contains("invalid type: integer `429`")
@@ -714,6 +756,20 @@ impl OpenAiCompatClient {
         }
 
         error.to_string()
+    }
+
+    fn should_retry_send_error(error: &str) -> bool {
+        let lowered = error.to_ascii_lowercase();
+        lowered.contains("error sending request")
+            || lowered.contains("connection reset")
+            || lowered.contains("connection refused")
+            || lowered.contains("broken pipe")
+            || lowered.contains("unexpected eof")
+            || lowered.contains("timed out")
+    }
+
+    fn is_loading_model_response(status: u16, body: &str) -> bool {
+        status == 503 && body.to_ascii_lowercase().contains("loading model")
     }
 
     /// Build the messages vec for async-openai from our provider-agnostic ChatInput.
@@ -857,12 +913,15 @@ impl LlmProvider for OpenAiCompatClient {
     ) -> mpsc::Receiver<StreamEvent> {
         let (tx, rx) = mpsc::channel(64);
 
-        let oai = self.oai.clone();
         let model = self.model();
         let temperature = self.config.temperature;
         let max_tokens = self.config.max_tokens;
         let stop = self.config.stop_sequences.clone();
         let vision_supported = self.config.vision_supported;
+        let url = self.chat_completions_url();
+        let http = self.http.clone();
+        let api_key = self.config.api_key.clone().unwrap_or_default();
+        let reasoning_effort = self.reasoning_effort_for_model(&model);
 
         tokio::spawn(async move {
             let start = Instant::now();
@@ -884,16 +943,72 @@ impl LlmProvider for OpenAiCompatClient {
                     .build()
                     .map_err(|e| format!("request build error: {e}"))?;
 
-                let mut stream = oai
-                    .chat()
-                    .create_stream(request)
-                    .await
-                    .map_err(|e| {
-                        format!(
-                            "stream error: {}",
-                            Self::normalize_stream_error(&e.to_string())
-                        )
-                    })?;
+                let mut body = serde_json::to_value(&request)
+                    .map_err(|e| format!("request serialization error: {e}"))?;
+                if let Some(effort) = reasoning_effort.as_deref() {
+                    body["reasoning_effort"] = serde_json::Value::String(effort.to_string());
+                }
+                // Request usage stats in the final streaming chunk (OpenAI-compatible providers).
+                body["stream_options"] = serde_json::json!({"include_usage": true});
+
+                let resp = {
+                    let mut send_attempt: usize = 0;
+                    loop {
+                        if cancel.is_cancelled() {
+                            return Ok(());
+                        }
+
+                        let mut req = http
+                            .post(&url)
+                            .header("content-type", "application/json")
+                            .json(&body);
+                        if !api_key.trim().is_empty() {
+                            req = req.bearer_auth(&api_key);
+                        }
+
+                        match req.send().await {
+                            Ok(resp) if resp.status().is_success() => break resp,
+                            Ok(resp) => {
+                                let status = resp.status().as_u16();
+                                let body = resp.text().await.unwrap_or_default();
+                                let snippet: String = body.chars().take(500).collect();
+
+                                if Self::is_loading_model_response(status, &body)
+                                    && send_attempt < 30
+                                {
+                                    send_attempt += 1;
+                                    warn!(
+                                        "OpenAI-compatible provider is still loading the model; retry attempt {}",
+                                        send_attempt
+                                    );
+                                    sleep(Duration::from_secs(2)).await;
+                                    continue;
+                                }
+
+                                return Err(format!("HTTP {}: {}", status, snippet));
+                            }
+                            Err(error) => {
+                                let message = Self::normalize_stream_error(&error.to_string());
+                                if Self::should_retry_send_error(&message) && send_attempt < 5 {
+                                    send_attempt += 1;
+                                    warn!(
+                                        "OpenAI-compatible send error; retry attempt {}: {}",
+                                        send_attempt, message
+                                    );
+                                    sleep(Duration::from_millis(750)).await;
+                                    continue;
+                                }
+
+                                return Err(format!("stream error: {}", message));
+                            }
+                        }
+                    }
+                };
+
+                let mut stream = resp.bytes_stream();
+                let mut buf = String::new();
+                let mut reasoning_open = false;
+                let mut done = false;
 
                 loop {
                     tokio::select! {
@@ -903,31 +1018,74 @@ impl LlmProvider for OpenAiCompatClient {
                             break;
                         }
                         item = stream.next() => match item {
-                            Some(Ok(response)) => {
-                                // Usage arrives in the last chunk on most servers.
-                                // Prefer server-reported counts over our manual fallback.
-                                if let Some(usage) = &response.usage {
-                                    tok_eval = usage.prompt_tokens as usize;
-                                    tok_pred = usage.completion_tokens as usize;
-                                    got_server_usage = true;
-                                }
-                                for choice in &response.choices {
-                                    if let Some(ref content) = choice.delta.content {
-                                        if !content.is_empty() {
-                                            // Only count manually when server doesn't report usage,
-                                            // to avoid double-counting when usage + content arrive
-                                            // in the same chunk.
-                                            if !got_server_usage {
-                                                tok_pred += 1;
-                                            }
-                                            let _ = tx
-                                                .send(StreamEvent::Token { content: content.clone() })
-                                                .await;
+                            Some(Ok(bytes)) => {
+                                buf.push_str(&String::from_utf8_lossy(&bytes));
+                                while let Some(nl) = buf.find('\n') {
+                                    let line = buf[..nl].trim_end_matches('\r').to_string();
+                                    buf = buf[nl + 1..].to_string();
+                                    if !line.starts_with("data:") {
+                                        continue;
+                                    }
+                                    let data = line["data:".len()..].trim();
+                                    if data == "[DONE]" {
+                                        done = true;
+                                        break;
+                                    }
+                                    let value: serde_json::Value = match serde_json::from_str(data) {
+                                        Ok(value) => value,
+                                        Err(_) => continue,
+                                    };
+                                    if let Some(usage) = value.get("usage") {
+                                        if let Some(prompt) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
+                                            tok_eval = prompt as usize;
+                                        }
+                                        if let Some(completion) = usage.get("completion_tokens").and_then(|v| v.as_u64()) {
+                                            tok_pred = completion as usize;
+                                            got_server_usage = true;
                                         }
                                     }
-                                    if choice.finish_reason.is_some() {
-                                        break; // finish signal from server
+                                    if let Some(choices) = value.get("choices").and_then(|v| v.as_array()) {
+                                        for choice in choices {
+                                            let delta = choice.get("delta").unwrap_or(&serde_json::Value::Null);
+                                            let reasoning = delta
+                                                .get("reasoning_content")
+                                                .or_else(|| delta.get("reasoning_text"))
+                                                .or_else(|| delta.get("reasoning"))
+                                                .and_then(|v| v.as_str())
+                                                .filter(|text| !text.is_empty());
+                                            if let Some(reasoning) = reasoning {
+                                                if !reasoning_open {
+                                                    let _ = tx.send(StreamEvent::Token { content: "<think>".into() }).await;
+                                                    reasoning_open = true;
+                                                }
+                                                let _ = tx.send(StreamEvent::Token { content: reasoning.to_string() }).await;
+                                            }
+
+                                            let content = delta
+                                                .get("content")
+                                                .and_then(|v| v.as_str())
+                                                .filter(|text| !text.is_empty());
+                                            if let Some(content) = content {
+                                                if reasoning_open {
+                                                    let _ = tx.send(StreamEvent::Token { content: "</think>".into() }).await;
+                                                    reasoning_open = false;
+                                                }
+                                                if !got_server_usage {
+                                                    tok_pred += 1;
+                                                }
+                                                let _ = tx.send(StreamEvent::Token { content: content.to_string() }).await;
+                                            }
+                                            if choice.get("finish_reason").is_some_and(|v| !v.is_null()) {
+                                                if reasoning_open {
+                                                    let _ = tx.send(StreamEvent::Token { content: "</think>".into() }).await;
+                                                    reasoning_open = false;
+                                                }
+                                            }
+                                        }
                                     }
+                                }
+                                if done {
+                                    break;
                                 }
                             }
                             Some(Err(e)) => {
@@ -937,6 +1095,9 @@ impl LlmProvider for OpenAiCompatClient {
                             None => break, // stream ended normally
                         }
                     }
+                }
+                if reasoning_open {
+                    let _ = tx.send(StreamEvent::Token { content: "</think>".into() }).await;
                 }
                 Ok(())
             }
@@ -961,6 +1122,71 @@ impl LlmProvider for OpenAiCompatClient {
         });
 
         rx
+    }
+}
+
+/// Returns the list of reasoning effort values that are valid for the given
+/// provider + model combination, plus a human-readable provider name for error messages.
+///
+/// "none" always means "disable reasoning" (the field is omitted from the request)
+/// and is universally accepted by our stack regardless of what the upstream supports.
+pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&'a str], &'a str) {
+    let pid = provider_id.to_ascii_lowercase();
+    let mid = model.to_ascii_lowercase();
+
+    // DeepSeek: low/medium silently map to high, xhigh silently maps to max.
+    // "none" disables thinking (field not sent). Expose the meaningful set.
+    if mid.contains("deepseek") {
+        return (&["none", "high", "max"], "DeepSeek");
+    }
+    // Kimi (MoonshotAI) — compatible effort levels
+    if mid.contains("kimi") || mid.contains("moonshot") {
+        return (&["none", "low", "medium", "high"], "Kimi");
+    }
+    // OpenRouter passes reasoning.effort to upstream providers
+    if pid == "openrouter" {
+        return (&["none", "low", "medium", "high"], "OpenRouter");
+    }
+    // MiniMax — reasoning effort not documented
+    if pid == "minimax" || mid.contains("minimax") {
+        return (&["none"], "MiniMax");
+    }
+    // Anthropic
+    if pid.contains("anthropic") {
+        return (&["none", "low", "medium", "high", "max", "xhigh"], "Anthropic");
+    }
+    // Generic OpenAI-compatible (OpenCode Go relay and others)
+    (&["none", "low", "medium", "high", "max"], "OpenAI-compatible")
+}
+
+#[cfg(test)]
+mod openai_compat_tests {
+    use super::*;
+
+    #[test]
+    fn deepseek_v4_gets_default_reasoning_effort() {
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            model_name: Some("opencode-go/deepseek-v4-pro".into()),
+            ..ProviderConfig::default()
+        });
+
+        assert_eq!(
+            client.reasoning_effort_for_model("opencode-go/deepseek-v4-pro"),
+            Some("high".into())
+        );
+    }
+
+    #[test]
+    fn explicit_reasoning_effort_wins() {
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            reasoning_effort: Some("max".into()),
+            ..ProviderConfig::default()
+        });
+
+        assert_eq!(
+            client.reasoning_effort_for_model("opencode-go/deepseek-v4-flash"),
+            Some("max".into())
+        );
     }
 }
 

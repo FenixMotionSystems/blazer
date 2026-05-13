@@ -18,7 +18,9 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &App, them
         .unwrap_or("Sin sesion");
     let time_str = chrono::Local::now().format("%H:%M").to_string();
 
-    let mode = app.active_session().map_or("chat".to_string(), |s| s.mode.clone());
+    let mode = app
+        .active_session()
+        .map_or("chat".to_string(), |s| s.mode.clone());
     let mode_label = match mode.as_str() {
         "ask" => "✋ ask",
         "edit" => "✍ edit",
@@ -104,7 +106,9 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &App, t
     };
     let shortcuts = shortcut_text(app, area.width);
 
-    let mode = app.active_session().map_or("chat".to_string(), |s| s.mode.clone());
+    let mode = app
+        .active_session()
+        .map_or("chat".to_string(), |s| s.mode.clone());
     let mode_label = match mode.as_str() {
         "ask" => "✋ Ask",
         "edit" => "✍ Edit",
@@ -131,13 +135,23 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &App, t
 }
 
 fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::style::Color) {
+    if app
+        .active_session()
+        .map_or(false, |s| !s.pending_approvals.is_empty())
+    {
+        return ("⚠", "Pendiente".to_string(), theme.warning);
+    }
+
     match &app.status {
         AppStatus::Starting => ("◐", "Starting".to_string(), theme.warning),
         AppStatus::Ready => ("◉", "Listo".to_string(), theme.success),
         AppStatus::Connecting => ("◌", "Conectando...".to_string(), theme.warning),
         AppStatus::Connected => ("◎", "Conectado".to_string(), theme.primary),
         AppStatus::Generating => {
-            let ctx = if let Some(ref stream) = app.active_session().and_then(|s| s.streaming_response.as_ref()) {
+            let ctx = if let Some(ref stream) = app
+                .active_session()
+                .and_then(|s| s.streaming_response.as_ref())
+            {
                 if let Some(last_tool) = stream.tool_results.last() {
                     match last_tool.tool_name.as_str() {
                         "read_file" => "Leyendo archivo...",
@@ -165,12 +179,19 @@ fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::s
 }
 
 fn shortcut_text(app: &App, _width: u16) -> String {
-    if matches!(app.status, AppStatus::WaitingApproval) {
+    if matches!(app.status, AppStatus::WaitingApproval)
+        || app
+            .active_session()
+            .map_or(false, |s| !s.pending_approvals.is_empty())
+    {
         "↑↓ navegar · Enter confirmar · 1/2/3 atajo · Esc cancelar".to_string()
     } else if matches!(app.status, AppStatus::WaitingUserInput) {
         "↑↓ opciones · Enter responder · 1..9 · Esc cancelar".to_string()
     } else if !app.command_queue.is_empty() {
-        format!("{} en cola · Ctrl+T editar · Ctrl+Shift+T vaciar", app.command_queue.len())
+        format!(
+            "{} en cola · Ctrl+T editar · Ctrl+Shift+T vaciar",
+            app.command_queue.len()
+        )
     } else {
         "/help".to_string()
     }

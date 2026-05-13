@@ -4,6 +4,7 @@
   import { app }                              from '$lib/stores/app.svelte';
   import {
     DIRECT_PROVIDER_PRESETS,
+    addBackendProvider,
     applyDirectPreset,
     conn,
     isServerMode as isServerConnectionMode,
@@ -65,6 +66,18 @@
   let backendApiKeyEnvDraft = $state('');
   let backendSecretMode = $state<'keep' | 'inline' | 'env'>('keep');
   let backendSyncedProviderId = $state('');
+  let newProviderBusy = $state(false);
+  let newProviderMsg = $state('');
+  let newProviderMsgKind = $state<'idle' | 'ok' | 'error'>('idle');
+  let newProviderId = $state('');
+  let newProviderLabel = $state('');
+  let newProviderBaseUrl = $state('http://localhost:11434/v1');
+  let newProviderModel = $state('');
+  let newProviderEngine = $state('openai_compat');
+  let newProviderSource = $state<'local' | 'lan' | 'cloud'>('local');
+  let newProviderApiKey = $state('');
+  let newProviderApiKeyEnv = $state('');
+  let newProviderSecretMode = $state<'none' | 'inline' | 'env'>('none');
   let oracleProviderDraft = $state('');
   let oracleRouteBusy = $state(false);
   let oracleRouteMsg = $state('');
@@ -128,6 +141,108 @@
     const value = (event.currentTarget as HTMLSelectElement).value;
     if (value === BACKEND_CUSTOM_MODEL) return;
     backendModelDraft = value;
+  }
+
+  function applyNewProviderTemplate(template: 'blank-local' | 'blank-lan' | 'blank-cloud' | string) {
+    newProviderMsg = '';
+    newProviderMsgKind = 'idle';
+    newProviderApiKey = '';
+    newProviderApiKeyEnv = '';
+
+    if (template === 'blank-local') {
+      newProviderId = '';
+      newProviderLabel = '';
+      newProviderBaseUrl = 'http://localhost:11434/v1';
+      newProviderModel = '';
+      newProviderEngine = 'openai_compat';
+      newProviderSource = 'local';
+      newProviderSecretMode = 'none';
+      return;
+    }
+    if (template === 'blank-lan') {
+      newProviderId = '';
+      newProviderLabel = '';
+      newProviderBaseUrl = 'http://server:11434/v1';
+      newProviderModel = '';
+      newProviderEngine = 'openai_compat';
+      newProviderSource = 'lan';
+      newProviderSecretMode = 'none';
+      return;
+    }
+    if (template === 'blank-cloud') {
+      newProviderId = '';
+      newProviderLabel = '';
+      newProviderBaseUrl = 'https://api.example.com/v1';
+      newProviderModel = '';
+      newProviderEngine = 'openai_compat';
+      newProviderSource = 'cloud';
+      newProviderSecretMode = 'inline';
+      return;
+    }
+
+    const preset = DIRECT_PROVIDER_PRESETS.find((item) => item.id === template);
+    if (!preset) return;
+
+    newProviderId = preset.id;
+    newProviderLabel = preset.label;
+    newProviderBaseUrl = preset.baseUrl;
+    newProviderModel = preset.defaultModel;
+    newProviderEngine = 'openai_compat';
+    newProviderSource = preset.baseUrl.startsWith('https://') ? 'cloud' : 'local';
+    newProviderSecretMode = newProviderSource === 'cloud' ? 'inline' : 'none';
+  }
+
+  async function createBackendProvider() {
+    const providerId = newProviderId.trim().toLowerCase();
+    const baseUrl = newProviderBaseUrl.trim();
+    const model = newProviderModel.trim();
+
+    newProviderMsg = '';
+    newProviderMsgKind = 'idle';
+
+    if (!providerId) {
+      newProviderMsg = 'El ID del provider es obligatorio';
+      newProviderMsgKind = 'error';
+      return;
+    }
+    if (conn.backend?.providers.some((provider) => provider.id === providerId)) {
+      newProviderMsg = `Ya existe un provider con ID '${providerId}'`;
+      newProviderMsgKind = 'error';
+      return;
+    }
+    if (!baseUrl) {
+      newProviderMsg = 'La URL base es obligatoria';
+      newProviderMsgKind = 'error';
+      return;
+    }
+    if (!model) {
+      newProviderMsg = 'El modelo inicial es obligatorio';
+      newProviderMsgKind = 'error';
+      return;
+    }
+
+    newProviderBusy = true;
+    try {
+      await addBackendProvider({
+        id: providerId,
+        label: newProviderLabel.trim() || undefined,
+        provider: newProviderEngine.trim() || undefined,
+        source: newProviderSource,
+        baseUrl,
+        modelName: model,
+        apiKey: newProviderSecretMode === 'inline' ? newProviderApiKey : undefined,
+        apiKeyEnv: newProviderSecretMode === 'env' ? newProviderApiKeyEnv : undefined,
+      });
+      newProviderMsg = 'Provider añadido y activado';
+      newProviderMsgKind = 'ok';
+      newProviderApiKey = '';
+      if (newProviderSecretMode !== 'env') newProviderApiKeyEnv = '';
+    } catch (error) {
+      newProviderMsg = (error as Error).message;
+      newProviderMsgKind = 'error';
+    } finally {
+      newProviderBusy = false;
+    }
   }
 
   async function applyBackendSelection() {
@@ -372,6 +487,162 @@
 
     <!-- ── Capabilities ── -->
     {#if isServerMode}
+      <section class="card">
+        <div class="card-label">Add provider</div>
+
+        {#if conn.backend}
+          <div class="hint-box">
+            Usa el mismo formulario para un provider local, LAN/Tailscale o cloud.
+            Lo importante es a qué endpoint apunta y si necesita API key.
+          </div>
+
+          <div class="field">
+            <label class="flabel">Plantillas rápidas</label>
+            <div class="preset-row">
+              <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('blank-local')}>Blank local</button>
+              <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('blank-lan')}>LAN / Tailscale</button>
+              <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('blank-cloud')}>Blank cloud</button>
+              {#each DIRECT_PROVIDER_PRESETS as preset}
+                <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate(preset.id)}>
+                  {preset.label}
+                </button>
+              {/each}
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="flabel" for="new-provider-id">Provider ID</label>
+            <input
+              id="new-provider-id"
+              class="finput"
+              bind:value={newProviderId}
+              placeholder="aura-local / my-provider"
+            />
+          </div>
+
+          <div class="field">
+            <label class="flabel" for="new-provider-label">Display name</label>
+            <input
+              id="new-provider-label"
+              class="finput"
+              bind:value={newProviderLabel}
+              placeholder="Aura local / My provider"
+            />
+          </div>
+
+          <div class="field">
+            <label class="flabel" for="new-provider-source">Source</label>
+            <div class="select-wrap">
+              <select id="new-provider-source" class="finput" bind:value={newProviderSource}>
+                <option value="local">Local machine</option>
+                <option value="lan">LAN / Tailscale</option>
+                <option value="cloud">Cloud</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="flabel" for="new-provider-engine">Engine / provider kind</label>
+            <input
+              id="new-provider-engine"
+              class="finput"
+              bind:value={newProviderEngine}
+              placeholder="openai_compat / anthropic_compat"
+            />
+          </div>
+
+          <div class="field">
+            <label class="flabel" for="new-provider-base-url">Backend endpoint</label>
+            <input
+              id="new-provider-base-url"
+              class="finput"
+              bind:value={newProviderBaseUrl}
+              placeholder="http://server:11434/v1"
+            />
+          </div>
+
+          <div class="field">
+            <label class="flabel" for="new-provider-model">Initial model</label>
+            <input
+              id="new-provider-model"
+              class="finput"
+              bind:value={newProviderModel}
+              placeholder="qwen3.6-35b"
+            />
+          </div>
+
+          <div class="field">
+            <div class="flabel">Authentication</div>
+            <div class="preset-row">
+              <button
+                class="preset-btn"
+                class:active-pill={newProviderSecretMode === 'none'}
+                type="button"
+                onclick={() => newProviderSecretMode = 'none'}
+              >
+                No key
+              </button>
+              <button
+                class="preset-btn"
+                class:active-pill={newProviderSecretMode === 'env'}
+                type="button"
+                onclick={() => newProviderSecretMode = 'env'}
+              >
+                Env var
+              </button>
+              <button
+                class="preset-btn"
+                class:active-pill={newProviderSecretMode === 'inline'}
+                type="button"
+                onclick={() => newProviderSecretMode = 'inline'}
+              >
+                Inline key
+              </button>
+            </div>
+            {#if newProviderSecretMode === 'env'}
+              <input
+                id="new-provider-api-key-env"
+                class="finput"
+                bind:value={newProviderApiKeyEnv}
+                placeholder="MY_PROVIDER_API_KEY"
+              />
+            {:else if newProviderSecretMode === 'inline'}
+              <input
+                id="new-provider-api-key"
+                class="finput"
+                type="password"
+                bind:value={newProviderApiKey}
+                placeholder="•••••"
+              />
+            {:else}
+              <div class="hint-box">
+                Sin clave. Ideal para endpoints locales, LAN o Tailscale que no la necesiten.
+              </div>
+            {/if}
+          </div>
+
+          <div class="input-row">
+            <button
+              class="test-btn"
+              onclick={createBackendProvider}
+              disabled={newProviderBusy}
+            >
+              {newProviderBusy ? 'Adding…' : 'Add provider'}
+            </button>
+          </div>
+
+          {#if newProviderMsg}
+            <div class="conn-status" class:s-ok={newProviderMsgKind === 'ok'} class:s-err={newProviderMsgKind === 'error'}>
+              {newProviderMsg}
+            </div>
+          {/if}
+        {:else}
+          <div class="conn-status">
+            Test the server first to enable runtime provider management.
+          </div>
+        {/if}
+      </section>
+
       <section class="card">
         <div class="card-label">Backend core</div>
 
@@ -849,4 +1120,3 @@
   .mode-grid { grid-template-columns: 1fr; }
 }
 </style>
-

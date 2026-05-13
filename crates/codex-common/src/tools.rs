@@ -428,7 +428,7 @@ impl ToolType {
                 | Self::MouseMove    // moves physical mouse
                 | Self::MouseClick   // clicks arbitrary UI elements
                 | Self::KeyPress     // sends arbitrary keyboard input
-                | Self::TypeText     // types arbitrary text
+                | Self::TypeText // types arbitrary text
         )
     }
 
@@ -847,11 +847,11 @@ impl ToolType {
                 "properties": {
 // Removed from this history: it came from another project and was rewritten later.
                         "items": { "type": "string" },
-                        "description": "Predefined options for the user"
+                        "description": "Optional predefined options. Do not include a generic 'other' option; the host already provides typed input. Use ['none'] when you want a freeform-only answer with no predefined choices."
                     },
                     "allow_freeform": {
                         "type": "boolean",
-                        "description": "Allow freeform text input"
+                        "description": "Deprecated compatibility flag. The host already provides typed input by default."
                     }
                 },
                 "required": ["question"]
@@ -1365,8 +1365,8 @@ impl ToolType {
                     "You only want to narrate progress; answer normally instead of interrupting with ask_user."
                 ],
                 "examples": [
-                    { "question": "¿Qué variante prefieres?", "options": ["rápida", "segura"], "allow_freeform": false },
-                    { "question": "¿Cuál es la ruta exacta del archivo que quieres revisar?" }
+                    { "question": "¿Qué variante prefieres?", "options": ["rápida", "segura"] },
+                    { "question": "¿Cuál es la ruta exacta del archivo que quieres revisar?", "options": ["none"] }
                 ]
             }),
             Self::McpCall => serde_json::json!({
@@ -1498,7 +1498,7 @@ impl ToolType {
             Self::ImageAnalysis => "prompt: str, file_id?: str",
             Self::SubAgent => "role: str, task: str",
             Self::Lsp => "action: str, path: str, line?: int",
-            Self::AskUser => "question: str, options?: [str]",
+            Self::AskUser => "question: str, options?: [str] (use ['none'] for freeform-only)",
             Self::OracleCall => "stuck_on: str, question: str",
             Self::TodoCreate => "items: [{title: str}]",
             Self::TodoEdit => "item_id: int, title?: str, status?: str",
@@ -1550,7 +1550,7 @@ impl ToolType {
             Self::ImageAnalysis => "prompt: str, file_id?: str, image_path?: str",
             Self::SubAgent => "role: str, task: str, context_files?: [str], constraints?: [str]",
             Self::Lsp => "action: str, path: str, line?: int, column?: int",
-            Self::AskUser => "question: str, options?: [str], allow_freeform?: bool",
+            Self::AskUser => "question: str, options?: [str], allow_freeform?: bool (typed input is always available; use ['none'] for freeform-only)",
             Self::OracleCall => {
                 "stuck_on: str, question: str, context_summary?: str, relevant_files?: [str]"
             }

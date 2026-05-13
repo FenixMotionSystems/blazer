@@ -31,7 +31,9 @@ fn clean_terminal_text(text: &str) -> String {
 
         // "▶ Thinking..." or "▼ Thinking..."
         if t.starts_with('▶') || t.starts_with('▼') {
-            let rest = t.trim_start_matches(|c: char| matches!(c, '▶' | '▼')).trim();
+            let rest = t
+                .trim_start_matches(|c: char| matches!(c, '▶' | '▼'))
+                .trim();
             if rest.starts_with("Thinking") {
                 return true;
             }
@@ -54,9 +56,20 @@ fn clean_terminal_text(text: &str) -> String {
         // "📝  edit_file test-playground/hello.rs  ✓  [diff]"
         // These start with an emoji followed by a known tool name pattern.
         let tool_names = [
-            "edit_file", "read_file", "write_file", "bash", "grep", "glob",
-            "list_dir", "search", "tool_search", "host_capabilities",
-            "move_file", "copy_file", "web_fetch", "web_search",
+            "edit_file",
+            "read_file",
+            "write_file",
+            "bash",
+            "grep",
+            "glob",
+            "list_dir",
+            "search",
+            "tool_search",
+            "host_capabilities",
+            "move_file",
+            "copy_file",
+            "web_fetch",
+            "web_search",
         ];
         // Check if it starts with a non-ASCII char (likely emoji) followed by a tool name
         let first_char = t.chars().next();
@@ -90,13 +103,44 @@ fn clean_terminal_text(text: &str) -> String {
             let text_portion = &trimmed[content_start..];
             let stripped = text_portion
                 .trim_start_matches(|c: char| {
-                    matches!(c,
-                        '▌' | '│' | '◆' | '▶' | '▼' | '●' | '◐'
-                        | '▲' | '┃' | '○' | '✗' | '✓' | '✕' | '?'
-                        | '─' | '·' | '⊙' | '⚡' | '🔍' | '🔀'
-                        | '📄' | '✏' | '📝' | '📂' | '📋' | '🗂'
-                        | '🧰' | '⏳' | '🛑' | '🧪' | '⚙' | 'ℹ'
-                        | '⚠' | '🚀' | '🔎' | '🐍' | '🔧'
+                    matches!(
+                        c,
+                        '▌' | '│'
+                            | '◆'
+                            | '▶'
+                            | '▼'
+                            | '●'
+                            | '◐'
+                            | '▲'
+                            | '┃'
+                            | '○'
+                            | '✗'
+                            | '✓'
+                            | '✕'
+                            | '?'
+                            | '─'
+                            | '·'
+                            | '⊙'
+                            | '⚡'
+                            | '🔍'
+                            | '🔀'
+                            | '📄'
+                            | '✏'
+                            | '📝'
+                            | '📂'
+                            | '📋'
+                            | '🗂'
+                            | '🧰'
+                            | '⏳'
+                            | '🛑'
+                            | '🧪'
+                            | '⚙'
+                            | 'ℹ'
+                            | '⚠'
+                            | '🚀'
+                            | '🔎'
+                            | '🐍'
+                            | '🔧'
                     )
                 })
                 .trim_start();

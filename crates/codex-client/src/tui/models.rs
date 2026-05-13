@@ -28,6 +28,9 @@ pub struct PendingUserQuestion {
     pub options: Vec<String>,
     pub allow_freeform: bool,
     pub selected_option: Option<usize>,
+    /// Text typed by the user when the freeform option is selected.
+    pub freeform_input: String,
+    pub freeform_cursor: usize,
 }
 
 #[derive(Deserialize)]
@@ -45,8 +48,11 @@ pub struct CodexServerTomlLlm {
     pub model: Option<String>,
     pub models: Option<Vec<String>>,
     pub context_size: Option<u32>,
+    #[serde(default)]
+    pub model_context_sizes: BTreeMap<String, u32>,
     pub api_key: Option<String>,
     pub api_key_env: Option<String>,
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -76,6 +82,8 @@ pub struct CodexClientTomlConnection {
     pub api_key_env: Option<String>,
     /// "openai" (default) | "anthropic"
     pub api_format: Option<String>,
+    /// OpenAI-compatible reasoning effort ("low", "medium", "high", "max", ...).
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -88,6 +96,7 @@ pub struct ResolvedLlmConfig {
     pub endpoint: String,
     pub model: String,
     pub api_key: Option<String>,
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Debug)]
@@ -100,8 +109,12 @@ pub struct ServerBackendProviderView {
     pub active_model: Option<String>,
     pub models: Vec<String>,
     pub context_size: Option<u32>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     #[serde(default = "default_true")]
     pub api_key_configured: bool,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
 }
 
 pub fn default_true() -> bool {
@@ -278,4 +291,8 @@ pub enum ClickAction {
     SelectUserQuestionOption(usize),
     RemoveImage(usize),
     PreviewImage(usize),
+    // Modal item selection (visual index into filtered list)
+    SelectProviderEntry(usize),
+    SelectModelEntry(usize),
+    SelectSessionEntry(usize),
 }

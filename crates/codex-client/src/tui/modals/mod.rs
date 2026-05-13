@@ -126,6 +126,15 @@ pub struct ProviderPickerEntry {
     pub api_key_env: Option<String>,
 }
 
+impl ProviderPickerEntry {
+    pub fn requires_api_key(&self) -> bool {
+        self.api_key_env
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ProviderPickerSource {
     Server,
@@ -135,12 +144,14 @@ pub enum ProviderPickerSource {
 }
 
 pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
+    let area = centered_rect(60, 60, f.size());
+    app.modal_rendered_area = Some(area);
+
     let modal = match app.modal.as_mut() {
         Some(AppModal::ModelPicker(m)) => m,
         _ => return,
     };
 
-    let area = centered_rect(60, 60, f.size());
     f.render_widget(Clear, area);
 
     let block = Block::default()
@@ -194,12 +205,26 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .enumerate()
         .map(|(i, &idx)| {
             let name = &modal.all_models[idx];
-            let style = if i == modal.selected {
+            let is_selected = i == modal.selected;
+            let row_style = if is_selected {
                 Style::default().bg(theme.primary).fg(theme.bg)
             } else {
                 Style::default().fg(theme.fg)
             };
-            ListItem::new(name.as_str()).style(style)
+            let dim_style = if is_selected {
+                Style::default().fg(theme.bg).add_modifier(Modifier::DIM)
+            } else {
+                Style::default().fg(theme.fg_dim)
+            };
+            let line = if let Some((namespace, model)) = name.split_once('/') {
+                Line::from(vec![
+                    Span::raw(model),
+                    Span::styled(format!("  {}", namespace), dim_style),
+                ])
+            } else {
+                Line::from(name.as_str())
+            };
+            ListItem::new(line).style(row_style)
         })
         .collect();
 
@@ -208,12 +233,14 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 }
 
 pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
+    let area = centered_rect(70, 70, f.size());
+    app.modal_rendered_area = Some(area);
+
     let modal = match app.modal.as_mut() {
         Some(AppModal::ProviderPicker(m)) => m,
         _ => return,
     };
 
-    let area = centered_rect(70, 70, f.size());
     f.render_widget(Clear, area);
 
     let block = Block::default()
@@ -256,19 +283,27 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
         );
 
         let masked: String = if step.input.len() > 8 {
-            format!("{}…{}", &step.input[..4], &step.input[step.input.len()-4..])
+            format!(
+                "{}…{}",
+                &step.input[..4],
+                &step.input[step.input.len() - 4..]
+            )
         } else {
             "*".repeat(step.input.len())
         };
         f.render_widget(
-            Paragraph::new(if step.input.is_empty() { step.input.clone() } else { masked })
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(" API Key ")
-                        .border_style(Style::default().fg(theme.primary)),
-                )
-                .style(Style::default().fg(theme.fg)),
+            Paragraph::new(if step.input.is_empty() {
+                step.input.clone()
+            } else {
+                masked
+            })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" API Key ")
+                    .border_style(Style::default().fg(theme.primary)),
+            )
+            .style(Style::default().fg(theme.fg)),
             chunks[1],
         );
 
@@ -309,9 +344,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
             .filtered_indices
             .iter()
             .enumerate()
-            .find(|(_, &idx)| {
-                modal.entries[idx].source == ProviderPickerSource::ServerAddable
-            })
+            .find(|(_, &idx)| modal.entries[idx].source == ProviderPickerSource::ServerAddable)
             .map(|(pos, _)| pos);
 
         let items: Vec<ListItem> = modal
@@ -324,12 +357,10 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
 
                 // Insertar separador antes del primer ServerAddable
                 let separator: Option<ListItem> = if Some(i) == first_addable_pos {
-                    Some(ListItem::new(vec![
-                        Line::from(vec![Span::styled(
-                            "  ── Providers disponibles para añadir ──────────────",
-                            Style::default().fg(theme.fg_dim),
-                        )]),
-                    ]))
+                    Some(ListItem::new(vec![Line::from(vec![Span::styled(
+                        "  ── Providers disponibles para añadir ──────────────",
+                        Style::default().fg(theme.fg_dim),
+                    )])]))
                 } else {
                     None
                 };
@@ -380,7 +411,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                         ));
                     }
 
-                    if !entry.api_key_configured {
+                    if entry.requires_api_key() && !entry.api_key_configured {
                         spans.push(Span::styled(
                             " NO KEY! ",
                             if is_selected {
@@ -427,12 +458,14 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
 }
 
 pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
+    let area = centered_rect(80, 80, f.size());
+    app.modal_rendered_area = Some(area);
+
     let modal = match app.modal.as_mut() {
         Some(AppModal::SessionPicker(m)) => m,
         _ => return,
     };
 
-    let area = centered_rect(80, 80, f.size());
     f.render_widget(Clear, area);
 
     let block = Block::default()
@@ -539,12 +572,14 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
 }
 
 pub fn render_mcp_action_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
+    let area = centered_rect(60, 50, f.size());
+    app.modal_rendered_area = Some(area);
+
     let modal = match app.modal.as_mut() {
         Some(AppModal::McpActionPicker(m)) => m,
         _ => return,
     };
 
-    let area = centered_rect(60, 50, f.size());
     f.render_widget(Clear, area);
 
     let block = Block::default()
@@ -613,12 +648,14 @@ pub fn render_mcp_action_picker_modal(f: &mut Frame, app: &mut App, theme: &Them
 }
 
 pub fn render_mcp_registry_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
+    let area = centered_rect(80, 80, f.size());
+    app.modal_rendered_area = Some(area);
+
     let modal = match app.modal.as_mut() {
         Some(AppModal::McpRegistryPicker(m)) => m,
         _ => return,
     };
 
-    let area = centered_rect(80, 80, f.size());
     f.render_widget(Clear, area);
 
     let block = Block::default()
@@ -734,7 +771,9 @@ pub fn render_image_preview_modal(f: &mut Frame, path: &str, theme: &Theme) {
         .border_style(Style::default().fg(theme.accent))
         .title(Span::styled(
             " Vista previa de imagen ",
-            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
         ));
     let inner = block.inner(modal_area);
     f.render_widget(block, modal_area);
@@ -746,9 +785,13 @@ pub fn render_image_preview_modal(f: &mut Frame, path: &str, theme: &Theme) {
     let file_size = std::fs::metadata(path)
         .map(|m| {
             let b = m.len();
-            if b >= 1_048_576 { format!("{:.1} MB", b as f64 / 1_048_576.0) }
-            else if b >= 1_024 { format!("{:.1} KB", b as f64 / 1_024.0) }
-            else { format!("{} B", b) }
+            if b >= 1_048_576 {
+                format!("{:.1} MB", b as f64 / 1_048_576.0)
+            } else if b >= 1_024 {
+                format!("{:.1} KB", b as f64 / 1_024.0)
+            } else {
+                format!("{} B", b)
+            }
         })
         .unwrap_or_else(|_| "desconocido".to_string());
 

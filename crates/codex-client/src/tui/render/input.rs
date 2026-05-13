@@ -53,7 +53,9 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     let available = input_area.width.saturating_sub(2).max(1) as usize;
     app.last_input_available_width = available;
 
-    let session_input = app.active_session().map_or(String::new(), |s| s.input.clone());
+    let session_input = app
+        .active_session()
+        .map_or(String::new(), |s| s.input.clone());
     let session_cursor = app.active_session().map_or(0, |s| s.input_cursor);
 
     let cursor_visible = app.frame_count % 20 < 15;
@@ -69,7 +71,10 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     let selection_range = app.input_selection_range();
 
     let before = &session_input[..session_cursor];
-    let cursor_char = session_input[session_cursor..].chars().next().unwrap_or(' ');
+    let cursor_char = session_input[session_cursor..]
+        .chars()
+        .next()
+        .unwrap_or(' ');
     let after = if session_cursor < session_input.len() {
         &session_input[session_cursor + cursor_char.len_utf8()..]
     } else {
@@ -89,8 +94,8 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
         styled_chars.push((ch, style));
         byte_index += ch.len_utf8();
     }
-    let cursor_in_selection = selection_range
-        .is_some_and(|(start, end)| session_cursor >= start && session_cursor < end);
+    let cursor_in_selection =
+        selection_range.is_some_and(|(start, end)| session_cursor >= start && session_cursor < end);
     styled_chars.push((
         cursor_char,
         if cursor_in_selection {
@@ -214,7 +219,10 @@ pub fn render_image_chips_modal(f: &mut Frame, input_area: Rect, app: &mut App, 
 
         // × → removes the image
         let x_width = 1u16;
-        spans.push(Span::styled("×", Style::default().fg(theme.warning).bg(theme.accent)));
+        spans.push(Span::styled(
+            "×",
+            Style::default().fg(theme.warning).bg(theme.accent),
+        ));
         app.clickable_regions.push(ClickableRegion {
             rect: Rect::new(x_offset, inner.y, x_width, 1),
             action: ClickAction::RemoveImage(i),

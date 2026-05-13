@@ -308,6 +308,45 @@ export async function updateBackendConfig(
   await probeServer();
 }
 
+export async function addBackendProvider(input: {
+  id: string;
+  label?: string;
+  provider?: string;
+  source?: 'local' | 'lan' | 'cloud';
+  baseUrl?: string;
+  modelName?: string;
+  apiKey?: string;
+  apiKeyEnv?: string;
+}): Promise<void> {
+  const baseUrl = serverBaseUrl();
+  if (!baseUrl) return;
+
+  const payload: Record<string, string> = {
+    id: input.id.trim(),
+  };
+  if (input.label?.trim()) payload.label = input.label.trim();
+  if (input.provider?.trim()) payload.provider = input.provider.trim();
+  if (input.source?.trim()) payload.source = input.source.trim();
+  if (input.baseUrl?.trim()) payload.baseUrl = input.baseUrl.trim();
+  if (input.modelName?.trim()) payload.modelName = input.modelName.trim();
+  if (input.apiKey !== undefined) payload.apiKey = input.apiKey;
+  if (input.apiKeyEnv !== undefined) payload.apiKeyEnv = input.apiKeyEnv;
+
+  const res = await fetch(`${baseUrl}/api/backend/add-provider`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(10000),
+  });
+
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json() as BackendState & { error?: string };
+  if (data.error) throw new Error(data.error);
+  conn.backend = data;
+  persistServerSelectionFromBackend(data);
+  await probeServer();
+}
+
 export async function updateBackendRoutes(patch: {
   activeProviderId?: string;
   fimProviderId?: string;

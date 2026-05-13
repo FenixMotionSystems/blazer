@@ -41,8 +41,14 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     app.selectable_chat_area = Some(inner);
     let messages: Vec<_> = session.map(|s| s.messages.clone()).unwrap_or_default();
     let show_thinking = session.map_or(false, |s| s.show_thinking);
-    let collapsed_thinking: std::collections::HashSet<String> = session.map_or(std::collections::HashSet::new(), |s| s.collapsed_thinking.clone());
-    let collapsed_tools: std::collections::HashSet<String> = session.map_or(std::collections::HashSet::new(), |s| s.collapsed_tools.clone());
+    let collapsed_thinking: std::collections::HashSet<String> = session
+        .map_or(std::collections::HashSet::new(), |s| {
+            s.collapsed_thinking.clone()
+        });
+    let collapsed_tools: std::collections::HashSet<String> = session
+        .map_or(std::collections::HashSet::new(), |s| {
+            s.collapsed_tools.clone()
+        });
     drop(session);
 
     for msg in &messages {
@@ -215,7 +221,8 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             let tool_line = Line::from(header_spans);
 
             // Clickable regions at actual character positions (not hardcoded to right edge)
-            let screen_y = current_y as i32 - app.active_session().map_or(0, |s| s.scroll_offset) as i32;
+            let screen_y =
+                current_y as i32 - app.active_session().map_or(0, |s| s.scroll_offset) as i32;
             if screen_y >= 0 && (screen_y as u16) < inner.height {
                 // All tool results are clickable to open the full modal
                 app.clickable_regions.push(ClickableRegion {
@@ -421,10 +428,35 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             current_y += visual_height_of(&rendered_line, inner.width as usize);
             lines.push(rendered_line);
         }
+
+        // Render image attachments on user messages as chips
+        if is_user && !msg.attachments.is_empty() {
+            let chip_line = Line::from(
+                std::iter::once(Span::styled("  ", Style::default()))
+                    .chain(msg.attachments.iter().flat_map(|att| {
+                        let label = format!(" 🖼 {} ", att.name);
+                        [
+                            Span::styled(
+                                label,
+                                Style::default()
+                                    .fg(theme.bg)
+                                    .bg(theme.accent),
+                            ),
+                            Span::raw(" "),
+                        ]
+                    }))
+                    .collect::<Vec<_>>(),
+            );
+            current_y += visual_height_of(&chip_line, inner.width as usize);
+            lines.push(chip_line);
+        }
     }
 
     // Streaming — only show block when there is actually something to display
-    if let Some(stream) = app.active_session().and_then(|s| s.streaming_response.as_ref()) {
+    if let Some(stream) = app
+        .active_session()
+        .and_then(|s| s.streaming_response.as_ref())
+    {
         let has_content = !stream.thinking.is_empty()
             || !stream.tool_results.is_empty()
             || !stream.content.is_empty();
@@ -449,7 +481,9 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             ]));
             current_y += 1;
 
-            if app.active_session().map_or(false, |s| s.show_thinking) && !stream.thinking.is_empty() {
+            if app.active_session().map_or(false, |s| s.show_thinking)
+                && !stream.thinking.is_empty()
+            {
                 // First line: "▼ Thinking..." header
                 lines.push(Line::from(vec![
                     Span::styled("▌ ", Style::default().fg(theme.accent)),
@@ -564,7 +598,10 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     }
 
     // ── Pending approval prompt (estilo Gemini CLI) ──────────────────
-    if app.active_session().map_or(true, |s| s.pending_approvals.is_empty()) {
+    if app
+        .active_session()
+        .map_or(true, |s| s.pending_approvals.is_empty())
+    {
     } else {
         let (tool_name, tool_icon, path) = {
             let a = &app.active_session().unwrap().pending_approvals[0];
@@ -622,7 +659,8 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 )])
             };
             // Register click region for this option
-            let screen_y = current_y as i32 - app.active_session().map_or(0, |s| s.scroll_offset) as i32;
+            let screen_y =
+                current_y as i32 - app.active_session().map_or(0, |s| s.scroll_offset) as i32;
             if screen_y >= 0 && (screen_y as u16) < inner.height {
                 app.clickable_regions.push(ClickableRegion {
                     rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
@@ -663,7 +701,9 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         )]));
         current_y += 1;
     }
-    let question_opt = app.active_session().and_then(|s| s.pending_user_question.as_ref().cloned());
+    let question_opt = app
+        .active_session()
+        .and_then(|s| s.pending_user_question.as_ref().cloned());
     if let Some(question) = question_opt {
         lines.push(Line::from(""));
         current_y += 1;
@@ -692,57 +732,85 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             );
         }
 
-        if !question.options.is_empty() {
-            for (idx, option) in question.options.iter().enumerate() {
-                let is_sel = question.selected_option == Some(idx);
-                let line = if is_sel {
-                    Line::from(vec![Span::styled(
-                        format!("  ● {}  {}", idx + 1, option),
-                        Style::default().fg(theme.bg).bg(theme.success),
-                    )])
-                } else {
-                    Line::from(vec![Span::styled(
-                        format!("    {}  {}", idx + 1, option),
-                        Style::default().fg(theme.fg),
-                    )])
-                };
-                let scroll_offset = app.active_session().map_or(0, |s| s.scroll_offset);
-                let screen_y = current_y as i32 - scroll_offset as i32;
-                if screen_y >= 0 && (screen_y as u16) < inner.height {
-                    app.clickable_regions.push(ClickableRegion {
-                        rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
-                        action: ClickAction::SelectUserQuestionOption(idx),
-                    });
-                }
-                lines.push(line);
+        let scroll_offset = app.active_session().map_or(0, |s| s.scroll_offset);
+
+        // Predefined options
+        for (idx, option) in question.options.iter().enumerate() {
+            let is_sel = question.selected_option == Some(idx);
+            let line = if is_sel {
+                Line::from(vec![Span::styled(
+                    format!("  ● {}  {}", idx + 1, option),
+                    Style::default().fg(theme.bg).bg(theme.success),
+                )])
+            } else {
+                Line::from(vec![Span::styled(
+                    format!("    {}  {}", idx + 1, option),
+                    Style::default().fg(theme.fg),
+                )])
+            };
+            let screen_y = current_y as i32 - scroll_offset as i32;
+            if screen_y >= 0 && (screen_y as u16) < inner.height {
+                app.clickable_regions.push(ClickableRegion {
+                    rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
+                    action: ClickAction::SelectUserQuestionOption(idx),
+                });
+            }
+            lines.push(line);
+            current_y += 1;
+        }
+
+        // Freeform option — rendered as a numbered selectable entry (always last)
+        if question.allow_freeform {
+            let freeform_idx = question.options.len();
+            let is_freeform_sel = question.selected_option == Some(freeform_idx);
+            let label = if question.options.is_empty() {
+                "Tu respuesta"
+            } else {
+                "Otra respuesta"
+            };
+
+            let option_line = if is_freeform_sel {
+                Line::from(vec![Span::styled(
+                    format!("  ● {}  {}", freeform_idx + 1, label),
+                    Style::default().fg(theme.bg).bg(theme.success),
+                )])
+            } else {
+                Line::from(vec![Span::styled(
+                    format!("    {}  {}", freeform_idx + 1, label),
+                    Style::default().fg(theme.fg),
+                )])
+            };
+            let screen_y = current_y as i32 - scroll_offset as i32;
+            if screen_y >= 0 && (screen_y as u16) < inner.height {
+                app.clickable_regions.push(ClickableRegion {
+                    rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
+                    action: ClickAction::SelectUserQuestionOption(freeform_idx),
+                });
+            }
+            lines.push(option_line);
+            current_y += 1;
+
+            // Show text input below when freeform option is selected
+            if is_freeform_sel {
+                let cursor_ch = if app.frame_count % 20 < 10 { "█" } else { " " };
+                let fi = &question.freeform_input;
+                let fc = question.freeform_cursor;
+                let before = &fi[..fc];
+                let after = &fi[fc..];
+                let input_display = format!("{}{}{}", before, cursor_ch, after);
+                lines.push(Line::from(vec![
+                    Span::styled("     ↳ ", Style::default().fg(theme.warning)),
+                    Span::styled(input_display, Style::default().fg(theme.fg)),
+                ]));
                 current_y += 1;
             }
         }
 
-        if question.allow_freeform {
-            let cursor_char = if app.frame_count % 20 < 10 {
-                "█"
-            } else {
-                " "
-            };
-            let session_input = app.active_session().map_or(String::new(), |s| s.input.clone());
-            let session_cursor = app.active_session().map_or(0, |s| s.input_cursor);
-            let before = &session_input[..session_cursor];
-            let after = &session_input[session_cursor..];
-            let input_display = format!("{}{}{}", before, cursor_char, after);
-            lines.push(Line::from(vec![
-                Span::styled("  ↳ Respuesta ", Style::default().fg(theme.warning)),
-                Span::styled(input_display, Style::default().fg(theme.fg)),
-            ]));
-            current_y += 1;
-        }
-
-        let hint = if question.allow_freeform && !question.options.is_empty() {
-            "   Escribe o elige una opción · Enter enviar · Esc cancelar"
-        } else if question.allow_freeform {
-            "   Escribe tu respuesta · Enter enviar · Esc cancelar"
-        } else {
+        let has_options = !question.options.is_empty() || question.allow_freeform;
+        let hint = if has_options {
             "   ↑↓ o 1..9 para elegir · Enter enviar · Esc cancelar"
+        } else {
+            "   Escribe tu respuesta · Enter enviar · Esc cancelar"
         };
         lines.push(Line::from(vec![Span::styled(
             hint,

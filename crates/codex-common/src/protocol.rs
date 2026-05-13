@@ -60,6 +60,8 @@ pub enum ClientMessage {
         content: String,
         session_id: Option<String>,
         #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
         attachments: Vec<String>,
         #[serde(default)]
         attachment_ids: Vec<String>,
@@ -138,6 +140,8 @@ pub enum ClientMessage {
         id: String,
         output: String,
         is_error: bool,
+        #[serde(default)]
+        approval_origin: Option<String>,
         /// Session that owns this tool call — must match the session_id from ToolRequest.
         session_id: String,
     },
