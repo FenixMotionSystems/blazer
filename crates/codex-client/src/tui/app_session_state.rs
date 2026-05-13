@@ -1,0 +1,406 @@
+use super::*;
+
+impl App {
+    pub(super) fn push_system_message(&mut self, content: impl Into<String>) {
+        if let Some(s) = self.active_session_mut() {
+            s.messages.push(ChatMessage {
+                id: uuid::Uuid::new_v4().to_string(),
+                role: MessageRole::System,
+                content: content.into(),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+
+                timestamp: chrono::Local::now().into(),
+            });
+        }
+    }
+
+    pub(super) fn push_user_message(&mut self, content: impl Into<String>) {
+        if let Some(s) = self.active_session_mut() {
+            s.messages.push(ChatMessage {
+                id: uuid::Uuid::new_v4().to_string(),
+                role: MessageRole::User,
+                content: content.into(),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                timestamp: chrono::Local::now().into(),
+            });
+        }
+    }
+
+    pub(super) fn inject_away_summary_if_needed(&mut self) {
+        let s = match self.active_session_mut() {
+            Some(s) => s,
+            None => return,
+        };
+
+        let Some(session_entry) = s.session.as_ref() else {
+            return;
+        };
+
+        s.messages.retain(|message| {
+            !matches!(message.role, MessageRole::System)
+                || !message.content.starts_with(AWAY_SUMMARY_PREFIX)
+        });
+
+        let updated_at = chrono::DateTime::parse_from_rfc3339(&session_entry.last_updated)
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .unwrap_or_else(|_| chrono::Utc::now());
+        let created_at = chrono::DateTime::parse_from_rfc3339(&session_entry.created_at)
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .unwrap_or_else(|_| updated_at);
+        let temp_session = Session {
+            id: session_entry.id.clone(),
+            name: session_entry
+                .title
+                .clone()
+                .unwrap_or_else(|| "Blazer Session".into()),
+            preview: session_entry.preview.clone(),
+            mode: s.mode.clone(),
+            workspace: session_entry
+                .project_dir
+                .clone()
+                .unwrap_or_else(|| ".".into()),
+            created_at,
+            updated_at,
+            message_count: s
+                .messages
+                .iter()
+                .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
+                .count(),
+            ephemeral: false,
+        };
+
+        let Some(summary) = build_away_summary(&temp_session, &s.messages, chrono::Utc::now())
+        else {
+            return;
+        };
+
+        s.messages.push(ChatMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            role: MessageRole::System,
+            content: summary,
+            thinking: None,
+            tools: vec![],
+            attachments: vec![],
+            timestamp: chrono::Local::now().into(),
+        });
+    }
+
+    pub(super) fn ensure_session(&mut self) -> &SessionIndexEntry {
+        if self
+            .active_session()
+            .and_then(|s| s.session.as_ref())
+            .is_none()
+        {
+            if let Some(s) = self.active_session_mut() {
+                let now = chrono::Utc::now().to_rfc3339();
+                s.session = Some(SessionIndexEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    title: Some("Blazer Session".into()),
+                    preview: None,
+                    project_dir: Some(".".into()),
+                    created_at: now.clone(),
+                    last_updated: now,
+                });
+            }
+        }
+        self.active_session()
+            .and_then(|s| s.session.as_ref())
+            .expect("session must exist")
+    }
+
+    pub(super) fn reset_runtime_state(&mut self) {
+        if let Some(s) = self.active_session_mut() {
+            s.messages.clear();
+            s.scroll_offset = 0;
+            s.streaming_response = None;
+            s.agent_host_tx = None;
+            s.pending_approvals.clear();
+            s.pending_user_question = None;
+            s.denied_tool_ids.clear();
+            s.active_tool_catalog.clear();
+            s.tool_start_times.clear();
+            s.collapsed_thinking.clear();
+            s.collapsed_tools.clear();
+            s.session_approved.clear();
+        }
+        self.server_ws_tx = None;
+        self.command_queue.clear();
+        self.last_response_tokens_used = 0;
+        self.modal = None;
+        self.modal_scroll = 0;
+        self.command_menu_selected = None;
+        self.mention_popup_selected = None;
+        self.pending_approval_click = None;
+        self.deny_input = None;
+        self.deny_input_cursor = 0;
+        self.chat_area = None;
+        self.selectable_chat_area = None;
+        self.scroll_area = None;
+        self.clear_selection();
+        self.pending_selection_copy = false;
+        self.mouse_dragged = false;
+        self.status = AppStatus::Ready;
+    }
+
+    pub(super) fn has_persisted_context_entries(entries: &[SessionEntry]) -> bool {
+        entries.iter().any(|entry| {
+            matches!(
+                entry,
+                SessionEntry::User { .. }
+                    | SessionEntry::Assistant { .. }
+                    | SessionEntry::Compaction { .. }
+                    | SessionEntry::ToolCall { .. }
+                    | SessionEntry::Attachment { .. }
+                    | SessionEntry::Artifact { .. }
+            )
+        })
+    }
+
+    /// Convert JSONL SessionEntries to the ChatMessage vec used by the TUI.
+    /// Only produces User, Assistant, ToolCall and Compaction entries as chat
+    /// messages; structural entries (SessionStart, SessionMeta, CompactionLink,
+    /// Attachment, Artifact) are skipped or aggregated.
+    pub(super) fn session_entries_to_chat_messages(entries: &[SessionEntry]) -> Vec<ChatMessage> {
+        use codex_common::ChatAttachment;
+
+        let mut messages: Vec<ChatMessage> = Vec::new();
+        let mut pending_attachments: Vec<ChatAttachment> = Vec::new();
+
+        for entry in entries {
+            match entry {
+                SessionEntry::User { content, ts } => {
+                    let timestamp = chrono::DateTime::parse_from_rfc3339(ts)
+                        .map(|dt| dt.with_timezone(&chrono::Utc))
+                        .unwrap_or_else(|_| chrono::Utc::now());
+                    messages.push(ChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::User,
+                        content: content.clone(),
+                        thinking: None,
+                        tools: vec![],
+                        attachments: std::mem::take(&mut pending_attachments),
+                        timestamp,
+                    });
+                }
+                SessionEntry::Assistant {
+                    content,
+                    thinking,
+                    ts,
+                    ..
+                } => {
+                    let timestamp = chrono::DateTime::parse_from_rfc3339(ts)
+                        .map(|dt| dt.with_timezone(&chrono::Utc))
+                        .unwrap_or_else(|_| chrono::Utc::now());
+                    messages.push(ChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::Assistant,
+                        content: content.clone(),
+                        thinking: thinking.clone(),
+                        tools: vec![],
+                        attachments: vec![],
+                        timestamp,
+                    });
+                }
+                SessionEntry::ToolCall {
+                    name,
+                    args,
+                    result,
+                    ts,
+                } => {
+                    let timestamp = chrono::DateTime::parse_from_rfc3339(ts)
+                        .map(|dt| dt.with_timezone(&chrono::Utc))
+                        .unwrap_or_else(|_| chrono::Utc::now());
+                    // Attach to the last assistant message if there is one
+                    if let Some(last_assistant) = messages
+                        .iter_mut()
+                        .rev()
+                        .find(|m| matches!(m.role, MessageRole::Assistant))
+                    {
+                        last_assistant.tools.push(ToolExecution {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            tool_name: name.clone(),
+                            args: args.clone(),
+                            status: ToolStatus::Success { duration_ms: 0 },
+                            result: Some(ToolExecutionResult {
+                                success: true,
+                                output: result.clone(),
+                                error: None,
+                                metadata: ToolMetadata {
+                                    duration_ms: 0,
+                                    bytes_read: None,
+                                    bytes_written: None,
+                                    files_affected: vec![],
+                                },
+                            }),
+                        });
+                    } else {
+                        // Orphaned tool call — create a synthetic assistant message
+                        messages.push(ChatMessage {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            role: MessageRole::Assistant,
+                            content: String::new(),
+                            thinking: None,
+                            tools: vec![ToolExecution {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                tool_name: name.clone(),
+                                args: args.clone(),
+                                status: ToolStatus::Success { duration_ms: 0 },
+                                result: Some(ToolExecutionResult {
+                                    success: true,
+                                    output: result.clone(),
+                                    error: None,
+                                    metadata: ToolMetadata {
+                                        duration_ms: 0,
+                                        bytes_read: None,
+                                        bytes_written: None,
+                                        files_affected: vec![],
+                                    },
+                                }),
+                            }],
+                            attachments: vec![],
+                            timestamp,
+                        });
+                    }
+                }
+                SessionEntry::Compaction { summary, ts, .. } => {
+                    let timestamp = chrono::DateTime::parse_from_rfc3339(&ts)
+                        .map(|dt| dt.with_timezone(&chrono::Utc))
+                        .unwrap_or_else(|_| chrono::Utc::now());
+                    messages.push(ChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::System,
+                        content: format!("[Compactado]\n{}", summary),
+                        thinking: None,
+                        tools: vec![],
+                        attachments: vec![],
+                        timestamp,
+                    });
+                }
+                SessionEntry::Attachment {
+                    file_id,
+                    original_name,
+                    stored_path,
+                    mime_type,
+                    kind,
+                    size_bytes,
+                    ..
+                } => {
+                    pending_attachments.push(ChatAttachment {
+                        id: file_id.clone(),
+                        name: original_name.clone(),
+                        mime_type: Some(mime_type.clone()),
+                        kind: Some(kind.clone()),
+                        relative_path: Some(stored_path.clone()),
+                        size_bytes: Some(*size_bytes),
+                    });
+                }
+                // SessionStart, SessionMeta, CompactionLink, Artifact → skip
+                _ => {}
+            }
+        }
+
+        messages
+    }
+
+    pub(super) fn start_new_session(&mut self, reason: Option<&str>) {
+        let name = format!("Blazer Session {}", chrono::Local::now().format("%H:%M"));
+        let now = chrono::Utc::now().to_rfc3339();
+        if let Some(s) = self.active_session_mut() {
+            s.session = Some(SessionIndexEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                title: Some(name.clone()),
+                preview: None,
+                project_dir: Some(".".into()),
+                created_at: now.clone(),
+                last_updated: now,
+            });
+        }
+        self.reset_runtime_state();
+        self.add_welcome_message();
+        if let Some(reason) = reason {
+            self.push_system_message(reason);
+        }
+        self.save_history();
+    }
+
+    pub(super) fn refresh_command_menu(&mut self) {
+        let input_empty = self
+            .active_session()
+            .map_or(true, |s| slash_menu_query(&s.input).is_none());
+        if input_empty {
+            self.command_menu_selected = None;
+            return;
+        }
+
+        let filtered = self.filtered_commands();
+        let selected = self.command_menu_selected.unwrap_or(0);
+        self.command_menu_selected = Some(if filtered.is_empty() {
+            0
+        } else {
+            selected.min(filtered.len() - 1)
+        });
+    }
+
+    pub(super) fn execute_or_queue_command(&mut self, cmd: String) {
+        let command = cmd.split_whitespace().next().unwrap_or_default();
+        let immediate_while_busy = matches!(
+            command,
+            "/clear"
+                | "/c"
+                | "/mode"
+                | "/m"
+                | "/thinking"
+                | "/t"
+                | "/effort"
+                | "/e"
+                | "/attach"
+                | "/att"
+                | "/sessions"
+                | "/ls"
+                | "/help"
+                | "/h"
+                | "/?"
+        );
+        if matches!(
+            self.status,
+            AppStatus::Generating | AppStatus::WaitingApproval | AppStatus::WaitingUserInput
+        ) && !immediate_while_busy
+            || matches!(command, "/compact" | "/cmp" | "/mcp")
+        {
+            let priority = if matches!(command, "/compact" | "/cmp") {
+                CommandPriority::High
+            } else {
+                CommandPriority::Normal
+            };
+            self.command_queue
+                .push(QueuedCommand::SlashCommand(cmd), priority);
+        } else {
+            self.handle_command(&cmd);
+        }
+    }
+
+    pub(super) async fn process_next_queued_command(&mut self) {
+        if !matches!(self.status, AppStatus::Ready) || self.modal.is_some() {
+            return;
+        }
+
+        let Some(next) = self.command_queue.pop() else {
+            return;
+        };
+
+        match next {
+            QueuedCommand::SlashCommand(cmd) => self.handle_command_async(&cmd).await,
+            QueuedCommand::UserMessage(message) => {
+                if let Some(s) = self.active_session_mut() {
+                    s.input = message;
+                    s.input_cursor = s.input.len();
+                }
+                self.handle_submit().await;
+            }
+        }
+    }
+}

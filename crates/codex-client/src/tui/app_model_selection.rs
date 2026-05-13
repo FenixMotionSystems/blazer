@@ -1,0 +1,290 @@
+use super::*;
+
+impl App {
+    pub(super) fn refilter_model_picker(modal: &mut ModelPickerModal) {
+        let filter = modal.filter.trim();
+        modal.regex_error = None;
+
+        if filter.is_empty() {
+            modal.filtered_indices = (0..modal.all_models.len()).collect();
+        } else {
+            let regexes = filter
+                .split_whitespace()
+                .map(|fragment| RegexBuilder::new(fragment).case_insensitive(true).build())
+                .collect::<std::result::Result<Vec<_>, _>>();
+
+            match regexes {
+                Ok(regexes) => {
+                    modal.filtered_indices = modal
+                        .all_models
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, model)| regexes.iter().all(|regex| regex.is_match(model)))
+                        .map(|(idx, _)| idx)
+                        .collect();
+                }
+                Err(error) => {
+                    modal.filtered_indices.clear();
+                    modal.regex_error = Some(error.to_string());
+                }
+            }
+        }
+
+        if modal.filtered_indices.is_empty() {
+            modal.selected = 0;
+            modal.scroll = 0;
+        } else {
+            modal.selected = modal.selected.min(modal.filtered_indices.len() - 1);
+            modal.scroll = modal.scroll.min(modal.selected);
+        }
+    }
+
+    pub(super) fn update_model_picker_filter(&mut self, push: Option<char>, backspace: bool) -> bool {
+        let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+
+        if let Some(ch) = push {
+            modal.filter.push(ch);
+        } else if backspace {
+            modal.filter.pop();
+        }
+
+        Self::refilter_model_picker(modal);
+        true
+    }
+
+    pub(super) fn current_model_picker_model(&self) -> Option<String> {
+        let Some(AppModal::ModelPicker(modal)) = self.modal.as_ref() else {
+            return None;
+        };
+        let model_idx = *modal.filtered_indices.get(modal.selected)?;
+        modal.all_models.get(model_idx).cloned()
+    }
+
+    pub(super) fn normalize_reasoning_effort_arg(value: &str) -> std::result::Result<Option<String>, String> {
+        let normalized = value.trim().to_lowercase();
+        if normalized.is_empty()
+            || matches!(normalized.as_str(), "auto" | "default" | "clear" | "off")
+        {
+            return Ok(None);
+        }
+
+        if matches!(
+            normalized.as_str(),
+            "minimal" | "low" | "medium" | "high" | "max" | "none" | "xhigh"
+        ) {
+            return Ok(Some(normalized));
+        }
+
+        Err(format!(
+            "Effort '{}' desconocido. Valores posibles: auto | none | minimal | low | medium | high | max | xhigh",
+            value
+        ))
+    }
+
+    pub(super) fn current_reasoning_effort_status(&mut self) -> String {
+        match Self::resolved_connection_mode().as_str() {
+            "server" => match self.refresh_server_backend_state() {
+                Ok(state) => {
+                    let current = state
+                        .providers
+                        .iter()
+                        .find(|provider| provider.id == state.active_provider_id)
+                        .and_then(|provider| provider.reasoning_effort.clone())
+                        .unwrap_or_else(|| "auto".into());
+                    format!(
+                        "Reasoning effort actual: {}  ·  provider: {}",
+                        current,
+                        Self::server_provider_display_name(&state)
+                    )
+                }
+                Err(error) => format!("No se pudo leer el effort del server: {}", error),
+            },
+            _ => match Self::current_client_connection() {
+                Ok(connection) => {
+                    let current = connection.reasoning_effort.unwrap_or_else(|| "auto".into());
+                    format!("Reasoning effort actual: {}", current)
+                }
+                Err(error) => format!("No se pudo leer el effort: {}", error),
+            },
+        }
+    }
+
+    pub(super) fn set_reasoning_effort_for_current_connection(&mut self, value: Option<&str>) -> String {
+        let Some(value) = value else {
+            return self.current_reasoning_effort_status();
+        };
+
+        let effort = match Self::normalize_reasoning_effort_arg(value) {
+            Ok(effort) => effort,
+            Err(error) => return error,
+        };
+
+        let label = effort.as_deref().unwrap_or("auto");
+
+        // Warn if the chosen effort isn't valid for the current provider/model
+        let provider_warning = if let Some(effort_str) = effort.as_deref() {
+            let (provider_id, model) = self.server_backend_state.as_ref()
+                .map(|s| {
+                    let pid = s.active_provider_id.clone();
+                    let mid = s.active_model.clone().unwrap_or_default();
+                    (pid, mid)
+                })
+                .unwrap_or_default();
+            let (valid, provider_name) = valid_efforts_for_provider(&provider_id, &model);
+            if !valid.contains(&effort_str) {
+                Some(format!(
+                    "  ⚠ '{}' podría no ser válido para {} — valores recomendados: {}",
+                    effort_str, provider_name, valid.join(" | ")
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        match Self::resolved_connection_mode().as_str() {
+            "server" => {
+                let server_url = Self::resolved_server_url();
+                let active_provider_id = self
+                    .server_backend_state
+                    .as_ref()
+                    .map(|state| state.active_provider_id.clone())
+                    .or_else(|| {
+                        self.refresh_server_backend_state()
+                            .ok()
+                            .map(|state| state.active_provider_id)
+                    });
+
+                match active_provider_id {
+                    Some(provider_id) => match Self::update_server_backend_reasoning_effort(
+                        &server_url,
+                        &provider_id,
+                        effort.as_deref(),
+                    ) {
+                        Ok(updated) => {
+                            self.update_server_backend_cache(updated.clone());
+                            let base = format!(
+                                "Reasoning effort activo: {}  ·  provider: {}",
+                                label,
+                                Self::server_provider_display_name(&updated)
+                            );
+                            if let Some(warn) = provider_warning {
+                                format!("{}{}", base, warn)
+                            } else {
+                                base
+                            }
+                        }
+                        Err(error) => {
+                            format!(
+                                "No se pudo cambiar el reasoning effort en el server: {}",
+                                error
+                            )
+                        }
+                    },
+                    None => "No se pudo resolver el provider activo del server.".into(),
+                }
+            }
+            _ => match self.update_client_connection(|connection| {
+                connection.mode = Some("direct".into());
+                connection.reasoning_effort = effort.clone();
+            }) {
+                Ok(path) => {
+                    let base = format!("Reasoning effort activo: {}  —  guardado en {}", label, path);
+                    if let Some(warn) = provider_warning {
+                        format!("{}{}", base, warn)
+                    } else {
+                        base
+                    }
+                }
+                Err(error) => format!("No se pudo guardar el reasoning effort: {}", error),
+            },
+        }
+    }
+
+    pub(super) fn set_model_for_current_connection(&mut self, model: &str) -> String {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return "Usa /model <model-id>".into();
+        }
+
+        match Self::resolved_connection_mode().as_str() {
+            "server" => {
+                let server_url = Self::resolved_server_url();
+                let active_provider_id = self
+                    .server_backend_state
+                    .as_ref()
+                    .map(|state| state.active_provider_id.clone())
+                    .or_else(|| {
+                        self.refresh_server_backend_state()
+                            .ok()
+                            .map(|state| state.active_provider_id)
+                    });
+
+                match active_provider_id {
+                    Some(provider_id) => {
+                        match Self::select_server_backend(&server_url, &provider_id, Some(trimmed))
+                        {
+                            Ok(updated) => {
+                                self.update_server_backend_cache(updated.clone());
+                                let _ = self.remember_server_backend_selection(
+                                    &updated.active_provider_id,
+                                    updated.active_model.as_deref().or(Some(trimmed)),
+                                );
+                                let active_model = updated
+                                    .active_model
+                                    .clone()
+                                    .unwrap_or_else(|| trimmed.to_string());
+                                format!(
+                                    "Modelo activo en server: {}  ·  provider: {}",
+                                    active_model,
+                                    Self::server_provider_display_name(&updated)
+                                )
+                            }
+                            Err(error) => {
+                                format!("No se pudo cambiar el modelo en el server: {}", error)
+                            }
+                        }
+                    }
+                    None => "No se pudo resolver el provider activo del server.".into(),
+                }
+            }
+            _ => match self.update_client_connection(|connection| {
+                connection.mode = Some("direct".into());
+                connection.model = Some(trimmed.to_string());
+                connection.model_name = None;
+            }) {
+                Ok(path) => format!("Modelo activo: {}  —  guardado en {}", trimmed, path),
+                Err(error) => format!("No se pudo guardar el modelo: {}", error),
+            },
+        }
+    }
+
+    pub(super) fn apply_mode_selection(&mut self, idx: usize) {
+        let modes = [
+            ("ask", "✋ Ask before"),
+            ("edit", "✍ Edit auto"),
+            ("auto", "⚡ Auto"),
+            ("plan", "📋 Plan"),
+            ("chat", "💬 Chat"),
+        ];
+        if let Some(&(new_mode, _)) = modes.get(idx) {
+            if let Some(s) = self.active_session_mut() {
+                s.mode = new_mode.to_string();
+            }
+            self.push_system_message(&format!("Modo cambiado a: {}", self.display_mode_name()));
+        }
+        self.mode_menu_selected = None;
+    }
+
+    pub(super) fn open_mode_picker(&mut self) {
+        let modes = ["ask", "edit", "auto", "plan", "chat"];
+        let selected = modes
+            .iter()
+            .position(|mode| *mode == self.display_mode_name())
+            .unwrap_or(4);
+        self.mode_menu_selected = Some(selected);
+    }
+}

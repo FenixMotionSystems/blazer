@@ -1,0 +1,265 @@
+use super::*;
+
+impl App {
+    pub(super) fn local_sessions_dir() -> PathBuf {
+        codex_core::blazer_sessions_dir_for_project(
+            &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        )
+    }
+
+    pub(super) async fn confirm_session_picker(&mut self) -> bool {
+        let Some(entry) = self.current_session_picker_entry() else {
+            return false;
+        };
+
+        self.close_modal();
+        match self.load_session_from_picker_entry(&entry) {
+            Ok(message) => self.push_system_message(message),
+            Err(error) => self.push_system_message(format!(
+                "No se pudo abrir la sesión '{}': {}",
+                entry.id, error
+            )),
+        }
+        true
+    }
+
+    pub(super) fn prefill_input(&mut self, value: String) {
+        if let Some(s) = self.active_session_mut() {
+            s.input = value;
+            s.input_cursor = s.input.len();
+        }
+        self.clear_input_selection();
+        self.command_menu_selected = None;
+        self.mention_popup_selected = None;
+    }
+
+    pub(super) fn suggested_command_for_registry_entry(entry: &ServerMcpRegistryEntryView) -> Option<String> {
+        let install = entry.install_command.as_deref()?.trim();
+        if install.is_empty() {
+            return None;
+        }
+
+        let mut command = format!("/mcp add stdio {} {}", entry.name, install);
+        if entry.name == "filesystem" {
+            if let Ok(cwd) = std::env::current_dir() {
+                command.push(' ');
+                command.push_str(&cwd.display().to_string());
+            }
+        }
+        Some(command)
+    }
+
+    pub(super) fn session_entries_for_current_context(&self) -> Vec<SessionEntry> {
+        if let Some(s) = self.active_session() {
+            if let Some(session) = &s.session {
+                if let Ok(store) = SessionStore::new_for_project(
+                    &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+                    &session.id,
+                ) {
+                    if let Ok(entries) = store.load() {
+                        if Self::has_persisted_context_entries(&entries) {
+                            return entries;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.active_session().map_or(Vec::new(), |s| {
+            s.messages
+                .iter()
+                .filter_map(|message| match message.role {
+                    MessageRole::User => Some(SessionEntry::User {
+                        content: message.content.clone(),
+                        ts: now_ts(),
+                    }),
+                    MessageRole::Assistant => Some(SessionEntry::Assistant {
+                        content: message.content.clone(),
+                        thinking: None,
+                        ts: now_ts(),
+                        input_tokens: None,
+                        output_tokens: None,
+                        model: None,
+                        provider: None,
+                    }),
+                    MessageRole::System => None,
+                })
+                .collect()
+        })
+    }
+
+    pub(super) fn should_auto_compact(
+        &self,
+        next_user_input: &str,
+    ) -> Option<(codex_core::CompactionLevel, usize, usize)> {
+        let current_tokens = self.estimated_context_tokens(Some(next_user_input));
+        let max_context_tokens = self.resolved_max_context_tokens();
+        let enough_history = self.active_session().map_or(0, |s| {
+            s.messages
+                .iter()
+                .filter(|message| {
+                    matches!(message.role, MessageRole::User | MessageRole::Assistant)
+                })
+                .count()
+        }) >= 4;
+
+        if !enough_history {
+            return None;
+        }
+
+        let level = codex_core::check_compaction_level(
+            current_tokens,
+            max_context_tokens,
+            &codex_core::CompactionThresholds::default(),
+        )?;
+
+        Some((level, current_tokens, max_context_tokens))
+    }
+
+    pub(super) fn compaction_prompt_payload(
+        entries: &[SessionEntry],
+        original_jsonl: &str,
+        max_context_tokens: usize,
+    ) -> (String, usize, usize, u32) {
+        let mut rendered = String::new();
+        let mut compacted_messages = 0usize;
+        let mut part = 1u32;
+
+        for entry in entries {
+            match entry {
+                SessionEntry::SessionStart {
+                    session_id,
+                    project_dir,
+                    ts,
+                } => {
+                    rendered.push_str(&format!(
+                        "SESSION_START id={} project_dir={:?} ts={}\n\n",
+                        session_id, project_dir, ts
+                    ));
+                }
+                SessionEntry::User { content, ts } => {
+                    compacted_messages += 1;
+                    rendered.push_str(&format!("USER [{}]\n{}\n\n", ts, content));
+                }
+                SessionEntry::Assistant { content, ts, .. } => {
+                    compacted_messages += 1;
+                    rendered.push_str(&format!("ASSISTANT [{}]\n{}\n\n", ts, content));
+                }
+                SessionEntry::ToolCall {
+                    name,
+                    args,
+                    result,
+                    ts,
+                } => {
+                    rendered.push_str(&format!(
+                        "TOOL_CALL [{}] {} args={}\n{}\n\n",
+                        ts,
+                        name,
+                        args,
+                        result.chars().take(1_200).collect::<String>()
+                    ));
+                }
+                SessionEntry::Attachment {
+                    original_name,
+                    stored_path,
+                    kind,
+                    preview,
+                    ts,
+                    ..
+                } => {
+                    rendered.push_str(&format!(
+                        "ATTACHMENT [{}] {} kind={} path={}\n{}\n\n",
+                        ts,
+                        original_name,
+                        kind,
+                        stored_path,
+                        preview.as_deref().unwrap_or("")
+                    ));
+                }
+                SessionEntry::Artifact {
+                    original_name,
+                    stored_path,
+                    kind,
+                    preview,
+                    label,
+                    publication_mode,
+                    ts,
+                    ..
+                } => {
+                    rendered.push_str(&format!(
+                        "ARTIFACT [{}] {} kind={} path={} label={:?} publication_mode={:?}\n{}\n\n",
+                        ts,
+                        original_name,
+                        kind,
+                        stored_path,
+                        label,
+                        publication_mode,
+                        preview.as_deref().unwrap_or("")
+                    ));
+                }
+                SessionEntry::Compaction {
+                    summary,
+                    part: existing_part,
+                    ts,
+                } => {
+                    part = part.max(existing_part.saturating_add(1));
+                    rendered.push_str(&format!(
+                        "PREVIOUS_COMPACTION [{} part={}]\n{}\n\n",
+                        ts, existing_part, summary
+                    ));
+                }
+                SessionEntry::SessionMeta {
+                    title,
+                    preview,
+                    mode,
+                    ts,
+                } => {
+                    rendered.push_str(&format!(
+                        "SESSION_META [{}] title={:?} preview={:?} mode={:?}\n\n",
+                        ts, title, preview, mode
+                    ));
+                }
+                SessionEntry::CompactionLink { .. } => {}
+            }
+        }
+
+        let original_tokens = estimate_conversation_tokens(
+            &entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    SessionEntry::User { content, .. } => {
+                        Some(("user".to_string(), content.clone()))
+                    }
+                    SessionEntry::Assistant { content, .. } => {
+                        Some(("assistant".to_string(), content.clone()))
+                    }
+                    SessionEntry::Compaction { summary, .. } => Some((
+                        "user".to_string(),
+                        format!("[Session summary]\n{}", summary),
+                    )),
+                    SessionEntry::ToolCall { .. }
+                    | SessionEntry::Attachment { .. }
+                    | SessionEntry::Artifact { .. }
+                    | SessionEntry::SessionStart { .. }
+                    | SessionEntry::SessionMeta { .. }
+                    | SessionEntry::CompactionLink { .. } => None,
+                })
+                .collect::<Vec<_>>(),
+        );
+
+        let user_prompt = format!(
+            "Max context tokens available for the next session: {}.\n\
+             Preserve enough detail for coding work to resume immediately.\n\
+             Replace {{jsonl_path}} with this path: {}\n\n\
+             Conversation transcript:\n{}",
+            max_context_tokens, original_jsonl, rendered
+        );
+
+        (
+            user_prompt,
+            compacted_messages.max(1),
+            original_tokens,
+            part,
+        )
+    }
+}
