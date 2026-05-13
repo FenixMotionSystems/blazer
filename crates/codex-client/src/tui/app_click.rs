@@ -1,0 +1,331 @@
+use super::*;
+
+impl App {
+    pub(super) fn handle_click(&mut self, x: u16, y: u16) {
+        // If modal is open: close only when clicking outside the modal area
+        if self.modal.is_some() {
+            let inside = self.modal_rendered_area.map_or(false, |area| {
+                x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height
+            });
+            if !inside {
+                self.close_modal();
+                return;
+            }
+
+            for region in &self.clickable_regions.clone() {
+                if x >= region.rect.x
+                    && x < region.rect.x + region.rect.width
+                    && y >= region.rect.y
+                    && y < region.rect.y + region.rect.height
+                {
+                    match region.action.clone() {
+                        ClickAction::SelectProviderEntry(idx) => {
+                            if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() {
+                                modal.selected =
+                                    idx.min(modal.filtered_indices.len().saturating_sub(1));
+                                self.pending_modal_click =
+                                    Some(ClickAction::SelectProviderEntry(idx));
+                            }
+                        }
+                        ClickAction::SelectModelEntry(idx) => {
+                            if let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() {
+                                modal.selected =
+                                    idx.min(modal.filtered_indices.len().saturating_sub(1));
+                                self.pending_modal_click = Some(ClickAction::SelectModelEntry(idx));
+                            }
+                        }
+                        ClickAction::SelectSessionEntry(idx) => {
+                            if let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() {
+                                modal.selected =
+                                    idx.min(modal.filtered_indices.len().saturating_sub(1));
+                                self.pending_modal_click =
+                                    Some(ClickAction::SelectSessionEntry(idx));
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+            }
+            if let Some(action) = self.modal_click_action(x, y) {
+                match action.clone() {
+                    ClickAction::SelectProviderEntry(idx) => {
+                        if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() {
+                            modal.selected =
+                                idx.min(modal.filtered_indices.len().saturating_sub(1));
+                        }
+                    }
+                    ClickAction::SelectModelEntry(idx) => {
+                        if let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() {
+                            modal.selected =
+                                idx.min(modal.filtered_indices.len().saturating_sub(1));
+                        }
+                    }
+                    ClickAction::SelectSessionEntry(idx) => {
+                        if let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() {
+                            modal.selected =
+                                idx.min(modal.filtered_indices.len().saturating_sub(1));
+                        }
+                    }
+                    _ => {}
+                }
+                self.pending_modal_click = Some(action);
+            }
+            return;
+        }
+
+        // If mention popup is open, only handle mention item clicks
+        if self.mention_popup_selected.is_some() {
+            for region in &self.clickable_regions.clone() {
+                if let ClickAction::SelectMention(visual_idx) = &region.action {
+                    if x >= region.rect.x
+                        && x < region.rect.x + region.rect.width
+                        && y >= region.rect.y
+                        && y < region.rect.y + region.rect.height
+                    {
+                        self.mention_popup_selected = Some(*visual_idx);
+                        self.accept_mention();
+                        return;
+                    }
+                }
+            }
+            self.mention_popup_selected = None;
+            return;
+        }
+
+        // If command menu is open, only handle menu item clicks
+        if self.command_menu_selected.is_some() {
+            for region in &self.clickable_regions.clone() {
+                if let ClickAction::SelectCommand(cmd_idx) = &region.action {
+                    if x >= region.rect.x
+                        && x < region.rect.x + region.rect.width
+                        && y >= region.rect.y
+                        && y < region.rect.y + region.rect.height
+                    {
+                        let cmd_name = COMMANDS[*cmd_idx].0;
+                        self.execute_or_queue_command(format!("/{}", cmd_name));
+                        if let Some(s) = self.active_session_mut() {
+                            s.input.clear();
+                            s.input_cursor = 0;
+                        }
+                        self.command_menu_selected = None;
+                        return;
+                    }
+                }
+            }
+            // Click outside menu - close menu
+            self.command_menu_selected = None;
+            return;
+        }
+
+        if self.mode_menu_selected.is_some() {
+            for region in &self.clickable_regions.clone() {
+                if let ClickAction::SelectMode(idx) = &region.action {
+                    if x >= region.rect.x
+                        && x < region.rect.x + region.rect.width
+                        && y >= region.rect.y
+                        && y < region.rect.y + region.rect.height
+                    {
+                        self.apply_mode_selection(*idx);
+                        return;
+                    }
+                }
+            }
+            self.mode_menu_selected = None;
+            return;
+        }
+
+        // Check scrollbar clicks first
+        if let Some(scroll_area) = self.scroll_area {
+            let area = scroll_area.area;
+            // Scrollbar is on the right edge
+            let scrollbar_x = area.x + area.width - 1;
+
+            if x == scrollbar_x && y >= area.y && y < area.y + area.height {
+                let relative_y = y - area.y;
+
+                // Top button (▲)
+                if relative_y == 0 {
+                    if let Some(s) = self.active_session_mut() {
+                        s.scroll_offset = s.scroll_offset.saturating_sub(3);
+                    }
+                    return;
+                }
+                // Bottom button (▼)
+                if relative_y == area.height - 1 {
+                    if let Some(s) = self.active_session_mut() {
+                        s.scroll_offset = (s.scroll_offset + 3).min(scroll_area.max_scroll);
+                    }
+                    return;
+                }
+                // Click on track - jump to position
+                let track_height = area.height.saturating_sub(2) as usize; // minus buttons
+                if track_height > 0 {
+                    let click_pos = (relative_y - 1) as usize; // -1 for top button
+                    let new_scroll = (click_pos * scroll_area.max_scroll) / track_height;
+                    if let Some(s) = self.active_session_mut() {
+                        s.scroll_offset = new_scroll.min(scroll_area.max_scroll);
+                    }
+                }
+                return;
+            }
+        }
+
+        // Image chip regions are rendered outside the chat area — check them globally first
+        for region in &self.clickable_regions.clone() {
+            if x >= region.rect.x
+                && x < region.rect.x + region.rect.width
+                && y >= region.rect.y
+                && y < region.rect.y + region.rect.height
+            {
+                match &region.action {
+                    ClickAction::RemoveImage(idx) => {
+                        if let Some(s) = self.active_session_mut() {
+                            if *idx < s.pending_images.len() {
+                                s.pending_images.remove(*idx);
+                            }
+                        }
+                        return;
+                    }
+                    ClickAction::PreviewImage(idx) => {
+                        let path = self
+                            .active_session()
+                            .and_then(|s| s.pending_images.get(*idx))
+                            .map(|img| img.path.clone());
+                        if let Some(path) = path {
+                            self.modal = Some(AppModal::ImagePreview(path));
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Check clickable regions (only if click is within chat area)
+        let in_chat_area = self.chat_area.map_or(false, |area| {
+            x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height
+        });
+
+        if !in_chat_area {
+            return;
+        }
+
+        for region in &self.clickable_regions.clone() {
+            if x >= region.rect.x
+                && x < region.rect.x + region.rect.width
+                && y >= region.rect.y
+                && y < region.rect.y + region.rect.height
+            {
+                match &region.action {
+                    ClickAction::ToggleThinking(id) => {
+                        if let Some(s) = self.active_session_mut() {
+                            if s.collapsed_thinking.contains(id) {
+                                s.collapsed_thinking.remove(id);
+                            } else {
+                                s.collapsed_thinking.insert(id.clone());
+                            }
+                        }
+                    }
+                    ClickAction::ToggleTool(id) => {
+                        if let Some(s) = self.active_session_mut() {
+                            if s.collapsed_tools.contains(id) {
+                                s.collapsed_tools.remove(id);
+                            } else {
+                                s.collapsed_tools.insert(id.clone());
+                            }
+                        }
+                    }
+                    ClickAction::OpenToolModal(tool) => {
+                        self.open_tool_modal(tool);
+                    }
+                    ClickAction::SelectApproval(opt) => {
+                        self.pending_approval_click = Some(*opt);
+                    }
+                    ClickAction::SelectUserQuestionOption(idx) => {
+                        if let Some(s) = self.active_session_mut() {
+                            if let Some(question) = s.pending_user_question.as_mut() {
+                                question.selected_option = Some(*idx);
+                            }
+                        }
+                    }
+                    ClickAction::RemoveImage(idx) => {
+                        if let Some(s) = self.active_session_mut() {
+                            if *idx < s.pending_images.len() {
+                                s.pending_images.remove(*idx);
+                            }
+                        }
+                    }
+                    ClickAction::SelectCommand(_)
+                    | ClickAction::SelectMention(_)
+                    | ClickAction::SelectMode(_)
+                    | ClickAction::PreviewImage(_)
+                    | ClickAction::SelectProviderEntry(_)
+                    | ClickAction::SelectModelEntry(_)
+                    | ClickAction::SelectSessionEntry(_) => {
+                        // Handled in the global first-pass or their respective popup blocks
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    pub(super) fn modal_click_action(&self, x: u16, y: u16) -> Option<ClickAction> {
+        let area = self.modal_rendered_area?;
+        if x < area.x || x >= area.x + area.width || y < area.y || y >= area.y + area.height {
+            return None;
+        }
+
+        let inner = area.inner(&ratatui::layout::Margin {
+            vertical: 1,
+            horizontal: 1,
+        });
+        let list_y = inner.y.saturating_add(4);
+        if y < list_y {
+            return None;
+        }
+
+        match self.modal.as_ref()? {
+            AppModal::ModelPicker(modal) => {
+                let visual_idx = y.saturating_sub(list_y) as usize;
+                (visual_idx < modal.filtered_indices.len())
+                    .then_some(ClickAction::SelectModelEntry(visual_idx))
+            }
+            AppModal::SessionPicker(modal) => {
+                let visual_idx = (y.saturating_sub(list_y) / 2) as usize;
+                (visual_idx < modal.filtered_indices.len())
+                    .then_some(ClickAction::SelectSessionEntry(visual_idx))
+            }
+            AppModal::ProviderPicker(modal) => {
+                if modal.api_key_step.is_some() {
+                    return None;
+                }
+                let first_addable_pos = modal
+                    .filtered_indices
+                    .iter()
+                    .enumerate()
+                    .find(|(_, &idx)| {
+                        modal.entries[idx].source == ProviderPickerSource::ServerAddable
+                    })
+                    .map(|(pos, _)| pos);
+
+                let mut row = list_y;
+                for (visual_idx, _) in modal.filtered_indices.iter().enumerate() {
+                    if Some(visual_idx) == first_addable_pos {
+                        if y == row {
+                            return None;
+                        }
+                        row = row.saturating_add(1);
+                    }
+                    if y >= row && y < row.saturating_add(2) {
+                        return Some(ClickAction::SelectProviderEntry(visual_idx));
+                    }
+                    row = row.saturating_add(2);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}

@@ -1,0 +1,334 @@
+use super::*;
+
+impl App {
+    /// Open modal for a tool execution
+    pub(super) fn open_tool_modal(&mut self, tool: &ToolExecution) {
+        let file_path = tool
+            .args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let (status, duration) = match &tool.status {
+            ToolStatus::Success { duration_ms } => ("Success".into(), format!("{}ms", duration_ms)),
+            ToolStatus::Error { message } => ("Error".into(), message.clone()),
+            ToolStatus::Running {
+                percent,
+                elapsed_ms,
+            } => ("Running".into(), format!("{}% ({}ms)", percent, elapsed_ms)),
+            ToolStatus::AwaitingApproval => ("Awaiting Approval".into(), "-".into()),
+            ToolStatus::Pending => ("Pending".into(), "-".into()),
+            ToolStatus::Rejected => ("Rejected".into(), "-".into()),
+        };
+
+        let mut left_lines = vec![];
+        let mut right_lines = vec![];
+        let mut diff_lines = vec![];
+        let mut output_lines = vec![];
+        let mut is_diff = false;
+        let mut is_creation = false;
+
+        if let Some(result) = &tool.result {
+            match tool.tool_name.as_str() {
+                "edit_file" => {
+                    is_diff = true;
+                    // Mock side-by-side diff
+                    let (left, right) = generate_mock_side_by_side(&file_path);
+                    left_lines = left;
+                    right_lines = right;
+                }
+                "write_file" => {
+                    is_diff = true;
+                    is_creation = true;
+                    // Show the written content (args.content), not just the success message
+                    let written = tool
+                        .args
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(result.output.as_str());
+                    right_lines = written
+                        .lines()
+                        .enumerate()
+                        .map(|(i, line)| DiffLine {
+                            line_number: Some(i + 1),
+                            content: line.to_string(),
+                            diff_type: DiffType::Added,
+                        })
+                        .collect();
+                }
+                "read_file" => {
+                    diff_lines = result
+                        .output
+                        .lines()
+                        .enumerate()
+                        .map(|(i, line)| DiffLine {
+                            line_number: Some(i + 1),
+                            content: line.to_string(),
+                            diff_type: DiffType::Context,
+                        })
+                        .collect();
+                }
+                _ => {
+                    output_lines = result.output.lines().map(|s| s.to_string()).collect();
+                }
+            }
+        }
+
+        let tool_icon = ToolType::from_name(&tool.tool_name)
+            .map(|tt| tt.icon().to_string())
+            .unwrap_or_else(|| "⚙".to_string());
+        self.modal = Some(AppModal::Tool(ToolModal {
+            tool_name: tool.tool_name.clone(),
+            tool_icon,
+            file_path,
+            status,
+            duration,
+            diff_lines,
+            left_lines,
+            right_lines,
+            output_lines,
+            is_diff,
+            is_creation,
+        }));
+        self.modal_scroll = 0;
+    }
+
+    pub(super) fn close_modal(&mut self) {
+        self.modal = None;
+        self.modal_scroll = 0;
+        self.modal_rendered_area = None;
+    }
+
+    pub(super) fn approve_pending_tool(&mut self) {
+        let session_id = self.active_session_id.clone();
+        let s = match session_id.as_ref().and_then(|id| self.sessions.get_mut(id)) {
+            Some(s) => s,
+            None => return,
+        };
+        if s.pending_approvals.is_empty() {
+            return;
+        }
+        let approval = s.pending_approvals.remove(0);
+        tracing::debug!(
+            tool = %approval.tool_name,
+            id = %approval.id,
+            has_agent_tx = s.agent_host_tx.is_some(),
+            has_ws_tx = self.server_ws_tx.is_some(),
+            "approve_pending_tool called"
+        );
+
+        // Direct mode: send ApproveTool to the local agent — it executes server-side.
+        if let Some(tx) = &s.agent_host_tx {
+            let _ = tx.send(HostMessage::ApproveTool {
+                tool_id: approval.id.clone(),
+            });
+        }
+
+        // Server mode: execute the tool locally in a spawned task so the event
+        // loop (and WS keepalives) are never blocked while the tool runs.
+        if let Some(ws_tx) = self.server_ws_tx.clone() {
+            if let Some(tool_type) = ToolType::from_name(&approval.tool_name) {
+                let executor = Arc::clone(&self.tool_executor);
+                let id = approval.id.clone();
+                let args = approval.args.clone();
+                let tool_name_log = approval.tool_name.clone();
+                let server_session_id = s
+                    .session
+                    .as_ref()
+                    .map(|session| session.id.clone())
+                    .or_else(|| session_id.clone())
+                    .unwrap_or_default();
+                tokio::spawn(async move {
+                    tracing::debug!(tool = %tool_name_log, id = %id, "local tool execution starting");
+                    let (output, is_error) = match executor.execute(tool_type, args).await {
+                        Ok(r) => (r.output, false),
+                        Err(e) => {
+                            tracing::warn!(tool = %tool_name_log, id = %id, error = %e, "local tool execution error");
+                            (format!("Error: {}", e), true)
+                        }
+                    };
+                    tracing::debug!(tool = %tool_name_log, id = %id, is_error, output_len = output.len(), "local tool execution done, sending ToolResult");
+                    if let Ok(json) = serde_json::to_string(&ClientMessage::ToolResult {
+                        id,
+                        output,
+                        is_error,
+                        approval_origin: Some("approved_by_user".to_string()),
+                        session_id: server_session_id,
+                    }) {
+                        let _ = ws_tx.send(WsMessage::Text(json.into()));
+                    }
+                });
+            } else {
+                // Unknown tool type — fall back to plain approval so agent executes it.
+                if let Ok(json) = serde_json::to_string(&ClientMessage::ApproveToolExecution {
+                    id: approval.id.clone(),
+                }) {
+                    let _ = ws_tx.send(WsMessage::Text(json.into()));
+                }
+            }
+        }
+
+        if s.pending_approvals.is_empty() {
+            self.status = AppStatus::Generating;
+        }
+        self.save_history();
+    }
+
+    pub(super) async fn deny_pending_tool(&mut self) {
+        let s = match self
+            .active_session_id
+            .as_ref()
+            .and_then(|id| self.sessions.get_mut(id))
+        {
+            Some(s) => s,
+            None => return,
+        };
+        if s.pending_approvals.is_empty() {
+            return;
+        }
+        let approval = s.pending_approvals.remove(0);
+        if let Some(tx) = &s.agent_host_tx {
+            let _ = tx.send(HostMessage::RejectTool {
+                tool_id: approval.id.clone(),
+            });
+        }
+        if let Some(ws_tx) = &self.server_ws_tx {
+            if let Ok(json) = serde_json::to_string(&ClientMessage::RejectToolExecution {
+                id: approval.id.clone(),
+            }) {
+                let _ = ws_tx.send(WsMessage::Text(json.into()));
+            }
+        }
+        s.denied_tool_ids.insert(approval.id.clone());
+        if let Some(ref mut stream) = s.streaming_response {
+            if let Some(tool) = stream.tool_results.iter_mut().find(|t| t.id == approval.id) {
+                tool.status = ToolStatus::Rejected;
+            }
+        }
+        if s.pending_approvals.is_empty() {
+            self.status = AppStatus::Generating;
+        }
+        self.save_history();
+    }
+
+    /// Auto-approve a tool that doesn't require user confirmation.
+    ///
+    /// Direct mode: send ApproveTool so the local agent proceeds.
+    /// Server mode: execute the tool locally and send the result back, so the
+    /// server agent skips its own execution and continues immediately.
+    pub(super) fn auto_execute_or_approve_tool(
+        &self,
+        tool_id: String,
+        tool_name: String,
+        args: serde_json::Value,
+    ) {
+        let s = match self
+            .active_session_id
+            .as_ref()
+            .and_then(|id| self.sessions.get(id))
+        {
+            Some(s) => s,
+            None => return,
+        };
+        // Direct mode: if the agent marked the request as not requiring approval,
+        // it is already executing. Do not enqueue a stale approval message.
+        if s.agent_host_tx.is_some() && self.server_ws_tx.is_none() {
+            return;
+        }
+
+        // Server mode — execute locally and return the result.
+        if let Some(ws_tx) = self.server_ws_tx.clone() {
+            if let Some(tool_type) = ToolType::from_name(&tool_name) {
+                let executor = Arc::clone(&self.tool_executor);
+                let id = tool_id.clone();
+                let mode = Self::normalize_mode_value(&s.mode);
+                let server_session_id = s
+                    .session
+                    .as_ref()
+                    .map(|session| session.id.clone())
+                    .or_else(|| self.active_session_id.clone())
+                    .unwrap_or_default();
+                tokio::spawn(async move {
+                    let (output, is_error) = match executor.execute(tool_type, args).await {
+                        Ok(r) => (r.output, false),
+                        Err(e) => (format!("Error: {}", e), true),
+                    };
+                    if let Ok(json) = serde_json::to_string(&ClientMessage::ToolResult {
+                        id,
+                        output,
+                        is_error,
+                        approval_origin: Some(format!("autoapproved_by_mode:{}", mode)),
+                        session_id: server_session_id,
+                    }) {
+                        let _ = ws_tx.send(WsMessage::Text(json.into()));
+                    }
+                });
+            } else {
+                // Unknown tool type — fall back to plain approval.
+                if let Ok(json) =
+                    serde_json::to_string(&ClientMessage::ApproveToolExecution { id: tool_id })
+                {
+                    let _ = ws_tx.send(WsMessage::Text(json.into()));
+                }
+            }
+        }
+    }
+
+    pub(super) fn submit_pending_user_answer(&mut self) {
+        let Some(question) = self
+            .active_session()
+            .and_then(|s| s.pending_user_question.as_ref())
+        else {
+            return;
+        };
+
+        let question_text = question.question.trim().to_string();
+        let is_freeform_selected = question.allow_freeform
+            && question.selected_option == Some(question.options.len());
+        let answer = if is_freeform_selected {
+            question.freeform_input.trim().to_string()
+        } else if let Some(index) = question.selected_option {
+            question.options.get(index).cloned().unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        if answer.trim().is_empty() {
+            self.push_system_message("Necesito una respuesta antes de continuar.");
+            return;
+        }
+
+        let server_session_id = self
+            .active_session()
+            .and_then(|s| s.session.as_ref().map(|session| session.id.clone()))
+            .or_else(|| self.active_session_id.clone())
+            .unwrap_or_default();
+
+        if let Some(s) = self.active_session_mut() {
+            if let Some(tx) = &s.agent_host_tx {
+                let _ = tx.send(HostMessage::UserInputResponse(answer.clone()));
+            }
+        }
+        if let Some(ws_tx) = &self.server_ws_tx {
+            if let Ok(json) = serde_json::to_string(&ClientMessage::AnswerUserQuestion {
+                session_id: server_session_id,
+                id: String::new(),
+                answer: answer.clone(),
+            }) {
+                let _ = ws_tx.send(WsMessage::Text(json.into()));
+            }
+        }
+
+        self.push_system_message(format!("Pregunta del agente: {}", question_text));
+        self.push_user_message(answer);
+        if let Some(s) = self.active_session_mut() {
+            s.pending_user_question = None;
+            s.input.clear();
+            s.input_cursor = 0;
+        }
+        self.clear_input_selection();
+        self.status = AppStatus::Generating;
+        self.save_history();
+    }
+}
