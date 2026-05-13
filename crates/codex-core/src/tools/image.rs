@@ -47,24 +47,30 @@ struct ResolvedImage {
     mime_type: String,
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
+fn normalize_path(path: &Path) -> anyhow::Result<PathBuf> {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                normalized.pop();
+                if !normalized.pop() {
+                    return Err(anyhow::anyhow!(
+                        "Path traversal detected: {} would escape the root",
+                        path.display()
+                    ));
+                }
             }
             other => normalized.push(other.as_os_str()),
         }
     }
-    normalized
+    Ok(normalized)
 }
 
 fn path_is_within(path: &Path, root: &Path) -> bool {
-    let normalized_path = normalize_path(path);
-    let normalized_root = normalize_path(root);
-    normalized_path.starts_with(&normalized_root)
+    match (normalize_path(path), normalize_path(root)) {
+        (Ok(normalized_path), Ok(normalized_root)) => normalized_path.starts_with(&normalized_root),
+        _ => false,
+    }
 }
 
 fn parse_workspace_manifest(manifest: Option<&str>) -> Result<WorkspaceManifest> {

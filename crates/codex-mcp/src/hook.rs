@@ -66,6 +66,7 @@ impl AgentHook for McpDetectionHook {
     fn post_model_turn(&self, _session_id: &str) -> anyhow::Result<HookPostModelTurnResult> {
         Ok(HookPostModelTurnResult {
             system_reminder: None,
+            force_new_turn: false,
         })
     }
 }

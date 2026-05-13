@@ -185,7 +185,10 @@ pub async fn execute_git(args: &serde_json::Value, timeout_seconds: u64) -> anyh
 /// Full stdout+stderr of `command` goes to a log file; the model never sees raw output.
 /// If `read_after` is set, that command is run against the log and its output is returned.
 /// If `read_after` is absent, the last 20 lines of the log + the log path are returned.
-pub async fn execute_bash_with_log(args: &BashArgs, timeout_seconds: u64) -> anyhow::Result<String> {
+pub async fn execute_bash_with_log(
+    args: &BashArgs,
+    timeout_seconds: u64,
+) -> anyhow::Result<String> {
     execute_bash_with_log_and_notify(args, timeout_seconds, None).await
 }
 
@@ -233,7 +236,9 @@ pub async fn execute_bash_with_log_and_notify(
             match tokio::time::timeout(
                 tokio::time::Duration::from_secs(timeout_seconds),
                 child.wait(),
-            ).await {
+            )
+            .await
+            {
                 Ok(_) => {}
                 Err(_) => {
                     // Timeout: kill the child to avoid orphaning it.
@@ -268,7 +273,9 @@ pub async fn execute_bash_with_log_and_notify(
         };
         Ok(format!("{}\n[Full log: {}]", result, log_path.display()))
     } else {
-        let content = tokio::fs::read_to_string(&log_path).await.unwrap_or_default();
+        let content = tokio::fs::read_to_string(&log_path)
+            .await
+            .unwrap_or_default();
         let lines: Vec<&str> = content.lines().collect();
         let tail_start = lines.len().saturating_sub(20);
         let tail = lines[tail_start..].join("\n");
@@ -289,35 +296,27 @@ fn shell_escape(s: &str) -> String {
 /// Returns the `Child` handle so the caller can wait on it (and kill it if needed).
 fn spawn_shell_child(cmd: &str) -> anyhow::Result<tokio::process::Child> {
     let child = match ShellKind::detect() {
-        ShellKind::Bash => {
-            tokio::process::Command::new("bash")
-                .arg("-c")
-                .arg(cmd)
-                .spawn()?
-        }
-        ShellKind::Pwsh => {
-            tokio::process::Command::new("pwsh")
-                .args(["-NoProfile", "-NonInteractive", "-Command", cmd])
-                .spawn()?
-        }
-        ShellKind::PowerShell => {
-            tokio::process::Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", cmd])
-                .spawn()?
-        }
-        ShellKind::Cmd => {
-            tokio::process::Command::new("cmd")
-                .args(["/C", cmd])
-                .spawn()?
-        }
+        ShellKind::Bash => tokio::process::Command::new("bash")
+            .arg("-c")
+            .arg(cmd)
+            .spawn()?,
+        ShellKind::Pwsh => tokio::process::Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-Command", cmd])
+            .spawn()?,
+        ShellKind::PowerShell => tokio::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", cmd])
+            .spawn()?,
+        ShellKind::Cmd => tokio::process::Command::new("cmd")
+            .args(["/C", cmd])
+            .spawn()?,
     };
     Ok(child)
 }
 
-
 /// Generates a unique `.log` path under `~/.blazer/tmp/` for command output.
 pub(crate) fn blazer_tmp_log_path() -> anyhow::Result<PathBuf> {
-    let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?;
+    let home =
+        dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?;
     let id = uuid::Uuid::new_v4();
     Ok(home.join(".blazer").join("tmp").join(format!("{id}.log")))
 }
@@ -489,10 +488,11 @@ pub(crate) fn blazer_tmp_path() -> anyhow::Result<PathBuf> {
 pub fn cleanup_old_tmp_files() {
     crate::tools::task_registry::global_registry().evict_completed(3600);
 
-    let Ok(home) = dirs::home_dir().ok_or(()) else { return };
+    let Ok(home) = dirs::home_dir().ok_or(()) else {
+        return;
+    };
     let tmp = home.join(".blazer").join("tmp");
-    let cutoff = std::time::SystemTime::now()
-        - std::time::Duration::from_secs(7 * 24 * 3600);
+    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 24 * 3600);
     if let Ok(entries) = std::fs::read_dir(&tmp) {
         for entry in entries.flatten() {
             if let Ok(meta) = entry.metadata() {
@@ -523,10 +523,18 @@ impl PersistentShell {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null()); // discard stderr — avoids pipe buffer deadlock
         let mut child = cmd.spawn()?;
-        let stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("no stdin"))?;
-        let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no stdout"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("no stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("no stdout"))?;
         // Detach: don't wait for child, it runs as long as the shell is alive
-        tokio::spawn(async move { let _ = child.wait().await; });
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
         Ok(Self {
             stdin: Arc::new(Mutex::new(stdin)),
             stdout: Arc::new(Mutex::new(BufReader::new(stdout))),
@@ -549,19 +557,20 @@ impl PersistentShell {
         let mut output = String::new();
         let mut line = String::new();
 
-        let read_result = timeout(
-            Duration::from_secs(30),
-            async {
-                loop {
-                    line.clear();
-                    let n = stdout.read_line(&mut line).await?;
-                    if n == 0 { break; } // EOF
-                    if line.trim() == sentinel { break; }
-                    output.push_str(&line);
+        let read_result = timeout(Duration::from_secs(30), async {
+            loop {
+                line.clear();
+                let n = stdout.read_line(&mut line).await?;
+                if n == 0 {
+                    break;
+                } // EOF
+                if line.trim() == sentinel {
+                    break;
                 }
-                anyhow::Ok(())
-            },
-        )
+                output.push_str(&line);
+            }
+            anyhow::Ok(())
+        })
         .await;
 
         match read_result {
@@ -601,7 +610,10 @@ mod tests {
         };
         let result = execute_bash_with_log(&args, 30).await.unwrap();
         // When read_after is None, we get last 20 lines + log path
-        assert!(result.contains("test_output_42") || result.contains("log"), "result: {result}");
+        assert!(
+            result.contains("test_output_42") || result.contains("log"),
+            "result: {result}"
+        );
     }
 
     #[tokio::test]
@@ -614,7 +626,10 @@ mod tests {
         };
         let result = execute_bash_with_log(&args, 30).await.unwrap();
         assert!(result.contains("ERROR"), "result: {result}");
-        assert!(!result.contains("line1"), "result should be filtered: {result}");
+        assert!(
+            !result.contains("line1"),
+            "result should be filtered: {result}"
+        );
     }
 
     #[test]
@@ -648,7 +663,10 @@ mod tests {
             description: None,
         };
         let result = execute_bash_with_log(&args, 30).await.unwrap();
-        assert!(result.contains("task_id"), "should return task_id: {result}");
+        assert!(
+            result.contains("task_id"),
+            "should return task_id: {result}"
+        );
     }
 
     #[test]

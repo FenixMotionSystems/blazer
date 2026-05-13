@@ -192,6 +192,7 @@ impl AgentHook for WorkspaceChangeHook {
     fn post_model_turn(&self, _session_id: &str) -> Result<HookPostModelTurnResult> {
         Ok(HookPostModelTurnResult {
             system_reminder: self.detect_changes(None)?,
+            force_new_turn: false,
         })
     }
 }

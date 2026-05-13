@@ -495,8 +495,7 @@ pub fn micro_compact_entries(
     entries: &[crate::SessionEntry],
     thresholds: &crate::context_metrics::CompactionThresholds,
 ) -> Vec<crate::SessionEntry> {
-    let cutoff =
-        ((entries.len() as f32) * thresholds.micro_prune_oldest_fraction).floor() as usize;
+    let cutoff = ((entries.len() as f32) * thresholds.micro_prune_oldest_fraction).floor() as usize;
     entries
         .iter()
         .enumerate()

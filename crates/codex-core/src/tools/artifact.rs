@@ -40,23 +40,30 @@ struct ArtifactListResponse {
     artifacts: Vec<ArtifactRecord>,
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
+fn normalize_path(path: &Path) -> anyhow::Result<PathBuf> {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                normalized.pop();
+                if !normalized.pop() {
+                    return Err(anyhow::anyhow!(
+                        "Path traversal detected: {} would escape the root",
+                        path.display()
+                    ));
+                }
             }
             other => normalized.push(other.as_os_str()),
         }
     }
-    normalized
+    Ok(normalized)
 }
 
 fn path_is_within(path: &Path, root: &Path) -> bool {
-    let canon_path = std::fs::canonicalize(path).unwrap_or_else(|_| normalize_path(path));
-    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| normalize_path(root));
+    let canon_path =
+        std::fs::canonicalize(path).unwrap_or_else(|_| normalize_path(path).unwrap_or_default());
+    let canon_root =
+        std::fs::canonicalize(root).unwrap_or_else(|_| normalize_path(root).unwrap_or_default());
     canon_path.starts_with(&canon_root)
 }
 
@@ -116,7 +123,7 @@ pub async fn list(args: &Value, manifest: Option<&str>) -> Result<String> {
             } else {
                 manifest.artifacts_dir.join(prefix)
             };
-            let normalized = normalize_path(&candidate);
+            let normalized = normalize_path(&candidate)?;
             if !path_is_within(&normalized, &manifest.artifacts_dir) {
                 return Err(anyhow::anyhow!(
                     "artifact_list path_prefix must stay within the artifacts directory"
@@ -179,7 +186,7 @@ pub async fn read(args: &Value, manifest: Option<&str>) -> Result<String> {
     } else {
         manifest.artifacts_dir.join(candidate)
     };
-    let resolved = normalize_path(&resolved);
+    let resolved = normalize_path(&resolved)?;
 
     if !path_is_within(&resolved, &manifest.artifacts_dir) {
         return Err(anyhow::anyhow!(

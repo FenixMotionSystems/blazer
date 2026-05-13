@@ -9,28 +9,39 @@ use serde_json::Value;
 
 fn memory_dirs_from_manifest(
     manifest: Option<&str>,
-) -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
+) -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
     let Some(manifest) = manifest else {
-        return (None, None, None);
+        return (None, None, None, None);
     };
     let Ok(v) = serde_json::from_str::<Value>(manifest) else {
-        return (None, None, None);
+        return (None, None, None, None);
     };
+    // Support two manifest shapes:
+    //   TUI direct:  /memory/{key}  (flat, from build_local_memory_manifest)
+    //   Server full: /memory/dirs/{key}  (from build_host_capabilities_manifest)
     let get_path = |key: &str| {
         v.pointer(&format!("/memory/{}", key))
+            .or_else(|| v.pointer(&format!("/memory/dirs/{}", key)))
             .or_else(|| v.get(key))
             .and_then(|p| p.as_str())
             .map(PathBuf::from)
     };
+    // project_root: TUI puts it at /memory/project_root; server at /memory/workspace.projectRoot
+    let project_root = get_path("project_root").or_else(|| {
+        v.pointer("/workspace/projectRoot")
+            .and_then(|p| p.as_str())
+            .map(PathBuf::from)
+    });
     (
         get_path("workspace"),
         get_path("platform"),
         get_path("global"),
+        project_root,
     )
 }
 
 fn resolve_scope_dir(scope: &str, manifest: Option<&str>) -> Result<PathBuf> {
-    let (ws, plat, global) = memory_dirs_from_manifest(manifest);
+    let (ws, plat, global, _) = memory_dirs_from_manifest(manifest);
     match scope {
         "workspace" => ws.ok_or_else(|| anyhow::anyhow!("workspace memory dir not available")),
         "platform" => plat.ok_or_else(|| anyhow::anyhow!("platform memory dir not available")),
@@ -144,10 +155,31 @@ fn parse_sections(content: &str) -> Vec<SectionEntry> {
     sections
 }
 
+/// Scan AGENTS.md / CLAUDE.md in `project_root` and return lightweight index entries.
+fn index_project_config_files(project_root: &Path) -> Vec<FileEntry> {
+    ["AGENTS.md", "CLAUDE.md", ".blazer/AGENTS.md", ".blazer/CLAUDE.md"]
+        .iter()
+        .filter_map(|name| {
+            let path = project_root.join(name);
+            if !path.is_file() {
+                return None;
+            }
+            let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let content = std::fs::read_to_string(&path).unwrap_or_default();
+            let sections = parse_sections(&content);
+            Some(FileEntry {
+                path: path.display().to_string(),
+                size_bytes,
+                sections,
+            })
+        })
+        .collect()
+}
+
 pub async fn memory_index(args: &Value, manifest: Option<&str>) -> Result<String> {
     let scope = args.get("scope").and_then(|s| s.as_str()).unwrap_or("all");
 
-    let (ws_dir, plat_dir, global_dir) = memory_dirs_from_manifest(manifest);
+    let (ws_dir, plat_dir, global_dir, project_root) = memory_dirs_from_manifest(manifest);
 
     let mut result = serde_json::Map::new();
 
@@ -171,6 +203,18 @@ pub async fn memory_index(args: &Value, manifest: Option<&str>) -> Result<String
             if let Some(idx) = build_scope(global_dir) {
                 result.insert("global".into(), serde_json::to_value(idx)?);
             }
+            if let Some(root) = project_root {
+                let config_files = index_project_config_files(&root);
+                if !config_files.is_empty() {
+                    result.insert(
+                        "project_config".into(),
+                        serde_json::to_value(ScopeIndex {
+                            dir: root.display().to_string(),
+                            files: config_files,
+                        })?,
+                    );
+                }
+            }
         }
         "workspace" => {
             if let Some(idx) = build_scope(ws_dir) {
@@ -187,8 +231,20 @@ pub async fn memory_index(args: &Value, manifest: Option<&str>) -> Result<String
                 result.insert("global".into(), serde_json::to_value(idx)?);
             }
         }
+        "project_config" => {
+            if let Some(root) = project_root {
+                let config_files = index_project_config_files(&root);
+                result.insert(
+                    "project_config".into(),
+                    serde_json::to_value(ScopeIndex {
+                        dir: root.display().to_string(),
+                        files: config_files,
+                    })?,
+                );
+            }
+        }
         other => bail!(
-            "unknown scope '{}', use: workspace | platform | global | all",
+            "unknown scope '{}', use: workspace | platform | global | project_config | all",
             other
         ),
     }
@@ -377,7 +433,10 @@ mod tests {
     #[test]
     fn h1_extracted_from_first_heading() {
         let content = "# My Great Feature\n\nSome content here.\n\n## Subsection\n\nMore.";
-        assert_eq!(extract_h1_title(content), Some("My Great Feature".to_string()));
+        assert_eq!(
+            extract_h1_title(content),
+            Some("My Great Feature".to_string())
+        );
     }
 
     #[test]
@@ -404,7 +463,11 @@ mod tests {
     fn upsert_adds_entry_to_existing_memory_md() {
         let dir = TempDir::new().unwrap();
         let memory_md = dir.path().join("MEMORY.md");
-        fs::write(&memory_md, "# MEMORY.md\n\n- [old.md](old.md) — Old thing\n").unwrap();
+        fs::write(
+            &memory_md,
+            "# MEMORY.md\n\n- [old.md](old.md) — Old thing\n",
+        )
+        .unwrap();
         upsert_memory_index_entry(dir.path(), "new.md", "New thing").unwrap();
         let content = fs::read_to_string(&memory_md).unwrap();
         assert!(content.contains("- [old.md](old.md) — Old thing"));
@@ -415,7 +478,11 @@ mod tests {
     fn upsert_updates_existing_entry_not_duplicates() {
         let dir = TempDir::new().unwrap();
         let memory_md = dir.path().join("MEMORY.md");
-        fs::write(&memory_md, "# MEMORY.md\n\n- [feature.md](feature.md) — Old title\n").unwrap();
+        fs::write(
+            &memory_md,
+            "# MEMORY.md\n\n- [feature.md](feature.md) — Old title\n",
+        )
+        .unwrap();
         upsert_memory_index_entry(dir.path(), "feature.md", "New title").unwrap();
         let content = fs::read_to_string(&memory_md).unwrap();
         assert_eq!(
@@ -424,5 +491,32 @@ mod tests {
         );
         assert!(content.contains("New title"));
         assert!(!content.contains("Old title"));
+    }
+
+    #[tokio::test]
+    async fn memory_index_includes_project_config_files() {
+        let dir = TempDir::new().unwrap();
+        let project_root = dir.path().join("project");
+        let ws_memory = dir.path().join("ws-memory");
+        fs::create_dir_all(&project_root).unwrap();
+        fs::create_dir_all(&ws_memory).unwrap();
+        fs::write(project_root.join("AGENTS.md"), "# My Project Rules\n\nDo stuff.").unwrap();
+
+        let manifest = serde_json::json!({
+            "memory": {
+                "workspace": ws_memory.display().to_string(),
+                "project_root": project_root.display().to_string(),
+            }
+        })
+        .to_string();
+
+        let args = serde_json::json!({ "scope": "all" });
+        let result = memory_index(&args, Some(&manifest)).await.unwrap();
+        let v: serde_json::Value = serde_json::from_str(&result).unwrap();
+
+        assert!(v.get("project_config").is_some(), "project_config section missing");
+        let files = v["project_config"]["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0]["path"].as_str().unwrap().ends_with("AGENTS.md"));
     }
 }

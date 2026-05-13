@@ -145,7 +145,10 @@ impl SessionStore {
         std::fs::create_dir_all(&sess_dir)?;
         let assets = session_assets_dir(&self.base_dir, &self.session_id);
         if let Err(e) = std::fs::create_dir_all(&assets) {
-            eprintln!("[blazer] Warning: failed to create assets dir {:?}: {}", assets, e);
+            eprintln!(
+                "[blazer] Warning: failed to create assets dir {:?}: {}",
+                assets, e
+            );
         }
         for kind in &[
             AssetKind::User,
@@ -156,20 +159,32 @@ impl SessionStore {
         ] {
             let subdir = assets.join(kind.dir_name());
             if let Err(e) = std::fs::create_dir_all(&subdir) {
-                eprintln!("[blazer] Warning: failed to create asset subdir {:?}: {}", subdir, e);
+                eprintln!(
+                    "[blazer] Warning: failed to create asset subdir {:?}: {}",
+                    subdir, e
+                );
             }
         }
         let memory_dir = session_memory_dir(&self.base_dir, &self.session_id);
         if let Err(e) = std::fs::create_dir_all(&memory_dir) {
-            eprintln!("[blazer] Warning: failed to create memory dir {:?}: {}", memory_dir, e);
+            eprintln!(
+                "[blazer] Warning: failed to create memory dir {:?}: {}",
+                memory_dir, e
+            );
         }
         let state_dir = session_state_dir(&self.base_dir, &self.session_id);
         if let Err(e) = std::fs::create_dir_all(&state_dir) {
-            eprintln!("[blazer] Warning: failed to create state dir {:?}: {}", state_dir, e);
+            eprintln!(
+                "[blazer] Warning: failed to create state dir {:?}: {}",
+                state_dir, e
+            );
         }
         let plans_dir = session_plans_dir(&self.base_dir, &self.session_id);
         if let Err(e) = std::fs::create_dir_all(&plans_dir) {
-            eprintln!("[blazer] Warning: failed to create plans dir {:?}: {}", plans_dir, e);
+            eprintln!(
+                "[blazer] Warning: failed to create plans dir {:?}: {}",
+                plans_dir, e
+            );
         }
 
         let path_exists = self.path.exists();
@@ -178,7 +193,10 @@ impl SessionStore {
                 .map(|m| m.len() == 0)
                 .unwrap_or(true);
 
-        let file = OpenOptions::new().create(true).append(true).open(&self.path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
         let mut writer = BufWriter::new(file);
 
         if is_new {
@@ -817,10 +835,7 @@ const MAX_CHAIN_DEPTH: usize = 50;
 /// Returns parent entries first, then child entries, with `CompactionLink`
 /// entries removed (they are structural, not content).
 /// Stops after MAX_CHAIN_DEPTH to prevent infinite loops on corrupt data.
-pub fn load_session_chain(
-    base_dir: &Path,
-    session_id: &str,
-) -> anyhow::Result<Vec<SessionEntry>> {
+pub fn load_session_chain(base_dir: &Path, session_id: &str) -> anyhow::Result<Vec<SessionEntry>> {
     load_chain_recursive(base_dir, session_id, 0)
 }
 
@@ -839,7 +854,10 @@ fn load_chain_recursive(
     let entries = load_entries_from_path(&path)?;
 
     let parent_id = entries.iter().find_map(|e| {
-        if let SessionEntry::CompactionLink { parent_session_id, .. } = e {
+        if let SessionEntry::CompactionLink {
+            parent_session_id, ..
+        } = e
+        {
             Some(parent_session_id.clone())
         } else {
             None
@@ -866,21 +884,98 @@ pub struct SessionTokenTotals {
     pub total_output: u64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SessionLatestTokenUsage {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+}
+
 /// Sum all token counts from `SessionEntry::Assistant` entries.
 /// Only sums the CURRENT session's entries (after the last Compaction).
 pub fn session_token_totals(entries: &[SessionEntry]) -> SessionTokenTotals {
-    let start = entries.iter().rposition(|e| matches!(e, SessionEntry::Compaction { .. }))
+    let start = entries
+        .iter()
+        .rposition(|e| matches!(e, SessionEntry::Compaction { .. }))
         .map(|i| i + 1)
         .unwrap_or(0);
 
     let mut totals = SessionTokenTotals::default();
     for entry in &entries[start..] {
-        if let SessionEntry::Assistant { input_tokens, output_tokens, .. } = entry {
+        if let SessionEntry::Assistant {
+            input_tokens,
+            output_tokens,
+            ..
+        } = entry
+        {
             totals.total_input += input_tokens.unwrap_or(0);
             totals.total_output += output_tokens.unwrap_or(0);
         }
     }
     totals
+}
+
+/// Return token usage for the latest assistant turn in the current session
+/// segment (after the last compaction marker).
+pub fn latest_assistant_token_usage(entries: &[SessionEntry]) -> SessionLatestTokenUsage {
+    let start = entries
+        .iter()
+        .rposition(|e| matches!(e, SessionEntry::Compaction { .. }))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+
+    for entry in entries[start..].iter().rev() {
+        if let SessionEntry::Assistant {
+            input_tokens,
+            output_tokens,
+            ..
+        } = entry
+        {
+            return SessionLatestTokenUsage {
+                input: *input_tokens,
+                output: *output_tokens,
+            };
+        }
+    }
+
+    SessionLatestTokenUsage::default()
+}
+
+#[cfg(test)]
+mod token_usage_tests {
+    use super::*;
+
+    #[test]
+    fn latest_assistant_token_usage_reads_latest_segment() {
+        let entries = vec![
+            SessionEntry::Assistant {
+                content: "older".into(),
+                thinking: None,
+                ts: "2026-05-13T00:00:00Z".into(),
+                input_tokens: Some(123),
+                output_tokens: Some(45),
+                model: None,
+                provider: None,
+            },
+            SessionEntry::Compaction {
+                summary: "summary".into(),
+                part: 1,
+                ts: "2026-05-13T00:01:00Z".into(),
+            },
+            SessionEntry::Assistant {
+                content: "latest".into(),
+                thinking: None,
+                ts: "2026-05-13T00:02:00Z".into(),
+                input_tokens: Some(999),
+                output_tokens: Some(111),
+                model: None,
+                provider: None,
+            },
+        ];
+
+        let usage = latest_assistant_token_usage(&entries);
+        assert_eq!(usage.input, Some(999));
+        assert_eq!(usage.output, Some(111));
+    }
 }
 
 fn protocol_session_from_entries(

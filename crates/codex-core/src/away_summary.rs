@@ -31,19 +31,28 @@ pub fn build_away_summary(
     }
 
     let task = infer_high_level_task(session, &recent)?;
+    let user_checkpoint = infer_user_checkpoint(&recent);
+    let assistant_checkpoint = infer_assistant_checkpoint(&recent);
     let next_step = infer_next_step(&recent)?;
     let workspace_note = infer_recent_workspace_changes(messages);
 
-    let mut summary = format!(
-        "{AWAY_SUMMARY_PREFIX} {task} Llevabas fuera {idle}. {next_step}",
-        idle = humanize_duration(idle_for)
-    );
+    let mut parts = vec![format!(
+        "{AWAY_SUMMARY_PREFIX} Llevabas fuera {}.",
+        humanize_duration(idle_for)
+    )];
+    parts.push(task);
+    if let Some(user_checkpoint) = user_checkpoint {
+        parts.push(user_checkpoint);
+    }
+    if let Some(assistant_checkpoint) = assistant_checkpoint {
+        parts.push(assistant_checkpoint);
+    }
+    parts.push(next_step);
     if let Some(workspace_note) = workspace_note {
-        summary.push(' ');
-        summary.push_str(&workspace_note);
+        parts.push(workspace_note);
     }
 
-    Some(summary)
+    Some(parts.join(" "))
 }
 
 fn infer_high_level_task(session: &Session, recent: &[&ChatMessage]) -> Option<String> {
@@ -52,7 +61,7 @@ fn infer_high_level_task(session: &Session, recent: &[&ChatMessage]) -> Option<S
         .as_deref()
         .map(normalize_inline_text)
         .filter(|value| !value.is_empty())
-        .map(|value| format!("Estabas trabajando en: {}.", truncate_text(&value, 120)))
+        .map(|value| format!("Objetivo activo: {}.", truncate_text(&value, 160)))
         .or_else(|| {
             recent
                 .iter()
@@ -60,8 +69,48 @@ fn infer_high_level_task(session: &Session, recent: &[&ChatMessage]) -> Option<S
                 .find(|message| matches!(message.role, MessageRole::User))
                 .map(|message| normalize_inline_text(&message.content))
                 .filter(|value| !value.is_empty())
-                .map(|value| format!("Estabas con esta petición: {}.", truncate_text(&value, 120)))
+                .map(|value| format!("Objetivo activo: {}.", truncate_text(&value, 160)))
         })
+}
+
+fn infer_user_checkpoint(recent: &[&ChatMessage]) -> Option<String> {
+    recent
+        .iter()
+        .rev()
+        .find(|message| matches!(message.role, MessageRole::User))
+        .map(|message| normalize_inline_text(&message.content))
+        .filter(|value| !value.is_empty())
+        .map(|value| format!("Último pedido del usuario: {}.", truncate_text(&value, 140)))
+}
+
+fn infer_assistant_checkpoint(recent: &[&ChatMessage]) -> Option<String> {
+    let assistant = recent
+        .iter()
+        .find(|message| matches!(message.role, MessageRole::Assistant))?;
+
+    let tool_names = assistant
+        .tools
+        .iter()
+        .map(|tool| tool.tool_name.as_str())
+        .collect::<Vec<_>>();
+    let content = normalize_inline_text(&assistant.content);
+
+    match (!tool_names.is_empty(), content.is_empty()) {
+        (true, false) => Some(format!(
+            "Último movimiento del asistente: {} y dejó este punto útil: {}.",
+            summarize_tool_names(&tool_names),
+            truncate_text(&content, 140)
+        )),
+        (true, true) => Some(format!(
+            "Último movimiento del asistente: {}.",
+            summarize_tool_names(&tool_names)
+        )),
+        (false, false) => Some(format!(
+            "Último punto útil del asistente: {}.",
+            truncate_text(&content, 140)
+        )),
+        (false, true) => None,
+    }
 }
 
 fn infer_next_step(recent: &[&ChatMessage]) -> Option<String> {
@@ -71,10 +120,10 @@ fn infer_next_step(recent: &[&ChatMessage]) -> Option<String> {
         MessageRole::User => {
             let content = normalize_inline_text(&last.content);
             if content.is_empty() {
-                Some("Siguiente paso probable: retomar desde la última petición pendiente.".into())
+                Some("Próximo paso sugerido: retomar desde la última petición pendiente.".into())
             } else {
                 Some(format!(
-                    "Siguiente paso probable: responder o ejecutar {}.",
+                    "Próximo paso sugerido: responder o ejecutar {}.",
                     truncate_text(&content, 110)
                 ))
             }
@@ -88,16 +137,19 @@ fn infer_next_step(recent: &[&ChatMessage]) -> Option<String> {
 
             if !tool_names.is_empty() {
                 Some(format!(
-                    "Último movimiento: {}. Siguiente paso: revisar ese resultado y seguir desde ahí.",
+                    "Próximo paso sugerido: revisar {} y seguir desde ese resultado.",
                     summarize_tool_names(&tool_names)
                 ))
             } else {
                 let content = normalize_inline_text(&last.content);
                 if content.is_empty() {
-                    Some("Siguiente paso probable: continuar desde la última respuesta del asistente.".into())
+                    Some(
+                        "Próximo paso sugerido: continuar desde la última respuesta del asistente."
+                            .into(),
+                    )
                 } else {
                     Some(format!(
-                        "Último punto útil: {}.",
+                        "Próximo paso sugerido: continuar desde {}.",
                         truncate_text(&content, 110)
                     ))
                 }
@@ -281,6 +333,9 @@ mod tests {
         let summary = build_away_summary(&session, &messages, now).unwrap();
         assert!(summary.starts_with(AWAY_SUMMARY_PREFIX));
         assert!(summary.contains("48 min"));
+        assert!(summary.contains("Objetivo activo"));
+        assert!(summary.contains("Último pedido del usuario"));
+        assert!(summary.contains("Último punto útil del asistente"));
     }
 
     #[test]

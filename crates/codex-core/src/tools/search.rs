@@ -401,7 +401,8 @@ pub async fn tool_search_filtered(args: &Value, manifest: Option<&str>) -> anyho
 
     // No query → compact list of every available tool, one line each
     let Some(query) = query else {
-        let mut lines = vec!["# Available tools  (use select:<name> to get full schema)\n".to_string()];
+        let mut lines =
+            vec!["# Available tools  (use select:<name> to get full schema)\n".to_string()];
         for entry in TOOL_SEARCH_CATALOG {
             if allowed_names
                 .as_ref()

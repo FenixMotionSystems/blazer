@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 pub enum PermissionMode {
     #[default]
     Default,
+    Ask,
     AcceptEdits,
     BypassPermissions,
     Plan,
@@ -15,6 +16,7 @@ impl PermissionMode {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Default => "default",
+            Self::Ask => "ask",
             Self::AcceptEdits => "accept_edits",
             Self::BypassPermissions => "bypass_permissions",
             Self::Plan => "plan",

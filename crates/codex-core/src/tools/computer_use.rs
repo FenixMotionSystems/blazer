@@ -59,7 +59,9 @@ pub fn resolve_output_path(args: &ScreenshotArgs) -> PathBuf {
         return PathBuf::from(p);
     }
     if let Some(base) = &args.assets_dir {
-        return PathBuf::from(base).join("computer_use").join(screenshot_filename());
+        return PathBuf::from(base)
+            .join("computer_use")
+            .join(screenshot_filename());
     }
     PathBuf::from("/tmp").join(screenshot_filename())
 }
@@ -99,7 +101,10 @@ mod tests {
 
     #[test]
     fn resolve_output_path_fallback_tmp() {
-        let args = ScreenshotArgs { output_path: None, assets_dir: None };
+        let args = ScreenshotArgs {
+            output_path: None,
+            assets_dir: None,
+        };
         let path = resolve_output_path(&args);
         assert!(path.starts_with("/tmp/"));
         assert!(path.extension().map_or(false, |e| e == "png"));
@@ -118,8 +123,8 @@ mod tests {
 pub async fn take_screenshot(args: serde_json::Value) -> anyhow::Result<String> {
     use xcap::Monitor;
 
-    let args: ScreenshotArgs = serde_json::from_value(args)
-        .map_err(|e| anyhow::anyhow!("Bad screenshot args: {}", e))?;
+    let args: ScreenshotArgs =
+        serde_json::from_value(args).map_err(|e| anyhow::anyhow!("Bad screenshot args: {}", e))?;
 
     let output_path = resolve_output_path(&args);
 
@@ -141,7 +146,8 @@ pub async fn take_screenshot(args: serde_json::Value) -> anyhow::Result<String> 
         .save(&output_path)
         .map_err(|e| anyhow::anyhow!("Failed to save screenshot to {:?}: {}", output_path, e))?;
 
-    let bytes = tokio::fs::read(&output_path).await
+    let bytes = tokio::fs::read(&output_path)
+        .await
         .map_err(|e| anyhow::anyhow!("Failed to read screenshot from {:?}: {}", output_path, e))?;
     let name = output_path
         .file_name()
@@ -156,8 +162,8 @@ pub async fn take_screenshot(args: serde_json::Value) -> anyhow::Result<String> 
 pub async fn mouse_move(args: serde_json::Value) -> anyhow::Result<String> {
     use enigo::{Enigo, Mouse, Settings};
 
-    let args: MouseMoveArgs = serde_json::from_value(args)
-        .map_err(|e| anyhow::anyhow!("Bad mouse_move args: {}", e))?;
+    let args: MouseMoveArgs =
+        serde_json::from_value(args).map_err(|e| anyhow::anyhow!("Bad mouse_move args: {}", e))?;
 
     let mut enigo = Enigo::new(&Settings::default())
         .map_err(|e| anyhow::anyhow!("Enigo init failed: {}", e))?;
@@ -172,8 +178,8 @@ pub async fn mouse_move(args: serde_json::Value) -> anyhow::Result<String> {
 pub async fn mouse_click(args: serde_json::Value) -> anyhow::Result<String> {
     use enigo::{Button, Enigo, Mouse, Settings};
 
-    let args: MouseClickArgs = serde_json::from_value(args)
-        .map_err(|e| anyhow::anyhow!("Bad mouse_click args: {}", e))?;
+    let args: MouseClickArgs =
+        serde_json::from_value(args).map_err(|e| anyhow::anyhow!("Bad mouse_click args: {}", e))?;
 
     let button = match args.button.as_str() {
         "right" => Button::Right,
@@ -190,15 +196,18 @@ pub async fn mouse_click(args: serde_json::Value) -> anyhow::Result<String> {
         .button(button, enigo::Direction::Click)
         .map_err(|e| anyhow::anyhow!("mouse_click failed: {}", e))?;
 
-    Ok(format!("Clicked {} at ({}, {})", args.button, args.x, args.y))
+    Ok(format!(
+        "Clicked {} at ({}, {})",
+        args.button, args.x, args.y
+    ))
 }
 
 #[cfg(feature = "computer-use")]
 pub async fn key_press(args: serde_json::Value) -> anyhow::Result<String> {
     use enigo::{Enigo, Key, Keyboard, Settings};
 
-    let args: KeyPressArgs = serde_json::from_value(args)
-        .map_err(|e| anyhow::anyhow!("Bad key_press args: {}", e))?;
+    let args: KeyPressArgs =
+        serde_json::from_value(args).map_err(|e| anyhow::anyhow!("Bad key_press args: {}", e))?;
 
     let mut enigo = Enigo::new(&Settings::default())
         .map_err(|e| anyhow::anyhow!("Enigo init failed: {}", e))?;
@@ -219,13 +228,16 @@ pub async fn key_press(args: serde_json::Value) -> anyhow::Result<String> {
     let key = parse_key(main_key);
 
     for m in &modifiers {
-        enigo.key(*m, enigo::Direction::Press)
+        enigo
+            .key(*m, enigo::Direction::Press)
             .map_err(|e| anyhow::anyhow!("Failed to press modifier key: {}", e))?;
     }
-    enigo.key(key, enigo::Direction::Click)
+    enigo
+        .key(key, enigo::Direction::Click)
         .map_err(|e| anyhow::anyhow!("Failed to press key '{}': {}", args.key, e))?;
     for m in modifiers.iter().rev() {
-        enigo.key(*m, enigo::Direction::Release)
+        enigo
+            .key(*m, enigo::Direction::Release)
             .map_err(|e| anyhow::anyhow!("Failed to release modifier key: {}", e))?;
     }
 
@@ -243,9 +255,7 @@ fn parse_key(s: &str) -> enigo::Key {
         "end" => Key::End,
         "pageup" => Key::PageUp,
         "pagedown" => Key::PageDown,
-        "f1" => Key::F1, "f2" => Key::F2, "f3" => Key::F3, "f4" => Key::F4,
-        "f5" => Key::F5, "f6" => Key::F6, "f7" => Key::F7, "f8" => Key::F8,
-        "f9" => Key::F9, "f10" => Key::F10, "f11" => Key::F11, "f12" => Key::F12,
+// Removed from this history: it came from another project and was rewritten later.
         other if other.len() == 1 => Key::Unicode(other.chars().next().unwrap()),
         _ => Key::Unicode(s.chars().next().unwrap_or(' ')),
     }
@@ -255,8 +265,8 @@ fn parse_key(s: &str) -> enigo::Key {
 pub async fn type_text(args: serde_json::Value) -> anyhow::Result<String> {
     use enigo::{Enigo, Keyboard, Settings};
 
-    let args: TypeTextArgs = serde_json::from_value(args)
-        .map_err(|e| anyhow::anyhow!("Bad type_text args: {}", e))?;
+    let args: TypeTextArgs =
+        serde_json::from_value(args).map_err(|e| anyhow::anyhow!("Bad type_text args: {}", e))?;
 
     let mut enigo = Enigo::new(&Settings::default())
         .map_err(|e| anyhow::anyhow!("Enigo init failed: {}", e))?;

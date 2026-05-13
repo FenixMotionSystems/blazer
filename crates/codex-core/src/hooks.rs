@@ -22,6 +22,9 @@ pub struct HookPostModelTurnResult {
     /// Optional payload to inject silently in the next loop iteration,
     /// so the LLM is aware of external state changes (e.g. diffs, MCP servers).
     pub system_reminder: Option<String>,
+    /// If true, the agent loop runs another autonomous iteration immediately
+    /// without waiting for user input (used by LspDiagnosticsHook).
+    pub force_new_turn: bool,
 }
 
 /// System hooks allowing external code (like the server or TUI) to observe
@@ -56,6 +59,7 @@ pub trait AgentHook: Send + Sync {
     fn post_model_turn(&self, _session_id: &str) -> Result<HookPostModelTurnResult> {
         Ok(HookPostModelTurnResult {
             system_reminder: None,
+            force_new_turn: false,
         })
     }
 }
@@ -80,5 +84,14 @@ mod tests {
             blocked: Some("Security policy: this tool is not allowed".to_string()),
         };
         assert!(result.blocked.is_some());
+    }
+
+    #[test]
+    fn hook_post_model_turn_result_has_force_new_turn() {
+        let result = HookPostModelTurnResult {
+            system_reminder: Some("reminder".into()),
+            force_new_turn: true,
+        };
+        assert!(result.force_new_turn);
     }
 }

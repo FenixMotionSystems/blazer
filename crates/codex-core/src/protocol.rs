@@ -19,6 +19,8 @@ pub enum HostMessage {
         tool_id: String,
         result: String,
         is_error: bool,
+        #[serde(default)]
+        approval_origin: Option<String>,
     },
 
     /// Reject a tool execution
@@ -41,9 +43,6 @@ pub enum HostMessage {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentMessage {
-    /// Agent state changed
-    StateChanged { state: String },
-
     /// Chunk of response being generated
     ResponseChunk(String),
 

@@ -1,7 +1,7 @@
-use std::path::{Path, PathBuf};
-use serde::{Deserialize, Serialize};
-use anyhow::Result;
 use crate::hooks::{AgentHook, HookPostModelTurnResult, HookPreToolUseResult, HookToolContext};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
 // ─── Config types ───────────────────────────────────────────────────────────
 
@@ -77,7 +77,10 @@ pub fn run_command_hook(command: &str, ctx: &HookContext) -> CommandHookResult {
         cmd.env("BLAZER_TOOL_NAME", name);
     }
     if let Some(args) = ctx.tool_args {
-        cmd.env("BLAZER_TOOL_ARGS", serde_json::to_string(args).unwrap_or_default());
+        cmd.env(
+            "BLAZER_TOOL_ARGS",
+            serde_json::to_string(args).unwrap_or_default(),
+        );
     }
     cmd.env("BLAZER_SESSION_ID", ctx.session_id);
     if let Some(dir) = ctx.workspace_dir {
@@ -301,6 +304,7 @@ impl AgentHook for UserConfigurableHook {
             } else {
                 Some(reminder_parts.join("\n"))
             },
+            force_new_turn: false,
         })
     }
 }

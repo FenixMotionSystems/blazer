@@ -15,9 +15,9 @@ pub fn parse_tool_calls(text: &str) -> Vec<ToolCallRequest> {
     let mut calls = Vec::new();
     let mut remaining = text;
 
-    while let Some(start) = remaining.find("<tool_call>") {
-        let after_open = &remaining[start + "<tool_call>".len()..];
-        if let Some(end) = after_open.find("</tool_call>") {
+    while let Some((start, open_len)) = find_next_tool_open(remaining) {
+        let after_open = &remaining[start + open_len..];
+        if let Some((end, close_len)) = find_next_tool_close(after_open) {
             let json_str = after_open[..end].trim();
             let parsed = serde_json::from_str::<serde_json::Value>(json_str)
                 .map_err(|e| {
@@ -37,7 +37,10 @@ pub fn parse_tool_calls(text: &str) -> Vec<ToolCallRequest> {
                         .ok()
                 });
             if let Some(val) = parsed {
-                tracing::debug!(name = val["name"].as_str().unwrap_or("?"), "tool_call parsed ok");
+                tracing::debug!(
+                    name = val["name"].as_str().unwrap_or("?"),
+                    "tool_call parsed ok"
+                );
                 let name = val["name"].as_str().unwrap_or("").to_string();
                 let args = val
                     .get("arguments")
@@ -50,12 +53,26 @@ pub fn parse_tool_calls(text: &str) -> Vec<ToolCallRequest> {
                     });
                 }
             }
-            remaining = &after_open[end + "</tool_call>".len()..];
+            remaining = &after_open[end + close_len..];
         } else {
             break;
         }
     }
     calls
+}
+
+fn find_next_tool_open(text: &str) -> Option<(usize, usize)> {
+    ["<tool_call>", "<tool_action>"]
+        .into_iter()
+        .filter_map(|tag| text.find(tag).map(|index| (index, tag.len())))
+        .min_by_key(|(index, _)| *index)
+}
+
+fn find_next_tool_close(text: &str) -> Option<(usize, usize)> {
+    ["</tool_call>", "</tool_action>"]
+        .into_iter()
+        .filter_map(|tag| text.find(tag).map(|index| (index, tag.len())))
+        .min_by_key(|(index, _)| *index)
 }
 
 /// Escapes literal control characters (newline, carriage return, tab) inside JSON string
@@ -110,12 +127,16 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "write_file");
         let content = calls[0].arguments["content"].as_str().unwrap();
-        assert!(content.contains('\n'), "content should have newlines after repair");
+        assert!(
+            content.contains('\n'),
+            "content should have newlines after repair"
+        );
     }
 
     #[test]
     fn parse_normal_tool_call_unaffected() {
-        let text = r#"<tool_call>{"name": "read_file", "arguments": {"path": "src/main.rs"}}</tool_call>"#;
+        let text =
+            r#"<tool_call>{"name": "read_file", "arguments": {"path": "src/main.rs"}}</tool_call>"#;
         let calls = parse_tool_calls(text);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read_file");
@@ -127,6 +148,15 @@ mod tests {
         let repaired = repair_json_strings(input);
         // Already valid — should parse the same way
         assert_eq!(repaired, input);
+    }
+
+    #[test]
+    fn parse_tool_call_with_action_close_typo() {
+        let text = r#"<tool_call>{"name":"write_file","arguments":{"path":"a.txt","content":"line1\nline2"}}</tool_action>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "write_file");
+        assert_eq!(calls[0].arguments["content"], "line1\nline2");
     }
 }
 

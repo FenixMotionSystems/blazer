@@ -59,24 +59,30 @@ struct WorkspaceExecRecord {
     notes: Vec<String>,
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
+fn normalize_path(path: &Path) -> anyhow::Result<PathBuf> {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                normalized.pop();
+                if !normalized.pop() {
+                    return Err(anyhow::anyhow!(
+                        "Path traversal detected: {} would escape the root",
+                        path.display()
+                    ));
+                }
             }
             other => normalized.push(other.as_os_str()),
         }
     }
-    normalized
+    Ok(normalized)
 }
 
 fn path_is_within(path: &Path, root: &Path) -> bool {
-    let normalized_path = normalize_path(path);
-    let normalized_root = normalize_path(root);
-    normalized_path.starts_with(&normalized_root)
+    match (normalize_path(path), normalize_path(root)) {
+        (Ok(normalized_path), Ok(normalized_root)) => normalized_path.starts_with(&normalized_root),
+        _ => false,
+    }
 }
 
 fn preview_text(value: &str, max_chars: usize) -> String {
@@ -222,7 +228,11 @@ async fn resolve_cwd(
     .collect::<Vec<_>>();
 
     if !allowed_roots.iter().any(|root| {
-        path_is_within(&target, root.as_path()) || normalize_path(&target) == normalize_path(root)
+        path_is_within(&target, root.as_path())
+            || match (normalize_path(&target), normalize_path(root)) {
+                (Ok(t), Ok(r)) => t == r,
+                _ => false,
+            }
     }) {
         return Err(anyhow::anyhow!(
             "workspace_exec cwd must stay within attachments, scratch, artifacts, logs, or repo when the host allows it"

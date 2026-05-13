@@ -15,9 +15,9 @@ pub use codex_common::protocol::{ToolExecution, ToolExecutionResult, ToolMetadat
 
 pub mod artifact;
 pub mod ask_user;
-pub mod bash_classifier;
 /// Tool implementations
 pub mod bash;
+pub mod bash_classifier;
 pub mod computer_use;
 pub mod file;
 pub mod image;
@@ -32,14 +32,14 @@ pub mod workspace;
 
 pub use ask_user::*;
 pub use bash::*;
-pub use bash_classifier::{RiskLevel, classify_bash_command, is_auto_approvable};
+pub use bash_classifier::{classify_bash_command, is_auto_approvable, RiskLevel};
 pub use file::*;
-pub use rewind::*;
-pub use task_registry::*;
 pub use image::*;
 pub use parser::*;
+pub use rewind::*;
 pub use search::*;
 pub use system_prompt::*;
+pub use task_registry::*;
 pub use web::*;
 
 // =============================================================================
@@ -180,11 +180,11 @@ fn ensure_policy_path(
 ) -> anyhow::Result<PathBuf> {
     let path = resolve_policy_path(raw, policy)?;
     let normalized_path = normalize_path(&path)?;
-    if allowed_roots.iter().any(|root| {
-        match normalize_path(root) {
-            Ok(normalized_root) => normalized_path.starts_with(&normalized_root) || normalized_root == normalized_path,
-            Err(_) => false,
+    if allowed_roots.iter().any(|root| match normalize_path(root) {
+        Ok(normalized_root) => {
+            normalized_path.starts_with(&normalized_root) || normalized_root == normalized_path
         }
+        Err(_) => false,
     }) {
         Ok(path)
     } else {
@@ -420,7 +420,12 @@ impl ToolExecutor {
                         },
                     });
                 }
-                bash::execute_bash_with_log_and_notify(&bash_args, self.timeout_seconds, self.injection_tx.clone()).await
+                bash::execute_bash_with_log_and_notify(
+                    &bash_args,
+                    self.timeout_seconds,
+                    self.injection_tx.clone(),
+                )
+                .await
             }
             ToolType::Git => bash::execute_git(&args, self.timeout_seconds).await,
             ToolType::WorkspaceExec => {
@@ -551,19 +556,26 @@ impl ToolExecutor {
 
             // Background task management
             ToolType::ReadTaskOutput => {
-                let task_id = args.get("task_id").and_then(|v| v.as_str())
+                let task_id = args
+                    .get("task_id")
+                    .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("Missing task_id"))?;
                 let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                let task = crate::tools::task_registry::global_registry().get(task_id)
+                let task = crate::tools::task_registry::global_registry()
+                    .get(task_id)
                     .ok_or_else(|| anyhow::anyhow!("Task not found: {}", task_id))?;
-                let content = tokio::fs::read_to_string(&task.log_path).await.unwrap_or_default();
+                let content = tokio::fs::read_to_string(&task.log_path)
+                    .await
+                    .unwrap_or_default();
                 let lines: Vec<&str> = content.lines().collect();
                 let slice = &lines[offset.min(lines.len())..];
                 let status_str = serde_json::to_string(&task.status).unwrap_or_default();
                 Ok(format!("Status: {}\n{}", status_str, slice.join("\n")))
             }
             ToolType::WaitTask => {
-                let task_id = args.get("task_id").and_then(|v| v.as_str())
+                let task_id = args
+                    .get("task_id")
+                    .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("Missing task_id"))?;
                 let deadline = tokio::time::Instant::now()
                     + tokio::time::Duration::from_secs(self.timeout_seconds);
@@ -571,12 +583,17 @@ impl ToolExecutor {
                     if tokio::time::Instant::now() >= deadline {
                         break Err(anyhow::anyhow!(
                             "WaitTask timed out after {}s waiting for task {}",
-                            self.timeout_seconds, task_id
+                            self.timeout_seconds,
+                            task_id
                         ));
                     }
-                    let task = crate::tools::task_registry::global_registry().get(task_id)
+                    let task = crate::tools::task_registry::global_registry()
+                        .get(task_id)
                         .ok_or_else(|| anyhow::anyhow!("Task not found: {}", task_id))?;
-                    if !matches!(task.status, crate::tools::task_registry::TaskStatus::Running) {
+                    if !matches!(
+                        task.status,
+                        crate::tools::task_registry::TaskStatus::Running
+                    ) {
                         let status_str = serde_json::to_string(&task.status).unwrap_or_default();
                         break Ok(format!("Task completed. Status: {}", status_str));
                     }
@@ -584,16 +601,24 @@ impl ToolExecutor {
                 }
             }
             ToolType::KillTask => {
-                let task_id = args.get("task_id").and_then(|v| v.as_str())
+                let task_id = args
+                    .get("task_id")
+                    .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("Missing task_id"))?;
-                let task = crate::tools::task_registry::global_registry().get(task_id)
+                let task = crate::tools::task_registry::global_registry()
+                    .get(task_id)
                     .ok_or_else(|| anyhow::anyhow!("Task not found: {}", task_id))?;
                 if let Some(pid) = task.pid {
                     #[cfg(unix)]
-                    unsafe { libc::kill(pid as i32, libc::SIGTERM); }
+                    unsafe {
+                        libc::kill(pid as i32, libc::SIGTERM);
+                    }
                     #[cfg(not(unix))]
                     {
-                        return Ok(format!("Kill not supported on this platform (PID {}).", pid));
+                        return Ok(format!(
+                            "Kill not supported on this platform (PID {}).",
+                            pid
+                        ));
                     }
                     crate::tools::task_registry::global_registry().update_status(
                         task_id,
@@ -628,7 +653,6 @@ impl ToolExecutor {
             },
         })
     }
-
 }
 
 #[cfg(test)]
@@ -641,6 +665,9 @@ mod bash_classifier_integration_tests {
             bash_classifier::classify_bash_command("rm -rf /"),
             bash_classifier::RiskLevel::Critical
         );
-        assert!(!bash_classifier::is_auto_approvable("rm -rf /", &crate::PermissionMode::BypassPermissions));
+        assert!(!bash_classifier::is_auto_approvable(
+            "rm -rf /",
+            &crate::PermissionMode::BypassPermissions
+        ));
     }
 }

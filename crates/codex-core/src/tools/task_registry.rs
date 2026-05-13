@@ -37,11 +37,18 @@ impl TaskRegistry {
     }
 
     pub fn insert(&self, task: BackgroundTask) {
-        self.tasks.lock().unwrap_or_else(|e| e.into_inner()).insert(task.id.clone(), task);
+        self.tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task.id.clone(), task);
     }
 
     pub fn get(&self, id: &str) -> Option<BackgroundTask> {
-        self.tasks.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
+        self.tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
     }
 
     pub fn update_status(&self, id: &str, status: TaskStatus, completed_at: Option<DateTime<Utc>>) {
@@ -53,17 +60,20 @@ impl TaskRegistry {
     }
 
     pub fn list(&self) -> Vec<BackgroundTask> {
-        self.tasks.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect()
+        self.tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
     }
 
     pub fn evict_completed(&self, max_age_secs: u64) {
         let cutoff = chrono::Utc::now() - chrono::Duration::seconds(max_age_secs as i64);
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        tasks.retain(|_, task| {
-            match task.completed_at {
-                Some(t) => t > cutoff,
-                None => true,
-            }
+        tasks.retain(|_, task| match task.completed_at {
+            Some(t) => t > cutoff,
+            None => true,
         });
     }
 
@@ -179,6 +189,9 @@ mod tests {
             Some(&tx),
         );
         let msg = rx.try_recv().unwrap();
-        assert!(msg.contains("t3") || msg.contains("completed") || msg.contains("Background"), "notification: {msg}");
+        assert!(
+            msg.contains("t3") || msg.contains("completed") || msg.contains("Background"),
+            "notification: {msg}"
+        );
     }
 }
