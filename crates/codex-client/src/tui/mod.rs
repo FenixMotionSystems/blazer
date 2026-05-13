@@ -15,16 +15,26 @@ pub mod chrome;
 pub mod messages;
 pub mod theme;
 pub mod tools_ui;
+mod app_scroll;
+mod app_undo_redo;
+mod config_paths;
+mod clipboard;
+mod image_utils;
+mod text_utils;
 
 use crate::tui::messages::{truncate_display_text, wrap_char_ranges};
 use crate::tui::render::utils::generate_mock_side_by_side;
 use crate::tui::theme::Theme;
 use crate::tui::tools_ui::{DiffLine, DiffType, ToolModal};
+use config_paths::{find_client_config_path, find_server_config_path};
+use clipboard::{clipboard_has_image, try_copy_to_clipboard, try_paste_from_clipboard};
+use image_utils::{images_to_data_urls_sync, pending_images_to_data_urls, is_image_path};
+use text_utils::{agent_message_kind, compact_token_count, delete_range, next_char_boundary, next_word_boundary, prev_char_boundary, previous_word_boundary};
 use anyhow::Result;
 use codex_common::llm::{
     create_provider, fetch_openai_compat_models, load_direct_provider_catalog,
-    resolve_direct_provider, ChatInput, ChatMessage as LlmChatMessage, ProviderConfig,
-    ProviderKind, StreamEvent, DIRECT_PROVIDER_PRESETS,
+    resolve_direct_provider, valid_efforts_for_provider, ChatInput, ChatMessage as LlmChatMessage,
+    ProviderConfig, ProviderKind, StreamEvent, DIRECT_PROVIDER_PRESETS,
 };
 use codex_common::ClientSurface;
 use codex_common::{
@@ -41,13 +51,14 @@ use codex_common::{expand_env_placeholders, load_dotenv_for_path};
 use codex_core::{
     blazer_sessions_dir_for_project, build_away_summary, build_tool_definitions,
     compute_context_window_metrics, estimate_context_window_tokens, estimate_conversation_tokens,
-    load_entries_from_path, load_protocol_session as load_local_protocol_session, now_ts,
-    parse_compaction_output, prompt_tools_from_host_manifest, session_file_path, Agent,
-    AgentBuilder, AgentMessage, CommandPriority, CommandQueue, HostMessage, PermissionMode,
-    QueuedCommand, SessionEntry, SessionIndexEntry, SessionStore, ToolResult as CoreToolResult,
-    WorkspaceChangeHook, AWAY_SUMMARY_PREFIX, COMPACTION_PROMPT,
-    DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+    latest_assistant_token_usage, load_entries_from_path,
+    load_protocol_session as load_local_protocol_session, now_ts, parse_compaction_output,
+    prompt_tools_from_host_manifest, session_file_path, Agent, AgentBuilder, AgentMessage,
+    CommandPriority, CommandQueue, HostMessage, PermissionMode, QueuedCommand, SessionEntry,
+    SessionIndexEntry, SessionStore, ToolResult as CoreToolResult, WorkspaceChangeHook,
+    AWAY_SUMMARY_PREFIX, COMPACTION_PROMPT, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
 };
+use codex_core::lsp::hook::LspDiagnosticsHook;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use futures::{SinkExt, StreamExt};
 use ratatui::{backend::Backend, layout::Rect, Terminal};
@@ -117,6 +128,7 @@ pub struct App {
     // Modal state
     modal: Option<AppModal>,
     modal_scroll: usize,
+    modal_rendered_area: Option<Rect>,
 
     // Permissions
     permissions: Option<ToolPermissions>,
@@ -152,6 +164,7 @@ pub struct App {
 
     // Approval option clicked via mouse; processed async in main loop
     pending_approval_click: Option<usize>,
+    pending_modal_click: Option<ClickAction>,
 
     // Mouse text selection / copy
     selection_anchor: Option<(u16, u16)>,
@@ -176,8 +189,10 @@ pub struct App {
     pub(crate) active_session_id: Option<String>,
     /// Unified channel: every running agent forwards (session_id, AgentMessage) here.
     /// The event loop drains this each frame instead of polling a single agent_rx.
-    pub(crate) session_events_tx: tokio::sync::mpsc::UnboundedSender<(String, codex_core::protocol::AgentMessage)>,
-    pub(crate) session_events_rx: tokio::sync::mpsc::UnboundedReceiver<(String, codex_core::protocol::AgentMessage)>,
+    pub(crate) session_events_tx:
+        tokio::sync::mpsc::UnboundedSender<(String, codex_core::protocol::AgentMessage)>,
+    pub(crate) session_events_rx:
+        tokio::sync::mpsc::UnboundedReceiver<(String, codex_core::protocol::AgentMessage)>,
 }
 
 impl Default for App {
@@ -186,7 +201,10 @@ impl Default for App {
         // Create the initial default session
         let initial_id = uuid::Uuid::new_v4().to_string();
         let mut sessions = std::collections::HashMap::new();
-        sessions.insert(initial_id.clone(), session_state::TuiSessionState::new(initial_id.clone()));
+        sessions.insert(
+            initial_id.clone(),
+            session_state::TuiSessionState::new(initial_id.clone()),
+        );
         Self {
             mode_menu_selected: None,
             status: AppStatus::Starting,
@@ -200,6 +218,7 @@ impl Default for App {
             scroll_area: None,
             modal: None,
             modal_scroll: 0,
+            modal_rendered_area: None,
             permissions: None,
             command_menu_selected: None,
             mention_popup_selected: None,
@@ -213,6 +232,7 @@ impl Default for App {
             deny_input: None,
             deny_input_cursor: 0,
             pending_approval_click: None,
+            pending_modal_click: None,
             selection_anchor: None,
             selection_focus: None,
             selection_text: String::new(),
@@ -246,17 +266,23 @@ impl App {
     }
 
     pub(crate) fn active_session(&self) -> Option<&session_state::TuiSessionState> {
-        self.active_session_id.as_deref().and_then(|id| self.sessions.get(id))
+        self.active_session_id
+            .as_deref()
+            .and_then(|id| self.sessions.get(id))
     }
 
     pub(crate) fn active_session_mut(&mut self) -> Option<&mut session_state::TuiSessionState> {
-        self.active_session_id.as_deref().and_then(|id| self.sessions.get_mut(id))
+        self.active_session_id
+            .as_deref()
+            .and_then(|id| self.sessions.get_mut(id))
     }
 
     pub(crate) fn new_session(&mut self) {
         let id = uuid::Uuid::new_v4().to_string();
         let mut state = session_state::TuiSessionState::new(id.clone());
-        state.mode = self.active_session().map_or("chat".into(), |s| s.mode.clone());
+        state.mode = self
+            .active_session()
+            .map_or("chat".into(), |s| s.mode.clone());
         self.sessions.insert(id.clone(), state);
         self.active_session_id = Some(id);
         self.status = AppStatus::Ready;
@@ -271,7 +297,11 @@ impl App {
         if let Some(id) = ids.get(index) {
             self.active_session_id = Some(id.clone());
             let running = self.active_session().map_or(false, |s| s.is_agent_running);
-            self.status = if running { AppStatus::Generating } else { AppStatus::Ready };
+            self.status = if running {
+                AppStatus::Generating
+            } else {
+                AppStatus::Ready
+            };
         }
     }
 
@@ -285,7 +315,6 @@ impl App {
         match mode.trim().to_lowercase().as_str() {
             "question" => "chat".to_string(),
             "chat" | "ask" | "edit" | "auto" | "plan" => mode.trim().to_lowercase(),
-            other if !other.is_empty() => other.to_string(),
             _ => "chat".to_string(),
         }
     }
@@ -299,7 +328,10 @@ impl App {
         if self.is_chat_mode() {
             "chat"
         } else if let Some(s) = self.active_session() {
-            s.mode.as_str()
+            match s.mode.as_str() {
+                "ask" | "edit" | "auto" | "plan" => s.mode.as_str(),
+                _ => "chat",
+            }
         } else {
             "chat"
         }
@@ -407,11 +439,15 @@ impl App {
             return;
         };
 
-        if !metadata_needs_refresh(&session.title.as_deref().unwrap_or(""), session.preview.as_deref(), &first_user) {
+        if !metadata_needs_refresh(
+            &session.title.as_deref().unwrap_or(""),
+            session.preview.as_deref(),
+            &first_user,
+        ) {
             return;
         }
 
-        let system = "Generate chat session metadata. Return EXACTLY this XML and nothing else: <META><TITLE>2 to 6 words, useful and specific, never just a raw greeting like hola/hello</TITLE><SUMMARY>one-line summary, max 90 characters</SUMMARY></META>".to_string();
+        let system = "You generate chat session metadata. Given a conversation, output ONLY the following XML with no other text — replace the placeholders with real content:\n<META><TITLE>{{2-6 word title specific to the topic, never repeat a generic greeting}}</TITLE><SUMMARY>{{one-line summary, max 90 characters}}</SUMMARY></META>".to_string();
         let prompt = format!(
             "User asked:\n{}\n\nAssistant replied:\n{}",
             truncate_inline(&first_user, 500),
@@ -470,11 +506,7 @@ impl App {
                         .map(|r| r.session_id)
                         .ok()
                         // Fallback: old format was a full Session JSON
-                        .or_else(|| {
-                            serde_json::from_str::<Session>(&content)
-                                .map(|s| s.id)
-                                .ok()
-                        })
+                        .or_else(|| serde_json::from_str::<Session>(&content).map(|s| s.id).ok())
                 })
         } else {
             None
@@ -486,14 +518,13 @@ impl App {
         };
 
         // Step 2: read SessionMetadata from sessions/{uuid}.json if it exists
-        let metadata: Option<SessionMetadata> =
-            Self::project_session_history_path(&session_id)
-                .and_then(|p| std::fs::read_to_string(p).ok())
-                .and_then(|content| serde_json::from_str::<SessionMetadata>(&content).ok());
+        let metadata: Option<SessionMetadata> = Self::project_session_history_path(&session_id)
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|content| serde_json::from_str::<SessionMetadata>(&content).ok());
 
         // Step 3: locate the JSONL
-        let workspace_dir = std::env::current_dir()
-            .unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let workspace_dir =
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let sessions_base = blazer_sessions_dir_for_project(&workspace_dir);
         let jsonl_path = session_file_path(&sessions_base, &session_id);
 
@@ -557,7 +588,11 @@ impl App {
             let title = title
                 .or_else(|| {
                     metadata.as_ref().and_then(|m| {
-                        if m.title.is_empty() { None } else { Some(m.title.clone()) }
+                        if m.title.is_empty() {
+                            None
+                        } else {
+                            Some(m.title.clone())
+                        }
                     })
                 })
                 .unwrap_or_else(|| "Blazer Session".to_string());
@@ -600,6 +635,7 @@ impl App {
             s.mode = Self::normalize_mode_value(&mode);
             s.session = Some(session_entry);
             s.messages = messages;
+            s.scroll_offset = usize::MAX;
         }
 
         // Step 6: away summary — use pre-computed value from metadata if session
@@ -611,8 +647,7 @@ impl App {
         let last_opened = metadata.as_ref().and_then(|m| m.last_opened);
 
         let idle_long_enough = last_opened.map_or(false, |lo| {
-            chrono::Utc::now().signed_duration_since(lo)
-                >= chrono::Duration::minutes(10)
+            chrono::Utc::now().signed_duration_since(lo) >= chrono::Duration::minutes(10)
         });
 
         if let Some(summary) = precomputed.filter(|_| idle_long_enough) {
@@ -668,7 +703,10 @@ impl App {
                 .count();
             let temp_session = Session {
                 id: session.id.clone(),
-                name: session.title.clone().unwrap_or_else(|| "Blazer Session".into()),
+                name: session
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| "Blazer Session".into()),
                 preview: session.preview.clone(),
                 mode: s.mode.clone(),
                 workspace: session.project_dir.clone().unwrap_or_else(|| ".".into()),
@@ -694,53 +732,6 @@ impl App {
             if let Ok(json) = serde_json::to_string_pretty(&metadata) {
                 let _ = std::fs::write(metadata_path, json);
             }
-        }
-    }
-
-    /// Walk CWD → every ancestor looking for `codex-client.toml`.
-    /// Falls back to `~/.blazer/client.toml` if not found anywhere above.
-    fn find_client_config_path() -> Option<std::path::PathBuf> {
-        let cwd = std::env::current_dir().ok()?;
-        let mut dir: &std::path::Path = &cwd;
-        loop {
-            let candidate = dir.join("codex-client.toml");
-            if candidate.exists() {
-                return Some(candidate);
-            }
-            match dir.parent() {
-                Some(p) => dir = p,
-                None => break,
-            }
-        }
-        let global = dirs::home_dir()?.join(".blazer").join("client.toml");
-        if global.exists() {
-            Some(global)
-        } else {
-            None
-        }
-    }
-
-    /// Walk CWD → every ancestor looking for `codex-server.toml`.
-    /// Falls back to `~/.blazer/config.toml` if not found anywhere above.
-    fn find_server_config_path() -> Option<std::path::PathBuf> {
-        let cwd = std::env::current_dir().ok()?;
-        let mut dir: &std::path::Path = &cwd;
-        loop {
-            let candidate = dir.join("codex-server.toml");
-            if candidate.exists() {
-                return Some(candidate);
-            }
-            match dir.parent() {
-                Some(p) => dir = p,
-                None => break,
-            }
-        }
-        // ~/.blazer/config.toml (shared with server)
-        let global = dirs::home_dir()?.join(".blazer").join("config.toml");
-        if global.exists() {
-            Some(global)
-        } else {
-            None
         }
     }
 
@@ -795,6 +786,10 @@ impl App {
             endpoint,
             model,
             api_key: Self::resolve_api_key(None, Some("tui"), llm.api_key, llm.api_key_env),
+            reasoning_effort: llm
+                .reasoning_effort
+                .map(|value| expand_env_placeholders(&value))
+                .filter(|value| !value.trim().is_empty()),
         })
     }
 
@@ -855,6 +850,11 @@ impl App {
                 provider.api_key.clone(),
                 provider.api_key_env.clone(),
             ),
+            reasoning_effort: provider
+                .reasoning_effort
+                .clone()
+                .map(|value| expand_env_placeholders(&value))
+                .filter(|value| !value.trim().is_empty()),
         })
     }
 
@@ -908,10 +908,21 @@ impl App {
                 provider_id.as_deref(),
                 connection.auth_namespace.as_deref().or(Some("tui")),
                 connection.api_key,
-                connection
-                    .api_key_env
-                    .or_else(|| catalog_entry.and_then(|entry| entry.api_key_env)),
+                connection.api_key_env.or_else(|| {
+                    catalog_entry
+                        .as_ref()
+                        .and_then(|entry| entry.api_key_env.clone())
+                }),
             ),
+            reasoning_effort: connection
+                .reasoning_effort
+                .or_else(|| {
+                    catalog_entry
+                        .as_ref()
+                        .and_then(|entry| entry.reasoning_effort.clone())
+                })
+                .map(|value| expand_env_placeholders(&value))
+                .filter(|value| !value.trim().is_empty()),
         })
     }
 
@@ -923,13 +934,13 @@ impl App {
 
     /// Try `codex-client.toml` found by walking CWD → ancestors → `~/.blazer/client.toml`.
     fn llm_from_client_toml() -> Option<ResolvedLlmConfig> {
-        let path = Self::find_client_config_path()?;
+        let path = find_client_config_path()?;
         Self::llm_config_from_client_toml(&path)
     }
 
     /// Try `codex-server.toml` found by walking CWD → ancestors → `~/.blazer/config.toml`.
     fn llm_from_codex_server_toml() -> Option<ResolvedLlmConfig> {
-        let path = Self::find_server_config_path()?;
+        let path = find_server_config_path()?;
         Self::llm_config_from_toml(&path)
     }
 
@@ -961,6 +972,7 @@ impl App {
                 endpoint: String::new(),
                 model: String::new(),
                 api_key: None,
+                reasoning_effort: None,
             });
 
             if let Some(ep) = endpoint {
@@ -1126,6 +1138,7 @@ impl App {
             base_url: llm.endpoint,
             api_key: llm.api_key,
             model_name: Some(llm.model),
+            reasoning_effort: llm.reasoning_effort,
             ..ProviderConfig::default()
         })
     }
@@ -1262,6 +1275,45 @@ impl App {
                 let res = reqwest::Client::new()
                     .post(format!("{}/api/backend/routes", base))
                     .json(&serde_json::Value::Object(payload))
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !res.status().is_success() {
+                    return Err(format!("HTTP {}", res.status()));
+                }
+                let value = res
+                    .json::<serde_json::Value>()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+                    return Err(error.to_string());
+                }
+                serde_json::from_value::<ServerBackendStateView>(value).map_err(|e| e.to_string())
+            })
+        })
+    }
+
+    fn update_server_backend_reasoning_effort(
+        server_url: &str,
+        provider_id: &str,
+        reasoning_effort: Option<&str>,
+    ) -> std::result::Result<ServerBackendStateView, String> {
+        let base = Self::server_http_base_url(server_url);
+        let provider_id = provider_id.trim().to_string();
+        let reasoning_effort = reasoning_effort
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("")
+            .to_string();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let payload = serde_json::json!({
+                    "providerId": provider_id,
+                    "reasoningEffort": reasoning_effort,
+                });
+                let res = reqwest::Client::new()
+                    .post(format!("{}/api/backend/update", base))
+                    .json(&payload)
                     .send()
                     .await
                     .map_err(|e| e.to_string())?;
@@ -1952,29 +2004,40 @@ impl App {
     }
 
     fn context_usage_text(&self) -> String {
+        let entries = self.session_entries_for_current_context();
         let system_prompt = self.current_system_prompt_for_metrics();
         let metrics = compute_context_window_metrics(
-            &self.session_entries_for_current_context(),
+            &entries,
             self.resolved_max_context_tokens(),
             None,
             system_prompt.as_deref(),
             DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
             Some(self.last_response_tokens_used),
         );
+        let latest_usage = latest_assistant_token_usage(&entries);
         let pct = metrics.auto_compact_percent_of_threshold.min(999);
-        if let Some(last_tok) = metrics.last_response_tokens_used.filter(|&t| t > 0) {
+        if let (Some(last_in), Some(last_out)) = (latest_usage.input, latest_usage.output) {
             format!(
-                "{}/{} ctx · {}% · +{}",
-                metrics.estimated_context_tokens,
-                metrics.max_context_tokens,
+                "{}/{} ctx est · {}% · in {} · out {}",
+                compact_token_count(metrics.estimated_context_tokens as u64),
+                compact_token_count(metrics.max_context_tokens as u64),
                 pct,
-                last_tok,
+                compact_token_count(last_in),
+                compact_token_count(last_out),
+            )
+        } else if let Some(last_tok) = metrics.last_response_tokens_used.filter(|&t| t > 0) {
+            format!(
+                "{}/{} ctx est · {}% · +{}",
+                compact_token_count(metrics.estimated_context_tokens as u64),
+                compact_token_count(metrics.max_context_tokens as u64),
+                pct,
+                compact_token_count(last_tok as u64),
             )
         } else {
             format!(
-                "{}/{} ctx · {}%",
-                metrics.estimated_context_tokens,
-                metrics.max_context_tokens,
+                "{}/{} ctx est · {}%",
+                compact_token_count(metrics.estimated_context_tokens as u64),
+                compact_token_count(metrics.max_context_tokens as u64),
                 pct,
             )
         }
@@ -2011,7 +2074,7 @@ impl App {
             }
         }
 
-        if let Some(path) = Self::find_server_config_path() {
+        if let Some(path) = find_server_config_path() {
             load_dotenv_for_path(path.parent());
             if let Ok(content) = std::fs::read_to_string(path) {
                 if let Ok(config) = toml::from_str::<CodexServerToml>(&content) {
@@ -2027,6 +2090,42 @@ impl App {
                             .or_else(|| providers.keys().next().cloned())
                         {
                             if let Some(provider) = providers.get(&active_id) {
+                                let active_model = provider
+                                    .model_name
+                                    .as_ref()
+                                    .or(provider.model.as_ref())
+                                    .map(|value| expand_env_placeholders(value))
+                                    .map(|value| value.trim().to_string())
+                                    .filter(|value| !value.is_empty());
+                                if let Some(size) = active_model
+                                    .as_deref()
+                                    .and_then(|model| {
+                                        provider.model_context_sizes.get(model).copied().or_else(
+                                            || {
+                                                provider.model_context_sizes.iter().find_map(
+                                                    |(known_model, size)| {
+                                                        known_model
+                                                            .rsplit_once('/')
+                                                            .map(|(_, suffix)| suffix == model)
+                                                            .or_else(|| {
+                                                                model.rsplit_once('/').map(
+                                                                    |(_, suffix)| {
+                                                                        suffix
+                                                                            == known_model.as_str()
+                                                                    },
+                                                                )
+                                                            })
+                                                            .filter(|matches| *matches)
+                                                            .map(|_| *size)
+                                                    },
+                                                )
+                                            },
+                                        )
+                                    })
+                                    .filter(|value| *value > 0)
+                                {
+                                    return size as usize;
+                                }
                                 if let Some(size) = provider.context_size.filter(|value| *value > 0)
                                 {
                                     return size as usize;
@@ -2045,6 +2144,37 @@ impl App {
                             }
                         }
                     } else if let Some(llm) = config.llm {
+                        let active_model = llm
+                            .model_name
+                            .as_ref()
+                            .or(llm.model.as_ref())
+                            .map(|value| expand_env_placeholders(value))
+                            .map(|value| value.trim().to_string())
+                            .filter(|value| !value.is_empty());
+                        if let Some(size) = active_model
+                            .as_deref()
+                            .and_then(|model| {
+                                llm.model_context_sizes.get(model).copied().or_else(|| {
+                                    llm.model_context_sizes.iter().find_map(
+                                        |(known_model, size)| {
+                                            known_model
+                                                .rsplit_once('/')
+                                                .map(|(_, suffix)| suffix == model)
+                                                .or_else(|| {
+                                                    model.rsplit_once('/').map(|(_, suffix)| {
+                                                        suffix == known_model.as_str()
+                                                    })
+                                                })
+                                                .filter(|matches| *matches)
+                                                .map(|_| *size)
+                                        },
+                                    )
+                                })
+                            })
+                            .filter(|value| *value > 0)
+                        {
+                            return size as usize;
+                        }
                         if let Some(size) = llm.context_size.filter(|value| *value > 0) {
                             return size as usize;
                         }
@@ -2108,17 +2238,28 @@ impl App {
             .unwrap_or_else(|_| updated_at);
         let temp_session = Session {
             id: session_entry.id.clone(),
-            name: session_entry.title.clone().unwrap_or_else(|| "Blazer Session".into()),
+            name: session_entry
+                .title
+                .clone()
+                .unwrap_or_else(|| "Blazer Session".into()),
             preview: session_entry.preview.clone(),
             mode: s.mode.clone(),
-            workspace: session_entry.project_dir.clone().unwrap_or_else(|| ".".into()),
+            workspace: session_entry
+                .project_dir
+                .clone()
+                .unwrap_or_else(|| ".".into()),
             created_at,
             updated_at,
-            message_count: s.messages.iter().filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant)).count(),
+            message_count: s
+                .messages
+                .iter()
+                .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
+                .count(),
             ephemeral: false,
         };
 
-        let Some(summary) = build_away_summary(&temp_session, &s.messages, chrono::Utc::now()) else {
+        let Some(summary) = build_away_summary(&temp_session, &s.messages, chrono::Utc::now())
+        else {
             return;
         };
 
@@ -2139,7 +2280,11 @@ impl App {
 
 impl App {
     fn ensure_session(&mut self) -> &SessionIndexEntry {
-        if self.active_session().and_then(|s| s.session.as_ref()).is_none() {
+        if self
+            .active_session()
+            .and_then(|s| s.session.as_ref())
+            .is_none()
+        {
             if let Some(s) = self.active_session_mut() {
                 let now = chrono::Utc::now().to_rfc3339();
                 s.session = Some(SessionIndexEntry {
@@ -2212,7 +2357,10 @@ impl App {
 
     fn input_selection_text(&self) -> Option<String> {
         let (start, end) = self.input_selection_range()?;
-        self.active_session()?.input.get(start..end).map(str::to_string)
+        self.active_session()?
+            .input
+            .get(start..end)
+            .map(str::to_string)
     }
 
     fn set_input_cursor(&mut self, new_cursor: usize, extend_selection: bool) {
@@ -2234,59 +2382,6 @@ impl App {
         } else {
             self.clear_input_selection();
         }
-    }
-
-    /// Push the current input state onto the undo stack and clear redo.
-    /// Call before any destructive edit (paste, cut, delete-word).
-    fn push_undo(&mut self) {
-        const MAX_UNDO: usize = 50;
-        if let Some(s) = self.active_session() {
-            self.undo_stack.push((s.input.clone(), s.input_cursor));
-        }
-        if self.undo_stack.len() > MAX_UNDO {
-            self.undo_stack.remove(0);
-        }
-        self.redo_stack.clear();
-    }
-
-    fn undo_input(&mut self) {
-        if let Some((text, cursor)) = self.undo_stack.pop() {
-            let old_input = self.active_session().map(|s| s.input.clone()).unwrap_or_default();
-            let old_cursor = self.active_session().map(|s| s.input_cursor).unwrap_or(0);
-            self.redo_stack.push((old_input, old_cursor));
-            if let Some(s) = self.active_session_mut() {
-                s.input = text;
-                s.input_cursor = cursor.min(s.input.len());
-            }
-            self.clear_input_selection();
-            self.refresh_command_menu();
-        }
-    }
-
-    fn redo_input(&mut self) {
-        if let Some((text, cursor)) = self.redo_stack.pop() {
-            let old_input = self.active_session().map(|s| s.input.clone()).unwrap_or_default();
-            let old_cursor = self.active_session().map(|s| s.input_cursor).unwrap_or(0);
-            self.undo_stack.push((old_input, old_cursor));
-            if let Some(s) = self.active_session_mut() {
-                s.input = text;
-                s.input_cursor = cursor.min(s.input.len());
-            }
-            self.clear_input_selection();
-            self.refresh_command_menu();
-        }
-    }
-
-    /// Insert text at cursor, replacing any active selection. Used for paste.
-    fn insert_text_at_cursor(&mut self, text: &str) {
-        self.delete_input_selection();
-        // Normalise: replace literal newlines with spaces in single-line context,
-        // but preserve them if the text is multi-line (user pasted a block).
-        if let Some(s) = self.active_session_mut() {
-            s.input.insert_str(s.input_cursor, text);
-            s.input_cursor += text.len();
-        }
-        self.refresh_command_menu();
     }
 
     /// Move the input cursor up (-1) or down (+1) within wrapped lines.
@@ -2566,7 +2661,9 @@ impl App {
     }
 
     fn refresh_command_menu(&mut self) {
-        let input_empty = self.active_session().map_or(true, |s| slash_menu_query(&s.input).is_none());
+        let input_empty = self
+            .active_session()
+            .map_or(true, |s| slash_menu_query(&s.input).is_none());
         if input_empty {
             self.command_menu_selected = None;
             return;
@@ -2583,10 +2680,29 @@ impl App {
 
     fn execute_or_queue_command(&mut self, cmd: String) {
         let command = cmd.split_whitespace().next().unwrap_or_default();
+        let immediate_while_busy = matches!(
+            command,
+            "/clear"
+                | "/c"
+                | "/mode"
+                | "/m"
+                | "/thinking"
+                | "/t"
+                | "/effort"
+                | "/e"
+                | "/attach"
+                | "/att"
+                | "/sessions"
+                | "/ls"
+                | "/help"
+                | "/h"
+                | "/?"
+        );
         if matches!(
             self.status,
             AppStatus::Generating | AppStatus::WaitingApproval | AppStatus::WaitingUserInput
-        ) || matches!(command, "/compact" | "/cmp" | "/mcp")
+        ) && !immediate_while_busy
+            || matches!(command, "/compact" | "/cmp" | "/mcp")
         {
             let priority = if matches!(command, "/compact" | "/cmp") {
                 CommandPriority::High
@@ -2680,6 +2796,148 @@ impl App {
         };
         let model_idx = *modal.filtered_indices.get(modal.selected)?;
         modal.all_models.get(model_idx).cloned()
+    }
+
+    fn normalize_reasoning_effort_arg(value: &str) -> std::result::Result<Option<String>, String> {
+        let normalized = value.trim().to_lowercase();
+        if normalized.is_empty()
+            || matches!(normalized.as_str(), "auto" | "default" | "clear" | "off")
+        {
+            return Ok(None);
+        }
+
+        if matches!(
+            normalized.as_str(),
+            "minimal" | "low" | "medium" | "high" | "max" | "none" | "xhigh"
+        ) {
+            return Ok(Some(normalized));
+        }
+
+        Err(format!(
+            "Effort '{}' desconocido. Valores posibles: auto | none | minimal | low | medium | high | max | xhigh",
+            value
+        ))
+    }
+
+    fn current_reasoning_effort_status(&mut self) -> String {
+        match Self::resolved_connection_mode().as_str() {
+            "server" => match self.refresh_server_backend_state() {
+                Ok(state) => {
+                    let current = state
+                        .providers
+                        .iter()
+                        .find(|provider| provider.id == state.active_provider_id)
+                        .and_then(|provider| provider.reasoning_effort.clone())
+                        .unwrap_or_else(|| "auto".into());
+                    format!(
+                        "Reasoning effort actual: {}  ·  provider: {}",
+                        current,
+                        Self::server_provider_display_name(&state)
+                    )
+                }
+                Err(error) => format!("No se pudo leer el effort del server: {}", error),
+            },
+            _ => match Self::current_client_connection() {
+                Ok(connection) => {
+                    let current = connection.reasoning_effort.unwrap_or_else(|| "auto".into());
+                    format!("Reasoning effort actual: {}", current)
+                }
+                Err(error) => format!("No se pudo leer el effort: {}", error),
+            },
+        }
+    }
+
+    fn set_reasoning_effort_for_current_connection(&mut self, value: Option<&str>) -> String {
+        let Some(value) = value else {
+            return self.current_reasoning_effort_status();
+        };
+
+        let effort = match Self::normalize_reasoning_effort_arg(value) {
+            Ok(effort) => effort,
+            Err(error) => return error,
+        };
+
+        let label = effort.as_deref().unwrap_or("auto");
+
+        // Warn if the chosen effort isn't valid for the current provider/model
+        let provider_warning = if let Some(effort_str) = effort.as_deref() {
+            let (provider_id, model) = self.server_backend_state.as_ref()
+                .map(|s| {
+                    let pid = s.active_provider_id.clone();
+                    let mid = s.active_model.clone().unwrap_or_default();
+                    (pid, mid)
+                })
+                .unwrap_or_default();
+            let (valid, provider_name) = valid_efforts_for_provider(&provider_id, &model);
+            if !valid.contains(&effort_str) {
+                Some(format!(
+                    "  ⚠ '{}' podría no ser válido para {} — valores recomendados: {}",
+                    effort_str, provider_name, valid.join(" | ")
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        match Self::resolved_connection_mode().as_str() {
+            "server" => {
+                let server_url = Self::resolved_server_url();
+                let active_provider_id = self
+                    .server_backend_state
+                    .as_ref()
+                    .map(|state| state.active_provider_id.clone())
+                    .or_else(|| {
+                        self.refresh_server_backend_state()
+                            .ok()
+                            .map(|state| state.active_provider_id)
+                    });
+
+                match active_provider_id {
+                    Some(provider_id) => match Self::update_server_backend_reasoning_effort(
+                        &server_url,
+                        &provider_id,
+                        effort.as_deref(),
+                    ) {
+                        Ok(updated) => {
+                            self.update_server_backend_cache(updated.clone());
+                            let base = format!(
+                                "Reasoning effort activo: {}  ·  provider: {}",
+                                label,
+                                Self::server_provider_display_name(&updated)
+                            );
+                            if let Some(warn) = provider_warning {
+                                format!("{}{}", base, warn)
+                            } else {
+                                base
+                            }
+                        }
+                        Err(error) => {
+                            format!(
+                                "No se pudo cambiar el reasoning effort en el server: {}",
+                                error
+                            )
+                        }
+                    },
+                    None => "No se pudo resolver el provider activo del server.".into(),
+                }
+            }
+            _ => match self.update_client_connection(|connection| {
+                connection.mode = Some("direct".into());
+                connection.reasoning_effort = effort.clone();
+            }) {
+                Ok(path) => {
+                    let base = format!("Reasoning effort activo: {}  —  guardado en {}", label, path);
+                    if let Some(warn) = provider_warning {
+                        format!("{}{}", base, warn)
+                    } else {
+                        base
+                    }
+                }
+                Err(error) => format!("No se pudo guardar el reasoning effort: {}", error),
+            },
+        }
     }
 
     fn set_model_for_current_connection(&mut self, model: &str) -> String {
@@ -3253,11 +3511,8 @@ impl App {
                     Ok(state) => {
                         let active = state.active_provider_id.clone();
                         // IDs ya configurados en el server
-                        let configured_ids: std::collections::HashSet<String> = state
-                            .providers
-                            .iter()
-                            .map(|p| p.id.clone())
-                            .collect();
+                        let configured_ids: std::collections::HashSet<String> =
+                            state.providers.iter().map(|p| p.id.clone()).collect();
 
                         let mut entries: Vec<ProviderPickerEntry> = state
                             .providers
@@ -3265,8 +3520,7 @@ impl App {
                             .map(|provider| ProviderPickerEntry {
                                 label: provider.label.clone(),
                                 detail: format!(
-                                    "{} · {} · {}",
-                                    provider_kind_label(&provider.provider),
+                                    "{} · {}",
                                     provider
                                         .active_model
                                         .clone()
@@ -3547,6 +3801,7 @@ impl App {
                 last_updated: session.updated_at.to_rfc3339(),
             });
             s.messages = messages;
+            s.scroll_offset = usize::MAX;
         }
         // Build a temp Session for away_summary/save_history
         let temp_session = session;
@@ -3560,13 +3815,23 @@ impl App {
                 .unwrap_or_else(|_| updated_at);
             let _temp = Session {
                 id: session_entry.id.clone(),
-                name: session_entry.title.clone().unwrap_or_else(|| "Blazer Session".into()),
+                name: session_entry
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| "Blazer Session".into()),
                 preview: session_entry.preview.clone(),
                 mode: s.mode.clone(),
-                workspace: session_entry.project_dir.clone().unwrap_or_else(|| ".".into()),
+                workspace: session_entry
+                    .project_dir
+                    .clone()
+                    .unwrap_or_else(|| ".".into()),
                 created_at,
                 updated_at,
-                message_count: s.messages.iter().filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant)).count(),
+                message_count: s
+                    .messages
+                    .iter()
+                    .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
+                    .count(),
                 ephemeral: false,
             };
         }
@@ -3962,28 +4227,27 @@ impl App {
             }
         }
 
-        self.active_session()
-            .map_or(Vec::new(), |s| {
-                s.messages
-                    .iter()
-                    .filter_map(|message| match message.role {
-                        MessageRole::User => Some(SessionEntry::User {
-                            content: message.content.clone(),
-                            ts: now_ts(),
-                        }),
-                        MessageRole::Assistant => Some(SessionEntry::Assistant {
-                            content: message.content.clone(),
-                            thinking: None,
-                            ts: now_ts(),
-                            input_tokens: None,
-                            output_tokens: None,
-                            model: None,
-                            provider: None,
-                        }),
-                        MessageRole::System => None,
-                    })
-                    .collect()
-            })
+        self.active_session().map_or(Vec::new(), |s| {
+            s.messages
+                .iter()
+                .filter_map(|message| match message.role {
+                    MessageRole::User => Some(SessionEntry::User {
+                        content: message.content.clone(),
+                        ts: now_ts(),
+                    }),
+                    MessageRole::Assistant => Some(SessionEntry::Assistant {
+                        content: message.content.clone(),
+                        thinking: None,
+                        ts: now_ts(),
+                        input_tokens: None,
+                        output_tokens: None,
+                        model: None,
+                        provider: None,
+                    }),
+                    MessageRole::System => None,
+                })
+                .collect()
+        })
     }
 
     fn estimated_context_tokens(&self, next_user_input: Option<&str>) -> usize {
@@ -4000,11 +4264,16 @@ impl App {
         let cwd = std::env::current_dir().ok();
         let profile = Self::current_prompt_profile(connection_mode.as_str());
         let base_prompt = build_system_prompt_with_workspace(&profile, cwd.as_deref());
-        let permission_mode = match self.active_session().map_or("chat".to_string(), |s| s.mode.clone()).as_str() {
+        let permission_mode = match self
+            .active_session()
+            .map_or("chat".to_string(), |s| s.mode.clone())
+            .as_str()
+        {
             "auto" => PermissionMode::BypassPermissions,
             "plan" => PermissionMode::Plan,
             "edit" => PermissionMode::AcceptEdits,
-            "ask" | "chat" | "question" => PermissionMode::Default,
+            "ask" => PermissionMode::Ask,
+            "chat" | "question" => PermissionMode::Default,
             _ => PermissionMode::Default,
         };
         let prompt_tools = prompt_tools_from_host_manifest(None);
@@ -4016,13 +4285,20 @@ impl App {
         ))
     }
 
-    fn should_auto_compact(&self, next_user_input: &str) -> Option<(codex_core::CompactionLevel, usize, usize)> {
+    fn should_auto_compact(
+        &self,
+        next_user_input: &str,
+    ) -> Option<(codex_core::CompactionLevel, usize, usize)> {
         let current_tokens = self.estimated_context_tokens(Some(next_user_input));
         let max_context_tokens = self.resolved_max_context_tokens();
-        let enough_history = self
-            .active_session()
-            .map_or(0, |s| s.messages.iter().filter(|message| matches!(message.role, MessageRole::User | MessageRole::Assistant)).count())
-            >= 4;
+        let enough_history = self.active_session().map_or(0, |s| {
+            s.messages
+                .iter()
+                .filter(|message| {
+                    matches!(message.role, MessageRole::User | MessageRole::Assistant)
+                })
+                .count()
+        }) >= 4;
 
         if !enough_history {
             return None;
@@ -4393,10 +4669,12 @@ impl App {
 
     async fn handle_command_async(&mut self, cmd: &str) {
         match cmd.split_whitespace().next().unwrap_or_default() {
-            "/compact" | "/cmp" => match self.compact_current_session(false, None, None, None).await {
-                Ok(_) => {}
-                Err(error) => self.push_system_message(error),
-            },
+            "/compact" | "/cmp" => {
+                match self.compact_current_session(false, None, None, None).await {
+                    Ok(_) => {}
+                    Err(error) => self.push_system_message(error),
+                }
+            }
             "/mcp" => {
                 let message = self.handle_mcp_command_async(cmd).await;
                 if !message.trim().is_empty() {
@@ -4411,11 +4689,10 @@ impl App {
         server_url: String,
         content: String,
         session_id: Option<String>,
+        mode: String,
         images: Vec<codex_common::llm::ImageAttachment>,
         tx: tokio::sync::mpsc::Sender<AgentMessage>,
         mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<WsMessage>,
-        tool_executor: Arc<codex_core::ToolExecutor>,
-        ws_tx: tokio::sync::mpsc::UnboundedSender<WsMessage>,
     ) -> std::result::Result<(), String> {
         let ws_url = Self::server_chat_ws_url(&server_url);
         tracing::info!(url = %ws_url, "connecting to server WS");
@@ -4444,6 +4721,7 @@ impl App {
         let request = ClientMessage::Message {
             content,
             session_id,
+            mode: Some(Self::normalize_mode_value(&mode)),
             attachments: attachment_data_urls,
             attachment_ids: vec![],
             surface: Some(ClientSurface::Tui),
@@ -4534,35 +4812,10 @@ impl App {
                             name,
                             args,
                             requires_approval,
-                            session_id: req_session_id,
+                            ..
                         } => {
-                            // Execute tool locally and send ToolResult back through WS
-                            let tool_id = id.clone();
-                            let tool_name = name.clone();
-                            let executor = Arc::clone(&tool_executor);
-                            let ws_tx = ws_tx.clone();
-                            let tool_type = codex_common::ToolType::from_name(&name);
-                            let args_for_spawn = args.clone();
-                            tokio::spawn(async move {
-                                let result = match tool_type {
-                                    Some(tt) => executor.execute(tt, args_for_spawn).await,
-                                    None => Err(anyhow::anyhow!("Unknown tool: {}", tool_name)),
-                                };
-                                let (output, is_error) = match result {
-                                    Ok(r) => (r.output, false),
-                                    Err(e) => (e.to_string(), true),
-                                };
-                                let msg = ClientMessage::ToolResult {
-                                    id: tool_id,
-                                    output,
-                                    is_error,
-                                    session_id: req_session_id,
-                                };
-                                if let Ok(json) = serde_json::to_string(&msg) {
-                                    let _ = ws_tx.send(WsMessage::Text(json.into()));
-                                }
-                            });
-                            // Still forward as ToolRequest for TUI display
+                            // Forward to the TUI first. The approval handler decides whether
+                            // this tool may execute locally and sends ToolResult back to the server.
                             Some(AgentMessage::ToolRequest {
                                 tool_id: id,
                                 tool_name: name,
@@ -4626,7 +4879,7 @@ impl App {
                             agent_msg,
                             AgentMessage::ResponseComplete { .. } | AgentMessage::Error { .. }
                         );
-                        tracing::debug!(msg_type = ?std::mem::discriminant(&agent_msg), terminal, "sending agent event to TUI");
+                        tracing::debug!(msg_type = agent_message_kind(&agent_msg), terminal, "sending agent event to TUI");
                         tx.send(agent_msg)
                             .await
                             .map_err(|e| {
@@ -4701,7 +4954,7 @@ impl App {
     }
 
     fn client_config_path_for_write() -> std::result::Result<std::path::PathBuf, String> {
-        if let Some(path) = Self::find_client_config_path() {
+        if let Some(path) = find_client_config_path() {
             return Ok(path);
         }
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
@@ -4730,6 +4983,9 @@ impl App {
                     api_key: None,
                     api_key_env: None,
                     api_format: None,
+                    reasoning_effort: current
+                        .as_ref()
+                        .and_then(|cfg| cfg.reasoning_effort.clone()),
                 }),
                 workspace: None,
             }
@@ -4949,11 +5205,14 @@ impl App {
     fn close_modal(&mut self) {
         self.modal = None;
         self.modal_scroll = 0;
+        self.modal_rendered_area = None;
     }
 
     /// Indices into COMMANDS that match the current input prefix (after `/`)
     fn filtered_commands(&self) -> Vec<usize> {
-        let input = self.active_session().map_or(String::new(), |s| s.input.clone());
+        let input = self
+            .active_session()
+            .map_or(String::new(), |s| s.input.clone());
         let Some(prefix) = slash_menu_query(&input) else {
             return vec![];
         };
@@ -5002,7 +5261,9 @@ impl App {
 
     /// Text after the last '@' up to cursor (the mention filter)
     fn get_mention_filter(&self) -> String {
-        let input = self.active_session().map_or(String::new(), |s| s.input.clone());
+        let input = self
+            .active_session()
+            .map_or(String::new(), |s| s.input.clone());
         let cursor = self.active_session().map_or(0, |s| s.input_cursor);
         let before = &input[..cursor];
         if let Some(at_pos) = before.rfind('@') {
@@ -5101,6 +5362,12 @@ impl App {
                 let id = approval.id.clone();
                 let args = approval.args.clone();
                 let tool_name_log = approval.tool_name.clone();
+                let server_session_id = s
+                    .session
+                    .as_ref()
+                    .map(|session| session.id.clone())
+                    .or_else(|| session_id.clone())
+                    .unwrap_or_default();
                 tokio::spawn(async move {
                     tracing::debug!(tool = %tool_name_log, id = %id, "local tool execution starting");
                     let (output, is_error) = match executor.execute(tool_type, args).await {
@@ -5115,7 +5382,8 @@ impl App {
                         id,
                         output,
                         is_error,
-                        session_id: session_id.clone().unwrap_or_default(),
+                        approval_origin: Some("approved_by_user".to_string()),
+                        session_id: server_session_id,
                     }) {
                         let _ = ws_tx.send(WsMessage::Text(json.into()));
                     }
@@ -5137,7 +5405,11 @@ impl App {
     }
 
     async fn deny_pending_tool(&mut self) {
-        let s = match self.active_session_id.as_ref().and_then(|id| self.sessions.get_mut(id)) {
+        let s = match self
+            .active_session_id
+            .as_ref()
+            .and_then(|id| self.sessions.get_mut(id))
+        {
             Some(s) => s,
             None => return,
         };
@@ -5180,15 +5452,18 @@ impl App {
         tool_name: String,
         args: serde_json::Value,
     ) {
-        let s = match self.active_session_id.as_ref().and_then(|id| self.sessions.get(id)) {
+        let s = match self
+            .active_session_id
+            .as_ref()
+            .and_then(|id| self.sessions.get(id))
+        {
             Some(s) => s,
             None => return,
         };
-        // Direct mode — local agent handles execution after approval.
-        if let Some(tx) = &s.agent_host_tx {
-            let _ = tx.send(HostMessage::ApproveTool {
-                tool_id: tool_id.clone(),
-            });
+        // Direct mode: if the agent marked the request as not requiring approval,
+        // it is already executing. Do not enqueue a stale approval message.
+        if s.agent_host_tx.is_some() && self.server_ws_tx.is_none() {
+            return;
         }
 
         // Server mode — execute locally and return the result.
@@ -5196,7 +5471,13 @@ impl App {
             if let Some(tool_type) = ToolType::from_name(&tool_name) {
                 let executor = Arc::clone(&self.tool_executor);
                 let id = tool_id.clone();
-                let session_id = self.active_session_id.clone().unwrap_or_default();
+                let mode = Self::normalize_mode_value(&s.mode);
+                let server_session_id = s
+                    .session
+                    .as_ref()
+                    .map(|session| session.id.clone())
+                    .or_else(|| self.active_session_id.clone())
+                    .unwrap_or_default();
                 tokio::spawn(async move {
                     let (output, is_error) = match executor.execute(tool_type, args).await {
                         Ok(r) => (r.output, false),
@@ -5206,7 +5487,8 @@ impl App {
                         id,
                         output,
                         is_error,
-                        session_id,
+                        approval_origin: Some(format!("autoapproved_by_mode:{}", mode)),
+                        session_id: server_session_id,
                     }) {
                         let _ = ws_tx.send(WsMessage::Text(json.into()));
                     }
@@ -5223,14 +5505,18 @@ impl App {
     }
 
     fn submit_pending_user_answer(&mut self) {
-        let Some(question) = self.active_session().and_then(|s| s.pending_user_question.as_ref()) else {
+        let Some(question) = self
+            .active_session()
+            .and_then(|s| s.pending_user_question.as_ref())
+        else {
             return;
         };
 
         let question_text = question.question.trim().to_string();
-        let typed_answer = self.active_session().map_or(String::new(), |s| s.input.clone()).trim().to_string();
-        let answer = if !typed_answer.is_empty() {
-            typed_answer
+        let is_freeform_selected = question.allow_freeform
+            && question.selected_option == Some(question.options.len());
+        let answer = if is_freeform_selected {
+            question.freeform_input.trim().to_string()
         } else if let Some(index) = question.selected_option {
             question.options.get(index).cloned().unwrap_or_default()
         } else {
@@ -5242,9 +5528,24 @@ impl App {
             return;
         }
 
+        let server_session_id = self
+            .active_session()
+            .and_then(|s| s.session.as_ref().map(|session| session.id.clone()))
+            .or_else(|| self.active_session_id.clone())
+            .unwrap_or_default();
+
         if let Some(s) = self.active_session_mut() {
             if let Some(tx) = &s.agent_host_tx {
                 let _ = tx.send(HostMessage::UserInputResponse(answer.clone()));
+            }
+        }
+        if let Some(ws_tx) = &self.server_ws_tx {
+            if let Ok(json) = serde_json::to_string(&ClientMessage::AnswerUserQuestion {
+                session_id: server_session_id,
+                id: String::new(),
+                answer: answer.clone(),
+            }) {
+                let _ = ws_tx.send(WsMessage::Text(json.into()));
             }
         }
 
@@ -5261,8 +5562,75 @@ impl App {
     }
 
     fn handle_click(&mut self, x: u16, y: u16) {
-        // If modal is open, any click closes it
+        // If modal is open: close only when clicking outside the modal area
         if self.modal.is_some() {
+            let inside = self.modal_rendered_area.map_or(false, |area| {
+                x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height
+            });
+            if !inside {
+                self.close_modal();
+                return;
+            }
+
+            for region in &self.clickable_regions.clone() {
+                if x >= region.rect.x
+                    && x < region.rect.x + region.rect.width
+                    && y >= region.rect.y
+                    && y < region.rect.y + region.rect.height
+                {
+                    match region.action.clone() {
+                        ClickAction::SelectProviderEntry(idx) => {
+                            if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() {
+                                modal.selected =
+                                    idx.min(modal.filtered_indices.len().saturating_sub(1));
+                                self.pending_modal_click =
+                                    Some(ClickAction::SelectProviderEntry(idx));
+                            }
+                        }
+                        ClickAction::SelectModelEntry(idx) => {
+                            if let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() {
+                                modal.selected =
+                                    idx.min(modal.filtered_indices.len().saturating_sub(1));
+                                self.pending_modal_click = Some(ClickAction::SelectModelEntry(idx));
+                            }
+                        }
+                        ClickAction::SelectSessionEntry(idx) => {
+                            if let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() {
+                                modal.selected =
+                                    idx.min(modal.filtered_indices.len().saturating_sub(1));
+                                self.pending_modal_click =
+                                    Some(ClickAction::SelectSessionEntry(idx));
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+            }
+            if let Some(action) = self.modal_click_action(x, y) {
+                match action.clone() {
+                    ClickAction::SelectProviderEntry(idx) => {
+                        if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() {
+                            modal.selected =
+                                idx.min(modal.filtered_indices.len().saturating_sub(1));
+                        }
+                    }
+                    ClickAction::SelectModelEntry(idx) => {
+                        if let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() {
+                            modal.selected =
+                                idx.min(modal.filtered_indices.len().saturating_sub(1));
+                        }
+                    }
+                    ClickAction::SelectSessionEntry(idx) => {
+                        if let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() {
+                            modal.selected =
+                                idx.min(modal.filtered_indices.len().saturating_sub(1));
+                        }
+                    }
+                    _ => {}
+                }
+                self.pending_modal_click = Some(action);
+            }
             return;
         }
 
@@ -5451,13 +5819,73 @@ impl App {
                     ClickAction::SelectCommand(_)
                     | ClickAction::SelectMention(_)
                     | ClickAction::SelectMode(_)
-                    | ClickAction::RemoveImage(_)
-                    | ClickAction::PreviewImage(_) => {
+                    | ClickAction::PreviewImage(_)
+                    | ClickAction::SelectProviderEntry(_)
+                    | ClickAction::SelectModelEntry(_)
+                    | ClickAction::SelectSessionEntry(_) => {
                         // Handled in the global first-pass or their respective popup blocks
                     }
                 }
                 break;
             }
+        }
+    }
+
+    fn modal_click_action(&self, x: u16, y: u16) -> Option<ClickAction> {
+        let area = self.modal_rendered_area?;
+        if x < area.x || x >= area.x + area.width || y < area.y || y >= area.y + area.height {
+            return None;
+        }
+
+        let inner = area.inner(&ratatui::layout::Margin {
+            vertical: 1,
+            horizontal: 1,
+        });
+        let list_y = inner.y.saturating_add(4);
+        if y < list_y {
+            return None;
+        }
+
+        match self.modal.as_ref()? {
+            AppModal::ModelPicker(modal) => {
+                let visual_idx = y.saturating_sub(list_y) as usize;
+                (visual_idx < modal.filtered_indices.len())
+                    .then_some(ClickAction::SelectModelEntry(visual_idx))
+            }
+            AppModal::SessionPicker(modal) => {
+                let visual_idx = (y.saturating_sub(list_y) / 2) as usize;
+                (visual_idx < modal.filtered_indices.len())
+                    .then_some(ClickAction::SelectSessionEntry(visual_idx))
+            }
+            AppModal::ProviderPicker(modal) => {
+                if modal.api_key_step.is_some() {
+                    return None;
+                }
+                let first_addable_pos = modal
+                    .filtered_indices
+                    .iter()
+                    .enumerate()
+                    .find(|(_, &idx)| {
+                        modal.entries[idx].source == ProviderPickerSource::ServerAddable
+                    })
+                    .map(|(pos, _)| pos);
+
+                let mut row = list_y;
+                for (visual_idx, _) in modal.filtered_indices.iter().enumerate() {
+                    if Some(visual_idx) == first_addable_pos {
+                        if y == row {
+                            return None;
+                        }
+                        row = row.saturating_add(1);
+                    }
+                    if y >= row && y < row.saturating_add(2) {
+                        return Some(ClickAction::SelectProviderEntry(visual_idx));
+                    }
+                    row = row.saturating_add(2);
+                }
+                None
+            }
+            _ => None,
         }
     }
 
@@ -5498,7 +5926,9 @@ impl App {
 
         // Finalize any orphaned streaming response before starting a new turn
         {
-            let has_stream = self.active_session().map_or(false, |s| s.streaming_response.is_some());
+            let has_stream = self
+                .active_session()
+                .map_or(false, |s| s.streaming_response.is_some());
             if has_stream {
                 self.finalize_streaming_message();
             }
@@ -5524,9 +5954,25 @@ impl App {
             }
         }
 
-        // Push user message
+        // Push user message, including any image attachments for display
         if let Some(s) = self.active_session_mut() {
-            s.messages.push(ChatMessage::new_user(user_input.clone()));
+            let mut msg = ChatMessage::new_user(user_input.clone());
+            for img in &pending_images {
+                let name = std::path::Path::new(&img.path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| img.path.clone());
+                let size = std::fs::metadata(&img.path).map(|m| m.len()).ok();
+                msg.attachments.push(codex_common::ChatAttachment {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name,
+                    mime_type: Some(img.mime_type.clone()),
+                    kind: Some("image".to_string()),
+                    relative_path: Some(img.path.clone()),
+                    size_bytes: size,
+                });
+            }
+            s.messages.push(msg);
         }
 
         let session_id = self.ensure_session().id.clone();
@@ -5547,17 +5993,27 @@ impl App {
             "server" => {
                 let input = user_input.clone();
                 let session_id = session_id.clone();
+                let mode = self.active_session().map_or_else(
+                    || "chat".to_string(),
+                    |s| Self::normalize_mode_value(&s.mode),
+                );
                 let server_url = Self::resolved_server_url();
                 tracing::info!(server_url = %server_url, session_id = %session_id, "sending message via server WS");
                 let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
                 self.server_ws_tx = Some(cmd_tx.clone());
-                let tool_executor = Arc::clone(&self.tool_executor);
                 let images = pending_images.clone();
                 tokio::spawn(async move {
                     tracing::debug!("stream_via_server task started");
-                    if let Err(message) =
-                        Self::stream_via_server(server_url, input, Some(session_id), images, tx.clone(), cmd_rx, tool_executor, cmd_tx)
-                            .await
+                    if let Err(message) = Self::stream_via_server(
+                        server_url,
+                        input,
+                        Some(session_id),
+                        mode,
+                        images,
+                        tx.clone(),
+                        cmd_rx,
+                    )
+                    .await
                     {
                         tracing::error!(error = %message, "stream_via_server error");
                         let _ = tx.send(AgentMessage::Error { message }).await;
@@ -5573,7 +6029,7 @@ impl App {
                     let mut count = 0usize;
                     while let Some(msg) = rx.recv().await {
                         count += 1;
-                        tracing::debug!(session = %sid, n = count, msg_type = ?std::mem::discriminant(&msg), "forwarding agent event");
+                        tracing::debug!(session = %sid, n = count, msg_type = agent_message_kind(&msg), "forwarding agent event");
                         if events_tx.send((sid.clone(), msg)).is_err() {
                             tracing::warn!(session = %sid, "session_events_tx closed, stopping forwarder");
                             break;
@@ -5599,16 +6055,19 @@ impl App {
                     base_url: llm.endpoint,
                     api_key: llm.api_key,
                     model_name: Some(llm.model),
+                    reasoning_effort: llm.reasoning_effort,
                     ..ProviderConfig::default()
                 };
                 let provider = create_provider(config);
                 let cwd = std::env::current_dir().ok();
-                let mode_str = self.active_session().map_or("chat".to_string(), |s| s.mode.clone());
+                let mode_str = self
+                    .active_session()
+                    .map_or("chat".to_string(), |s| s.mode.clone());
                 let permission_mode = match mode_str.as_str() {
                     "auto" => PermissionMode::BypassPermissions,
                     "plan" => PermissionMode::Plan,
                     "edit" => PermissionMode::AcceptEdits,
-                    "ask" => PermissionMode::Default,
+                    "ask" => PermissionMode::Ask,
                     _ => PermissionMode::Default,
                 };
                 let workspace_dir = cwd
@@ -5624,7 +6083,9 @@ impl App {
                     .map(|h| h.join(".blazer").join("memory"))
                     .unwrap_or_else(|| std::path::PathBuf::from(".blazer/memory"));
                 let _ = std::fs::create_dir_all(&global_memory_dir);
-                let workspace_memory_dir = workspace_dir.join(".blazer").join("memory");
+                let workspace_memory_dir = codex_core::blazer_workspaces_dir()
+                    .join(codex_core::workspace_id_from_path(&workspace_dir))
+                    .join("memory");
                 let _ = std::fs::create_dir_all(&workspace_memory_dir);
 
                 let base_system_prompt = build_system_prompt_with_workspace(
@@ -5663,6 +6124,7 @@ impl App {
                     session_id.clone(),
                     Some(workspace_dir.clone()),
                 );
+                let lsp_hook_dir = workspace_dir.clone();
                 let mut builder = AgentBuilder::new()
                     .main_provider(provider)
                     .system_prompt(system_prompt)
@@ -5678,13 +6140,20 @@ impl App {
                         session_store_dir,
                         session_id.clone(),
                     )))
+                    .with_hook(LspDiagnosticsHook::new(
+                        lsp_hook_dir,
+                        3,
+                        3000,
+                    ))
                     .with_hook(Arc::new(user_hooks));
-                let builder_mode = self.active_session().map_or("chat".to_string(), |s| s.mode.clone());
+                let builder_mode = self
+                    .active_session()
+                    .map_or("chat".to_string(), |s| s.mode.clone());
                 builder = match builder_mode.as_str() {
                     "auto" => builder.use_builtin_agent("build"),
                     "plan" => builder.use_builtin_agent("plan"),
                     "edit" => builder.permission_mode(PermissionMode::AcceptEdits),
-                    "ask" => builder.permission_mode(PermissionMode::Default),
+                    "ask" => builder.permission_mode(PermissionMode::Ask),
                     "chat" | "question" => builder.permission_mode(PermissionMode::Default),
                     _ => builder,
                 };
@@ -5734,22 +6203,29 @@ impl App {
             return;
         }
         let is_active = self.active_session_id.as_deref() == Some(session_id);
-        tracing::debug!(session_id = %session_id, is_active, msg_type = ?std::mem::discriminant(&msg), "agent event received");
+        tracing::debug!(session_id = %session_id, is_active, msg_type = agent_message_kind(&msg), "agent event received");
 
         match msg {
             AgentMessage::ThinkingChunk(content) => {
                 // Check if we need to roll the stream (inspect the target session, not active)
-                let should_roll = self.sessions.get(session_id).and_then(|s| s.streaming_response.as_ref()).is_some_and(|stream| {
-                    !stream.tool_results.is_empty()
-                        && stream.thinking.trim().is_empty()
-                        && stream.content.trim().is_empty()
-                });
+                let should_roll = self
+                    .sessions
+                    .get(session_id)
+                    .and_then(|s| s.streaming_response.as_ref())
+                    .is_some_and(|stream| {
+                        !stream.tool_results.is_empty()
+                            && stream.thinking.trim().is_empty()
+                            && stream.content.trim().is_empty()
+                    });
                 if should_roll {
                     if is_active {
                         self.finalize_streaming_message();
                     } else {
                         // Finalize streaming for this background session directly
-                        let stream = self.sessions.get_mut(session_id).and_then(|s| s.streaming_response.take());
+                        let stream = self
+                            .sessions
+                            .get_mut(session_id)
+                            .and_then(|s| s.streaming_response.take());
                         if let Some(stream) = stream {
                             if let Some(s) = self.sessions.get_mut(session_id) {
                                 let id = uuid::Uuid::new_v4().to_string();
@@ -5763,7 +6239,11 @@ impl App {
                                     id,
                                     role: MessageRole::Assistant,
                                     content: stream.content,
-                                    thinking: if stream.thinking.is_empty() { None } else { Some(stream.thinking) },
+                                    thinking: if stream.thinking.is_empty() {
+                                        None
+                                    } else {
+                                        Some(stream.thinking)
+                                    },
                                     tools: stream.tool_results,
                                     attachments: vec![],
                                     timestamp: chrono::Local::now().into(),
@@ -5789,16 +6269,23 @@ impl App {
                 }
             }
             AgentMessage::ResponseChunk(content) => {
-                let should_roll = self.sessions.get(session_id).and_then(|s| s.streaming_response.as_ref()).is_some_and(|stream| {
-                    !stream.tool_results.is_empty()
-                        && stream.thinking.trim().is_empty()
-                        && stream.content.trim().is_empty()
-                });
+                let should_roll = self
+                    .sessions
+                    .get(session_id)
+                    .and_then(|s| s.streaming_response.as_ref())
+                    .is_some_and(|stream| {
+                        !stream.tool_results.is_empty()
+                            && stream.thinking.trim().is_empty()
+                            && stream.content.trim().is_empty()
+                    });
                 if should_roll {
                     if is_active {
                         self.finalize_streaming_message();
                     } else {
-                        let stream = self.sessions.get_mut(session_id).and_then(|s| s.streaming_response.take());
+                        let stream = self
+                            .sessions
+                            .get_mut(session_id)
+                            .and_then(|s| s.streaming_response.take());
                         if let Some(stream) = stream {
                             if let Some(s) = self.sessions.get_mut(session_id) {
                                 let id = uuid::Uuid::new_v4().to_string();
@@ -5812,7 +6299,11 @@ impl App {
                                     id,
                                     role: MessageRole::Assistant,
                                     content: stream.content,
-                                    thinking: if stream.thinking.is_empty() { None } else { Some(stream.thinking) },
+                                    thinking: if stream.thinking.is_empty() {
+                                        None
+                                    } else {
+                                        Some(stream.thinking)
+                                    },
                                     tools: stream.tool_results,
                                     attachments: vec![],
                                     timestamp: chrono::Local::now().into(),
@@ -5848,7 +6339,10 @@ impl App {
                         Some(s) => s,
                         None => return,
                     };
-                    (s.mode.clone(), s.session_approved.contains(&tool_name))
+                    (
+                        Self::normalize_mode_value(&s.mode),
+                        s.session_approved.contains(&tool_name),
+                    )
                 };
                 tracing::debug!(
                     tool = %tool_name,
@@ -5860,32 +6354,80 @@ impl App {
                 let tt = ToolType::from_name(&tool_name).unwrap_or(ToolType::Bash);
                 // is_chat_mode is based on the target session's mode, not the active one
                 let is_chat_mode = matches!(mode.as_str(), "chat" | "question");
-                let needs_approval = if session_approved_contains {
-                    false
-                } else if mode == "ask" {
-                    true
-                } else if is_chat_mode {
-                    if tt.is_read_only() {
-                        false
-                    } else if let Some(perms) = &self.permissions {
-                        perms.should_approve(&tt, &args)
-                    } else {
-                        requires_approval
+                let needs_approval = match mode.as_str() {
+                    // Ask mode means every normal tool asks every time. ask_user itself
+                    // must remain executable or the model cannot ask the user anything.
+                    "ask" => !matches!(tt, ToolType::AskUser),
+                    "auto" => false,
+                    "edit" => {
+                        if session_approved_contains {
+                            false
+                        } else {
+                            !matches!(
+                                tt,
+                                ToolType::ReadFile
+                                    | ToolType::ListDir
+                                    | ToolType::Grep
+                                    | ToolType::Glob
+                                    | ToolType::Search
+                                    | ToolType::Lsp
+                                    | ToolType::ToolSearch
+                                    | ToolType::HostCapabilities
+                                    | ToolType::ArtifactList
+                                    | ToolType::ArtifactRead
+                                    | ToolType::TodoRead
+                                    | ToolType::WriteFile
+                                    | ToolType::EditFile
+                                    | ToolType::MoveFile
+                                    | ToolType::CopyFile
+                            )
+                        }
                     }
-                } else {
-                    requires_approval
+                    "plan" => !matches!(
+                        tt,
+                        ToolType::ReadFile
+                            | ToolType::ListDir
+                            | ToolType::Grep
+                            | ToolType::Glob
+                            | ToolType::Search
+                            | ToolType::Lsp
+                            | ToolType::ToolSearch
+                            | ToolType::HostCapabilities
+                            | ToolType::ArtifactList
+                            | ToolType::ArtifactRead
+                            | ToolType::TodoRead
+                            | ToolType::AskUser
+                    ),
+                    _ if session_approved_contains => false,
+                    _ if is_chat_mode => {
+                        if tt.is_read_only() {
+                            false
+                        } else if let Some(perms) = &self.permissions {
+                            perms.should_approve(&tt, &args)
+                        } else {
+                            requires_approval
+                        }
+                    }
+                    _ => requires_approval,
                 };
 
                 // Roll stream before tool if needed (for the target session)
-                let should_roll = self.sessions.get(session_id).and_then(|s| s.streaming_response.as_ref()).is_some_and(|stream| {
-                    !stream.thinking.trim().is_empty() || !stream.content.trim().is_empty()
-                });
+                let should_roll = self
+                    .sessions
+                    .get(session_id)
+                    .and_then(|s| s.streaming_response.as_ref())
+                    .is_some_and(|stream| {
+                        !stream.thinking.trim().is_empty() || !stream.content.trim().is_empty()
+                    });
                 if should_roll {
                     if is_active {
                         self.finalize_streaming_message();
                         self.begin_streaming_segment();
                     } else {
-                        let stream = self.sessions.get_mut(session_id).and_then(|s| s.streaming_response.take());
+                        let stream = self
+                            .sessions
+                            .get_mut(session_id)
+                            .and_then(|s| s.streaming_response.take());
                         if let Some(stream) = stream {
                             if let Some(s) = self.sessions.get_mut(session_id) {
                                 let id = uuid::Uuid::new_v4().to_string();
@@ -5899,7 +6441,11 @@ impl App {
                                     id,
                                     role: MessageRole::Assistant,
                                     content: stream.content,
-                                    thinking: if stream.thinking.is_empty() { None } else { Some(stream.thinking) },
+                                    thinking: if stream.thinking.is_empty() {
+                                        None
+                                    } else {
+                                        Some(stream.thinking)
+                                    },
                                     tools: stream.tool_results,
                                     attachments: vec![],
                                     timestamp: chrono::Local::now().into(),
@@ -5929,7 +6475,8 @@ impl App {
                     s.tool_start_times.insert(tool_id.clone(), Instant::now());
 
                     if let Some(ref mut stream) = s.streaming_response {
-                        let tool = Self::ensure_tool_entry(stream, &tool_id, &tool_name, args.clone());
+                        let tool =
+                            Self::ensure_tool_entry(stream, &tool_id, &tool_name, args.clone());
                         tool.status = if needs_approval {
                             ToolStatus::AwaitingApproval
                         } else {
@@ -5947,6 +6494,9 @@ impl App {
                         "ToolRequest needs_approval decision"
                     );
                     if needs_approval {
+                        if is_active {
+                            s.scroll_offset = usize::MAX;
+                        }
                         s.pending_approvals.push(PendingApproval {
                             id: tool_id,
                             tool_name,
@@ -5961,7 +6511,11 @@ impl App {
                     }
                 }
                 if is_active {
-                    self.status = AppStatus::WaitingApproval;
+                    self.status = if needs_approval {
+                        AppStatus::WaitingApproval
+                    } else {
+                        AppStatus::Generating
+                    };
                 }
                 self.approval_selected = 0;
                 self.deny_input = None;
@@ -6029,11 +6583,20 @@ impl App {
                 allow_freeform,
             } => {
                 if let Some(s) = self.sessions.get_mut(session_id) {
+                    // Cap predefined options: up to 7 when freeform is present (8th slot),
+                    // or up to 8 when there's no freeform entry.
+                    let max_pred = if allow_freeform { 7 } else { 8 };
+                    let options: Vec<String> = options.into_iter().take(max_pred).collect();
+                    // freeform virtual index = options.len(); initial selection = 0 (first option,
+                    // or the freeform slot itself when there are no predefined options).
+                    let initial_selected = Some(0);
                     s.pending_user_question = Some(PendingUserQuestion {
                         question,
-                        selected_option: if options.is_empty() { None } else { Some(0) },
+                        selected_option: initial_selected,
                         options,
                         allow_freeform,
+                        freeform_input: String::new(),
+                        freeform_cursor: 0,
                     });
                     s.input.clear();
                     s.input_cursor = 0;
@@ -6057,7 +6620,10 @@ impl App {
                     self.status = AppStatus::Ready;
                 } else {
                     // Finalize streaming for background session directly
-                    let stream = self.sessions.get_mut(session_id).and_then(|s| s.streaming_response.take());
+                    let stream = self
+                        .sessions
+                        .get_mut(session_id)
+                        .and_then(|s| s.streaming_response.take());
                     if let Some(mut stream) = stream {
                         if stream.content.trim().is_empty() && !stream.tool_results.is_empty() {
                             stream.content = Self::summarize_tool_activity(&stream.tool_results);
@@ -6078,7 +6644,11 @@ impl App {
                                     id,
                                     role: MessageRole::Assistant,
                                     content: stream.content,
-                                    thinking: if stream.thinking.is_empty() { None } else { Some(stream.thinking) },
+                                    thinking: if stream.thinking.is_empty() {
+                                        None
+                                    } else {
+                                        Some(stream.thinking)
+                                    },
                                     tools: stream.tool_results,
                                     attachments: vec![],
                                     timestamp: chrono::Local::now().into(),
@@ -6113,7 +6683,11 @@ impl App {
                 name,
                 preview,
             } => {
-                if self.active_session().and_then(|s| s.session.as_ref()).map_or(false, |sess| sess.id == meta_session_id) {
+                if self
+                    .active_session()
+                    .and_then(|s| s.session.as_ref())
+                    .map_or(false, |sess| sess.id == meta_session_id)
+                {
                     self.apply_local_session_metadata(Some(name), preview);
                     self.save_history();
                 }
@@ -6140,9 +6714,16 @@ impl App {
                 || !stream.tool_results.is_empty();
 
             if !has_visible_payload {
-                self.push_system_message(
-                    "El modelo no devolvió texto ni herramientas visibles para este mensaje.",
-                );
+                let suppress_warning = self.active_session_mut().map_or(false, |s| {
+                    let suppress = s.suppress_next_empty_stream_warning;
+                    s.suppress_next_empty_stream_warning = false;
+                    suppress
+                });
+                if !suppress_warning {
+                    self.push_system_message(
+                        "El modelo no devolvió texto ni herramientas visibles para este mensaje.",
+                    );
+                }
                 self.scroll_to_bottom();
                 self.save_history();
                 return;
@@ -6150,6 +6731,7 @@ impl App {
 
             let id = uuid::Uuid::new_v4().to_string();
             if let Some(s) = self.active_session_mut() {
+                s.suppress_next_empty_stream_warning = false;
                 s.collapsed_thinking.insert(id.clone());
                 for tool in &stream.tool_results {
                     if !matches!(tool.status, ToolStatus::AwaitingApproval) {
@@ -6194,7 +6776,9 @@ impl App {
             Some(s) => s,
             None => return,
         };
-        let Some(session) = &s.session else { return; };
+        let Some(session) = &s.session else {
+            return;
+        };
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let mut store = match SessionStore::new_for_project(&cwd, &session.id) {
             Ok(s) => s,
@@ -6202,9 +6786,15 @@ impl App {
         };
         let ts = now_ts();
         // Find the last user message and last assistant message.
-        let last_user = s.messages.iter().rev()
+        let last_user = s
+            .messages
+            .iter()
+            .rev()
             .find(|m| matches!(m.role, MessageRole::User));
-        let last_assistant = s.messages.iter().rev()
+        let last_assistant = s
+            .messages
+            .iter()
+            .rev()
             .find(|m| matches!(m.role, MessageRole::Assistant));
         if let Some(user_msg) = last_user {
             let _ = store.append(&SessionEntry::User {
@@ -6239,17 +6829,21 @@ impl App {
     }
 
     fn should_roll_stream_before_tool(&self) -> bool {
-        self.active_session().and_then(|s| s.streaming_response.as_ref()).is_some_and(|stream| {
-            !stream.thinking.trim().is_empty() || !stream.content.trim().is_empty()
-        })
+        self.active_session()
+            .and_then(|s| s.streaming_response.as_ref())
+            .is_some_and(|stream| {
+                !stream.thinking.trim().is_empty() || !stream.content.trim().is_empty()
+            })
     }
 
     fn should_roll_stream_after_tool_phase(&self) -> bool {
-        self.active_session().and_then(|s| s.streaming_response.as_ref()).is_some_and(|stream| {
-            !stream.tool_results.is_empty()
-                && stream.thinking.trim().is_empty()
-                && stream.content.trim().is_empty()
-        })
+        self.active_session()
+            .and_then(|s| s.streaming_response.as_ref())
+            .is_some_and(|stream| {
+                !stream.tool_results.is_empty()
+                    && stream.thinking.trim().is_empty()
+                    && stream.content.trim().is_empty()
+            })
     }
 
     fn ensure_tool_entry<'a>(
@@ -6407,6 +7001,10 @@ impl App {
                 };
                 self.push_system_message(msg);
             }
+            "/effort" | "/e" => {
+                let msg = self.set_reasoning_effort_for_current_connection(parts.get(1).copied());
+                self.push_system_message(msg);
+            }
             "/provider" | "/p" => {
                 let connection_mode = Self::resolved_connection_mode();
                 let msg = match (connection_mode.as_str(), parts.get(1).copied()) {
@@ -6490,7 +7088,9 @@ impl App {
                                 // Status display
                                 let status = match current {
                                     Some(ref id) => format!("Oracle provider: {}", id),
-                                    None => "Oracle provider: no configurado (deshabilitado)".into(),
+                                    None => {
+                                        "Oracle provider: no configurado (deshabilitado)".into()
+                                    }
                                 };
                                 if available.is_empty() {
                                     status
@@ -6530,7 +7130,9 @@ impl App {
                                     }
                                 }
                             }
-                            _ => "Usa /provider oracle <provider_id> o /provider oracle clear".into(),
+                            _ => {
+                                "Usa /provider oracle <provider_id> o /provider oracle clear".into()
+                            }
                         }
                     }
                     ("server", Some(provider_id)) if !provider_id.trim().is_empty() => {
@@ -6999,8 +7601,9 @@ impl App {
                          /compact /cmp  — Compactar historial y saltar de sesión\n\
                          /mcp ...       — Hub MCP con picker, registry y acciones del server\n\
                          /mode [modo]   — Cambiar modo o abrir el picker (actual: {})\n\
-                         /model <id>    — Cambiar modelo LLM en caliente\n\
-                         /provider      — Abrir selector de providers\n\
+                          /model <id>    — Cambiar modelo LLM en caliente\n\
+                          /effort [nivel] — Ver/cambiar thinking effort (auto|minimal|low|medium|high|max)\n\
+                          /provider      — Abrir selector de providers\n\
                          /provider ...  — Configurar provider / credenciales\n\
                          /provider models — Listar modelos del provider activo\n\
                          /provider oracle [id|clear] — Ver/cambiar oracle provider (server mode)\n\
@@ -7029,250 +7632,10 @@ impl App {
         self.save_history();
     }
 
-    fn scroll_to_bottom(&mut self) {
-        if let Some(s) = self.active_session_mut() {
-            s.scroll_offset = usize::MAX;
-        }
-    }
 
-    fn line_scroll_step(&self) -> usize {
-        self.scroll_area
-            .map(|area| (area.visible_height / 4).clamp(3, 12))
-            .unwrap_or(4)
-    }
 
-    fn page_scroll_step(&self) -> usize {
-        self.scroll_area
-            .map(|area| area.visible_height.saturating_sub(2).clamp(6, 24))
-            .unwrap_or(12)
-    }
 
-    fn modal_scroll_step(&self) -> usize {
-        self.chat_area
-            .map(|area| (area.height as usize / 3).clamp(4, 16))
-            .unwrap_or(8)
-    }
 
-    fn scroll_up_by(&mut self, lines: usize) {
-        if matches!(self.modal, Some(AppModal::ModelPicker(_))) {
-            self.move_model_picker_selection(-1);
-        } else if matches!(self.modal, Some(AppModal::ProviderPicker(_))) {
-            self.move_provider_picker_selection(-1);
-        } else if matches!(self.modal, Some(AppModal::SessionPicker(_))) {
-            self.move_session_picker_selection(-1);
-        } else if matches!(
-            self.modal,
-            Some(AppModal::McpActionPicker(_)) | Some(AppModal::McpRegistryPicker(_))
-        ) {
-            self.move_mcp_picker_selection(-1);
-        } else if self.modal.is_some() {
-            self.modal_scroll = self.modal_scroll.saturating_sub(lines.max(1));
-        } else {
-            if let Some(s) = self.active_session_mut() {
-                s.scroll_offset = s.scroll_offset.saturating_sub(lines.max(1));
-            }
-        }
-    }
-
-    fn scroll_down_by(&mut self, lines: usize) {
-        if matches!(self.modal, Some(AppModal::ModelPicker(_))) {
-            self.move_model_picker_selection(1);
-        } else if matches!(self.modal, Some(AppModal::ProviderPicker(_))) {
-            self.move_provider_picker_selection(1);
-        } else if matches!(self.modal, Some(AppModal::SessionPicker(_))) {
-            self.move_session_picker_selection(1);
-        } else if matches!(
-            self.modal,
-            Some(AppModal::McpActionPicker(_)) | Some(AppModal::McpRegistryPicker(_))
-        ) {
-            self.move_mcp_picker_selection(1);
-        } else if self.modal.is_some() {
-            self.modal_scroll = self.modal_scroll.saturating_add(lines.max(1));
-        } else {
-            if let Some(s) = self.active_session_mut() {
-                s.scroll_offset = s.scroll_offset.saturating_add(lines.max(1));
-            }
-        }
-    }
-
-    fn scroll_up(&mut self) {
-        let step = if self.modal.is_some() {
-            self.modal_scroll_step()
-        } else {
-            self.line_scroll_step()
-        };
-        self.scroll_up_by(step);
-    }
-
-    fn scroll_down(&mut self) {
-        let step = if self.modal.is_some() {
-            self.modal_scroll_step()
-        } else {
-            self.line_scroll_step()
-        };
-        self.scroll_down_by(step);
-    }
-}
-
-/// Previous UTF-8 char boundary (for Left arrow / Backspace on multi-byte input).
-fn prev_char_boundary(s: &str, cursor: usize) -> usize {
-    if cursor == 0 {
-        return 0;
-    }
-    let mut idx = cursor.saturating_sub(1);
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
-}
-
-/// Next UTF-8 char boundary (for Right arrow on multi-byte input).
-fn next_char_boundary(s: &str, cursor: usize) -> usize {
-    if cursor >= s.len() {
-        return s.len();
-    }
-    let mut idx = cursor + 1;
-    while idx < s.len() && !s.is_char_boundary(idx) {
-        idx += 1;
-    }
-    idx
-}
-
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-fn previous_word_boundary(s: &str, cursor: usize) -> usize {
-    if cursor == 0 {
-        return 0;
-    }
-
-    let chars: Vec<(usize, char)> = s.char_indices().collect();
-    let mut idx = chars.partition_point(|(byte, _)| *byte < cursor);
-
-    while idx > 0 && chars[idx - 1].1.is_whitespace() {
-        idx -= 1;
-    }
-
-    if idx > 0 && is_word_char(chars[idx - 1].1) {
-        while idx > 0 && is_word_char(chars[idx - 1].1) {
-            idx -= 1;
-        }
-    } else {
-        while idx > 0 && !chars[idx - 1].1.is_whitespace() && !is_word_char(chars[idx - 1].1) {
-            idx -= 1;
-        }
-    }
-
-    chars.get(idx).map(|(byte, _)| *byte).unwrap_or(0)
-}
-
-fn next_word_boundary(s: &str, cursor: usize) -> usize {
-    if cursor >= s.len() {
-        return s.len();
-    }
-
-    let chars: Vec<(usize, char)> = s.char_indices().collect();
-    let mut idx = chars.partition_point(|(byte, _)| *byte < cursor);
-
-    while idx < chars.len() && chars[idx].1.is_whitespace() {
-        idx += 1;
-    }
-
-    if idx < chars.len() && is_word_char(chars[idx].1) {
-        while idx < chars.len() && is_word_char(chars[idx].1) {
-            idx += 1;
-        }
-    } else {
-        while idx < chars.len() && !chars[idx].1.is_whitespace() && !is_word_char(chars[idx].1) {
-            idx += 1;
-        }
-    }
-
-    chars.get(idx).map(|(byte, _)| *byte).unwrap_or(s.len())
-}
-
-fn delete_range(text: &mut String, start: usize, end: usize) {
-    if start >= end || start >= text.len() {
-        return;
-    }
-    text.replace_range(start..end.min(text.len()), "");
-}
-
-fn try_copy_to_clipboard(text: &str) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        use std::io::Write;
-// Removed from this history: it came from another project and was rewritten later.
-            if let Some((program, args)) = parts.split_first() {
-                if let Ok(mut child) = std::process::Command::new(program)
-                    .args(args)
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
-                    if let Some(stdin) = child.stdin.as_mut() {
-                        let _ = stdin.write_all(text.as_bytes());
-                    }
-                    if child.wait().map(|status| status.success()).unwrap_or(false) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-
-    false
-}
-
-fn is_image_path(path: &str) -> bool {
-    matches!(
-        path.rsplit('.').next().unwrap_or("").to_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif"
-    )
-}
-
-/// Encode image bytes as base64 data URLs for server upload.
-/// Input: slice of (path_str, bytes) pairs.
-pub fn images_to_data_urls_sync(items: &[(&str, &[u8])]) -> Vec<String> {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    items
-        .iter()
-        .map(|(path, bytes)| {
-            let name = std::path::Path::new(path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("image.png");
-            let mime = match name.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
-                "jpg" | "jpeg" => "image/jpeg",
-                "webp" => "image/webp",
-                "gif" => "image/gif",
-                _ => "image/png",
-            };
-            let encoded = STANDARD.encode(bytes);
-            format!("data:{};name={};base64,{}", mime, name, encoded)
-        })
-        .collect()
-}
-
-/// Read image files from disk and return them as base64 data URLs.
-async fn pending_images_to_data_urls(
-    images: &[codex_common::llm::ImageAttachment],
-) -> Vec<String> {
-    let mut result = Vec::with_capacity(images.len());
-    for img in images {
-        match tokio::fs::read(&img.path).await {
-            Ok(bytes) => {
-                let path_ref: &str = &img.path;
-                let items: Vec<(&str, &[u8])> = vec![(path_ref, &bytes)];
-                let mut urls = images_to_data_urls_sync(&items);
-                result.append(&mut urls);
-            }
-            Err(_) => continue,
-        }
-    }
-    result
 }
 
 /// Delete the word to the left of the cursor. Handles modal filters and deny input.
@@ -7312,116 +7675,9 @@ fn word_delete_left(app: &mut App) {
     app.refresh_command_menu();
 }
 
-/// Returns true if the clipboard currently contains image data (not text).
-/// Used by the smart Ctrl+V handler to decide whether to attach an image or paste text.
-fn clipboard_has_image() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        // Wayland: check MIME types via wl-paste --list-types
-        if let Ok(out) = std::process::Command::new("wl-paste")
-            .arg("--list-types")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                let types = String::from_utf8_lossy(&out.stdout);
-                return types.lines().any(|t| t.trim().starts_with("image/"));
-            }
-        }
-        // X11: check via xclip TARGETS
-        if let Ok(out) = std::process::Command::new("xclip")
-            .args(["-selection", "clipboard", "-t", "TARGETS", "-o"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                let types = String::from_utf8_lossy(&out.stdout);
-                return types.lines().any(|t| t.trim().starts_with("image/"));
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // osascript clipboard info returns type names — fast, no temp file needed
-        if let Ok(out) = std::process::Command::new("osascript")
-            .args(["-e", "clipboard info"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                let info = String::from_utf8_lossy(&out.stdout).to_lowercase();
-                if info.contains("png") || info.contains("jpeg") || info.contains("tiff") {
-                    return true;
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        // PowerShell: returns "True" if clipboard has an image object
-        if let Ok(out) = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "if ((Get-Clipboard -Format Image) -ne $null) { 'true' } else { 'false' }",
-            ])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                return String::from_utf8_lossy(&out.stdout).trim() == "true";
-            }
-        }
-    }
-    false
-}
 
-/// Try to read an image from the clipboard and save it to a temp file.
-/// Returns the path to the saved file on success.
-fn try_paste_image_from_clipboard() -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        // wl-paste can output image/png directly
-        for (program, args, ext) in &[
-            ("wl-paste", vec!["--type", "image/png"], "png"),
-            ("xclip", vec!["-selection", "clipboard", "-t", "image/png", "-o"], "png"),
-        ] {
-            if let Ok(out) = std::process::Command::new(program)
-                .args(args)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .output()
-            {
-                if out.status.success() && !out.stdout.is_empty() {
-                    let path = format!("/tmp/blazer-paste-{}.{}", uuid::Uuid::new_v4(), ext);
-                    if std::fs::write(&path, &out.stdout).is_ok() {
-                        return Some(path);
-                    }
-                }
-            }
-        }
-    }
 
-    #[cfg(target_os = "macos")]
-    {
-        // pngpaste (brew install pngpaste) or osascript fallback
-        let path = format!("/tmp/blazer-paste-{}.png", uuid::Uuid::new_v4());
-        if std::process::Command::new("pngpaste")
-            .arg(&path)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-        {
-            return Some(path);
-        }
-    }
 
-    None
-}
 
 /// Build a minimal host capabilities manifest JSON for local TUI usage.
 /// Only includes the `memory` section — enough for memory_index/read/save to work.
@@ -7429,13 +7685,16 @@ fn build_local_memory_manifest(
     workspace_dir: &std::path::Path,
     global_memory_dir: &std::path::Path,
 ) -> String {
-    let workspace_memory = workspace_dir.join(".blazer").join("memory");
+    let workspace_memory = codex_core::blazer_workspaces_dir()
+        .join(codex_core::workspace_id_from_path(workspace_dir))
+        .join("memory");
     let platform_memory = global_memory_dir.join("platform").join("tui");
     serde_json::json!({
         "memory": {
             "workspace": workspace_memory.display().to_string(),
             "platform": platform_memory.display().to_string(),
             "global": global_memory_dir.display().to_string(),
+            "project_root": workspace_dir.display().to_string(),
         }
     })
     .to_string()
@@ -7459,7 +7718,11 @@ fn attach_image(path_arg: Option<&str>) -> Result<String, String> {
         for (program, args, ext) in &[
             ("wl-paste", vec!["--type", "image/png"], "png"),
             ("wl-paste", vec!["--type", "image/jpeg"], "jpg"),
-            ("xclip", vec!["-selection", "clipboard", "-t", "image/png", "-o"], "png"),
+            (
+                "xclip",
+                vec!["-selection", "clipboard", "-t", "image/png", "-o"],
+                "png",
+            ),
         ] {
             if let Ok(out) = std::process::Command::new(program)
                 .args(args)
@@ -7516,64 +7779,7 @@ fn attach_image(path_arg: Option<&str>) -> Result<String, String> {
     Err("/attach no está soportado en este sistema operativo.".to_string())
 }
 
-fn try_paste_from_clipboard() -> Option<String> {
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(out) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", "Get-Clipboard"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string();
-                // Empty result means clipboard has non-text content (e.g. an image)
-                if !text.is_empty() {
-                    return Some(text);
-                }
-            }
-        }
-    }
 
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(out) = std::process::Command::new("pbpaste")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                return Some(String::from_utf8_lossy(&out.stdout).into_owned());
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        for (program, args) in &[
-            ("wl-paste", vec!["--no-newline"]),
-            ("xclip", vec!["-selection", "clipboard", "-o"]),
-            ("xsel", vec!["--clipboard", "--output"]),
-        ] {
-            if let Ok(out) = std::process::Command::new(program)
-                .args(args)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .output()
-            {
-                if out.status.success() {
-                    // Silently drop binary content (e.g. image bytes) — caller uses Ctrl+V image path
-                    if let Ok(text) = String::from_utf8(out.stdout) {
-                        return Some(text);
-                    }
-                    return None;
-                }
-            }
-        }
-    }
-
-    None
-}
 
 pub async fn run_app<B: Backend>(
     terminal: &mut Terminal<B>,
@@ -7677,11 +7883,29 @@ pub async fn run_app<B: Backend>(
             }
         }
 
+        if let Some(action) = app.pending_modal_click.take() {
+            match action {
+                ClickAction::SelectModelEntry(_) => {
+                    let _ = app.confirm_model_picker().await;
+                }
+                ClickAction::SelectProviderEntry(_) => {
+                    let _ = app.confirm_provider_picker().await;
+                }
+                ClickAction::SelectSessionEntry(_) => {
+                    let _ = app.confirm_session_picker().await;
+                }
+                _ => {}
+            }
+        }
+
         app.process_next_queued_command().await;
 
         // During streaming throttle redraws to ~100ms so fast token streams
         // don't cause unnecessary flicker; always draw when idle.
-        let should_draw = app.active_session().and_then(|s| s.streaming_response.as_ref()).is_none()
+        let should_draw = app
+            .active_session()
+            .and_then(|s| s.streaming_response.as_ref())
+            .is_none()
             || last_draw_time.elapsed() >= Duration::from_millis(100);
         if should_draw {
             terminal.draw(|f| render::ui(f, &mut app))?;
@@ -7718,8 +7942,10 @@ pub async fn run_app<B: Backend>(
                                 continue;
                             }
                             if app.exit_prompt_until.map_or(false, |t| Instant::now() < t) {
-                                let last_session_id =
-                                    app.active_session().and_then(|s| s.session.as_ref()).map(|s| s.id.clone());
+                                let last_session_id = app
+                                    .active_session()
+                                    .and_then(|s| s.session.as_ref())
+                                    .map(|s| s.id.clone());
                                 return Ok(last_session_id); // second Ctrl+C within window → exit
                             }
                             // First Ctrl+C → open 2-second confirmation window
@@ -7738,21 +7964,38 @@ pub async fn run_app<B: Backend>(
                         }
                         (KeyCode::Char('v'), modifiers)
                             if modifiers.contains(KeyModifiers::CONTROL)
-                                && !modifiers.contains(KeyModifiers::SHIFT)
-                                && app.modal.is_none() =>
+                                && !modifiers.contains(KeyModifiers::SHIFT) =>
                         {
-                            // Smart paste: attach image if clipboard has image data, else paste text
-                            if clipboard_has_image() {
-                                if let Ok(path) = attach_image(None) {
-                                    if let Some(s) = app.active_session_mut() {
-                                        s.pending_images.push(
-                                            codex_common::llm::ImageAttachment::from_path(path),
-                                        );
+                            // Route to provider picker API key step if active
+                            let in_api_key_step = matches!(
+                                app.modal.as_ref(),
+                                Some(AppModal::ProviderPicker(m)) if m.api_key_step.is_some()
+                            );
+                            if in_api_key_step {
+                                if let Some(text) = try_paste_from_clipboard() {
+                                    if let Some(AppModal::ProviderPicker(modal)) =
+                                        app.modal.as_mut()
+                                    {
+                                        if let Some(ref mut step) = modal.api_key_step {
+                                            step.input.insert_str(step.cursor, &text);
+                                            step.cursor += text.len();
+                                        }
                                     }
                                 }
-                            } else if let Some(text) = try_paste_from_clipboard() {
-                                app.push_undo();
-                                app.insert_text_at_cursor(&text);
+                            } else if app.modal.is_none() {
+                                // Smart paste: attach image if clipboard has image data, else paste text
+                                if clipboard_has_image() {
+                                    if let Ok(path) = attach_image(None) {
+                                        if let Some(s) = app.active_session_mut() {
+                                            s.pending_images.push(
+                                                codex_common::llm::ImageAttachment::from_path(path),
+                                            );
+                                        }
+                                    }
+                                } else if let Some(text) = try_paste_from_clipboard() {
+                                    app.push_undo();
+                                    app.insert_text_at_cursor(&text);
+                                }
                             }
                         }
                         (KeyCode::Char('z'), modifiers)
@@ -7808,7 +8051,9 @@ pub async fn run_app<B: Backend>(
                             }
                         }
                         (KeyCode::Esc, _) => {
-                            let is_running = app.active_session().map_or(false, |s| s.agent_host_tx.is_some() || s.is_agent_running)
+                            let is_running = app
+                                .active_session()
+                                .map_or(false, |s| s.agent_host_tx.is_some() || s.is_agent_running)
                                 || app.status == AppStatus::Generating
                                 || app.status == AppStatus::WaitingApproval
                                 || app.status == AppStatus::WaitingUserInput;
@@ -7820,36 +8065,46 @@ pub async fn run_app<B: Backend>(
                                     s.agent_host_tx = None;
                                     s.pending_approvals.clear();
                                     s.pending_user_question = None;
+                                    s.suppress_next_empty_stream_warning = true;
                                     s.streaming_response = None;
                                 }
                                 app.status = AppStatus::Ready;
                                 app.deny_input = None;
                                 app.push_system_message("Generación cancelada por el usuario.");
-                            } else if let Some(AppModal::ProviderPicker(modal)) = app.modal.as_mut()
-                            {
-                                if modal.api_key_step.take().is_some() {
-                                    continue;
-                                }
-                            } else if app.modal.is_some() {
-                                app.close_modal();
-                            } else if app.mention_popup_selected.is_some() {
-                                app.mention_popup_selected = None;
-                            } else if app.command_menu_selected.is_some() {
-                                app.command_menu_selected = None;
-                                if let Some(s) = app.active_session_mut() {
-                                    s.input.clear();
-                                    s.input_cursor = 0;
-                                }
-                            } else if app.mode_menu_selected.is_some() {
-                                app.mode_menu_selected = None;
-                            } else if app.active_session().map_or(false, |s| !s.pending_images.is_empty()) {
-                                if let Some(s) = app.active_session_mut() {
-                                    s.pending_images.pop(); // LIFO
-                                }
                             } else {
-                                if let Some(s) = app.active_session_mut() {
-                                    s.input.clear();
-                                    s.input_cursor = 0;
+                                // Check if ProviderPicker has api_key_step open (dismiss step only)
+                                let was_api_step =
+                                    if let Some(AppModal::ProviderPicker(m)) = app.modal.as_mut() {
+                                        m.api_key_step.take().is_some()
+                                    } else {
+                                        false
+                                    };
+                                if was_api_step {
+                                    // Step closed, modal stays open
+                                } else if app.modal.is_some() {
+                                    app.close_modal();
+                                } else if app.mention_popup_selected.is_some() {
+                                    app.mention_popup_selected = None;
+                                } else if app.command_menu_selected.is_some() {
+                                    app.command_menu_selected = None;
+                                    if let Some(s) = app.active_session_mut() {
+                                        s.input.clear();
+                                        s.input_cursor = 0;
+                                    }
+                                } else if app.mode_menu_selected.is_some() {
+                                    app.mode_menu_selected = None;
+                                } else if app
+                                    .active_session()
+                                    .map_or(false, |s| !s.pending_images.is_empty())
+                                {
+                                    if let Some(s) = app.active_session_mut() {
+                                        s.pending_images.pop(); // LIFO
+                                    }
+                                } else {
+                                    if let Some(s) = app.active_session_mut() {
+                                        s.input.clear();
+                                        s.input_cursor = 0;
+                                    }
                                 }
                             }
                         }
@@ -7894,9 +8149,15 @@ pub async fn run_app<B: Backend>(
                                     app.command_menu_selected = None;
                                 } else if let Some(selected) = app.mode_menu_selected {
                                     app.apply_mode_selection(selected);
-                                } else if app.active_session().map_or(false, |s| s.pending_user_question.is_some()) {
+                                } else if app
+                                    .active_session()
+                                    .map_or(false, |s| s.pending_user_question.is_some())
+                                {
                                     app.submit_pending_user_answer();
-                                } else if app.active_session().map_or(false, |s| !s.pending_approvals.is_empty()) {
+                                } else if app
+                                    .active_session()
+                                    .map_or(false, |s| !s.pending_approvals.is_empty())
+                                {
                                     if app.deny_input.is_some() {
                                         // Submit deny with optional reason
                                         let reason = app.deny_input.take().unwrap_or_default();
@@ -7920,6 +8181,7 @@ pub async fn run_app<B: Backend>(
                                             s.agent_host_tx = None;
                                             s.streaming_response = None;
                                             s.pending_approvals.clear();
+                                            s.suppress_next_empty_stream_warning = true;
                                         }
                                         app.status = AppStatus::Ready;
                                         app.push_system_message("Generación detenida por rechazo de herramienta. Redirigiendo orden...");
@@ -7929,7 +8191,12 @@ pub async fn run_app<B: Backend>(
                                                 app.approve_pending_tool();
                                             }
                                             1 => {
-                                                let tool_name = app.active_session().and_then(|s| s.pending_approvals.first().map(|a| a.tool_name.clone()));
+                                                let tool_name =
+                                                    app.active_session().and_then(|s| {
+                                                        s.pending_approvals
+                                                            .first()
+                                                            .map(|a| a.tool_name.clone())
+                                                    });
                                                 if let Some(tn) = tool_name {
                                                     if let Some(sess) = app.active_session_mut() {
                                                         sess.session_approved.insert(tn);
@@ -7944,8 +8211,14 @@ pub async fn run_app<B: Backend>(
                                             }
                                         }
                                     }
-                                } else if app.active_session().map_or(true, |s| s.pending_approvals.is_empty()) {
-                                    let input_preview = app.active_session().map(|s| s.input.chars().take(60).collect::<String>()).unwrap_or_default();
+                                } else if app
+                                    .active_session()
+                                    .map_or(true, |s| s.pending_approvals.is_empty())
+                                {
+                                    let input_preview = app
+                                        .active_session()
+                                        .map(|s| s.input.chars().take(60).collect::<String>())
+                                        .unwrap_or_default();
                                     tracing::info!(input = %input_preview, "Enter pressed → handle_submit");
                                     app.handle_submit().await;
                                 }
@@ -7975,27 +8248,34 @@ pub async fn run_app<B: Backend>(
                                     }
                                     continue;
                                 }
-                                if let Some(question) = app.active_session_mut().and_then(|s| s.pending_user_question.as_mut()) {
-                                    if !question.allow_freeform {
-                                        if let Some(index) = c.to_digit(10).map(|n| n as usize) {
-                                            if index >= 1 && index <= question.options.len() {
-                                                question.selected_option = Some(index - 1);
-                                            }
+                                if let Some(question) = app
+                                    .active_session_mut()
+                                    .and_then(|s| s.pending_user_question.as_mut())
+                                {
+                                    let freeform_idx = question.options.len(); // virtual index
+                                    let total = freeform_idx
+                                        + if question.allow_freeform { 1 } else { 0 };
+                                    let is_freeform_sel = question.allow_freeform
+                                        && question.selected_option == Some(freeform_idx);
+                                    if is_freeform_sel {
+                                        // Type into the dedicated freeform buffer
+                                        question.freeform_input.insert(question.freeform_cursor, c);
+                                        question.freeform_cursor += c.len_utf8();
+                                    } else if let Some(n) = c.to_digit(10).map(|n| n as usize) {
+                                        // 1-9 shortcut to jump to an option
+                                        if n >= 1 && n <= total {
+                                            question.selected_option = Some(n - 1);
                                         }
-                                        continue;
                                     }
-                                }
-                                if app.active_session().map_or(false, |s| s.pending_user_question.is_some()) {
-                                    app.delete_input_selection();
-                                    if let Some(s) = app.active_session_mut() {
-                                        s.input.insert(s.input_cursor, c);
-                                        s.input_cursor += c.len_utf8();
-                                    }
+                                    // Always consume — never let keystrokes leak to main input
                                     continue;
                                 }
                                 // Approval keys: 1/2/3 when pending and input empty
-                                if app.active_session().map_or(false, |s| !s.pending_approvals.is_empty())
-                                    && app.active_session().map_or(true, |s| s.input.is_empty()) {
+                                if app
+                                    .active_session()
+                                    .map_or(false, |s| !s.pending_approvals.is_empty())
+                                    && app.active_session().map_or(true, |s| s.input.is_empty())
+                                {
                                     match c {
                                         '1' => {
                                             app.approval_selected = 0;
@@ -8004,7 +8284,11 @@ pub async fn run_app<B: Backend>(
                                         }
                                         '2' => {
                                             app.approval_selected = 1;
-                                            let tool_name = app.active_session().and_then(|s| s.pending_approvals.first().map(|a| a.tool_name.clone()));
+                                            let tool_name = app.active_session().and_then(|s| {
+                                                s.pending_approvals
+                                                    .first()
+                                                    .map(|a| a.tool_name.clone())
+                                            });
                                             if let Some(tn) = tool_name {
                                                 if let Some(sess) = app.active_session_mut() {
                                                     sess.session_approved.insert(tn);
@@ -8035,7 +8319,9 @@ pub async fn run_app<B: Backend>(
                                     app.mention_popup_selected =
                                         if mentions.is_empty() { None } else { Some(0) };
                                 } else if app.mention_popup_selected.is_some() {
-                                    let input = app.active_session().map_or(String::new(), |s| s.input.clone());
+                                    let input = app
+                                        .active_session()
+                                        .map_or(String::new(), |s| s.input.clone());
                                     if !input.contains('@') {
                                         app.mention_popup_selected = None;
                                     } else {
@@ -8090,6 +8376,26 @@ pub async fn run_app<B: Backend>(
                                 }
                                 continue;
                             }
+                            // Backspace inside ask_user freeform field
+                            if app.modal.is_none() {
+                                if let Some(question) = app
+                                    .active_session_mut()
+                                    .and_then(|s| s.pending_user_question.as_mut())
+                                {
+                                    let freeform_idx = question.options.len();
+                                    let is_freeform_sel = question.allow_freeform
+                                        && question.selected_option == Some(freeform_idx);
+                                    if is_freeform_sel && question.freeform_cursor > 0 {
+                                        let new_cur = prev_char_boundary(
+                                            &question.freeform_input,
+                                            question.freeform_cursor,
+                                        );
+                                        question.freeform_input.remove(new_cur);
+                                        question.freeform_cursor = new_cur;
+                                    }
+                                    continue; // block s.input backspace while question is active
+                                }
+                            }
                             if app.modal.is_none() && app.delete_input_selection() {
                                 continue;
                             }
@@ -8105,7 +8411,9 @@ pub async fn run_app<B: Backend>(
                                 app.refresh_command_menu();
                                 // Update mention popup on backspace
                                 if app.mention_popup_selected.is_some() {
-                                    let input = app.active_session().map_or(String::new(), |s| s.input.clone());
+                                    let input = app
+                                        .active_session()
+                                        .map_or(String::new(), |s| s.input.clone());
                                     if !input.contains('@') || app.filtered_mentions().is_empty() {
                                         app.mention_popup_selected = None;
                                     }
@@ -8176,7 +8484,9 @@ pub async fn run_app<B: Backend>(
                                 && app.deny_input.is_none()
                                 && modifiers.contains(KeyModifiers::CONTROL) =>
                         {
-                            let input = app.active_session().map_or(String::new(), |s| s.input.clone());
+                            let input = app
+                                .active_session()
+                                .map_or(String::new(), |s| s.input.clone());
                             let cursor = app.active_session().map_or(0, |s| s.input_cursor);
                             let new_cursor = previous_word_boundary(&input, cursor);
                             app.set_input_cursor(
@@ -8189,14 +8499,18 @@ pub async fn run_app<B: Backend>(
                                 && app.deny_input.is_none()
                                 && modifiers.contains(KeyModifiers::SHIFT) =>
                         {
-                            let input = app.active_session().map_or(String::new(), |s| s.input.clone());
+                            let input = app
+                                .active_session()
+                                .map_or(String::new(), |s| s.input.clone());
                             let cursor = app.active_session().map_or(0, |s| s.input_cursor);
                             let new_cursor = prev_char_boundary(&input, cursor);
                             app.set_input_cursor(new_cursor, true);
                         }
                         (KeyCode::Left, KeyModifiers::NONE) => {
                             if app.modal.is_none() {
-                                let input = app.active_session().map_or(String::new(), |s| s.input.clone());
+                                let input = app
+                                    .active_session()
+                                    .map_or(String::new(), |s| s.input.clone());
                                 let cursor = app.active_session().map_or(0, |s| s.input_cursor);
                                 let new_cursor = prev_char_boundary(&input, cursor);
                                 app.set_input_cursor(new_cursor, false);
@@ -8257,7 +8571,9 @@ pub async fn run_app<B: Backend>(
                                 && app.deny_input.is_none()
                                 && modifiers.contains(KeyModifiers::CONTROL) =>
                         {
-                            let input = app.active_session().map_or(String::new(), |s| s.input.clone());
+                            let input = app
+                                .active_session()
+                                .map_or(String::new(), |s| s.input.clone());
                             let cursor = app.active_session().map_or(0, |s| s.input_cursor);
                             let new_cursor = next_word_boundary(&input, cursor);
                             app.set_input_cursor(
@@ -8270,19 +8586,21 @@ pub async fn run_app<B: Backend>(
                                 && app.deny_input.is_none()
                                 && modifiers.contains(KeyModifiers::SHIFT) =>
                         {
-                            let input = app.active_session().map_or(String::new(), |s| s.input.clone());
+                            let input = app
+                                .active_session()
+                                .map_or(String::new(), |s| s.input.clone());
                             let cursor = app.active_session().map_or(0, |s| s.input_cursor);
                             let new_cursor = next_char_boundary(&input, cursor);
                             app.set_input_cursor(new_cursor, true);
                         }
                         (KeyCode::Right, KeyModifiers::NONE) => {
                             if app.modal.is_none() {
-                                let input = app.active_session().map_or(String::new(), |s| s.input.clone());
+                                let input = app
+                                    .active_session()
+                                    .map_or(String::new(), |s| s.input.clone());
                                 let cursor = app.active_session().map_or(0, |s| s.input_cursor);
                                 // If command menu open and cursor is already at end → autocomplete (like Tab)
-                                if app.command_menu_selected.is_some()
-                                    && cursor == input.len()
-                                {
+                                if app.command_menu_selected.is_some() && cursor == input.len() {
                                     let filtered = app.filtered_commands();
                                     let sel = app.command_menu_selected.unwrap_or(0);
                                     if let Some(&cmd_idx) = filtered.get(sel) {
@@ -8347,16 +8665,21 @@ pub async fn run_app<B: Backend>(
                                 let mode_count = 5;
                                 app.mode_menu_selected =
                                     Some(if cur == 0 { mode_count - 1 } else { cur - 1 });
-                            } else if let Some(question) = app.active_session_mut().and_then(|s| s.pending_user_question.as_mut()) {
-                                if !question.options.is_empty() {
+                            } else if let Some(question) = app
+                                .active_session_mut()
+                                .and_then(|s| s.pending_user_question.as_mut())
+                            {
+                                let total = question.options.len()
+                                    + if question.allow_freeform { 1 } else { 0 };
+                                if total > 0 {
                                     let cur = question.selected_option.unwrap_or(0);
-                                    question.selected_option = Some(if cur == 0 {
-                                        question.options.len() - 1
-                                    } else {
-                                        cur - 1
-                                    });
+                                    question.selected_option =
+                                        Some(if cur == 0 { total - 1 } else { cur - 1 });
                                 }
-                            } else if app.active_session().map_or(false, |s| !s.pending_approvals.is_empty()) && app.deny_input.is_none()
+                            } else if app
+                                .active_session()
+                                .map_or(false, |s| !s.pending_approvals.is_empty())
+                                && app.deny_input.is_none()
                             {
                                 // Navigate approval options
                                 app.approval_selected = if app.approval_selected == 0 {
@@ -8364,7 +8687,9 @@ pub async fn run_app<B: Backend>(
                                 } else {
                                     app.approval_selected - 1
                                 };
-                            } else if !app.move_input_cursor_vertical(-1) {
+                            } else if app.move_input_cursor_vertical(-1) {
+                                app.scroll_to_bottom();
+                            } else {
                                 app.scroll_up();
                             }
                         }
@@ -8400,17 +8725,26 @@ pub async fn run_app<B: Backend>(
                                 let cur = app.mode_menu_selected.unwrap_or(0);
                                 let mode_count = 5;
                                 app.mode_menu_selected = Some((cur + 1) % mode_count);
-                            } else if let Some(question) = app.active_session_mut().and_then(|s| s.pending_user_question.as_mut()) {
-                                if !question.options.is_empty() {
+                            } else if let Some(question) = app
+                                .active_session_mut()
+                                .and_then(|s| s.pending_user_question.as_mut())
+                            {
+                                let total = question.options.len()
+                                    + if question.allow_freeform { 1 } else { 0 };
+                                if total > 0 {
                                     let cur = question.selected_option.unwrap_or(0);
-                                    question.selected_option =
-                                        Some((cur + 1) % question.options.len());
+                                    question.selected_option = Some((cur + 1) % total);
                                 }
-                            } else if app.active_session().map_or(false, |s| !s.pending_approvals.is_empty()) && app.deny_input.is_none()
+                            } else if app
+                                .active_session()
+                                .map_or(false, |s| !s.pending_approvals.is_empty())
+                                && app.deny_input.is_none()
                             {
                                 // Navigate approval options
                                 app.approval_selected = (app.approval_selected + 1) % 3;
-                            } else if !app.move_input_cursor_vertical(1) {
+                            } else if app.move_input_cursor_vertical(1) {
+                                app.scroll_to_bottom();
+                            } else {
                                 app.scroll_down();
                             }
                         }
@@ -8443,18 +8777,30 @@ pub async fn run_app<B: Backend>(
                     }
                 }
                 Event::Paste(text) => {
-                    if app.modal.is_none() && app.startup_complete {
-                        // Check clipboard for image first — if found, attach it and
-                        // discard the text (which would be binary garbage from the terminal)
-                        if let Ok(path) = attach_image(None) {
-                            if let Some(s) = app.active_session_mut() {
-                                s.pending_images.push(
-                                    codex_common::llm::ImageAttachment::from_path(path),
-                                );
+                    if app.startup_complete {
+                        let in_api_key_step = matches!(
+                            app.modal.as_ref(),
+                            Some(AppModal::ProviderPicker(m)) if m.api_key_step.is_some()
+                        );
+                        if in_api_key_step {
+                            if let Some(AppModal::ProviderPicker(modal)) = app.modal.as_mut() {
+                                if let Some(ref mut step) = modal.api_key_step {
+                                    step.input.insert_str(step.cursor, &text);
+                                    step.cursor += text.len();
+                                }
                             }
-                        } else {
-                            app.push_undo();
-                            app.insert_text_at_cursor(&text);
+                        } else if app.modal.is_none() {
+                            // Check clipboard for image first — if found, attach it and
+                            // discard the text (which would be binary garbage from the terminal)
+                            if let Ok(path) = attach_image(None) {
+                                if let Some(s) = app.active_session_mut() {
+                                    s.pending_images
+                                        .push(codex_common::llm::ImageAttachment::from_path(path));
+                                }
+                            } else {
+                                app.push_undo();
+                                app.insert_text_at_cursor(&text);
+                            }
                         }
                     }
                 }
@@ -8462,9 +8808,7 @@ pub async fn run_app<B: Backend>(
                     MouseEventKind::ScrollUp => app.scroll_up(),
                     MouseEventKind::ScrollDown => app.scroll_down(),
                     MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
-                        if app.modal.is_some() {
-                            app.close_modal();
-                        } else {
+                        if app.modal.is_none() {
                             app.mouse_dragged = false;
                             if app.selectable_chat_area.map_or(false, |area| {
                                 mouse.column >= area.x
@@ -8496,7 +8840,9 @@ pub async fn run_app<B: Backend>(
                                 const EDGE_ROWS: u16 = 3;
                                 if mouse.row <= area.y + EDGE_ROWS {
                                     app.scroll_up_by(1);
-                                } else if mouse.row >= area.y + area.height.saturating_sub(EDGE_ROWS + 1) {
+                                } else if mouse.row
+                                    >= area.y + area.height.saturating_sub(EDGE_ROWS + 1)
+                                {
                                     app.scroll_down_by(1);
                                 }
                             }
@@ -8509,7 +8855,7 @@ pub async fn run_app<B: Backend>(
                             } else {
                                 app.clear_selection();
                             }
-                        } else if app.modal.is_none() {
+                        } else {
                             app.clear_selection();
                             app.handle_click(mouse.column, mouse.row);
                         }
@@ -8544,10 +8890,11 @@ mod memory_manifest_tests {
         );
         let v: serde_json::Value = serde_json::from_str(&manifest).unwrap();
         assert!(v.get("memory").is_some());
-        assert_eq!(
-            v["memory"]["workspace"].as_str().unwrap(),
-            "/tmp/workspace/.blazer/memory"
-        );
+        // Workspace memory must be in the centralised blazer workspaces dir,
+        // NOT inside the project directory.
+        let ws_path = v["memory"]["workspace"].as_str().unwrap();
+        assert!(!ws_path.contains("/tmp/workspace"), "workspace memory must not live inside the project dir");
+        assert!(ws_path.ends_with("/memory"), "workspace memory path must end with /memory");
         assert_eq!(
             v["memory"]["global"].as_str().unwrap(),
             "/tmp/global_memory"

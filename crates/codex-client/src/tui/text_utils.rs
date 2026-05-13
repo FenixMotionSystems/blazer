@@ -1,0 +1,296 @@
+use codex_core::AgentMessage;
+
+pub fn compact_token_count(value: u64) -> String {
+    match value {
+        0..=999 => value.to_string(),
+        1_000..=999_949 => format!("{:.1}k", value as f64 / 1_000.0),
+        999_950..=999_949_999 => format!("{:.1}M", value as f64 / 1_000_000.0),
+        _ => format!("{:.1}B", value as f64 / 1_000_000_000.0),
+    }
+}
+
+pub fn agent_message_kind(msg: &AgentMessage) -> &'static str {
+    match msg {
+        AgentMessage::ThinkingChunk(_) => "ThinkingChunk",
+        AgentMessage::ResponseChunk(_) => "ResponseChunk",
+        AgentMessage::ToolRequest { .. } => "ToolRequest",
+        AgentMessage::ToolProgress { .. } => "ToolProgress",
+        AgentMessage::AskUserQuestion { .. } => "AskUserQuestion",
+        AgentMessage::ToolCompleted { .. } => "ToolCompleted",
+        AgentMessage::ResponseComplete { .. } => "ResponseComplete",
+        AgentMessage::Error { .. } => "Error",
+        AgentMessage::SessionMetadataUpdated { .. } => "SessionMetadataUpdated",
+    }
+}
+
+/// Previous UTF-8 char boundary (for Left arrow / Backspace on multi-byte input).
+pub fn prev_char_boundary(s: &str, cursor: usize) -> usize {
+    if cursor == 0 {
+        return 0;
+    }
+    let mut idx = cursor.saturating_sub(1);
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Next UTF-8 char boundary (for Right arrow on multi-byte input).
+pub fn next_char_boundary(s: &str, cursor: usize) -> usize {
+    if cursor >= s.len() {
+        return s.len();
+    }
+    let mut idx = cursor + 1;
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+pub fn previous_word_boundary(s: &str, cursor: usize) -> usize {
+    if cursor == 0 {
+        return 0;
+    }
+
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    let mut idx = chars.partition_point(|(byte, _)| *byte < cursor);
+
+    while idx > 0 && chars[idx - 1].1.is_whitespace() {
+        idx -= 1;
+    }
+
+    if idx > 0 && is_word_char(chars[idx - 1].1) {
+        while idx > 0 && is_word_char(chars[idx - 1].1) {
+            idx -= 1;
+        }
+    } else {
+        while idx > 0 && !chars[idx - 1].1.is_whitespace() && !is_word_char(chars[idx - 1].1) {
+            idx -= 1;
+        }
+    }
+
+    chars.get(idx).map(|(byte, _)| *byte).unwrap_or(0)
+}
+
+pub fn next_word_boundary(s: &str, cursor: usize) -> usize {
+    if cursor >= s.len() {
+        return s.len();
+    }
+
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    let mut idx = chars.partition_point(|(byte, _)| *byte < cursor);
+
+    while idx < chars.len() && chars[idx].1.is_whitespace() {
+        idx += 1;
+    }
+
+    if idx < chars.len() && is_word_char(chars[idx].1) {
+        while idx < chars.len() && is_word_char(chars[idx].1) {
+            idx += 1;
+        }
+    } else {
+        while idx < chars.len() && !chars[idx].1.is_whitespace() && !is_word_char(chars[idx].1) {
+            idx += 1;
+        }
+    }
+
+    chars.get(idx).map(|(byte, _)| *byte).unwrap_or(s.len())
+}
+
+pub fn delete_range(text: &mut String, start: usize, end: usize) {
+    if start >= end || start >= text.len() {
+        return;
+    }
+    text.replace_range(start..end.min(text.len()), "");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ── compact_token_count ─────────────────────────────────────────
+
+    #[test]
+    fn test_compact_token_count_units() {
+        assert_eq!(compact_token_count(0), "0");
+        assert_eq!(compact_token_count(1), "1");
+        assert_eq!(compact_token_count(999), "999");
+    }
+
+    #[test]
+    fn test_compact_token_count_thousands() {
+        assert_eq!(compact_token_count(1_000), "1.0k");
+        assert_eq!(compact_token_count(12_345), "12.3k");
+        assert_eq!(compact_token_count(999_949), "999.9k");
+    }
+
+    #[test]
+    fn test_compact_token_count_millions() {
+        assert_eq!(compact_token_count(999_950), "1.0M");
+        assert_eq!(compact_token_count(1_000_000), "1.0M");
+        assert_eq!(compact_token_count(123_456_789), "123.5M");
+        assert_eq!(compact_token_count(999_949_999), "999.9M");
+    }
+
+    #[test]
+    fn test_compact_token_count_billions() {
+        assert_eq!(compact_token_count(999_950_000), "1.0B");
+        assert_eq!(compact_token_count(2_000_000_000), "2.0B");
+    }
+
+    // ── prev_char_boundary / next_char_boundary ──────────────────────
+
+    #[test]
+    fn test_prev_char_boundary_ascii() {
+        let s = "hello";
+        assert_eq!(prev_char_boundary(s, 0), 0);
+        assert_eq!(prev_char_boundary(s, 3), 2);
+        assert_eq!(prev_char_boundary(s, 5), 4);
+    }
+
+    #[test]
+    fn test_prev_char_boundary_utf8() {
+        let s = "héllo";
+        // é is 2 bytes: h(1) é(2) l(1) l(1) o(1) = total 6 bytes
+        assert_eq!(prev_char_boundary(s, 0), 0);
+        assert_eq!(prev_char_boundary(s, 1), 0); // before é
+        assert_eq!(prev_char_boundary(s, 3), 1); // after é, before l
+        assert_eq!(prev_char_boundary(s, 6), 5); // end
+    }
+
+    #[test]
+    fn test_next_char_boundary_ascii() {
+        let s = "hello";
+        assert_eq!(next_char_boundary(s, 0), 1);
+        assert_eq!(next_char_boundary(s, 3), 4);
+        assert_eq!(next_char_boundary(s, 5), 5);
+    }
+
+    #[test]
+    fn test_next_char_boundary_utf8() {
+        let s = "héllo";
+        assert_eq!(next_char_boundary(s, 0), 1); // h
+        assert_eq!(next_char_boundary(s, 1), 3); // é (2-byte)
+        assert_eq!(next_char_boundary(s, 5), 6); // o → end
+        assert_eq!(next_char_boundary(s, 6), 6); // already at end
+    }
+
+    // ── delete_range ─────────────────────────────────────────────────
+
+    #[test]
+    fn test_delete_range_normal() {
+        let mut s = "hello world".to_string();
+        delete_range(&mut s, 5, 11);
+        assert_eq!(s, "hello");
+    }
+
+    #[test]
+    fn test_delete_range_empty() {
+        let mut s = "hello".to_string();
+        delete_range(&mut s, 3, 3); // empty range
+        assert_eq!(s, "hello");
+    }
+
+    #[test]
+    fn test_delete_range_full() {
+        let mut s = "hello".to_string();
+        delete_range(&mut s, 0, 5);
+        assert_eq!(s, "");
+    }
+
+    #[test]
+    fn test_delete_range_start_gt_end() {
+        let mut s = "hello".to_string();
+        delete_range(&mut s, 4, 2);
+        assert_eq!(s, "hello");
+    }
+
+    // ── is_word_char ─────────────────────────────────────────────────
+
+    #[test]
+    fn test_is_word_char_alphanumeric() {
+        assert!(is_word_char('a'));
+        assert!(is_word_char('Z'));
+        assert!(is_word_char('5'));
+    }
+
+    #[test]
+    fn test_is_word_char_underscore() {
+        assert!(is_word_char('_'));
+    }
+
+    #[test]
+    fn test_is_word_char_not_word() {
+        assert!(!is_word_char(' '));
+        assert!(!is_word_char('-'));
+        assert!(!is_word_char('.'));
+        assert!(!is_word_char('!'));
+    }
+
+    // ── previous_word_boundary / next_word_boundary ──────────────────
+
+    #[test]
+    fn test_previous_word_boundary_middle_of_word() {
+        let s = "hello world";
+        // cursor at 'd' → start of 'world'
+        assert_eq!(previous_word_boundary(s, 10), 6);
+    }
+
+    #[test]
+    fn test_previous_word_boundary_between_words() {
+        let s = "hello world";
+        // cursor at space between words → start of 'hello'
+        assert_eq!(previous_word_boundary(s, 5), 0);
+    }
+
+    #[test]
+    fn test_previous_word_boundary_at_start() {
+        let s = "hello";
+        assert_eq!(previous_word_boundary(s, 0), 0);
+    }
+
+    #[test]
+    fn test_previous_word_boundary_consecutive_spaces() {
+        let s = "hello    world";
+        // cursor at 'r' (middle of 'world') → start of 'world'
+        assert_eq!(previous_word_boundary(s, 11), 9);
+    }
+
+    #[test]
+    fn test_previous_word_boundary_jump_over_spaces() {
+        let s = "hello    world";
+        // cursor at start of 'world' → start of 'hello' skipping 4 spaces
+        assert_eq!(previous_word_boundary(s, 9), 0);
+    }
+
+    #[test]
+    fn test_next_word_boundary_middle_of_word() {
+        let s = "hello world";
+        // cursor at 'e' → end of 'hello'
+        assert_eq!(next_word_boundary(s, 1), 5);
+    }
+
+    #[test]
+    fn test_next_word_boundary_between_words() {
+        let s = "hello world";
+        // cursor at space → end of 'world' (past the word)
+        assert_eq!(next_word_boundary(s, 5), 11);
+    }
+
+    #[test]
+    fn test_next_word_boundary_at_end() {
+        let s = "hello";
+        assert_eq!(next_word_boundary(s, 5), 5);
+    }
+
+    #[test]
+    fn test_next_word_boundary_trailing_spaces() {
+        let s = "hello   ";
+        assert_eq!(next_word_boundary(s, 0), 5);
+        assert_eq!(next_word_boundary(s, 5), 8); // end of string after spaces
+    }
+}
