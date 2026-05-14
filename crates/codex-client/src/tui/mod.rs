@@ -2189,7 +2189,9 @@ pub async fn run_app<B: Backend>(
                             shell_id, prompt_hint
                         );
                         if let Some(s) = app.active_session_mut() {
-                            s.input = trigger;
+                            if s.input.trim().is_empty() {
+                                s.input = trigger;
+                            }
                         }
                         app.handle_submit().await;
                     }

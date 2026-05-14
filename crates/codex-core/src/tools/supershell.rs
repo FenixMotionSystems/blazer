@@ -355,10 +355,9 @@ pub fn looks_like_prompt(line: &str) -> bool {
     if lower.contains("password") || lower.contains("passphrase") || lower.contains("pin:") {
         return true;
     }
-    let trimmed = lower.trim_end().to_string();
     PROMPT_PATTERNS
         .iter()
-        .any(|p| trimmed.ends_with(p.trim()))
+        .any(|p| lower.ends_with(*p))
 }
 
 pub(crate) fn start_blocking_watcher(
