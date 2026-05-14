@@ -2509,17 +2509,17 @@ pub async fn run_app<B: Backend>(
                                     // Always consume — never let keystrokes leak to main input
                                     continue;
                                 }
-                                // Approval keys: 1/2/3 when pending and input empty
+                                // While an approval is pending, block ALL chars from
+                                // reaching the main input — deny_input routing is already
+                                // handled above, so we only arrive here for non-deny chars.
                                 if app
                                     .active_session()
                                     .map_or(false, |s| !s.pending_approvals.is_empty())
-                                    && app.active_session().map_or(true, |s| s.input.is_empty())
                                 {
                                     match c {
                                         '1' => {
                                             app.approval_selected = 0;
                                             app.approve_pending_tool();
-                                            continue;
                                         }
                                         '2' => {
                                             app.approval_selected = 1;
@@ -2534,16 +2534,15 @@ pub async fn run_app<B: Backend>(
                                                 }
                                             }
                                             app.approve_pending_tool();
-                                            continue;
                                         }
                                         '3' => {
                                             app.approval_selected = 2;
                                             app.deny_input = Some(String::new());
                                             app.deny_input_cursor = 0;
-                                            continue;
                                         }
                                         _ => {}
                                     }
+                                    continue; // never fall through to main input
                                 }
                                 app.delete_input_selection();
                                 if let Some(s) = app.active_session_mut() {
