@@ -57,6 +57,7 @@ pub use web::*;
     #[allow(dead_code)]
     persistent_shell: Mutex<Option<PersistentShell>>,
     exa_api_key: std::sync::Mutex<Option<String>>,
+    server_tool_base_url: std::sync::Mutex<Option<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -316,6 +317,7 @@ impl ToolExecutor {
             injection_tx: None,
             persistent_shell: Mutex::new(None),
             exa_api_key: std::sync::Mutex::new(None),
+            server_tool_base_url: std::sync::Mutex::new(None),
         }
     }
 
@@ -331,6 +333,7 @@ impl ToolExecutor {
             injection_tx: None,
             persistent_shell: Mutex::new(None),
             exa_api_key: std::sync::Mutex::new(None),
+            server_tool_base_url: std::sync::Mutex::new(None),
         }
     }
 
@@ -352,6 +355,68 @@ impl ToolExecutor {
 
     pub fn set_exa_api_key(&self, key: Option<String>) {
         *self.exa_api_key.lock().unwrap() = key;
+    }
+
+    pub fn set_server_tool_base_url(&self, base_url: Option<String>) {
+        *self.server_tool_base_url.lock().unwrap() = base_url
+            .map(|value| value.trim().trim_end_matches('/').to_string())
+            .filter(|value| !value.is_empty());
+    }
+
+    async fn execute_server_side_via_remote(
+        &self,
+        tool: &ToolType,
+        args: &serde_json::Value,
+    ) -> anyhow::Result<String> {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RemoteToolExecuteRequest<'a> {
+            tool_name: &'a str,
+            args: &'a serde_json::Value,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RemoteToolExecuteResponse {
+            success: bool,
+            output: String,
+            #[serde(default)]
+            error: Option<String>,
+        }
+
+        let base_url = self
+            .server_tool_base_url
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("No remote codex-server URL configured for server-side tool execution"))?;
+        let url = format!("{}/api/tools/execute", base_url);
+        let response = reqwest::Client::new()
+            .post(url)
+            .json(&RemoteToolExecuteRequest {
+                tool_name: tool.name(),
+                args,
+            })
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to reach remote codex-server tool runtime: {}", e))?;
+
+        let status = response.status();
+        let payload = response
+            .json::<RemoteToolExecuteResponse>()
+            .await
+            .map_err(|e| anyhow::anyhow!("Remote codex-server returned an invalid tool response: {}", e))?;
+
+        if !status.is_success() || !payload.success {
+            return Err(anyhow::anyhow!(
+                "{}",
+                payload
+                    .error
+                    .unwrap_or_else(|| format!("Remote tool execution failed with HTTP {}", status))
+            ));
+        }
+
+        Ok(payload.output)
     }
 
     pub async fn execute(
@@ -457,7 +522,10 @@ impl ToolExecutor {
 
             // Network tools — executed locally when the runtime allows outbound access
            ToolType::WebFetch => {
-                if self.outbound_api_allowed() {
+                let remote_url = self.server_tool_base_url.lock().unwrap().clone();
+                if remote_url.is_some() {
+                    self.execute_server_side_via_remote(&tool, &args).await
+                } else if self.outbound_api_allowed() {
                     let key = self.exa_api_key.lock().unwrap().clone();
                     web::web_fetch(&args, key.as_deref()).await
                 } else {
@@ -467,7 +535,10 @@ impl ToolExecutor {
                 }
             }
             ToolType::WebSearch => {
-                if self.outbound_api_allowed() {
+                let remote_url = self.server_tool_base_url.lock().unwrap().clone();
+                if remote_url.is_some() {
+                    self.execute_server_side_via_remote(&tool, &args).await
+                } else if self.outbound_api_allowed() {
                     let key = self.exa_api_key.lock().unwrap().clone();
                     web::web_search(&args, key.as_deref()).await
                 } else {

@@ -2148,6 +2148,7 @@ pub struct AgentBuilder {
     model_name: Option<String>,
     provider_id: Option<String>,
     exa_api_key: Option<String>,
+    server_tool_base_url: Option<String>,
 }
 
 impl AgentBuilder {
@@ -2175,6 +2176,7 @@ impl AgentBuilder {
             model_name: None,
             provider_id: None,
             exa_api_key: None,
+            server_tool_base_url: None,
         }
     }
 
@@ -2293,6 +2295,11 @@ impl AgentBuilder {
         self
     }
 
+    pub fn server_tool_base_url(mut self, url: Option<String>) -> Self {
+        self.server_tool_base_url = url;
+        self
+    }
+
     pub fn agent_definition(mut self, definition: AgentDefinition) -> Self {
         self.config.permission_mode = definition.permission_mode.clone();
         if let Some(max_iterations) = definition.max_iterations {
@@ -2343,6 +2350,7 @@ impl AgentBuilder {
          model_name,
             provider_id,
             exa_api_key,
+            server_tool_base_url,
         } = self;
         let main_provider =
             main_provider.ok_or_else(|| anyhow::anyhow!("main_provider is required"))?;
@@ -2444,6 +2452,7 @@ impl AgentBuilder {
                 );
                 te.injection_tx = Some(tool_tx);
                 te.set_exa_api_key(exa_api_key);
+                te.set_server_tool_base_url(server_tool_base_url);
                 te
             },
             mcp_executor,

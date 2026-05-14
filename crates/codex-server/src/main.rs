@@ -115,6 +115,22 @@ struct BackendCompleteResponse {
     model: Option<String>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteToolExecuteRequest {
+    tool_name: String,
+    args: serde_json::Value,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteToolExecuteResponse {
+    success: bool,
+    output: String,
+    #[serde(default)]
+    error: Option<String>,
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct McpOverviewResponse {
@@ -779,6 +795,7 @@ async fn main() -> Result<()> {
         .route("/api/backend/refresh-models", post(refresh_models_handler))
         .route("/api/backend/add-provider", post(add_provider_handler))
         .route("/api/backend/complete", post(backend_complete_handler))
+        .route("/api/tools/execute", post(remote_tool_execute_handler))
         .route("/api/provider-catalog", get(provider_catalog_handler))
         .route("/v1/chat/completions", post(relay::relay_chat_completions))
         .route("/api/tools", get(tools_handler))
@@ -1197,6 +1214,72 @@ async fn backend_complete_handler(
             model,
         })),
     )
+}
+
+async fn remote_tool_execute_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<RemoteToolExecuteRequest>,
+) -> impl IntoResponse {
+    let Some(tool_type) = ToolType::from_name(&request.tool_name) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(format!("Unknown tool '{}'", request.tool_name)),
+            }),
+        );
+    };
+
+    if !tool_type.is_server_side() {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(format!(
+                    "Tool '{}' is not eligible for remote server-side execution",
+                    tool_type.name()
+                )),
+            }),
+        );
+    }
+
+    if !state.config.backend.allow_outbound_api {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(
+                    "Remote server-side network tools are disabled because backend.allow_outbound_api is false"
+                        .to_string(),
+                ),
+            }),
+        );
+    }
+
+    let executor = codex_core::ToolExecutor::new(state.config.agent.tool_timeout_seconds);
+    executor.set_exa_api_key(state.config.tools.resolved_exa_api_key());
+
+    match executor.execute(tool_type, request.args).await {
+        Ok(result) => (
+            StatusCode::OK,
+            axum::Json(RemoteToolExecuteResponse {
+                success: result.success,
+                output: result.output,
+                error: result.error,
+            }),
+        ),
+        Err(error) => (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(error.to_string()),
+            }),
+        ),
+    }
 }
 
 fn build_mcp_server_view(name: &str, manager: &codex_mcp::McpConnectionManager) -> McpServerView {

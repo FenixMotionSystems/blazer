@@ -1,6 +1,67 @@
 use super::*;
 
 impl App {
+    fn forward_server_tool_approval(
+        &self,
+        ws_tx: &tokio::sync::mpsc::UnboundedSender<WsMessage>,
+        tool_id: String,
+    ) {
+        if let Ok(json) = serde_json::to_string(&ClientMessage::ApproveToolExecution {
+            id: tool_id,
+        }) {
+            let _ = ws_tx.send(WsMessage::Text(json.into()));
+        }
+    }
+
+    fn execute_or_forward_server_tool(
+        &self,
+        ws_tx: tokio::sync::mpsc::UnboundedSender<WsMessage>,
+        tool_type: ToolType,
+        tool_id: String,
+        tool_name: String,
+        args: serde_json::Value,
+        approval_origin: String,
+        session_id: String,
+    ) {
+        if tool_type.is_server_side() {
+            tracing::debug!(
+                tool = %tool_name,
+                id = %tool_id,
+                "server-side tool approval forwarded to server runtime"
+            );
+            self.forward_server_tool_approval(&ws_tx, tool_id);
+            return;
+        }
+
+        let executor = Arc::clone(&self.tool_executor);
+        tokio::spawn(async move {
+            tracing::debug!(tool = %tool_name, id = %tool_id, "local tool execution starting");
+            let (output, is_error) = match executor.execute(tool_type, args).await {
+                Ok(r) => (r.output, false),
+                Err(e) => {
+                    tracing::warn!(tool = %tool_name, id = %tool_id, error = %e, "local tool execution error");
+                    (format!("Error: {}", e), true)
+                }
+            };
+            tracing::debug!(
+                tool = %tool_name,
+                id = %tool_id,
+                is_error,
+                output_len = output.len(),
+                "local tool execution done, sending ToolResult"
+            );
+            if let Ok(json) = serde_json::to_string(&ClientMessage::ToolResult {
+                id: tool_id,
+                output,
+                is_error,
+                approval_origin: Some(approval_origin),
+                session_id,
+            }) {
+                let _ = ws_tx.send(WsMessage::Text(json.into()));
+            }
+        });
+    }
+
     /// Open modal for a tool execution
     pub(super) fn open_tool_modal(&mut self, tool: &ToolExecution) {
         let file_path = tool
@@ -102,24 +163,38 @@ impl App {
 
     pub(super) fn approve_pending_tool(&mut self) {
         let session_id = self.active_session_id.clone();
-        let s = match session_id.as_ref().and_then(|id| self.sessions.get_mut(id)) {
-            Some(s) => s,
-            None => return,
+        let (approval, has_agent_tx, server_session_id, pending_empty_after) = {
+            let s = match session_id.as_ref().and_then(|id| self.sessions.get_mut(id)) {
+                Some(s) => s,
+                None => return,
+            };
+            if s.pending_approvals.is_empty() {
+                return;
+            }
+            let approval = s.pending_approvals.remove(0);
+            tracing::debug!(
+                tool = %approval.tool_name,
+                id = %approval.id,
+                has_agent_tx = s.agent_host_tx.is_some(),
+                has_ws_tx = self.server_ws_tx.is_some(),
+                "approve_pending_tool called"
+            );
+            let server_session_id = s
+                .session
+                .as_ref()
+                .map(|session| session.id.clone())
+                .or_else(|| session_id.clone())
+                .unwrap_or_default();
+            (
+                approval,
+                s.agent_host_tx.clone(),
+                server_session_id,
+                s.pending_approvals.is_empty(),
+            )
         };
-        if s.pending_approvals.is_empty() {
-            return;
-        }
-        let approval = s.pending_approvals.remove(0);
-        tracing::debug!(
-            tool = %approval.tool_name,
-            id = %approval.id,
-            has_agent_tx = s.agent_host_tx.is_some(),
-            has_ws_tx = self.server_ws_tx.is_some(),
-            "approve_pending_tool called"
-        );
 
         // Direct mode: send ApproveTool to the local agent — it executes server-side.
-        if let Some(tx) = &s.agent_host_tx {
+        if let Some(tx) = &has_agent_tx {
             let _ = tx.send(HostMessage::ApproveTool {
                 tool_id: approval.id.clone(),
             });
@@ -129,47 +204,22 @@ impl App {
         // loop (and WS keepalives) are never blocked while the tool runs.
         if let Some(ws_tx) = self.server_ws_tx.clone() {
             if let Some(tool_type) = ToolType::from_name(&approval.tool_name) {
-                let executor = Arc::clone(&self.tool_executor);
-                let id = approval.id.clone();
-                let args = approval.args.clone();
-                let tool_name_log = approval.tool_name.clone();
-                let server_session_id = s
-                    .session
-                    .as_ref()
-                    .map(|session| session.id.clone())
-                    .or_else(|| session_id.clone())
-                    .unwrap_or_default();
-                tokio::spawn(async move {
-                    tracing::debug!(tool = %tool_name_log, id = %id, "local tool execution starting");
-                    let (output, is_error) = match executor.execute(tool_type, args).await {
-                        Ok(r) => (r.output, false),
-                        Err(e) => {
-                            tracing::warn!(tool = %tool_name_log, id = %id, error = %e, "local tool execution error");
-                            (format!("Error: {}", e), true)
-                        }
-                    };
-                    tracing::debug!(tool = %tool_name_log, id = %id, is_error, output_len = output.len(), "local tool execution done, sending ToolResult");
-                    if let Ok(json) = serde_json::to_string(&ClientMessage::ToolResult {
-                        id,
-                        output,
-                        is_error,
-                        approval_origin: Some("approved_by_user".to_string()),
-                        session_id: server_session_id,
-                    }) {
-                        let _ = ws_tx.send(WsMessage::Text(json.into()));
-                    }
-                });
+                self.execute_or_forward_server_tool(
+                    ws_tx,
+                    tool_type,
+                    approval.id.clone(),
+                    approval.tool_name.clone(),
+                    approval.args.clone(),
+                    "approved_by_user".to_string(),
+                    server_session_id,
+                );
             } else {
                 // Unknown tool type — fall back to plain approval so agent executes it.
-                if let Ok(json) = serde_json::to_string(&ClientMessage::ApproveToolExecution {
-                    id: approval.id.clone(),
-                }) {
-                    let _ = ws_tx.send(WsMessage::Text(json.into()));
-                }
+                self.forward_server_tool_approval(&ws_tx, approval.id.clone());
             }
         }
 
-        if s.pending_approvals.is_empty() {
+        if pending_empty_after {
             self.status = AppStatus::Generating;
         }
         self.save_history();
@@ -240,8 +290,6 @@ impl App {
         // Server mode — execute locally and return the result.
         if let Some(ws_tx) = self.server_ws_tx.clone() {
             if let Some(tool_type) = ToolType::from_name(&tool_name) {
-                let executor = Arc::clone(&self.tool_executor);
-                let id = tool_id.clone();
                 let mode = Self::normalize_mode_value(&s.mode);
                 let server_session_id = s
                     .session
@@ -249,28 +297,18 @@ impl App {
                     .map(|session| session.id.clone())
                     .or_else(|| self.active_session_id.clone())
                     .unwrap_or_default();
-                tokio::spawn(async move {
-                    let (output, is_error) = match executor.execute(tool_type, args).await {
-                        Ok(r) => (r.output, false),
-                        Err(e) => (format!("Error: {}", e), true),
-                    };
-                    if let Ok(json) = serde_json::to_string(&ClientMessage::ToolResult {
-                        id,
-                        output,
-                        is_error,
-                        approval_origin: Some(format!("autoapproved_by_mode:{}", mode)),
-                        session_id: server_session_id,
-                    }) {
-                        let _ = ws_tx.send(WsMessage::Text(json.into()));
-                    }
-                });
+                self.execute_or_forward_server_tool(
+                    ws_tx,
+                    tool_type,
+                    tool_id.clone(),
+                    tool_name.clone(),
+                    args,
+                    format!("autoapproved_by_mode:{}", mode),
+                    server_session_id,
+                );
             } else {
                 // Unknown tool type — fall back to plain approval.
-                if let Ok(json) =
-                    serde_json::to_string(&ClientMessage::ApproveToolExecution { id: tool_id })
-                {
-                    let _ = ws_tx.send(WsMessage::Text(json.into()));
-                }
+                self.forward_server_tool_approval(&ws_tx, tool_id);
             }
         }
     }

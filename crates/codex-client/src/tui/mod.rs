@@ -590,6 +590,9 @@ impl App {
         };
 
         let local_memory_manifest = build_local_memory_manifest(&workspace_dir, &global_memory_dir);
+        let server_tool_base_url = (connection_mode == "server")
+            .then(|| Self::resolved_server_url())
+            .filter(|url| !url.trim().is_empty());
 
         let session_store_dir = codex_core::blazer_sessions_dir_for_project(&workspace_dir);
         let workspace_root = session_store_dir
@@ -611,12 +614,19 @@ impl App {
             .host_message_receiver(host_rx)
             .with_auto_approve_read_only(self.is_chat_mode())
             .permission_mode(permission_mode)
+            .server_tool_base_url(server_tool_base_url.clone())
             .with_hook(Arc::new(WorkspaceChangeHook::new(
                 session_store_dir,
                 session_id.clone(),
             )))
             .with_hook(LspDiagnosticsHook::new(lsp_hook_dir, 3, 3000))
             .with_hook(Arc::new(user_hooks));
+        if let Some(url) = server_tool_base_url {
+            builder = builder.tool_runtime_hint(format!(
+                "When connected in server mode, web_search and web_fetch execute on the remote codex-server runtime at {}. Other tools continue using the local runtime unless a tool description says otherwise.",
+                url
+            ));
+        }
         let builder_mode = self
             .active_session()
             .map_or("chat".to_string(), |s| s.mode.clone());
