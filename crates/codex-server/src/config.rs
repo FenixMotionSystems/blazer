@@ -30,8 +30,37 @@ pub struct Config {
     #[serde(default)]
     pub agent: AgentConfig,
 
+    #[serde(default)]
+    pub tools: ToolsConfig,
+
     #[serde(skip)]
     config_dir: Option<PathBuf>,
+}
+
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct ToolsConfig {
+    /// Inline Exa API key. Prefer `exa_api_key_env` for real deployments.
+    #[serde(default)]
+    pub exa_api_key: Option<String>,
+    /// Env var name whose value is the Exa API key.
+    #[serde(default)]
+    pub exa_api_key_env: Option<String>,
+}
+
+impl ToolsConfig {
+    pub fn resolved_exa_api_key(&self) -> Option<String> {
+        self.exa_api_key
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                self.exa_api_key_env
+                    .as_ref()
+                    .and_then(|name| std::env::var(name).ok())
+                    .filter(|v| !v.trim().is_empty())
+            })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -729,6 +758,19 @@ impl Config {
             .take()
             .map(|value| expand_env_placeholders(&value))
             .filter(|value| !value.trim().is_empty());
+
+        self.tools.exa_api_key = self
+            .tools
+            .exa_api_key
+            .take()
+            .map(|value| expand_env_placeholders(&value))
+            .filter(|value| !value.trim().is_empty());
+        self.tools.exa_api_key_env = self
+            .tools
+            .exa_api_key_env
+            .take()
+            .map(|value| expand_env_placeholders(&value))
+            .filter(|value| !value.trim().is_empty());
     }
 }
 
@@ -741,6 +783,7 @@ impl Default for Config {
             providers: BTreeMap::new(),
             storage: StorageConfig::default(),
             agent: AgentConfig::default(),
+            tools: ToolsConfig::default(),
             config_dir: None,
         }
     }

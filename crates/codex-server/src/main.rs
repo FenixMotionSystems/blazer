@@ -2883,6 +2883,7 @@ async fn handle_client_message(
                 .system_prompt(system_prompt)
                 .session_id(session_id.clone())
                 .with_ask_user_tool_enabled(true)
+                .exa_api_key(state.config.tools.resolved_exa_api_key())
                 .injection_receiver(injection_rx)
                 .injection_sender(injection_tx.clone())
                 .host_message_receiver(host_rx)
@@ -3058,15 +3059,18 @@ async fn handle_client_message(
                             let client_runs =
                                 handle.as_ref().map_or(false, |h| h.client_executes_tools);
 
-                            let server_msg = ServerMessage::ToolRequest {
+  let server_msg = ServerMessage::ToolRequest {
                                 id: tool_id,
-                                name: tool_name,
+                                name: tool_name.clone(),
                                 args,
                                 requires_approval,
                                 session_id: sid,
                             };
 
-                            if client_runs {
+                            let is_server_side = ToolType::from_name(&tool_name)
+                                .map_or(false, |t| t.is_server_side());
+
+                            if client_runs && !is_server_side {
                                 // Send to client for local execution; the outer block must not re-send
                                 let json = match serde_json::to_string(&server_msg) {
                                     Ok(j) => j,
@@ -3078,7 +3082,7 @@ async fn handle_client_message(
                                 let _ = tx_c.send(WsMessage::Text(json.into()));
                                 None // already sent, skip the normal Some(ServerMessage) path
                             } else {
-                                Some(server_msg) // the outer block sends it exactly once
+                                Some(server_msg) // server executes (always for server-side tools)
                             }
                         }
                         AgentMessage::ToolCompleted { tool_id, result } => {

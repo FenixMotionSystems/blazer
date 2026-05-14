@@ -318,8 +318,8 @@ impl ToolType {
             Self::ArtifactPublish => {
                 "Promote or register a file as a downloadable artifact in the current session workspace"
             }
-            Self::WebFetch => "Fetch a URL and return cleaned page content in text, markdown, or html form",
-            Self::WebSearch => "Search the web and return structured results with titles, URLs, and snippets",
+            Self::WebFetch => "Fetch content from a URL. Uses Exa for clean extraction when available, falls back to direct HTTP. Returns page text.",
+            Self::WebSearch => "Search the web using Exa. Returns titles, URLs, and relevant highlights.",
             Self::ImageAnalysis => {
                 "Analyze an image using a vision model with a descriptive prompt"
             }
@@ -476,7 +476,12 @@ impl ToolType {
 
     /// Tools that are internal (not directly callable by user, used by agent).
     pub fn is_internal(&self) -> bool {
-        matches!(self, Self::SubAgent | Self::AskUser)
+        matches!(self,      Self::SubAgent | Self::AskUser)
+    }
+
+    /// Tools that are always executed server-side (even when client has `executes_tools = true`).
+    pub fn is_server_side(&self) -> bool {
+        matches!(self, Self::WebSearch | Self::WebFetch)
     }
 
     /// All tool types in canonical order (for schema generation, UI, etc.)
@@ -1628,10 +1633,8 @@ impl ToolType {
             Self::ArtifactList => "path_prefix?: str, kind?: str, limit?: int",
             Self::ArtifactRead => "path: str, offset?: int, limit?: int",
             Self::ArtifactPublish => "source_path: str, label?: str, move_source?: bool",
-            Self::WebFetch => {
-                "url: str, format?: str, timeout_ms?: int, max_chars?: int, prompt?: str"
-            }
-            Self::WebSearch => "query: str, max_results?: int, provider?: str",
+              Self::WebFetch => "url: str, max_chars?: int",
+            Self::WebSearch => "query: str, max_results?: int",
             Self::ImageAnalysis => "prompt: str, file_id?: str, image_path?: str",
             Self::SubAgent => "role: str, task: str, context_files?: [str], constraints?: [str]",
             Self::Lsp => "action: str, path: str, line?: int, column?: int",

@@ -2146,6 +2146,7 @@ pub struct AgentBuilder {
     cancel_token: Option<CancellationToken>,
     model_name: Option<String>,
     provider_id: Option<String>,
+    exa_api_key: Option<String>,
 }
 
 impl AgentBuilder {
@@ -2172,6 +2173,7 @@ impl AgentBuilder {
             cancel_token: None,
             model_name: None,
             provider_id: None,
+            exa_api_key: None,
         }
     }
 
@@ -2285,6 +2287,11 @@ impl AgentBuilder {
         self
     }
 
+    pub fn exa_api_key(mut self, key: Option<String>) -> Self {
+        self.exa_api_key = key;
+        self
+    }
+
     pub fn agent_definition(mut self, definition: AgentDefinition) -> Self {
         self.config.permission_mode = definition.permission_mode.clone();
         if let Some(max_iterations) = definition.max_iterations {
@@ -2332,8 +2339,9 @@ impl AgentBuilder {
             injection_rx,
             injection_tx: _injection_tx,
             cancel_token,
-            model_name,
+         model_name,
             provider_id,
+            exa_api_key: _,
         } = self;
         let main_provider =
             main_provider.ok_or_else(|| anyhow::anyhow!("main_provider is required"))?;
@@ -2434,6 +2442,7 @@ impl AgentBuilder {
                     image_analysis_runtime,
                 );
                 te.injection_tx = Some(tool_tx);
+                te.set_exa_api_key(self.exa_api_key.clone());
                 te
             },
             mcp_executor,

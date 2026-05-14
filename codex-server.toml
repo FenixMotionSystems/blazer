@@ -197,3 +197,6 @@ assistant_name = "Blazer"
 default_surface = "web"
 default_workload = "chat"
 # system_prompt = "Extra host instructions appended after the generated prompt profile."
+
+[tools]
+exa_api_key_env = "EXA_API_KEY"

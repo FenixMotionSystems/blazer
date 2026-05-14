@@ -288,6 +288,9 @@ impl App {
     pub fn new() -> Self {
         let mut app = Self::default();
         app.load_permissions();
+        if let Some(key) = std::env::var("EXA_API_KEY").ok() {
+            app.tool_executor.set_exa_api_key(Some(key));
+        }
         // Sessions are only loaded explicitly (--resume flag or session picker).
         // Silently auto-loading the last session causes the LLM to start fresh
         // while the token counter shows stale history — confusing and misleading.

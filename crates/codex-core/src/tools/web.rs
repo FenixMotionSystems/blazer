@@ -78,8 +78,186 @@ async fn send_fetch_request(
         .await?)
 }
 
-pub async fn web_fetch(args: &Value) -> anyhow::Result<String> {
+// =============================================================================
+// Exa REST API helpers
+// =============================================================================
+
+#[derive(serde::Deserialize, Debug)]
+struct ExaSearchResponse {
+    results: Vec<ExaSearchResult>,
+}
+
+#[derive(serde::Deserialize, Debug)]
+struct ExaSearchResult {
+    title: Option<String>,
+    url: String,
+    published_date: Option<String>,
+    highlights: Option<Vec<String>>,
+}
+
+async fn search_exa_rest(query: &str, max_results: usize, api_key: &str) -> anyhow::Result<String> {
+    let client = reqwest::Client::new();
+    let body = serde_json::json!({
+        "query": query,
+        "type": "auto",
+        "num_results": max_results,
+        "contents": {
+            "highlights": true
+        }
+    });
+
+    let response = client
+        .post("https://api.exa.ai/search")
+        .header("x-api-key", api_key)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .json(&body)
+        .send()
+        .await?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(anyhow::anyhow!(
+            "Exa search returned HTTP {}: {}",
+            status.as_u16(),
+            body
+        ));
+    }
+
+    let json: ExaSearchResponse = response.json().await?;
+    let mut output = format!("# WebSearch\n- Provider: exa\n- Query: {}\n\n", query);
+
+    for (index, result) in json.results.iter().enumerate() {
+        let title = result
+            .title
+            .as_deref()
+            .unwrap_or("(No title)")
+            .trim();
+        if title.is_empty() || title == "(No title)" {
+            let title_from_url = result
+                .url
+                .split("://")
+                .nth(1)
+                .unwrap_or(&result.url)
+                .split('/')
+                .next()
+                .unwrap_or("(No title)");
+            output.push_str(&format!(
+                "{}. {}\n   URL: {}\n",
+                index + 1,
+                title_from_url,
+                result.url
+            ));
+        } else {
+            output.push_str(&format!("{}. {}\n   URL: {}\n", index + 1, title, result.url));
+        }
+
+        if let Some(highlights) = &result.highlights {
+            for highlight in highlights.iter().take(2) {
+                let trimmed = highlight.trim();
+                if !trimmed.is_empty() {
+                    output.push_str(&format!("   {}\n", trimmed));
+                }
+            }
+        }
+        output.push('\n');
+    }
+
+    if json.results.is_empty() {
+        output.push_str("No search results found.");
+    }
+
+    Ok(output)
+}
+
+#[derive(serde::Deserialize, Debug)]
+struct ExaContentsResponse {
+    results: Vec<ExaContentResult>,
+}
+
+#[derive(serde::Deserialize, Debug)]
+struct ExaContentResult {
+    url: String,
+    title: Option<String>,
+    text: Option<String>,
+}
+
+async fn fetch_exa_contents(url: &str, api_key: &str) -> anyhow::Result<String> {
+    let client = reqwest::Client::new();
+    let body = serde_json::json!({
+        "urls": [url],
+        "text": { "maxCharacters": 10000 }
+    });
+
+    let response = client
+        .post("https://api.exa.ai/contents")
+        .header("x-api-key", api_key)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .json(&body)
+        .send()
+        .await?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(anyhow::anyhow!(
+            "Exa contents returned HTTP {}: {}",
+            status.as_u16(),
+            body
+        ));
+    }
+
+    let json: ExaContentsResponse = response.json().await?;
+
+    for result in &json.results {
+        if let Some(text) = &result.text {
+            let title = result
+                .title
+                .as_deref()
+                .unwrap_or(result.url.as_str())
+                .trim();
+            let mut output = String::new();
+            output.push_str("# WebFetch\n");
+            output.push_str(&format!("- URL: {}\n", result.url));
+            if !title.is_empty() && title != result.url {
+                output.push_str(&format!("- Title: {}\n", title));
+            }
+            output.push_str("\n");
+            output.push_str(text.trim());
+            return Ok(output);
+        }
+    }
+
+    Err(anyhow::anyhow!("Exa contents returned no text for the requested URL"))
+}
+
+// =============================================================================
+// Public API
+// =============================================================================
+
+pub async fn web_fetch(args: &Value, exa_key: Option<&str>) -> anyhow::Result<String> {
     let url = outbound_url(args)?;
+    let max_chars = args
+        .get("max_chars")
+        .and_then(|value| value.as_u64())
+        .map(|value| value as usize)
+        .unwrap_or(10_000)
+        .clamp(512, 100_000);
+
+    // If Exa key available, use Exa contents API for clean extraction
+    if let Some(key) = exa_key {
+        match fetch_exa_contents(&url.to_string(), key).await {
+            Ok(text) => {
+                return Ok(truncate_chars(text, max_chars));
+            }
+            Err(e) => {
+                // Fall through to direct fetch if Exa fails
+                tracing::warn!("Exa contents fetch failed, falling back to direct fetch: {}", e);
+            }
+        }
+    }
+
+    // Direct fetch fallback (existing logic)
     let format = args
         .get("format")
         .and_then(|value| value.as_str())
@@ -90,12 +268,6 @@ pub async fn web_fetch(args: &Value) -> anyhow::Result<String> {
         .and_then(|value| value.as_u64())
         .unwrap_or(DEFAULT_TIMEOUT_MS)
         .clamp(1_000, MAX_TIMEOUT_MS);
-    let max_chars = args
-        .get("max_chars")
-        .and_then(|value| value.as_u64())
-        .map(|value| value as usize)
-        .unwrap_or(16_000)
-        .clamp(512, 100_000);
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(timeout_ms))
@@ -185,213 +357,7 @@ pub async fn web_fetch(args: &Value) -> anyhow::Result<String> {
     Ok(output)
 }
 
-async fn search_exa(query: &str, max_results: usize) -> anyhow::Result<String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(25_000))
-        .build()?;
-
-    let body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": "web_search_exa",
-            "arguments": {
-                "query": query,
-                "type": "auto",
-                "numResults": max_results,
-                "livecrawl": "fallback",
-                "contextMaxCharacters": 12000
-            }
-        }
-    });
-
-    let response = client
-        .post("https://mcp.exa.ai/mcp")
-        .header(
-            reqwest::header::ACCEPT,
-            "application/json, text/event-stream",
-        )
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .json(&body)
-        .send()
-        .await?;
-
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(anyhow::anyhow!(
-            "Exa search returned HTTP {}: {}",
-            status.as_u16(),
-            body
-        ));
-    }
-
-    let text = response.text().await?;
-    for line in text.lines() {
-        if let Some(payload) = line.strip_prefix("data: ") {
-            let json: Value = serde_json::from_str(payload)?;
-            if let Some(result) = json
-                .get("result")
-                .and_then(|value| value.get("content"))
-                .and_then(|value| value.as_array())
-                .and_then(|items| items.first())
-                .and_then(|item| item.get("text"))
-                .and_then(|value| value.as_str())
-            {
-                return Ok(format!(
-                    "# WebSearch\n- Provider: exa\n- Query: {}\n\n{}",
-                    query, result
-                ));
-            }
-        }
-    }
-
-    Ok(format!(
-        "# WebSearch\n- Provider: exa\n- Query: {}\n\nNo search results found.",
-        query
-    ))
-}
-
-async fn search_brave(query: &str, max_results: usize, api_key: &str) -> anyhow::Result<String> {
-    let client = reqwest::Client::new();
-    let count = max_results.to_string();
-    let response = client
-        .get("https://api.search.brave.com/res/v1/web/search")
-        .header("Accept", "application/json")
-        .header("Accept-Encoding", "gzip")
-        .header("X-Subscription-Token", api_key)
-        .query(&[("q", query), ("count", count.as_str())])
-        .send()
-        .await?;
-
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(anyhow::anyhow!(
-            "Brave Search returned HTTP {}: {}",
-            status.as_u16(),
-            body
-        ));
-    }
-
-    let json: Value = response.json().await?;
-    let mut output = format!("# WebSearch\n- Provider: brave\n- Query: {}\n\n", query);
-    let mut found = 0usize;
-
-    if let Some(items) = json
-        .get("web")
-        .and_then(|value| value.get("results"))
-        .and_then(|value| value.as_array())
-    {
-        for (index, item) in items.iter().take(max_results).enumerate() {
-            let title = item
-                .get("title")
-                .and_then(|value| value.as_str())
-                .unwrap_or("(No title)");
-            let url = item
-                .get("url")
-                .and_then(|value| value.as_str())
-                .unwrap_or("");
-            let snippet = item
-                .get("description")
-                .and_then(|value| value.as_str())
-                .unwrap_or("");
-            output.push_str(&format!(
-                "{}. {}\n   URL: {}\n   {}\n\n",
-                index + 1,
-                title,
-                url,
-                snippet
-            ));
-            found += 1;
-        }
-    }
-
-    if found == 0 {
-        output.push_str("No search results found.");
-    }
-
-    Ok(output)
-}
-
-async fn search_duckduckgo(query: &str, max_results: usize) -> anyhow::Result<String> {
-    let client = reqwest::Client::new();
-    let response = client
-        .get("https://api.duckduckgo.com/")
-        .header(
-            reqwest::header::USER_AGENT,
-            "Blazer/0.1 (+https://localhost)",
-        )
-        .query(&[
-            ("q", query),
-            ("format", "json"),
-            ("no_html", "1"),
-            ("skip_disambig", "1"),
-        ])
-        .send()
-        .await?;
-
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(anyhow::anyhow!(
-            "DuckDuckGo returned HTTP {}: {}",
-            status.as_u16(),
-            body
-        ));
-    }
-
-    let json: Value = response.json().await?;
-    let mut output = format!(
-        "# WebSearch\n- Provider: duckduckgo_instant_answer\n- Query: {}\n\n",
-        query
-    );
-    let mut found = 0usize;
-
-    if let Some(abstract_text) = json.get("Abstract").and_then(|value| value.as_str()) {
-        if !abstract_text.trim().is_empty() {
-            let source = json
-                .get("AbstractSource")
-                .and_then(|value| value.as_str())
-                .unwrap_or("DuckDuckGo");
-            let url = json
-                .get("AbstractURL")
-                .and_then(|value| value.as_str())
-                .unwrap_or("");
-            output.push_str(&format!(
-                "1. {}\n   URL: {}\n   {}\n\n",
-                source, url, abstract_text
-            ));
-            found += 1;
-        }
-    }
-
-    if let Some(topics) = json.get("RelatedTopics").and_then(|value| value.as_array()) {
-        for topic in topics.iter().take(max_results.saturating_sub(found)) {
-            if let Some(text) = topic.get("Text").and_then(|value| value.as_str()) {
-                let url = topic
-                    .get("FirstURL")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("");
-                if !text.trim().is_empty() {
-                    output.push_str(&format!("{}. {}\n   URL: {}\n\n", found + 1, text, url));
-                    found += 1;
-                }
-            }
-        }
-    }
-
-    if found == 0 {
-        output.push_str(
-            "No instant-answer search results found. Configure BRAVE_SEARCH_API_KEY for fuller web search results.",
-        );
-    }
-
-    Ok(output)
-}
-
-pub async fn web_search(args: &Value) -> anyhow::Result<String> {
+pub async fn web_search(args: &Value, exa_key: Option<&str>) -> anyhow::Result<String> {
     let query = args
         .get("query")
         .and_then(|value| value.as_str())
@@ -407,35 +373,11 @@ pub async fn web_search(args: &Value) -> anyhow::Result<String> {
         .unwrap_or(5)
         .clamp(1, 10);
 
-    let provider = args
-        .get("provider")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| value.to_ascii_lowercase());
-
-    if provider.as_deref() == Some("exa") {
-        return search_exa(query, max_results).await;
-    }
-
-    if let Ok(api_key) = std::env::var("BRAVE_SEARCH_API_KEY") {
-        let api_key = api_key.trim();
-        if !api_key.is_empty() {
-            return search_brave(query, max_results, api_key).await;
-        }
-    }
-
-    if provider.is_none() || provider.as_deref() == Some("auto") {
-        if let Ok(result) = search_exa(query, max_results).await {
-            return Ok(result);
-        }
-    }
-
-    if provider.as_deref() == Some("brave") {
+    if exa_key.is_none() {
         return Err(anyhow::anyhow!(
-            "Brave search requested but BRAVE_SEARCH_API_KEY is not configured"
+            "WebSearch requires exa_api_key — add it to [tools] in config"
         ));
     }
 
-    search_duckduckgo(query, max_results).await
+    search_exa_rest(query, max_results, exa_key.unwrap()).await
 }

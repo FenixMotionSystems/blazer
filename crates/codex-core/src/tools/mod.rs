@@ -49,13 +49,14 @@ pub use web::*;
 // =============================================================================
 
 /// Manages tool execution lifecycle
-pub struct ToolExecutor {
+  pub struct ToolExecutor {
     timeout_seconds: u64,
     host_capabilities_manifest: Option<String>,
     image_analysis_runtime: Option<image::ImageAnalysisRuntime>,
     pub injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     #[allow(dead_code)]
     persistent_shell: Mutex<Option<PersistentShell>>,
+    exa_api_key: std::sync::Mutex<Option<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -309,11 +310,12 @@ fn available_tool_names_from_manifest(manifest: Option<&str>) -> Option<HashSet<
 impl ToolExecutor {
     pub fn new(timeout_seconds: u64) -> Self {
         Self {
-            timeout_seconds,
+           timeout_seconds,
             host_capabilities_manifest: None,
             image_analysis_runtime: None,
             injection_tx: None,
             persistent_shell: Mutex::new(None),
+            exa_api_key: std::sync::Mutex::new(None),
         }
     }
 
@@ -328,6 +330,7 @@ impl ToolExecutor {
             image_analysis_runtime,
             injection_tx: None,
             persistent_shell: Mutex::new(None),
+            exa_api_key: std::sync::Mutex::new(None),
         }
     }
 
@@ -345,6 +348,10 @@ impl ToolExecutor {
                     .and_then(|value| value.as_bool())
             })
             .unwrap_or(true)
+    }
+
+    pub fn set_exa_api_key(&self, key: Option<String>) {
+        *self.exa_api_key.lock().unwrap() = key;
     }
 
     pub async fn execute(
@@ -449,9 +456,10 @@ impl ToolExecutor {
             }
 
             // Network tools — executed locally when the runtime allows outbound access
-            ToolType::WebFetch => {
+           ToolType::WebFetch => {
                 if self.outbound_api_allowed() {
-                    web::web_fetch(&args).await
+                    let key = self.exa_api_key.lock().unwrap().clone();
+                    web::web_fetch(&args, key.as_deref()).await
                 } else {
                     Err(anyhow::anyhow!(
                         "WebFetch is disabled in this runtime because outbound API/network tools are not allowed"
@@ -460,7 +468,8 @@ impl ToolExecutor {
             }
             ToolType::WebSearch => {
                 if self.outbound_api_allowed() {
-                    web::web_search(&args).await
+                    let key = self.exa_api_key.lock().unwrap().clone();
+                    web::web_search(&args, key.as_deref()).await
                 } else {
                     Err(anyhow::anyhow!(
                         "WebSearch is disabled in this runtime because outbound API/network tools are not allowed"
