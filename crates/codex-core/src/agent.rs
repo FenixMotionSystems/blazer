@@ -260,6 +260,10 @@ impl Agent {
         if matches!(tool_type, ToolType::AskUser) {
             return true;
         }
+        // Server-side tools always execute on the server via ToolExecutor; client approval is irrelevant
+        if tool_type.is_server_side() {
+            return true;
+        }
         match self.permission_mode {
             PermissionMode::BypassPermissions => true,
             PermissionMode::Ask => matches!(tool_type, ToolType::AskUser),
