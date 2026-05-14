@@ -2443,7 +2443,6 @@ impl AgentBuilder {
                     image_analysis_runtime,
                 );
                 te.injection_tx = Some(tool_tx);
-                tracing::info!(has_exa_key = exa_api_key.is_some(), "AgentBuilder: setting exa_api_key on ToolExecutor");
                 te.set_exa_api_key(exa_api_key);
                 te
             },

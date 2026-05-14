@@ -373,7 +373,6 @@ pub async fn web_search(args: &Value, exa_key: Option<&str>) -> anyhow::Result<S
         .unwrap_or(5)
         .clamp(1, 10);
 
-    tracing::info!(has_exa_key = exa_key.is_some(), "web_search called");
     if exa_key.is_none() {
         return Err(anyhow::anyhow!(
             "WebSearch requires exa_api_key — add it to [tools] in config"

@@ -288,6 +288,7 @@ impl App {
     pub fn new() -> Self {
         let mut app = Self::default();
         app.load_permissions();
+        load_dotenv_for_path(None);
         if let Some(key) = std::env::var("EXA_API_KEY").ok() {
             app.tool_executor.set_exa_api_key(Some(key));
         }
