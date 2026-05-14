@@ -440,6 +440,121 @@ pub(crate) fn start_blocking_watcher(
     });
 }
 
+// =============================================================================
+// supershell_read — read output from a shell's log
+// =============================================================================
+
+/// Read output from a shell's log.
+///
+/// `execution`: None or Some(0) = read from absolute `offset`.
+///              Some(-1) = last execution, Some(-2) = second-to-last,
+///              Some(N) where N>0 = Nth execution (1-based).
+/// `offset`: line offset within the selected scope (0 = start of scope).
+/// `max_lines`: maximum lines to return.
+pub async fn supershell_read(
+    shell_id: &str,
+    execution: Option<i64>,
+    offset: usize,
+    max_lines: usize,
+) -> anyhow::Result<String> {
+    let handle = global_shell_registry()
+        .get(shell_id)
+        .ok_or_else(|| anyhow::anyhow!("SuperShell not found: {}", shell_id))?;
+
+    let content = tokio::fs::read_to_string(&handle.log_path)
+        .await
+        .unwrap_or_default();
+    let all_lines: Vec<&str> = content.lines().collect();
+    let total = all_lines.len();
+
+    let start_line = match execution {
+        None | Some(0) => offset,
+        Some(n) => {
+            let idx = handle.exec_index.lock().unwrap();
+            if idx.is_empty() {
+                return Ok(format!(
+                    "Shell {} has no recorded executions yet.\nRaw log lines: {}",
+                    shell_id, total
+                ));
+            }
+            let exec_pos = if n < 0 {
+                let from_end = (-n) as usize;
+                if from_end > idx.len() {
+                    0
+                } else {
+                    idx.len() - from_end
+                }
+            } else {
+                let one_based = n as usize;
+                if one_based == 0 || one_based > idx.len() {
+                    return Err(anyhow::anyhow!(
+                        "Execution {} out of range (1..{})",
+                        n,
+                        idx.len()
+                    ));
+                }
+                one_based - 1
+            };
+            let exec = &idx[exec_pos];
+            let header = format!(
+                "[Reading exec #{}: '{}' started at line {}]",
+                exec.number, exec.command, exec.line
+            );
+            let start = exec.line.saturating_add(offset);
+            let end = (start + max_lines).min(total);
+            let lines = all_lines[start.min(total)..end].join("\n");
+            return Ok(format!("{}\n{}", header, lines));
+        }
+    };
+
+    let end = (start_line + max_lines).min(total);
+    let lines = all_lines[start_line.min(total)..end].join("\n");
+    Ok(format!(
+        "[Shell {} — lines {}-{} of {}]\n{}",
+        shell_id,
+        start_line,
+        end,
+        total,
+        lines
+    ))
+}
+
+// =============================================================================
+// supershell_list_executions — list all recorded executions for a shell
+// =============================================================================
+
+/// List all recorded executions for a shell with timestamps and log positions.
+pub async fn supershell_list_executions(shell_id: &str) -> anyhow::Result<String> {
+    let handle = global_shell_registry()
+        .get(shell_id)
+        .ok_or_else(|| anyhow::anyhow!("SuperShell not found: {}", shell_id))?;
+
+    let idx = handle.exec_index.lock().unwrap();
+    if idx.is_empty() {
+        return Ok(format!(
+            "Shell '{}' — no executions recorded yet. Use SuperShellWrite to send a command.",
+            shell_id
+        ));
+    }
+
+    let mut out = format!(
+        "Shell '{}' ({}) — {} execution(s):\n",
+        shell_id,
+        handle.name.as_deref().unwrap_or("unnamed"),
+        idx.len()
+    );
+    for entry in idx.iter() {
+        out.push_str(&format!(
+            "  [{}] {}  {}  (log line {})\n",
+            entry.number,
+            entry.timestamp.format("%H:%M:%S"),
+            entry.command,
+            entry.line
+        ));
+    }
+    Ok(out)
+}
+
 // Tests at bottom of file (added in Step 2)
 #[cfg(test)]
 mod tests {
@@ -514,6 +629,35 @@ mod tests {
         let index = handle.exec_index.lock().unwrap();
         assert_eq!(index.len(), 1, "expected 1 exec entry, got {}", index.len());
         assert_eq!(index[0].command, "echo hello");
+
+        global_shell_registry().remove(&handle.id);
+    }
+
+    #[tokio::test]
+    async fn read_returns_log_content() {
+        let handle = spawn_supershell(None, None).await.unwrap();
+        tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
+
+        supershell_write(&handle.id, "echo test_marker_xyz\n").await.unwrap();
+        tokio::time::sleep(tokio::time::Duration::from_millis(400)).await;
+
+        let result = supershell_read(&handle.id, None, 0, 100).await.unwrap();
+        assert!(result.len() > 0, "read returned nothing: {:?}", result);
+
+        global_shell_registry().remove(&handle.id);
+    }
+
+    #[tokio::test]
+    async fn list_executions_shows_commands() {
+        let handle = spawn_supershell(None, None).await.unwrap();
+        tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
+
+        supershell_write(&handle.id, "echo first\n").await.unwrap();
+        supershell_write(&handle.id, "echo second\n").await.unwrap();
+
+        let result = supershell_list_executions(&handle.id).await.unwrap();
+        assert!(result.contains("echo first"), "missing first: {result}");
+        assert!(result.contains("echo second"), "missing second: {result}");
 
         global_shell_registry().remove(&handle.id);
     }
