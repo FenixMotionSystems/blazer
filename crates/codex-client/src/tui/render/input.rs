@@ -43,7 +43,7 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
             Span::styled("En cola: ", Style::default().fg(theme.warning)),
             Span::styled(preview, Style::default().fg(theme.fg)),
             Span::styled(
-                "  ·  Ctrl+Q editar  ·  Ctrl+Shift+Q vaciar",
+                "  ·  Ctrl+T editar  ·  Ctrl+Shift+T vaciar",
                 Style::default().fg(theme.fg_dim),
             ),
         ]);
