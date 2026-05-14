@@ -56,6 +56,10 @@ pub struct SuperShellHandle {
     pub(crate) stdin_writer: Arc<Mutex<Box<dyn Write + Send>>>,
     /// Keep PTY master alive — prevents slave EOF
     pub(crate) _master: Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>,
+    /// Child process handle — kept to prevent zombie processes; reaped on kill
+    pub(crate) _child: Arc<Mutex<Box<dyn portable_pty::Child + Send + Sync>>>,
+    /// Handle for the PTY→log tee background task; aborted when shell is killed
+    pub(crate) _tee_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 // =============================================================================
@@ -160,7 +164,7 @@ pub async fn spawn_supershell(
     // Spawn bash on the slave
     let mut cmd = CommandBuilder::new("bash");
     cmd.args(["--norc", "--noprofile"]);
-    let _child = pair.slave.spawn_command(cmd)?;
+    let child = pair.slave.spawn_command(cmd)?;
     // Drop slave end — bash now owns it
     drop(pair.slave);
 
@@ -180,18 +184,23 @@ pub async fn spawn_supershell(
         waiting_for_input: Arc::clone(&waiting_for_input),
         stdin_writer: Arc::new(Mutex::new(writer)),
         _master: Arc::new(Mutex::new(pair.master)),
+        _child: Arc::new(Mutex::new(child)),
+        _tee_handle: Arc::new(Mutex::new(None)),
     };
 
     // Tee task: read PTY output → write to log file
     let log_path_tee = log_path.clone();
-    tokio::task::spawn_blocking(move || {
+    let tee_handle = tokio::task::spawn_blocking(move || {
         use std::io::{BufReader, Read};
         let mut reader = BufReader::new(reader);
-        let mut log_file = std::fs::OpenOptions::new()
+        let mut log_file = match std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&log_path_tee)
-            .expect("Cannot open log file");
+        {
+            Ok(f) => f,
+            Err(_) => return,
+        };
         let mut buf = [0u8; 4096];
         loop {
             match reader.read(&mut buf) {
@@ -211,6 +220,9 @@ pub async fn spawn_supershell(
         Arc::clone(&waiting_for_input),
         injection_tx,
     );
+
+    // Store the tee JoinHandle into the handle before registering
+    *handle._tee_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(tee_handle);
 
     global_shell_registry().insert(handle.clone());
     Ok(handle)
