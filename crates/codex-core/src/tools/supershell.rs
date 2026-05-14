@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{DateTime, Utc};
@@ -52,6 +52,7 @@ pub struct SuperShellHandle {
     /// Set when blocking detector fires; cleared when SuperShellWrite is called
     pub waiting_for_input: Arc<AtomicBool>,
     /// Write end of the PTY master
+    #[allow(dead_code)]
     pub(crate) stdin_writer: Arc<Mutex<Box<dyn Write + Send>>>,
     /// Keep PTY master alive — prevents slave EOF
     pub(crate) _master: Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>,
@@ -129,7 +130,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_insert_and_get() {
+    fn registry_empty_state() {
         let reg = SuperShellRegistry::new();
         assert!(reg.get("nonexistent").is_none());
         assert_eq!(reg.list().len(), 0);
