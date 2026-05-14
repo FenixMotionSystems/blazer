@@ -129,15 +129,17 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
         let mut current_text = String::new();
 
         for (ch, style) in &styled_chars[start..end] {
+            // Render \n as a space so the cursor block shows at end of line
+            let display_ch = if *ch == '\n' { ' ' } else { *ch };
             match current_style {
-                Some(active) if active == *style => current_text.push(*ch),
+                Some(active) if active == *style => current_text.push(display_ch),
                 Some(active) => {
                     spans.push(Span::styled(std::mem::take(&mut current_text), active));
-                    current_text.push(*ch);
+                    current_text.push(display_ch);
                     current_style = Some(*style);
                 }
                 None => {
-                    current_text.push(*ch);
+                    current_text.push(display_ch);
                     current_style = Some(*style);
                 }
             }

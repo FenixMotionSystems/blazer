@@ -68,7 +68,8 @@ pub fn wrap_char_ranges(chars: &[char], width: usize) -> Vec<(usize, usize)> {
 
     while start < chars.len() {
         if !out.is_empty() {
-            while start < chars.len() && chars[start].is_whitespace() {
+            // Skip spaces only — newlines must NOT be stripped; they start a new visual line
+            while start < chars.len() && chars[start] == ' ' {
                 start += 1;
             }
             if start >= chars.len() {
@@ -82,6 +83,11 @@ pub fn wrap_char_ranges(chars: &[char], width: usize) -> Vec<(usize, usize)> {
 
         while end < chars.len() {
             let ch = chars[end];
+            // Hard newline: include it in the range, then force a line break
+            if ch == '\n' {
+                end += 1;
+                break;
+            }
             let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
             let next_width = current_width + char_width;
             if end > start && next_width > width {
@@ -98,6 +104,13 @@ pub fn wrap_char_ranges(chars: &[char], width: usize) -> Vec<(usize, usize)> {
         if end >= chars.len() {
             out.push((start, chars.len()));
             break;
+        }
+
+        // If the range ended due to a hard newline, emit without soft-wrap trimming
+        if end > start && chars[end - 1] == '\n' {
+            out.push((start, end));
+            start = end;
+            continue;
         }
 
         if let Some(break_idx) = last_break {

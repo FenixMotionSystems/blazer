@@ -353,6 +353,9 @@ impl App {
                 return;
             }
             let user_input = s.input.trim().to_string();
+            s.input_history.push(user_input.clone());
+            s.input_history_index = None;
+            s.input_draft.clear();
             s.input.clear();
             s.input_cursor = 0;
             let pending_images = std::mem::take(&mut s.pending_images);
@@ -2926,7 +2929,10 @@ pub async fn run_app<B: Backend>(
                             } else if app.move_input_cursor_vertical(-1) {
                                 app.scroll_to_bottom();
                             } else {
-                                app.scroll_up();
+                                let at_start = app.active_session().map_or(false, |s| s.input_cursor == 0);
+                                if !at_start || !app.history_prev() {
+                                    app.scroll_up();
+                                }
                             }
                         }
                         (KeyCode::PageUp, _) => {
@@ -2981,7 +2987,10 @@ pub async fn run_app<B: Backend>(
                             } else if app.move_input_cursor_vertical(1) {
                                 app.scroll_to_bottom();
                             } else {
-                                app.scroll_down();
+                                let at_end = app.active_session().map_or(false, |s| s.input_cursor == s.input.len());
+                                if !at_end || !app.history_next() {
+                                    app.scroll_down();
+                                }
                             }
                         }
                         (KeyCode::PageDown, _) => {

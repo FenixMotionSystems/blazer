@@ -122,6 +122,56 @@ impl App {
         true
     }
 
+    /// Navigate to the previous sent message. Returns true if navigated.
+    /// Only called when cursor is at byte 0 and move_input_cursor_vertical returned false.
+    pub(super) fn history_prev(&mut self) -> bool {
+        let s = match self.active_session_mut() {
+            Some(s) => s,
+            None => return false,
+        };
+        if s.input_history.is_empty() {
+            return false;
+        }
+        let new_index = match s.input_history_index {
+            None => {
+                s.input_draft = s.input.clone();
+                s.input_history.len() - 1
+            }
+            Some(0) => return false,
+            Some(i) => i - 1,
+        };
+        s.input_history_index = Some(new_index);
+        s.input = s.input_history[new_index].clone();
+        s.input_cursor = s.input.len();
+        self.clear_input_selection();
+        true
+    }
+
+    /// Navigate to the next sent message, or restore the draft. Returns true if navigated.
+    /// Only called when cursor is at input.len() and move_input_cursor_vertical returned false.
+    pub(super) fn history_next(&mut self) -> bool {
+        let s = match self.active_session_mut() {
+            Some(s) => s,
+            None => return false,
+        };
+        let current_index = match s.input_history_index {
+            None => return false,
+            Some(i) => i,
+        };
+        if current_index + 1 >= s.input_history.len() {
+            s.input = s.input_draft.clone();
+            s.input_cursor = s.input.len();
+            s.input_history_index = None;
+        } else {
+            let new_index = current_index + 1;
+            s.input_history_index = Some(new_index);
+            s.input = s.input_history[new_index].clone();
+            s.input_cursor = s.input.len();
+        }
+        self.clear_input_selection();
+        true
+    }
+
     pub(super) fn queued_command_preview(&self) -> Option<String> {
         let queued = self.command_queue.peek()?;
         let summary = match queued {

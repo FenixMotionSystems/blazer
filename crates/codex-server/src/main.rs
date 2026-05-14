@@ -619,7 +619,7 @@ async fn ensure_session_metadata(
         return Ok(());
     }
 
-    let system = "/no_think Generate chat session metadata. Respond with ONLY this XML, no other text — replace the placeholders with real content: <META><TITLE>{{2-6 word title specific to the topic}}</TITLE><SUMMARY>{{one-line summary, max 90 characters}}</SUMMARY></META>".to_string();
+    let system = "/no_think Write a 2-6 word title and a one-sentence summary (max 90 chars) for this conversation. Output ONLY this XML, nothing else:\n<META><TITLE>title goes here</TITLE><SUMMARY>summary goes here</SUMMARY></META>".to_string();
     let prompt = format!(
         "Last user message:\n{}\n\nLast assistant reply:\n{}",
         truncate_inline(representative_user, 500),
