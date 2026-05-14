@@ -636,14 +636,13 @@ impl ToolExecutor {
             // SuperShell — interactive PTY-backed shells
             ToolType::SuperShellSpawn => {
                 let name = args.get("name").and_then(|v| v.as_str()).map(str::to_string);
-                match supershell::spawn_supershell(name, self.injection_tx.clone()).await {
-                    Ok(handle) => Ok(format!(
+                supershell::spawn_supershell(name, self.injection_tx.clone())
+                    .await
+                    .map(|handle| format!(
                         "SuperShell spawned.\nshell_id: {}\nlog: {}\nUse SuperShellWrite to send commands.",
                         handle.id,
                         handle.log_path.display()
-                    )),
-                    Err(e) => Err(e),
-                }
+                    ))
             }
             ToolType::SuperShellWrite => {
                 let shell_id = args.get("shell_id").and_then(|v| v.as_str())
