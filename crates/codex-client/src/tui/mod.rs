@@ -2182,6 +2182,15 @@ pub async fn run_app<B: Backend>(
                         shell_id, prompt_hint
                     ));
                     if matches!(app.status, AppStatus::Ready) {
+                        // Set a non-empty trigger so handle_submit doesn't early-return.
+                        // The agent will also see the injection from tool_injection_rx.
+                        let trigger = format!(
+                            "[SuperShell '{}' is waiting for input. Prompt: '{}'. Use SuperShellWrite to respond or ask the user.]",
+                            shell_id, prompt_hint
+                        );
+                        if let Some(s) = app.active_session_mut() {
+                            s.input = trigger;
+                        }
                         app.handle_submit().await;
                     }
                 }
