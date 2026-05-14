@@ -633,6 +633,44 @@ impl ToolExecutor {
                 }
             }
 
+            // SuperShell — interactive PTY-backed shells
+            ToolType::SuperShellSpawn => {
+                let name = args.get("name").and_then(|v| v.as_str()).map(str::to_string);
+                match supershell::spawn_supershell(name, self.injection_tx.clone()).await {
+                    Ok(handle) => Ok(format!(
+                        "SuperShell spawned.\nshell_id: {}\nlog: {}\nUse SuperShellWrite to send commands.",
+                        handle.id,
+                        handle.log_path.display()
+                    )),
+                    Err(e) => Err(e),
+                }
+            }
+            ToolType::SuperShellWrite => {
+                let shell_id = args.get("shell_id").and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing shell_id"))?;
+                let text = args.get("text").and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing text"))?;
+                supershell::supershell_write(shell_id, text).await
+            }
+            ToolType::SuperShellRead => {
+                let shell_id = args.get("shell_id").and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing shell_id"))?;
+                let execution = args.get("execution").and_then(|v| v.as_i64());
+                let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let max_lines = args.get("max_lines").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+                supershell::supershell_read(shell_id, execution, offset, max_lines).await
+            }
+            ToolType::SuperShellListExecutions => {
+                let shell_id = args.get("shell_id").and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing shell_id"))?;
+                supershell::supershell_list_executions(shell_id).await
+            }
+            ToolType::SuperShellKill => {
+                let shell_id = args.get("shell_id").and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing shell_id"))?;
+                supershell::supershell_kill(shell_id).await
+            }
+
             // Computer Use
             ToolType::Screenshot => computer_use::take_screenshot(args).await,
             ToolType::MouseMove => computer_use::mouse_move(args).await,

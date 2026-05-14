@@ -200,7 +200,21 @@ fn available_host_tools_json(
         ];
         // Artifact tools only make sense for web surface (they require an artifact panel to display)
         if !is_tui_or_scalepad {
-            tools.extend([ToolType::ArtifactList, ToolType::ArtifactRead, ToolType::ArtifactPublish]);
+            tools.extend([
+                ToolType::ArtifactList,
+                ToolType::ArtifactRead,
+                ToolType::ArtifactPublish,
+            ]);
+        }
+        // SuperShell tools: only available on TUI and ScalePad (require PTY/terminal)
+        if is_tui_or_scalepad {
+            tools.extend([
+                ToolType::SuperShellSpawn,
+                ToolType::SuperShellWrite,
+                ToolType::SuperShellRead,
+                ToolType::SuperShellListExecutions,
+                ToolType::SuperShellKill,
+            ]);
         }
         tools
     };

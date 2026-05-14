@@ -139,6 +139,18 @@ pub enum ToolType {
     /// Kill a background task by task_id.
     KillTask,
 
+    // --- SuperShell — interactive PTY-backed persistent shells ---
+    /// Spawn a new interactive bash shell behind a PTY.
+    SuperShellSpawn,
+    /// Write text or a command to a running shell's stdin.
+    SuperShellWrite,
+    /// Read output from a shell's log, optionally focused on a specific execution.
+    SuperShellRead,
+    /// List all recorded executions for a shell with their log positions.
+    SuperShellListExecutions,
+    /// Terminate a running shell.
+    SuperShellKill,
+
     // --- Computer Use (desktop control) ---
     /// Capture a screenshot of the entire screen.
     /// Requires `computer-use` feature. Returns path + base64 data URL.
@@ -205,6 +217,11 @@ impl ToolType {
             Self::ReadTaskOutput => "read_task_output",
             Self::WaitTask => "wait_task",
             Self::KillTask => "kill_task",
+            Self::SuperShellSpawn => "super_shell_spawn",
+            Self::SuperShellWrite => "super_shell_write",
+            Self::SuperShellRead => "super_shell_read",
+            Self::SuperShellListExecutions => "super_shell_list_executions",
+            Self::SuperShellKill => "super_shell_kill",
             Self::Screenshot => "screenshot",
             Self::MouseMove => "mouse_move",
             Self::MouseClick => "mouse_click",
@@ -261,6 +278,11 @@ impl ToolType {
             "read_task_output" | "ReadTaskOutput" => Some(Self::ReadTaskOutput),
             "wait_task" | "WaitTask" => Some(Self::WaitTask),
             "kill_task" | "KillTask" => Some(Self::KillTask),
+            "super_shell_spawn" | "SuperShellSpawn" => Some(Self::SuperShellSpawn),
+            "super_shell_write" | "SuperShellWrite" => Some(Self::SuperShellWrite),
+            "super_shell_read" | "SuperShellRead" => Some(Self::SuperShellRead),
+            "super_shell_list_executions" | "SuperShellListExecutions" => Some(Self::SuperShellListExecutions),
+            "super_shell_kill" | "SuperShellKill" => Some(Self::SuperShellKill),
             "screenshot" | "Screenshot" => Some(Self::Screenshot),
             "mouse_move" | "MouseMove" => Some(Self::MouseMove),
             "mouse_click" | "MouseClick" => Some(Self::MouseClick),
@@ -327,6 +349,11 @@ impl ToolType {
             Self::ReadTaskOutput => "Read output of a background task by task_id",
             Self::WaitTask => "Wait for a background task to complete, returns when done",
             Self::KillTask => "Kill a background task by task_id",
+            Self::SuperShellSpawn => "Spawn a new interactive PTY-backed bash shell. Returns shell_id and log path.",
+            Self::SuperShellWrite => "Send text or a command to a running shell's stdin. Appends execution marker to log when command ends with newline.",
+            Self::SuperShellRead => "Read output from a shell log. Use execution param to focus on a specific command's output (-1=last, -2=previous, N=Nth).",
+            Self::SuperShellListExecutions => "List all commands sent to a shell with timestamps and log line positions.",
+            Self::SuperShellKill => "Terminate a running interactive shell.",
             Self::Screenshot => "Capture a screenshot of the entire screen and return a base64 data URL",
             Self::MouseMove => "Move the mouse cursor to absolute screen coordinates",
             Self::MouseClick => "Click the mouse at absolute screen coordinates",
@@ -373,6 +400,11 @@ impl ToolType {
             Self::ReadTaskOutput => "📋",
             Self::WaitTask => "⏳",
             Self::KillTask => "🛑",
+            Self::SuperShellSpawn => "🖥",
+            Self::SuperShellWrite => "⌨",
+            Self::SuperShellRead => "📜",
+            Self::SuperShellListExecutions => "📋",
+            Self::SuperShellKill => "⛔",
             Self::Screenshot => "📸",
             Self::MouseMove => "🖱",
             Self::MouseClick => "🖱",
@@ -407,6 +439,8 @@ impl ToolType {
                 | Self::ArtifactRead
                 | Self::MemoryIndex
                 | Self::MemoryRead
+                | Self::SuperShellRead
+                | Self::SuperShellListExecutions
         )
     }
 
@@ -429,6 +463,9 @@ impl ToolType {
                 | Self::MouseClick   // clicks arbitrary UI elements
                 | Self::KeyPress     // sends arbitrary keyboard input
                 | Self::TypeText // types arbitrary text
+                | Self::SuperShellSpawn
+                | Self::SuperShellWrite
+                | Self::SuperShellKill
         )
     }
 
@@ -481,6 +518,11 @@ impl ToolType {
             Self::ReadTaskOutput,
             Self::WaitTask,
             Self::KillTask,
+            Self::SuperShellSpawn,
+            Self::SuperShellWrite,
+            Self::SuperShellRead,
+            Self::SuperShellListExecutions,
+            Self::SuperShellKill,
             Self::Screenshot,
             Self::MouseMove,
             Self::MouseClick,
@@ -1148,6 +1190,44 @@ impl ToolType {
                     }
                 }
             }),
+            Self::SuperShellSpawn => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Optional friendly name for the shell" }
+                }
+            }),
+            Self::SuperShellWrite => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "shell_id": { "type": "string", "description": "Shell ID from SuperShellSpawn" },
+                    "text": { "type": "string", "description": "Text to write. End with \\n to submit a command." }
+                },
+                "required": ["shell_id", "text"]
+            }),
+            Self::SuperShellRead => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "shell_id": { "type": "string", "description": "Shell ID" },
+                    "execution": { "type": "integer", "description": "-1=last, -2=previous, N=Nth (1-based). Omit for raw offset." },
+                    "offset": { "type": "integer", "description": "Line offset within selected scope (default 0)" },
+                    "max_lines": { "type": "integer", "description": "Max lines to return (default 50)" }
+                },
+                "required": ["shell_id"]
+            }),
+            Self::SuperShellListExecutions => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "shell_id": { "type": "string", "description": "Shell ID" }
+                },
+                "required": ["shell_id"]
+            }),
+            Self::SuperShellKill => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "shell_id": { "type": "string", "description": "Shell ID" }
+                },
+                "required": ["shell_id"]
+            }),
             Self::Screenshot => serde_json::json!({
                 "type": "object",
                 "properties": {},
@@ -1518,6 +1598,11 @@ impl ToolType {
             Self::ReadTaskOutput => "task_id: str, offset?: int",
             Self::WaitTask => "task_id: str",
             Self::KillTask => "task_id: str",
+            Self::SuperShellSpawn => "name?: str",
+            Self::SuperShellWrite => "shell_id: str, text: str",
+            Self::SuperShellRead => "shell_id: str, execution?: int, offset?: int, max_lines?: int",
+            Self::SuperShellListExecutions => "shell_id: str",
+            Self::SuperShellKill => "shell_id: str",
             Self::Screenshot => "",
             Self::MouseMove => "x: int, y: int",
             Self::MouseClick => "x: int, y: int, button?: str",
@@ -1572,6 +1657,11 @@ impl ToolType {
             Self::ReadTaskOutput => "task_id: str, offset?: int",
             Self::WaitTask => "task_id: str",
             Self::KillTask => "task_id: str",
+            Self::SuperShellSpawn => "name?: str",
+            Self::SuperShellWrite => "shell_id: str, text: str",
+            Self::SuperShellRead => "shell_id: str, execution?: int, offset?: int, max_lines?: int",
+            Self::SuperShellListExecutions => "shell_id: str",
+            Self::SuperShellKill => "shell_id: str",
             Self::Screenshot => "(no params)",
             Self::MouseMove => "x: int, y: int",
             Self::MouseClick => "x: int, y: int, button?: str",
