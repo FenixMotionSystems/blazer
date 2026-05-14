@@ -220,6 +220,9 @@ pub struct App {
         tokio::sync::mpsc::UnboundedSender<(String, codex_core::protocol::AgentMessage)>,
     pub(crate) session_events_rx:
         tokio::sync::mpsc::UnboundedReceiver<(String, codex_core::protocol::AgentMessage)>,
+
+    /// Receives SuperShell lifecycle events for auto-wakeup (blocking detector, exit)
+    supershell_event_rx: tokio::sync::broadcast::Receiver<codex_core::tools::SuperShellEvent>,
 }
 
 impl Default for App {
@@ -276,6 +279,7 @@ impl Default for App {
             active_session_id: Some(initial_id),
             session_events_tx,
             session_events_rx,
+            supershell_event_rx: codex_core::tools::global_shell_registry().subscribe(),
         }
     }
 }
@@ -2167,6 +2171,32 @@ pub async fn run_app<B: Backend>(
                 let _ = try_copy_to_clipboard(&app.selection_text);
             }
             app.pending_selection_copy = false;
+        }
+
+        // Poll SuperShell events — auto-wake agent when a shell is blocking and we're idle
+        loop {
+            match app.supershell_event_rx.try_recv() {
+                Ok(codex_core::tools::SuperShellEvent::StdinBlocking { shell_id, prompt_hint }) => {
+                    app.push_system_message(format!(
+                        "⚡ Shell '{}' waiting for input: {}",
+                        shell_id, prompt_hint
+                    ));
+                    if matches!(app.status, AppStatus::Ready) {
+                        app.handle_submit().await;
+                    }
+                }
+                Ok(codex_core::tools::SuperShellEvent::Exited { shell_id, exit_code }) => {
+                    app.push_system_message(format!(
+                        "Shell '{}' exited (code {}).", shell_id, exit_code
+                    ));
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
+                    app.push_system_message(format!("SuperShell: {} events dropped (lagged)", n));
+                    break;
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+            }
         }
 
         if event::poll(Duration::from_millis(50))? {
