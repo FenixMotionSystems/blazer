@@ -45,6 +45,9 @@ nucleo.workspace = true
 # Home directory resolution (~/.blazer)
 dirs = "5"
 
+# PTY support for SuperShell
+portable-pty = "0.8"
+
 # Async traits
 async-trait = "0.1"
 

@@ -17,6 +17,8 @@ pub mod artifact;
 pub mod ask_user;
 /// Tool implementations
 pub mod bash;
+pub mod supershell;
+pub use supershell::{global_shell_registry, SuperShellEvent};
 pub mod bash_classifier;
 pub mod computer_use;
 pub mod file;
