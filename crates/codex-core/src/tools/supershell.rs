@@ -52,7 +52,6 @@ pub struct SuperShellHandle {
     /// Set when blocking detector fires; cleared when SuperShellWrite is called
     pub waiting_for_input: Arc<AtomicBool>,
     /// Write end of the PTY master
-    #[allow(dead_code)]
     pub(crate) stdin_writer: Arc<Mutex<Box<dyn Write + Send>>>,
     /// Keep PTY master alive — prevents slave EOF
     pub(crate) _master: Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>,
@@ -226,6 +225,85 @@ pub async fn spawn_supershell(
 
     global_shell_registry().insert(handle.clone());
     Ok(handle)
+}
+
+// =============================================================================
+// supershell_write — write text to a running shell's stdin
+// =============================================================================
+
+/// Write text to a running shell's stdin.
+/// If text ends with '\n' (i.e., a submitted command), inserts an execution
+/// marker into the log and records it in exec_index. Clears waiting_for_input.
+pub async fn supershell_write(shell_id: &str, text: &str) -> anyhow::Result<String> {
+    use std::sync::atomic::Ordering;
+
+    let handle = global_shell_registry()
+        .get(shell_id)
+        .ok_or_else(|| anyhow::anyhow!("SuperShell not found: {}", shell_id))?;
+
+    // Clear waiting_for_input flag (Release so watcher sees it with Acquire)
+    handle.waiting_for_input.store(false, Ordering::Release);
+
+    let is_command = text.ends_with('\n');
+    if is_command {
+        let command_text = text.trim_end_matches('\n').to_string();
+
+        // Count current lines in log to record the exec start line
+        let current_lines = tokio::fs::read_to_string(&handle.log_path)
+            .await
+            .unwrap_or_default()
+            .lines()
+            .count();
+
+        let exec_number = {
+            let mut idx = handle.exec_index.lock().unwrap();
+            idx.len() + 1
+        };
+
+        let marker = format!(
+            "\n[EXEC {} | {} | {}]\n",
+            exec_number,
+            chrono::Utc::now().to_rfc3339(),
+            command_text
+        );
+
+        // Append marker to log
+        {
+            use std::io::Write as IoWrite;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&handle.log_path)?;
+            write!(f, "{}", marker)?;
+        }
+
+        // Record in exec_index
+        {
+            let mut idx = handle.exec_index.lock().unwrap();
+            idx.push(ExecEntry {
+                number: exec_number,
+                line: current_lines + 1, // +1 for the blank line before the marker
+                command: command_text,
+                timestamp: chrono::Utc::now(),
+            });
+        }
+
+        // Write command to PTY stdin
+        {
+            let mut writer = handle.stdin_writer.lock().unwrap();
+            writer.write_all(text.as_bytes())?;
+            writer.flush()?;
+        }
+
+        Ok(format!("Written to shell {} (exec #{}).", shell_id, exec_number))
+    } else {
+        // Raw write — e.g., answering a prompt without newline
+        {
+            let mut writer = handle.stdin_writer.lock().unwrap();
+            writer.write_all(text.as_bytes())?;
+            writer.flush()?;
+        }
+        Ok(format!("Written {} bytes to shell {}.", text.len(), shell_id))
+    }
 }
 
 const PROMPT_PATTERNS: &[&str] = &[
@@ -420,5 +498,23 @@ mod tests {
         assert!(!looks_like_prompt("Building project..."));
         assert!(!looks_like_prompt(""));
         assert!(!looks_like_prompt("Done."));
+    }
+
+    #[tokio::test]
+    async fn write_inserts_exec_marker_for_newline_commands() {
+        let handle = spawn_supershell(None, None).await.unwrap();
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+
+        let result = supershell_write(&handle.id, "echo hello\n").await;
+        assert!(result.is_ok(), "write failed: {:?}", result.err());
+
+        // Give tee task time to write to log
+        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+
+        let index = handle.exec_index.lock().unwrap();
+        assert_eq!(index.len(), 1, "expected 1 exec entry, got {}", index.len());
+        assert_eq!(index[0].command, "echo hello");
+
+        global_shell_registry().remove(&handle.id);
     }
 }
