@@ -558,6 +558,43 @@ pub async fn supershell_list_executions(shell_id: &str) -> anyhow::Result<String
     Ok(out)
 }
 
+// =============================================================================
+// supershell_kill — terminate a running shell and remove it from the registry
+// =============================================================================
+
+/// Terminate a running shell and remove it from the registry.
+pub async fn supershell_kill(shell_id: &str) -> anyhow::Result<String> {
+    let handle = global_shell_registry()
+        .get(shell_id)
+        .ok_or_else(|| anyhow::anyhow!("SuperShell not found: {}", shell_id))?;
+
+    // Write 'exit\n' to the shell for a clean exit
+    {
+        let mut writer = handle.stdin_writer.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = writer.write_all(b"exit\n");
+        let _ = writer.flush();
+    }
+
+    // Give it 500ms to exit cleanly
+    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+    // Abort the tee task
+    {
+        let mut tee = handle._tee_handle.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = tee.take() {
+            handle.abort();
+        }
+    }
+
+    global_shell_registry().broadcast(SuperShellEvent::Exited {
+        shell_id: shell_id.to_string(),
+        exit_code: 0,
+    });
+    global_shell_registry().remove(shell_id);
+
+    Ok(format!("Shell {} terminated.", shell_id))
+}
+
 // Tests at bottom of file (added in Step 2)
 #[cfg(test)]
 mod tests {
@@ -663,5 +700,19 @@ mod tests {
         assert!(result.contains("echo second"), "missing second: {result}");
 
         global_shell_registry().remove(&handle.id);
+    }
+
+    #[tokio::test]
+    async fn kill_removes_from_registry() {
+        let handle = spawn_supershell(None, None).await.unwrap();
+        let id = handle.id.clone();
+        assert!(global_shell_registry().get(&id).is_some());
+
+        let result = supershell_kill(&id).await;
+        assert!(result.is_ok(), "kill failed: {:?}", result.err());
+
+        // Registry entry removed
+        assert!(global_shell_registry().get(&id).is_none(),
+            "shell still in registry after kill");
     }
 }
