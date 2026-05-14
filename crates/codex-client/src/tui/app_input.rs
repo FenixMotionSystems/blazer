@@ -177,6 +177,8 @@ impl App {
         let summary = match queued {
             QueuedCommand::SlashCommand(cmd) => format!("slash {}", cmd),
             QueuedCommand::UserMessage(message) => message,
+            QueuedCommand::Reminder(text) => format!("reminder: {}", text),
+            QueuedCommand::Steer(text) => format!("steer: {}", text),
         };
         Some(truncate_inline(&summary, 120))
     }
@@ -189,6 +191,10 @@ impl App {
         match next {
             QueuedCommand::SlashCommand(cmd) | QueuedCommand::UserMessage(cmd) => {
                 self.prefill_input(cmd);
+            }
+            QueuedCommand::Reminder(_) => {} // reminders go straight to agent, not into input
+            QueuedCommand::Steer(text) => {
+                self.prefill_input(text);
             }
         }
         true

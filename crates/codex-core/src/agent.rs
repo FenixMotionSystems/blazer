@@ -84,6 +84,7 @@ pub struct Agent {
     // Hooks
     hooks: Vec<Arc<dyn AgentHook>>,
     pending_system_reminders: Vec<String>,
+    steer_pending: Option<String>,
 
     // Cancellation
     cancel: CancellationToken,
@@ -408,6 +409,17 @@ impl Agent {
                         }
                         Some(HostMessage::UserInputResponse(response)) => {
                             self.handle_user_response(response).await?;
+                        }
+                        Some(HostMessage::Reminder { text }) => {
+                            self.pending_system_reminders.push(format!(
+                                "[User annotation while agent was running]: {}",
+                                text
+                            ));
+                        }
+                        Some(HostMessage::Steer { text }) => {
+                            self.steer_pending = Some(text);
+                            self.cancel.cancel();
+                            break Err(anyhow::anyhow!("Steered by user"));
                         }
                         Some(_) => {}
                         None => {
@@ -737,6 +749,20 @@ impl Agent {
         let mut last_call_output_tokens: u64 = 0;
 
         for _iter in 0..max_iter {
+            // Drain non-interrupting host messages (Reminder → pending_system_reminders, Steer → steer_pending)
+            self.drain_host_reminders();
+
+            // Handle steer: inject new user message and continue to next iteration
+            if let Some(steer_text) = self.steer_pending.take() {
+                let wrapped = format!(
+                    "[User has steered the task. This is a direction change, not an error.\nStop the current approach. New instruction follows.]\n{}",
+                    steer_text
+                );
+                let ts = now_ts();
+                let _ = self.append_session_entry(&SessionEntry::User { content: wrapped.clone(), ts });
+                self.history.push(ChatMessage::text("user", wrapped));
+            }
+
             // Check for injected user messages (external channel + tool-generated channel)
             let injected_messages: Vec<String> = {
                 let mut messages = Vec::new();
@@ -1513,6 +1539,26 @@ impl Agent {
     // Internal helpers
     // -------------------------------------------------------------------------
 
+    /// Drain non-interrupting messages from host_rx. Call at the top of each agent loop iteration.
+    /// Handles: HostMessage::Reminder → pending_system_reminders, HostMessage::Steer → steer_pending.
+    pub(crate) fn drain_host_reminders(&mut self) {
+        let Some(ref mut hrx) = self.host_rx else { return };
+        while let Ok(msg) = hrx.try_recv() {
+            match msg {
+                HostMessage::Reminder { text } => {
+                    self.pending_system_reminders.push(format!(
+                        "[User annotation while agent was running]: {}",
+                        text
+                    ));
+                }
+                HostMessage::Steer { text } => {
+                    self.steer_pending = Some(text);
+                }
+                _ => {}
+            }
+        }
+    }
+
     async fn check_and_trigger_compaction(&mut self) -> anyhow::Result<()> {
         if self.estimated_context_tokens_now(None) < self.compaction_config.trigger_threshold() {
             return Ok(());
@@ -1711,23 +1757,44 @@ impl Agent {
                         .iter()
                         .filter_map(|d| {
                             Some(crate::lsp::Diagnostic {
-                                file: d.get("file").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                file: d
+                                    .get("file")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
                                 line: d.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
                                 col: d.get("col").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
                                 code: d.get("code").and_then(|v| v.as_str()).map(str::to_string),
-                                message: d.get("message").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                                surrounding_lines: d.get("surrounding_lines")
+                                message: d
+                                    .get("message")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                surrounding_lines: d
+                                    .get("surrounding_lines")
                                     .and_then(|v| v.as_array())
-                                    .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|s| s.as_str().map(str::to_string))
+                                            .collect()
+                                    })
                                     .unwrap_or_default(),
-                                related: d.get("related")
+                                related: d
+                                    .get("related")
                                     .and_then(|v| v.as_array())
-                                    .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|s| s.as_str().map(str::to_string))
+                                            .collect()
+                                    })
                                     .unwrap_or_default(),
                             })
                         })
                         .collect();
-                    format!("\n\n{}", crate::lsp::format_lsp_diagnostics_for_oracle(&diags))
+                    format!(
+                        "\n\n{}",
+                        crate::lsp::format_lsp_diagnostics_for_oracle(&diags)
+                    )
                 }
                 _ => String::new(),
             }
@@ -1895,7 +1962,9 @@ impl Agent {
         for hook in &self.hooks {
             // Hooks may do blocking I/O (LSP stdio). block_in_place lets Tokio move
             // other tasks to different threads while this thread blocks.
-            if let Ok(result) = tokio::task::block_in_place(|| hook.post_model_turn(&session_id_str)) {
+            if let Ok(result) =
+                tokio::task::block_in_place(|| hook.post_model_turn(&session_id_str))
+            {
                 if result.force_new_turn {
                     force_new_turn = true;
                 }
@@ -2386,6 +2455,7 @@ impl AgentBuilder {
             current_tokens,
             hooks,
             pending_system_reminders: Vec::new(),
+            steer_pending: None,
             cancel: cancel_token.unwrap_or_else(CancellationToken::new),
             injection_rx,
             tool_injection_rx: Some(tool_rx),
@@ -2530,11 +2600,13 @@ impl Agent {
 #[cfg(test)]
 mod lsp_force_turn_tests {
     use super::*;
-    use crate::hooks::{AgentHook, HookPostModelTurnResult, HookToolContext, HookPreToolUseResult};
+    use crate::hooks::{AgentHook, HookPostModelTurnResult, HookPreToolUseResult, HookToolContext};
 
     struct ForceNewTurnHook;
     impl AgentHook for ForceNewTurnHook {
-        fn name(&self) -> &str { "force_test" }
+        fn name(&self) -> &str {
+            "force_test"
+        }
         fn post_model_turn(&self, _: &str) -> anyhow::Result<HookPostModelTurnResult> {
             Ok(HookPostModelTurnResult {
                 system_reminder: Some("forced reminder".into()),
@@ -2557,7 +2629,8 @@ mod lsp_force_turn_tests {
         use crate::lsp::Diagnostic;
         let diags = vec![Diagnostic {
             file: "src/main.rs".into(),
-            line: 42, col: 1,
+            line: 42,
+            col: 1,
             code: Some("E0308".into()),
             message: "type mismatch".into(),
             surrounding_lines: vec!["42: let x = foo();".into()],

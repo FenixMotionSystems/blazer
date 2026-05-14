@@ -1,6 +1,24 @@
 use super::*;
 
 impl App {
+    pub(super) async fn handle_command_async(&mut self, cmd: &str) {
+        match cmd.split_whitespace().next().unwrap_or_default() {
+            "/compact" | "/cmp" => {
+                match self.compact_current_session(false, None, None, None).await {
+                    Ok(_) => {}
+                    Err(error) => self.push_system_message(error),
+                }
+            }
+            "/mcp" => {
+                let message = self.handle_mcp_command_async(cmd).await;
+                if !message.trim().is_empty() {
+                    self.push_system_message(message);
+                }
+            }
+            _ => self.handle_command(cmd),
+        }
+    }
+
     pub(super) fn push_system_message(&mut self, content: impl Into<String>) {
         if let Some(s) = self.active_session_mut() {
             s.messages.push(ChatMessage {
@@ -400,6 +418,35 @@ impl App {
                     s.input_cursor = s.input.len();
                 }
                 self.handle_submit().await;
+            }
+            QueuedCommand::Reminder(text) => {
+                if let Some(s) = self.active_session() {
+                    if let Some(tx) = &s.agent_host_tx {
+                        let _ = tx.send(HostMessage::Reminder { text });
+                    }
+                }
+            }
+            QueuedCommand::Steer(text) => {
+                let steer_msg = format!(
+                    "[User has steered the task. This is a direction change, not an error.\nStop the current approach. New instruction follows.]\n{}",
+                    text
+                );
+                if let Some(s) = self.active_session() {
+                    if let Some(tx) = &s.agent_host_tx {
+                        let _ = tx.send(HostMessage::Cancel);
+                    }
+                }
+                if let Some(s) = self.active_session_mut() {
+                    s.agent_host_tx = None;
+                    s.streaming_response = None;
+                    s.pending_approvals.clear();
+                    s.suppress_next_empty_stream_warning = true;
+                }
+                self.status = AppStatus::Ready;
+                self.command_queue.push(
+                    QueuedCommand::UserMessage(steer_msg),
+                    CommandPriority::Interrupt,
+                );
             }
         }
     }

@@ -11,51 +11,48 @@ pub mod session_state;
 
 pub mod render;
 
-pub mod chrome;
-pub mod messages;
-pub mod theme;
-pub mod tools_ui;
-mod app_scroll;
-mod app_undo_redo;
-mod app_context_metrics;
-mod app_model_picker;
-mod app_provider_picker;
-mod app_session_picker;
-mod app_mcp_picker;
-mod app_server_backend;
-mod app_mcp_client;
-mod config_paths;
-mod clipboard;
-mod image_utils;
-mod text_utils;
-mod app_compaction;
-mod app_streaming;
-mod app_client_config;
-mod app_tool_approval;
 mod app_click;
-mod app_message_state;
-mod app_llm_config;
+mod app_client_config;
+mod app_command_menu;
+mod app_compaction;
+mod app_compaction_helpers;
+mod app_context_metrics;
 mod app_history;
 mod app_input;
-mod app_command_menu;
-mod app_session_meta;
-mod app_session_state;
+mod app_llm_config;
+mod app_mcp_client;
+mod app_mcp_picker;
+mod app_message_state;
+mod app_model_picker;
 mod app_model_selection;
-mod app_compaction_helpers;
+mod app_provider_picker;
+mod app_scroll;
+mod app_server_backend;
+mod app_session_meta;
+mod app_session_picker;
+mod app_session_state;
+mod app_tool_approval;
+mod app_undo_redo;
+pub mod chrome;
+mod clipboard;
+mod config_paths;
+mod image_utils;
+pub mod messages;
+mod text_utils;
+pub mod theme;
+pub mod tools_ui;
 
 use crate::tui::messages::{truncate_display_text, wrap_char_ranges};
 use crate::tui::render::utils::generate_mock_side_by_side;
 use crate::tui::theme::Theme;
 use crate::tui::tools_ui::{DiffLine, DiffType, ToolModal};
-use config_paths::{find_client_config_path, find_server_config_path};
-use clipboard::{clipboard_has_image, try_copy_to_clipboard, try_paste_from_clipboard};
-use image_utils::{images_to_data_urls_sync, pending_images_to_data_urls, is_image_path};
-use text_utils::{agent_message_kind, compact_token_count, delete_range, next_char_boundary, next_word_boundary, prev_char_boundary, previous_word_boundary};
 use anyhow::Result;
+use clipboard::{clipboard_has_image, try_copy_to_clipboard, try_paste_from_clipboard};
 use codex_common::llm::{
     create_provider, fetch_openai_compat_models, load_direct_provider_catalog,
-    resolve_direct_provider, valid_efforts_for_provider, ChatInput, ChatMessage as LlmChatMessage,
-    ProviderConfig, ProviderKind, StreamEvent, DIRECT_PROVIDER_PRESETS,
+    resolve_direct_provider, server_relay_base_url, server_relay_provider_config,
+    valid_efforts_for_provider, ChatInput, ChatMessage as LlmChatMessage, ProviderConfig,
+    ProviderKind, StreamEvent, DIRECT_PROVIDER_PRESETS,
 };
 use codex_common::ClientSurface;
 use codex_common::{
@@ -69,6 +66,7 @@ use codex_common::{
     ToolStatus, ToolType,
 };
 use codex_common::{expand_env_placeholders, load_dotenv_for_path};
+use codex_core::lsp::hook::LspDiagnosticsHook;
 use codex_core::{
     blazer_sessions_dir_for_project, build_away_summary, build_tool_definitions,
     compute_context_window_metrics, estimate_context_window_tokens, estimate_conversation_tokens,
@@ -79,9 +77,10 @@ use codex_core::{
     SessionIndexEntry, SessionStore, ToolResult as CoreToolResult, WorkspaceChangeHook,
     AWAY_SUMMARY_PREFIX, COMPACTION_PROMPT, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
 };
-use codex_core::lsp::hook::LspDiagnosticsHook;
+use config_paths::{find_client_config_path, find_server_config_path};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use futures::{SinkExt, StreamExt};
+use image_utils::{images_to_data_urls_sync, is_image_path, pending_images_to_data_urls};
 use ratatui::{backend::Backend, layout::Rect, Terminal};
 use regex::RegexBuilder;
 use std::collections::BTreeMap;
@@ -89,6 +88,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use text_utils::{
+    agent_message_kind, compact_token_count, delete_range, next_char_boundary, next_word_boundary,
+    prev_char_boundary, previous_word_boundary,
+};
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 use tokio_util::sync::CancellationToken;
 
@@ -343,6 +346,50 @@ impl App {
 
 impl App {
     async fn handle_submit(&mut self) {
+        // Detect !reminder / !steer prefix and route accordingly
+        let raw = self.active_session().map(|s| s.input.trim().to_string()).unwrap_or_default();
+        if !raw.is_empty() {
+            let lower = raw.to_lowercase();
+            if lower.starts_with("!reminder ") || lower.starts_with("!reminder\n") || lower == "!reminder" {
+                let clean = strip_type_prefix(&raw);
+                let is_busy = matches!(
+                    self.status,
+                    AppStatus::Generating | AppStatus::WaitingApproval
+                );
+                if is_busy {
+                    if let Some(s) = self.active_session() {
+                        if let Some(tx) = &s.agent_host_tx {
+                            let _ = tx.send(HostMessage::Reminder { text: clean });
+                        }
+                    }
+                    if let Some(s) = self.active_session_mut() {
+                        s.input.clear();
+                        s.input_cursor = 0;
+                    }
+                    return;
+                } else {
+                    // Agent is idle: strip prefix and fall through to normal submit
+                    if let Some(s) = self.active_session_mut() {
+                        s.input = clean;
+                        s.input_cursor = s.input.len();
+                    }
+                }
+            }
+            if lower.starts_with("!steer ") || lower.starts_with("!steer\n") || lower == "!steer" {
+                let clean = strip_type_prefix(&raw);
+                let steer_msg = format!(
+                    "[User has steered the task. This is a direction change, not an error.\n\
+                     Stop the current approach. New instruction follows.]\n{}",
+                    clean
+                );
+                if let Some(s) = self.active_session_mut() {
+                    s.input = steer_msg;
+                    s.input_cursor = s.input.len();
+                }
+                // Fall through to normal submit — the wrapped text is the message
+            }
+        }
+
         // Stage 1: extract input data from session
         let (user_input, pending_images) = {
             let s = match self.active_session_mut() {
@@ -445,205 +492,163 @@ impl App {
 
         // Create event channel shared by real agent or mock forwarder
         let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentMessage>(256);
-        match connection_mode.as_str() {
-            "server" => {
+        self.server_ws_tx = None;
+        let llm = match if connection_mode == "server" {
+            self.llm_for_server_relay()
+        } else {
+            Self::llm_from_env()
+        } {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                self.status = AppStatus::Error(format!("LLM no configurado: {}", err));
+                if let Some(s) = self.active_session_mut() {
+                    s.streaming_response = None;
+                }
+                return;
+            }
+        };
+
+        let config = if connection_mode == "server" {
+            match server_relay_provider_config(&llm.endpoint, llm.model) {
+                Ok(config) => config,
+                Err(err) => {
+                    self.status = AppStatus::Error(format!("LLM no configurado: {}", err));
+                    if let Some(s) = self.active_session_mut() {
+                        s.streaming_response = None;
+                    }
+                    return;
+                }
+            }
+        } else {
+            ProviderConfig {
+                provider: Self::resolved_provider_kind(),
+                base_url: llm.endpoint,
+                api_key: llm.api_key,
+                model_name: Some(llm.model),
+                reasoning_effort: llm.reasoning_effort,
+                ..ProviderConfig::default()
+            }
+        };
+        let provider = create_provider(config);
+        let cwd = std::env::current_dir().ok();
+        let mode_str = self
+            .active_session()
+            .map_or("chat".to_string(), |s| s.mode.clone());
+        let permission_mode = match mode_str.as_str() {
+            "auto" => PermissionMode::BypassPermissions,
+            "plan" => PermissionMode::Plan,
+            "edit" => PermissionMode::AcceptEdits,
+            "ask" => PermissionMode::Ask,
+            _ => PermissionMode::Default,
+        };
+        let workspace_dir = cwd
+            .as_deref()
+            .and_then(|path| {
+                codex_core::find_project_root(Some(path)).or_else(|| Some(path.to_path_buf()))
+            })
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+
+        // Set up memory directories
+        let global_memory_dir = dirs::home_dir()
+            .map(|h| h.join(".blazer").join("memory"))
+            .unwrap_or_else(|| std::path::PathBuf::from(".blazer/memory"));
+        let _ = std::fs::create_dir_all(&global_memory_dir);
+        let workspace_memory_dir = codex_core::blazer_workspaces_dir()
+            .join(codex_core::workspace_id_from_path(&workspace_dir))
+            .join("memory");
+        let _ = std::fs::create_dir_all(&workspace_memory_dir);
+
+        let base_system_prompt = build_system_prompt_with_workspace(
+            &Self::current_prompt_profile(connection_mode.as_str()),
+            cwd.as_deref(),
+        );
+
+        // Build memory prompt from all memory roots
+        let memory_prompt = build_memory_prompt_with_roots(
+            cwd.as_deref(),
+            &[
+                MemoryRoot::new(workspace_memory_dir.clone(), MemoryScope::Workspace),
+                MemoryRoot::new(
+                    global_memory_dir.join("platform").join("tui"),
+                    MemoryScope::Platform,
+                ),
+                MemoryRoot::new(global_memory_dir.clone(), MemoryScope::Global),
+            ],
+        );
+        let system_prompt = if memory_prompt.is_empty() {
+            base_system_prompt
+        } else {
+            format!("{}\n\n{}", base_system_prompt, memory_prompt)
+        };
+
+        let local_memory_manifest = build_local_memory_manifest(&workspace_dir, &global_memory_dir);
+
+        let session_store_dir = codex_core::blazer_sessions_dir_for_project(&workspace_dir);
+        let workspace_root = session_store_dir
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| session_store_dir.clone());
+        let (host_tx, host_rx) = tokio::sync::mpsc::unbounded_channel::<HostMessage>();
+        let user_hooks =
+            codex_core::UserConfigurableHook::new(session_id.clone(), Some(workspace_dir.clone()));
+        let lsp_hook_dir = workspace_dir.clone();
+        let mut builder = AgentBuilder::new()
+            .main_provider(provider)
+            .system_prompt(system_prompt)
+            .host_capabilities_manifest(local_memory_manifest)
+            .session_id(session_id.clone())
+            .session_store_dir(session_store_dir.clone())
+            .workspace_root(workspace_root)
+            .workspace_dir(workspace_dir)
+            .host_message_receiver(host_rx)
+            .with_auto_approve_read_only(self.is_chat_mode())
+            .permission_mode(permission_mode)
+            .with_hook(Arc::new(WorkspaceChangeHook::new(
+                session_store_dir,
+                session_id.clone(),
+            )))
+            .with_hook(LspDiagnosticsHook::new(lsp_hook_dir, 3, 3000))
+            .with_hook(Arc::new(user_hooks));
+        let builder_mode = self
+            .active_session()
+            .map_or("chat".to_string(), |s| s.mode.clone());
+        builder = match builder_mode.as_str() {
+            "auto" => builder.use_builtin_agent("build"),
+            "plan" => builder.use_builtin_agent("plan"),
+            "edit" => builder.permission_mode(PermissionMode::AcceptEdits),
+            "ask" => builder.permission_mode(PermissionMode::Ask),
+            "chat" | "question" => builder.permission_mode(PermissionMode::Default),
+            _ => builder,
+        };
+        match builder.build(tx) {
+            Ok(mut agent) => {
+                // Store host_tx in the session state
+                if let Some(s) = self.active_session_mut() {
+                    s.agent_host_tx = Some(host_tx);
+                    s.is_agent_running = true;
+                }
                 let input = user_input.clone();
-                let session_id = session_id.clone();
-                let mode = self.active_session().map_or_else(
-                    || "chat".to_string(),
-                    |s| Self::normalize_mode_value(&s.mode),
-                );
-                let server_url = Self::resolved_server_url();
-                tracing::info!(server_url = %server_url, session_id = %session_id, "sending message via server WS");
-                let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
-                self.server_ws_tx = Some(cmd_tx.clone());
                 let images = pending_images.clone();
                 tokio::spawn(async move {
-                    tracing::debug!("stream_via_server task started");
-                    if let Err(message) = Self::stream_via_server(
-                        server_url,
-                        input,
-                        Some(session_id),
-                        mode,
-                        images,
-                        tx.clone(),
-                        cmd_rx,
-                    )
-                    .await
-                    {
-                        tracing::error!(error = %message, "stream_via_server error");
-                        let _ = tx.send(AgentMessage::Error { message }).await;
-                    } else {
-                        tracing::debug!("stream_via_server completed ok");
-                    }
+                    let _ = agent.run_with_images(input, images).await;
                 });
-                // Forward events from rx to session_events_tx (same pattern as direct mode)
+                // Spawn forwarder: agent_rx -> session_events_tx tagged with session_id
                 let events_tx = self.session_events_tx.clone();
                 let sid = self.active_session_id.clone().unwrap_or_default();
                 tokio::spawn(async move {
-                    tracing::debug!(session = %sid, "server-mode event forwarder started");
-                    let mut count = 0usize;
                     while let Some(msg) = rx.recv().await {
-                        count += 1;
-                        tracing::debug!(session = %sid, n = count, msg_type = agent_message_kind(&msg), "forwarding agent event");
                         if events_tx.send((sid.clone(), msg)).is_err() {
-                            tracing::warn!(session = %sid, "session_events_tx closed, stopping forwarder");
                             break;
                         }
                     }
-                    tracing::debug!(session = %sid, total = count, "server-mode event forwarder done");
                 });
             }
-            _ => {
-                let llm = match Self::llm_from_env() {
-                    Ok(cfg) => cfg,
-                    Err(err) => {
-                        self.status = AppStatus::Error(format!("LLM no configurado: {}", err));
-                        if let Some(s) = self.active_session_mut() {
-                            s.streaming_response = None;
-                        }
-                        return;
-                    }
-                };
-
-                let config = ProviderConfig {
-                    provider: Self::resolved_provider_kind(),
-                    base_url: llm.endpoint,
-                    api_key: llm.api_key,
-                    model_name: Some(llm.model),
-                    reasoning_effort: llm.reasoning_effort,
-                    ..ProviderConfig::default()
-                };
-                let provider = create_provider(config);
-                let cwd = std::env::current_dir().ok();
-                let mode_str = self
-                    .active_session()
-                    .map_or("chat".to_string(), |s| s.mode.clone());
-                let permission_mode = match mode_str.as_str() {
-                    "auto" => PermissionMode::BypassPermissions,
-                    "plan" => PermissionMode::Plan,
-                    "edit" => PermissionMode::AcceptEdits,
-                    "ask" => PermissionMode::Ask,
-                    _ => PermissionMode::Default,
-                };
-                let workspace_dir = cwd
-                    .as_deref()
-                    .and_then(|path| {
-                        codex_core::find_project_root(Some(path))
-                            .or_else(|| Some(path.to_path_buf()))
-                    })
-                    .unwrap_or_else(|| std::path::PathBuf::from("."));
-
-                // Set up memory directories
-                let global_memory_dir = dirs::home_dir()
-                    .map(|h| h.join(".blazer").join("memory"))
-                    .unwrap_or_else(|| std::path::PathBuf::from(".blazer/memory"));
-                let _ = std::fs::create_dir_all(&global_memory_dir);
-                let workspace_memory_dir = codex_core::blazer_workspaces_dir()
-                    .join(codex_core::workspace_id_from_path(&workspace_dir))
-                    .join("memory");
-                let _ = std::fs::create_dir_all(&workspace_memory_dir);
-
-                let base_system_prompt = build_system_prompt_with_workspace(
-                    &Self::current_prompt_profile(connection_mode.as_str()),
-                    cwd.as_deref(),
-                );
-
-                // Build memory prompt from all memory roots
-                let memory_prompt = build_memory_prompt_with_roots(
-                    cwd.as_deref(),
-                    &[
-                        MemoryRoot::new(workspace_memory_dir.clone(), MemoryScope::Workspace),
-                        MemoryRoot::new(
-                            global_memory_dir.join("platform").join("tui"),
-                            MemoryScope::Platform,
-                        ),
-                        MemoryRoot::new(global_memory_dir.clone(), MemoryScope::Global),
-                    ],
-                );
-                let system_prompt = if memory_prompt.is_empty() {
-                    base_system_prompt
-                } else {
-                    format!("{}\n\n{}", base_system_prompt, memory_prompt)
-                };
-
-                let local_memory_manifest =
-                    build_local_memory_manifest(&workspace_dir, &global_memory_dir);
-
-                let session_store_dir = codex_core::blazer_sessions_dir_for_project(&workspace_dir);
-                let workspace_root = session_store_dir
-                    .parent()
-                    .map(|p| p.to_path_buf())
-                    .unwrap_or_else(|| session_store_dir.clone());
-                let (host_tx, host_rx) = tokio::sync::mpsc::unbounded_channel::<HostMessage>();
-                let user_hooks = codex_core::UserConfigurableHook::new(
-                    session_id.clone(),
-                    Some(workspace_dir.clone()),
-                );
-                let lsp_hook_dir = workspace_dir.clone();
-                let mut builder = AgentBuilder::new()
-                    .main_provider(provider)
-                    .system_prompt(system_prompt)
-                    .host_capabilities_manifest(local_memory_manifest)
-                    .session_id(session_id.clone())
-                    .session_store_dir(session_store_dir.clone())
-                    .workspace_root(workspace_root)
-                    .workspace_dir(workspace_dir)
-                    .host_message_receiver(host_rx)
-                    .with_auto_approve_read_only(self.is_chat_mode())
-                    .permission_mode(permission_mode)
-                    .with_hook(Arc::new(WorkspaceChangeHook::new(
-                        session_store_dir,
-                        session_id.clone(),
-                    )))
-                    .with_hook(LspDiagnosticsHook::new(
-                        lsp_hook_dir,
-                        3,
-                        3000,
-                    ))
-                    .with_hook(Arc::new(user_hooks));
-                let builder_mode = self
-                    .active_session()
-                    .map_or("chat".to_string(), |s| s.mode.clone());
-                builder = match builder_mode.as_str() {
-                    "auto" => builder.use_builtin_agent("build"),
-                    "plan" => builder.use_builtin_agent("plan"),
-                    "edit" => builder.permission_mode(PermissionMode::AcceptEdits),
-                    "ask" => builder.permission_mode(PermissionMode::Ask),
-                    "chat" | "question" => builder.permission_mode(PermissionMode::Default),
-                    _ => builder,
-                };
-                match builder.build(tx) {
-                    Ok(mut agent) => {
-                        // Store host_tx in the session state
-                        if let Some(s) = self.active_session_mut() {
-                            s.agent_host_tx = Some(host_tx);
-                            s.is_agent_running = true;
-                        }
-                        let input = user_input.clone();
-                        let images = pending_images.clone();
-                        tokio::spawn(async move {
-                            let _ = agent.run_with_images(input, images).await;
-                        });
-                        // Spawn forwarder: agent_rx -> session_events_tx tagged with session_id
-                        let events_tx = self.session_events_tx.clone();
-                        let sid = self.active_session_id.clone().unwrap_or_default();
-                        tokio::spawn(async move {
-                            while let Some(msg) = rx.recv().await {
-                                if events_tx.send((sid.clone(), msg)).is_err() {
-                                    break;
-                                }
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        self.status = AppStatus::Error(e.to_string());
-                        if let Some(s) = self.active_session_mut() {
-                            s.streaming_response = None;
-                        }
-                        return;
-                    }
+            Err(e) => {
+                self.status = AppStatus::Error(e.to_string());
+                if let Some(s) = self.active_session_mut() {
+                    s.streaming_response = None;
                 }
+                return;
             }
         }
 
@@ -1064,7 +1069,12 @@ impl App {
                     self.status = AppStatus::WaitingUserInput;
                 }
             }
-            AgentMessage::ResponseComplete { tokens_used, last_input_tokens, last_output_tokens, .. } => {
+            AgentMessage::ResponseComplete {
+                tokens_used,
+                last_input_tokens,
+                last_output_tokens,
+                ..
+            } => {
                 self.last_response_tokens_used = tokens_used;
                 if last_input_tokens > 0 {
                     self.last_input_tokens = last_input_tokens;
@@ -1870,11 +1880,6 @@ impl App {
         }
         self.save_history();
     }
-
-
-
-
-
 }
 
 /// Delete the word to the left of the cursor. Handles modal filters and deny input.
@@ -1913,10 +1918,6 @@ fn word_delete_left(app: &mut App) {
     app.push_undo();
     app.refresh_command_menu();
 }
-
-
-
-
 
 /// Build a minimal host capabilities manifest JSON for local TUI usage.
 /// Only includes the `memory` section — enough for memory_index/read/save to work.
@@ -2018,7 +2019,17 @@ fn attach_image(path_arg: Option<&str>) -> Result<String, String> {
     Err("/attach no está soportado en este sistema operativo.".to_string())
 }
 
-
+/// Strip !reminder or !steer prefix (case-insensitive) from input text.
+fn strip_type_prefix(text: &str) -> String {
+    let lower = text.to_lowercase();
+    if let Some(rest) = lower.strip_prefix("!reminder ").or_else(|| lower.strip_prefix("!reminder\n")) {
+        text[text.len() - rest.len()..].trim_start().to_string()
+    } else if let Some(rest) = lower.strip_prefix("!steer ").or_else(|| lower.strip_prefix("!steer\n")) {
+        text[text.len() - rest.len()..].trim_start().to_string()
+    } else {
+        text.to_string()
+    }
+}
 
 pub async fn run_app<B: Backend>(
     terminal: &mut Terminal<B>,
@@ -2347,6 +2358,87 @@ pub async fn run_app<B: Backend>(
                                 }
                             }
                         }
+                        (KeyCode::Enter, modifiers)
+                            if modifiers == KeyModifiers::CONTROL
+                                && app.modal.is_none()
+                                && app.startup_complete =>
+                        {
+                            let text = app
+                                .active_session()
+                                .map(|s| s.input.trim().to_string())
+                                .unwrap_or_default();
+                            if text.is_empty() {
+                                continue;
+                            }
+                            let is_busy = app.status == AppStatus::Generating
+                                || app.status == AppStatus::WaitingApproval;
+                            let clean = strip_type_prefix(&text);
+                            if is_busy {
+                                if let Some(s) = app.active_session() {
+                                    if let Some(tx) = &s.agent_host_tx {
+                                        let _ = tx.send(HostMessage::Reminder { text: clean });
+                                    }
+                                }
+                            } else {
+                                if let Some(s) = app.active_session_mut() {
+                                    s.input = clean;
+                                    s.input_cursor = s.input.len();
+                                }
+                                app.handle_submit().await;
+                            }
+                            if let Some(s) = app.active_session_mut() {
+                                s.input.clear();
+                                s.input_cursor = 0;
+                            }
+                        }
+                        (KeyCode::Enter, modifiers)
+                            if modifiers.contains(KeyModifiers::CONTROL)
+                                && modifiers.contains(KeyModifiers::SHIFT)
+                                && app.modal.is_none()
+                                && app.startup_complete =>
+                        {
+                            let text = app
+                                .active_session()
+                                .map(|s| s.input.trim().to_string())
+                                .unwrap_or_default();
+                            if text.is_empty() {
+                                continue;
+                            }
+                            let clean = strip_type_prefix(&text);
+                            let steer_msg = format!(
+                                "[User has steered the task. This is a direction change, not an error.\n\
+                                 Stop the current approach. New instruction follows.]\n{}",
+                                clean
+                            );
+                            let is_busy = app.status == AppStatus::Generating
+                                || app.status == AppStatus::WaitingApproval;
+                            if is_busy {
+                                if let Some(s) = app.active_session_mut() {
+                                    if let Some(tx) = &s.agent_host_tx {
+                                        let _ = tx.send(HostMessage::Cancel);
+                                    }
+                                    s.agent_host_tx = None;
+                                    s.streaming_response = None;
+                                    s.pending_approvals.clear();
+                                    s.suppress_next_empty_stream_warning = true;
+                                }
+                                app.status = AppStatus::Ready;
+                                app.command_queue.push(
+                                    QueuedCommand::UserMessage(steer_msg),
+                                    CommandPriority::Interrupt,
+                                );
+                            } else {
+                                if let Some(s) = app.active_session_mut() {
+                                    s.input = steer_msg;
+                                    s.input_cursor = s.input.len();
+                                }
+                                app.handle_submit().await;
+                            }
+                            if let Some(s) = app.active_session_mut() {
+                                s.input.clear();
+                                s.input_cursor = 0;
+                            }
+                        }
                         (KeyCode::Enter, KeyModifiers::SHIFT) => {
                             if app.modal.is_none() && app.startup_complete {
                                 if let Some(s) = app.active_session_mut() {
@@ -2492,8 +2584,8 @@ pub async fn run_app<B: Backend>(
                                     .and_then(|s| s.pending_user_question.as_mut())
                                 {
                                     let freeform_idx = question.options.len(); // virtual index
-                                    let total = freeform_idx
-                                        + if question.allow_freeform { 1 } else { 0 };
+                                    let total =
+                                        freeform_idx + if question.allow_freeform { 1 } else { 0 };
                                     let is_freeform_sel = question.allow_freeform
                                         && question.selected_option == Some(freeform_idx);
                                     if is_freeform_sel {
@@ -2928,7 +3020,8 @@ pub async fn run_app<B: Backend>(
                             } else if app.move_input_cursor_vertical(-1) {
                                 app.scroll_to_bottom();
                             } else {
-                                let at_start = app.active_session().map_or(false, |s| s.input_cursor == 0);
+                                let at_start =
+                                    app.active_session().map_or(false, |s| s.input_cursor == 0);
                                 if !at_start || !app.history_prev() {
                                     app.scroll_up();
                                 }
@@ -2986,7 +3079,9 @@ pub async fn run_app<B: Backend>(
                             } else if app.move_input_cursor_vertical(1) {
                                 app.scroll_to_bottom();
                             } else {
-                                let at_end = app.active_session().map_or(false, |s| s.input_cursor == s.input.len());
+                                let at_end = app
+                                    .active_session()
+                                    .map_or(false, |s| s.input_cursor == s.input.len());
                                 if !at_end || !app.history_next() {
                                     app.scroll_down();
                                 }
@@ -3137,8 +3232,14 @@ mod memory_manifest_tests {
         // Workspace memory must be in the centralised blazer workspaces dir,
         // NOT inside the project directory.
         let ws_path = v["memory"]["workspace"].as_str().unwrap();
-        assert!(!ws_path.contains("/tmp/workspace"), "workspace memory must not live inside the project dir");
-        assert!(ws_path.ends_with("/memory"), "workspace memory path must end with /memory");
+        assert!(
+            !ws_path.contains("/tmp/workspace"),
+            "workspace memory must not live inside the project dir"
+        );
+        assert!(
+            ws_path.ends_with("/memory"),
+            "workspace memory path must end with /memory"
+        );
         assert_eq!(
             v["memory"]["global"].as_str().unwrap(),
             "/tmp/global_memory"
