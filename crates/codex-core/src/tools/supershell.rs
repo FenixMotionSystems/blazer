@@ -242,17 +242,45 @@ const PROMPT_PATTERNS: &[&str] = &[
     "(Y/N)",
 ];
 
+/// Strip ANSI/VT100 escape sequences from a string.
+/// Handles the common `\x1b[...m` (SGR) and `\x1b[...J/K/H` (cursor) forms.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next(); // consume '['
+                // consume until a letter (final byte of the escape sequence)
+                for c2 in chars.by_ref() {
+                    if c2.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                // Other escape (e.g. \x1b= ) — consume next char
+                chars.next();
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 pub fn looks_like_prompt(line: &str) -> bool {
-    if line.trim().is_empty() {
+    let clean = strip_ansi(line);
+    if clean.trim().is_empty() {
         return false;
     }
-    let lower = line.to_lowercase();
+    let lower = clean.to_lowercase();
     if lower.contains("password") || lower.contains("passphrase") || lower.contains("pin:") {
         return true;
     }
+    let trimmed = lower.trim_end().to_string();
     PROMPT_PATTERNS
         .iter()
-        .any(|p| lower.ends_with(p) || lower.trim_end().ends_with(p.trim()))
+        .any(|p| trimmed.ends_with(p.trim()))
 }
 
 pub(crate) fn start_blocking_watcher(
@@ -277,7 +305,7 @@ pub(crate) fn start_blocking_watcher(
             }
 
             // Already waiting — don't re-fire until cleared by SuperShellWrite
-            if waiting.load(Ordering::Relaxed) {
+            if waiting.load(Ordering::Acquire) {
                 unchanged_ticks = 0;
                 continue;
             }
@@ -313,7 +341,7 @@ pub(crate) fn start_blocking_watcher(
             }
 
             // Fire blocking event
-            waiting.store(true, Ordering::Relaxed);
+            waiting.store(true, Ordering::Release);
             unchanged_ticks = 0;
 
             let msg = format!(
