@@ -260,10 +260,7 @@ impl Agent {
         if matches!(tool_type, ToolType::AskUser) {
             return true;
         }
-        // Server-side tools always execute on the server via ToolExecutor; client approval is irrelevant
-        if tool_type.is_server_side() {
-            return true;
-        }
+
         match self.permission_mode {
             PermissionMode::BypassPermissions => true,
             PermissionMode::Ask => matches!(tool_type, ToolType::AskUser),
@@ -2345,7 +2342,7 @@ impl AgentBuilder {
             cancel_token,
          model_name,
             provider_id,
-            exa_api_key: _,
+            exa_api_key,
         } = self;
         let main_provider =
             main_provider.ok_or_else(|| anyhow::anyhow!("main_provider is required"))?;
@@ -2446,7 +2443,7 @@ impl AgentBuilder {
                     image_analysis_runtime,
                 );
                 te.injection_tx = Some(tool_tx);
-                te.set_exa_api_key(self.exa_api_key.clone());
+                te.set_exa_api_key(exa_api_key);
                 te
             },
             mcp_executor,
