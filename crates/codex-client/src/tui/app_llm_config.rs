@@ -59,7 +59,9 @@ impl App {
         })
     }
 
-    pub(super) fn llm_config_from_multi_provider(config: &CodexServerToml) -> Option<ResolvedLlmConfig> {
+    pub(super) fn llm_config_from_multi_provider(
+        config: &CodexServerToml,
+    ) -> Option<ResolvedLlmConfig> {
         let providers = config.providers.as_ref()?;
         if providers.is_empty() {
             return None;
@@ -271,7 +273,29 @@ impl App {
         .to_string())
     }
 
-    pub(super) fn current_client_connection() -> std::result::Result<CodexClientTomlConnection, String> {
+    pub(super) fn llm_for_server_relay(&self) -> std::result::Result<ResolvedLlmConfig, String> {
+        let endpoint = server_relay_base_url(&Self::resolved_server_url())
+            .map_err(|err| err.to_string())?;
+        let model = self
+            .server_backend_state
+            .as_ref()
+            .and_then(|state| state.active_model.clone())
+            .or_else(Self::preferred_server_model)
+            .ok_or_else(|| {
+                "No hay modelo activo del servidor. Selecciona un provider/modelo o configura server_model."
+                    .to_string()
+            })?;
+
+        Ok(ResolvedLlmConfig {
+            endpoint,
+            model,
+            api_key: None,
+            reasoning_effort: None,
+        })
+    }
+
+    pub(super) fn current_client_connection(
+    ) -> std::result::Result<CodexClientTomlConnection, String> {
         let (_, config) = Self::load_client_toml_for_write()?;
         Ok(config
             .connection

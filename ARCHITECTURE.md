@@ -138,6 +138,11 @@ ScalePad UI (SvelteKit in webview)
 ```
 
 Config is shared: TUI and ScalePad both read `~/.blazer/config.toml`.
+When a local surface wants to use a remote Blazer server only as the model
+runtime, it still embeds `codex-core` locally and builds the LLM provider with
+`codex_core::llm::server_relay_provider_config(server_url, model)`. That
+points to the server's OpenAI-compatible `/v1/chat/completions` relay while
+tools, sessions, memory, and approvals remain local.
 `codex-server` and `codex-client` now also auto-load `.env.local`, `.env`, and `~/.blazer/codex.env`, plus `${VAR}` / `${VAR:-fallback}` placeholders inside TOML strings.
 Tools always execute on the machine where the core runs (dev PC for TUI/ScalePad).
 

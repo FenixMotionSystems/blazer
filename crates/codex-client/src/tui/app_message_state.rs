@@ -62,61 +62,9 @@ impl App {
             s.tool_start_times.clear();
         }
         self.scroll_to_bottom();
-        // In server mode the agent runs remotely and never writes to the local JSONL.
-        // Persist the completed turn (last user + last assistant message) locally so
-        // the session can be resumed later from the /sessions picker.
-        if Self::resolved_connection_mode() == "server" {
-            self.persist_server_mode_turn_to_jsonl();
-        }
         self.save_history();
         self.maybe_generate_local_session_metadata();
         self.save_history();
-    }
-
-    /// Append the most recent user + assistant exchange to the local JSONL so
-    /// server-mode sessions are preserved for later /sessions loading.
-    pub(super) fn persist_server_mode_turn_to_jsonl(&self) {
-        let s = match self.active_session() {
-            Some(s) => s,
-            None => return,
-        };
-        let Some(session) = &s.session else {
-            return;
-        };
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let mut store = match SessionStore::new_for_project(&cwd, &session.id) {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        let ts = now_ts();
-        // Find the last user message and last assistant message.
-        let last_user = s
-            .messages
-            .iter()
-            .rev()
-            .find(|m| matches!(m.role, MessageRole::User));
-        let last_assistant = s
-            .messages
-            .iter()
-            .rev()
-            .find(|m| matches!(m.role, MessageRole::Assistant));
-        if let Some(user_msg) = last_user {
-            let _ = store.append(&SessionEntry::User {
-                content: user_msg.content.clone(),
-                ts: ts.clone(),
-            });
-        }
-        if let Some(asst_msg) = last_assistant {
-            let _ = store.append(&SessionEntry::Assistant {
-                content: asst_msg.content.clone(),
-                thinking: asst_msg.thinking.clone(),
-                ts: ts.clone(),
-                input_tokens: None,
-                output_tokens: None,
-                model: None,
-                provider: None,
-            });
-        }
     }
 
     pub(super) fn begin_streaming_segment(&mut self) {

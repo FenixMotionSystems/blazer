@@ -11,6 +11,9 @@ export interface DirectProviderPreset {
   label: string;
   baseUrl: string;
   defaultModel: string;
+  source?: 'local' | 'lan' | 'cloud';
+  provider?: string;
+  apiKeyEnv?: string;
 }
 
 const DISCONNECTED_CAPS: ServerCapabilities = {
@@ -19,38 +22,50 @@ const DISCONNECTED_CAPS: ServerCapabilities = {
   agentModel: '—',
 };
 
-export const DIRECT_PROVIDER_PRESETS: DirectProviderPreset[] = [
+export const DIRECT_PROVIDER_PRESETS = $state<DirectProviderPreset[]>([
   {
     id: 'openrouter',
     label: 'OpenRouter',
     baseUrl: 'https://openrouter.ai/api/v1',
     defaultModel: 'google/gemma-4-26b-a4b-it:free',
+    source: 'cloud',
+    provider: 'openai_compat',
+    apiKeyEnv: 'OPENROUTER_API_KEY',
   },
   {
     id: 'openai',
     label: 'OpenAI',
     baseUrl: 'https://api.openai.com/v1',
     defaultModel: 'gpt-4o-mini',
+    source: 'cloud',
+    provider: 'openai_compat',
+    apiKeyEnv: 'OPENAI_API_KEY',
   },
   {
     id: 'ollama',
     label: 'Ollama',
     baseUrl: 'http://localhost:11434',
     defaultModel: 'llama3.2',
+    source: 'local',
+    provider: 'openai_compat',
   },
   {
     id: 'lmstudio',
     label: 'LM Studio',
     baseUrl: 'http://localhost:1234',
     defaultModel: 'local-model',
+    source: 'local',
+    provider: 'openai_compat',
   },
   {
     id: 'llamacpp',
     label: 'llama.cpp',
     baseUrl: 'http://localhost:8081',
     defaultModel: 'local-model',
+    source: 'local',
+    provider: 'openai_compat',
   },
-];
+]);
 
 const DEFAULT_CONFIG: ConnectionConfig = {
   mode:      'server',
@@ -149,6 +164,40 @@ function normalizeOpenAiCompatBaseUrl(value: string): string {
 
 function directPresetById(providerKind?: string): DirectProviderPreset | undefined {
   return DIRECT_PROVIDER_PRESETS.find((preset) => preset.id === providerKind?.trim().toLowerCase());
+}
+
+function normalizeCatalogPreset(input: Partial<DirectProviderPreset> & { default_model?: string; base_url?: string; api_key_env?: string }): DirectProviderPreset | null {
+  const id = input.id?.trim().toLowerCase();
+  const baseUrl = (input.baseUrl ?? input.base_url ?? '').trim();
+  const defaultModel = (input.defaultModel ?? input.default_model ?? '').trim();
+  if (!id || !baseUrl || !defaultModel) return null;
+
+  return {
+    id,
+    label: input.label?.trim() || id,
+    baseUrl,
+    defaultModel,
+    source: input.source,
+    provider: input.provider?.trim() || 'openai_compat',
+    apiKeyEnv: (input.apiKeyEnv ?? input.api_key_env)?.trim() || undefined,
+  };
+}
+
+export async function refreshProviderCatalog(baseUrl = serverBaseUrl()): Promise<void> {
+  if (!baseUrl) return;
+
+  const res = await fetch(`${baseUrl}/api/provider-catalog`, {
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+  const body = await res.json() as { providers?: Array<Partial<DirectProviderPreset> & { default_model?: string; base_url?: string; api_key_env?: string }> };
+  const next = (body.providers ?? [])
+    .map(normalizeCatalogPreset)
+    .filter((preset): preset is DirectProviderPreset => Boolean(preset));
+  if (next.length === 0) return;
+
+  DIRECT_PROVIDER_PRESETS.splice(0, DIRECT_PROVIDER_PRESETS.length, ...next);
 }
 
 export function directBaseUrl(config: ConnectionConfig = conn.config): string {
@@ -439,6 +488,11 @@ export async function probeServer(): Promise<void> {
     conn.caps   = data;
     conn.status = 'connected';
     conn.directModels = [];
+    try {
+      await refreshProviderCatalog(normalizeUrl(conn.config.serverUrl));
+    } catch {
+      // Keep built-in web presets if the server does not expose the catalog.
+    }
     await fetchBackendState();
   } catch (e) {
     conn.caps      = { ...DISCONNECTED_CAPS };

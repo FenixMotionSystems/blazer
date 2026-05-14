@@ -225,8 +225,10 @@ impl LlmConfig {
             // 2. Namespace prefix match: "opencode-go/model" with provider "opencode-go-minimax"
             // Handles sub-providers that share the same model namespace as their parent.
             if let Some((namespace, model)) = name.split_once('/') {
-                let namespace_is_simple = namespace.chars().all(|c| c.is_alphanumeric() || c == '-');
-                if namespace_is_simple && !model.contains('/') && provider_id.starts_with(namespace) {
+                let namespace_is_simple =
+                    namespace.chars().all(|c| c.is_alphanumeric() || c == '-');
+                if namespace_is_simple && !model.contains('/') && provider_id.starts_with(namespace)
+                {
                     return model.to_string();
                 }
             }

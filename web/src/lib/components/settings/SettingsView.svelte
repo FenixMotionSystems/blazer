@@ -187,9 +187,10 @@
     newProviderLabel = preset.label;
     newProviderBaseUrl = preset.baseUrl;
     newProviderModel = preset.defaultModel;
-    newProviderEngine = 'openai_compat';
-    newProviderSource = preset.baseUrl.startsWith('https://') ? 'cloud' : 'local';
-    newProviderSecretMode = newProviderSource === 'cloud' ? 'inline' : 'none';
+    newProviderEngine = preset.provider ?? 'openai_compat';
+    newProviderSource = preset.source ?? (preset.baseUrl.startsWith('https://') ? 'cloud' : 'local');
+    newProviderApiKeyEnv = preset.apiKeyEnv ?? '';
+    newProviderSecretMode = preset.apiKeyEnv ? 'env' : (newProviderSource === 'cloud' ? 'inline' : 'none');
   }
 
   async function createBackendProvider() {

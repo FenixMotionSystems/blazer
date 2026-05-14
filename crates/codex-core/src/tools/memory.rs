@@ -9,7 +9,12 @@ use serde_json::Value;
 
 fn memory_dirs_from_manifest(
     manifest: Option<&str>,
-) -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
+) -> (
+    Option<PathBuf>,
+    Option<PathBuf>,
+    Option<PathBuf>,
+    Option<PathBuf>,
+) {
     let Some(manifest) = manifest else {
         return (None, None, None, None);
     };
@@ -157,23 +162,28 @@ fn parse_sections(content: &str) -> Vec<SectionEntry> {
 
 /// Scan AGENTS.md / CLAUDE.md in `project_root` and return lightweight index entries.
 fn index_project_config_files(project_root: &Path) -> Vec<FileEntry> {
-    ["AGENTS.md", "CLAUDE.md", ".blazer/AGENTS.md", ".blazer/CLAUDE.md"]
-        .iter()
-        .filter_map(|name| {
-            let path = project_root.join(name);
-            if !path.is_file() {
-                return None;
-            }
-            let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            let content = std::fs::read_to_string(&path).unwrap_or_default();
-            let sections = parse_sections(&content);
-            Some(FileEntry {
-                path: path.display().to_string(),
-                size_bytes,
-                sections,
-            })
+    [
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".blazer/AGENTS.md",
+        ".blazer/CLAUDE.md",
+    ]
+    .iter()
+    .filter_map(|name| {
+        let path = project_root.join(name);
+        if !path.is_file() {
+            return None;
+        }
+        let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let content = std::fs::read_to_string(&path).unwrap_or_default();
+        let sections = parse_sections(&content);
+        Some(FileEntry {
+            path: path.display().to_string(),
+            size_bytes,
+            sections,
         })
-        .collect()
+    })
+    .collect()
 }
 
 pub async fn memory_index(args: &Value, manifest: Option<&str>) -> Result<String> {
@@ -500,7 +510,11 @@ mod tests {
         let ws_memory = dir.path().join("ws-memory");
         fs::create_dir_all(&project_root).unwrap();
         fs::create_dir_all(&ws_memory).unwrap();
-        fs::write(project_root.join("AGENTS.md"), "# My Project Rules\n\nDo stuff.").unwrap();
+        fs::write(
+            project_root.join("AGENTS.md"),
+            "# My Project Rules\n\nDo stuff.",
+        )
+        .unwrap();
 
         let manifest = serde_json::json!({
             "memory": {
@@ -514,7 +528,10 @@ mod tests {
         let result = memory_index(&args, Some(&manifest)).await.unwrap();
         let v: serde_json::Value = serde_json::from_str(&result).unwrap();
 
-        assert!(v.get("project_config").is_some(), "project_config section missing");
+        assert!(
+            v.get("project_config").is_some(),
+            "project_config section missing"
+        );
         let files = v["project_config"]["files"].as_array().unwrap();
         assert_eq!(files.len(), 1);
         assert!(files[0]["path"].as_str().unwrap().ends_with("AGENTS.md"));

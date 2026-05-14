@@ -74,7 +74,11 @@ impl App {
         }
     }
 
-    pub(super) fn update_provider_picker_filter(&mut self, push: Option<char>, backspace: bool) -> bool {
+    pub(super) fn update_provider_picker_filter(
+        &mut self,
+        push: Option<char>,
+        backspace: bool,
+    ) -> bool {
         let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() else {
             return false;
         };

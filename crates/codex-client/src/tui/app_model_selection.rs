@@ -39,7 +39,11 @@ impl App {
         }
     }
 
-    pub(super) fn update_model_picker_filter(&mut self, push: Option<char>, backspace: bool) -> bool {
+    pub(super) fn update_model_picker_filter(
+        &mut self,
+        push: Option<char>,
+        backspace: bool,
+    ) -> bool {
         let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() else {
             return false;
         };
@@ -62,7 +66,9 @@ impl App {
         modal.all_models.get(model_idx).cloned()
     }
 
-    pub(super) fn normalize_reasoning_effort_arg(value: &str) -> std::result::Result<Option<String>, String> {
+    pub(super) fn normalize_reasoning_effort_arg(
+        value: &str,
+    ) -> std::result::Result<Option<String>, String> {
         let normalized = value.trim().to_lowercase();
         if normalized.is_empty()
             || matches!(normalized.as_str(), "auto" | "default" | "clear" | "off")
@@ -111,7 +117,10 @@ impl App {
         }
     }
 
-    pub(super) fn set_reasoning_effort_for_current_connection(&mut self, value: Option<&str>) -> String {
+    pub(super) fn set_reasoning_effort_for_current_connection(
+        &mut self,
+        value: Option<&str>,
+    ) -> String {
         let Some(value) = value else {
             return self.current_reasoning_effort_status();
         };
@@ -125,7 +134,9 @@ impl App {
 
         // Warn if the chosen effort isn't valid for the current provider/model
         let provider_warning = if let Some(effort_str) = effort.as_deref() {
-            let (provider_id, model) = self.server_backend_state.as_ref()
+            let (provider_id, model) = self
+                .server_backend_state
+                .as_ref()
                 .map(|s| {
                     let pid = s.active_provider_id.clone();
                     let mid = s.active_model.clone().unwrap_or_default();
@@ -136,7 +147,9 @@ impl App {
             if !valid.contains(&effort_str) {
                 Some(format!(
                     "  ⚠ '{}' podría no ser válido para {} — valores recomendados: {}",
-                    effort_str, provider_name, valid.join(" | ")
+                    effort_str,
+                    provider_name,
+                    valid.join(" | ")
                 ))
             } else {
                 None
@@ -192,7 +205,10 @@ impl App {
                 connection.reasoning_effort = effort.clone();
             }) {
                 Ok(path) => {
-                    let base = format!("Reasoning effort activo: {}  —  guardado en {}", label, path);
+                    let base = format!(
+                        "Reasoning effort activo: {}  —  guardado en {}",
+                        label, path
+                    );
                     if let Some(warn) = provider_warning {
                         format!("{}{}", base, warn)
                     } else {

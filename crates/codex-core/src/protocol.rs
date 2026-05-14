@@ -37,6 +37,14 @@ pub enum HostMessage {
 
     /// User responds to a question from the agent (AskUser tool)
     UserInputResponse(String),
+
+    /// User annotation — added to system prompt notes on the next agent turn.
+    /// Does not interrupt current generation.
+    Reminder { text: String },
+
+    /// Direction change — abort current loop and start a new turn.
+    /// Handled TUI-side as Cancel + queued UserMessage; variant exists for server relay.
+    Steer { text: String },
 }
 
 /// Messages sent from agent to host

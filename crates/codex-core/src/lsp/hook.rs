@@ -1,20 +1,29 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 
 use crate::hooks::{AgentHook, HookPostModelTurnResult, HookPreToolUseResult, HookToolContext};
-use crate::lsp::{
-    Diagnostic, Language, build_oracle_call_suggestion, diagnostics_fingerprint,
-    format_lsp_diagnostics_for_oracle,
-};
 use crate::lsp::registry;
+use crate::lsp::{
+    build_oracle_call_suggestion, diagnostics_fingerprint, format_lsp_diagnostics_for_oracle,
+    Diagnostic, Language,
+};
 
 const MUTATING_TOOLS: &[&str] = &[
-    "write_file", "write", "Write", "WriteFile",
-    "edit_file", "edit", "Edit", "EditFile",
-    "move_file", "MoveFile", "copy_file", "CopyFile",
+    "write_file",
+    "write",
+    "Write",
+    "WriteFile",
+    "edit_file",
+    "edit",
+    "Edit",
+    "EditFile",
+    "move_file",
+    "MoveFile",
+    "copy_file",
+    "CopyFile",
 ];
 
 pub struct LspDiagnosticsHook {
@@ -44,10 +53,7 @@ impl LspDiagnosticsHook {
         if !MUTATING_TOOLS.contains(&tool_name) {
             return;
         }
-        let path_str = args
-            .get("path")
-            .and_then(|p| p.as_str())
-            .unwrap_or("");
+        let path_str = args.get("path").and_then(|p| p.as_str()).unwrap_or("");
         if path_str.is_empty() {
             return;
         }
@@ -88,7 +94,10 @@ impl LspDiagnosticsHook {
         );
         for e in errors {
             let code = e.code.as_deref().unwrap_or("error");
-            out.push_str(&format!("{}:{}:{} [{}] {}\n", e.file, e.line, e.col, code, e.message));
+            out.push_str(&format!(
+                "{}:{}:{} [{}] {}\n",
+                e.file, e.line, e.col, code, e.message
+            ));
             for line in &e.surrounding_lines {
                 out.push_str(&format!("  {}\n", line));
             }
@@ -121,7 +130,10 @@ impl AgentHook for LspDiagnosticsHook {
 
     fn pre_tool_use(&self, context: HookToolContext) -> Result<HookPreToolUseResult> {
         self.record_file_if_mutating(context.name, context.args);
-        Ok(HookPreToolUseResult { system_reminder: None, blocked: None })
+        Ok(HookPreToolUseResult {
+            system_reminder: None,
+            blocked: None,
+        })
     }
 
     fn post_model_turn(&self, _session_id: &str) -> Result<HookPostModelTurnResult> {
@@ -131,7 +143,10 @@ impl AgentHook for LspDiagnosticsHook {
         };
 
         if files.is_empty() {
-            return Ok(HookPostModelTurnResult { system_reminder: None, force_new_turn: false });
+            return Ok(HookPostModelTurnResult {
+                system_reminder: None,
+                force_new_turn: false,
+            });
         }
 
         let errors = self.collect_errors_for_files(&files);
@@ -140,7 +155,10 @@ impl AgentHook for LspDiagnosticsHook {
             self.consecutive_stuck_turns.store(0, Ordering::Relaxed);
             *self.last_error_fingerprint.lock().unwrap() = None;
             self.attempt_history.lock().unwrap().clear();
-            return Ok(HookPostModelTurnResult { system_reminder: None, force_new_turn: false });
+            return Ok(HookPostModelTurnResult {
+                system_reminder: None,
+                force_new_turn: false,
+            });
         }
 
         let fingerprint = diagnostics_fingerprint(&errors);
@@ -151,8 +169,13 @@ impl AgentHook for LspDiagnosticsHook {
             // Same errors as last turn — agent is stuck
             let turns = self.consecutive_stuck_turns.fetch_add(1, Ordering::Relaxed) + 1;
             self.attempt_history.lock().unwrap().push(format!(
-                "turn {} — same {} error(s)", turns,
-                errors.iter().map(|e| e.code.as_deref().unwrap_or("?")).collect::<Vec<_>>().join(", ")
+                "turn {} — same {} error(s)",
+                turns,
+                errors
+                    .iter()
+                    .map(|e| e.code.as_deref().unwrap_or("?"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
             if turns >= self.stuck_threshold {
                 // Oracle escalation — don't force turn, let agent present to user
@@ -176,11 +199,13 @@ impl AgentHook for LspDiagnosticsHook {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lsp::{Diagnostic, diagnostics_fingerprint};
+    use crate::lsp::{diagnostics_fingerprint, Diagnostic};
 
     fn make_diag(file: &str, line: u32, msg: &str) -> Diagnostic {
         Diagnostic {
-            file: file.into(), line, col: 1,
+            file: file.into(),
+            line,
+            col: 1,
             code: Some("E0001".into()),
             message: msg.into(),
             surrounding_lines: vec![],
@@ -192,21 +217,30 @@ mod tests {
     fn fingerprint_changes_when_errors_change() {
         let d1 = make_diag("main.rs", 10, "error A");
         let d2 = make_diag("main.rs", 10, "error B");
-        assert_ne!(diagnostics_fingerprint(&[d1]), diagnostics_fingerprint(&[d2]));
+        assert_ne!(
+            diagnostics_fingerprint(&[d1]),
+            diagnostics_fingerprint(&[d2])
+        );
     }
 
     #[test]
     fn fingerprint_stable_for_same_errors() {
         let d = make_diag("main.rs", 10, "error A");
-        assert_eq!(diagnostics_fingerprint(&[d.clone()]), diagnostics_fingerprint(&[d]));
+        assert_eq!(
+            diagnostics_fingerprint(&[d.clone()]),
+            diagnostics_fingerprint(&[d])
+        );
     }
 
     #[test]
     fn hook_records_files_from_write_tool() {
         let hook = LspDiagnosticsHook::new(PathBuf::from("/workspace"), 3, 3000);
-        hook.record_file_if_mutating("write_file", &serde_json::json!({
-            "path": "/workspace/src/main.rs"
-        }));
+        hook.record_file_if_mutating(
+            "write_file",
+            &serde_json::json!({
+                "path": "/workspace/src/main.rs"
+            }),
+        );
         let files = hook.files_touched_this_turn.lock().unwrap();
         assert_eq!(files.len(), 1);
         assert!(files[0].ends_with("main.rs"));
@@ -215,9 +249,12 @@ mod tests {
     #[test]
     fn hook_ignores_read_tool() {
         let hook = LspDiagnosticsHook::new(PathBuf::from("/workspace"), 3, 3000);
-        hook.record_file_if_mutating("read_file", &serde_json::json!({
-            "path": "/workspace/src/main.rs"
-        }));
+        hook.record_file_if_mutating(
+            "read_file",
+            &serde_json::json!({
+                "path": "/workspace/src/main.rs"
+            }),
+        );
         let files = hook.files_touched_this_turn.lock().unwrap();
         assert!(files.is_empty());
     }
@@ -225,9 +262,12 @@ mod tests {
     #[test]
     fn hook_ignores_files_outside_workspace() {
         let hook = LspDiagnosticsHook::new(PathBuf::from("/workspace"), 3, 3000);
-        hook.record_file_if_mutating("write_file", &serde_json::json!({
-            "path": "/other/project/main.rs"
-        }));
+        hook.record_file_if_mutating(
+            "write_file",
+            &serde_json::json!({
+                "path": "/other/project/main.rs"
+            }),
+        );
         let files = hook.files_touched_this_turn.lock().unwrap();
         assert!(files.is_empty());
     }

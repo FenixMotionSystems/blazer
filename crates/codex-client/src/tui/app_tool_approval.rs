@@ -284,8 +284,8 @@ impl App {
         };
 
         let question_text = question.question.trim().to_string();
-        let is_freeform_selected = question.allow_freeform
-            && question.selected_option == Some(question.options.len());
+        let is_freeform_selected =
+            question.allow_freeform && question.selected_option == Some(question.options.len());
         let answer = if is_freeform_selected {
             question.freeform_input.trim().to_string()
         } else if let Some(index) = question.selected_option {

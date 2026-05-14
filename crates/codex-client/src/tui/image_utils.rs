@@ -38,7 +38,9 @@ pub fn images_to_data_urls_sync(items: &[(&str, &[u8])]) -> Vec<String> {
 }
 
 /// Read image files from disk and return them as base64 data URLs.
-pub async fn pending_images_to_data_urls(images: &[codex_common::llm::ImageAttachment]) -> Vec<String> {
+pub async fn pending_images_to_data_urls(
+    images: &[codex_common::llm::ImageAttachment],
+) -> Vec<String> {
     let mut result = Vec::with_capacity(images.len());
     for img in images {
         match tokio::fs::read(&img.path).await {

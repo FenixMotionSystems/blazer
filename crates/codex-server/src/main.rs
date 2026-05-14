@@ -9,18 +9,21 @@ use axum::{
     routing::{delete, get, post},
     Router,
 };
-use codex_common::llm::{create_provider, ChatInput, ChatMessage as LlmChatMessage, StreamEvent};
+use codex_common::llm::{
+    create_provider, load_direct_provider_catalog, ChatInput, ChatMessage as LlmChatMessage,
+    StreamEvent,
+};
 use codex_common::{
     build_memory_prompt_with_roots, build_system_prompt_with_options, ClientMessage, ClientSurface,
     FimRequest, FimResponse, MemoryRoot, MemoryScope, PromptExecutionMode, PromptProfile,
     PromptWorkload, ServerMessage, ToolType,
 };
+use codex_core::lsp::hook::LspDiagnosticsHook;
 use codex_core::{
     find_project_root, load_protocol_session, load_protocol_sessions, run_git,
     session_has_generated_meta, AgentBuilder, AgentMessage, PermissionMode, SessionStore,
     WorkspaceChangeHook, Worktree, WorktreeManager, WorktreeStatus,
 };
-use codex_core::lsp::hook::LspDiagnosticsHook;
 use futures::{SinkExt, StreamExt};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -39,6 +42,7 @@ mod files;
 mod github;
 mod host_capabilities;
 mod mcp_config;
+mod relay;
 mod session_manager;
 mod sessions;
 
@@ -775,6 +779,8 @@ async fn main() -> Result<()> {
         .route("/api/backend/refresh-models", post(refresh_models_handler))
         .route("/api/backend/add-provider", post(add_provider_handler))
         .route("/api/backend/complete", post(backend_complete_handler))
+        .route("/api/provider-catalog", get(provider_catalog_handler))
+        .route("/v1/chat/completions", post(relay::relay_chat_completions))
         .route("/api/tools", get(tools_handler))
         .route("/api/tools/schema", get(tool_schema_handler))
         .route("/api/mcp", get(mcp_overview_handler))
@@ -952,6 +958,12 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
         },
         "version":     env!("CARGO_PKG_VERSION"),
     }))
+}
+
+async fn provider_catalog_handler() -> impl IntoResponse {
+    let anchor = std::env::current_dir().ok();
+    let providers = load_direct_provider_catalog(anchor.as_deref());
+    axum::Json(serde_json::json!({ "providers": providers }))
 }
 
 async fn available_server_tools(state: &AppState) -> Vec<ToolType> {
@@ -2927,11 +2939,7 @@ async fn handle_client_message(
                 builder = builder.workspace_dir(workspace_dir).with_hook(Arc::new(
                     WorkspaceChangeHook::new(session_store_dir.clone(), session_id.clone()),
                 ));
-                builder = builder.with_hook(LspDiagnosticsHook::new(
-                    lsp_hook_dir,
-                    3,
-                    3000,
-                ));
+                builder = builder.with_hook(LspDiagnosticsHook::new(lsp_hook_dir, 3, 3000));
             }
 
             if matches!(resolved_workload, PromptWorkload::Autonomous) {
@@ -2984,7 +2992,9 @@ async fn handle_client_message(
                     let run_result = if native_vision_images.is_empty() {
                         agent.run_autonomous_loop(full_content).await
                     } else {
-                        agent.run_with_images(full_content, native_vision_images).await
+                        agent
+                            .run_with_images(full_content, native_vision_images)
+                            .await
                     };
                     if let Err(e) = run_result {
                         warn!("Agent execution failed: {}", e);
@@ -3095,6 +3105,7 @@ async fn handle_client_message(
                             options,
                             allow_freeform,
                         } => Some(ServerMessage::AskUserQuestion {
+                            session_id: sid,
                             id: uuid::Uuid::new_v4().to_string(),
                             question,
                             options,

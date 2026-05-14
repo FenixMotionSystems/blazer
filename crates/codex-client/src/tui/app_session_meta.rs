@@ -62,7 +62,11 @@ impl App {
         }
     }
 
-    pub(super) fn apply_local_session_metadata(&mut self, title: Option<String>, preview: Option<String>) {
+    pub(super) fn apply_local_session_metadata(
+        &mut self,
+        title: Option<String>,
+        preview: Option<String>,
+    ) {
         let title = title
             .as_deref()
             .map(str::trim)

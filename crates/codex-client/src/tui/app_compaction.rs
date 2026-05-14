@@ -193,7 +193,9 @@ impl App {
         Ok("Micro-compactación completada.".into())
     }
 
-    pub(super) fn emergency_compact_current_session(&mut self) -> std::result::Result<String, String> {
+    pub(super) fn emergency_compact_current_session(
+        &mut self,
+    ) -> std::result::Result<String, String> {
         let entries = self.session_entries_for_current_context();
         if entries.is_empty() {
             return Err("No hay historial suficiente para compactación de emergencia.".into());

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::lsp::{Diagnostic, make_notification, make_request};
+use crate::lsp::{make_notification, make_request, Diagnostic};
 
 pub struct LspClient {
     stdin: Mutex<ChildStdin>,
@@ -27,11 +27,7 @@ pub struct LspClient {
 }
 
 impl LspClient {
-    pub fn spawn(
-        binary: &str,
-        args: &[&str],
-        workspace_root: &Path,
-    ) -> Result<Arc<Self>> {
+    pub fn spawn(binary: &str, args: &[&str], workspace_root: &Path) -> Result<Arc<Self>> {
         let mut child = std::process::Command::new(binary)
             .args(args)
             .stdin(Stdio::piped())
@@ -88,15 +84,19 @@ impl LspClient {
     fn initialize(&self) -> Result<()> {
         let root_uri = path_to_uri(&self.workspace_root);
         let id = self.next_id();
-        let init = make_request(id, "initialize", serde_json::json!({
-            "processId": std::process::id(),
-            "rootUri": root_uri,
-            "capabilities": {
-                "textDocument": {
-                    "publishDiagnostics": { "relatedInformation": true }
+        let init = make_request(
+            id,
+            "initialize",
+            serde_json::json!({
+                "processId": std::process::id(),
+                "rootUri": root_uri,
+                "capabilities": {
+                    "textDocument": {
+                        "publishDiagnostics": { "relatedInformation": true }
+                    }
                 }
-            }
-        }));
+            }),
+        );
         self.send(&init)?;
         // Give the server time to process initialize before sending initialized.
         // This is blocking intentionally — spawn() is only called from spawn_blocking context.
@@ -111,17 +111,23 @@ impl LspClient {
         let uri = path_to_uri(path);
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("txt");
         let lang_id = ext_to_language_id(ext);
-        let msg = make_notification("textDocument/didOpen", serde_json::json!({
-            "textDocument": {
-                "uri": uri,
-                "languageId": lang_id,
-                "version": 1,
-                "text": content,
-            }
-        }));
+        let msg = make_notification(
+            "textDocument/didOpen",
+            serde_json::json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": lang_id,
+                    "version": 1,
+                    "text": content,
+                }
+            }),
+        );
         self.send(&msg)?;
         self.opened_files.lock().unwrap().insert(path.to_path_buf());
-        self.file_versions.lock().unwrap().insert(path.to_path_buf(), 1);
+        self.file_versions
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf(), 1);
         Ok(())
     }
 
@@ -145,20 +151,31 @@ impl LspClient {
         // Clear the received flag so wait_for_diagnostics waits for fresh results
         self.diagnostics_received.lock().unwrap().remove(path);
 
-        let change = make_notification("textDocument/didChange", serde_json::json!({
-            "textDocument": { "uri": uri, "version": version },
-            "contentChanges": [{ "text": content }]
-        }));
+        let change = make_notification(
+            "textDocument/didChange",
+            serde_json::json!({
+                "textDocument": { "uri": uri, "version": version },
+                "contentChanges": [{ "text": content }]
+            }),
+        );
         self.send(&change)?;
-        let save = make_notification("textDocument/didSave", serde_json::json!({
-            "textDocument": { "uri": uri },
-            "text": content,
-        }));
+        let save = make_notification(
+            "textDocument/didSave",
+            serde_json::json!({
+                "textDocument": { "uri": uri },
+                "text": content,
+            }),
+        );
         self.send(&save)
     }
 
     pub fn diagnostics_for(&self, path: &Path) -> Vec<Diagnostic> {
-        self.diagnostics.lock().unwrap().get(path).cloned().unwrap_or_default()
+        self.diagnostics
+            .lock()
+            .unwrap()
+            .get(path)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Wait up to `timeout_ms` for a fresh publishDiagnostics response for `path`.
@@ -320,13 +337,16 @@ fn path_to_uri(path: &Path) -> String {
         std::env::current_dir().unwrap_or_default().join(path)
     };
     let s = abs.display().to_string();
-    let encoded: String = s.chars().flat_map(|c| match c {
-        ' ' => "%20".chars().collect::<Vec<_>>(),
-        '#' => "%23".chars().collect::<Vec<_>>(),
-        '?' => "%3F".chars().collect::<Vec<_>>(),
-        '%' => "%25".chars().collect::<Vec<_>>(),
-        c => vec![c],
-    }).collect();
+    let encoded: String = s
+        .chars()
+        .flat_map(|c| match c {
+            ' ' => "%20".chars().collect::<Vec<_>>(),
+            '#' => "%23".chars().collect::<Vec<_>>(),
+            '?' => "%3F".chars().collect::<Vec<_>>(),
+            '%' => "%25".chars().collect::<Vec<_>>(),
+            c => vec![c],
+        })
+        .collect();
     format!("file://{}", encoded)
 }
 

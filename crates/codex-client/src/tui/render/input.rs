@@ -13,11 +13,30 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
+    let mode_str = app.active_session().map(|s| s.mode.as_str().to_string()).unwrap_or_default();
+    let border_color = match mode_str.as_str() {
+        "auto" | "bypass_permissions" => theme.accent,
+        "edit" | "accept_edits" => theme.success,
+        "ask" => theme.warning,
+        "plan" => theme.fg_dim,
+        _ => theme.primary,
+    };
+
+    let input_text = app.active_session().map(|s| s.input.clone()).unwrap_or_default();
+    let lower = input_text.trim().to_lowercase();
+    let (title_text, title_color) = if lower.starts_with("!reminder") {
+        (" Reminder ", theme.warning)
+    } else if lower.starts_with("!steer") {
+        (" Steer ", theme.accent)
+    } else {
+        (" Mensaje ", theme.primary)
+    };
+
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.primary))
-        .title(" Mensaje ");
+        .border_style(Style::default().fg(border_color))
+        .title(Span::styled(title_text, Style::default().fg(title_color)));
 
     let inner = block.inner(area);
     f.render_widget(block, area);

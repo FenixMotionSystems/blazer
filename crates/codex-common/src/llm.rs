@@ -574,6 +574,50 @@ impl Default for ProviderConfig {
     }
 }
 
+/// Normalize a Blazer/Codex server URL into the OpenAI-compatible relay base
+/// URL exposed by `codex-server`.
+///
+/// Local surfaces such as the TUI and ScalePad embed `codex-core` directly but
+/// may still use a remote `codex-server` as the LLM endpoint. This keeps that
+/// recipe shared instead of duplicating it per UI.
+pub fn server_relay_base_url(server_url: &str) -> Result<String> {
+    let base = server_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err(anyhow!("server URL cannot be empty"));
+    }
+
+    if base.ends_with("/v1") {
+        Ok(base.to_string())
+    } else {
+        Ok(format!("{}/v1", base))
+    }
+}
+
+/// Build the shared provider config for local-agent surfaces that route LLM
+/// traffic through a `codex-server` relay.
+///
+/// This is intentionally OpenAI-compatible and keyless: auth, if any, belongs at
+/// the server boundary. The server then resolves its active backend provider.
+pub fn server_relay_provider_config(
+    server_url: &str,
+    model: impl Into<String>,
+) -> Result<ProviderConfig> {
+    let model = model.into();
+    let model = model.trim();
+    if model.is_empty() {
+        return Err(anyhow!("server relay model cannot be empty"));
+    }
+
+    Ok(ProviderConfig {
+        provider: ProviderKind::OpenAiCompat,
+        base_url: server_relay_base_url(server_url)?,
+        api_key: None,
+        model_name: Some(model.to_string()),
+        reasoning_effort: None,
+        ..ProviderConfig::default()
+    })
+}
+
 pub fn direct_provider_preset(provider: &str) -> Option<&'static DirectProviderPreset> {
     let normalized = provider.trim().to_lowercase();
     let alias = match normalized.as_str() {
@@ -1153,10 +1197,16 @@ pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&
     }
     // Anthropic
     if pid.contains("anthropic") {
-        return (&["none", "low", "medium", "high", "max", "xhigh"], "Anthropic");
+        return (
+            &["none", "low", "medium", "high", "max", "xhigh"],
+            "Anthropic",
+        );
     }
     // Generic OpenAI-compatible (OpenCode Go relay and others)
-    (&["none", "low", "medium", "high", "max"], "OpenAI-compatible")
+    (
+        &["none", "low", "medium", "high", "max"],
+        "OpenAI-compatible",
+    )
 }
 
 #[cfg(test)]
@@ -1187,6 +1237,29 @@ mod openai_compat_tests {
             client.reasoning_effort_for_model("opencode-go/deepseek-v4-flash"),
             Some("max".into())
         );
+    }
+
+    #[test]
+    fn server_relay_base_url_adds_v1_once() {
+        assert_eq!(
+            server_relay_base_url("http://server:8181").unwrap(),
+            "http://server:8181/v1"
+        );
+        assert_eq!(
+            server_relay_base_url("http://server:8181/v1").unwrap(),
+            "http://server:8181/v1"
+        );
+    }
+
+    #[test]
+    fn server_relay_provider_config_is_keyless_openai_compat() {
+        let config = server_relay_provider_config("http://server:8181", "qwen3.6-35b")
+            .unwrap();
+
+        assert_eq!(config.provider, ProviderKind::OpenAiCompat);
+        assert_eq!(config.base_url, "http://server:8181/v1");
+        assert_eq!(config.model_name.as_deref(), Some("qwen3.6-35b"));
+        assert!(config.api_key.is_none());
     }
 }
 

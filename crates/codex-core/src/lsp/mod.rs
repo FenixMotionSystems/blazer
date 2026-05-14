@@ -15,7 +15,7 @@ pub enum Language {
     Rust,
     TypeScript, // .ts, .tsx, .js, .jsx
     Python,
-    C,          // .c, .cpp, .h, .hpp
+    C, // .c, .cpp, .h, .hpp
     Go,
     Lua,
 }
@@ -50,7 +50,11 @@ impl Language {
             Self::Lua => ("lua-language-server", &[]),
         };
         // Only return if binary exists in PATH
-        if which_binary(bin) { Some((bin, args)) } else { None }
+        if which_binary(bin) {
+            Some((bin, args))
+        } else {
+            None
+        }
     }
 
     pub fn as_str(&self) -> &'static str {
@@ -82,8 +86,8 @@ fn which_binary(name: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct Diagnostic {
     pub file: String,
-    pub line: u32,   // 1-indexed for display
-    pub col: u32,    // 1-indexed for display
+    pub line: u32, // 1-indexed for display
+    pub col: u32,  // 1-indexed for display
     pub code: Option<String>,
     pub message: String,
     pub surrounding_lines: Vec<String>, // ±3 lines around the error
@@ -207,15 +211,18 @@ pub fn build_oracle_call_suggestion(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
-    let diag_json = serde_json::json!(diags.iter().map(|d| serde_json::json!({
-        "file": d.file,
-        "line": d.line,
-        "col": d.col,
-        "code": d.code,
-        "message": d.message,
-        "surrounding_lines": d.surrounding_lines,
-        "related": d.related,
-    })).collect::<Vec<_>>());
+    let diag_json = serde_json::json!(diags
+        .iter()
+        .map(|d| serde_json::json!({
+            "file": d.file,
+            "line": d.line,
+            "col": d.col,
+            "code": d.code,
+            "message": d.message,
+            "surrounding_lines": d.surrounding_lines,
+            "related": d.related,
+        }))
+        .collect::<Vec<_>>());
 
     // Escape embedded quotes so the pseudo-code output isn't corrupted by error messages
     // that contain `"` (e.g. `expected type "i32"`).

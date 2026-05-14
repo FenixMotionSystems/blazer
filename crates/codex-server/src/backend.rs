@@ -369,7 +369,8 @@ impl BackendManager {
                     models.insert(0, model_name);
                 }
                 runtime.config.models = dedupe_models(models);
-                runtime.client = create_provider(runtime.config.to_provider_config_for(&provider_id));
+                runtime.client =
+                    create_provider(runtime.config.to_provider_config_for(&provider_id));
             }
         }
 
@@ -393,7 +394,8 @@ impl BackendManager {
         };
 
         let fetched_models =
-            fetch_openai_compat_models(&provider_config.to_provider_config_for(&provider_id)).await?;
+            fetch_openai_compat_models(&provider_config.to_provider_config_for(&provider_id))
+                .await?;
 
         {
             let mut providers = self.providers.write().await;
@@ -652,19 +654,22 @@ impl BackendManager {
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned);
 
-        let manual_provider =
-            label.is_some() || provider_kind.is_some() || request.source.is_some() || base_url.is_some()
-                || model_name.is_some() || api_key_env.is_some();
+        let manual_provider = label.is_some()
+            || provider_kind.is_some()
+            || request.source.is_some()
+            || base_url.is_some()
+            || model_name.is_some()
+            || api_key_env.is_some();
 
         if let Some(ref key) = api_key {
             let _ = store_provider_api_key(&self.auth_primary_namespace, &id, key);
         }
 
         let mut config = if manual_provider {
-            let base_url =
-                base_url.ok_or_else(|| anyhow!("base_url is required when creating a custom provider"))?;
-            let model_name =
-                model_name.ok_or_else(|| anyhow!("model_name is required when creating a custom provider"))?;
+            let base_url = base_url
+                .ok_or_else(|| anyhow!("base_url is required when creating a custom provider"))?;
+            let model_name = model_name
+                .ok_or_else(|| anyhow!("model_name is required when creating a custom provider"))?;
             let source = request
                 .source
                 .unwrap_or_else(|| ProviderSource::infer_from_base_url(&base_url));

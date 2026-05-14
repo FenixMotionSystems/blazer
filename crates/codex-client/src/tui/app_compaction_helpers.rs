@@ -33,7 +33,9 @@ impl App {
         self.mention_popup_selected = None;
     }
 
-    pub(super) fn suggested_command_for_registry_entry(entry: &ServerMcpRegistryEntryView) -> Option<String> {
+    pub(super) fn suggested_command_for_registry_entry(
+        entry: &ServerMcpRegistryEntryView,
+    ) -> Option<String> {
         let install = entry.install_command.as_deref()?.trim();
         if install.is_empty() {
             return None;

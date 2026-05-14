@@ -15,7 +15,8 @@ impl App {
         }
     }
 
-    pub(super) fn client_config_path_for_write() -> std::result::Result<std::path::PathBuf, String> {
+    pub(super) fn client_config_path_for_write() -> std::result::Result<std::path::PathBuf, String>
+    {
         if let Some(path) = find_client_config_path() {
             return Ok(path);
         }
@@ -95,7 +96,10 @@ impl App {
         }
     }
 
-    pub(super) fn update_client_connection<F>(&mut self, mutator: F) -> std::result::Result<String, String>
+    pub(super) fn update_client_connection<F>(
+        &mut self,
+        mutator: F,
+    ) -> std::result::Result<String, String>
     where
         F: FnOnce(&mut CodexClientTomlConnection),
     {

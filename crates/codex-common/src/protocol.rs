@@ -300,6 +300,7 @@ pub enum ServerMessage {
 
     /// The agent is asking the user a question.
     AskUserQuestion {
+        session_id: String,
         id: String,
         question: String,
         options: Vec<String>,

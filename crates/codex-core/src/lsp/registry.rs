@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::lsp::{Language, client::LspClient};
+use crate::lsp::{client::LspClient, Language};
 
 // =============================================================================
 // Global singleton registry
@@ -37,7 +37,10 @@ pub struct LspRegistry {
 
 impl LspRegistry {
     fn new(max_servers: usize) -> Self {
-        Self { servers: VecDeque::new(), max_servers }
+        Self {
+            servers: VecDeque::new(),
+            max_servers,
+        }
     }
 
     fn get_or_spawn_inner(

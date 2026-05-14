@@ -436,12 +436,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     .chain(msg.attachments.iter().flat_map(|att| {
                         let label = format!(" 🖼 {} ", att.name);
                         [
-                            Span::styled(
-                                label,
-                                Style::default()
-                                    .fg(theme.bg)
-                                    .bg(theme.accent),
-                            ),
+                            Span::styled(label, Style::default().fg(theme.bg).bg(theme.accent)),
                             Span::raw(" "),
                         ]
                     }))
@@ -792,7 +787,11 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
 
             // Show text input below when freeform option is selected
             if is_freeform_sel {
-                let cursor_ch = if app.frame_count % 20 < 10 { "█" } else { " " };
+                let cursor_ch = if app.frame_count % 20 < 10 {
+                    "█"
+                } else {
+                    " "
+                };
                 let fi = &question.freeform_input;
                 let fc = question.freeform_cursor;
                 let before = &fi[..fc];

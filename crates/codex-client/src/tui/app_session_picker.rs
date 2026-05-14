@@ -1,12 +1,9 @@
 use super::*;
 
 use super::text_utils::{delete_range, previous_word_boundary};
-use codex_common::{ChatMessage, MessageRole};
 use codex_common::Session;
-use codex_core::{
-    load_protocol_session as load_local_protocol_session,
-    SessionIndexEntry,
-};
+use codex_common::{ChatMessage, MessageRole};
+use codex_core::{load_protocol_session as load_local_protocol_session, SessionIndexEntry};
 use regex::RegexBuilder;
 
 impl App {
@@ -89,7 +86,11 @@ impl App {
         }
     }
 
-    pub(super) fn update_session_picker_filter(&mut self, push: Option<char>, backspace: bool) -> bool {
+    pub(super) fn update_session_picker_filter(
+        &mut self,
+        push: Option<char>,
+        backspace: bool,
+    ) -> bool {
         let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() else {
             return false;
         };
@@ -131,7 +132,10 @@ impl App {
         true
     }
 
-    pub(super) fn load_session_from_picker_entry(&mut self, entry: &SessionIndexEntry) -> anyhow::Result<String> {
+    pub(super) fn load_session_from_picker_entry(
+        &mut self,
+        entry: &SessionIndexEntry,
+    ) -> anyhow::Result<String> {
         let sessions_dir = Self::local_sessions_dir();
         let (session, mut messages) = if let Some((session, messages)) =
             load_local_protocol_session(&sessions_dir, &entry.id)?
