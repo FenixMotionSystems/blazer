@@ -124,10 +124,123 @@ pub fn global_shell_registry() -> &'static SuperShellRegistry {
     GLOBAL_SHELL_REGISTRY.get_or_init(SuperShellRegistry::new)
 }
 
+// =============================================================================
+// spawn_supershell — PTY spawn with log tee task
+// =============================================================================
+
+/// Generate log path for a new shell: ~/.blazer/supershell/{id}.log
+fn supershell_log_path(id: &str) -> anyhow::Result<PathBuf> {
+    let home = dirs::home_dir()
+        .ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?;
+    let dir = home.join(".blazer").join("supershell");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join(format!("{}.log", id)))
+}
+
+/// Spawn a new interactive bash shell behind a PTY.
+/// Returns a `SuperShellHandle` registered in `global_shell_registry()`.
+pub async fn spawn_supershell(
+    name: Option<String>,
+    injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> anyhow::Result<SuperShellHandle> {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let log_path = supershell_log_path(&id)?;
+
+    // Open PTY pair
+    let pty_system = native_pty_system();
+    let pair = pty_system.openpty(PtySize {
+        rows: 50,
+        cols: 220,
+        pixel_width: 0,
+        pixel_height: 0,
+    })?;
+
+    // Spawn bash on the slave
+    let mut cmd = CommandBuilder::new("bash");
+    cmd.args(["--norc", "--noprofile"]);
+    let _child = pair.slave.spawn_command(cmd)?;
+    // Drop slave end — bash now owns it
+    drop(pair.slave);
+
+    // Take write/read ends of master
+    let writer = pair.master.take_writer()?;
+    let reader = pair.master.try_clone_reader()?;
+
+    let exec_index: Arc<Mutex<Vec<ExecEntry>>> = Arc::new(Mutex::new(Vec::new()));
+    let waiting_for_input = Arc::new(AtomicBool::new(false));
+
+    let handle = SuperShellHandle {
+        id: id.clone(),
+        name,
+        log_path: log_path.clone(),
+        started_at: Utc::now(),
+        exec_index: Arc::clone(&exec_index),
+        waiting_for_input: Arc::clone(&waiting_for_input),
+        stdin_writer: Arc::new(Mutex::new(writer)),
+        _master: Arc::new(Mutex::new(pair.master)),
+    };
+
+    // Tee task: read PTY output → write to log file
+    let log_path_tee = log_path.clone();
+    tokio::task::spawn_blocking(move || {
+        use std::io::{BufReader, Read};
+        let mut reader = BufReader::new(reader);
+        let mut log_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path_tee)
+            .expect("Cannot open log file");
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let _ = log_file.write_all(&buf[..n]);
+                    let _ = log_file.flush();
+                }
+            }
+        }
+    });
+
+    // Blocking detector task (started in Task 3)
+    start_blocking_watcher(
+        id.clone(),
+        log_path.clone(),
+        Arc::clone(&waiting_for_input),
+        injection_tx,
+    );
+
+    global_shell_registry().insert(handle.clone());
+    Ok(handle)
+}
+
+pub(crate) fn start_blocking_watcher(
+    _shell_id: String,
+    _log_path: PathBuf,
+    _waiting: Arc<AtomicBool>,
+    _injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) {
+    // Implemented in Task 3
+}
+
 // Tests at bottom of file (added in Step 2)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn spawn_creates_log_file() {
+        let result = spawn_supershell(None, None).await;
+        assert!(result.is_ok(), "spawn failed: {:?}", result.err());
+        let handle = result.unwrap();
+        // Give tee task 200ms to write initial shell output to log
+        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+        assert!(handle.log_path.exists(), "log file not created");
+        // Clean up
+        global_shell_registry().remove(&handle.id);
+    }
 
     #[test]
     fn registry_empty_state() {
