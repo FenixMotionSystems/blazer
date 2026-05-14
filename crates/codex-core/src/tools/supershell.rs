@@ -578,19 +578,28 @@ pub async fn supershell_kill(shell_id: &str) -> anyhow::Result<String> {
     // Give it 500ms to exit cleanly
     tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
-    // Abort the tee task
-    {
-        let mut tee = handle._tee_handle.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(handle) = tee.take() {
-            handle.abort();
-        }
-    }
+    // Remove from registry first — watcher task will exit on its next tick.
+    // After this point the only Arc clone keeping _master alive is the local `handle`.
+    global_shell_registry().remove(shell_id);
 
+    // Broadcast exit event (after remove so subscribers see the shell is already gone)
     global_shell_registry().broadcast(SuperShellEvent::Exited {
         shell_id: shell_id.to_string(),
         exit_code: 0,
     });
-    global_shell_registry().remove(shell_id);
+
+    // Abort the tee task (belt-and-suspenders; it may already be exiting)
+    {
+        let mut tee = handle._tee_handle.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tee_handle) = tee.take() {
+            tee_handle.abort();
+        }
+    }
+
+    // Dropping `handle` here closes the last Arc clone of _master, which closes
+    // the PTY master fd and causes the tee thread's blocking read() to return
+    // EOF/Err so it exits naturally.  The abort() above is belt-and-suspenders.
+    drop(handle);
 
     Ok(format!("Shell {} terminated.", shell_id))
 }
