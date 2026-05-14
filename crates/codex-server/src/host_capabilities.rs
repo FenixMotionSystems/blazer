@@ -173,7 +173,8 @@ fn available_host_tools_json(
             ToolType::MemorySave,
         ]
     } else {
-        vec![
+        let is_tui_or_scalepad = matches!(surface, ClientSurface::Tui | ClientSurface::ScalePad);
+        let mut tools = vec![
             ToolType::ReadFile,
             ToolType::WriteFile,
             ToolType::EditFile,
@@ -185,9 +186,6 @@ fn available_host_tools_json(
             ToolType::Bash,
             ToolType::Git,
             ToolType::WorkspaceExec,
-            ToolType::ArtifactList,
-            ToolType::ArtifactRead,
-            ToolType::ArtifactPublish,
             ToolType::ToolSearch,
             ToolType::HostCapabilities,
             ToolType::AskUser,
@@ -199,7 +197,12 @@ fn available_host_tools_json(
             ToolType::MemoryIndex,
             ToolType::MemoryRead,
             ToolType::MemorySave,
-        ]
+        ];
+        // Artifact tools only make sense for web surface (they require an artifact panel to display)
+        if !is_tui_or_scalepad {
+            tools.extend([ToolType::ArtifactList, ToolType::ArtifactRead, ToolType::ArtifactPublish]);
+        }
+        tools
     };
 
     tools
