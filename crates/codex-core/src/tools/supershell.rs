@@ -470,7 +470,7 @@ pub async fn supershell_read(
     let start_line = match execution {
         None | Some(0) => offset,
         Some(n) => {
-            let idx = handle.exec_index.lock().unwrap();
+            let idx = handle.exec_index.lock().unwrap_or_else(|e| e.into_inner());
             if idx.is_empty() {
                 return Ok(format!(
                     "Shell {} has no recorded executions yet.\nRaw log lines: {}",
@@ -480,10 +480,13 @@ pub async fn supershell_read(
             let exec_pos = if n < 0 {
                 let from_end = (-n) as usize;
                 if from_end > idx.len() {
-                    0
-                } else {
-                    idx.len() - from_end
+                    return Err(anyhow::anyhow!(
+                        "Execution {} out of range (index has {} entries)",
+                        n,
+                        idx.len()
+                    ));
                 }
+                idx.len() - from_end
             } else {
                 let one_based = n as usize;
                 if one_based == 0 || one_based > idx.len() {
@@ -529,7 +532,7 @@ pub async fn supershell_list_executions(shell_id: &str) -> anyhow::Result<String
         .get(shell_id)
         .ok_or_else(|| anyhow::anyhow!("SuperShell not found: {}", shell_id))?;
 
-    let idx = handle.exec_index.lock().unwrap();
+    let idx = handle.exec_index.lock().unwrap_or_else(|e| e.into_inner());
     if idx.is_empty() {
         return Ok(format!(
             "Shell '{}' — no executions recorded yet. Use SuperShellWrite to send a command.",
