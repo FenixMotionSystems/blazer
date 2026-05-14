@@ -246,46 +246,46 @@ pub async fn supershell_write(shell_id: &str, text: &str) -> anyhow::Result<Stri
 
     let is_command = text.ends_with('\n');
     if is_command {
-        let command_text = text.trim_end_matches('\n').to_string();
+        let command_text = text.strip_suffix('\n').unwrap_or(text).to_string();
 
-        // Count current lines in log to record the exec start line
+        // Count current log lines for the exec start line (approximate — computed before lock)
         let current_lines = tokio::fs::read_to_string(&handle.log_path)
             .await
             .unwrap_or_default()
             .lines()
             .count();
 
+        // Hold lock for the entire exec_number-compute + marker-write + push sequence
         let exec_number = {
             let mut idx = handle.exec_index.lock().unwrap();
-            idx.len() + 1
-        };
+            let n = idx.len() + 1;
 
-        let marker = format!(
-            "\n[EXEC {} | {} | {}]\n",
-            exec_number,
-            chrono::Utc::now().to_rfc3339(),
-            command_text
-        );
+            let marker = format!(
+                "\n[EXEC {} | {} | {}]\n",
+                n,
+                chrono::Utc::now().to_rfc3339(),
+                command_text
+            );
 
-        // Append marker to log
-        {
-            use std::io::Write as IoWrite;
-            let mut f = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&handle.log_path)?;
-            write!(f, "{}", marker)?;
-        }
+            // Write marker to log (sync — safe to do while holding the Mutex)
+            {
+                use std::io::Write as IoWrite;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&handle.log_path)
+                {
+                    let _ = write!(f, "{}", marker);
+                }
+            }
 
-        // Record in exec_index
-        {
-            let mut idx = handle.exec_index.lock().unwrap();
             idx.push(ExecEntry {
-                number: exec_number,
-                line: current_lines + 1, // +1 for the blank line before the marker
-                command: command_text,
+                number: n,
+                line: current_lines + 1,
+                command: command_text.clone(),
                 timestamp: chrono::Utc::now(),
             });
-        }
+            n
+        }; // lock drops here
 
         // Write command to PTY stdin
         {
