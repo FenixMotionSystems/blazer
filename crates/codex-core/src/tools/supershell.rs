@@ -228,13 +228,110 @@ pub async fn spawn_supershell(
     Ok(handle)
 }
 
+const PROMPT_PATTERNS: &[&str] = &[
+    ": ",
+    "? ",
+    "> ",
+    "[y/n]",
+    "[y/n] ",
+    "[Y/n]",
+    "[Y/n] ",
+    "[n/Y]",
+    "[yes/no]",
+    "(y/n)",
+    "(Y/N)",
+];
+
+pub fn looks_like_prompt(line: &str) -> bool {
+    if line.trim().is_empty() {
+        return false;
+    }
+    let lower = line.to_lowercase();
+    if lower.contains("password") || lower.contains("passphrase") || lower.contains("pin:") {
+        return true;
+    }
+    PROMPT_PATTERNS
+        .iter()
+        .any(|p| lower.ends_with(p) || lower.trim_end().ends_with(p.trim()))
+}
+
 pub(crate) fn start_blocking_watcher(
-    _shell_id: String,
-    _log_path: PathBuf,
-    _waiting: Arc<AtomicBool>,
-    _injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    shell_id: String,
+    log_path: PathBuf,
+    waiting: Arc<AtomicBool>,
+    injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) {
-    // Implemented in Task 3
+    use std::sync::atomic::Ordering;
+    tokio::spawn(async move {
+        let mut last_size: u64 = 0;
+        let mut unchanged_ticks: u32 = 0;
+        // 3 ticks × 2s = 6s of no change before firing
+        let no_change_threshold = 3u32;
+
+        loop {
+            tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+
+            // If shell no longer in registry, stop watching
+            if global_shell_registry().get(&shell_id).is_none() {
+                break;
+            }
+
+            // Already waiting — don't re-fire until cleared by SuperShellWrite
+            if waiting.load(Ordering::Relaxed) {
+                unchanged_ticks = 0;
+                continue;
+            }
+
+            let current_size = tokio::fs::metadata(&log_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+
+            if current_size == last_size && current_size > 0 {
+                unchanged_ticks += 1;
+            } else {
+                unchanged_ticks = 0;
+                last_size = current_size;
+                continue;
+            }
+
+            if unchanged_ticks < no_change_threshold {
+                continue;
+            }
+
+            // Read last non-empty line
+            let content = tokio::fs::read_to_string(&log_path).await.unwrap_or_default();
+            let last_line = content
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .to_string();
+
+            if !looks_like_prompt(&last_line) {
+                continue;
+            }
+
+            // Fire blocking event
+            waiting.store(true, Ordering::Relaxed);
+            unchanged_ticks = 0;
+
+            let msg = format!(
+                "[SuperShell '{}' is waiting for input. Prompt: '{}'. Use SuperShellWrite to respond or ask the user.]",
+                shell_id,
+                last_line.trim()
+            );
+
+            global_shell_registry().broadcast(SuperShellEvent::StdinBlocking {
+                shell_id: shell_id.clone(),
+                prompt_hint: last_line.trim().to_string(),
+            });
+
+            if let Some(ref tx) = injection_tx {
+                let _ = tx.send(msg);
+            }
+        }
+    });
 }
 
 // Tests at bottom of file (added in Step 2)
@@ -284,5 +381,16 @@ mod tests {
         };
         let json = serde_json::to_string(&ev).unwrap();
         assert!(json.contains("stdin_blocking"), "json: {json}");
+    }
+
+    #[test]
+    fn prompt_pattern_detects_password_prompt() {
+        assert!(looks_like_prompt("[sudo] password for user: "));
+        assert!(looks_like_prompt("Continue? [Y/n] "));
+        assert!(looks_like_prompt("Enter passphrase: "));
+        assert!(looks_like_prompt("> "));
+        assert!(!looks_like_prompt("Building project..."));
+        assert!(!looks_like_prompt(""));
+        assert!(!looks_like_prompt("Done."));
     }
 }
