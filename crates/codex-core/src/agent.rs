@@ -1886,17 +1886,19 @@ impl Agent {
                 }
             };
             let _ = tokio::task::spawn(monitor);
-            // Start the subagent in spawn_blocking since Agent future isn't Send
+            // Agent is !Send so we run it on a blocking thread with block_on
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = child.run_autonomous_loop(user_message);
+                let _ = tokio::runtime::Handle::current()
+                    .block_on(child.run_autonomous_loop(user_message));
             });
             format!("{{\"session_id\": \"{}\"}}", session_id)
         } else {
-            // Blocking: run child synchronously via spawn_blocking
+            // Blocking: start child on blocking thread, collect messages concurrently
             let _ = inject_tx;
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = child.run_autonomous_loop(user_message);
-            }).await;
+            let runner = tokio::task::spawn_blocking(move || {
+                let _ = tokio::runtime::Handle::current()
+                    .block_on(child.run_autonomous_loop(user_message));
+            });
             let mut last_msg = String::from("(sub-agent completed with no output)");
             while let Some(msg) = child_rx.recv().await {
                 match msg {
@@ -1912,8 +1914,9 @@ impl Agent {
                     _ => {}
                 }
             }
+            let _ = runner.await;
             last_msg
-}
+        }
     }
 
     async fn handle_subagent_inject(&self, args: &serde_json::Value) -> String {
