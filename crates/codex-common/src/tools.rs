@@ -81,6 +81,8 @@ pub enum ToolType {
     /// Spawn a specialized sub-agent for complex tasks.
     /// Same model, volatile session, structured output (XML contract).
     SubAgent,
+    /// Send a message to a running async sub-agent session.
+    SubAgentInject,
 
     // --- Code Intelligence ---
     /// Query LSP for hover, definitions, references, diagnostics.
@@ -207,6 +209,7 @@ impl ToolType {
             Self::WebSearch => "web_search",
             Self::ImageAnalysis => "image_analysis",
             Self::SubAgent => "sub_agent",
+            Self::SubAgentInject => "sub_agent_inject",
             Self::Lsp => "lsp",
             Self::AskUser => "ask_user",
             Self::OracleCall => "oracle_call",
@@ -268,6 +271,7 @@ impl ToolType {
             "web_search" | "WebSearch" => Some(Self::WebSearch),
             "image_analysis" | "vision" | "ImageAnalysis" => Some(Self::ImageAnalysis),
             "sub_agent" | "SubAgent" | "agent" => Some(Self::SubAgent),
+            "sub_agent_inject" | "SubAgentInject" => Some(Self::SubAgentInject),
             "lsp" | "Lsp" => Some(Self::Lsp),
             "ask_user" | "AskUser" | "question" => Some(Self::AskUser),
             "oracle_call" | "OracleCall" | "oracle" | "consult_oracle" => Some(Self::OracleCall),
@@ -338,6 +342,7 @@ impl ToolType {
                 "Analyze an image using a vision model with a descriptive prompt"
             }
             Self::SubAgent => "Spawn a specialized sub-agent for a focused task",
+            Self::SubAgentInject => "Send a message to a running async sub-agent",
             Self::Lsp => "Query LSP for code intelligence (hover, definitions, references)",
             Self::Search => "Search file contents (legacy alias for grep)",
             Self::AskUser => "Ask the user a question and get their response",
@@ -399,6 +404,7 @@ impl ToolType {
             Self::WebSearch => "🔎",
             Self::ImageAnalysis => "👁",
             Self::SubAgent => "🤖",
+            Self::SubAgentInject => "📨",
             Self::Lsp => "💡",
             Self::AskUser => "💬",
             Self::OracleCall => "🔮",
@@ -479,6 +485,7 @@ impl ToolType {
                 | Self::WorkspaceExec
                 | Self::ArtifactPublish
                 | Self::SubAgent
+                | Self::SubAgentInject
                 | Self::McpCall // Depending on the MCP server, this might be destructive, err on side of caution
                 | Self::Screenshot   // leaks screen content
                 | Self::MouseMove    // moves physical mouse
@@ -498,7 +505,7 @@ impl ToolType {
 
     /// Tools that are internal (not directly callable by user, used by agent).
     pub fn is_internal(&self) -> bool {
-        matches!(self,      Self::SubAgent | Self::AskUser)
+       matches!(self, Self::SubAgent | Self::SubAgentInject | Self::AskUser)
     }
 
     /// Tools that are always executed server-side (even when client has `executes_tools = true`).
@@ -526,7 +533,8 @@ impl ToolType {
             Self::WebFetch,
             Self::WebSearch,
             Self::ImageAnalysis,
-            Self::SubAgent,
+           Self::SubAgent,
+            Self::SubAgentInject,
             Self::Lsp,
             Self::AskUser,
             Self::OracleCall,
@@ -858,36 +866,47 @@ impl ToolType {
             Self::SubAgent => serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "role": {
+                    "type": {
                         "type": "string",
-                        "description": "Specialist role (e.g., 'Rust Refactoring Agent', 'Test Writer', 'Build Verifier')"
+                        "enum": ["plan", "investigate", "execute"],
+                        "description": "'plan' studies the codebase and writes a detailed plan (read-only). 'investigate' searches and reports findings (read-only). 'execute' implements code changes (full access, no questions)."
                     },
                     "task": {
                         "type": "string",
-                        "description": "Specific task with clear success criteria"
+                        "description": "Self-contained task description. Include all context the sub-agent needs — it has no access to your conversation history."
                     },
-                    "context_files": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Files the sub-agent should read (minimal set for the task)"
+                    "mode": {
+                        "type": "string",
+                        "enum": ["blocking", "async"],
+                        "description": "blocking: wait for result (returned as tool output). async: returns session_id immediately; result injected when done."
                     },
-                    "interface_files": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Files to include as signatures/interfaces only (not full content)"
-                    },
-                    "constraints": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Rules the sub-agent MUST follow (e.g., 'Do not create new files')"
-                    },
-                    "max_iterations": {
-                        "type": "integer",
-                        "description": "Max internal iterations before returning (includes compile/verify loops)",
-                        "default": 5
+                    "context": {
+                        "type": "string",
+                        "description": "Optional additional context (code snippets, file paths, constraints) appended to the task."
                     }
                 },
-                "required": ["role", "task"]
+                "required": ["type", "task", "mode"]
+            }),
+
+            Self::SubAgentInject => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "The session_id returned by an async sub_agent call."
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "Message to deliver to the running sub-agent."
+                    },
+                    "method": {
+                        "type": "string",
+                        "enum": ["queue", "steer"],
+                        "description": "queue: deliver at next idle moment. steer: interrupt current generation (not yet implemented, falls back to queue).",
+                        "default": "queue"
+                    }
+                },
+                "required": ["session_id", "message"]
             }),
 
             Self::Lsp => serde_json::json!({
@@ -1638,7 +1657,8 @@ impl ToolType {
             Self::WebFetch => "url: str, format?: str, max_chars?: int",
             Self::WebSearch => "query: str, max_results?: int",
             Self::ImageAnalysis => "prompt: str, file_id?: str",
-            Self::SubAgent => "role: str, task: str",
+           Self::SubAgent => "type: str, task: str, mode: str, context?: str",
+            Self::SubAgentInject => "session_id: str, message: str, method?: str",
             Self::Lsp => "action: str, path: str, line?: int",
             Self::AskUser => "question: str, options?: [str] (use ['none'] for freeform-only)",
             Self::OracleCall => "stuck_on: str, question: str",
@@ -1696,7 +1716,8 @@ impl ToolType {
               Self::WebFetch => "url: str, max_chars?: int",
             Self::WebSearch => "query: str, max_results?: int",
             Self::ImageAnalysis => "prompt: str, file_id?: str, image_path?: str",
-            Self::SubAgent => "role: str, task: str, context_files?: [str], constraints?: [str]",
+          Self::SubAgent => "type: plan|investigate|execute, task: str, mode: blocking|async, context?: str",
+            Self::SubAgentInject => "session_id: str, message: str, method?: queue|steer",
             Self::Lsp => "action: str, path: str, line?: int, column?: int",
             Self::AskUser => "question: str, options?: [str], allow_freeform?: bool (typed input is always available; use ['none'] for freeform-only)",
             Self::OracleCall => {
@@ -1757,6 +1778,13 @@ mod tests {
         assert_eq!(t, ToolType::Screenshot);
         let t: ToolType = serde_json::from_str("\"type_text\"").unwrap();
         assert_eq!(t, ToolType::TypeText);
+    }
+
+    #[test]
+    fn subagent_inject_name_roundtrip() {
+        assert_eq!(ToolType::SubAgentInject.name(), "sub_agent_inject");
+        let t: ToolType = serde_json::from_str("\"sub_agent_inject\"").unwrap();
+        assert_eq!(t, ToolType::SubAgentInject);
     }
 }
 
@@ -2194,7 +2222,8 @@ impl AppToolConfig {
                 ToolType::WebSearch,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
-                ToolType::SubAgent,
+               ToolType::SubAgent,
+                ToolType::SubAgentInject,
                 ToolType::Lsp,
                 ToolType::OracleCall,
                 ToolType::TodoCreate,
@@ -2263,7 +2292,8 @@ impl AppToolConfig {
                 ToolType::WebSearch,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
-                ToolType::SubAgent,
+              ToolType::SubAgent,
+                ToolType::SubAgentInject,
                 ToolType::Lsp,
                 ToolType::OracleCall,
                 ToolType::TodoCreate,
