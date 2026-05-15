@@ -10,6 +10,7 @@ pub enum PermissionMode {
     AcceptEdits,
     BypassPermissions,
     Plan,
+    Swarm,
 }
 
 impl PermissionMode {
@@ -20,6 +21,7 @@ impl PermissionMode {
             Self::AcceptEdits => "accept_edits",
             Self::BypassPermissions => "bypass_permissions",
             Self::Plan => "plan",
+            Self::Swarm => "swarm",
         }
     }
 }

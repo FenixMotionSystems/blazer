@@ -779,6 +779,14 @@ impl ToolExecutor {
             ToolType::MouseClick => computer_use::mouse_click(args).await,
             ToolType::KeyPress => computer_use::key_press(args).await,
             ToolType::TypeText => computer_use::type_text(args).await,
+
+            // Swarm tools — handled by the Agent directly, not the tool executor.
+            ToolType::SwarmSpawn | ToolType::SwarmMessage | ToolType::SwitchMode => {
+                Err(anyhow::anyhow!(
+                    "{} is handled by the Agent; it should never reach the tool executor.",
+                    tool.name()
+                ))
+            }
         };
 
         let duration_ms = start.elapsed().as_millis() as u64;

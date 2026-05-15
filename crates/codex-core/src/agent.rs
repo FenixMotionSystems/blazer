@@ -251,6 +251,15 @@ impl Agent {
                 "Do NOT attempt write_file, edit_file, bash, git, workspace_exec, or any destructive tool — they will be blocked.\n",
                 "Your job is to inspect, analyze, and write a concrete plan using plan_write."
             ),
+            PermissionMode::Swarm => concat!(
+                "## Permission mode: swarm\n",
+                "You are in swarm coordination mode. You manage a team of sub-agents.\n",
+                "Use swarm_spawn to create new sub-agents for parallel task execution.\n",
+                "Use swarm_message for peer-to-peer communication between agents.\n",
+                "Use switch_mode to transition between modes when needed.\n",
+                "All tools execute automatically — you have full agent autonomy.\n",
+                "Work decisively and efficiently. Coordinate the swarm and synthesize results."
+            ),
         }
     }
 
@@ -312,6 +321,7 @@ impl Agent {
             PermissionMode::Default => {
                 self.config.auto_approve_read_only && is_read_only(tool_type)
             }
+            PermissionMode::Swarm => true,
         }
     }
 

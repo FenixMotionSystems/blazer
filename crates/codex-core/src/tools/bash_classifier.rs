@@ -129,6 +129,7 @@ pub fn is_auto_approvable(command: &str, mode: &PermissionMode) -> bool {
         PermissionMode::BypassPermissions => true,
         PermissionMode::AcceptEdits => level <= RiskLevel::Low,
         PermissionMode::Ask | PermissionMode::Default | PermissionMode::Plan => false,
+        PermissionMode::Swarm => true,
     }
 }
 

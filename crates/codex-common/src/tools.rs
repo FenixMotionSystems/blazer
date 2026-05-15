@@ -84,6 +84,17 @@ pub enum ToolType {
     /// Send a message to a running async sub-agent session.
     SubAgentInject,
 
+    // --- Swarm Mode ---
+    /// Coordinator proposes a new specialized sub-agent (requires user approval per spawn).
+    /// Available to coordinator only when swarm mode is active.
+    SwarmSpawn,
+    /// Peer-to-peer inter-agent message with coordinator notification.
+    /// Available to all agents in a swarm.
+    SwarmMessage,
+    /// Agent-initiated mode transition (swarm / plan / accept_edits).
+    /// Always requires user approval for swarm target.
+    SwitchMode,
+
     // --- Code Intelligence ---
     /// Query LSP for hover, definitions, references, diagnostics.
     /// Read-only.
@@ -210,6 +221,9 @@ impl ToolType {
             Self::ImageAnalysis => "image_analysis",
             Self::SubAgent => "sub_agent",
             Self::SubAgentInject => "sub_agent_inject",
+            Self::SwarmSpawn => "swarm_spawn",
+            Self::SwarmMessage => "swarm_message",
+            Self::SwitchMode => "switch_mode",
             Self::Lsp => "lsp",
             Self::AskUser => "ask_user",
             Self::OracleCall => "oracle_call",
@@ -272,6 +286,9 @@ impl ToolType {
             "image_analysis" | "vision" | "ImageAnalysis" => Some(Self::ImageAnalysis),
             "sub_agent" | "SubAgent" | "agent" => Some(Self::SubAgent),
             "sub_agent_inject" | "SubAgentInject" => Some(Self::SubAgentInject),
+            "swarm_spawn" | "SwarmSpawn" => Some(Self::SwarmSpawn),
+            "swarm_message" | "SwarmMessage" => Some(Self::SwarmMessage),
+            "switch_mode" | "SwitchMode" => Some(Self::SwitchMode),
             "lsp" | "Lsp" => Some(Self::Lsp),
             "ask_user" | "AskUser" | "question" => Some(Self::AskUser),
             "oracle_call" | "OracleCall" | "oracle" | "consult_oracle" => Some(Self::OracleCall),
@@ -343,6 +360,9 @@ impl ToolType {
             }
             Self::SubAgent => "Spawn a specialized sub-agent for a focused task",
             Self::SubAgentInject => "Send a message to a running async sub-agent",
+            Self::SwarmSpawn => "Propose a new specialized sub-agent to join the swarm (requires user approval)",
+            Self::SwarmMessage => "Send a peer-to-peer message to another swarm agent",
+            Self::SwitchMode => "Request a mode transition (swarm / plan / accept_edits)",
             Self::Lsp => "Query LSP for code intelligence (hover, definitions, references)",
             Self::Search => "Search file contents (legacy alias for grep)",
             Self::AskUser => "Ask the user a question and get their response",
@@ -405,6 +425,9 @@ impl ToolType {
             Self::ImageAnalysis => "👁",
             Self::SubAgent => "🤖",
             Self::SubAgentInject => "📨",
+            Self::SwarmSpawn => "🐝",
+            Self::SwarmMessage => "📡",
+            Self::SwitchMode => "⚙️",
             Self::Lsp => "💡",
             Self::AskUser => "💬",
             Self::OracleCall => "🔮",
@@ -484,8 +507,10 @@ impl ToolType {
                 | Self::Git
                 | Self::WorkspaceExec
                 | Self::ArtifactPublish
-                | Self::SubAgent
+                |                 Self::SubAgent
                 | Self::SubAgentInject
+                | Self::SwarmSpawn
+                | Self::SwarmMessage
                 | Self::McpCall // Depending on the MCP server, this might be destructive, err on side of caution
                 | Self::Screenshot   // leaks screen content
                 | Self::MouseMove    // moves physical mouse
@@ -505,7 +530,7 @@ impl ToolType {
 
     /// Tools that are internal (not directly callable by user, used by agent).
     pub fn is_internal(&self) -> bool {
-       matches!(self, Self::SubAgent | Self::SubAgentInject | Self::AskUser)
+        matches!(self, Self::SubAgent | Self::SubAgentInject | Self::AskUser | Self::SwarmSpawn | Self::SwarmMessage | Self::SwitchMode)
     }
 
     /// Tools that are always executed server-side (even when client has `executes_tools = true`).
@@ -535,6 +560,9 @@ impl ToolType {
             Self::ImageAnalysis,
            Self::SubAgent,
             Self::SubAgentInject,
+            Self::SwarmSpawn,
+            Self::SwarmMessage,
+            Self::SwitchMode,
             Self::Lsp,
             Self::AskUser,
             Self::OracleCall,
@@ -907,6 +935,65 @@ impl ToolType {
                     }
                 },
                 "required": ["session_id", "message"]
+            }),
+
+            Self::SwarmSpawn => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "objective": {
+                        "type": "string",
+                        "description": "Self-contained task for the sub-agent. Include all context it needs — no shared history."
+                    },
+                    "workspace": {
+                        "type": "string",
+                        "description": "Absolute path to the workspace this agent will work in."
+                    },
+                    "agent_type": {
+                        "type": "string",
+                        "enum": ["plan", "investigate", "execute", "build", "review", "explore"],
+                        "description": "Type of specialized agent to spawn."
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Human-readable explanation shown to the user in the approval dialog."
+                    }
+                },
+                "required": ["objective", "workspace", "agent_type", "description"]
+            }),
+
+            Self::SwarmMessage => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "target_session_id": {
+                        "type": "string",
+                        "description": "session_id of the recipient agent."
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "Message content to deliver to the target agent."
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Brief human-readable reason shown to the coordinator."
+                    }
+                },
+                "required": ["target_session_id", "message", "description"]
+            }),
+
+            Self::SwitchMode => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["plan", "swarm", "accept_edits"],
+                        "description": "Target mode. 'swarm' always requires user approval."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Shown to the user when approval is requested."
+                    }
+                },
+                "required": ["mode", "reason"]
             }),
 
             Self::Lsp => serde_json::json!({
@@ -1693,6 +1780,9 @@ impl ToolType {
             Self::MouseClick => "x: int, y: int, button?: str",
             Self::KeyPress => "key: str",
             Self::TypeText => "text: str",
+            Self::SwarmSpawn => "objective: str, workspace: str, agent_type: str, description: str",
+            Self::SwarmMessage => "target_session_id: str, message: str, description: str",
+            Self::SwitchMode => "mode: str, reason: str",
         }
     }
 
@@ -1754,6 +1844,9 @@ impl ToolType {
             Self::MouseClick => "x: int, y: int, button?: str",
             Self::KeyPress => "key: str",
             Self::TypeText => "text: str",
+            Self::SwarmSpawn => "objective: str, workspace: str, agent_type: plan|investigate|execute|build|review|explore, description: str",
+            Self::SwarmMessage => "target_session_id: str, message: str, description: str",
+            Self::SwitchMode => "mode: plan|swarm|accept_edits, reason: str",
         };
         format!("{}({}) — {}", self.name(), params, self.description())
     }
@@ -1785,6 +1878,20 @@ mod tests {
         assert_eq!(ToolType::SubAgentInject.name(), "sub_agent_inject");
         let t: ToolType = serde_json::from_str("\"sub_agent_inject\"").unwrap();
         assert_eq!(t, ToolType::SubAgentInject);
+    }
+
+    #[test]
+    fn swarm_tool_names_roundtrip() {
+        assert_eq!(ToolType::SwarmSpawn.name(), "swarm_spawn");
+        assert_eq!(ToolType::SwarmMessage.name(), "swarm_message");
+        assert_eq!(ToolType::SwitchMode.name(), "switch_mode");
+
+        let t = ToolType::from_name("swarm_spawn").unwrap();
+        assert_eq!(t, ToolType::SwarmSpawn);
+        let t = ToolType::from_name("swarm_message").unwrap();
+        assert_eq!(t, ToolType::SwarmMessage);
+        let t = ToolType::from_name("switch_mode").unwrap();
+        assert_eq!(t, ToolType::SwitchMode);
     }
 }
 
@@ -2224,6 +2331,9 @@ impl AppToolConfig {
                 ToolType::ToolSearch,
                ToolType::SubAgent,
                 ToolType::SubAgentInject,
+                ToolType::SwarmSpawn,
+                ToolType::SwarmMessage,
+                ToolType::SwitchMode,
                 ToolType::Lsp,
                 ToolType::OracleCall,
                 ToolType::TodoCreate,
@@ -2294,6 +2404,9 @@ impl AppToolConfig {
                 ToolType::ToolSearch,
               ToolType::SubAgent,
                 ToolType::SubAgentInject,
+                ToolType::SwarmSpawn,
+                ToolType::SwarmMessage,
+                ToolType::SwitchMode,
                 ToolType::Lsp,
                 ToolType::OracleCall,
                 ToolType::TodoCreate,
