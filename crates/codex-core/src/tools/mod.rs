@@ -574,6 +574,9 @@ impl ToolExecutor {
             ToolType::SubAgent => Err(anyhow::anyhow!(
                 "SubAgent must be handled by the agent orchestrator"
             )),
+            ToolType::SubAgentInject => Err(anyhow::anyhow!(
+                "SubAgentInject must be handled by the agent orchestrator"
+            )),
 
             // MCP — handled by agent orchestrator, not tool executor
             ToolType::McpCall => Err(anyhow::anyhow!(

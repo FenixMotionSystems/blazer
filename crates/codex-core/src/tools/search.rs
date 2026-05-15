@@ -265,9 +265,13 @@ const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
         tool: ToolType::ImageAnalysis,
         keywords: &["image", "vision", "screenshot", "analyze"],
     },
-    ToolSearchEntry {
+   ToolSearchEntry {
         tool: ToolType::SubAgent,
         keywords: &["agent", "delegate", "parallel", "worker"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::SubAgentInject,
+        keywords: &["agent", "inject", "message", "steer", "async"],
     },
     ToolSearchEntry {
         tool: ToolType::Lsp,
