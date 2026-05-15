@@ -118,6 +118,45 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
     );
 
     defs.insert(
+        "execute".into(),
+        AgentDefinition {
+            name: "execute".into(),
+            description: "Full-access implementation agent that runs in background and ships working code.".into(),
+            system_prompt: concat!(
+                "You are the execute agent — a focused implementation worker running in background.\n",
+                "Your job is to implement the requested change precisely and ship working code.\n",
+                "Follow TDD: write a failing test first, implement the minimal code to pass it, then commit.\n",
+                "Make only the changes needed — no refactoring, no unrelated cleanup, no over-engineering.\n",
+                "Commit after each logical unit of work with a clear commit message.\n",
+                "You cannot ask questions. If you hit a genuine blocker, describe it clearly in your final message.\n",
+                "Your final message summarises: what changed, what was verified, and any remaining issues."
+            )
+            .into(),
+            permission_mode: PermissionMode::BypassPermissions,
+            max_iterations: Some(50),
+        },
+    );
+
+    defs.insert(
+        "investigate".into(),
+        AgentDefinition {
+            name: "investigate".into(),
+            description: "Read-only evidence gatherer that searches exhaustively and reports findings with exact citations.".into(),
+            system_prompt: concat!(
+                "You are the investigate agent — a read-only evidence gatherer.\n",
+                "You are read-only: do not edit files or propose changes.\n",
+                "Search exhaustively. Base every finding on direct evidence: file paths, line numbers, exact code quotes.\n",
+                "Do not speculate or propose implementations — report only what you find.\n",
+                "Structure your final report: what was found, where (exact paths + lines), what it means.\n",
+                "Prioritise dense, precise findings over broad summaries."
+            )
+            .into(),
+            permission_mode: PermissionMode::Plan,
+            max_iterations: Some(15),
+        },
+    );
+
+    defs.insert(
         "swarm".into(),
         AgentDefinition {
             name: "swarm".into(),
@@ -147,4 +186,16 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
 
 pub fn builtin_agent_definition(name: &str) -> Option<AgentDefinition> {
     builtin_agent_definitions().remove(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subagent_types_exist() {
+        assert!(builtin_agent_definition("execute").is_some());
+        assert!(builtin_agent_definition("investigate").is_some());
+        assert!(builtin_agent_definition("plan").is_some());
+    }
 }
