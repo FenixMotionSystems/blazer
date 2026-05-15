@@ -2,11 +2,13 @@ pub mod chat;
 pub mod input;
 pub mod splash;
 pub mod utils;
+pub mod swarm;
 
 pub use self::chat::*;
 pub use self::input::*;
 pub use self::splash::*;
 pub use self::utils::*;
+pub use self::swarm::*;
 
 use crate::tui::chrome::{render_status_bar, render_top_bar};
 use crate::tui::messages::wrap_char_ranges;
@@ -70,6 +72,46 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     if tab_height > 0 {
         render_session_tabs(f, app, layout[1]);
     }
+
+    if app.swarm_mode {
+        render_swarm_view(f, layout[2], app, &theme);
+        render_input_area(f, layout[3], app, &theme);
+        render_status_bar(f, layout[4], app, &theme);
+
+        if app.modal.is_some() {
+            match app.modal.as_ref() {
+                Some(AppModal::Tool(tool_modal)) => {
+                    let tm = tool_modal.clone();
+                    render_tool_modal(f, app, &tm, &theme);
+                }
+                Some(AppModal::ModelPicker(_)) => {
+                    render_model_picker_modal(f, app, &theme);
+                }
+                Some(AppModal::ProviderPicker(_)) => {
+                    render_provider_picker_modal(f, app, &theme);
+                }
+                Some(AppModal::SessionPicker(_)) => {
+                    render_session_picker_modal(f, app, &theme);
+                }
+                Some(AppModal::McpActionPicker(_)) => {
+                    render_mcp_action_picker_modal(f, app, &theme);
+                }
+                Some(AppModal::McpRegistryPicker(_)) => {
+                    render_mcp_registry_picker_modal(f, app, &theme);
+                }
+                Some(AppModal::ImagePreview(path)) => {
+                    let path = path.clone();
+                    render_image_preview_modal(f, &path, &theme);
+                }
+                Some(AppModal::SwarmSpawnApproval(_)) => {
+                    render_swarm_spawn_approval_modal(f, app, &theme);
+                }
+                None => {}
+            }
+        }
+        return;
+    }
+
     render_chat_area(f, layout[2], app, &theme);
     render_input_area(f, layout[3], app, &theme);
     render_status_bar(f, layout[4], app, &theme);

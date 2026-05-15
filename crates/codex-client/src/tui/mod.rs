@@ -418,6 +418,45 @@ impl App {
 
 impl App {
     async fn handle_submit(&mut self) {
+        // In swarm mode, input to a sub-agent panel goes via sub_agent_inject on the coordinator.
+        if self.swarm_mode {
+            let active_id = match &self.active_session_id {
+                Some(id) => id.clone(),
+                None => return,
+            };
+            if let Some(ref coordinator_id) = self.swarm_coordinator_id.clone() {
+                if active_id != *coordinator_id {
+                    let input = self
+                        .active_session()
+                        .map(|s| s.input.trim().to_string())
+                        .unwrap_or_default();
+                    if !input.is_empty() {
+                        if let Some(s) = self.active_session_mut() {
+                            s.input_history.push(input.clone());
+                            s.input_history_index = None;
+                            s.input_draft.clear();
+                            s.input.clear();
+                            s.input_cursor = 0;
+                        }
+                        if let Some(coord_state) = self.sessions.get(coordinator_id) {
+                            if let Some(tx) = &coord_state.agent_host_tx {
+                                let inject_msg = format!(
+                                    "[User wrote directly to sub-agent {}]: {}",
+                                    &active_id[..active_id.len().min(8)],
+                                    input
+                                );
+                                let _ = tx.send(HostMessage::UserInput {
+                                    content: inject_msg,
+                                    context: vec![],
+                                });
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
         // Detect !reminder / !steer prefix and route accordingly
         let raw = self.active_session().map(|s| s.input.trim().to_string()).unwrap_or_default();
         if !raw.is_empty() {
@@ -3096,6 +3135,26 @@ pub async fn run_app<B: Backend>(
                                         s.input_cursor = s.input.len();
                                     }
                                     app.command_menu_selected = None;
+                                }
+                            }
+                            if app.swarm_mode {
+                                let all_ids: Vec<String> = {
+                                    let mut ids: Vec<String> = vec![];
+                                    if let Some(ref coord) = app.swarm_coordinator_id {
+                                        ids.push(coord.clone());
+                                    }
+                                    ids.extend(
+                                        app.sessions
+                                            .keys()
+                                            .filter(|id| Some(*id) != app.swarm_coordinator_id.as_ref())
+                                            .cloned(),
+                                    );
+                                    ids
+                                };
+                                if let Some(active) = &app.active_session_id.clone() {
+                                    let current_pos = all_ids.iter().position(|id| id == active).unwrap_or(0);
+                                    let next_pos = (current_pos + 1) % all_ids.len();
+                                    app.active_session_id = all_ids.get(next_pos).cloned();
                                 }
                             }
                         }
