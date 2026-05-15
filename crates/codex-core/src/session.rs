@@ -263,6 +263,10 @@ impl SessionStore {
         &self.path
     }
 
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
     pub fn append_metadata(
         &mut self,
         title: Option<&str>,

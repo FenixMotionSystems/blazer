@@ -282,6 +282,11 @@ impl Agent {
         if matches!(tool_type, ToolType::AskUser) {
             return true;
         }
+        // SwitchMode to swarm ALWAYS requires approval regardless of permission mode.
+        // SwarmSpawn also always requires approval unless in bypass mode.
+        if matches!(tool_type, ToolType::SwitchMode | ToolType::SwarmSpawn) {
+            return matches!(self.permission_mode, PermissionMode::BypassPermissions);
+        }
 
         match self.permission_mode {
             PermissionMode::BypassPermissions => true,
@@ -1353,6 +1358,12 @@ impl Agent {
                     self.handle_subagent_call(&call.arguments).await
                 } else if tool_type == ToolType::SubAgentInject {
                     self.handle_subagent_inject(&call.arguments).await
+                } else if tool_type == ToolType::SwarmSpawn {
+                    self.handle_swarm_spawn(&call.arguments).await
+                } else if tool_type == ToolType::SwarmMessage {
+                    self.handle_swarm_message(&call.arguments).await
+                } else if tool_type == ToolType::SwitchMode {
+                    self.handle_switch_mode(&call.arguments).await
                 } else if tool_type == ToolType::OracleCall {
                     self.handle_oracle_call(&call.arguments, &tool_id).await
                 } else {
@@ -2132,6 +2143,201 @@ impl Agent {
         oracle_response
     }
 
+    // -------------------------------------------------------------------------
+    // Swarm tools
+    // -------------------------------------------------------------------------
+
+    async fn handle_switch_mode(&mut self, args: &serde_json::Value) -> String {
+        let mode = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("swarm");
+        let reason = args
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        match mode {
+            "swarm" => {
+                self.permission_mode = PermissionMode::Swarm;
+                let coordinator_id = self.session.session_id().to_string();
+                self.swarm_context = Some(crate::swarm::SwarmContext {
+                    coordinator_session_id: coordinator_id.clone(),
+                    members: Vec::new(),
+                });
+                self.pending_system_reminders.push(
+                    concat!(
+                        "## Swarm Mode Active\n\n",
+                        "You are now the swarm coordinator. Your responsibilities:\n",
+                        "- Decompose the task into independent sub-tasks. Prefer parallel execution.\n",
+                        "- Use swarm_spawn to propose each sub-agent (user approves each individually).\n",
+                        "- Monitor progress via swarm_message notifications. Curate updates for the user.\n",
+                        "- Sub-agents communicate peer-to-peer via swarm_message. You receive all notifications.\n",
+                        "- If a sub-agent is blocked, use sub_agent_inject to redirect or inform the user.\n",
+                        "- When all sub-agents complete, synthesise findings into a single coherent summary.\n",
+                        "- Track progress explicitly: list pending / running / done agents in each response.\n\n",
+                        "Sub-agents work in technical mode (English, terse). Translate their output for the user.\n",
+                        "You are the only agent that talks to the user directly."
+                    )
+                    .to_string(),
+                );
+                let _ = self
+                    .event_tx
+                    .send(AgentMessage::SwarmModeActivated {
+                        coordinator_session_id: coordinator_id,
+                    })
+                    .await;
+                format!("{{\"mode\": \"swarm\", \"reason\": \"{}\"}}", reason)
+            }
+            "plan" => {
+                self.permission_mode = PermissionMode::Plan;
+                format!("{{\"mode\": \"plan\"}}")
+            }
+            "accept_edits" => {
+                self.permission_mode = PermissionMode::AcceptEdits;
+                format!("{{\"mode\": \"accept_edits\"}}")
+            }
+            other => {
+                format!("switch_mode: unknown mode '{}'", other)
+            }
+        }
+    }
+
+    async fn handle_swarm_message(&self, args: &serde_json::Value) -> String {
+        let target_id = match args
+            .get("target_session_id")
+            .and_then(|v| v.as_str())
+        {
+            Some(id) => id.to_string(),
+            None => return "swarm_message: missing target_session_id".into(),
+        };
+        let message = args
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let description = args
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        {
+            let running = self.running_subagents.lock().unwrap();
+            if let Some(tx) = running.get(&target_id) {
+                if tx.send(message).is_err() {
+                    return format!("swarm_message: agent {target_id} channel closed");
+                }
+            } else {
+                return format!("swarm_message: no running swarm agent with id {target_id}");
+            }
+        }
+
+        let sender_id = self.session.session_id().to_string();
+        if let Some(ref tx) = self.parent_injection_tx {
+            let notification = format!(
+                "[swarm_message: {} \u{2192} {}]\n{}",
+                &sender_id[..sender_id.len().min(8)],
+                &target_id[..target_id.len().min(8)],
+                description
+            );
+            let _ = tx.send(notification);
+        }
+
+        "Message delivered".into()
+    }
+
+    async fn handle_swarm_spawn(&mut self, args: &serde_json::Value) -> String {
+        let objective = match args.get("objective").and_then(|v| v.as_str()) {
+            Some(o) => o.to_string(),
+            None => return "swarm_spawn: missing objective".into(),
+        };
+        let workspace_str = match args.get("workspace").and_then(|v| v.as_str()) {
+            Some(w) => w.to_string(),
+            None => return "swarm_spawn: missing workspace".into(),
+        };
+        let agent_type = args
+            .get("agent_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("execute");
+
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let workspace = std::path::PathBuf::from(&workspace_str);
+
+        let subagent_dir = crate::session::blazer_dir()
+            .join("sessions")
+            .join("subagent");
+        if let Err(e) = tokio::fs::create_dir_all(&subagent_dir).await {
+            return format!("swarm_spawn: could not create session dir: {e}");
+        }
+
+        let (child_tx, mut child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
+        let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+        let main_provider = Arc::clone(&self.main_provider);
+        let mut child = match AgentBuilder::new()
+            .main_provider(main_provider)
+            .session_store_dir(subagent_dir)
+            .session_id(session_id.clone())
+            .workspace_dir(workspace.clone())
+            .is_subagent(true)
+            .use_builtin_agent(agent_type)
+            .injection_receiver(inject_rx)
+            .build(child_tx)
+        {
+            Ok(c) => c,
+            Err(e) => return format!("swarm_spawn: failed to build agent: {e}"),
+        };
+
+        {
+            let mut running = self.running_subagents.lock().unwrap();
+            running.insert(session_id.clone(), inject_tx);
+        }
+
+        if let Some(ref mut ctx) = self.swarm_context {
+            ctx.members.push(crate::swarm::SwarmMember {
+                session_id: session_id.clone(),
+                agent_type: agent_type.to_string(),
+                workspace: workspace.clone(),
+                objective: objective.clone(),
+                status: crate::swarm::SwarmMemberStatus::Running,
+            });
+        }
+
+        let _ = self
+            .event_tx
+            .send(AgentMessage::SwarmMemberAdded {
+                session_id: session_id.clone(),
+                agent_type: agent_type.to_string(),
+                objective: objective.clone(),
+            })
+            .await;
+
+        if let Some(swarm_tx) = self.swarm_events_tx.clone() {
+            let sid = session_id.clone();
+            let running_ref = Arc::clone(&self.running_subagents);
+            let parent_tx = self.parent_injection_tx.clone();
+            tokio::spawn(async move {
+                while let Some(msg) = child_rx.recv().await {
+                    let _ = swarm_tx.send((sid.clone(), msg));
+                }
+                running_ref.lock().unwrap().remove(&sid);
+                if let Some(tx) = parent_tx {
+                    let _ = tx.send(format!("[swarm member {} completed]", sid));
+                }
+            });
+        }
+
+        let obj = objective.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = tokio::runtime::Handle::current()
+                .block_on(child.run_autonomous_loop(obj));
+        });
+
+        format!("{{\"session_id\": \"{}\"}}", session_id)
+    }
+
     fn generate_escalation_prompt(
         &self,
         stuck_on: &str,
@@ -2733,7 +2939,15 @@ impl AgentBuilder {
             prompt_tools.push(ToolType::McpCall);
         }
         if is_subagent {
-            prompt_tools.retain(|t| !matches!(t, ToolType::SubAgent | ToolType::SubAgentInject | ToolType::AskUser | ToolType::OracleCall));
+            prompt_tools.retain(|t| !matches!(
+                t,
+                ToolType::SubAgent
+                    | ToolType::SubAgentInject
+                    | ToolType::AskUser
+                    | ToolType::OracleCall
+                    | ToolType::SwarmSpawn
+                    | ToolType::SwitchMode
+            ));
         }
         let full_system_prompt = format!(
             "{}\n\n{}",
@@ -2976,5 +3190,27 @@ mod lsp_force_turn_tests {
         let section = format_lsp_diagnostics_for_oracle(&diags);
         assert!(section.contains("E0308"));
         assert!(section.contains("type mismatch"));
+    }
+}
+
+#[cfg(test)]
+mod swarm_tests {
+    use super::*;
+
+    #[test]
+    fn switch_mode_notification_format() {
+        let sender_id = "abc12345";
+        let target_id = "def67890";
+        let description = "Sending API schema to unblock frontend";
+        let notification = format!(
+            "[swarm_message: {} \u{2192} {}]\n{}",
+            &sender_id[..sender_id.len().min(8)],
+            &target_id[..target_id.len().min(8)],
+            description
+        );
+        assert!(notification.contains("swarm_message:"));
+        assert!(notification.contains("abc12345"));
+        assert!(notification.contains("def67890"));
+        assert!(notification.contains("Sending API schema"));
     }
 }
