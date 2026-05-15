@@ -109,6 +109,13 @@ pub struct Agent {
     parent_injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     // Map of session_id -> injection sender for running async subagents
     running_subagents: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>>>,
+    // Bridge channel: child swarm agent events are forwarded here for TUI routing.
+    // Tagged as (child_session_id, AgentMessage) to match session_events_tx format.
+    swarm_events_tx: Option<tokio::sync::mpsc::UnboundedSender<(String, crate::protocol::AgentMessage)>>,
+
+    // Active swarm context (Some only when permission_mode == Swarm)
+    swarm_context: Option<crate::swarm::SwarmContext>,
+
     // Model/provider metadata for JSONL persistence
     model_name: Option<String>,
     provider_id: Option<String>,
@@ -2411,6 +2418,7 @@ pub struct AgentBuilder {
     provider_id: Option<String>,
     exa_api_key: Option<String>,
     server_tool_base_url: Option<String>,
+    swarm_events_tx: Option<tokio::sync::mpsc::UnboundedSender<(String, crate::protocol::AgentMessage)>>,
 }
 
 impl AgentBuilder {
@@ -2442,6 +2450,7 @@ impl AgentBuilder {
             provider_id: None,
             exa_api_key: None,
             server_tool_base_url: None,
+            swarm_events_tx: None,
         }
     }
 
@@ -2606,6 +2615,14 @@ impl AgentBuilder {
         self
     }
 
+    pub fn swarm_events_tx(
+        mut self,
+        tx: tokio::sync::mpsc::UnboundedSender<(String, crate::protocol::AgentMessage)>,
+    ) -> Self {
+        self.swarm_events_tx = Some(tx);
+        self
+    }
+
     pub fn build(self, event_tx: mpsc::Sender<AgentMessage>) -> anyhow::Result<Agent> {
         let AgentBuilder {
             config,
@@ -2634,6 +2651,7 @@ impl AgentBuilder {
             provider_id,
             exa_api_key,
             server_tool_base_url,
+            swarm_events_tx,
         } = self;
         let main_provider =
             main_provider.ok_or_else(|| anyhow::anyhow!("main_provider is required"))?;
@@ -2779,6 +2797,8 @@ impl AgentBuilder {
             rewind_store: crate::tools::rewind::RewindStore::new(),
             parent_injection_tx: Some(parent_injection_tx),
             running_subagents: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            swarm_events_tx,
+            swarm_context: None,
             model_name,
             provider_id,
             cached_context_token_estimate: current_tokens,

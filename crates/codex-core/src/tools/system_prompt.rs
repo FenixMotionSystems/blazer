@@ -65,6 +65,9 @@ fn should_expose_in_prompt(
             | ToolType::PlanWrite
             | ToolType::SubAgent
             | ToolType::SubAgentInject
+            | ToolType::SwarmSpawn
+            | ToolType::SwarmMessage
+            | ToolType::SwitchMode
     ) && workload != Some(PromptWorkload::Autonomous)
         && !(surface == Some("web")
             && matches!(
@@ -221,5 +224,12 @@ mod tests {
     fn autonomous_tools_exclude_ask_user() {
         let tools = default_prompt_tools(Some("tui"), Some(PromptWorkload::Autonomous));
         assert!(!tools.contains(&ToolType::AskUser));
+    }
+
+    #[test]
+    fn swarm_tools_exposed_in_prompt() {
+        assert!(should_expose_in_prompt(&ToolType::SwarmSpawn, None, None));
+        assert!(should_expose_in_prompt(&ToolType::SwarmMessage, None, None));
+        assert!(should_expose_in_prompt(&ToolType::SwitchMode, None, None));
     }
 }
