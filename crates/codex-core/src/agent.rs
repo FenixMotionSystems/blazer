@@ -105,6 +105,10 @@ pub struct Agent {
     // Rewind store for file snapshots
     rewind_store: crate::tools::rewind::RewindStore,
 
+  // For subagent async completion notifications
+    parent_injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    // Map of session_id -> injection sender for running async subagents
+    running_subagents: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>>>,
     // Model/provider metadata for JSONL persistence
     model_name: Option<String>,
     provider_id: Option<String>,
@@ -2255,6 +2259,7 @@ pub struct AgentBuilder {
     mcp_executor: Option<Arc<dyn McpToolExecutor>>,
     mcp_tools: Vec<McpToolEntry>,
     mcp_summary_hint: Option<String>,
+    is_subagent: bool,
     agent_definition: Option<AgentDefinition>,
     host_rx: Option<mpsc::UnboundedReceiver<HostMessage>>,
     injection_rx: Option<mpsc::UnboundedReceiver<String>>,
@@ -2281,10 +2286,11 @@ impl AgentBuilder {
             session_store_dir: None,
             workspace_root: None,
             compaction_config: CompactionConfig::default(),
-         hooks: Vec::new(),
+     hooks: Vec::new(),
             mcp_executor: None,
             mcp_tools: Vec::new(),
             mcp_summary_hint: None,
+            is_subagent: false,
             agent_definition: None,
             host_rx: None,
             injection_rx: None,
@@ -2448,8 +2454,13 @@ impl AgentBuilder {
         self
     }
 
-    pub fn mcp_summary_hint(mut self, hint: String) -> Self {
+  pub fn mcp_summary_hint(mut self, hint: String) -> Self {
         self.mcp_summary_hint = Some(hint);
+        self
+    }
+
+    pub fn is_subagent(mut self, val: bool) -> Self {
+        self.is_subagent = val;
         self
     }
 
@@ -2470,7 +2481,8 @@ impl AgentBuilder {
             hooks,
             mcp_executor,
             mcp_tools,
-            mcp_summary_hint,
+        mcp_summary_hint,
+            is_subagent,
             agent_definition,
             host_rx,
             injection_rx,
@@ -2556,9 +2568,12 @@ impl AgentBuilder {
             _ => format!("{}\n\n{}", mode_block, system_prompt),
         };
     let prompt_tools = prompt_tools_from_host_manifest(host_capabilities_manifest.as_deref());
-        let mut prompt_tools = prompt_tools;
+    let mut prompt_tools = prompt_tools;
         if mcp_summary_hint.is_some() && !prompt_tools.contains(&ToolType::McpCall) {
             prompt_tools.push(ToolType::McpCall);
+        }
+        if is_subagent {
+            prompt_tools.retain(|t| !matches!(t, ToolType::SubAgent | ToolType::SubAgentInject | ToolType::AskUser | ToolType::OracleCall));
         }
         let full_system_prompt = format!(
             "{}\n\n{}",
@@ -2571,11 +2586,12 @@ impl AgentBuilder {
             Some(full_system_prompt.as_str()),
         );
 
-        // Create internal channel for tool-generated notifications (background task completions).
+     // Create internal channel for tool-generated notifications (background task completions).
         // The builder's external injection_tx (if any) is kept separate for other use cases.
         let (tool_tx, tool_rx) = mpsc::unbounded_channel::<String>();
+        let parent_injection_tx = tool_tx.clone();
 
-     Ok(Agent {
+        Ok(Agent {
             config,
             state: AgentState::Idle,
             main_provider,
@@ -2616,9 +2632,11 @@ impl AgentBuilder {
             cancel: cancel_token.unwrap_or_else(CancellationToken::new),
             injection_rx,
             tool_injection_rx: Some(tool_rx),
-            files_read_this_session: std::collections::HashSet::new(),
+         files_read_this_session: std::collections::HashSet::new(),
             oracle_call_count: 0,
             rewind_store: crate::tools::rewind::RewindStore::new(),
+            parent_injection_tx: Some(parent_injection_tx),
+            running_subagents: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             model_name,
             provider_id,
             cached_context_token_estimate: current_tokens,
