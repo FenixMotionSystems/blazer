@@ -1332,8 +1332,10 @@ impl Agent {
                     } else {
                         "Error: MCP is not configured for this agent run.".to_string()
                     }
-               } else if tool_type == ToolType::SubAgent {
+             } else if tool_type == ToolType::SubAgent {
                     self.handle_subagent_call(&call.arguments).await
+                } else if tool_type == ToolType::SubAgentInject {
+                    self.handle_subagent_inject(&call.arguments).await
                 } else if tool_type == ToolType::OracleCall {
                     self.handle_oracle_call(&call.arguments, &tool_id).await
                 } else {
@@ -1911,8 +1913,36 @@ impl Agent {
                 }
             }
             last_msg
+}
+    }
+
+    async fn handle_subagent_inject(&self, args: &serde_json::Value) -> String {
+        let session_id = match args.get("session_id").and_then(|v| v.as_str()) {
+            Some(id) => id.to_string(),
+            None => return "sub_agent_inject: missing session_id".to_string(),
+        };
+        let message = match args.get("message").and_then(|v| v.as_str()) {
+            Some(m) => m.to_string(),
+            None => return "sub_agent_inject: missing message".to_string(),
+        };
+
+        let tx = {
+            let running = self.running_subagents.lock().unwrap();
+            running.get(&session_id).cloned()
+        };
+
+        match tx {
+            Some(tx) => match tx.send(message) {
+                Ok(_) => format!("Message queued for subagent {session_id}"),
+                Err(_) => format!(
+                    "sub_agent_inject: subagent {session_id} is no longer running"
+                ),
+            },
+            None => format!(
+                "sub_agent_inject: no running async subagent with id {session_id}"
+            ),
         }
- }
+    }
 
     // -------------------------------------------------------------------------
     // OracleCall — local model consults a cloud oracle when stuck

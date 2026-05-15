@@ -25,7 +25,7 @@ fn should_expose_in_prompt(
         );
     }
 
-    matches!(
+ matches!(
         tool,
         ToolType::ReadFile
             | ToolType::WriteFile
@@ -63,6 +63,8 @@ fn should_expose_in_prompt(
             | ToolType::PlanList
             | ToolType::PlanRead
             | ToolType::PlanWrite
+            | ToolType::SubAgent
+            | ToolType::SubAgentInject
     ) && workload != Some(PromptWorkload::Autonomous)
         && !(surface == Some("web")
             && matches!(
