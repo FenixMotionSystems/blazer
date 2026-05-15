@@ -105,7 +105,7 @@ pub struct Agent {
     // Rewind store for file snapshots
     rewind_store: crate::tools::rewind::RewindStore,
 
-  // For subagent async completion notifications
+ // For subagent async completion notifications
     parent_injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     // Map of session_id -> injection sender for running async subagents
     running_subagents: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>>>,
@@ -1332,44 +1332,8 @@ impl Agent {
                     } else {
                         "Error: MCP is not configured for this agent run.".to_string()
                     }
-                } else if tool_type == ToolType::SubAgent {
-                    let role = call
-                        .arguments
-                        .get("role")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("build");
-                    let task = call
-                        .arguments
-                        .get("task")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("");
-                    let builtin = builtin_agent_definition(role);
-                    let persisted = self.persist_plan_markdown(
-                        &format!("subagent-{}", role),
-                        task,
-                        &match builtin {
-                            Some(definition) => format!(
-                                "Resolved built-in agent definition '{}'.\n\nDescription: {}\nPermission mode: {}\n\nSystem prompt:\n{}",
-                                definition.name,
-                                definition.description,
-                                definition.permission_mode.as_str(),
-                                definition.system_prompt
-                            ),
-                            None => format!(
-                                "Requested ad-hoc sub-agent role '{}'.\nTask: {}\n\nNested execution is not wired yet in codex-core, but the task spec was captured for follow-up.",
-                                role,
-                                task
-                            ),
-                        },
-                    );
-                    match persisted {
-                        Ok(path) => format!(
-                            "Sub-agent task captured for '{}'. Saved draft to {}.\nNested execution will be the next core slice.",
-                            role,
-                            path.display()
-                        ),
-                        Err(error) => format!("Error: {}", error),
-                    }
+               } else if tool_type == ToolType::SubAgent {
+                    self.handle_subagent_call(&call.arguments).await
                 } else if tool_type == ToolType::OracleCall {
                     self.handle_oracle_call(&call.arguments, &tool_id).await
                 } else {
@@ -1814,6 +1778,141 @@ impl Agent {
         }
         Ok(())
     }
+
+// SubAgent — spawn a focused child agent session
+    // -------------------------------------------------------------------------
+
+    async fn handle_subagent_call(&self, args: &serde_json::Value) -> String {
+        let agent_type = args
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("execute");
+        let task = args
+            .get("task")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mode = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("blocking");
+        let context = args
+            .get("context")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let user_message = if context.is_empty() {
+            task.clone()
+        } else {
+            format!("{}\n\n## Additional context\n{}", task, context)
+        };
+
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let subagent_dir = crate::session::blazer_dir()
+            .join("sessions")
+            .join("subagent");
+        if let Err(e) = tokio::fs::create_dir_all(&subagent_dir).await {
+            return format!("sub_agent: could not create session dir: {e}");
+        }
+
+        let (child_tx, mut child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
+        let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+        // Extract data before async to avoid holding &mut borrow across await
+        let workspace = self
+            .workspace_dir
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let main_provider = Arc::clone(&self.main_provider);
+        let running_ref = Arc::clone(&self.running_subagents);
+        let parent_tx = self.parent_injection_tx.clone();
+
+        let child = AgentBuilder::new()
+            .main_provider(main_provider)
+            .session_store_dir(subagent_dir)
+            .session_id(session_id.clone())
+            .workspace_dir(workspace)
+            .is_subagent(true)
+            .use_builtin_agent(agent_type)
+            .injection_receiver(inject_rx)
+            .build(child_tx);
+
+        let mut child = match child {
+            Ok(c) => c,
+            Err(e) => return format!("sub_agent: failed to build agent: {e}"),
+        };
+
+ if mode == "async" {
+            {
+                let mut running = self.running_subagents.lock().unwrap();
+                running.insert(session_id.clone(), inject_tx);
+            }
+            let sid = session_id.clone();
+            let monitor = async move {
+                let mut last_msg = String::new();
+                while let Some(msg) = child_rx.recv().await {
+                    match msg {
+                        AgentMessage::ResponseChunk(text) => {
+                            if !text.is_empty() {
+                                last_msg = text;
+                            }
+                        }
+                        AgentMessage::ThinkingChunk(text) => {
+                            if !text.is_empty() {
+                                last_msg = text;
+                            }
+                        }
+                        AgentMessage::Error { message } => {
+                            last_msg = format!("sub_agent error: {message}");
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                {
+                    let mut running = running_ref.lock().unwrap();
+                    running.remove(&sid);
+                }
+                if let Some(tx) = parent_tx {
+                    let notification = format!(
+                        "[subagent {} completed]\n{}",
+                        sid,
+                        if last_msg.is_empty() { "(no output)" } else { &last_msg }
+                    );
+                    let _ = tx.send(notification);
+                }
+            };
+            let _ = tokio::task::spawn(monitor);
+            // Start the subagent in spawn_blocking since Agent future isn't Send
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = child.run_autonomous_loop(user_message);
+            });
+            format!("{{\"session_id\": \"{}\"}}", session_id)
+        } else {
+            // Blocking: run child synchronously via spawn_blocking
+            let _ = inject_tx;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = child.run_autonomous_loop(user_message);
+            }).await;
+            let mut last_msg = String::from("(sub-agent completed with no output)");
+            while let Some(msg) = child_rx.recv().await {
+                match msg {
+                    AgentMessage::ResponseChunk(text) => {
+                        if !text.is_empty() {
+                            last_msg = text;
+                        }
+                    }
+                    AgentMessage::Error { message } => {
+                        last_msg = format!("sub_agent error: {message}");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            last_msg
+        }
+ }
 
     // -------------------------------------------------------------------------
     // OracleCall — local model consults a cloud oracle when stuck
