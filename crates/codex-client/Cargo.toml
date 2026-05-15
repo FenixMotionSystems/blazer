@@ -16,6 +16,7 @@ demo = []
 [dependencies]
 codex-common = { path = "../codex-common" }
 codex-core = { path = "../codex-core" }
+codex-mcp = { path = "../codex-mcp" }
 
 # Async runtime
 tokio.workspace = true

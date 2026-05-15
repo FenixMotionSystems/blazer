@@ -73,9 +73,9 @@ use codex_core::{
     latest_assistant_token_usage, load_entries_from_path,
     load_protocol_session as load_local_protocol_session, now_ts, parse_compaction_output,
     prompt_tools_from_host_manifest, session_file_path, Agent, AgentBuilder, AgentMessage,
-    CommandPriority, CommandQueue, HostMessage, PermissionMode, QueuedCommand, SessionEntry,
-    SessionIndexEntry, SessionStore, ToolResult as CoreToolResult, WorkspaceChangeHook,
-    AWAY_SUMMARY_PREFIX, COMPACTION_PROMPT, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+    CommandPriority, CommandQueue, HostMessage, McpToolEntry, PermissionMode, QueuedCommand,
+    SessionEntry, SessionIndexEntry, SessionStore, ToolResult as CoreToolResult,
+    WorkspaceChangeHook, AWAY_SUMMARY_PREFIX, COMPACTION_PROMPT, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
 };
 use config_paths::{find_client_config_path, find_server_config_path};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
@@ -94,6 +94,62 @@ use text_utils::{
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 use tokio_util::sync::CancellationToken;
+
+/// Load ~/.blazer/mcp.json, connect all servers, return (manager, tool entries, summary text).
+/// Returns None if no config found or all servers fail to connect.
+async fn init_mcp() -> Option<(
+    Arc<codex_mcp::McpConnectionManager>,
+    Vec<McpToolEntry>,
+    String,
+)> {
+    let config = match codex_mcp::McpConfig::load_default() {
+        Ok(c) => c,
+        Err(_) => return None,
+    };
+    if config.mcp_servers.is_empty() {
+        return None;
+    }
+    let manager = Arc::new(codex_mcp::McpConnectionManager::new(config.mcp_servers));
+    // Non-fatal — partial success is fine
+    let _ = manager.connect_all().await;
+
+    // Collect tool entries from all connected clients
+    let mut entries: Vec<McpToolEntry> = Vec::new();
+    for server_name in manager.server_names() {
+        if let Some(client) = manager.client(&server_name) {
+            for tool in &client.tools {
+                entries.push(McpToolEntry {
+                    server_name: server_name.clone(),
+                    tool_name: tool.name.clone(),
+                    description: tool
+                        .description
+                        .clone()
+                        .unwrap_or_else(|| tool.name.clone()),
+                });
+            }
+        }
+    }
+
+    if entries.is_empty() {
+        return None;
+    }
+
+    // Build compact summary block for system prompt
+    let mut summary = "## MCP Servers\n".to_string();
+    let mut by_server: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for e in &entries {
+        by_server
+            .entry(&e.server_name)
+            .or_default()
+            .push(&e.tool_name);
+    }
+    for (server, tools) in &by_server {
+        summary.push_str(&format!("- {}: {}\n", server, tools.join(", ")));
+    }
+    summary.push_str("Use mcp_call(server_name, tool_name, arguments?) to invoke these tools.");
+
+    Some((manager, entries, summary))
+}
 
 // =============================================================================
 // Session metadata — stored in ~/.config/codex/codex/sessions/{uuid}.json
@@ -599,7 +655,9 @@ impl App {
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| session_store_dir.clone());
-        let (host_tx, host_rx) = tokio::sync::mpsc::unbounded_channel::<HostMessage>();
+ let (host_tx, host_rx) = tokio::sync::mpsc::unbounded_channel::<HostMessage>();
+        // Initialize MCP (non-blocking failures are ignored)
+        let mcp_init = init_mcp().await;
         let user_hooks =
             codex_core::UserConfigurableHook::new(session_id.clone(), Some(workspace_dir.clone()));
         let lsp_hook_dir = workspace_dir.clone();
@@ -636,8 +694,14 @@ impl App {
             "edit" => builder.permission_mode(PermissionMode::AcceptEdits),
             "ask" => builder.permission_mode(PermissionMode::Ask),
             "chat" | "question" => builder.permission_mode(PermissionMode::Default),
-            _ => builder,
+          _ => builder,
         };
+        if let Some((mcp_manager, mcp_entries, mcp_summary)) = mcp_init {
+            builder = builder
+                .mcp_executor(mcp_manager)
+                .mcp_tools(mcp_entries)
+                .mcp_summary_hint(mcp_summary);
+        }
         match builder.build(tx) {
             Ok(mut agent) => {
                 // Store host_tx in the session state
