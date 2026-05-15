@@ -111,6 +111,14 @@ pub enum ToolType {
     /// Read the current todo list state (read-only).
     TodoRead,
 
+    // --- Plans — workspace plan .md files ---
+    /// List all plan files in the workspace plans directory.
+    PlanList,
+    /// Read the full content of a specific plan file by filename.
+    PlanRead,
+    /// Create or overwrite a plan file (upsert by title slug).
+   PlanWrite,
+
     // --- Memory ---
     /// Build a JSON index of memory files (headers + line ranges) for a given scope.
     MemoryIndex,
@@ -208,6 +216,9 @@ impl ToolType {
             Self::TodoComplete => "todo_complete",
             Self::TodoReorder => "todo_reorder",
             Self::TodoRead => "todo_read",
+            Self::PlanList => "plan_list",
+            Self::PlanRead => "plan_read",
+            Self::PlanWrite => "plan_write",
             Self::MemoryIndex => "memory_index",
             Self::MemoryRead => "memory_read",
             Self::MemorySave => "memory_save",
@@ -266,6 +277,9 @@ impl ToolType {
             "todo_complete" | "TodoComplete" => Some(Self::TodoComplete),
             "todo_reorder" | "TodoReorder" => Some(Self::TodoReorder),
             "todo_read" | "TodoRead" | "todo" | "Todo" => Some(Self::TodoRead),
+            "plan_list" | "PlanList" => Some(Self::PlanList),
+            "plan_read" | "PlanRead" => Some(Self::PlanRead),
+            "plan_write" | "PlanWrite" => Some(Self::PlanWrite),
             "memory_index" | "MemoryIndex" => Some(Self::MemoryIndex),
             "memory_read" | "MemoryRead" => Some(Self::MemoryRead),
             "memory_save" | "MemorySave" => Some(Self::MemorySave),
@@ -334,6 +348,9 @@ impl ToolType {
             Self::TodoComplete => "Mark specific items as completed",
             Self::TodoReorder => "Reorganize todo items by providing a new ordering of IDs",
             Self::TodoRead => "Read the current todo list state",
+            Self::PlanList => "List all plan files in the workspace plans directory",
+            Self::PlanRead => "Read the full content of a specific plan file by filename",
+            Self::PlanWrite => "Create or overwrite a plan file (upsert by title slug). Only available in plan mode.",
             Self::MemoryIndex => "Build a JSON index of memory files with section headers and line ranges for a scope",
             Self::MemoryRead => "Read a memory file, optionally scoped to a specific section by header text",
             Self::MemorySave => "Write or update a markdown file in a memory scope (workspace / platform / global)",
@@ -391,6 +408,9 @@ impl ToolType {
             Self::TodoComplete => "✅",
             Self::TodoReorder => "✅",
             Self::TodoRead => "✅",
+            Self::PlanList => "📋",
+            Self::PlanRead => "📄",
+            Self::PlanWrite => "📝",
             Self::MemoryIndex => "🗃",
             Self::MemoryRead => "🧠",
             Self::MemorySave => "💾",
@@ -433,6 +453,8 @@ impl ToolType {
                 | Self::ImageAnalysis
                 | Self::AskUser
                 | Self::TodoRead
+                | Self::PlanList
+                | Self::PlanRead
                 | Self::HostCapabilities
                 | Self::ToolSearch
                 | Self::ArtifactList
@@ -514,6 +536,9 @@ impl ToolType {
             Self::TodoComplete,
             Self::TodoReorder,
             Self::TodoRead,
+            Self::PlanList,
+            Self::PlanRead,
+            Self::PlanWrite,
             Self::HostCapabilities,
             Self::ToolSearch,
             Self::MemoryIndex,
@@ -998,6 +1023,38 @@ impl ToolType {
                 "type": "object",
                 "properties": {},
                 "required": []
+            }),
+
+            Self::PlanList => serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+
+            Self::PlanRead => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "filename": {
+                        "type": "string",
+                        "description": "Filename of the plan to read (with or without .md extension)"
+                    }
+                },
+                "required": ["filename"]
+            }),
+
+            Self::PlanWrite => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Title of the plan (used to derive the filename slug)"
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Full markdown content of the plan"
+                    }
+                },
+                "required": ["title", "content"]
             }),
 
             Self::McpCall => serde_json::json!({
@@ -1591,6 +1648,9 @@ impl ToolType {
             Self::TodoComplete => "item_ids: [int]",
             Self::TodoReorder => "order: [int]",
             Self::TodoRead => "",
+            Self::PlanList => "",
+            Self::PlanRead => "filename: str",
+            Self::PlanWrite => "title: str, content: str",
             Self::McpCall => "server_name: str, tool_name: str, arguments?: object",
             Self::HostCapabilities => "topic?: str",
             Self::ToolSearch => "query?: str, include_schema?: bool",
@@ -1648,6 +1708,9 @@ impl ToolType {
             Self::TodoComplete => "item_ids: [int]",
             Self::TodoReorder => "order: [int]",
             Self::TodoRead => "(no params)",
+            Self::PlanList => "(no params)",
+            Self::PlanRead => "filename: str",
+            Self::PlanWrite => "title: str, content: str",
             Self::McpCall => "server_name: str, tool_name: str, arguments?: object",
             Self::HostCapabilities => "topic?: str",
             Self::ToolSearch => "query?: str, max_results?: int, include_schema?: bool",
@@ -2140,6 +2203,9 @@ impl AppToolConfig {
                 ToolType::TodoComplete,
                 ToolType::TodoReorder,
                 ToolType::TodoRead,
+                ToolType::PlanList,
+                ToolType::PlanRead,
+                ToolType::PlanWrite,
                 ToolType::MemoryIndex,
                 ToolType::MemoryRead,
                 ToolType::MemorySave,
@@ -2154,6 +2220,8 @@ impl AppToolConfig {
                 ToolType::Glob,
                 ToolType::Lsp,
                 ToolType::TodoRead,
+                ToolType::PlanList,
+                ToolType::PlanRead,
                 ToolType::ArtifactList,
                 ToolType::ArtifactRead,
                 ToolType::HostCapabilities,
@@ -2204,6 +2272,9 @@ impl AppToolConfig {
                 ToolType::TodoComplete,
                 ToolType::TodoReorder,
                 ToolType::TodoRead,
+                ToolType::PlanList,
+                ToolType::PlanRead,
+                ToolType::PlanWrite,
                 // Editor-specific tools would go here (EditorControl, etc.)
             ],
             auto_approve: vec![
@@ -2253,6 +2324,9 @@ impl AppToolConfig {
                 ToolType::TodoComplete,
                 ToolType::TodoReorder,
                 ToolType::TodoRead,
+                ToolType::PlanList,
+                ToolType::PlanRead,
+                ToolType::PlanWrite,
                 ToolType::MemoryIndex,
                 ToolType::MemoryRead,
                 ToolType::MemorySave,
@@ -2264,6 +2338,8 @@ impl AppToolConfig {
                 ToolType::Glob,
                 ToolType::Lsp,
                 ToolType::TodoRead,
+                ToolType::PlanList,
+                ToolType::PlanRead,
                 ToolType::ArtifactList,
                 ToolType::ArtifactRead,
                 ToolType::HostCapabilities,
@@ -2315,6 +2391,9 @@ impl AppToolConfig {
                 ToolType::TodoComplete,
                 ToolType::TodoReorder,
                 ToolType::TodoRead,
+                ToolType::PlanList,
+                ToolType::PlanRead,
+                ToolType::PlanWrite,
                 ToolType::MemoryIndex,
                 ToolType::MemoryRead,
                 ToolType::MemorySave,
@@ -2326,6 +2405,8 @@ impl AppToolConfig {
                 ToolType::Glob,
                 ToolType::Lsp,
                 ToolType::TodoRead,
+                ToolType::PlanList,
+                ToolType::PlanRead,
                 ToolType::ArtifactList,
                 ToolType::ArtifactRead,
                 ToolType::HostCapabilities,

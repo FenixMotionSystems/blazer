@@ -608,7 +608,8 @@ pub fn session_has_generated_meta(base_dir: &Path, session_id: &str) -> bool {
         entries.iter().any(|entry| {
             matches!(
                 entry,
-                SessionEntry::SessionMeta { title: Some(t), .. } if !t.trim().is_empty()
+                SessionEntry::SessionMeta { title: Some(t), .. }
+                    if sanitize_session_title(t).is_some()
             )
         })
     })
@@ -1009,17 +1010,17 @@ fn protocol_session_from_entries(
                 mode: meta_mode,
                 ts,
             } => {
-                if meta_title
+                if let Some(clean_title) = meta_title
                     .as_deref()
-                    .is_some_and(|value| !value.trim().is_empty())
+                    .and_then(sanitize_session_title)
                 {
-                    title = meta_title;
+                    title = Some(clean_title);
                 }
-                if meta_preview
+                if let Some(clean_preview) = meta_preview
                     .as_deref()
-                    .is_some_and(|value| !value.trim().is_empty())
+                    .and_then(sanitize_session_preview)
                 {
-                    preview = meta_preview;
+                    preview = Some(clean_preview);
                 }
                 if meta_mode
                     .as_deref()
@@ -1031,10 +1032,11 @@ fn protocol_session_from_entries(
             }
             SessionEntry::User { content, ts } => {
                 updated_at = parse_rfc3339_ts(&ts);
+                let sanitized_content = sanitize_user_content(&content);
                 messages.push(ProtocolChatMessage {
                     id: uuid::Uuid::new_v4().to_string(),
                     role: MessageRole::User,
-                    content,
+                    content: sanitized_content,
                     thinking: None,
                     tools: Vec::new(),
                     attachments: std::mem::take(&mut pending_attachments),
@@ -1196,6 +1198,85 @@ fn sanitize_assistant_content(content: &str) -> String {
     let without_think = strip_tag_blocks(content, "think");
     let without_tools = strip_tag_blocks(&without_think, "tool_call");
     without_tools.trim().to_string()
+}
+
+pub fn sanitize_user_content(content: &str) -> String {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let marker = "\n\nAttached files are available inside the current session workspace.";
+    let mut visible = if let Some(idx) = content.find(marker) {
+        content[..idx].trim().to_string()
+    } else if trimmed.starts_with("Please inspect the uploaded attachment(s) for this turn.")
+        && trimmed.contains("Attached files are available inside the current session workspace.")
+    {
+        String::new()
+    } else {
+        trimmed.to_string()
+    };
+
+    if visible == "Please inspect the uploaded attachment(s) for this turn." {
+        visible.clear();
+    }
+
+    visible
+}
+
+pub fn sanitize_session_title(value: &str) -> Option<String> {
+    let trimmed = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let lowercase = trimmed.to_lowercase();
+    let looks_like_placeholder = lowercase == "..."
+        || lowercase == "…"
+        || lowercase.contains("2-6 word")
+        || lowercase.contains("2 to 6 word")
+        || lowercase.contains("2-6 palabra")
+        || lowercase.contains("2 a 6 palabra")
+        || lowercase.contains("title goes here")
+        || lowercase.contains("summary goes here")
+        || lowercase.contains("one-line summary")
+        || lowercase.contains("replace the placeholders")
+        || lowercase.contains("<meta>")
+        || lowercase.contains("<title>")
+        || lowercase.contains("{{")
+        || lowercase.contains("analyze the content")
+        || trimmed.len() > 90;
+
+    if looks_like_placeholder {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+pub fn sanitize_session_preview(value: &str) -> Option<String> {
+    let trimmed = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let lowercase = trimmed.to_lowercase();
+    let looks_like_placeholder = lowercase.contains("one-line summary")
+        || lowercase.contains("summary goes here")
+        || lowercase.contains("assistant replied")
+        || lowercase.contains("assistant respondió")
+        || lowercase.contains("analyze the content")
+        || lowercase.contains("output only this xml")
+        || lowercase.contains("<meta>")
+        || lowercase.contains("<summary>")
+        || lowercase.contains("{{")
+        || trimmed.len() > 180;
+
+    if looks_like_placeholder {
+        None
+    } else {
+        Some(trimmed)
+    }
 }
 
 fn strip_tag_blocks(content: &str, tag: &str) -> String {

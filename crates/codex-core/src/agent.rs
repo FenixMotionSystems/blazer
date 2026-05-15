@@ -240,10 +240,11 @@ impl Agent {
                 "Still respect security rules (blocked paths, forbidden commands). Always verify before publishing."
             ),
             PermissionMode::Plan => concat!(
-                "## Permission mode: plan (read-only)\n",
-                "ONLY read-only inspection tools are available: read_file, list_dir, grep, glob, tool_search, host_capabilities, artifact_list, artifact_read, memory_index, memory_read, ask_user.\n",
+                "## Permission mode: plan\n",
+                "Read-only inspection tools are available: read_file, list_dir, grep, glob, tool_search, host_capabilities, memory_index, memory_read, ask_user.\n",
+                "Plan tools are available: plan_list, plan_read, plan_write. Use plan_write to record your plan.\n",
                 "Do NOT attempt write_file, edit_file, bash, git, workspace_exec, or any destructive tool — they will be blocked.\n",
-                "Your job is to inspect, analyze, and produce a concrete plan or report. No direct file changes."
+                "Your job is to inspect, analyze, and write a concrete plan using plan_write."
             ),
         }
     }
@@ -296,7 +297,12 @@ impl Agent {
                     | ToolType::TodoRead
                     | ToolType::HostCapabilities
                     | ToolType::ToolSearch
+                    | ToolType::MemoryIndex
+                    | ToolType::MemoryRead
                     | ToolType::AskUser
+                    | ToolType::PlanList
+                    | ToolType::PlanRead
+                    | ToolType::PlanWrite
             ),
             PermissionMode::Default => {
                 self.config.auto_approve_read_only && is_read_only(tool_type)
@@ -661,6 +667,101 @@ impl Agent {
         };
 
         Ok(output)
+    }
+
+    fn execute_plan_tool(
+        &self,
+        tool_type: ToolType,
+        args: &serde_json::Value,
+    ) -> anyhow::Result<String> {
+        std::fs::create_dir_all(&self.plans_dir)?;
+        match tool_type {
+            ToolType::PlanList => {
+                let mut entries: Vec<String> = std::fs::read_dir(&self.plans_dir)?
+                    .filter_map(|e| e.ok())
+                    .filter(|e| {
+                        e.path()
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            == Some("md")
+                    })
+                    .filter_map(|e| {
+                        let path = e.path();
+                        let filename = path.file_name()?.to_str()?.to_string();
+                        let title = std::fs::read_to_string(&path)
+                            .ok()
+                            .and_then(|content| {
+                                content
+                                    .lines()
+                                    .find(|line| line.starts_with("# "))
+                                    .map(|line| line[2..].trim().to_string())
+                            })
+                            .unwrap_or_else(|| filename.clone());
+                        Some(format!("{} — {}", filename, title))
+                    })
+                    .collect();
+                if entries.is_empty() {
+                    return Ok("No plans found.".to_string());
+                }
+                entries.sort();
+                Ok(format!("# Plans\n\n{}", entries.join("\n")))
+            }
+            ToolType::PlanRead => {
+                let raw = args
+                    .get("filename")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("plan_read requires 'filename'"))?;
+                let filename = if raw.ends_with(".md") {
+                    raw.to_string()
+                } else {
+                    format!("{}.md", raw)
+                };
+                let path = self.plans_dir.join(&filename);
+                if !path.exists() {
+                    return Err(anyhow::anyhow!("Plan '{}' not found", filename));
+                }
+                Ok(std::fs::read_to_string(&path)?)
+            }
+            ToolType::PlanWrite => {
+                let title = args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("plan_write requires 'title'"))?;
+                let content = args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("plan_write requires 'content'"))?;
+                let slug = title
+                    .chars()
+                    .map(|ch| {
+                        if ch.is_ascii_alphanumeric() {
+                            ch.to_ascii_lowercase()
+                        } else {
+                            '-'
+                        }
+                    })
+                    .collect::<String>();
+                let slug = slug
+                    .split('-')
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("-");
+                let slug = if slug.is_empty() { "plan".to_string() } else { slug };
+                let slug = if slug.len() > 80 { slug[..80].to_string() } else { slug };
+                let filename = format!("{}.md", slug);
+                let path = self.plans_dir.join(&filename);
+                std::fs::write(&path, content)?;
+                Ok(format!("Plan written to {}", filename))
+            }
+            _ => Err(anyhow::anyhow!(
+                "Unsupported plan tool {}",
+                tool_type.name()
+            )),
+        }
     }
 
     async fn set_state(&mut self, new_state: AgentState) -> anyhow::Result<()> {
@@ -1142,6 +1243,14 @@ impl Agent {
                         | ToolType::TodoRead
                 ) {
                     match self.execute_todo_tool(tool_type.clone(), &call.arguments) {
+                        Ok(res) => res,
+                        Err(error) => format!("Error: {}", error),
+                    }
+                } else if matches!(
+                    tool_type,
+                    ToolType::PlanList | ToolType::PlanRead | ToolType::PlanWrite
+                ) {
+                    match self.execute_plan_tool(tool_type.clone(), &call.arguments) {
                         Ok(res) => res,
                         Err(error) => format!("Error: {}", error),
                     }
@@ -2381,7 +2490,10 @@ impl AgentBuilder {
         for entry in entries {
             match entry {
                 SessionEntry::User { content, .. } => {
-                    history.push(ChatMessage::text("user", content));
+                    history.push(ChatMessage::text(
+                        "user",
+                        crate::session::sanitize_user_content(&content),
+                    ));
                 }
                 SessionEntry::Assistant { content, .. } => {
                     history.push(ChatMessage::text("assistant", content));

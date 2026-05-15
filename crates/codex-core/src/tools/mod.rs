@@ -619,6 +619,13 @@ impl ToolExecutor {
                 "Todo tools must be handled by the agent orchestrator"
             )),
 
+            // Plan tools — handled by agent orchestrator (workspace .md files)
+            ToolType::PlanList
+            | ToolType::PlanRead
+            | ToolType::PlanWrite => Err(anyhow::anyhow!(
+                "Plan tools must be handled by the agent orchestrator"
+            )),
+
             // Memory tools
             ToolType::MemoryIndex => {
                 memory::memory_index(&args, self.host_capabilities_manifest.as_deref()).await

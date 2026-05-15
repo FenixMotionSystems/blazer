@@ -46,7 +46,34 @@ fn should_expose_in_prompt(
             | ToolType::AskUser
             | ToolType::HostCapabilities
             | ToolType::ToolSearch
+            | ToolType::SuperShellSpawn
+            | ToolType::SuperShellWrite
+            | ToolType::SuperShellRead
+            | ToolType::SuperShellListExecutions
+            | ToolType::SuperShellKill
+            | ToolType::MemoryIndex
+            | ToolType::MemoryRead
+            | ToolType::MemorySave
+            | ToolType::TodoCreate
+            | ToolType::TodoEdit
+            | ToolType::TodoDelete
+            | ToolType::TodoComplete
+            | ToolType::TodoReorder
+            | ToolType::TodoRead
+            | ToolType::PlanList
+            | ToolType::PlanRead
+            | ToolType::PlanWrite
     ) && workload != Some(PromptWorkload::Autonomous)
+        && !(surface == Some("web")
+            && matches!(
+                tool,
+                ToolType::SuperShellSpawn
+                    | ToolType::SuperShellWrite
+                    | ToolType::SuperShellRead
+                    | ToolType::SuperShellListExecutions
+                    | ToolType::SuperShellKill
+                    | ToolType::PlanWrite
+            ))
 }
 
 fn surface_from_host_manifest(manifest: &str) -> Option<String> {
