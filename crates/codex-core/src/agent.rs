@@ -35,7 +35,7 @@ use crate::session::{
 use crate::todo::{TodoItem, TodoList, TodoPriority, TodoStatus};
 use crate::tools::{
     build_tool_definitions, is_read_only, parse_tool_calls, prompt_tools_from_host_manifest,
-    tool_type_from_name, ToolExecution, ToolExecutor, ToolType,
+    tool_type_from_name, McpToolEntry, ToolExecution, ToolExecutor, ToolType,
 };
 use crate::{builtin_agent_definition, AgentDefinition, PermissionMode};
 use async_trait::async_trait;
@@ -56,6 +56,7 @@ pub struct Agent {
     // Tool execution
     tool_executor: ToolExecutor,
     mcp_executor: Option<Arc<dyn McpToolExecutor>>,
+    mcp_summary_hint: Option<String>,
 
     // Communication with host (TUI / server WS handler)
     event_tx: mpsc::Sender<AgentMessage>,
@@ -327,11 +328,14 @@ impl Agent {
     }
 
     fn combined_system_prompt(&self) -> String {
-        format!(
-            "{}\n\n{}",
-            build_tool_definitions(self.tool_runtime_hint.as_deref(), &self.prompt_tools),
-            self.system_prompt
-        )
+        let tool_block =
+            build_tool_definitions(self.tool_runtime_hint.as_deref(), &self.prompt_tools);
+        let mcp_block = self
+            .mcp_summary_hint
+            .as_deref()
+            .map(|hint| format!("\n\n{}", hint))
+            .unwrap_or_default();
+        format!("{}{}\n\n{}", tool_block, mcp_block, self.system_prompt)
     }
 
     fn estimated_context_tokens_now(&self, next_user_input: Option<&str>) -> usize {
@@ -2247,8 +2251,10 @@ pub struct AgentBuilder {
     session_store_dir: Option<PathBuf>,
     workspace_root: Option<PathBuf>,
     compaction_config: CompactionConfig,
-    hooks: Vec<Arc<dyn AgentHook>>,
+   hooks: Vec<Arc<dyn AgentHook>>,
     mcp_executor: Option<Arc<dyn McpToolExecutor>>,
+    mcp_tools: Vec<McpToolEntry>,
+    mcp_summary_hint: Option<String>,
     agent_definition: Option<AgentDefinition>,
     host_rx: Option<mpsc::UnboundedReceiver<HostMessage>>,
     injection_rx: Option<mpsc::UnboundedReceiver<String>>,
@@ -2275,8 +2281,10 @@ impl AgentBuilder {
             session_store_dir: None,
             workspace_root: None,
             compaction_config: CompactionConfig::default(),
-            hooks: Vec::new(),
+         hooks: Vec::new(),
             mcp_executor: None,
+            mcp_tools: Vec::new(),
+            mcp_summary_hint: None,
             agent_definition: None,
             host_rx: None,
             injection_rx: None,
@@ -2435,6 +2443,16 @@ impl AgentBuilder {
         self
     }
 
+    pub fn mcp_tools(mut self, tools: Vec<McpToolEntry>) -> Self {
+        self.mcp_tools = tools;
+        self
+    }
+
+    pub fn mcp_summary_hint(mut self, hint: String) -> Self {
+        self.mcp_summary_hint = Some(hint);
+        self
+    }
+
     pub fn build(self, event_tx: mpsc::Sender<AgentMessage>) -> anyhow::Result<Agent> {
         let AgentBuilder {
             config,
@@ -2451,6 +2469,8 @@ impl AgentBuilder {
             compaction_config,
             hooks,
             mcp_executor,
+            mcp_tools,
+            mcp_summary_hint,
             agent_definition,
             host_rx,
             injection_rx,
@@ -2535,7 +2555,11 @@ impl AgentBuilder {
             }
             _ => format!("{}\n\n{}", mode_block, system_prompt),
         };
-        let prompt_tools = prompt_tools_from_host_manifest(host_capabilities_manifest.as_deref());
+    let prompt_tools = prompt_tools_from_host_manifest(host_capabilities_manifest.as_deref());
+        let mut prompt_tools = prompt_tools;
+        if mcp_summary_hint.is_some() && !prompt_tools.contains(&ToolType::McpCall) {
+            prompt_tools.push(ToolType::McpCall);
+        }
         let full_system_prompt = format!(
             "{}\n\n{}",
             build_tool_definitions(tool_runtime_hint.as_deref(), &prompt_tools),
@@ -2551,11 +2575,12 @@ impl AgentBuilder {
         // The builder's external injection_tx (if any) is kept separate for other use cases.
         let (tool_tx, tool_rx) = mpsc::unbounded_channel::<String>();
 
-        Ok(Agent {
+     Ok(Agent {
             config,
             state: AgentState::Idle,
             main_provider,
             oracle_provider,
+            mcp_summary_hint,
             tool_executor: {
                 let mut te = ToolExecutor::new_with_host_capabilities(
                     tool_timeout,
@@ -2563,8 +2588,9 @@ impl AgentBuilder {
                     image_analysis_runtime,
                 );
                 te.injection_tx = Some(tool_tx);
-                te.set_exa_api_key(exa_api_key);
+             te.set_exa_api_key(exa_api_key);
                 te.set_server_tool_base_url(server_tool_base_url);
+                te.set_mcp_tools(mcp_tools);
                 te
             },
             mcp_executor,
