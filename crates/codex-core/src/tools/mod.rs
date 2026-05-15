@@ -13,6 +13,8 @@ pub use codex_common::tools::{
 // Re-export execution types from codex-common protocol (also single source)
 pub use codex_common::protocol::{ToolExecution, ToolExecutionResult, ToolMetadata, ToolStatus};
 
+pub use search::McpToolEntry;
+
 pub mod artifact;
 pub mod ask_user;
 /// Tool implementations
@@ -58,6 +60,7 @@ pub use web::*;
     persistent_shell: Mutex<Option<PersistentShell>>,
     exa_api_key: std::sync::Mutex<Option<String>>,
     server_tool_base_url: std::sync::Mutex<Option<String>>,
+    mcp_tools: Vec<McpToolEntry>,
 }
 
 #[derive(Clone, Debug)]
@@ -309,15 +312,16 @@ fn available_tool_names_from_manifest(manifest: Option<&str>) -> Option<HashSet<
 }
 
 impl ToolExecutor {
-    pub fn new(timeout_seconds: u64) -> Self {
+   pub fn new(timeout_seconds: u64) -> Self {
         Self {
-           timeout_seconds,
+            timeout_seconds,
             host_capabilities_manifest: None,
             image_analysis_runtime: None,
             injection_tx: None,
             persistent_shell: Mutex::new(None),
             exa_api_key: std::sync::Mutex::new(None),
             server_tool_base_url: std::sync::Mutex::new(None),
+            mcp_tools: Vec::new(),
         }
     }
 
@@ -334,6 +338,7 @@ impl ToolExecutor {
             persistent_shell: Mutex::new(None),
             exa_api_key: std::sync::Mutex::new(None),
             server_tool_base_url: std::sync::Mutex::new(None),
+            mcp_tools: Vec::new(),
         }
     }
 
@@ -361,6 +366,10 @@ impl ToolExecutor {
         *self.server_tool_base_url.lock().unwrap() = base_url
             .map(|value| value.trim().trim_end_matches('/').to_string())
             .filter(|value| !value.is_empty());
+    }
+
+    pub fn set_mcp_tools(&mut self, tools: Vec<McpToolEntry>) {
+        self.mcp_tools = tools;
     }
 
     async fn execute_server_side_via_remote(
@@ -456,8 +465,12 @@ impl ToolExecutor {
             // Glob: find files by pattern
             ToolType::Glob => search::glob_files(&args).await,
             ToolType::ToolSearch => {
-                search::tool_search_filtered(&args, self.host_capabilities_manifest.as_deref())
-                    .await
+                search::tool_search_filtered(
+                    &args,
+                    self.host_capabilities_manifest.as_deref(),
+                    &self.mcp_tools,
+                )
+                .await
             }
 
             // Terminal

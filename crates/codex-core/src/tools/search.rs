@@ -6,6 +6,14 @@ use walkdir::WalkDir;
 
 use super::bash::truncate_if_long;
 
+/// A tool discovered from a connected MCP server. Plain strings — no codex-mcp types.
+#[derive(Debug, Clone)]
+pub struct McpToolEntry {
+    pub server_name: String,
+    pub tool_name: String,
+    pub description: String,
+}
+
 /// Search for text in files using ripgrep.
 ///
 /// Arguments:
@@ -331,6 +339,13 @@ const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
     },
 ];
 
+fn render_mcp_tool_line(entry: &McpToolEntry) -> String {
+    format!(
+        "mcp_call · {}/{} — {}",
+        entry.server_name, entry.tool_name, entry.description
+    )
+}
+
 fn render_tool_line(tool: ToolType) -> String {
     let args = tool.args_hint();
     let mut flags = String::new();
@@ -362,7 +377,7 @@ fn render_tool_summary_json(tool: ToolType) -> Value {
 }
 
 pub async fn tool_search(args: &Value) -> anyhow::Result<String> {
-    tool_search_filtered(args, None).await
+    tool_search_filtered(args, None, &[]).await
 }
 
 fn allowed_tool_names_from_manifest(manifest: Option<&str>) -> Option<HashSet<String>> {
@@ -381,7 +396,11 @@ fn allowed_tool_names_from_manifest(manifest: Option<&str>) -> Option<HashSet<St
     Some(names)
 }
 
-pub async fn tool_search_filtered(args: &Value, manifest: Option<&str>) -> anyhow::Result<String> {
+pub async fn tool_search_filtered(
+    args: &Value,
+    manifest: Option<&str>,
+    mcp_tools: &[McpToolEntry],
+) -> anyhow::Result<String> {
     let query = args
         .get("query")
         .and_then(|v| v.as_str())
@@ -410,6 +429,12 @@ pub async fn tool_search_filtered(args: &Value, manifest: Option<&str>) -> anyho
                 .unwrap_or(true)
             {
                 lines.push(render_tool_line(entry.tool.clone()));
+            }
+        }
+        if !mcp_tools.is_empty() {
+            lines.push("\n## MCP tools".to_string());
+            for entry in mcp_tools {
+                lines.push(render_mcp_tool_line(entry));
             }
         }
         return Ok(lines.join("\n"));
@@ -451,6 +476,34 @@ pub async fn tool_search_filtered(args: &Value, manifest: Option<&str>) -> anyho
         .map(str::to_string)
         .collect::<Vec<_>>();
 
+    // Score MCP tools against the same query terms
+    let mut mcp_scored: Vec<(usize, &McpToolEntry)> = mcp_tools
+        .iter()
+        .filter_map(|entry| {
+            let mut score = 0usize;
+            let name = entry.tool_name.to_lowercase();
+            let server = entry.server_name.to_lowercase();
+            let desc = entry.description.to_lowercase();
+            for term in &terms {
+                if name == *term {
+                    score += 30;
+                } else if name.contains(term.as_str()) {
+                    score += 12;
+                }
+                if server == *term {
+                    score += 15;
+                } else if server.contains(term.as_str()) {
+                    score += 8;
+                }
+                if desc.contains(term.as_str()) {
+                    score += 5;
+                }
+            }
+            (score > 0).then_some((score, entry))
+        })
+        .collect();
+    mcp_scored.sort_by(|a, b| b.0.cmp(&a.0));
+
     let mut scored = TOOL_SEARCH_CATALOG
         .iter()
         .filter(|entry| {
@@ -491,16 +544,21 @@ pub async fn tool_search_filtered(args: &Value, manifest: Option<&str>) -> anyho
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name().cmp(b.1.name())));
     scored.truncate(explicit_max.unwrap_or(5).clamp(1, 20));
 
-    if scored.is_empty() {
+    let mut all_results: Vec<(usize, String)> = scored
+        .into_iter()
+        .map(|(score, tool)| (score, render_tool_line(tool)))
+        .collect();
+    for (score, entry) in mcp_scored {
+        all_results.push((score, render_mcp_tool_line(entry)));
+    }
+    all_results.sort_by(|a, b| b.0.cmp(&a.0));
+    let max_results = explicit_max.unwrap_or(5).clamp(1, 20);
+    all_results.truncate(max_results);
+
+    if all_results.is_empty() {
         return Ok(format!(
             "No tools matched '{query}'. Try broader keywords or call tool_search() with no args."
         ));
     }
-
-    let lines: Vec<String> = scored
-        .into_iter()
-        .map(|(_, tool)| render_tool_line(tool))
-        .collect();
-
-    Ok(lines.join("\n"))
+    Ok(all_results.into_iter().map(|(_, line)| line).collect::<Vec<_>>().join("\n"))
 }
