@@ -108,8 +108,72 @@ pub fn ui(f: &mut Frame, app: &mut App) {
             let path = path.clone();
             render_image_preview_modal(f, &path, &theme);
         }
+        Some(AppModal::SwarmSpawnApproval(_)) => {
+            render_swarm_spawn_approval_modal(f, app, &theme);
+        }
         None => {}
     }
+}
+
+fn render_swarm_spawn_approval_modal(f: &mut Frame, app: &App, theme: &crate::tui::theme::Theme) {
+    use ratatui::{
+        layout::{Alignment, Constraint, Direction, Layout},
+        style::Modifier,
+        text::{Line, Span},
+        widgets::{Block, Borders, Clear, Paragraph, Wrap},
+    };
+
+    let m = match &app.modal {
+        Some(AppModal::SwarmSpawnApproval(m)) => m,
+        _ => return,
+    };
+
+    let area = centered_rect(60, 60, f.size());
+
+    let block = Block::default()
+        .title(" Swarm Spawn Approval ")
+        .borders(Borders::ALL)
+        .border_style(ratatui::style::Style::default().fg(theme.accent));
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+
+    let inner = Block::default()
+        .borders(Borders::NONE)
+        .inner(area);
+
+    let lines = vec![
+        Line::from(Span::styled(
+            format!(" Agent: {}", m.agent_type),
+            ratatui::style::Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::raw(format!(" Workspace: {}", m.workspace))),
+        Line::from(Span::raw("")),
+        Line::from(Span::raw(" Objective:")),
+        Line::from(Span::raw(format!("  {}", m.objective))),
+        Line::from(Span::raw("")),
+        Line::from(Span::raw(format!(" {}", m.description))),
+        Line::from(Span::raw("")),
+        Line::from(Span::styled(
+            " [Enter] Approve    [Esc] Reject",
+            ratatui::style::Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::DIM),
+        )),
+    ];
+
+    let text = ratatui::text::Text::from(lines);
+    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: ratatui::layout::Rect) -> ratatui::layout::Rect {
+    let popup_layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+// Removed from this history: it came from another project and was rewritten later.
 }
 
 fn render_session_tabs(f: &mut Frame, app: &App, area: ratatui::layout::Rect) {

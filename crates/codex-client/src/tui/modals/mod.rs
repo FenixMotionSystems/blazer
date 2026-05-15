@@ -23,6 +23,7 @@ pub enum AppModal {
     McpActionPicker(McpActionPickerModal),
     McpRegistryPicker(McpRegistryPickerModal),
     ImagePreview(String),
+    SwarmSpawnApproval(SwarmSpawnApprovalModal),
 }
 
 #[derive(Clone)]
@@ -133,6 +134,16 @@ impl ProviderPickerEntry {
             .map(str::trim)
             .is_some_and(|value| !value.is_empty())
     }
+}
+
+#[derive(Clone)]
+pub struct SwarmSpawnApprovalModal {
+    pub tool_id: String,
+    pub agent_type: String,
+    pub objective: String,
+    pub workspace: String,
+    pub description: String,
+    pub session_id: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

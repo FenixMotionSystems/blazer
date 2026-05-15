@@ -279,6 +279,12 @@ pub struct App {
 
     /// Receives SuperShell lifecycle events for auto-wakeup (blocking detector, exit)
     supershell_event_rx: tokio::sync::broadcast::Receiver<codex_core::tools::SuperShellEvent>,
+
+    // --- Swarm mode ---
+    /// true when the active session's coordinator is in swarm mode.
+    pub(crate) swarm_mode: bool,
+    /// session_id of the swarm coordinator (the agent whose permission_mode == Swarm).
+    pub(crate) swarm_coordinator_id: Option<String>,
 }
 
 impl Default for App {
@@ -336,6 +342,8 @@ impl Default for App {
             session_events_tx,
             session_events_rx,
             supershell_event_rx: codex_core::tools::global_shell_registry().subscribe(),
+            swarm_mode: false,
+            swarm_coordinator_id: None,
         }
     }
 }
@@ -702,6 +710,7 @@ impl App {
                 .mcp_tools(mcp_entries)
                 .mcp_summary_hint(mcp_summary);
         }
+        builder = builder.swarm_events_tx(self.session_events_tx.clone());
         match builder.build(tx) {
             Ok(mut agent) => {
                 // Store host_tx in the session state
@@ -1040,6 +1049,37 @@ impl App {
                         if is_active {
                             s.scroll_offset = usize::MAX;
                         }
+                        if tool_name == "swarm_spawn" {
+                            let agent_type = args
+                                .get("agent_type")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("execute")
+                                .to_string();
+                            let objective = args
+                                .get("objective")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let workspace = args
+                                .get("workspace")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let description = args
+                                .get("description")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            self.modal = Some(AppModal::SwarmSpawnApproval(SwarmSpawnApprovalModal {
+                                tool_id: tool_id.clone(),
+                                agent_type,
+                                objective,
+                                workspace,
+                                description,
+                                session_id: session_id.to_string(),
+                            }));
+                            return;
+                        }
                         s.pending_approvals.push(PendingApproval {
                             id: tool_id,
                             tool_name,
@@ -1243,6 +1283,30 @@ impl App {
                     self.apply_local_session_metadata(Some(name), preview);
                     self.save_history();
                 }
+            }
+            AgentMessage::SwarmModeActivated { coordinator_session_id } => {
+                self.swarm_mode = true;
+                self.swarm_coordinator_id = Some(coordinator_session_id);
+            }
+            AgentMessage::SwarmMemberAdded { session_id, agent_type, objective } => {
+                if !self.sessions.contains_key(&session_id) {
+                    let mut child_state = session_state::TuiSessionState::new(session_id.clone());
+                    child_state.mode = agent_type.clone();
+                    let now = chrono::Utc::now().to_rfc3339();
+                    child_state.session = Some(SessionIndexEntry {
+                        id: session_id.clone(),
+                        title: Some(format!("[{}] {}", agent_type, &objective[..objective.len().min(40)])),
+                        preview: None,
+                        project_dir: None,
+                        created_at: now.clone(),
+                        last_updated: now,
+                    });
+                    self.sessions.insert(session_id.clone(), child_state);
+                }
+            }
+            AgentMessage::SwarmModeDeactivated => {
+                self.swarm_mode = false;
+                self.swarm_coordinator_id = None;
             }
             _ => {}
         }
@@ -2450,6 +2514,15 @@ pub async fn run_app<B: Backend>(
                                     };
                                 if was_api_step {
                                     // Step closed, modal stays open
+                                } else if let Some(AppModal::SwarmSpawnApproval(m)) = app.modal.clone() {
+                                    let tool_id = m.tool_id.clone();
+                                    let session_id = m.session_id.clone();
+                                    app.modal = None;
+                                    if let Some(s) = app.sessions.get(&session_id) {
+                                        if let Some(tx) = &s.agent_host_tx {
+                                            let _ = tx.send(HostMessage::RejectTool { tool_id });
+                                        }
+                                    }
                                 } else if app.modal.is_some() {
                                     app.close_modal();
                                 } else if app.mention_popup_selected.is_some() {
@@ -2581,6 +2654,17 @@ pub async fn run_app<B: Backend>(
                                     continue;
                                 }
                                 if app.confirm_mcp_registry_picker().await {
+                                    continue;
+                                }
+                                if let Some(AppModal::SwarmSpawnApproval(m)) = app.modal.clone() {
+                                    let tool_id = m.tool_id.clone();
+                                    let session_id = m.session_id.clone();
+                                    app.modal = None;
+                                    if let Some(s) = app.sessions.get(&session_id) {
+                                        if let Some(tx) = &s.agent_host_tx {
+                                            let _ = tx.send(HostMessage::ApproveTool { tool_id });
+                                        }
+                                    }
                                     continue;
                                 }
                             } else if app.startup_complete {
