@@ -105,6 +105,21 @@ pub enum AgentMessage {
         name: String,
         preview: Option<String>,
     },
+
+    /// Swarm mode activated on this session (coordinator role).
+    SwarmModeActivated {
+        coordinator_session_id: String,
+    },
+
+    /// A new swarm sub-agent has been spawned and its events will arrive on this channel.
+    SwarmMemberAdded {
+        session_id: String,
+        agent_type: String,
+        objective: String,
+    },
+
+    /// Swarm mode has ended; TUI should return to normal view.
+    SwarmModeDeactivated,
 }
 
 /// Result of a tool execution

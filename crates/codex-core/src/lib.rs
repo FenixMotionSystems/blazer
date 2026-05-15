@@ -16,6 +16,8 @@ pub mod protocol;
 pub mod session;
 pub mod snapshot;
 pub mod subagent;
+pub mod swarm;
+pub use swarm::*;
 pub mod todo;
 pub mod tools;
 pub mod workspace_change_hook;
