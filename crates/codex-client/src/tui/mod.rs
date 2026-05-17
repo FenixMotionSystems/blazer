@@ -9,6 +9,8 @@ pub use self::modals::*;
 
 pub mod session_state;
 
+pub mod subagent_names;
+
 pub mod render;
 
 mod app_click;
@@ -95,6 +97,20 @@ use text_utils::{
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 use tokio_util::sync::CancellationToken;
 
+fn tool_verb(tool_name: &str) -> &'static str {
+    match tool_name {
+        "edit_file" | "write_file" => "editing",
+        "read_file" => "reading",
+        "bash" => "running",
+        "grep" | "glob" | "list_dir" => "searching",
+        "web_fetch" | "web_search" => "fetching",
+        "git" => "git",
+        "sub_agent" | "swarm_spawn" => "spawning",
+        "swarm_message" => "messaging",
+        _ => "calling",
+    }
+}
+
 /// Load ~/.blazer/mcp.json, connect all servers, return (manager, tool entries, summary text).
 /// Returns None if no config found or all servers fail to connect.
 async fn init_mcp() -> Option<(
@@ -180,6 +196,13 @@ struct SessionMetadata {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct CurrentSessionRef {
     session_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SubAgentView {
+    Coordinator,
+    SubAgents,
+    SubAgentFull(String), // session_id of the focused sub-agent
 }
 
 /// Application state
@@ -285,6 +308,10 @@ pub struct App {
     pub(crate) swarm_mode: bool,
     /// session_id of the swarm coordinator (the agent whose permission_mode == Swarm).
     pub(crate) swarm_coordinator_id: Option<String>,
+
+    // --- Sub-agent view state ---
+    pub(crate) sub_agent_view: SubAgentView,
+    pub(crate) sub_agent_focus: Option<String>, // session_id with keyboard focus in SubAgents grid
 }
 
 impl Default for App {
@@ -344,6 +371,8 @@ impl Default for App {
             supershell_event_rx: codex_core::tools::global_shell_registry().subscribe(),
             swarm_mode: false,
             swarm_coordinator_id: None,
+            sub_agent_view: SubAgentView::Coordinator,
+            sub_agent_focus: None,
         }
     }
 }
@@ -410,6 +439,23 @@ impl App {
         let mut v: Vec<_> = self.sessions.values().collect();
         v.sort_by_key(|s| &s.id);
         v
+    }
+
+    /// Returns sub-agent session IDs sorted by spawn time (earliest first).
+    pub(crate) fn sub_agents_ordered(&self) -> Vec<String> {
+        let mut pairs: Vec<(String, std::time::Instant)> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.is_subagent)
+            .map(|(id, s)| (id.clone(), s.spawned_at.unwrap_or(std::time::Instant::now())))
+            .collect();
+        pairs.sort_by_key(|(_, t)| *t);
+        pairs.into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// Returns true if the Alt+W shortcut should be active (at least one sub-agent session).
+    pub(crate) fn has_subagents(&self) -> bool {
+        self.sessions.values().any(|s| s.is_subagent)
     }
 }
 
@@ -719,6 +765,19 @@ impl App {
             .host_message_receiver(host_rx)
             .with_auto_approve_read_only(self.is_chat_mode())
             .permission_mode(permission_mode)
+            .user_generation({
+                let config_path = if connection_mode == "server" {
+                    find_server_config_path()
+                } else {
+                    find_client_config_path().or_else(|| {
+                        dirs::home_dir().map(|h| h.join(".blazer").join("config.toml"))
+                    })
+                };
+                config_path
+                    .as_deref()
+                    .map(|p| App::generation_config_from_toml(p))
+                    .unwrap_or_default()
+            })
             .server_tool_base_url(server_tool_base_url.clone())
             .with_hook(Arc::new(WorkspaceChangeHook::new(
                 session_store_dir,
@@ -925,6 +984,30 @@ impl App {
                 args,
                 requires_approval,
             } => {
+                // Update sub-agent activity display
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    if s.is_subagent {
+                        let verb = tool_verb(&tool_name);
+                        let hint = args
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| args.get("path").and_then(|v| v.as_str()))
+                            .or_else(|| args.get("command").and_then(|v| v.as_str()))
+                            .unwrap_or("")
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(50)
+                            .collect::<String>();
+                        s.current_tool_activity = Some(if hint.is_empty() {
+                            verb.to_string()
+                        } else {
+                            format!("{} {}", verb, hint)
+                        });
+                    }
+                }
+
                 let (mode, session_approved_contains) = {
                     let s = match self.sessions.get(session_id) {
                         Some(s) => s,
@@ -1163,6 +1246,9 @@ impl App {
             }
             AgentMessage::ToolCompleted { tool_id, result } => {
                 if let Some(s) = self.sessions.get_mut(session_id) {
+                    if s.is_subagent {
+                        s.current_tool_activity = None;
+                    }
                     if s.denied_tool_ids.contains(&tool_id) {
                         s.active_tool_catalog.remove(&tool_id);
                         s.tool_start_times.remove(&tool_id);
@@ -1246,6 +1332,13 @@ impl App {
                     s.pending_user_question = None;
                     s.is_agent_running = false;
                 }
+                // Auto-return to coordinator if all sub-agents are done
+                let all_done = self.sessions.values()
+                    .filter(|s| s.is_subagent)
+                    .all(|s| !s.is_agent_running && s.streaming_response.is_none());
+                if all_done && !matches!(self.sub_agent_view, SubAgentView::Coordinator) {
+                    self.sub_agent_view = SubAgentView::Coordinator;
+                }
                 if is_active {
                     self.finalize_streaming_message();
                     self.status = AppStatus::Ready;
@@ -1296,6 +1389,16 @@ impl App {
                     s.agent_host_tx = None;
                     s.pending_user_question = None;
                     s.is_agent_running = false;
+                    if s.is_subagent {
+                        s.agent_errored = true;
+                    }
+                }
+                // Auto-return to coordinator if all sub-agents are done
+                let all_done = self.sessions.values()
+                    .filter(|s| s.is_subagent)
+                    .all(|s| !s.is_agent_running && s.streaming_response.is_none());
+                if all_done && !matches!(self.sub_agent_view, SubAgentView::Coordinator) {
+                    self.sub_agent_view = SubAgentView::Coordinator;
                 }
                 if is_active {
                     self.finalize_streaming_message();
@@ -1331,6 +1434,10 @@ impl App {
                 if !self.sessions.contains_key(&session_id) {
                     let mut child_state = session_state::TuiSessionState::new(session_id.clone());
                     child_state.mode = agent_type.clone();
+                    child_state.is_subagent = true;
+                    child_state.sub_agent_name = Some(crate::tui::subagent_names::pick_name().to_string());
+                    child_state.spawned_at = Some(std::time::Instant::now());
+                    child_state.agent_type_name = Some(agent_type.clone());
                     let now = chrono::Utc::now().to_rfc3339();
                     child_state.session = Some(SessionIndexEntry {
                         id: session_id.clone(),
@@ -3137,24 +3244,66 @@ pub async fn run_app<B: Backend>(
                                     app.command_menu_selected = None;
                                 }
                             }
-                            if app.swarm_mode {
-                                let all_ids: Vec<String> = {
-                                    let mut ids: Vec<String> = vec![];
-                                    if let Some(ref coord) = app.swarm_coordinator_id {
-                                        ids.push(coord.clone());
+                            if app.has_subagents() {
+                                match &app.sub_agent_view.clone() {
+                                    SubAgentView::SubAgents => {
+                                        if modifiers.contains(KeyModifiers::SHIFT) {
+                                            // Shift+Tab in SubAgents → enter SubAgentFull cycling
+                                            let ids = app.sub_agents_ordered();
+                                            if let Some(first) = ids.into_iter().next() {
+                                                app.sub_agent_focus = Some(first.clone());
+                                                app.sub_agent_view = SubAgentView::SubAgentFull(first);
+                                            }
+                                        } else {
+                                            // Tab → move focus to next panel in grid
+                                            let ids = app.sub_agents_ordered();
+                                            if !ids.is_empty() {
+                                                let current = app.sub_agent_focus.as_deref().unwrap_or("");
+                                                let pos = ids.iter().position(|id| id == current).unwrap_or(0);
+                                                let next = (pos + 1) % ids.len();
+                                                app.sub_agent_focus = ids.get(next).cloned();
+                                            }
+                                        }
                                     }
-                                    ids.extend(
-                                        app.sessions
-                                            .keys()
-                                            .filter(|id| Some(*id) != app.swarm_coordinator_id.as_ref())
-                                            .cloned(),
-                                    );
-                                    ids
-                                };
-                                if let Some(active) = &app.active_session_id.clone() {
-                                    let current_pos = all_ids.iter().position(|id| id == active).unwrap_or(0);
-                                    let next_pos = (current_pos + 1) % all_ids.len();
-                                    app.active_session_id = all_ids.get(next_pos).cloned();
+                                    SubAgentView::SubAgentFull(current_id) => {
+                                        if modifiers.contains(KeyModifiers::SHIFT) {
+                                            // Shift+Tab → cycle to next SubAgentFull, or back to SubAgents
+                                            let ids = app.sub_agents_ordered();
+                                            let current_id = current_id.clone();
+                                            let pos = ids.iter().position(|id| *id == current_id).unwrap_or(0);
+                                            let next = pos + 1;
+                                            if next >= ids.len() {
+                                                // wrapped past end → back to grid
+                                                app.sub_agent_view = SubAgentView::SubAgents;
+                                            } else {
+                                                let next_id = ids[next].clone();
+                                                app.sub_agent_focus = Some(next_id.clone());
+                                                app.sub_agent_view = SubAgentView::SubAgentFull(next_id);
+                                            }
+                                        }
+                                        // Tab without shift does nothing in SubAgentFull
+                                    }
+                                    SubAgentView::Coordinator => {
+                                        // Legacy swarm Tab behavior
+                                        let all_ids: Vec<String> = {
+                                            let mut ids: Vec<String> = vec![];
+                                            if let Some(ref coord) = app.swarm_coordinator_id {
+                                                ids.push(coord.clone());
+                                            }
+                                            ids.extend(
+                                                app.sessions
+                                                    .keys()
+                                                    .filter(|id| Some(*id) != app.swarm_coordinator_id.as_ref())
+                                                    .cloned(),
+                                            );
+                                            ids
+                                        };
+                                        if let Some(active) = &app.active_session_id.clone() {
+                                            let current_pos = all_ids.iter().position(|id| id == active).unwrap_or(0);
+                                            let next_pos = (current_pos + 1) % all_ids.len();
+                                            app.active_session_id = all_ids.get(next_pos).cloned();
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -3373,6 +3522,22 @@ pub async fn run_app<B: Backend>(
                             if let Some(n) = c.to_digit(10) {
                                 app.switch_to_session((n as usize).saturating_sub(1));
                             }
+                        }
+                        // Alt+W — toggle between Coordinator and SubAgents view
+                        (KeyCode::Char('w'), modifiers)
+                            if modifiers.contains(KeyModifiers::ALT)
+                                && app.modal.is_none()
+                                && app.has_subagents() =>
+                        {
+                            app.sub_agent_view = match &app.sub_agent_view {
+                                SubAgentView::Coordinator => {
+                                    // Focus first sub-agent when entering grid
+                                    let first = app.sub_agents_ordered().into_iter().next();
+                                    app.sub_agent_focus = first;
+                                    SubAgentView::SubAgents
+                                }
+                                _ => SubAgentView::Coordinator,
+                            };
                         }
                         _ => {}
                     }

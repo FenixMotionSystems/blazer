@@ -2,13 +2,13 @@ pub mod chat;
 pub mod input;
 pub mod splash;
 pub mod utils;
-pub mod swarm;
+pub mod subagents;
 
 pub use self::chat::*;
 pub use self::input::*;
 pub use self::splash::*;
 pub use self::utils::*;
-pub use self::swarm::*;
+pub use self::subagents::*;
 
 use crate::tui::chrome::{render_status_bar, render_top_bar};
 use crate::tui::messages::wrap_char_ranges;
@@ -18,7 +18,7 @@ use crate::tui::modals::{
     render_model_picker_modal, render_provider_picker_modal, render_session_picker_modal,
 };
 use crate::tui::tools_ui::render_tool_modal;
-use crate::tui::App;
+use crate::tui::{App, SubAgentView};
 use ratatui::{
     layout::{Constraint, Direction, Layout},
     style::{Color, Style},
@@ -68,51 +68,60 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         ])
         .split(f.size());
 
+    // For SubAgentFull: show the sub-agent's session info in the standard topbar.
+    let original_active = app.active_session_id.clone();
+    if let SubAgentView::SubAgentFull(ref sid) = app.sub_agent_view.clone() {
+        app.active_session_id = Some(sid.clone());
+    }
     render_top_bar(f, layout[0], app, &theme);
+    app.active_session_id = original_active;
+
     if tab_height > 0 {
         render_session_tabs(f, app, layout[1]);
     }
 
-    if app.swarm_mode {
-        render_swarm_view(f, layout[2], app, &theme);
-        render_input_area(f, layout[3], app, &theme);
-        render_status_bar(f, layout[4], app, &theme);
-
-        if app.modal.is_some() {
-            match app.modal.as_ref() {
-                Some(AppModal::Tool(tool_modal)) => {
-                    let tm = tool_modal.clone();
-                    render_tool_modal(f, app, &tm, &theme);
-                }
-                Some(AppModal::ModelPicker(_)) => {
-                    render_model_picker_modal(f, app, &theme);
-                }
-                Some(AppModal::ProviderPicker(_)) => {
-                    render_provider_picker_modal(f, app, &theme);
-                }
-                Some(AppModal::SessionPicker(_)) => {
-                    render_session_picker_modal(f, app, &theme);
-                }
-                Some(AppModal::McpActionPicker(_)) => {
-                    render_mcp_action_picker_modal(f, app, &theme);
-                }
-                Some(AppModal::McpRegistryPicker(_)) => {
-                    render_mcp_registry_picker_modal(f, app, &theme);
-                }
-                Some(AppModal::ImagePreview(path)) => {
-                    let path = path.clone();
-                    render_image_preview_modal(f, &path, &theme);
-                }
-                Some(AppModal::SwarmSpawnApproval(_)) => {
-                    render_swarm_spawn_approval_modal(f, app, &theme);
-                }
-                None => {}
-            }
+    match &app.sub_agent_view.clone() {
+        SubAgentView::SubAgents => {
+            render_subagents_grid(f, layout[2], app, &theme);
+            render_input_area(f, layout[3], app, &theme);
+            render_status_bar(f, layout[4], app, &theme);
+            render_modals(f, app, &theme);
+            return;
         }
-        return;
+        SubAgentView::SubAgentFull(sid) => {
+            let sid = sid.clone();
+            // Set sub-agent as active so chat and input render for it.
+            let prev_active = app.active_session_id.clone();
+            app.active_session_id = Some(sid.clone());
+            render_subagent_full(f, layout[2], app, &sid, &theme);
+            render_input_area(f, layout[3], app, &theme);
+            render_status_bar(f, layout[4], app, &theme);
+            app.active_session_id = prev_active;
+            render_modals(f, app, &theme);
+            return;
+        }
+        SubAgentView::Coordinator => {
+            // fall through to normal rendering below
+        }
     }
 
-    render_chat_area(f, layout[2], app, &theme);
+    // Coordinator view — split chat area for sub-agent cards
+    let sub_agents = app.sub_agents_ordered();
+    let card_area_height = (sub_agents.len() as u16 * 3).min(layout[2].height.saturating_sub(6));
+    let chat_constraints = if card_area_height > 0 {
+        vec![Constraint::Min(0), Constraint::Length(card_area_height)]
+    } else {
+        vec![Constraint::Min(0)]
+    };
+    let chat_split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(chat_constraints)
+        .split(layout[2]);
+
+    render_chat_area(f, chat_split[0], app, &theme);
+    if card_area_height > 0 {
+        chat::render_subagent_cards(f, chat_split[1], app, &theme);
+    }
     render_input_area(f, layout[3], app, &theme);
     render_status_bar(f, layout[4], app, &theme);
 
@@ -246,4 +255,36 @@ fn render_session_tabs(f: &mut Frame, app: &App, area: ratatui::layout::Rect) {
     }
     let tabs = Paragraph::new(Line::from(all_spans)).style(Style::default().bg(Color::Reset));
     f.render_widget(tabs, area);
+}
+
+fn render_modals(f: &mut Frame, app: &mut App, theme: &crate::tui::theme::Theme) {
+    match app.modal.as_ref() {
+        Some(AppModal::Tool(tool_modal)) => {
+            let tm = tool_modal.clone();
+            render_tool_modal(f, app, &tm, &theme);
+        }
+        Some(AppModal::ModelPicker(_)) => {
+            render_model_picker_modal(f, app, &theme);
+        }
+        Some(AppModal::ProviderPicker(_)) => {
+            render_provider_picker_modal(f, app, &theme);
+        }
+        Some(AppModal::SessionPicker(_)) => {
+            render_session_picker_modal(f, app, &theme);
+        }
+        Some(AppModal::McpActionPicker(_)) => {
+            render_mcp_action_picker_modal(f, app, &theme);
+        }
+        Some(AppModal::McpRegistryPicker(_)) => {
+            render_mcp_registry_picker_modal(f, app, &theme);
+        }
+        Some(AppModal::ImagePreview(path)) => {
+            let path = path.clone();
+            render_image_preview_modal(f, &path, &theme);
+        }
+        Some(AppModal::SwarmSpawnApproval(_)) => {
+            render_swarm_spawn_approval_modal(f, app, &theme);
+        }
+        None => {}
+    }
 }

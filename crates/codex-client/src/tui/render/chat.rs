@@ -950,3 +950,86 @@ pub fn push_wrapped_prefixed_lines(
         *current_y += 1;
     }
 }
+
+/// Renders one card per active sub-agent below the chat area in coordinator view.
+/// Each card is 3 lines tall (top border + content + bottom border).
+pub fn render_subagent_cards(
+    f: &mut Frame,
+    area: ratatui::layout::Rect,
+    app: &App,
+    theme: &crate::tui::theme::Theme,
+) {
+    use ratatui::{
+        layout::{Constraint, Direction, Layout},
+        style::{Modifier, Style},
+        text::{Line, Span},
+        widgets::{Block, Borders, Paragraph},
+    };
+
+    let sub_agents = app.sub_agents_ordered();
+    if sub_agents.is_empty() || area.height == 0 {
+        return;
+    }
+
+    // Each card is 3 lines; only render as many as fit
+    let card_height: u16 = 3;
+    let max_cards = (area.height / card_height) as usize;
+    let visible: Vec<&String> = sub_agents.iter().take(max_cards).collect();
+
+    let constraints: Vec<Constraint> = visible
+        .iter()
+        .map(|_| Constraint::Length(card_height))
+        .collect();
+    let slots = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(area);
+
+    for (session_id, card_area) in visible.iter().zip(slots.iter()) {
+        let Some(s) = app.sessions.get(*session_id) else { continue };
+
+        let name = s.sub_agent_name.as_deref().unwrap_or("agent");
+        let agent_type = s.agent_type_name.as_deref().unwrap_or("sub-agent");
+        let elapsed = s.spawned_at.map(|t| {
+            let secs = t.elapsed().as_secs();
+            format!("{}m {}s", secs / 60, secs % 60)
+        }).unwrap_or_default();
+
+        let (status_icon, status_color) = if s.agent_errored {
+            ("\u{2717}", theme.error)   // ✗ crashed
+        } else if s.is_agent_running && !s.pending_approvals.is_empty() {
+            ("\u{26a0}", theme.warning) // ⚠ blocked (waiting for approval)
+        } else if s.is_agent_running || s.streaming_response.is_some() {
+            ("\u{27f3}", theme.accent)  // ⟳ running
+        } else {
+            ("\u{2713}", ratatui::style::Color::Green) // ✓ done
+        };
+
+        let activity = s.current_tool_activity.as_deref().unwrap_or("");
+
+        let title = Line::from(vec![
+            Span::styled(format!(" {} ", status_icon), Style::default().fg(status_color)),
+            Span::styled(
+                format!("{} · {}", agent_type, name),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(" ─── {} ", elapsed)),
+        ]);
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(theme.bg_alt))
+            .title(title);
+
+        let inner = block.inner(*card_area);
+        f.render_widget(block, *card_area);
+
+        if !activity.is_empty() {
+            let content = Paragraph::new(Line::from(vec![
+                Span::styled("  ", Style::default()),
+                Span::styled(activity, Style::default().fg(theme.fg_dim)),
+            ]));
+            f.render_widget(content, inner);
+        }
+    }
+}

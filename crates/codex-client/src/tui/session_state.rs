@@ -34,6 +34,14 @@ pub struct TuiSessionState {
     pub pending_images: Vec<ImageAttachment>,
     pub is_agent_running: bool,
     pub suppress_next_empty_stream_warning: bool,
+
+    // Sub-agent tracking
+    pub is_subagent: bool,
+    pub sub_agent_name: Option<String>,
+    pub spawned_at: Option<std::time::Instant>,
+    pub current_tool_activity: Option<String>,
+    pub agent_type_name: Option<String>,
+    pub agent_errored: bool,
 }
 
 impl TuiSessionState {
@@ -63,6 +71,12 @@ impl TuiSessionState {
             pending_images: vec![],
             is_agent_running: false,
             suppress_next_empty_stream_warning: false,
+            is_subagent: false,
+            sub_agent_name: None,
+            spawned_at: None,
+            current_tool_activity: None,
+            agent_type_name: None,
+            agent_errored: false,
         }
     }
 }
