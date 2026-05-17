@@ -39,6 +39,7 @@ impl App {
                 let input = ChatInput {
                     system,
                     messages: vec![LlmChatMessage::text("user", prompt)],
+                    ..Default::default()
                 };
                 let cancel = CancellationToken::new();
                 let mut rx = provider.stream_completion(input, cancel);

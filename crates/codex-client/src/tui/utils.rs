@@ -165,14 +165,17 @@ pub fn metadata_needs_refresh(
 ) -> bool {
     let normalized_name = normalize_inline_text(session_name).to_lowercase();
     let raw_title = normalize_inline_text(&truncate_inline(first_user, 60)).to_lowercase();
+    let title_is_valid = codex_core::sanitize_session_title(session_name).is_some();
+    let preview_is_valid = session_preview.and_then(codex_core::sanitize_session_preview).is_some();
     normalized_name.is_empty()
+        || !title_is_valid
         || normalized_name == "new conversation"
         || normalized_name == "nueva conversación"
         || normalized_name == "nuevo chat"
         || normalized_name == "blazer session"
         || normalized_name.starts_with("blazer session ")
         || normalized_name == raw_title
-        || session_preview.unwrap_or("").trim().is_empty()
+        || !preview_is_valid
 }
 
 pub fn extract_meta_tag(raw: &str, tag: &str) -> Option<String> {

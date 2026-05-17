@@ -149,9 +149,12 @@ impl App {
                     name: entry
                         .title
                         .clone()
-                        .filter(|value| !value.trim().is_empty())
+                        .and_then(|value| codex_core::sanitize_session_title(&value))
                         .unwrap_or_else(|| "Sin título".to_string()),
-                    preview: entry.preview.clone(),
+                    preview: entry
+                        .preview
+                        .as_deref()
+                        .and_then(codex_core::sanitize_session_preview),
                     mode: "chat".to_string(),
                     workspace: std::env::current_dir()
                         .unwrap_or_else(|_| PathBuf::from("."))

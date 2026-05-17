@@ -97,15 +97,16 @@ impl App {
             let title = title
                 .or_else(|| {
                     metadata.as_ref().and_then(|m| {
-                        if m.title.is_empty() {
-                            None
-                        } else {
-                            Some(m.title.clone())
-                        }
+                        codex_core::sanitize_session_title(&m.title)
                     })
                 })
                 .unwrap_or_else(|| "Blazer Session".to_string());
-            let preview = preview.or_else(|| metadata.as_ref().and_then(|m| m.preview.clone()));
+            let preview = preview.or_else(|| {
+                metadata
+                    .as_ref()
+                    .and_then(|m| m.preview.as_deref())
+                    .and_then(codex_core::sanitize_session_preview)
+            });
             let mode = mode.unwrap_or_else(|| "chat".to_string());
             let workspace = metadata
                 .as_ref()

@@ -197,7 +197,7 @@ impl App {
                     messages.push(ChatMessage {
                         id: uuid::Uuid::new_v4().to_string(),
                         role: MessageRole::User,
-                        content: content.clone(),
+                        content: codex_core::sanitize_user_content(content),
                         thinking: None,
                         tools: vec![],
                         attachments: std::mem::take(&mut pending_attachments),
