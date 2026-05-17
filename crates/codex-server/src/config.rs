@@ -6,6 +6,7 @@ use codex_common::{
     auth_lookup_namespaces, expand_env_placeholders, load_dotenv_for_path, ClientSurface,
     PromptWorkload,
 };
+use codex_core::{UserAgentGenerationConfig, UserAgentProfile};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,11 @@ pub struct Config {
 
     #[serde(default)]
     pub tools: ToolsConfig,
+
+    /// User-defined agent profiles. Key = profile name.
+    /// After parsing, merged into `agent.generation.profiles`.
+    #[serde(default)]
+    pub agents: BTreeMap<String, UserAgentProfile>,
 
     #[serde(skip)]
     config_dir: Option<PathBuf>,
@@ -555,6 +561,10 @@ pub struct AgentConfig {
     /// 0 = never escalate. Defaults to 3.
     #[serde(default = "AgentConfig::default_oracle_escalation_threshold")]
     pub oracle_escalation_threshold: u32,
+
+    /// Per-agent-type generation parameter overrides read from `[agent.generation.*]`.
+    #[serde(default)]
+    pub generation: UserAgentGenerationConfig,
 }
 
 impl Default for AgentConfig {
@@ -569,6 +579,7 @@ impl Default for AgentConfig {
             system_prompt: None,
             fim_system_prompt: None,
             oracle_escalation_threshold: 3,
+            generation: UserAgentGenerationConfig::default(),
         }
     }
 }
@@ -771,6 +782,9 @@ impl Config {
             .take()
             .map(|value| expand_env_placeholders(&value))
             .filter(|value| !value.trim().is_empty());
+
+        // Merge top-level [agents.*] into agent.generation.profiles
+        self.agent.generation.profiles = self.agents.clone();
     }
 }
 
@@ -784,7 +798,84 @@ impl Default for Config {
             storage: StorageConfig::default(),
             agent: AgentConfig::default(),
             tools: ToolsConfig::default(),
+            agents: BTreeMap::new(),
             config_dir: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_config_parses_generation_defaults() {
+        let toml = r#"
+[llm]
+base_url = "http://localhost:8081"
+context_size = 16384
+temperature = 0.2
+max_tokens = 8192
+top_p = 0.95
+stop_sequences = []
+
+[agent]
+max_iterations = 50
+tool_timeout_seconds = 30
+auto_approve_read_only = true
+
+[agent.generation.defaults]
+temperature = 0.9
+enable_thinking = true
+
+[agent.generation.per_type.execute]
+temperature = 0.5
+enable_thinking = false
+"#;
+        let config: Config = toml::from_str(toml).unwrap();
+        assert_eq!(config.agent.generation.defaults.temperature, Some(0.9));
+        assert_eq!(config.agent.generation.defaults.enable_thinking, Some(true));
+        let exec = config.agent.generation.per_type.get("execute").unwrap();
+        assert_eq!(exec.temperature, Some(0.5));
+        assert_eq!(exec.enable_thinking, Some(false));
+    }
+
+    #[test]
+    fn agent_profiles_parse_from_toml() {
+        let toml_content = r#"
+[llm]
+base_url = "http://localhost:8081"
+context_size = 16384
+temperature = 0.2
+max_tokens = 8192
+top_p = 0.95
+stop_sequences = []
+
+[agent]
+max_iterations = 50
+tool_timeout_seconds = 30
+auto_approve_read_only = true
+
+[agents.fast-explore]
+base = "explore"
+provider = "deepseek"
+
+[agents.fast-explore.generation]
+temperature = 0.9
+
+[agents.local-execute]
+base = "execute"
+"#;
+        let config: Config = toml::from_str(toml_content).unwrap();
+        // resolve_env_placeholders merges config.agents into agent.generation.profiles
+        let mut config = config;
+        config.resolve_env_placeholders();
+        let profiles = &config.agent.generation.profiles;
+        assert!(profiles.contains_key("fast-explore"), "fast-explore profile must exist");
+        assert_eq!(profiles["fast-explore"].base, "explore");
+        assert_eq!(profiles["fast-explore"].provider.as_deref(), Some("deepseek"));
+        assert_eq!(profiles["fast-explore"].generation.temperature, Some(0.9));
+        assert!(profiles.contains_key("local-execute"));
+        assert_eq!(profiles["local-execute"].provider, None);
     }
 }

@@ -38,6 +38,17 @@ pub struct CodexServerToml {
     pub llm: Option<CodexServerTomlLlm>,
     pub backend: Option<CodexServerTomlBackend>,
     pub providers: Option<BTreeMap<String, CodexServerTomlLlm>>,
+    #[serde(default)]
+    pub agent: CodexServerTomlAgent,
+    /// User-defined agent profiles from [agents.*] TOML sections.
+    #[serde(default)]
+    pub agents: BTreeMap<String, codex_core::UserAgentProfile>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct CodexServerTomlAgent {
+    #[serde(default)]
+    pub generation: codex_core::UserAgentGenerationConfig,
 }
 
 #[derive(Deserialize)]

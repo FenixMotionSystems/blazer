@@ -111,12 +111,24 @@ impl ChatMessage {
 }
 
 /// Conversation input — provider-independent.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ChatInput {
     /// System / instruction message.
     pub system: String,
     /// Conversation turns. Use `ChatMessage::text()` for plain turns.
     pub messages: Vec<ChatMessage>,
+    /// Per-request temperature override. None = use ProviderConfig default.
+    pub temperature: Option<f32>,
+    /// Per-request top_p override.
+    pub top_p: Option<f32>,
+    /// Per-request top_k override.
+    pub top_k: Option<u32>,
+    /// Per-request presence_penalty override.
+    pub presence_penalty: Option<f32>,
+    /// Per-request min_p override.
+    pub min_p: Option<f32>,
+    /// Per-request chat_template_kwargs override (e.g. enable_thinking).
+    pub chat_template_kwargs: Option<serde_json::Value>,
 }
 
 /// Health status from a provider's health check.
@@ -958,7 +970,7 @@ impl LlmProvider for OpenAiCompatClient {
         let (tx, rx) = mpsc::channel(64);
 
         let model = self.model();
-        let temperature = self.config.temperature;
+        let temperature = input.temperature.unwrap_or(self.config.temperature);
         let max_tokens = self.config.max_tokens;
         let stop = self.config.stop_sequences.clone();
         let vision_supported = self.config.vision_supported;
@@ -994,6 +1006,21 @@ impl LlmProvider for OpenAiCompatClient {
                 }
                 // Request usage stats in the final streaming chunk (OpenAI-compatible providers).
                 body["stream_options"] = serde_json::json!({"include_usage": true});
+                if let Some(top_p) = input.top_p {
+                    body["top_p"] = serde_json::Value::from(top_p);
+                }
+                if let Some(top_k) = input.top_k {
+                    body["top_k"] = serde_json::Value::from(top_k);
+                }
+                if let Some(pp) = input.presence_penalty {
+                    body["presence_penalty"] = serde_json::Value::from(pp);
+                }
+                if let Some(min_p) = input.min_p {
+                    body["min_p"] = serde_json::Value::from(min_p);
+                }
+                if let Some(ref kwargs) = input.chat_template_kwargs {
+                    body["chat_template_kwargs"] = kwargs.clone();
+                }
 
                 let resp = {
                     let mut send_attempt: usize = 0;
@@ -1261,6 +1288,13 @@ mod openai_compat_tests {
         assert_eq!(config.model_name.as_deref(), Some("qwen3.6-35b"));
         assert!(config.api_key.is_none());
     }
+
+    #[test]
+    fn chat_input_default_generation_is_none() {
+        let input = ChatInput::default();
+        assert!(input.temperature.is_none());
+        assert!(input.top_p.is_none());
+    }
 }
 
 // =============================================================================
@@ -1385,7 +1419,7 @@ impl LlmProvider for AnthropicCompatClient {
 
         let url = self.messages_url();
         let model = self.model();
-        let temperature = self.config.temperature;
+        let temperature = input.temperature.unwrap_or(self.config.temperature);
         let max_tokens = self.config.max_tokens;
         let api_key = self.config.api_key.clone().unwrap_or_default();
         let http = self.http.clone();

@@ -340,4 +340,17 @@ impl App {
             _ => ProviderKind::OpenAiCompat,
         }
     }
+
+    /// Read `[agent.generation]` from a TOML config file path.
+    pub(super) fn generation_config_from_toml(path: &std::path::Path) -> codex_core::UserAgentGenerationConfig {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|content| toml::from_str::<crate::tui::models::CodexServerToml>(&content).ok())
+            .map(|parsed| {
+                let mut gen = parsed.agent.generation;
+                gen.profiles = parsed.agents;
+                gen
+            })
+            .unwrap_or_default()
+    }
 }

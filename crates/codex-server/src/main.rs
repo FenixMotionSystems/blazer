@@ -21,8 +21,9 @@ use codex_common::{
 use codex_core::lsp::hook::LspDiagnosticsHook;
 use codex_core::{
     find_project_root, load_protocol_session, load_protocol_sessions, run_git,
-    session_has_generated_meta, AgentBuilder, AgentMessage, PermissionMode, SessionStore,
-    WorkspaceChangeHook, Worktree, WorktreeManager, WorktreeStatus,
+    sanitize_session_preview, sanitize_session_title, session_has_generated_meta, AgentBuilder,
+    AgentMessage, PermissionMode, SessionStore, WorkspaceChangeHook, Worktree, WorktreeManager,
+    WorktreeStatus,
 };
 use futures::{SinkExt, StreamExt};
 use std::path::PathBuf;
@@ -382,12 +383,15 @@ fn metadata_needs_refresh(
 ) -> bool {
     let normalized_name = normalize_inline_text(session_name).to_lowercase();
     let raw_title = normalize_inline_text(&truncate_inline(first_user, 60)).to_lowercase();
+    let title_is_valid = sanitize_session_title(session_name).is_some();
+    let preview_is_valid = session_preview.and_then(sanitize_session_preview).is_some();
     normalized_name.is_empty()
+        || !title_is_valid
         || normalized_name == "new conversation"
         || normalized_name == "nueva conversación"
         || normalized_name == "nuevo chat"
         || normalized_name == raw_title
-        || session_preview.unwrap_or("").trim().is_empty()
+        || !preview_is_valid
 }
 
 fn copy_dir_recursive(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
@@ -576,6 +580,7 @@ async fn complete_with_backend(
         ChatInput {
             system,
             messages: vec![LlmChatMessage::text("user", prompt)],
+            ..Default::default()
         },
         CancellationToken::new(),
     );
@@ -650,11 +655,11 @@ async fn ensure_session_metadata(
     // Try XML tags first; also accept "Title: ..." / "Summary: ..." lines as fallback.
     let title = extract_meta_tag(&raw, "TITLE")
         .or_else(|| extract_labeled_line(&raw, "title"))
-        .filter(|value| !value.trim().is_empty())
+        .and_then(|value| sanitize_session_title(&value))
         .unwrap_or_else(|| fallback_session_title(first_user_for_fallback));
     let preview = extract_meta_tag(&raw, "SUMMARY")
         .or_else(|| extract_labeled_line(&raw, "summary"))
-        .filter(|value| !value.trim().is_empty())
+        .and_then(|value| sanitize_session_preview(&value))
         .unwrap_or_else(|| truncate_inline(last_assistant, 90));
 
     let mut store = SessionStore::new_in_dir(dir, &session_id)?;
@@ -1179,6 +1184,7 @@ async fn backend_complete_handler(
     let input = ChatInput {
         system: request.system,
         messages: vec![LlmChatMessage::text("user", request.prompt)],
+        ..Default::default()
     };
     let cancel = CancellationToken::new();
     let mut rx = provider.stream_completion(input, cancel);
@@ -2012,6 +2018,7 @@ async fn fim_handler(
                 request.prefix, suffix
             ),
         )],
+        ..Default::default()
     };
 
     let mut rx = provider.stream_completion(input, CancellationToken::new());
@@ -2870,10 +2877,29 @@ async fn handle_client_message(
                 .config
                 .vision_supported_for_active_model();
 
-            let mut effective_attachment_ids = attachment_ids;
+            let mut effective_attachment_ids = Vec::new();
             // Images destined for direct injection into the first user message when
             // the active agent model supports vision natively (no image_analysis tool needed).
             let mut native_vision_images: Vec<codex_common::llm::ImageAttachment> = Vec::new();
+            for attachment_id in attachment_ids {
+                let mut promoted_to_native_vision = false;
+                if agent_has_native_vision_early {
+                    if let Ok(record) =
+                        load_session_file(&worktrees_root, &session_id, &attachment_id).await
+                    {
+                        if record.kind == "image" {
+                            native_vision_images.push(codex_common::llm::ImageAttachment {
+                                path: record.absolute_path,
+                                mime_type: record.mime_type,
+                            });
+                            promoted_to_native_vision = true;
+                        }
+                    }
+                }
+                if !promoted_to_native_vision {
+                    effective_attachment_ids.push(attachment_id);
+                }
+            }
             if !attachments.is_empty() {
                 let upload_res =
                     save_base64_uploads(&worktrees_root, &session_id, attachments).await?;
@@ -2970,7 +2996,22 @@ async fn handle_client_message(
                 .injection_receiver(injection_rx)
                 .injection_sender(injection_tx.clone())
                 .host_message_receiver(host_rx)
-                .permission_mode(permission_mode_for_client_mode(&resolved_mode));
+                .permission_mode(permission_mode_for_client_mode(&resolved_mode))
+                .user_generation(state.config.agent.generation.clone())
+                .provider_catalog({
+                    let normalized = state.config.normalized_provider_configs();
+                    let mut catalog = std::collections::HashMap::new();
+                    for profile in state.config.agent.generation.profiles.values() {
+                        if let Some(ref pid) = profile.provider {
+                            if !catalog.contains_key(pid) {
+                                if let Some(llm_cfg) = normalized.get(pid) {
+                                    catalog.insert(pid.clone(), llm_cfg.to_provider_config_for(pid));
+                                }
+                            }
+                        }
+                    }
+                    catalog
+                });
             builder = match resolved_mode.as_str() {
                 "auto" => builder.use_builtin_agent("build"),
                 "plan" => builder.use_builtin_agent("plan"),

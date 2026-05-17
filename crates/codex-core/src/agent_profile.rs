@@ -26,6 +26,65 @@ impl PermissionMode {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GenerationConfig {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
+    pub presence_penalty: Option<f32>,
+    pub min_p: Option<f32>,
+    pub enable_thinking: Option<bool>,
+}
+
+impl GenerationConfig {
+    /// Merge `other` on top of `self`. `Some(x)` in other wins; `None` leaves self unchanged.
+    pub fn merge(self, other: GenerationConfig) -> GenerationConfig {
+        GenerationConfig {
+            temperature: other.temperature.or(self.temperature),
+            top_p: other.top_p.or(self.top_p),
+            top_k: other.top_k.or(self.top_k),
+            presence_penalty: other.presence_penalty.or(self.presence_penalty),
+            min_p: other.min_p.or(self.min_p),
+            enable_thinking: other.enable_thinking.or(self.enable_thinking),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UserAgentProfile {
+    /// Name of the builtin agent type this profile extends.
+    pub base: String,
+    /// Provider ID from providers.json. None = inherit coordinator's active provider.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Overrides the builtin system prompt. None = use builtin.
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    /// Overrides max_iterations. None = use builtin.
+    #[serde(default)]
+    pub max_iterations: Option<usize>,
+    /// Overrides permission mode. None = use builtin.
+    #[serde(default)]
+    pub permission_mode: Option<PermissionMode>,
+    /// Generation parameter overrides applied as the 4th merge layer at spawn time.
+    #[serde(default)]
+    pub generation: GenerationConfig,
+}
+
+/// Parsed from `[agent.defaults]` and `[agent.<type>]` TOML sections by each surface.
+/// `codex-core` never reads files — surfaces construct this and pass it to `AgentBuilder`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UserAgentGenerationConfig {
+    #[serde(default)]
+    pub defaults: GenerationConfig,
+    /// Key = agent name ("execute", "plan", etc.)
+    #[serde(default)]
+    pub per_type: BTreeMap<String, GenerationConfig>,
+    /// User-defined agent profiles. Key = profile name.
+    #[serde(default)]
+    pub profiles: BTreeMap<String, UserAgentProfile>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentDefinition {
     pub name: String,
@@ -33,6 +92,7 @@ pub struct AgentDefinition {
     pub system_prompt: String,
     pub permission_mode: PermissionMode,
     pub max_iterations: Option<usize>,
+    pub generation: GenerationConfig,
 }
 
 pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
@@ -55,6 +115,12 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             .into(),
             permission_mode: PermissionMode::BypassPermissions,
             max_iterations: Some(50),
+            generation: GenerationConfig {
+                temperature: Some(0.6),
+                presence_penalty: Some(0.0),
+                enable_thinking: Some(false),
+                ..Default::default()
+            },
         },
     );
 
@@ -75,6 +141,12 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             .into(),
             permission_mode: PermissionMode::Plan,
             max_iterations: Some(20),
+            generation: GenerationConfig {
+                temperature: Some(1.0),
+                presence_penalty: Some(1.5),
+                enable_thinking: Some(true),
+                ..Default::default()
+            },
         },
     );
 
@@ -95,6 +167,12 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             .into(),
             permission_mode: PermissionMode::Plan,
             max_iterations: Some(15),
+            generation: GenerationConfig {
+                temperature: Some(1.0),
+                presence_penalty: Some(1.5),
+                enable_thinking: Some(true),
+                ..Default::default()
+            },
         },
     );
 
@@ -116,6 +194,12 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             .into(),
             permission_mode: PermissionMode::Plan,
             max_iterations: Some(25),
+            generation: GenerationConfig {
+                temperature: Some(0.6),
+                presence_penalty: Some(0.0),
+                enable_thinking: Some(false),
+                ..Default::default()
+            },
         },
     );
 
@@ -136,6 +220,12 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             .into(),
             permission_mode: PermissionMode::BypassPermissions,
             max_iterations: Some(50),
+            generation: GenerationConfig {
+                temperature: Some(0.6),
+                presence_penalty: Some(0.0),
+                enable_thinking: Some(false),
+                ..Default::default()
+            },
         },
     );
 
@@ -155,6 +245,12 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             .into(),
             permission_mode: PermissionMode::Plan,
             max_iterations: Some(15),
+            generation: GenerationConfig {
+                temperature: Some(1.0),
+                presence_penalty: Some(1.5),
+                enable_thinking: Some(true),
+                ..Default::default()
+            },
         },
     );
 
@@ -180,6 +276,12 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             .into(),
             permission_mode: PermissionMode::Default,
             max_iterations: Some(60),
+            generation: GenerationConfig {
+                temperature: Some(1.0),
+                presence_penalty: Some(1.5),
+                enable_thinking: Some(true),
+                ..Default::default()
+            },
         },
     );
 
@@ -199,5 +301,113 @@ mod tests {
         assert!(builtin_agent_definition("execute").is_some());
         assert!(builtin_agent_definition("investigate").is_some());
         assert!(builtin_agent_definition("plan").is_some());
+    }
+
+    #[test]
+    fn generation_config_merge_prefers_other() {
+        let base = GenerationConfig {
+            temperature: Some(0.6),
+            presence_penalty: Some(0.0),
+            enable_thinking: Some(false),
+            ..Default::default()
+        };
+        let user = GenerationConfig {
+            temperature: Some(0.9),
+            top_k: Some(40),
+            enable_thinking: None,  // None does NOT override Some
+            ..Default::default()
+        };
+        let merged = base.merge(user);
+        assert_eq!(merged.temperature, Some(0.9));     // user wins
+        assert_eq!(merged.presence_penalty, Some(0.0)); // base preserved
+        assert_eq!(merged.top_k, Some(40));             // user adds
+        assert_eq!(merged.enable_thinking, Some(false)); // None doesn't override Some
+    }
+
+    #[test]
+    fn execute_agent_has_expected_defaults() {
+        let def = builtin_agent_definition("execute").unwrap();
+        assert_eq!(def.generation.temperature, Some(0.6));
+        assert_eq!(def.generation.presence_penalty, Some(0.0));
+        assert_eq!(def.generation.enable_thinking, Some(false));
+    }
+
+    #[test]
+    fn plan_agent_has_expected_defaults() {
+        let def = builtin_agent_definition("plan").unwrap();
+        assert_eq!(def.generation.temperature, Some(1.0));
+        assert_eq!(def.generation.presence_penalty, Some(1.5));
+        assert_eq!(def.generation.enable_thinking, Some(true));
+    }
+
+    #[test]
+    fn user_agent_config_merge_three_layers() {
+        use std::collections::BTreeMap;
+
+        let builtin = GenerationConfig {
+            temperature: Some(0.6),
+            presence_penalty: Some(0.0),
+            enable_thinking: Some(false),
+            ..Default::default()
+        };
+        let mut per_type = BTreeMap::new();
+        per_type.insert(
+            "execute".to_string(),
+            GenerationConfig {
+                temperature: Some(0.5),
+                ..Default::default()
+            },
+        );
+        let user_cfg = UserAgentGenerationConfig {
+            defaults: GenerationConfig {
+                enable_thinking: Some(true),
+                ..Default::default()
+            },
+            per_type,
+            profiles: BTreeMap::new(),
+        };
+
+        // Simulate the three-layer merge
+        let with_defaults = builtin.merge(user_cfg.defaults.clone());
+        let final_cfg = with_defaults.merge(
+            user_cfg.per_type.get("execute").cloned().unwrap_or_default(),
+        );
+
+        assert_eq!(final_cfg.temperature, Some(0.5));       // per_type wins
+        assert_eq!(final_cfg.presence_penalty, Some(0.0));  // builtin preserved
+        assert_eq!(final_cfg.enable_thinking, Some(true));  // defaults win over builtin
+    }
+
+    #[test]
+    fn user_agent_profile_deserializes() {
+        let toml = r#"
+base = "execute"
+provider = "deepseek"
+max_iterations = 20
+
+[generation]
+temperature = 0.5
+enable_thinking = false
+"#;
+        let profile: UserAgentProfile = toml::from_str(toml).unwrap();
+        assert_eq!(profile.base, "execute");
+        assert_eq!(profile.provider.as_deref(), Some("deepseek"));
+        assert_eq!(profile.max_iterations, Some(20));
+        assert_eq!(profile.generation.temperature, Some(0.5));
+    }
+
+    #[test]
+    fn user_agent_generation_config_profiles_field() {
+        let toml = r#"
+[defaults]
+temperature = 0.8
+
+[profiles.fast-explore]
+base = "explore"
+provider = "local"
+"#;
+        let cfg: UserAgentGenerationConfig = toml::from_str(toml).unwrap();
+        assert!(cfg.profiles.contains_key("fast-explore"));
+        assert_eq!(cfg.profiles["fast-explore"].provider.as_deref(), Some("local"));
     }
 }

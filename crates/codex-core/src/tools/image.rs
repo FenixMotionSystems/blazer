@@ -235,6 +235,7 @@ pub async fn analyze(
                 mime_type: image.mime_type.clone(),
             }],
         )],
+        ..Default::default()
     };
 
     let mut rx = runtime

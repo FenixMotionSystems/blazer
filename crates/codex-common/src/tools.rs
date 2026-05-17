@@ -911,6 +911,10 @@ impl ToolType {
                     "context": {
                         "type": "string",
                         "description": "Optional additional context (code snippets, file paths, constraints) appended to the task."
+                    },
+                    "profile": {
+                        "type": "string",
+                        "description": "Optional user-defined profile name from config (e.g. 'fast-explore'). If set, overrides the `type` field and applies that profile's provider and generation settings."
                     }
                 },
                 "required": ["type", "task", "mode"]
@@ -951,11 +955,15 @@ impl ToolType {
                     "agent_type": {
                         "type": "string",
                         "enum": ["plan", "investigate", "execute", "build", "review", "explore"],
-                        "description": "Type of specialized agent to spawn."
+                        "description": "Type of specialized agent to spawn. Ignored when `profile` is set."
                     },
                     "description": {
                         "type": "string",
                         "description": "Human-readable explanation shown to the user in the approval dialog."
+                    },
+                    "profile": {
+                        "type": "string",
+                        "description": "Optional user-defined profile name from config. If set, overrides `agent_type` and routes to that profile's provider."
                     }
                 },
                 "required": ["objective", "workspace", "agent_type", "description"]
@@ -1744,7 +1752,7 @@ impl ToolType {
             Self::WebFetch => "url: str, format?: str, max_chars?: int",
             Self::WebSearch => "query: str, max_results?: int",
             Self::ImageAnalysis => "prompt: str, file_id?: str",
-           Self::SubAgent => "type: str, task: str, mode: str, context?: str",
+           Self::SubAgent => "type: str, task: str, mode: str, profile?: str, context?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: str",
             Self::Lsp => "action: str, path: str, line?: int",
             Self::AskUser => "question: str, options?: [str] (use ['none'] for freeform-only)",
@@ -1780,7 +1788,7 @@ impl ToolType {
             Self::MouseClick => "x: int, y: int, button?: str",
             Self::KeyPress => "key: str",
             Self::TypeText => "text: str",
-            Self::SwarmSpawn => "objective: str, workspace: str, agent_type: str, description: str",
+            Self::SwarmSpawn => "objective: str, workspace: str, agent_type: str, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str",
             Self::SwitchMode => "mode: str, reason: str",
         }
@@ -1806,7 +1814,7 @@ impl ToolType {
               Self::WebFetch => "url: str, max_chars?: int",
             Self::WebSearch => "query: str, max_results?: int",
             Self::ImageAnalysis => "prompt: str, file_id?: str, image_path?: str",
-          Self::SubAgent => "type: plan|investigate|execute, task: str, mode: blocking|async, context?: str",
+          Self::SubAgent => "type: plan|investigate|execute, task: str, mode: blocking|async, profile?: str, context?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: queue|steer",
             Self::Lsp => "action: str, path: str, line?: int, column?: int",
             Self::AskUser => "question: str, options?: [str], allow_freeform?: bool (typed input is always available; use ['none'] for freeform-only)",
@@ -1844,7 +1852,7 @@ impl ToolType {
             Self::MouseClick => "x: int, y: int, button?: str",
             Self::KeyPress => "key: str",
             Self::TypeText => "text: str",
-            Self::SwarmSpawn => "objective: str, workspace: str, agent_type: plan|investigate|execute|build|review|explore, description: str",
+            Self::SwarmSpawn => "objective: str, workspace: str, agent_type: plan|investigate|execute|build|review|explore, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str",
             Self::SwitchMode => "mode: plan|swarm|accept_edits, reason: str",
         };
@@ -1892,6 +1900,20 @@ mod tests {
         assert_eq!(t, ToolType::SwarmMessage);
         let t = ToolType::from_name("switch_mode").unwrap();
         assert_eq!(t, ToolType::SwitchMode);
+    }
+
+    #[test]
+    fn sub_agent_schema_has_profile_field() {
+        let schema = ToolType::SubAgent.parameters_schema();
+        let props = schema["properties"].as_object().unwrap();
+        assert!(props.contains_key("profile"), "sub_agent schema must have 'profile' field");
+    }
+
+    #[test]
+    fn swarm_spawn_schema_has_profile_field() {
+        let schema = ToolType::SwarmSpawn.parameters_schema();
+        let props = schema["properties"].as_object().unwrap();
+        assert!(props.contains_key("profile"), "swarm_spawn schema must have 'profile' field");
     }
 }
 

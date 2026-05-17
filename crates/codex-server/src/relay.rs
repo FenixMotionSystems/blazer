@@ -60,7 +60,7 @@ pub async fn relay_chat_completions(
         }
     };
 
-    let rx = provider.stream_completion(ChatInput { system, messages }, CancellationToken::new());
+    let rx = provider.stream_completion(ChatInput { system, messages, ..Default::default() }, CancellationToken::new());
 
     let sse = stream::unfold((rx, false), |(mut rx, mut finished)| async move {
         if finished {

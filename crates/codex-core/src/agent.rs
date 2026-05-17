@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -38,6 +39,7 @@ use crate::tools::{
     tool_type_from_name, McpToolEntry, ToolExecution, ToolExecutor, ToolType,
 };
 use crate::{builtin_agent_definition, AgentDefinition, PermissionMode};
+use crate::{GenerationConfig, UserAgentGenerationConfig};
 use async_trait::async_trait;
 // =============================================================================
 // Agent
@@ -119,6 +121,14 @@ pub struct Agent {
     // Model/provider metadata for JSONL persistence
     model_name: Option<String>,
     provider_id: Option<String>,
+
+    // Final merged generation config (builtin + user defaults + user per-type).
+    generation: GenerationConfig,
+
+    // User-defined agent profiles available to this agent.
+    user_profiles: BTreeMap<String, crate::UserAgentProfile>,
+    // Provider configs keyed by provider ID for profile-based routing.
+    provider_catalog: std::collections::HashMap<String, codex_common::llm::ProviderConfig>,
 
     // Cached token estimate (avoids O(N) disk read per turn)
     cached_context_token_estimate: usize,
@@ -946,6 +956,14 @@ impl Agent {
             let input = ChatInput {
                 system,
                 messages: self.windowed_history(),
+                temperature: self.generation.temperature,
+                top_p: self.generation.top_p,
+                top_k: self.generation.top_k,
+                presence_penalty: self.generation.presence_penalty,
+                min_p: self.generation.min_p,
+                chat_template_kwargs: self.generation.enable_thinking.map(|t| {
+                    serde_json::json!({"enable_thinking": t})
+                }),
             };
 
             // 3. Stream completion
@@ -1742,6 +1760,7 @@ impl Agent {
             ChatInput {
                 system: COMPACTION_PROMPT.to_string(),
                 messages: vec![ChatMessage::text("user", prompt)],
+                ..Default::default()
             },
             CancellationToken::new(),
         );
@@ -1813,10 +1832,28 @@ impl Agent {
     // -------------------------------------------------------------------------
 
     async fn handle_subagent_call(&self, args: &serde_json::Value) -> String {
-        let agent_type = args
-            .get("type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("execute");
+        let profile_name = args.get("profile").and_then(|v| v.as_str());
+        let (agent_type_str, child_provider, profile_gen_override): (String, Arc<dyn LlmProvider>, Option<GenerationConfig>) =
+            if let Some(pname) = profile_name {
+                match self.user_profiles.get(pname) {
+                    None => return format!("sub_agent: unknown profile '{pname}'"),
+                    Some(profile) => {
+                        let provider = match &profile.provider {
+                            Some(pid) => match self.provider_catalog.get(pid) {
+                                Some(cfg) => codex_common::llm::create_provider(cfg.clone()),
+                                None => return format!("sub_agent: provider '{pid}' not found for profile '{pname}'"),
+                            },
+                            None => Arc::clone(&self.main_provider),
+                        };
+                        (profile.base.clone(), provider, Some(profile.generation.clone()))
+                    }
+                }
+            } else {
+                let t = args.get("type").and_then(|v| v.as_str()).unwrap_or("execute").to_string();
+                (t, Arc::clone(&self.main_provider), None)
+            };
+        let agent_type = agent_type_str.as_str();
+
         let task = args
             .get("task")
             .and_then(|v| v.as_str())
@@ -1858,15 +1895,19 @@ impl Agent {
         let running_ref = Arc::clone(&self.running_subagents);
         let parent_tx = self.parent_injection_tx.clone();
 
-        let child = AgentBuilder::new()
-            .main_provider(main_provider)
+        let mut builder = AgentBuilder::new()
+            .main_provider(child_provider)
             .session_store_dir(subagent_dir)
             .session_id(session_id.clone())
             .workspace_dir(workspace)
             .is_subagent(true)
             .use_builtin_agent(agent_type)
             .injection_receiver(inject_rx)
-            .build(child_tx);
+            .provider_catalog(self.provider_catalog.clone());
+        if let Some(gen) = profile_gen_override {
+            builder = builder.profile_generation_override(gen);
+        }
+        let child = builder.build(child_tx);
 
         let mut child = match child {
             Ok(c) => c,
@@ -2105,6 +2146,7 @@ impl Agent {
                 "Be concise but complete — the agent needs to understand WHY, not just WHAT."
             ).to_string(),
             messages: vec![codex_common::llm::ChatMessage::text("user", &oracle_prompt)],
+            ..Default::default()
         };
 
         let mut rx = oracle.stream_completion(input, self.cancel.clone());
@@ -2257,10 +2299,28 @@ impl Agent {
             Some(w) => w.to_string(),
             None => return "swarm_spawn: missing workspace".into(),
         };
-        let agent_type = args
-            .get("agent_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("execute");
+
+        let profile_name = args.get("profile").and_then(|v| v.as_str());
+        let (agent_type_str, child_provider, profile_gen_override): (String, Arc<dyn LlmProvider>, Option<GenerationConfig>) =
+            if let Some(pname) = profile_name {
+                match self.user_profiles.get(pname) {
+                    None => return format!("swarm_spawn: unknown profile '{pname}'"),
+                    Some(profile) => {
+                        let provider = match &profile.provider {
+                            Some(pid) => match self.provider_catalog.get(pid) {
+                                Some(cfg) => codex_common::llm::create_provider(cfg.clone()),
+                                None => return format!("swarm_spawn: provider '{pid}' not found for profile '{pname}'"),
+                            },
+                            None => Arc::clone(&self.main_provider),
+                        };
+                        (profile.base.clone(), provider, Some(profile.generation.clone()))
+                    }
+                }
+            } else {
+                let t = args.get("agent_type").and_then(|v| v.as_str()).unwrap_or("execute").to_string();
+                (t, Arc::clone(&self.main_provider), None)
+            };
+        let agent_type = agent_type_str.as_str();
 
         let session_id = uuid::Uuid::new_v4().to_string();
         let workspace = std::path::PathBuf::from(&workspace_str);
@@ -2275,17 +2335,19 @@ impl Agent {
         let (child_tx, mut child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
         let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
-        let main_provider = Arc::clone(&self.main_provider);
-        let mut child = match AgentBuilder::new()
-            .main_provider(main_provider)
+        let mut builder = AgentBuilder::new()
+            .main_provider(child_provider)
             .session_store_dir(subagent_dir)
             .session_id(session_id.clone())
             .workspace_dir(workspace.clone())
             .is_subagent(true)
             .use_builtin_agent(agent_type)
             .injection_receiver(inject_rx)
-            .build(child_tx)
-        {
+            .provider_catalog(self.provider_catalog.clone());
+        if let Some(gen) = profile_gen_override {
+            builder = builder.profile_generation_override(gen);
+        }
+        let mut child = match builder.build(child_tx) {
             Ok(c) => c,
             Err(e) => return format!("swarm_spawn: failed to build agent: {e}"),
         };
@@ -2597,6 +2659,21 @@ fn suffix_prefix_len(s: &str, tag: &str) -> usize {
 // AgentBuilder
 // =============================================================================
 
+fn build_profile_listing(profiles: &BTreeMap<String, crate::UserAgentProfile>) -> String {
+    if profiles.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec![
+        "\n\n---\nAvailable agent profiles (from user config):".to_string(),
+    ];
+    for (name, profile) in profiles {
+        let provider_str = profile.provider.as_deref().unwrap_or("default provider");
+        lines.push(format!("- {} (base: {}, provider: {})", name, profile.base, provider_str));
+    }
+    lines.push("\nUse the `profile` field in sub_agent or swarm_spawn to select a profile. Omit to use the default provider.".to_string());
+    lines.join("\n")
+}
+
 pub struct AgentBuilder {
     config: AgentConfig,
     main_provider: Option<Arc<dyn LlmProvider>>,
@@ -2622,9 +2699,12 @@ pub struct AgentBuilder {
     cancel_token: Option<CancellationToken>,
     model_name: Option<String>,
     provider_id: Option<String>,
+    user_generation: Option<UserAgentGenerationConfig>,
     exa_api_key: Option<String>,
     server_tool_base_url: Option<String>,
     swarm_events_tx: Option<tokio::sync::mpsc::UnboundedSender<(String, crate::protocol::AgentMessage)>>,
+    provider_catalog: std::collections::HashMap<String, codex_common::llm::ProviderConfig>,
+    profile_generation_override: Option<GenerationConfig>,
 }
 
 impl AgentBuilder {
@@ -2654,9 +2734,12 @@ impl AgentBuilder {
             cancel_token: None,
             model_name: None,
             provider_id: None,
+            user_generation: None,
             exa_api_key: None,
             server_tool_base_url: None,
             swarm_events_tx: None,
+            provider_catalog: std::collections::HashMap::new(),
+            profile_generation_override: None,
         }
     }
 
@@ -2667,6 +2750,11 @@ impl AgentBuilder {
 
     pub fn provider_id(mut self, id: String) -> Self {
         self.provider_id = Some(id);
+        self
+    }
+
+    pub fn user_generation(mut self, config: UserAgentGenerationConfig) -> Self {
+        self.user_generation = Some(config);
         self
     }
 
@@ -2829,6 +2917,16 @@ impl AgentBuilder {
         self
     }
 
+    pub fn provider_catalog(mut self, catalog: std::collections::HashMap<String, codex_common::llm::ProviderConfig>) -> Self {
+        self.provider_catalog = catalog;
+        self
+    }
+
+    pub fn profile_generation_override(mut self, gen: GenerationConfig) -> Self {
+        self.profile_generation_override = Some(gen);
+        self
+    }
+
     pub fn build(self, event_tx: mpsc::Sender<AgentMessage>) -> anyhow::Result<Agent> {
         let AgentBuilder {
             config,
@@ -2855,9 +2953,12 @@ impl AgentBuilder {
             cancel_token,
          model_name,
             provider_id,
+            user_generation,
             exa_api_key,
             server_tool_base_url,
             swarm_events_tx,
+            provider_catalog,
+            profile_generation_override,
         } = self;
         let main_provider =
             main_provider.ok_or_else(|| anyhow::anyhow!("main_provider is required"))?;
@@ -2933,6 +3034,22 @@ impl AgentBuilder {
             }
             _ => format!("{}\n\n{}", mode_block, system_prompt),
         };
+
+        // Inject profile listing into coordinator system prompt (not for sub-agents)
+        let system_prompt = if !is_subagent {
+            if let Some(ref ucfg) = user_generation {
+                if !ucfg.profiles.is_empty() {
+                    format!("{}{}", system_prompt, build_profile_listing(&ucfg.profiles))
+                } else {
+                    system_prompt
+                }
+            } else {
+                system_prompt
+            }
+        } else {
+            system_prompt
+        };
+
     let prompt_tools = prompt_tools_from_host_manifest(host_capabilities_manifest.as_deref());
     let mut prompt_tools = prompt_tools;
         if mcp_summary_hint.is_some() && !prompt_tools.contains(&ToolType::McpCall) {
@@ -2964,6 +3081,26 @@ impl AgentBuilder {
         // The builder's external injection_tx (if any) is kept separate for other use cases.
         let (tool_tx, tool_rx) = mpsc::unbounded_channel::<String>();
         let parent_injection_tx = tool_tx.clone();
+
+        // Four-layer merge: builtin → user defaults → user per-type → profile override
+        let generation = {
+            let builtin = agent_definition
+                .as_ref()
+                .map(|d| d.generation.clone())
+                .unwrap_or_default();
+            let agent_name = agent_definition.as_ref().map(|d| d.name.as_str()).unwrap_or("");
+            let merged = if let Some(ref ucfg) = user_generation {
+                let with_defaults = builtin.merge(ucfg.defaults.clone());
+                with_defaults.merge(ucfg.per_type.get(agent_name).cloned().unwrap_or_default())
+            } else {
+                builtin
+            };
+            if let Some(profile_gen) = profile_generation_override {
+                merged.merge(profile_gen)
+            } else {
+                merged
+            }
+        };
 
         Ok(Agent {
             config,
@@ -3015,6 +3152,12 @@ impl AgentBuilder {
             swarm_context: None,
             model_name,
             provider_id,
+            generation,
+            user_profiles: user_generation
+                .as_ref()
+                .map(|ucfg| ucfg.profiles.clone())
+                .unwrap_or_default(),
+            provider_catalog,
             cached_context_token_estimate: current_tokens,
         })
     }
@@ -3145,6 +3288,34 @@ impl Agent {
         }
 
         windowed
+    }
+}
+
+#[cfg(test)]
+mod profile_listing_tests {
+    use super::*;
+    use crate::{UserAgentProfile, UserAgentGenerationConfig};
+
+    #[test]
+    fn profile_listing_appended_to_system_prompt() {
+        let mut profiles: BTreeMap<String, UserAgentProfile> = BTreeMap::new();
+        profiles.insert("fast-explore".into(), UserAgentProfile {
+            base: "explore".into(),
+            provider: Some("deepseek".into()),
+            ..Default::default()
+        });
+        profiles.insert("local-exec".into(), UserAgentProfile {
+            base: "execute".into(),
+            provider: None,
+            ..Default::default()
+        });
+        let ucfg = UserAgentGenerationConfig { profiles, ..Default::default() };
+        let listing = build_profile_listing(&ucfg.profiles);
+        assert!(listing.contains("fast-explore"), "listing must include 'fast-explore'");
+        assert!(listing.contains("explore"), "listing must include base type");
+        assert!(listing.contains("deepseek"), "listing must include provider id");
+        assert!(listing.contains("local-exec"), "listing must include 'local-exec'");
+        assert!(listing.contains("default provider"), "listing must note default provider");
     }
 }
 

@@ -86,6 +86,7 @@ pub async fn send_message(
     let chat_input = ChatInput {
         system: system_prompt,
         messages: history,
+        ..Default::default()
     };
 
     // 5. Create cancellation token
