@@ -33,6 +33,40 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 // =============================================================================
+// Provider error normalization (free functions, shared across clients)
+// =============================================================================
+
+fn normalize_stream_error_impl(error: &str) -> String {
+    use crate::provider_error::{classify, ProviderErrorKind};
+
+    let lowered = error.to_ascii_lowercase();
+    if error.contains("invalid type: integer `429`")
+        || lowered.contains("429 too many requests")
+        || lowered.contains("status code 429")
+        || lowered.contains("http 429")
+        || lowered.contains("rate limit")
+    {
+        return "provider returned HTTP 429 (rate limited or quota exceeded)".into();
+    }
+
+    if classify(None, error) == ProviderErrorKind::ContextOverflow {
+        return format!("context window exceeded: {}", error);
+    }
+
+    error.to_string()
+}
+
+fn normalize_http_error_impl(status: u16, body: &str) -> String {
+    use crate::provider_error::{classify, describe, ProviderErrorKind};
+
+    let kind = classify(Some(status), body);
+    match kind {
+        ProviderErrorKind::Other => format!("HTTP {}: {}", status, body),
+        _ => format!("HTTP {} ({}): {}", status, describe(kind), body),
+    }
+}
+
+// =============================================================================
 // Shared input / output types
 // =============================================================================
 
@@ -801,17 +835,11 @@ impl OpenAiCompatClient {
     }
 
     fn normalize_stream_error(error: &str) -> String {
-        let lowered = error.to_ascii_lowercase();
-        if error.contains("invalid type: integer `429`")
-            || lowered.contains("429 too many requests")
-            || lowered.contains("status code 429")
-            || lowered.contains("http 429")
-            || lowered.contains("rate limit")
-        {
-            return "provider returned HTTP 429 (rate limited or quota exceeded)".into();
-        }
+        normalize_stream_error_impl(error)
+    }
 
-        error.to_string()
+    fn normalize_http_error(status: u16, body: &str) -> String {
+        normalize_http_error_impl(status, body)
     }
 
     fn should_retry_send_error(error: &str) -> bool {
@@ -1056,7 +1084,7 @@ impl LlmProvider for OpenAiCompatClient {
                                     continue;
                                 }
 
-                                return Err(format!("HTTP {}: {}", status, snippet));
+                                return Err(Self::normalize_http_error(status, &snippet));
                             }
                             Err(error) => {
                                 let message = Self::normalize_stream_error(&error.to_string());
@@ -1473,7 +1501,7 @@ impl LlmProvider for AnthropicCompatClient {
                     let status = resp.status().as_u16();
                     let body = resp.text().await.unwrap_or_default();
                     let snippet: String = body.chars().take(300).collect();
-                    return Err(format!("HTTP {}: {}", status, snippet));
+                    return Err(normalize_http_error_impl(status, &snippet));
                 }
 
                 let mut stream = resp.bytes_stream();
