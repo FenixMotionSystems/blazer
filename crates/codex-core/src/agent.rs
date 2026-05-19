@@ -132,6 +132,34 @@ pub struct Agent {
 
     // Cached token estimate (avoids O(N) disk read per turn)
     cached_context_token_estimate: usize,
+
+    // Doom-loop detection: signatures of the last few tool-call batches.
+    // If three consecutive batches produce the same signature, we force user
+    // approval before executing again to break the loop.
+    recent_toolcall_signatures: std::collections::VecDeque<String>,
+}
+
+// =============================================================================
+// Doom-loop detection helpers (free functions for testability)
+// =============================================================================
+
+fn batch_signature(tool_calls: &[crate::tools::parser::ToolCallRequest]) -> String {
+    tool_calls
+        .iter()
+        .map(|c| format!("{}|{}", c.name, c.arguments))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn push_signature(sigs: &mut std::collections::VecDeque<String>, sig: String) {
+    while sigs.len() >= 3 {
+        sigs.pop_front();
+    }
+    sigs.push_back(sig);
+}
+
+fn is_doom_loop(sigs: &std::collections::VecDeque<String>) -> bool {
+    sigs.len() == 3 && sigs.iter().all(|s| s == &sigs[0])
 }
 
 #[async_trait]
@@ -1117,6 +1145,19 @@ impl Agent {
                 return Ok(());
             }
 
+            // Doom-loop detection: if this batch of tool calls matches the previous
+            // two batches, the model is stuck. Force user approval to break the cycle.
+            let doom_loop_detected = {
+                let batch_sig = batch_signature(&tool_calls);
+                push_signature(&mut self.recent_toolcall_signatures, batch_sig);
+                is_doom_loop(&self.recent_toolcall_signatures)
+            };
+            if doom_loop_detected {
+                tracing::warn!(
+                    "doom loop detected: same tool batch repeated 3 times, forcing approval"
+                );
+            }
+
             // 6. Execute each tool call, collect results
             let mut tool_results_block = String::new();
 
@@ -1149,7 +1190,7 @@ impl Agent {
                     continue;
                 }
 
-                let requires_approval = self.tool_requires_approval(&tool_type);
+                let requires_approval = self.tool_requires_approval(&tool_type) || doom_loop_detected;
                 let mut approval_origin = if requires_approval {
                     "pending_user_approval".to_string()
                 } else {
@@ -3159,6 +3200,7 @@ impl AgentBuilder {
                 .unwrap_or_default(),
             provider_catalog,
             cached_context_token_estimate: current_tokens,
+            recent_toolcall_signatures: std::collections::VecDeque::with_capacity(3),
         })
     }
 }
@@ -3383,5 +3425,88 @@ mod swarm_tests {
         assert!(notification.contains("abc12345"));
         assert!(notification.contains("def67890"));
         assert!(notification.contains("Sending API schema"));
+    }
+}
+
+#[cfg(test)]
+mod doom_loop_tests {
+    use super::*;
+    use crate::tools::parser::ToolCallRequest;
+    use std::collections::VecDeque;
+
+    fn call(name: &str, args: serde_json::Value) -> ToolCallRequest {
+        ToolCallRequest {
+            name: name.into(),
+            arguments: args,
+        }
+    }
+
+    #[test]
+    fn no_loop_with_fewer_than_three() {
+        let mut sigs = VecDeque::new();
+        push_signature(&mut sigs, "a".into());
+        push_signature(&mut sigs, "a".into());
+        assert!(!is_doom_loop(&sigs));
+    }
+
+    #[test]
+    fn detects_three_identical() {
+        let mut sigs = VecDeque::new();
+        push_signature(&mut sigs, "a".into());
+        push_signature(&mut sigs, "a".into());
+        push_signature(&mut sigs, "a".into());
+        assert!(is_doom_loop(&sigs));
+    }
+
+    #[test]
+    fn no_loop_on_three_distinct() {
+        let mut sigs = VecDeque::new();
+        push_signature(&mut sigs, "a".into());
+        push_signature(&mut sigs, "b".into());
+        push_signature(&mut sigs, "c".into());
+        assert!(!is_doom_loop(&sigs));
+    }
+
+    #[test]
+    fn no_loop_when_streak_broken() {
+        let mut sigs = VecDeque::new();
+        push_signature(&mut sigs, "a".into());
+        push_signature(&mut sigs, "a".into());
+        push_signature(&mut sigs, "b".into());
+        assert!(!is_doom_loop(&sigs));
+    }
+
+    #[test]
+    fn cap_at_three_evicts_oldest() {
+        let mut sigs = VecDeque::new();
+        push_signature(&mut sigs, "a".into());
+        push_signature(&mut sigs, "a".into());
+        push_signature(&mut sigs, "a".into());
+        push_signature(&mut sigs, "b".into());
+        assert_eq!(sigs.len(), 3);
+        assert!(!is_doom_loop(&sigs));
+    }
+
+    #[test]
+    fn signature_distinguishes_args() {
+        let s1 = batch_signature(&[call("read_file", serde_json::json!({"path": "a.rs"}))]);
+        let s2 = batch_signature(&[call("read_file", serde_json::json!({"path": "b.rs"}))]);
+        assert_ne!(s1, s2);
+    }
+
+    #[test]
+    fn signature_distinguishes_names() {
+        let s1 = batch_signature(&[call("read_file", serde_json::json!({"path": "a.rs"}))]);
+        let s2 = batch_signature(&[call("edit_file", serde_json::json!({"path": "a.rs"}))]);
+        assert_ne!(s1, s2);
+    }
+
+    #[test]
+    fn signature_stable_for_same_batch() {
+        let batch = [
+            call("read_file", serde_json::json!({"path": "a.rs"})),
+            call("read_file", serde_json::json!({"path": "b.rs"})),
+        ];
+        assert_eq!(batch_signature(&batch), batch_signature(&batch));
     }
 }
