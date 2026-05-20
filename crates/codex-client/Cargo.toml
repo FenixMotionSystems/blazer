@@ -38,6 +38,7 @@ ignore.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+toml_edit = "0.22"
 
 # HTTP client (LLM streaming)
 reqwest.workspace = true
@@ -64,3 +65,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Config directory
 dirs = "5.0"
+
+[dev-dependencies]
+tempfile = "3"

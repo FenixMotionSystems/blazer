@@ -1,0 +1,431 @@
+//! App-level handlers for the `/agents` modal family.
+
+use super::agents_config_io::{
+    append_profile_to_path, builtin_agent_names, config_path, load_profiles_from_path,
+    remove_profile_from_path, validate_base, validate_profile_name, AgentsConfigError, NewProfile,
+};
+use super::modals::{AgentNewModal, AgentsListModal, AppModal};
+use super::App;
+use codex_common::llm::load_direct_provider_catalog;
+
+impl App {
+    /// Open the `/agents` list modal. Loads profiles from disk; on parse
+    /// failure surfaces the error in the chat and does not open the modal.
+    pub(super) fn open_agents_list(&mut self) {
+        let path = config_path();
+        let profiles = match load_profiles_from_path(&path) {
+            Ok(p) => p,
+            Err(e) => {
+                self.push_system_message(format!(
+                    "/agents: error reading {}: {}",
+                    path.display(),
+                    e
+                ));
+                return;
+            }
+        };
+        self.modal = Some(AppModal::AgentsList(AgentsListModal::new(profiles)));
+        self.modal_scroll = 0;
+    }
+
+    /// Open the create-profile modal. Looks up builtin agent names and
+    /// the direct-provider catalog so dropdowns are populated.
+    pub(super) fn open_agent_new_from_list(&mut self) {
+        let base_options: Vec<String> = {
+            let mut v = builtin_agent_names();
+            v.sort();
+            v
+        };
+        let cwd = std::env::current_dir().ok();
+        let provider_options: Vec<String> = load_direct_provider_catalog(cwd.as_deref())
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        self.modal = Some(AppModal::AgentNew(AgentNewModal::new(
+            base_options,
+            provider_options,
+        )));
+    }
+
+    /// Move selection in the list modal. Returns true if consumed.
+    pub(super) fn move_agents_list_selection(&mut self, delta: isize) -> bool {
+        let Some(AppModal::AgentsList(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        if delta < 0 {
+            for _ in 0..(-delta) {
+                modal.move_up();
+            }
+        } else {
+            for _ in 0..delta {
+                modal.move_down();
+            }
+        }
+        true
+    }
+
+    /// Handle an action key inside the agents list. Returns true if handled.
+    pub(super) fn agents_list_action(&mut self, key: char) -> bool {
+        // Borrow short to decide what to do without holding the borrow.
+        let action = {
+            let Some(AppModal::AgentsList(modal)) = self.modal.as_ref() else {
+                return false;
+            };
+            match key {
+                'n' | 'N' => Some(ListAction::New),
+                'd' | 'D' => modal.selected_name().map(ListAction::DeleteConfirm),
+                'e' | 'E' => Some(ListAction::EditNotImplemented),
+                _ => None,
+            }
+        };
+        match action {
+            Some(ListAction::New) => {
+                self.open_agent_new_from_list();
+                true
+            }
+            Some(ListAction::DeleteConfirm(name)) => {
+                if let Some(AppModal::AgentsList(modal)) = self.modal.take() {
+                    self.modal = Some(AppModal::AgentDeleteConfirm {
+                        name,
+                        return_to: Box::new(modal),
+                    });
+                }
+                true
+            }
+            Some(ListAction::EditNotImplemented) => {
+                if let Some(AppModal::AgentsList(modal)) = self.modal.as_mut() {
+                    modal.status = Some(
+                        "edit not implemented yet — use external editor for now"
+                            .into(),
+                    );
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Confirm Y at the delete confirmation modal. Returns true if the
+    /// action was consumed.
+    pub(super) fn agent_delete_confirm(&mut self) -> bool {
+        let (name, return_to) = match self.modal.take() {
+            Some(AppModal::AgentDeleteConfirm { name, return_to }) => (name, *return_to),
+            other => {
+                // Put it back if it was something else.
+                self.modal = other;
+                return false;
+            }
+        };
+        let path = config_path();
+        match remove_profile_from_path(&path, &name) {
+            Ok(()) => {
+                // Reload the list to reflect the deletion.
+                let profiles = load_profiles_from_path(&path).unwrap_or_default();
+                let mut list = AgentsListModal::new(profiles);
+                list.status = Some(format!("Profile '{}' deleted", name));
+                // Preserve selection if possible.
+                if list.profiles.is_empty() {
+                    list.selected = 0;
+                } else {
+                    list.selected = return_to.selected.min(list.profiles.len() - 1);
+                }
+                self.modal = Some(AppModal::AgentsList(list));
+            }
+            Err(e) => {
+                let mut list = return_to;
+                list.status = Some(format!("Delete failed: {}", e));
+                self.modal = Some(AppModal::AgentsList(list));
+            }
+        }
+        true
+    }
+
+    /// Cancel from the delete confirmation. Returns true if handled.
+    pub(super) fn agent_delete_cancel(&mut self) -> bool {
+        let Some(AppModal::AgentDeleteConfirm { return_to, .. }) = self.modal.take() else {
+            return false;
+        };
+        self.modal = Some(AppModal::AgentsList(*return_to));
+        true
+    }
+
+    /// Validate the form and persist. On success, transitions back to the
+    /// list modal with a status message. On failure, stores an error on
+    /// the modal and leaves it open. Returns true when handled.
+    pub(super) fn agent_new_save(&mut self) -> bool {
+        let Some(AppModal::AgentNew(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        // Pull values out into owned types.
+        let name = modal.name.trim().to_string();
+        let base = modal
+            .selected_base()
+            .map(str::to_string)
+            .unwrap_or_default();
+        let provider = modal.selected_provider().map(str::to_string);
+        let description = if modal.description.trim().is_empty() {
+            None
+        } else {
+            Some(modal.description.trim().to_string())
+        };
+        let system_prompt = if modal.system_prompt.trim().is_empty() {
+            None
+        } else {
+            Some(modal.system_prompt.clone())
+        };
+        let max_iterations: Option<usize> = if modal.max_iterations.trim().is_empty() {
+            None
+        } else {
+            match modal.max_iterations.parse::<usize>() {
+                Ok(n) if n > 0 => Some(n),
+                Ok(_) => {
+                    modal.error =
+                        Some("Max iterations must be a positive integer".into());
+                    return true;
+                }
+                Err(_) => {
+                    modal.error = Some("Max iterations must be a positive integer".into());
+                    return true;
+                }
+            }
+        };
+
+        // Validate first using the existing profiles on disk.
+        let path = config_path();
+        let existing = load_profiles_from_path(&path)
+            .map(|v| v.into_iter().map(|p| p.name).collect::<Vec<_>>())
+            .unwrap_or_default();
+        if let Err(e) = validate_profile_name(&name, &existing) {
+            modal.error = Some(format!("{}", e));
+            return true;
+        }
+        if let Err(e) = validate_base(&base) {
+            modal.error = Some(format!("{}", e));
+            return true;
+        }
+        // Provider, if specified, must exist in the catalog.
+        if let Some(p) = provider.as_deref() {
+            let cwd = std::env::current_dir().ok();
+            let known: Vec<String> = load_direct_provider_catalog(cwd.as_deref())
+                .into_iter()
+                .map(|e| e.id)
+                .collect();
+            if !known.iter().any(|id| id == p) {
+                modal.error = Some(format!("Provider '{}' is not in the catalog", p));
+                return true;
+            }
+        }
+
+        let new = NewProfile {
+            name: name.clone(),
+            base,
+            provider,
+            description,
+            system_prompt,
+            max_iterations,
+        };
+        match append_profile_to_path(&path, &new) {
+            Ok(()) => {
+                // Build the post-save list modal and message.
+                let profiles = load_profiles_from_path(&path).unwrap_or_default();
+                let selected = profiles
+                    .iter()
+                    .position(|p| p.name == name)
+                    .unwrap_or(0);
+                let mut list = AgentsListModal::new(profiles);
+                list.selected = selected;
+                list.status = Some(format!(
+                    "Profile '{}' created at {}",
+                    name,
+                    path.display()
+                ));
+                self.modal = Some(AppModal::AgentsList(list));
+                true
+            }
+            Err(AgentsConfigError::Validation(msg)) => {
+                if let Some(AppModal::AgentNew(modal)) = self.modal.as_mut() {
+                    modal.error = Some(msg);
+                }
+                true
+            }
+            Err(e) => {
+                if let Some(AppModal::AgentNew(modal)) = self.modal.as_mut() {
+                    modal.error = Some(format!("Write failed: {}", e));
+                }
+                true
+            }
+        }
+    }
+
+    /// Handle Tab/Shift+Tab cycling inside the new modal. Returns true if consumed.
+    pub(super) fn agent_new_cycle_field(&mut self, reverse: bool) -> bool {
+        let Some(AppModal::AgentNew(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        if reverse {
+            modal.focus_prev();
+        } else {
+            modal.focus_next();
+        }
+        true
+    }
+
+    /// Cycle dropdown value with arrow keys. Returns true if consumed.
+    pub(super) fn agent_new_cycle_dropdown(&mut self, delta: isize) -> bool {
+        let Some(AppModal::AgentNew(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        modal.cycle_dropdown(delta)
+    }
+
+    /// Route a typed character into the focused field. Returns true if consumed.
+    pub(super) fn agent_new_type_char(&mut self, c: char) -> bool {
+        let Some(AppModal::AgentNew(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        modal.type_char(c);
+        modal.error = None;
+        true
+    }
+
+    /// Backspace in the focused field. Returns true if consumed.
+    pub(super) fn agent_new_backspace(&mut self) -> bool {
+        let Some(AppModal::AgentNew(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        modal.backspace();
+        modal.error = None;
+        true
+    }
+
+}
+
+enum ListAction {
+    New,
+    DeleteConfirm(String),
+    EditNotImplemented,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::agents_config_io::{
+        append_profile_to_path, load_profiles_from_path, NewProfile,
+    };
+    use super::super::modals::{AgentFormField, AgentNewModal, AgentsListModal};
+    use tempfile::tempdir;
+
+    #[test]
+    fn tab_cycles_fields() {
+        let mut m = AgentNewModal::new(vec!["plan".into()], vec!["openai".into()]);
+        assert_eq!(m.focused_field, AgentFormField::Name);
+        m.focus_next();
+        assert_eq!(m.focused_field, AgentFormField::Base);
+        m.focus_next();
+        assert_eq!(m.focused_field, AgentFormField::Provider);
+        m.focus_next();
+        assert_eq!(m.focused_field, AgentFormField::Description);
+        m.focus_next();
+        assert_eq!(m.focused_field, AgentFormField::SystemPrompt);
+        m.focus_next();
+        assert_eq!(m.focused_field, AgentFormField::MaxIterations);
+        m.focus_next();
+        assert_eq!(m.focused_field, AgentFormField::Name);
+
+        m.focus_prev();
+        assert_eq!(m.focused_field, AgentFormField::MaxIterations);
+    }
+
+    #[test]
+    fn dropdown_cycles_only_for_dropdown_fields() {
+        let mut m =
+            AgentNewModal::new(vec!["plan".into(), "execute".into()], vec!["openai".into()]);
+        m.focused_field = AgentFormField::Name;
+        assert!(!m.cycle_dropdown(1));
+        m.focused_field = AgentFormField::Base;
+        assert!(m.cycle_dropdown(1));
+        assert_eq!(m.base_index, 1);
+        m.cycle_dropdown(1); // wraps to 0
+        assert_eq!(m.base_index, 0);
+    }
+
+    #[test]
+    fn provider_inherit_returns_none() {
+        let m = AgentNewModal::new(vec!["plan".into()], vec!["openai".into()]);
+        // index 0 == "(inherit)"
+        assert!(m.selected_provider().is_none());
+    }
+
+    #[test]
+    fn type_char_routes_to_active_field() {
+        let mut m = AgentNewModal::new(vec!["plan".into()], vec![]);
+        m.focused_field = AgentFormField::Name;
+        m.type_char('a');
+        m.type_char('b');
+        assert_eq!(m.name, "ab");
+        m.focused_field = AgentFormField::MaxIterations;
+        // Non-digits are filtered out for max_iterations.
+        m.type_char('x');
+        assert_eq!(m.max_iterations, "");
+        m.type_char('1');
+        m.type_char('5');
+        assert_eq!(m.max_iterations, "15");
+    }
+
+    #[test]
+    fn list_modal_navigation_bounds() {
+        use super::super::agents_config_io::ProfileEntry;
+        let mut m = AgentsListModal::new(vec![
+            ProfileEntry {
+                name: "a".into(),
+                base: "plan".into(),
+                provider: None,
+                description: None,
+            },
+            ProfileEntry {
+                name: "b".into(),
+                base: "plan".into(),
+                provider: None,
+                description: None,
+            },
+        ]);
+        m.move_up();
+        assert_eq!(m.selected, 0);
+        m.move_down();
+        assert_eq!(m.selected, 1);
+        m.move_down();
+        assert_eq!(m.selected, 1);
+    }
+
+    #[test]
+    fn save_with_valid_data_writes_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("codex-server.toml");
+        let new = NewProfile {
+            name: "ok_profile".into(),
+            base: "plan".into(),
+            provider: None,
+            description: None,
+            system_prompt: None,
+            max_iterations: Some(10),
+        };
+        append_profile_to_path(&path, &new).unwrap();
+        let profiles = load_profiles_from_path(&path).unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "ok_profile");
+    }
+
+    #[test]
+    fn save_with_invalid_name_does_not_write() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("codex-server.toml");
+        // "plan" collides with a builtin.
+        let new = NewProfile {
+            name: "plan".into(),
+            base: "plan".into(),
+            ..Default::default()
+        };
+        let result = append_profile_to_path(&path, &new);
+        assert!(result.is_err());
+        assert!(!path.exists());
+    }
+}

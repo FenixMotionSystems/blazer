@@ -13,6 +13,8 @@ pub mod subagent_names;
 
 pub mod render;
 
+mod agents_config_io;
+mod app_agents_modal;
 mod app_click;
 mod app_client_config;
 mod app_command_menu;
@@ -2135,6 +2137,34 @@ impl App {
                     self.push_system_message(error);
                 }
             }
+            "/agents" | "/ag" => {
+                // Sub-commands: `/agents new`, `/agents delete <name>`,
+                // otherwise open the list modal.
+                match (parts.get(1).copied(), parts.get(2).copied()) {
+                    (Some("new"), _) => {
+                        self.open_agents_list();
+                        self.open_agent_new_from_list();
+                    }
+                    (Some("delete"), Some(name)) => {
+                        let name = name.to_string();
+                        let path = crate::tui::agents_config_io::config_path();
+                        match crate::tui::agents_config_io::remove_profile_from_path(
+                            &path, &name,
+                        ) {
+                            Ok(()) => self.push_system_message(format!(
+                                "Profile '{}' deleted from {}",
+                                name,
+                                path.display()
+                            )),
+                            Err(e) => self.push_system_message(format!(
+                                "/agents delete: {}",
+                                e
+                            )),
+                        }
+                    }
+                    _ => self.open_agents_list(),
+                }
+            }
             "/ask" | "/a" => {
                 match parse_ask_command(cmd) {
                     Ok((profile, question)) => {
@@ -2701,6 +2731,8 @@ pub async fn run_app<B: Backend>(
                                             let _ = tx.send(HostMessage::RejectTool { tool_id });
                                         }
                                     }
+                                } else if app.agent_delete_cancel() {
+                                    // delete-confirm Esc → back to list, modal stays open
                                 } else if app.modal.is_some() {
                                     app.close_modal();
                                 } else if app.mention_popup_selected.is_some() {
@@ -2837,6 +2869,24 @@ pub async fn run_app<B: Backend>(
                                 if app.confirm_revert_picker() {
                                     continue;
                                 }
+                                if matches!(app.modal.as_ref(), Some(AppModal::AgentDeleteConfirm { .. })) {
+                                    app.agent_delete_confirm();
+                                    continue;
+                                }
+                                if matches!(app.modal.as_ref(), Some(AppModal::AgentNew(_))) {
+                                    app.agent_new_save();
+                                    continue;
+                                }
+                                if matches!(app.modal.as_ref(), Some(AppModal::AgentsList(_))) {
+                                    // Enter on a selected profile is a no-op for now (edit
+                                    // not yet implemented). Show the status hint.
+                                    if let Some(AppModal::AgentsList(modal)) = app.modal.as_mut() {
+                                        modal.status = Some(
+                                            "edit not implemented yet — use external editor".into(),
+                                        );
+                                    }
+                                    continue;
+                                }
                                 if let Some(AppModal::SwarmSpawnApproval(m)) = app.modal.clone() {
                                     let tool_id = m.tool_id.clone();
                                     let session_id = m.session_id.clone();
@@ -2970,6 +3020,29 @@ pub async fn run_app<B: Backend>(
                                 if matches!(app.modal.as_ref(), Some(AppModal::RevertPicker(_))) {
                                     continue;
                                 }
+                                // Agents delete confirmation: Y/y confirm, anything else
+                                // (Esc handled separately) cancels back to the list.
+                                if matches!(
+                                    app.modal.as_ref(),
+                                    Some(AppModal::AgentDeleteConfirm { .. })
+                                ) {
+                                    if c == 'y' || c == 'Y' {
+                                        app.agent_delete_confirm();
+                                    } else if c == 'n' || c == 'N' {
+                                        app.agent_delete_cancel();
+                                    }
+                                    continue;
+                                }
+                                // Agents list: route action keys.
+                                if matches!(app.modal.as_ref(), Some(AppModal::AgentsList(_))) {
+                                    app.agents_list_action(c);
+                                    continue;
+                                }
+                                // Agents new: route chars into the focused field.
+                                if matches!(app.modal.as_ref(), Some(AppModal::AgentNew(_))) {
+                                    app.agent_new_type_char(c);
+                                    continue;
+                                }
                             }
                             if app.modal.is_none() && app.startup_complete {
                                 // Route characters to deny input box when active
@@ -3085,6 +3158,9 @@ pub async fn run_app<B: Backend>(
                             word_delete_left(&mut app);
                         }
                         (KeyCode::Backspace, _) => {
+                            if app.agent_new_backspace() {
+                                continue;
+                            }
                             if app.update_model_picker_filter(None, true) {
                                 continue;
                             }
@@ -3238,6 +3314,9 @@ pub async fn run_app<B: Backend>(
                             app.set_input_cursor(new_cursor, true);
                         }
                         (KeyCode::Left, KeyModifiers::NONE) => {
+                            if app.agent_new_cycle_dropdown(-1) {
+                                continue;
+                            }
                             if app.modal.is_none() {
                                 let input = app
                                     .active_session()
@@ -3248,6 +3327,10 @@ pub async fn run_app<B: Backend>(
                             }
                         }
                         (KeyCode::Tab, modifiers) => {
+                            // Cycle agent form fields if AgentNew modal is open.
+                            if app.agent_new_cycle_field(modifiers.contains(KeyModifiers::SHIFT)) {
+                                continue;
+                            }
                             if app.move_model_picker_selection(
                                 if modifiers.contains(KeyModifiers::SHIFT) {
                                     -1
@@ -3396,6 +3479,9 @@ pub async fn run_app<B: Backend>(
                             app.set_input_cursor(new_cursor, true);
                         }
                         (KeyCode::Right, KeyModifiers::NONE) => {
+                            if app.agent_new_cycle_dropdown(1) {
+                                continue;
+                            }
                             if app.modal.is_none() {
                                 let input = app
                                     .active_session()
@@ -3443,6 +3529,8 @@ pub async fn run_app<B: Backend>(
                             } else if app.move_mcp_picker_selection(-1) {
                                 continue;
                             } else if app.move_revert_picker_selection(-1) {
+                                continue;
+                            } else if app.move_agents_list_selection(-1) {
                                 continue;
                             } else if app.mention_popup_selected.is_some() {
                                 let mentions = app.filtered_mentions();
@@ -3518,6 +3606,8 @@ pub async fn run_app<B: Backend>(
                             } else if app.move_mcp_picker_selection(1) {
                                 continue;
                             } else if app.move_revert_picker_selection(1) {
+                                continue;
+                            } else if app.move_agents_list_selection(1) {
                                 continue;
                             } else if app.mention_popup_selected.is_some() {
                                 let mentions = app.filtered_mentions();

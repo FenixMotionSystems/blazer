@@ -58,6 +58,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "a",
         "Ask an oracle profile a question without crafting the tool call yourself",
     ),
+    (
+        "agents",
+        "ag",
+        "Gestionar agent profiles (crear / borrar / listar)",
+    ),
     ("help", "h", "Mostrar comandos disponibles"),
 ];
 

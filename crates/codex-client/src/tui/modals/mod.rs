@@ -1,3 +1,4 @@
+use crate::tui::agents_config_io::ProfileEntry;
 use crate::tui::models::*;
 use crate::tui::theme::Theme;
 use crate::tui::tools_ui::ToolModal;
@@ -25,6 +26,203 @@ pub enum AppModal {
     ImagePreview(String),
     SwarmSpawnApproval(SwarmSpawnApprovalModal),
     RevertPicker(RevertPickerModal),
+    AgentsList(AgentsListModal),
+    AgentNew(AgentNewModal),
+    AgentDeleteConfirm {
+        name: String,
+        return_to: Box<AgentsListModal>,
+    },
+}
+
+/// One field in the create-profile form. Order here defines Tab traversal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentFormField {
+    Name,
+    Base,
+    Provider,
+    Description,
+    SystemPrompt,
+    MaxIterations,
+}
+
+impl AgentFormField {
+    pub const ALL: &'static [AgentFormField] = &[
+        AgentFormField::Name,
+        AgentFormField::Base,
+        AgentFormField::Provider,
+        AgentFormField::Description,
+        AgentFormField::SystemPrompt,
+        AgentFormField::MaxIterations,
+    ];
+
+    pub fn next(self) -> AgentFormField {
+        let idx = Self::ALL.iter().position(|f| *f == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> AgentFormField {
+        let idx = Self::ALL.iter().position(|f| *f == self).unwrap_or(0);
+        let n = Self::ALL.len();
+        Self::ALL[(idx + n - 1) % n]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Base => "Base",
+            Self::Provider => "Provider",
+            Self::Description => "Description",
+            Self::SystemPrompt => "System prompt",
+            Self::MaxIterations => "Max iterations",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentsListModal {
+    pub profiles: Vec<ProfileEntry>,
+    pub selected: usize,
+    /// Optional message shown in the footer (e.g. "Profile 'x' created at ...").
+    pub status: Option<String>,
+}
+
+impl AgentsListModal {
+    pub fn new(profiles: Vec<ProfileEntry>) -> Self {
+        Self {
+            profiles,
+            selected: 0,
+            status: None,
+        }
+    }
+
+    pub fn move_up(&mut self) {
+        if self.selected > 0 {
+            self.selected -= 1;
+        }
+    }
+
+    pub fn move_down(&mut self) {
+        if self.selected + 1 < self.profiles.len() {
+            self.selected += 1;
+        }
+    }
+
+    pub fn selected_name(&self) -> Option<String> {
+        self.profiles.get(self.selected).map(|p| p.name.clone())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentNewModal {
+    pub focused_field: AgentFormField,
+    pub name: String,
+    pub base_index: usize,
+    pub base_options: Vec<String>,
+    pub provider_index: usize,
+    /// First entry is `"(inherit)"` representing None.
+    pub provider_options: Vec<String>,
+    pub description: String,
+    pub system_prompt: String,
+    pub max_iterations: String,
+    pub error: Option<String>,
+}
+
+impl AgentNewModal {
+    pub fn new(base_options: Vec<String>, provider_options: Vec<String>) -> Self {
+        // Inject "(inherit)" sentinel as provider option #0.
+        let mut providers = vec!["(inherit)".to_string()];
+        providers.extend(provider_options);
+        Self {
+            focused_field: AgentFormField::Name,
+            name: String::new(),
+            base_index: 0,
+            base_options,
+            provider_index: 0,
+            provider_options: providers,
+            description: String::new(),
+            system_prompt: String::new(),
+            max_iterations: String::new(),
+            error: None,
+        }
+    }
+
+    pub fn focus_next(&mut self) {
+        self.focused_field = self.focused_field.next();
+    }
+
+    pub fn focus_prev(&mut self) {
+        self.focused_field = self.focused_field.prev();
+    }
+
+    pub fn cycle_dropdown(&mut self, delta: isize) -> bool {
+        match self.focused_field {
+            AgentFormField::Base => {
+                if self.base_options.is_empty() {
+                    return true;
+                }
+                let n = self.base_options.len() as isize;
+                let new = (self.base_index as isize + delta).rem_euclid(n) as usize;
+                self.base_index = new;
+                true
+            }
+            AgentFormField::Provider => {
+                if self.provider_options.is_empty() {
+                    return true;
+                }
+                let n = self.provider_options.len() as isize;
+                let new = (self.provider_index as isize + delta).rem_euclid(n) as usize;
+                self.provider_index = new;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn type_char(&mut self, c: char) {
+        match self.focused_field {
+            AgentFormField::Name => self.name.push(c),
+            AgentFormField::Description => self.description.push(c),
+            AgentFormField::SystemPrompt => self.system_prompt.push(c),
+            AgentFormField::MaxIterations => {
+                if c.is_ascii_digit() {
+                    self.max_iterations.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        match self.focused_field {
+            AgentFormField::Name => {
+                self.name.pop();
+            }
+            AgentFormField::Description => {
+                self.description.pop();
+            }
+            AgentFormField::SystemPrompt => {
+                self.system_prompt.pop();
+            }
+            AgentFormField::MaxIterations => {
+                self.max_iterations.pop();
+            }
+            _ => {}
+        }
+    }
+
+    pub fn selected_base(&self) -> Option<&str> {
+        self.base_options.get(self.base_index).map(String::as_str)
+    }
+
+    /// Returns None when `(inherit)` is selected.
+    pub fn selected_provider(&self) -> Option<&str> {
+        let p = self.provider_options.get(self.provider_index)?;
+        if p == "(inherit)" {
+            None
+        } else {
+            Some(p.as_str())
+        }
+    }
 }
 
 /// One snapshot entry rendered in the `/revert` modal.
@@ -1215,6 +1413,296 @@ mod revert_modal_tests {
         m.move_down();
         assert_eq!(m.selected, 0);
     }
+}
+
+pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
+    let area = centered_rect(70, 60, f.size());
+    app.modal_rendered_area = Some(area);
+
+    let modal = match app.modal.as_mut() {
+        Some(AppModal::AgentsList(m)) => m,
+        _ => return,
+    };
+
+    f.render_widget(Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(" Agent profiles ")
+        .border_style(Style::default().fg(theme.primary));
+    f.render_widget(block, area);
+
+    let inner = area.inner(&ratatui::layout::Margin {
+        vertical: 1,
+        horizontal: 1,
+    });
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let subtitle = if modal.profiles.is_empty() {
+        String::from(
+            "No profiles defined. Press [n] to create the first one.",
+        )
+    } else {
+        format!("{} profile(s) defined", modal.profiles.len())
+    };
+    f.render_widget(
+        Paragraph::new(subtitle).style(Style::default().fg(theme.fg_dim)),
+        chunks[0],
+    );
+
+    let items: Vec<ListItem> = modal
+        .profiles
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let is_selected = i == modal.selected;
+            let row_style = if is_selected {
+                Style::default().bg(theme.primary).fg(theme.bg)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            let provider = p
+                .provider
+                .as_deref()
+                .map(|s| format!("provider={}", s))
+                .unwrap_or_else(|| "provider=(inherit)".into());
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("{:<24}", p.name),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(format!(" base={:<10} ", p.base)),
+                Span::raw(provider),
+            ]))
+            .style(row_style)
+        })
+        .collect();
+
+    let mut state = ListState::default().with_selected(Some(modal.selected));
+    f.render_stateful_widget(List::new(items), chunks[1], &mut state);
+
+    let status_text = modal.status.clone().unwrap_or_default();
+    f.render_widget(
+        Paragraph::new(status_text).style(Style::default().fg(theme.accent)),
+        chunks[2],
+    );
+
+    f.render_widget(
+        Paragraph::new(
+            "[n] new  [d] delete  [e] edit  [↑↓] navegar  [Esc] cerrar",
+        )
+        .style(Style::default().fg(theme.fg_dim)),
+        chunks[3],
+    );
+}
+
+pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
+    let area = centered_rect(70, 80, f.size());
+    app.modal_rendered_area = Some(area);
+
+    let modal = match app.modal.as_mut() {
+        Some(AppModal::AgentNew(m)) => m,
+        _ => return,
+    };
+
+    f.render_widget(Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(" New agent profile ")
+        .border_style(Style::default().fg(theme.primary));
+    f.render_widget(block, area);
+
+    let inner = area.inner(&ratatui::layout::Margin {
+        vertical: 1,
+        horizontal: 2,
+    });
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3), // Name
+            Constraint::Length(3), // Base
+            Constraint::Length(3), // Provider
+            Constraint::Length(3), // Description
+            Constraint::Length(5), // System prompt (taller)
+            Constraint::Length(3), // Max iterations
+            Constraint::Length(2), // Error
+            Constraint::Length(1), // Footer
+        ])
+        .split(inner);
+
+    fn field_block<'a>(
+        title: &'a str,
+        focused: bool,
+        theme: &'a Theme,
+    ) -> Block<'a> {
+        let color = if focused { theme.primary } else { theme.fg_dim };
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .title(format!(" {} ", title))
+            .border_style(Style::default().fg(color))
+    }
+
+    // Name
+    let name_focus = modal.focused_field == AgentFormField::Name;
+    f.render_widget(
+        Paragraph::new(modal.name.as_str())
+            .block(field_block("Name (required)", name_focus, theme))
+            .style(Style::default().fg(theme.fg)),
+        chunks[0],
+    );
+
+    // Base dropdown
+    let base_focus = modal.focused_field == AgentFormField::Base;
+    let base_text = modal
+        .selected_base()
+        .map(|s| format!("< {} >", s))
+        .unwrap_or_else(|| "< (none) >".into());
+    f.render_widget(
+        Paragraph::new(base_text)
+            .block(field_block(
+                "Base (required) — ←/→ to cycle",
+                base_focus,
+                theme,
+            ))
+            .style(Style::default().fg(theme.fg)),
+        chunks[1],
+    );
+
+    // Provider dropdown
+    let prov_focus = modal.focused_field == AgentFormField::Provider;
+    let prov_text = modal
+        .provider_options
+        .get(modal.provider_index)
+        .map(|s| format!("< {} >", s))
+        .unwrap_or_else(|| "< (none) >".into());
+    f.render_widget(
+        Paragraph::new(prov_text)
+            .block(field_block(
+                "Provider (optional) — ←/→ to cycle",
+                prov_focus,
+                theme,
+            ))
+            .style(Style::default().fg(theme.fg)),
+        chunks[2],
+    );
+
+    // Description
+    let desc_focus = modal.focused_field == AgentFormField::Description;
+    f.render_widget(
+        Paragraph::new(modal.description.as_str())
+            .block(field_block("Description (optional)", desc_focus, theme))
+            .style(Style::default().fg(theme.fg)),
+        chunks[3],
+    );
+
+    // System prompt
+    let sp_focus = modal.focused_field == AgentFormField::SystemPrompt;
+    f.render_widget(
+        Paragraph::new(modal.system_prompt.as_str())
+            .wrap(Wrap { trim: false })
+            .block(field_block(
+                "System prompt (optional)",
+                sp_focus,
+                theme,
+            ))
+            .style(Style::default().fg(theme.fg)),
+        chunks[4],
+    );
+
+    // Max iterations
+    let mx_focus = modal.focused_field == AgentFormField::MaxIterations;
+    f.render_widget(
+        Paragraph::new(modal.max_iterations.as_str())
+            .block(field_block(
+                "Max iterations (optional integer)",
+                mx_focus,
+                theme,
+            ))
+            .style(Style::default().fg(theme.fg)),
+        chunks[5],
+    );
+
+    if let Some(err) = modal.error.as_ref() {
+        f.render_widget(
+            Paragraph::new(err.clone()).style(Style::default().fg(theme.error)),
+            chunks[6],
+        );
+    }
+
+    f.render_widget(
+        Paragraph::new(
+            "[Tab] next  [Shift+Tab] prev  [Enter] save  [Esc] cancel",
+        )
+        .style(Style::default().fg(theme.fg_dim)),
+        chunks[7],
+    );
+}
+
+pub fn render_agent_delete_confirm_modal(
+    f: &mut Frame,
+    app: &mut App,
+    theme: &Theme,
+) {
+    let area = centered_rect(50, 25, f.size());
+    app.modal_rendered_area = Some(area);
+
+    let name = match app.modal.as_ref() {
+        Some(AppModal::AgentDeleteConfirm { name, .. }) => name.clone(),
+        _ => return,
+    };
+
+    f.render_widget(Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(" Delete profile ")
+        .border_style(Style::default().fg(theme.error));
+    f.render_widget(block, area);
+
+    let inner = area.inner(&ratatui::layout::Margin {
+        vertical: 1,
+        horizontal: 2,
+    });
+
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("Delete profile '{}'?", name),
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::raw(
+            "This removes the [agents.<name>] section from your config.",
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "[Y] confirm    [N]/[Esc] cancel",
+            Style::default().fg(theme.fg_dim),
+        )),
+    ];
+    f.render_widget(
+        Paragraph::new(lines)
+            .alignment(Alignment::Left)
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
 }
 
 /// Helper function to create a centered rect using up certain percentage of the available rect `r`
