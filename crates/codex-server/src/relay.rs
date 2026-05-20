@@ -9,9 +9,13 @@ use axum::{
     Json,
 };
 use codex_common::llm::{ChatInput, ChatMessage, StreamEvent};
+use codex_common::provider_error::{classify, is_retryable};
+use codex_common::retry::{backoff_delay, RetryConfig};
 use futures::stream;
 use serde::Deserialize;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 use crate::AppState;
 
@@ -60,7 +64,8 @@ pub async fn relay_chat_completions(
         }
     };
 
-    let rx = provider.stream_completion(ChatInput { system, messages, ..Default::default() }, CancellationToken::new());
+    let input = ChatInput { system, messages, ..Default::default() };
+    let rx = stream_with_retry(provider, input).await;
 
     let sse = stream::unfold((rx, false), |(mut rx, mut finished)| async move {
         if finished {
@@ -132,6 +137,123 @@ pub async fn relay_chat_completions(
             )
                 .into_response()
         })
+}
+
+/// Attempt `stream_completion`, retrying the initial request when the provider
+/// emits a retryable error (HTTP 429 / 5xx-like) as its very first event.
+///
+/// We can only retry *before* any tokens have been delivered: once the model
+/// starts streaming we have no safe way to resume mid-response. So this peeks
+/// the first event from the channel: if it is `StreamEvent::Error` with a
+/// retryable classification, we drop the receiver, back off, and start over.
+/// Otherwise we splice the peeked event back into a fresh channel that the
+/// caller drains normally.
+///
+/// Note: the underlying `LlmProvider::stream_completion` trait only surfaces
+/// errors as message strings — there are no HTTP headers reachable here, so
+/// `Retry-After` parsing isn't usable at this layer. We fall back to the
+/// exponential-backoff schedule. The header-aware `parse_retry_after` helper
+/// exists in `codex-common::retry` for future use when the trait grows richer
+/// error metadata (or for the raw `reqwest` retry loops inside provider
+/// clients, which we intentionally leave untouched per task scope).
+async fn stream_with_retry(
+    provider: Arc<dyn codex_common::llm::LlmProvider>,
+    input: ChatInput,
+) -> mpsc::Receiver<StreamEvent> {
+    let config = RetryConfig::default();
+    let mut last_error: Option<String> = None;
+
+    for attempt in 0..config.max_attempts {
+        let mut rx = provider.stream_completion(input.clone(), CancellationToken::new());
+
+        // Peek the first event.
+        let first = rx.recv().await;
+        match first {
+            Some(StreamEvent::Error { message }) => {
+                let kind = classify(None, &message);
+                if !is_retryable(kind) {
+                    // Not retryable — splice the error back and return.
+                    return splice_first(StreamEvent::Error { message }, rx);
+                }
+                let is_last = attempt + 1 >= config.max_attempts;
+                if is_last {
+                    warn!(
+                        attempt = attempt + 1,
+                        max = config.max_attempts,
+                        "provider error after final retry: {message}"
+                    );
+                    return splice_first(StreamEvent::Error { message }, rx);
+                }
+                let delay = backoff_delay(attempt, &config);
+                warn!(
+                    attempt = attempt + 1,
+                    max = config.max_attempts,
+                    delay_ms = delay.as_millis() as u64,
+                    "retryable provider error, backing off: {message}"
+                );
+                last_error = Some(message);
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            Some(event) => {
+                // First event is a normal token / done — splice it back.
+                return splice_first(event, rx);
+            }
+            None => {
+                // Channel closed with no events. Treat as transient and retry
+                // with backoff, matching the connection-error policy.
+                let is_last = attempt + 1 >= config.max_attempts;
+                if is_last {
+                    let msg = last_error
+                        .clone()
+                        .unwrap_or_else(|| "provider stream closed unexpectedly".to_string());
+                    return error_only_receiver(msg);
+                }
+                let delay = backoff_delay(attempt, &config);
+                warn!(
+                    attempt = attempt + 1,
+                    max = config.max_attempts,
+                    delay_ms = delay.as_millis() as u64,
+                    "provider stream closed with no events, retrying"
+                );
+                last_error = Some("provider stream closed unexpectedly".to_string());
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+        }
+    }
+
+    error_only_receiver(
+        last_error.unwrap_or_else(|| "provider failed after all retries".to_string()),
+    )
+}
+
+/// Build a new receiver that yields `first` and then everything from `rest`.
+fn splice_first(
+    first: StreamEvent,
+    mut rest: mpsc::Receiver<StreamEvent>,
+) -> mpsc::Receiver<StreamEvent> {
+    let (tx, rx) = mpsc::channel(64);
+    tokio::spawn(async move {
+        if tx.send(first).await.is_err() {
+            return;
+        }
+        while let Some(ev) = rest.recv().await {
+            if tx.send(ev).await.is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+/// Build a receiver that yields a single `Error` event and closes.
+fn error_only_receiver(message: String) -> mpsc::Receiver<StreamEvent> {
+    let (tx, rx) = mpsc::channel(1);
+    tokio::spawn(async move {
+        let _ = tx.send(StreamEvent::Error { message }).await;
+    });
+    rx
 }
 
 fn split_messages(messages: Vec<OpenAiChatMessage>) -> (String, Vec<ChatMessage>) {
