@@ -2135,6 +2135,28 @@ impl App {
                     self.push_system_message(error);
                 }
             }
+            "/ask" | "/a" => {
+                match parse_ask_command(cmd) {
+                    Ok((profile, question)) => {
+                        let message = build_ask_message(&profile, &question);
+                        // Submit the formatted message as if the user had typed it.
+                        // Use the same queue path used by handle_submit when busy: the
+                        // processor (process_next_queued_command) will pick it up and
+                        // forward it through handle_submit on the next idle tick.
+                        let priority = if matches!(
+                            self.status,
+                            AppStatus::Generating | AppStatus::WaitingApproval
+                        ) {
+                            CommandPriority::Normal
+                        } else {
+                            CommandPriority::High
+                        };
+                        self.command_queue
+                            .push(QueuedCommand::UserMessage(message), priority);
+                    }
+                    Err(error) => self.push_system_message(error),
+                }
+            }
             "/help" | "/h" | "/?" => {
                 let mode_name = {
                     let n = self.display_mode_name();
@@ -2159,6 +2181,7 @@ impl App {
                          /attach /att   — Adjuntar imagen del portapapeles\n\
                          /attach <ruta> — Adjuntar imagen desde ruta de archivo\n\
                          /revert /rv    — Restaurar archivos a un snapshot anterior\n\
+                         /ask /a <profile> <pregunta> — Consultar a un oráculo (subagente) sin escribir la tool call\n\
                          /help /h /?    — Este mensaje\n\n\
                          Modos:\n\
                          chat           — Según tool_permissions.json\n\

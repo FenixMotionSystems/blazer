@@ -53,8 +53,72 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "rv",
         "Restaurar archivos a un snapshot anterior y truncar mensajes",
     ),
+    (
+        "ask",
+        "a",
+        "Ask an oracle profile a question without crafting the tool call yourself",
+    ),
     ("help", "h", "Mostrar comandos disponibles"),
 ];
+
+/// Parse the arguments of `/ask <profile> <question...>`.
+///
+/// Returns `Ok((profile, question))` on success, or `Err(usage_message)` when
+/// the input is missing the profile or the question.
+///
+/// The `raw` parameter is the full command string as received by the dispatcher
+/// (e.g. `"/ask oracle_deepseek What is FOO?"`). Leading/trailing whitespace and
+/// the `/ask` (or `/a`) prefix are stripped automatically.
+pub fn parse_ask_command(raw: &str) -> Result<(String, String), String> {
+    let trimmed = raw.trim();
+
+    // Strip the command token (`/ask` or `/a`) followed by whitespace or EOS.
+    let rest = if let Some(r) = strip_command_token(trimmed, "/ask") {
+        r
+    } else if let Some(r) = strip_command_token(trimmed, "/a") {
+        r
+    } else {
+        trimmed
+    };
+
+    if rest.is_empty() {
+        return Err("usage: /ask <profile> <question>".to_string());
+    }
+
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let profile = parts.next().unwrap_or("").trim();
+    let question = parts.next().unwrap_or("").trim();
+
+    if profile.is_empty() || question.is_empty() {
+        return Err("usage: /ask <profile> <question>".to_string());
+    }
+
+    Ok((profile.to_string(), question.to_string()))
+}
+
+fn strip_command_token<'a>(input: &'a str, token: &str) -> Option<&'a str> {
+    let rest = input.strip_prefix(token)?;
+    if rest.is_empty() {
+        Some(rest)
+    } else if rest.starts_with(char::is_whitespace) {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+/// Build the natural-language message sent to the main agent when the user
+/// invokes `/ask`. The agent is expected to forward this to the `sub_agent`
+/// tool with the given `profile`.
+pub fn build_ask_message(profile: &str, question: &str) -> String {
+    format!(
+        "[oracle request — invoke this via the sub_agent tool]\n\
+         profile: {}\n\
+         task: {}\n\n\
+         After the oracle responds, summarize its answer for me concisely.",
+        profile, question
+    )
+}
 
 pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 16_384;
 pub const READ_ONLY_TOOL_PREVIEW_LINES: usize = 32;
@@ -195,5 +259,52 @@ pub fn extract_meta_tag(raw: &str, tag: &str) -> Option<String> {
         None
     } else {
         Some(content)
+    }
+}
+
+#[cfg(test)]
+mod ask_command_tests {
+    use super::{build_ask_message, parse_ask_command};
+
+    #[test]
+    fn parses_profile_and_multiword_question() {
+        let (profile, question) =
+            parse_ask_command("/ask foo bar baz").expect("should parse");
+        assert_eq!(profile, "foo");
+        assert_eq!(question, "bar baz");
+    }
+
+    #[test]
+    fn parses_with_short_alias_and_real_world_question() {
+        let (profile, question) = parse_ask_command(
+            "/a oracle_deepseek What's the best way to detect concurrency bugs?",
+        )
+        .expect("should parse");
+        assert_eq!(profile, "oracle_deepseek");
+        assert_eq!(
+            question,
+            "What's the best way to detect concurrency bugs?"
+        );
+    }
+
+    #[test]
+    fn missing_question_returns_usage_error() {
+        let err = parse_ask_command("/ask foo").expect_err("should error");
+        assert!(err.contains("usage:"), "expected usage hint, got: {}", err);
+    }
+
+    #[test]
+    fn missing_all_args_returns_usage_error() {
+        let err = parse_ask_command("/ask").expect_err("should error");
+        assert!(err.contains("usage:"), "expected usage hint, got: {}", err);
+    }
+
+    #[test]
+    fn build_message_uses_expected_template() {
+        let msg = build_ask_message("oracle_deepseek", "Why is the sky blue?");
+        assert!(msg.starts_with("[oracle request"));
+        assert!(msg.contains("profile: oracle_deepseek"));
+        assert!(msg.contains("task: Why is the sky blue?"));
+        assert!(msg.contains("summarize"));
     }
 }
