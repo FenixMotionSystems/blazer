@@ -118,9 +118,11 @@ impl SnapshotManager {
         // Stage only the specific file that was edited
         self.git(&["add", "--force", file_path])?;
 
-        // Build a structured commit message with metadata in the body
+        // Build a structured commit message with metadata in the body. Git
+        // expects a blank line between subject and body, otherwise all of
+        // it is treated as one long subject and `%b` is empty.
         let message = format!(
-            "snapshot: {} {}\nsession: {}\ntool: {}\nfile: {}",
+            "snapshot: {} {}\n\nsession: {}\ntool: {}\nfile: {}",
             tool, description, session_id, tool, file_path
         );
         self.git(&["commit", "-m", &message, "--allow-empty"])?;
@@ -146,7 +148,13 @@ impl SnapshotManager {
     /// Returns at most `limit` entries. The snapshots are reconstructed by
     /// parsing the structured commit messages written by [`take_snapshot`](Self::take_snapshot).
     pub fn list(&self, limit: usize) -> Result<Vec<Snapshot>, SnapshotError> {
-        let output = self.git(&["log", "--format=%H%n%s%n%b%n---", &format!("-{}", limit)])?;
+        // Use a sentinel between commits to robustly split: subjects may legitimately
+        // contain "---" if a description carries it.
+        let output = self.git(&[
+            "log",
+            "--format=%H%n%ct%n%s%n%b%n--END--",
+            &format!("-{}", limit),
+        ])?;
         parse_snapshot_log(&output)
     }
 
@@ -228,26 +236,28 @@ impl SnapshotManager {
 fn parse_snapshot_log(log: &str) -> Result<Vec<Snapshot>, SnapshotError> {
     let mut snapshots = Vec::new();
 
-    for entry in log.split("---\n") {
+    for entry in log.split("--END--\n") {
         let entry = entry.trim();
         if entry.is_empty() {
             continue;
         }
 
         let lines: Vec<&str> = entry.lines().collect();
-        if lines.is_empty() {
+        if lines.len() < 2 {
             continue;
         }
 
         let id = lines[0].trim().to_string();
-        let description = lines.get(1).unwrap_or(&"").trim().to_string();
+        // Second line is committer timestamp (%ct) in seconds since epoch
+        let timestamp = lines[1].trim().parse::<u64>().unwrap_or(0);
+        let description = lines.get(2).unwrap_or(&"").trim().to_string();
 
         // Parse structured metadata from the commit body
         let mut session_id = String::new();
         let mut tool = String::new();
         let mut file_path = String::new();
 
-        for line in lines.iter().skip(2) {
+        for line in lines.iter().skip(3) {
             if let Some(val) = line.strip_prefix("session: ") {
                 session_id = val.trim().to_string();
             } else if let Some(val) = line.strip_prefix("tool: ") {
@@ -263,7 +273,7 @@ fn parse_snapshot_log(log: &str) -> Result<Vec<Snapshot>, SnapshotError> {
             tool,
             file_path,
             description,
-            timestamp: 0, // Timestamp not stored in log; could extend format
+            timestamp,
         });
     }
 
@@ -308,3 +318,66 @@ impl std::fmt::Display for SnapshotError {
 }
 
 impl std::error::Error for SnapshotError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir() -> std::path::PathBuf {
+        let id = format!("blazer-snapshot-test-{}", uuid::Uuid::new_v4());
+        let dir = std::env::temp_dir().join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Ensure git can commit in tests even when the running user has no
+    /// global identity configured (CI/sandbox environments).
+    fn ensure_identity_env() {
+        // Safe in tests — Rust runs each test in the same process but these
+        // env vars are read by every spawned `git` child.
+        std::env::set_var("GIT_AUTHOR_NAME", "Blazer Test");
+        std::env::set_var("GIT_AUTHOR_EMAIL", "test@blazer.local");
+        std::env::set_var("GIT_COMMITTER_NAME", "Blazer Test");
+        std::env::set_var("GIT_COMMITTER_EMAIL", "test@blazer.local");
+    }
+
+    #[test]
+    fn list_returns_newest_first_with_timestamps_and_metadata() {
+        ensure_identity_env();
+        let dir = tmpdir();
+        let mgr = SnapshotManager::new(&dir).expect("init");
+
+        // Two files at the workspace root.
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        let s1 = mgr
+            .take_snapshot("sess-1", "write_file", "a.txt", "create a")
+            .expect("snap1");
+
+        // Sleep a tiny bit so commit timestamps differ.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+
+        std::fs::write(dir.join("b.txt"), "world\n").unwrap();
+        let s2 = mgr
+            .take_snapshot("sess-1", "edit_file", "b.txt", "create b")
+            .expect("snap2");
+
+        let listed = mgr.list(10).expect("list");
+        // Filter to the two snapshots we created (the initial commit is also
+        // present but it has no `session:` metadata so session_id is empty).
+        let ours: Vec<_> = listed
+            .iter()
+            .filter(|s| s.session_id == "sess-1")
+            .collect();
+        assert_eq!(ours.len(), 2);
+        // Newest first
+        assert_eq!(ours[0].id, s2.id);
+        assert_eq!(ours[1].id, s1.id);
+        // Timestamps were parsed
+        assert!(ours[0].timestamp > 0);
+        assert!(ours[0].timestamp >= ours[1].timestamp);
+        // File paths preserved
+        assert_eq!(ours[0].file_path, "b.txt");
+        assert_eq!(ours[1].file_path, "a.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

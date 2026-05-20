@@ -15,7 +15,8 @@ use crate::tui::messages::wrap_char_ranges;
 use crate::tui::modals::AppModal;
 use crate::tui::modals::{
     render_image_preview_modal, render_mcp_action_picker_modal, render_mcp_registry_picker_modal,
-    render_model_picker_modal, render_provider_picker_modal, render_session_picker_modal,
+    render_model_picker_modal, render_provider_picker_modal, render_revert_picker_modal,
+    render_session_picker_modal,
 };
 use crate::tui::tools_ui::render_tool_modal;
 use crate::tui::{App, SubAgentView};
@@ -162,6 +163,9 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         Some(AppModal::SwarmSpawnApproval(_)) => {
             render_swarm_spawn_approval_modal(f, app, &theme);
         }
+        Some(AppModal::RevertPicker(_)) => {
+            render_revert_picker_modal(f, app, &theme);
+        }
         None => {}
     }
 }
@@ -284,6 +288,9 @@ fn render_modals(f: &mut Frame, app: &mut App, theme: &crate::tui::theme::Theme)
         }
         Some(AppModal::SwarmSpawnApproval(_)) => {
             render_swarm_spawn_approval_modal(f, app, &theme);
+        }
+        Some(AppModal::RevertPicker(_)) => {
+            render_revert_picker_modal(f, app, &theme);
         }
         None => {}
     }

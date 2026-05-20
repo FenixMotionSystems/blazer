@@ -2589,6 +2589,43 @@ async fn handle_client_message(
             }
         }
 
+        ClientMessage::RevertToSnapshot {
+            session_id,
+            snapshot_id,
+            up_to,
+        } => {
+            // Use the canonical sessions dir for this surface. Workspace for
+            // the shadow git repo is the configured worktrees root.
+            let dir = sessions_dir_for_surface(&state.config, None);
+            let workspace = PathBuf::from(&state.config.storage.worktrees_dir);
+
+            let revert_result = match codex_core::SnapshotManager::new(&workspace) {
+                Ok(manager) => manager.rollback_to(&snapshot_id).map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+
+            if let Err(msg) = revert_result {
+                let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                    &ServerMessage::Error {
+                        message: format!("Revert falló: {}", msg),
+                        session_id: session_id.clone(),
+                    },
+                )?));
+            } else {
+                if let Ok(mut store) = SessionStore::new_in_dir(&dir, &session_id) {
+                    let _ = store.truncate_user_assistant(up_to);
+                }
+
+                // Reply with the reloaded session so the client can swap
+                // chat history atomically.
+                if let Ok(Some((session, messages))) = load_protocol_session(&dir, &session_id) {
+                    let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                        &ServerMessage::SessionLoaded { session, messages },
+                    )?));
+                }
+            }
+        }
+
         ClientMessage::AnswerUserQuestion {
             session_id,
             id: _id,

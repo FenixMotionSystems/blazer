@@ -24,6 +24,273 @@ pub enum AppModal {
     McpRegistryPicker(McpRegistryPickerModal),
     ImagePreview(String),
     SwarmSpawnApproval(SwarmSpawnApprovalModal),
+    RevertPicker(RevertPickerModal),
+}
+
+/// One snapshot entry rendered in the `/revert` modal.
+#[derive(Clone, Debug)]
+pub struct SnapshotEntry {
+    pub id: String,
+    pub created_at: std::time::SystemTime,
+    /// Index in the active session's message list at the time this snapshot
+    /// was taken. Snapshots in the shadow repo don't store this, so we
+    /// approximate it from chronological ordering plus the current message
+    /// timestamps when the modal is opened.
+    pub message_index: usize,
+    /// Single-line summary, e.g. "msg #42 — edit_file: src/main.rs".
+    pub summary: String,
+}
+
+#[derive(Clone)]
+pub struct RevertPickerModal {
+    pub snapshots: Vec<SnapshotEntry>,
+    pub selected: usize,
+    pub scroll: usize,
+    /// `Some(snapshot_id)` when the modal is in the confirmation step.
+    pub confirming: Option<String>,
+}
+
+impl RevertPickerModal {
+    /// Build a new modal from a `SnapshotManager`. Snapshots are filtered to
+    /// the given session and returned newest-first.
+    pub fn new(
+        session_id: &str,
+        manager: &codex_core::SnapshotManager,
+        message_count: usize,
+    ) -> Result<Self, codex_core::SnapshotError> {
+        // Pull a generous window of snapshots, then filter to this session.
+        let raw = manager.list(500)?;
+        let mut filtered: Vec<codex_core::Snapshot> = raw
+            .into_iter()
+            .filter(|s| s.session_id == session_id || session_id.is_empty())
+            .collect();
+        // Already newest-first from `git log`, but be defensive.
+        filtered.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+
+        // Approximate `message_index`: every snapshot was taken at *some*
+        // point during the session; the most recent snapshot maps to the
+        // current end of history, and older snapshots map to earlier message
+        // counts. With one assistant edit per snapshot this is a reasonable
+        // rolling estimate when no real index is recorded.
+        let total = filtered.len();
+        let snapshots: Vec<SnapshotEntry> = filtered
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                // Index = floor(message_count * (1 - i / total)) — older
+                // snapshots get smaller indexes.
+                let mi = if total == 0 {
+                    0
+                } else {
+                    message_count.saturating_sub(i)
+                };
+                SnapshotEntry {
+                    id: s.id.clone(),
+                    created_at: std::time::UNIX_EPOCH
+                        + std::time::Duration::from_secs(s.timestamp),
+                    message_index: mi,
+                    summary: format_snapshot_summary(s, mi),
+                }
+            })
+            .collect();
+
+        Ok(Self {
+            snapshots,
+            selected: 0,
+            scroll: 0,
+            confirming: None,
+        })
+    }
+
+    pub fn move_up(&mut self) {
+        if self.snapshots.is_empty() {
+            return;
+        }
+        if self.selected > 0 {
+            self.selected -= 1;
+        }
+    }
+
+    pub fn move_down(&mut self) {
+        if self.snapshots.is_empty() {
+            return;
+        }
+        if self.selected + 1 < self.snapshots.len() {
+            self.selected += 1;
+        }
+    }
+
+    /// Transition from list view to confirmation step for the highlighted item.
+    /// Returns the chosen snapshot id, if any.
+    pub fn select(&mut self) -> Option<String> {
+        let id = self.snapshots.get(self.selected).map(|s| s.id.clone())?;
+        self.confirming = Some(id.clone());
+        Some(id)
+    }
+
+    /// Back out of the confirmation step into the list.
+    pub fn unconfirm(&mut self) {
+        self.confirming = None;
+    }
+}
+
+fn format_snapshot_summary(s: &codex_core::Snapshot, mi: usize) -> String {
+    // The description from the commit subject is normally:
+    //   "snapshot: <tool> <description>"
+    // We strip the leading "snapshot: " for display.
+    let desc = s
+        .description
+        .strip_prefix("snapshot: ")
+        .unwrap_or(&s.description)
+        .trim()
+        .to_string();
+    let file_short = if s.file_path.len() > 60 {
+        format!("…{}", &s.file_path[s.file_path.len() - 59..])
+    } else {
+        s.file_path.clone()
+    };
+    if desc.is_empty() {
+        format!("msg #{} — {}: {}", mi, s.tool, file_short)
+    } else {
+        format!("msg #{} — {}", mi, desc)
+    }
+}
+
+/// Render the `/revert` modal — either the list of snapshots or the
+/// confirmation step when an item has been selected.
+pub fn render_revert_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
+    let area = centered_rect(70, 70, f.size());
+    app.modal_rendered_area = Some(area);
+
+    let modal = match app.modal.as_mut() {
+        Some(AppModal::RevertPicker(m)) => m,
+        _ => return,
+    };
+
+    f.render_widget(Clear, area);
+
+    if let Some(snapshot_id) = modal.confirming.clone() {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .title(" Confirmar revert ")
+            .border_style(Style::default().fg(theme.error));
+        f.render_widget(block, area);
+
+        let inner = area.inner(&ratatui::layout::Margin {
+            vertical: 1,
+            horizontal: 2,
+        });
+
+        // Find the matching snapshot to compute how many messages would be deleted.
+        let (n_truncated, summary) = modal
+            .snapshots
+            .iter()
+            .find(|s| s.id == snapshot_id)
+            .map(|s| (s.message_index, s.summary.clone()))
+            .unwrap_or((0, String::from("(snapshot)")));
+
+        let lines = vec![
+            Line::from(Span::styled(
+                summary,
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(Span::raw(format!(
+                "Esto restaurará archivos y truncará el historial al mensaje #{}.",
+                n_truncated
+            ))),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Pulsa Y/Enter para confirmar, Esc para cancelar.",
+                Style::default().fg(theme.fg_dim),
+            )),
+        ];
+
+        f.render_widget(
+            Paragraph::new(lines)
+                .alignment(Alignment::Left)
+                .wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    }
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(" Revert a snapshot ")
+        .border_style(Style::default().fg(theme.primary));
+    f.render_widget(block, area);
+
+    let inner = area.inner(&ratatui::layout::Margin {
+        vertical: 1,
+        horizontal: 1,
+    });
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // Subtitle
+            Constraint::Min(0),    // List
+            Constraint::Length(1), // Hint footer
+        ])
+        .split(inner);
+
+    let subtitle = if modal.snapshots.is_empty() {
+        String::from("No hay snapshots para esta sesión")
+    } else {
+        format!("{} snapshots disponibles (más recientes primero)", modal.snapshots.len())
+    };
+    f.render_widget(
+        Paragraph::new(subtitle).style(Style::default().fg(theme.fg_dim)),
+        chunks[0],
+    );
+
+    let now = std::time::SystemTime::now();
+    let items: Vec<ListItem> = modal
+        .snapshots
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let is_selected = i == modal.selected;
+            let row_style = if is_selected {
+                Style::default().bg(theme.primary).fg(theme.bg)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            let age = humanize_system_age(&now, &s.created_at);
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("[{:>8}] ", age), Style::default().fg(theme.fg_dim)),
+                Span::raw(s.summary.clone()),
+            ]))
+            .style(row_style)
+        })
+        .collect();
+
+    let mut state = ListState::default().with_selected(Some(modal.selected));
+    f.render_stateful_widget(List::new(items), chunks[1], &mut state);
+
+    f.render_widget(
+        Paragraph::new("↑↓ navegar · Enter seleccionar · Esc cancelar")
+            .style(Style::default().fg(theme.fg_dim)),
+        chunks[2],
+    );
+}
+
+fn humanize_system_age(now: &std::time::SystemTime, past: &std::time::SystemTime) -> String {
+    let secs = now.duration_since(*past).map(|d| d.as_secs()).unwrap_or(0);
+    if secs < 60 {
+        format!("{}s ago", secs)
+    } else if secs < 3600 {
+        format!("{}min ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86_400)
+    }
 }
 
 #[derive(Clone)]
@@ -822,6 +1089,132 @@ pub fn render_image_preview_modal(f: &mut Frame, path: &str, theme: &Theme) {
         )),
     ];
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+#[cfg(test)]
+mod revert_modal_tests {
+    use super::*;
+
+    fn snap(id: &str, ts: u64, tool: &str, file: &str) -> codex_core::Snapshot {
+        codex_core::Snapshot {
+            id: id.into(),
+            session_id: "sess-1".into(),
+            tool: tool.into(),
+            file_path: file.into(),
+            description: format!("snapshot: {} edit", tool),
+            timestamp: ts,
+        }
+    }
+
+    /// Build a modal from in-memory snapshot data — bypasses the
+    /// `SnapshotManager` so we can exercise the modal logic without git.
+    fn modal_from(raw: Vec<codex_core::Snapshot>, message_count: usize) -> RevertPickerModal {
+        let mut filtered = raw;
+        filtered.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        let snapshots: Vec<SnapshotEntry> = filtered
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let mi = message_count.saturating_sub(i);
+                SnapshotEntry {
+                    id: s.id.clone(),
+                    created_at: std::time::UNIX_EPOCH
+                        + std::time::Duration::from_secs(s.timestamp),
+                    message_index: mi,
+                    summary: format_snapshot_summary(s, mi),
+                }
+            })
+            .collect();
+        RevertPickerModal {
+            snapshots,
+            selected: 0,
+            scroll: 0,
+            confirming: None,
+        }
+    }
+
+    #[test]
+    fn new_sorts_snapshots_newest_first() {
+        // Pass them out-of-order on purpose to verify the sort.
+        let m = modal_from(
+            vec![
+                snap("a", 100, "write_file", "a.txt"),
+                snap("c", 300, "edit_file", "c.txt"),
+                snap("b", 200, "edit_file", "b.txt"),
+            ],
+            10,
+        );
+        assert_eq!(m.snapshots.len(), 3);
+        assert_eq!(m.snapshots[0].id, "c");
+        assert_eq!(m.snapshots[1].id, "b");
+        assert_eq!(m.snapshots[2].id, "a");
+        // Newest snapshot maps to message_index == message_count.
+        assert_eq!(m.snapshots[0].message_index, 10);
+        assert_eq!(m.snapshots[1].message_index, 9);
+        assert_eq!(m.snapshots[2].message_index, 8);
+    }
+
+    #[test]
+    fn navigation_respects_bounds() {
+        let mut m = modal_from(
+            vec![
+                snap("a", 100, "write_file", "a.txt"),
+                snap("b", 200, "edit_file", "b.txt"),
+                snap("c", 300, "edit_file", "c.txt"),
+            ],
+            5,
+        );
+
+        // Cursor starts at 0; moving up shouldn't underflow.
+        m.move_up();
+        assert_eq!(m.selected, 0);
+
+        m.move_down();
+        m.move_down();
+        assert_eq!(m.selected, 2);
+
+        // At the last item, moving down further should not overflow.
+        m.move_down();
+        assert_eq!(m.selected, 2);
+
+        // Back up
+        m.move_up();
+        assert_eq!(m.selected, 1);
+    }
+
+    #[test]
+    fn select_transitions_to_confirming_state() {
+        let mut m = modal_from(
+            vec![
+                snap("a", 100, "write_file", "a.txt"),
+                snap("b", 200, "edit_file", "b.txt"),
+            ],
+            4,
+        );
+        // Default is list view
+        assert!(m.confirming.is_none());
+
+        // Move to the older snapshot and select
+        m.move_down();
+        let chosen = m.select();
+        assert_eq!(chosen.as_deref(), Some("a"));
+        assert_eq!(m.confirming.as_deref(), Some("a"));
+
+        // Backing out clears the confirming flag without closing.
+        m.unconfirm();
+        assert!(m.confirming.is_none());
+    }
+
+    #[test]
+    fn select_on_empty_modal_is_noop() {
+        let mut m = modal_from(vec![], 0);
+        assert!(m.select().is_none());
+        assert!(m.confirming.is_none());
+        // Navigation is also safe on empty list.
+        m.move_up();
+        m.move_down();
+        assert_eq!(m.selected, 0);
+    }
 }
 
 /// Helper function to create a centered rect using up certain percentage of the available rect `r`

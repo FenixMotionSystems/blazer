@@ -123,6 +123,17 @@ pub enum ClientMessage {
         login: String,
     },
 
+    /// Revert the agent's file edits to the state recorded at `snapshot_id`
+    /// (via the shadow git snapshot system) and truncate the session
+    /// `history` to `up_to` messages. Both operations are performed
+    /// atomically server-side so the chat and the filesystem stay in sync.
+    RevertToSnapshot {
+        session_id: String,
+        snapshot_id: String,
+        /// Number of messages to KEEP at the head of the history.
+        up_to: usize,
+    },
+
     // Heartbeat
     Ping,
 

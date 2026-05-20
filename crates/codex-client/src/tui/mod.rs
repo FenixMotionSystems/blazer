@@ -30,6 +30,7 @@ mod app_model_selection;
 mod app_provider_picker;
 mod app_scroll;
 mod app_server_backend;
+mod app_revert_picker;
 mod app_session_meta;
 mod app_session_picker;
 mod app_session_state;
@@ -2129,6 +2130,11 @@ impl App {
                     self.push_system_message(message);
                 }
             }
+            "/revert" | "/rv" => {
+                if let Err(error) = self.open_revert_picker() {
+                    self.push_system_message(error);
+                }
+            }
             "/help" | "/h" | "/?" => {
                 let mode_name = {
                     let n = self.display_mode_name();
@@ -2152,6 +2158,7 @@ impl App {
                          /thinking /t   — Toggle pensamiento\n\
                          /attach /att   — Adjuntar imagen del portapapeles\n\
                          /attach <ruta> — Adjuntar imagen desde ruta de archivo\n\
+                         /revert /rv    — Restaurar archivos a un snapshot anterior\n\
                          /help /h /?    — Este mensaje\n\n\
                          Modos:\n\
                          chat           — Según tool_permissions.json\n\
@@ -2660,6 +2667,8 @@ pub async fn run_app<B: Backend>(
                                     };
                                 if was_api_step {
                                     // Step closed, modal stays open
+                                } else if app.cancel_revert_picker() {
+                                    // Revert picker handled Esc (back out of confirm or close)
                                 } else if let Some(AppModal::SwarmSpawnApproval(m)) = app.modal.clone() {
                                     let tool_id = m.tool_id.clone();
                                     let session_id = m.session_id.clone();
@@ -2802,6 +2811,9 @@ pub async fn run_app<B: Backend>(
                                 if app.confirm_mcp_registry_picker().await {
                                     continue;
                                 }
+                                if app.confirm_revert_picker() {
+                                    continue;
+                                }
                                 if let Some(AppModal::SwarmSpawnApproval(m)) = app.modal.clone() {
                                     let tool_id = m.tool_id.clone();
                                     let session_id = m.session_id.clone();
@@ -2906,6 +2918,19 @@ pub async fn run_app<B: Backend>(
                         }
                         (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                             if app.startup_complete {
+                                // /revert confirmation step: 'y'/'Y' confirms, anything else
+                                // (besides Esc handled above) is swallowed so it doesn't leak
+                                // into the input field.
+                                let in_revert_confirm = matches!(
+                                    app.modal.as_ref(),
+                                    Some(AppModal::RevertPicker(m)) if m.confirming.is_some()
+                                );
+                                if in_revert_confirm {
+                                    if c == 'y' || c == 'Y' {
+                                        app.confirm_revert_picker();
+                                    }
+                                    continue;
+                                }
                                 if app.update_model_picker_filter(Some(c), false) {
                                     continue;
                                 }
@@ -2916,6 +2941,10 @@ pub async fn run_app<B: Backend>(
                                     continue;
                                 }
                                 if app.update_mcp_picker_filter(Some(c), false) {
+                                    continue;
+                                }
+                                // Swallow stray chars when revert picker (list) is open.
+                                if matches!(app.modal.as_ref(), Some(AppModal::RevertPicker(_))) {
                                     continue;
                                 }
                             }
@@ -3223,6 +3252,15 @@ pub async fn run_app<B: Backend>(
                             ) {
                                 continue;
                             }
+                            if app.move_revert_picker_selection(
+                                if modifiers.contains(KeyModifiers::SHIFT) {
+                                    -1
+                                } else {
+                                    1
+                                },
+                            ) {
+                                continue;
+                            }
                             if app.move_mcp_picker_selection(
                                 if modifiers.contains(KeyModifiers::SHIFT) {
                                     -1
@@ -3381,6 +3419,8 @@ pub async fn run_app<B: Backend>(
                                 continue;
                             } else if app.move_mcp_picker_selection(-1) {
                                 continue;
+                            } else if app.move_revert_picker_selection(-1) {
+                                continue;
                             } else if app.mention_popup_selected.is_some() {
                                 let mentions = app.filtered_mentions();
                                 if !mentions.is_empty() {
@@ -3453,6 +3493,8 @@ pub async fn run_app<B: Backend>(
                             } else if app.move_session_picker_selection(1) {
                                 continue;
                             } else if app.move_mcp_picker_selection(1) {
+                                continue;
+                            } else if app.move_revert_picker_selection(1) {
                                 continue;
                             } else if app.mention_popup_selected.is_some() {
                                 let mentions = app.filtered_mentions();

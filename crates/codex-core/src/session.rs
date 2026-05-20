@@ -267,6 +267,69 @@ impl SessionStore {
         &self.session_id
     }
 
+    /// Truncate the session log so that only the first `keep` user/assistant
+    /// messages remain (other entry kinds such as `SessionStart`, metadata,
+    /// tool calls and attachments are preserved up to the same logical
+    /// cut-off). Used by `/revert` to keep the chat log in sync with the
+    /// shadow git rollback.
+    ///
+    /// Returns the number of entries that were dropped.
+    pub fn truncate_user_assistant(&mut self, keep: usize) -> anyhow::Result<usize> {
+        let entries = self.load()?;
+        if entries.is_empty() {
+            return Ok(0);
+        }
+
+        // Close any open writer so we can rewrite the file atomically.
+        self.writer.take();
+
+        let mut kept = Vec::with_capacity(entries.len());
+        let mut seen = 0usize;
+        let mut dropped = 0usize;
+        for entry in entries.iter() {
+            match entry {
+                SessionEntry::User { .. } | SessionEntry::Assistant { .. } => {
+                    if seen < keep {
+                        kept.push(entry.clone());
+                        seen += 1;
+                    } else {
+                        dropped += 1;
+                    }
+                }
+                _ => {
+                    if seen < keep {
+                        kept.push(entry.clone());
+                    } else {
+                        // Drop trailing tool calls / attachments tied to the
+                        // truncated messages too.
+                        dropped += 1;
+                    }
+                }
+            }
+        }
+
+        // Rewrite the file with only the kept entries.
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = self.path.with_extension("jsonl.tmp");
+        {
+            let f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp)?;
+            let mut w = BufWriter::new(f);
+            for entry in &kept {
+                let line = serde_json::to_string(entry)?;
+                writeln!(w, "{}", line)?;
+            }
+            w.flush()?;
+        }
+        std::fs::rename(&tmp, &self.path)?;
+        Ok(dropped)
+    }
+
     pub fn append_metadata(
         &mut self,
         title: Option<&str>,
@@ -982,6 +1045,112 @@ mod token_usage_tests {
         let usage = latest_assistant_token_usage(&entries);
         assert_eq!(usage.input, Some(999));
         assert_eq!(usage.output, Some(111));
+    }
+}
+
+#[cfg(test)]
+mod truncate_tests {
+    use super::*;
+
+    fn ts(s: &str) -> String {
+        s.into()
+    }
+
+    #[test]
+    fn truncate_user_assistant_keeps_first_n_user_assistant_pairs() {
+        let dir = std::env::temp_dir()
+            .join(format!("blazer-truncate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session_id = "sess-truncate";
+
+        let mut store = SessionStore::new_in_dir(&dir, session_id).unwrap();
+
+        store
+            .append(&SessionEntry::User {
+                content: "u1".into(),
+                ts: ts("2026-05-13T00:00:00Z"),
+            })
+            .unwrap();
+        store
+            .append(&SessionEntry::Assistant {
+                content: "a1".into(),
+                thinking: None,
+                ts: ts("2026-05-13T00:00:01Z"),
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+            })
+            .unwrap();
+        store
+            .append(&SessionEntry::User {
+                content: "u2".into(),
+                ts: ts("2026-05-13T00:00:02Z"),
+            })
+            .unwrap();
+        store
+            .append(&SessionEntry::Assistant {
+                content: "a2".into(),
+                thinking: None,
+                ts: ts("2026-05-13T00:00:03Z"),
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+            })
+            .unwrap();
+        store
+            .append(&SessionEntry::User {
+                content: "u3".into(),
+                ts: ts("2026-05-13T00:00:04Z"),
+            })
+            .unwrap();
+
+        // Keep only the first 2 user/assistant messages.
+        let dropped = store.truncate_user_assistant(2).unwrap();
+        assert!(dropped >= 3, "expected at least 3 dropped, got {}", dropped);
+
+        let after = store.load().unwrap();
+        // SessionStart is always kept. After that we should see u1, a1 and
+        // nothing else (no u2 / a2 / u3).
+        let user_assistant: Vec<_> = after
+            .iter()
+            .filter(|e| matches!(e, SessionEntry::User { .. } | SessionEntry::Assistant { .. }))
+            .collect();
+        assert_eq!(user_assistant.len(), 2);
+        match user_assistant[0] {
+            SessionEntry::User { content, .. } => assert_eq!(content, "u1"),
+            _ => panic!("expected user u1"),
+        }
+        match user_assistant[1] {
+            SessionEntry::Assistant { content, .. } => assert_eq!(content, "a1"),
+            _ => panic!("expected assistant a1"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncate_user_assistant_with_keep_zero_drops_all_chat_messages() {
+        let dir = std::env::temp_dir()
+            .join(format!("blazer-truncate2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session_id = "sess-truncate2";
+        let mut store = SessionStore::new_in_dir(&dir, session_id).unwrap();
+        store
+            .append(&SessionEntry::User {
+                content: "u1".into(),
+                ts: ts("2026-05-13T00:00:00Z"),
+            })
+            .unwrap();
+        let _ = store.truncate_user_assistant(0).unwrap();
+        let after = store.load().unwrap();
+        let user_assistant: Vec<_> = after
+            .iter()
+            .filter(|e| matches!(e, SessionEntry::User { .. } | SessionEntry::Assistant { .. }))
+            .collect();
+        assert_eq!(user_assistant.len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
