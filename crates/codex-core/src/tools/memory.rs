@@ -45,14 +45,41 @@ fn memory_dirs_from_manifest(
     )
 }
 
+/// Return the directory the loader (`crates/codex-common/src/agentsmd.rs`)
+/// reads from for a given local scope.
+///
+/// Conventions (see `load_all_memory_files_from`):
+///   * User    → `~/.blazer/`        (loader scans AGENTS.md / CLAUDE.md there)
+///   * Project → `<project_root>/`   (loader scans AGENTS.md / CLAUDE.md there)
+///   * Local   → `<project_root>/.blazer/`
+fn local_scope_dir(scope: &str, project_root: Option<&Path>) -> Result<PathBuf> {
+    match scope {
+        "user" => {
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)
+                .ok_or_else(|| anyhow::anyhow!("user memory dir not available: HOME unset"))?;
+            Ok(home.join(".blazer"))
+        }
+        "project" => project_root
+            .map(|root| root.to_path_buf())
+            .ok_or_else(|| anyhow::anyhow!("project memory dir not available: no project_root")),
+        "local" => project_root
+            .map(|root| root.join(".blazer"))
+            .ok_or_else(|| anyhow::anyhow!("local memory dir not available: no project_root")),
+        _ => bail!("scope '{}' is not a local scope", scope),
+    }
+}
+
 fn resolve_scope_dir(scope: &str, manifest: Option<&str>) -> Result<PathBuf> {
-    let (ws, plat, global, _) = memory_dirs_from_manifest(manifest);
+    let (ws, plat, global, project_root) = memory_dirs_from_manifest(manifest);
     match scope {
         "workspace" => ws.ok_or_else(|| anyhow::anyhow!("workspace memory dir not available")),
         "platform" => plat.ok_or_else(|| anyhow::anyhow!("platform memory dir not available")),
         "global" => global.ok_or_else(|| anyhow::anyhow!("global memory dir not available")),
+        "user" | "project" | "local" => local_scope_dir(scope, project_root.as_deref()),
         other => bail!(
-            "unknown scope '{}', use: workspace | platform | global",
+            "unknown scope '{}', use: workspace | platform | global | user | project | local",
             other
         ),
     }
@@ -253,8 +280,15 @@ pub async fn memory_index(args: &Value, manifest: Option<&str>) -> Result<String
                 );
             }
         }
+        "user" | "project" | "local" => {
+            if let Ok(dir) = local_scope_dir(scope, project_root.as_deref()) {
+                if let Some(idx) = build_scope(Some(dir)) {
+                    result.insert(scope.to_string(), serde_json::to_value(idx)?);
+                }
+            }
+        }
         other => bail!(
-            "unknown scope '{}', use: workspace | platform | global | project_config | all",
+            "unknown scope '{}', use: workspace | platform | global | user | project | local | project_config | all",
             other
         ),
     }
@@ -401,7 +435,9 @@ pub fn upsert_memory_index_entry(
 
 pub async fn memory_save(args: &Value, manifest: Option<&str>) -> Result<String> {
     let scope = args.get("scope").and_then(|s| s.as_str()).ok_or_else(|| {
-        anyhow::anyhow!("missing 'scope' argument (workspace | platform | global)")
+        anyhow::anyhow!(
+            "missing 'scope' argument (workspace | platform | global | user | project | local)"
+        )
     })?;
 
     let rel_path = args
@@ -438,7 +474,12 @@ pub async fn memory_save(args: &Value, manifest: Option<&str>) -> Result<String>
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::Mutex;
     use tempfile::TempDir;
+
+    /// Tests that mutate `$HOME` must serialize on this lock, otherwise
+    /// parallel cargo test threads stomp on each other's environment.
+    static HOME_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn h1_extracted_from_first_heading() {
@@ -501,6 +542,147 @@ mod tests {
         );
         assert!(content.contains("New title"));
         assert!(!content.contains("Old title"));
+    }
+
+    #[tokio::test]
+    async fn memory_save_writes_to_user_scope() {
+        let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir::new().unwrap();
+        let fake_home = dir.path().join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+
+        let prev_home = std::env::var_os("HOME");
+        // SAFETY: HOME_LOCK serializes all HOME mutations in this test module.
+        unsafe {
+            std::env::set_var("HOME", &fake_home);
+        }
+
+        let manifest = serde_json::json!({}).to_string();
+        let args = serde_json::json!({
+            "scope": "user",
+            "path": "prefs.md",
+            "content": "# User Prefs\n\nLikes Rust.\n",
+        });
+        let result = memory_save(&args, Some(&manifest)).await;
+
+        unsafe {
+            match prev_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+
+        let msg = result.expect("memory_save user should succeed");
+        let written = fake_home.join(".blazer").join("prefs.md");
+        assert!(written.is_file(), "expected file at {}", written.display());
+        let body = fs::read_to_string(&written).unwrap();
+        assert!(body.contains("Likes Rust"));
+        assert!(msg.contains("[user]"));
+
+        let index = fs::read_to_string(fake_home.join(".blazer").join("MEMORY.md")).unwrap();
+        assert!(index.contains("prefs.md"));
+        assert!(index.contains("User Prefs"));
+    }
+
+    #[tokio::test]
+    async fn memory_save_writes_to_project_scope() {
+        let dir = TempDir::new().unwrap();
+        let project_root = dir.path().join("project");
+        fs::create_dir_all(&project_root).unwrap();
+
+        let manifest = serde_json::json!({
+            "memory": { "project_root": project_root.display().to_string() }
+        })
+        .to_string();
+
+        let args = serde_json::json!({
+            "scope": "project",
+            "path": "conventions.md",
+            "content": "# Conventions\n\nUse tabs.\n",
+        });
+        let msg = memory_save(&args, Some(&manifest))
+            .await
+            .expect("memory_save project should succeed");
+
+        let written = project_root.join("conventions.md");
+        assert!(written.is_file(), "expected {}", written.display());
+        let body = fs::read_to_string(&written).unwrap();
+        assert!(body.contains("Use tabs."));
+        assert!(msg.contains("[project]"));
+    }
+
+    #[tokio::test]
+    async fn memory_save_writes_to_local_scope() {
+        let dir = TempDir::new().unwrap();
+        let project_root = dir.path().join("project");
+        fs::create_dir_all(&project_root).unwrap();
+
+        let manifest = serde_json::json!({
+            "memory": { "project_root": project_root.display().to_string() }
+        })
+        .to_string();
+
+        let args = serde_json::json!({
+            "scope": "local",
+            "path": "notes.md",
+            "content": "# Notes\n\nLocal scratchpad.\n",
+        });
+        memory_save(&args, Some(&manifest))
+            .await
+            .expect("memory_save local should succeed");
+
+        let written = project_root.join(".blazer").join("notes.md");
+        assert!(written.is_file(), "expected {}", written.display());
+    }
+
+    #[tokio::test]
+    async fn memory_save_rejects_unknown_scope() {
+        let manifest = serde_json::json!({}).to_string();
+        let args = serde_json::json!({
+            "scope": "bogus",
+            "path": "x.md",
+            "content": "hi",
+        });
+        let err = memory_save(&args, Some(&manifest))
+            .await
+            .expect_err("bogus scope must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("bogus"), "got: {msg}");
+        assert!(msg.contains("workspace"), "got: {msg}");
+        assert!(msg.contains("user"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn memory_index_lists_user_scope() {
+        let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir::new().unwrap();
+        let fake_home = dir.path().join("home");
+        let user_dir = fake_home.join(".blazer");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::write(user_dir.join("prefs.md"), "# User Prefs\n\nFoo.").unwrap();
+
+        let prev_home = std::env::var_os("HOME");
+        unsafe {
+            std::env::set_var("HOME", &fake_home);
+        }
+
+        let manifest = serde_json::json!({}).to_string();
+        let args = serde_json::json!({ "scope": "user" });
+        let result = memory_index(&args, Some(&manifest)).await;
+
+        unsafe {
+            match prev_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+
+        let json_str = result.expect("memory_index user should succeed");
+        let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        let user = v.get("user").expect("user scope present");
+        let files = user["files"].as_array().expect("files array");
+        assert_eq!(files.len(), 1);
+        assert!(files[0]["path"].as_str().unwrap().ends_with("prefs.md"));
     }
 
     #[tokio::test]

@@ -1228,8 +1228,17 @@ impl ToolType {
                 "properties": {
                     "scope": {
                         "type": "string",
-                        "enum": ["all", "workspace", "platform", "global"],
-                        "description": "Which memory scope to index. Defaults to 'all'."
+                        "enum": [
+                            "all",
+                            "workspace",
+                            "platform",
+                            "global",
+                            "user",
+                            "project",
+                            "local",
+                            "project_config"
+                        ],
+                        "description": "Which memory scope to index. Server-writable: workspace | platform | global. Local: user (~/.blazer/), project (<root>/), local (<root>/.blazer/). Use 'project_config' for AGENTS.md/CLAUDE.md only. Defaults to 'all'."
                     }
                 },
                 "required": []
@@ -1255,12 +1264,19 @@ impl ToolType {
                 "properties": {
                     "scope": {
                         "type": "string",
-                        "enum": ["workspace", "platform", "global"],
-                        "description": "Memory scope: workspace (project-specific), platform (user preferences), global (cross-surface)"
+                        "enum": [
+                            "workspace",
+                            "platform",
+                            "global",
+                            "user",
+                            "project",
+                            "local"
+                        ],
+                        "description": "Memory scope. Server-writable: workspace (this project on this host), platform (this Blazer install), global (cross-surface). Local (filesystem): user (~/.blazer/, per-user across projects), project (<project_root>/, checked into the repo), local (<project_root>/.blazer/, machine-local overrides). The loader auto-picks up AGENTS.md/CLAUDE.md from user/project/local dirs."
                     },
                     "path": {
                         "type": "string",
-                        "description": "Filename or subpath within the scope (e.g. 'stack.md', 'auth/decisions.md')"
+                        "description": "Filename or subpath within the scope (e.g. 'stack.md', 'auth/decisions.md'). For user/project/local scopes the loader only auto-includes AGENTS.md and CLAUDE.md; other files are still saved and indexable but won't be auto-loaded into the system prompt."
                     },
                     "content": {
                         "type": "string",
