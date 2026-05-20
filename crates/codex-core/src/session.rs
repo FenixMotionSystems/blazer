@@ -549,6 +549,8 @@ pub async fn prune_sessions(
             }
         }
         let _ = remove_from_session_index_in_dir(sessions_dir, id);
+        // Drop the persistent tool-output log for the pruned session.
+        let _ = crate::tool_output_log::cleanup_session(id);
     }
 
     Ok(count)

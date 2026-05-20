@@ -19,6 +19,7 @@ pub mod subagent;
 pub mod swarm;
 pub use swarm::*;
 pub mod todo;
+pub mod tool_output_log;
 pub mod tools;
 pub mod workspace_change_hook;
 pub mod worktree;
@@ -45,6 +46,10 @@ pub use session::*;
 pub use snapshot::*;
 pub use subagent::*;
 pub use todo::*;
+pub use tool_output_log::{
+    append_tool_output, cleanup_session as cleanup_tool_output_session, enforce_session_cap,
+    output_dir as tool_output_dir, write_tool_output, SESSION_OUTPUT_CAP_BYTES,
+};
 pub use tools::*;
 pub use workspace_change_hook::*;
 pub use worktree::*;

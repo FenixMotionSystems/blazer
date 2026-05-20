@@ -2534,6 +2534,7 @@ async fn handle_client_message(
                 let _ = std::fs::remove_dir_all(&sess_dir);
             }
             let _ = codex_core::remove_from_session_index_in_dir(&dir, &id);
+            let _ = codex_core::cleanup_tool_output_session(&id);
             let _ = tx.send(WsMessage::Text(serde_json::to_string(
                 &ServerMessage::SessionDeleted { id },
             )?));

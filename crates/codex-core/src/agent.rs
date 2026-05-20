@@ -1588,6 +1588,17 @@ impl Agent {
                     }
                 };
 
+                // Persist the full tool output to disk so the user can tail
+                // it from another terminal and the web UI can serve it. Best
+                // effort: never fail the tool call if the write breaks.
+                if let Err(e) = crate::tool_output_log::write_tool_output(
+                    self.session.session_id(),
+                    &tool_id,
+                    &result_str,
+                ) {
+                    tracing::debug!("tool_output_log write failed: {}", e);
+                }
+
                 // Notify host of completion
                 let _ = self
                     .event_tx

@@ -13,7 +13,10 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use codex_core::{load_session_index_in_dir, remove_from_session_index_in_dir, session_dir};
+use codex_core::{
+    cleanup_tool_output_session, load_session_index_in_dir, remove_from_session_index_in_dir,
+    session_dir,
+};
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
 use tracing::warn;
@@ -93,6 +96,9 @@ pub async fn delete_session_handler(
     if wt.exists() {
         let _ = std::fs::remove_dir_all(&wt);
     }
+
+    // Drop the persistent tool-output log for this session.
+    let _ = cleanup_tool_output_session(&id);
 
     (StatusCode::OK, Json(json!({ "deleted": id }))).into_response()
 }

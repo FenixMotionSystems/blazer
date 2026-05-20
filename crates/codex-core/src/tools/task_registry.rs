@@ -19,6 +19,13 @@ pub struct BackgroundTask {
     pub id: String,
     pub command: String,
     pub status: TaskStatus,
+    /// Live streaming log for the background process. Today this still lives
+    /// under `~/.blazer/tmp/`. A follow-up will migrate this into the per-session
+    /// `~/.blazer/sessions/<session_id>/tool_outputs/` scheme — see
+    /// `crate::tool_output_log` — once `session_id` is plumbed down to the
+    /// background tool executor. The synchronous tool result string (which
+    /// references this log path) is already persisted to the new location by
+    /// `agent.rs`.
     pub log_path: PathBuf,
     pub pid: Option<u32>,
     pub started_at: DateTime<Utc>,
