@@ -298,6 +298,7 @@ fn build_bwrap_command(
     cmd.arg("--die-with-parent")
         .arg("--new-session")
         .arg("--unshare-all")
+        .arg("--share-net") // allow npm/pip/cargo to fetch packages
         .arg("--proc")
         .arg("/proc")
         .arg("--dev")
