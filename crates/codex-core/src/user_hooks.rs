@@ -1,4 +1,5 @@
 use crate::hooks::{AgentHook, HookPostModelTurnResult, HookPreToolUseResult, HookToolContext};
+use crate::tools::bash::ShellKind;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -69,8 +70,28 @@ pub struct CommandHookResult {
 
 /// Run a shell command hook synchronously. Sets env vars for context.
 pub fn run_command_hook(command: &str, ctx: &HookContext) -> CommandHookResult {
-    let mut cmd = std::process::Command::new("sh");
-    cmd.arg("-c").arg(command);
+    let mut cmd = match ShellKind::detect() {
+        ShellKind::Bash => {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", command]);
+            c
+        }
+        ShellKind::Pwsh => {
+            let mut c = std::process::Command::new("pwsh");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+            c
+        }
+        ShellKind::PowerShell => {
+            let mut c = std::process::Command::new("powershell");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+            c
+        }
+        ShellKind::Cmd => {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", command]);
+            c
+        }
+    };
 
     cmd.env("BLAZER_EVENT", ctx.event.as_str());
     if let Some(name) = ctx.tool_name {

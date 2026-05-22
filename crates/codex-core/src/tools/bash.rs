@@ -252,20 +252,47 @@ pub async fn execute_bash_with_log_and_notify(
     }
 
     if let Some(ref read_cmd) = args.read_after {
-        // Pass the log path as a positional argument ($1) via bash's "--" separator.
-        // This prevents the log path — and any shell metacharacters in read_cmd —
-        // from being double-interpreted. The command sees the log path as a literal
-        // argument, not an interpolated string.
         let result = {
-            let child_result = tokio::process::Command::new("bash")
-                .args([
-                    "-c",
-                    &format!("{} \"$1\"", read_cmd),
-                    "--",
-                    log_path.to_str().unwrap_or_default(),
-                ])
-                .output()
-                .await;
+            let log_str = log_path.to_str().unwrap_or_default();
+            // Dispatch read_after through the platform shell.
+            // Bash uses the $1 positional trick to avoid double-interpreting metacharacters;
+            // on other shells we embed the path directly.
+            let child_result = match ShellKind::detect() {
+                ShellKind::Bash => {
+                    tokio::process::Command::new("bash")
+                        .args(["-c", &format!("{} \"$1\"", read_cmd), "--", log_str])
+                        .output()
+                        .await
+                }
+                ShellKind::Pwsh => {
+                    tokio::process::Command::new("pwsh")
+                        .args([
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-Command",
+                            &format!("{} '{}'", read_cmd, log_str),
+                        ])
+                        .output()
+                        .await
+                }
+                ShellKind::PowerShell => {
+                    tokio::process::Command::new("powershell")
+                        .args([
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-Command",
+                            &format!("{} '{}'", read_cmd, log_str),
+                        ])
+                        .output()
+                        .await
+                }
+                ShellKind::Cmd => {
+                    tokio::process::Command::new("cmd")
+                        .args(["/C", &format!("{} \"{}\"", read_cmd, log_str)])
+                        .output()
+                        .await
+                }
+            };
             match child_result {
                 Ok(output) => String::from_utf8_lossy(&output.stdout).to_string(),
                 Err(e) => format!("[read_after error: {}]", e),
@@ -330,22 +357,27 @@ async fn spawn_background_task(
     let task_id = uuid::Uuid::new_v4().to_string();
     let log_path_str = log_path.to_string_lossy().to_string();
 
-    // Wrap in a subshell so bash opens the log file immediately at spawn time,
-    // making it readable while the task is still running. Without the parens,
-    // `cmd1 && cmd2 > log` only redirects cmd2 and the file isn't created until
-    // cmd2 starts. We also append the exit code at the end for diagnostics.
-    let shell_cmd = format!(
-        "( {} ) > {} 2>&1; echo \"[exit $?]\" >> {}",
-        command,
-        shell_escape(&log_path_str),
-        shell_escape(&log_path_str)
-    );
-    let mut child = match ShellKind::detect() {
-        ShellKind::Bash => tokio::process::Command::new("bash")
-            .args(["-c", &shell_cmd])
-            .spawn()?,
-        _ => anyhow::bail!("Background tasks only supported on bash (Linux/Mac)"),
+    // Build the shell command that redirects output to log and appends exit code.
+    // Each shell has its own redirection syntax; use spawn_shell_child to dispatch.
+    let shell_cmd = match ShellKind::detect() {
+        ShellKind::Bash => format!(
+            "( {} ) > {} 2>&1; echo \"[exit $?]\" >> {}",
+            command,
+            shell_escape(&log_path_str),
+            shell_escape(&log_path_str)
+        ),
+        ShellKind::Pwsh | ShellKind::PowerShell => format!(
+            "& {{ {} }} 2>&1 | Out-File -FilePath '{}' -Encoding utf8 -Append; Add-Content '{}' \"[exit $LastExitCode]\"",
+            command.replace('\'', "''"),
+            log_path_str,
+            log_path_str
+        ),
+        ShellKind::Cmd => format!(
+            "{} >> {} 2>&1",
+            command, log_path_str
+        ),
     };
+    let mut child = spawn_shell_child(&shell_cmd)?;
 
     let pid = child.id();
     let task = crate::tools::task_registry::BackgroundTask {
@@ -508,18 +540,40 @@ pub fn cleanup_old_tmp_files() {
 // PersistentShell — keeps a bash process alive between tool calls
 // =============================================================================
 
-/// A persistent bash shell process that keeps state between tool calls.
+/// A persistent shell process that keeps state between tool calls.
 /// Variables, working directory, and background processes persist across calls.
 pub struct PersistentShell {
     stdin: Arc<Mutex<ChildStdin>>,
     stdout: Arc<Mutex<BufReader<ChildStdout>>>,
+    shell: ShellKind,
 }
 
 impl PersistentShell {
     pub async fn new() -> anyhow::Result<Self> {
-        let mut cmd = tokio::process::Command::new("bash");
-        cmd.args(["--norc", "--noprofile"])
-            .stdin(std::process::Stdio::piped())
+        let shell = ShellKind::detect();
+        let mut cmd = match &shell {
+            ShellKind::Bash => {
+                let mut c = tokio::process::Command::new("bash");
+                c.args(["--norc", "--noprofile"]);
+                c
+            }
+            ShellKind::Pwsh => {
+                let mut c = tokio::process::Command::new("pwsh");
+                c.args(["-NoProfile", "-NonInteractive"]);
+                c
+            }
+            ShellKind::PowerShell => {
+                let mut c = tokio::process::Command::new("powershell");
+                c.args(["-NoProfile", "-NonInteractive"]);
+                c
+            }
+            ShellKind::Cmd => {
+                let mut c = tokio::process::Command::new("cmd");
+                c.arg("/Q"); // quiet: suppresses command echoing to stdout
+                c
+            }
+        };
+        cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null()); // discard stderr — avoids pipe buffer deadlock
         let mut child = cmd.spawn()?;
@@ -538,6 +592,7 @@ impl PersistentShell {
         Ok(Self {
             stdin: Arc::new(Mutex::new(stdin)),
             stdout: Arc::new(Mutex::new(BufReader::new(stdout))),
+            shell,
         })
     }
 
@@ -546,7 +601,14 @@ impl PersistentShell {
     /// Times out after 30 seconds and returns `Err` if the sentinel never appears.
     pub async fn run(&self, command: &str) -> anyhow::Result<String> {
         let sentinel = format!("__BLAZER_DONE_{}__", uuid::Uuid::new_v4().simple());
-        let full_cmd = format!("{}\necho '{}'\n", command, sentinel);
+        // Sentinel emission varies by shell: bash/pwsh use single-quoted echo, cmd uses unquoted echo.
+        let full_cmd = match self.shell {
+            ShellKind::Bash => format!("{}\necho '{}'\n", command, sentinel),
+            ShellKind::Pwsh | ShellKind::PowerShell => {
+                format!("{}\nWrite-Output '{}'\n", command, sentinel)
+            }
+            ShellKind::Cmd => format!("{}\r\necho {}\r\n", command, sentinel),
+        };
 
         let mut stdin = self.stdin.lock().await;
         stdin.write_all(full_cmd.as_bytes()).await?;

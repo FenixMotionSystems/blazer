@@ -21,7 +21,7 @@ async fn main() -> Result<()> {
     // Enable with: RUST_LOG=debug cargo run -p codex-client
     // Tail live:   tail -f ~/.blazer/tui.log
     let log_path = dirs::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+        .unwrap_or_else(std::env::temp_dir)
         .join(".blazer")
         .join("tui.log");
     if let Some(parent) = log_path.parent() {

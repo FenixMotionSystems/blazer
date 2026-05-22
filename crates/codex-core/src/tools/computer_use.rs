@@ -63,7 +63,7 @@ pub fn resolve_output_path(args: &ScreenshotArgs) -> PathBuf {
             .join("computer_use")
             .join(screenshot_filename());
     }
-    PathBuf::from("/tmp").join(screenshot_filename())
+    std::env::temp_dir().join(screenshot_filename())
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
