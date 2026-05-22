@@ -15,7 +15,7 @@ demo = []
 
 [dependencies]
 codex-common = { path = "../codex-common" }
-codex-core = { path = "../codex-core" }
+codex-core = { path = "../codex-core", features = ["computer-use"] }
 codex-mcp = { path = "../codex-mcp" }
 
 # Async runtime

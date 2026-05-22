@@ -62,7 +62,17 @@ FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    curl \
     git \
+    # Sandbox isolation for workspace_exec on web surface
+    bubblewrap \
+    # Dev tools available inside workspace_exec sandboxes
+    python3 \
+    python3-pip \
+    python3-venv \
+    nodejs \
+    npm \
+    build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/codex
