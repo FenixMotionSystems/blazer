@@ -362,6 +362,11 @@ impl ToolExecutor {
         *self.exa_api_key.lock().unwrap() = key;
     }
 
+    pub fn is_web_surface(&self) -> bool {
+        HostPathPolicy::from_manifest(self.host_capabilities_manifest.as_deref())
+            .map_or(false, |policy| policy.is_web_surface())
+    }
+
     pub fn set_server_tool_base_url(&self, base_url: Option<String>) {
         *self.server_tool_base_url.lock().unwrap() = base_url
             .map(|value| value.trim().trim_end_matches('/').to_string())
@@ -720,10 +725,15 @@ impl ToolExecutor {
                     }
                     #[cfg(not(unix))]
                     {
-                        return Ok(format!(
-                            "Kill not supported on this platform (PID {}).",
-                            pid
-                        ));
+                        return Ok(ToolExecutionResult {
+                            success: false,
+                            output: format!(
+                                "Kill not supported on this platform (PID {}).",
+                                pid
+                            ),
+                            error: None,
+                            metadata: ToolMetadata::default(),
+                        });
                     }
                     crate::tools::task_registry::global_registry().update_status(
                         task_id,

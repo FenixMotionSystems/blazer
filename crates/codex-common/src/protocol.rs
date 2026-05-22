@@ -404,7 +404,7 @@ pub struct ToolExecutionResult {
     pub metadata: ToolMetadata,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct ToolMetadata {
     pub duration_ms: u64,
     pub bytes_read: Option<usize>,
