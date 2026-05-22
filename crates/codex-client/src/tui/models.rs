@@ -302,6 +302,8 @@ pub enum ClickAction {
     SelectUserQuestionOption(usize),
     RemoveImage(usize),
     PreviewImage(usize),
+    /// Open the image preview modal for a file path extracted from a tool result.
+    OpenImagePreview(String),
     // Modal item selection (visual index into filtered list)
     SelectProviderEntry(usize),
     SelectModelEntry(usize),

@@ -1,10 +1,23 @@
 use super::bash::environment_info;
+use super::computer_use::is_computer_use_enabled;
 use codex_common::{PromptWorkload, ToolType};
+
+fn is_computer_use_tool(tool: &ToolType) -> bool {
+    matches!(
+        tool,
+        ToolType::Screenshot
+            | ToolType::MouseMove
+            | ToolType::MouseClick
+            | ToolType::KeyPress
+            | ToolType::TypeText
+    )
+}
 
 fn default_prompt_tools(surface: Option<&str>, workload: Option<PromptWorkload>) -> Vec<ToolType> {
     ToolType::all()
         .iter()
         .filter(|tool| should_expose_in_prompt(tool, surface, workload))
+        .filter(|tool| !is_computer_use_tool(tool) || is_computer_use_enabled())
         .cloned()
         .collect()
 }
@@ -128,6 +141,7 @@ pub fn prompt_tools_from_host_manifest(manifest: Option<&str>) -> Vec<ToolType> 
                 .and_then(ToolType::from_name)
         })
         .filter(|tool| should_expose_in_prompt(tool, surface.as_deref(), workload))
+        .filter(|tool| !is_computer_use_tool(tool) || is_computer_use_enabled())
         .collect::<Vec<_>>();
 
     if tools.is_empty() {

@@ -256,6 +256,9 @@ impl App {
                             }
                         }
                     }
+                    ClickAction::OpenImagePreview(path) => {
+                        self.modal = Some(AppModal::ImagePreview(path.clone()));
+                    }
                     ClickAction::SelectCommand(_)
                     | ClickAction::SelectMention(_)
                     | ClickAction::SelectMode(_)

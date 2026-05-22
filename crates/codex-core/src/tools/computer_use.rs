@@ -1,5 +1,20 @@
 use serde::Deserialize;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static COMPUTER_USE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn enable_computer_use() {
+    COMPUTER_USE_ENABLED.store(true, Ordering::Relaxed);
+}
+
+pub fn disable_computer_use() {
+    COMPUTER_USE_ENABLED.store(false, Ordering::Relaxed);
+}
+
+pub fn is_computer_use_enabled() -> bool {
+    COMPUTER_USE_ENABLED.load(Ordering::Relaxed)
+}
 
 // ─── Input types ───────────────────────────────────────────────────────────
 

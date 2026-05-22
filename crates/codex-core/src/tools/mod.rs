@@ -784,11 +784,28 @@ impl ToolExecutor {
             }
 
             // Computer Use
-            ToolType::Screenshot => computer_use::take_screenshot(args).await,
-            ToolType::MouseMove => computer_use::mouse_move(args).await,
-            ToolType::MouseClick => computer_use::mouse_click(args).await,
-            ToolType::KeyPress => computer_use::key_press(args).await,
-            ToolType::TypeText => computer_use::type_text(args).await,
+            ToolType::Screenshot
+            | ToolType::MouseMove
+            | ToolType::MouseClick
+            | ToolType::KeyPress
+            | ToolType::TypeText => {
+                if !computer_use::is_computer_use_enabled() {
+                    return Ok(ToolExecutionResult {
+                        success: false,
+                        output: "Computer-use tools are disabled. Launch with --computer-use or run /computer-use in the TUI to enable.".to_string(),
+                        error: None,
+                        metadata: ToolMetadata::default(),
+                    });
+                }
+                match tool {
+                    ToolType::Screenshot => computer_use::take_screenshot(args).await,
+                    ToolType::MouseMove => computer_use::mouse_move(args).await,
+                    ToolType::MouseClick => computer_use::mouse_click(args).await,
+                    ToolType::KeyPress => computer_use::key_press(args).await,
+                    ToolType::TypeText => computer_use::type_text(args).await,
+                    _ => unreachable!(),
+                }
+            }
 
             // Swarm tools — handled by the Agent directly, not the tool executor.
             ToolType::SwarmSpawn | ToolType::SwarmMessage | ToolType::SwitchMode => {

@@ -63,6 +63,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "ag",
         "Gestionar agent profiles (crear / borrar / listar)",
     ),
+    (
+        "computer-use",
+        "cu",
+        "Toggle computer-use tools (screenshot, mouse, keyboard)",
+    ),
     ("help", "h", "Mostrar comandos disponibles"),
 ];
 

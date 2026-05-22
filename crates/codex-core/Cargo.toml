@@ -52,7 +52,7 @@ portable-pty = "0.8"
 async-trait = "0.1"
 
 [features]
-default = []
+default = ["computer-use"]
 mock = []  # Enable mock agent for testing
 computer-use = ["xcap", "enigo"]
 

@@ -2187,6 +2187,19 @@ impl App {
                     Err(error) => self.push_system_message(error),
                 }
             }
+            "/computer-use" | "/cu" => {
+                if codex_core::tools::computer_use::is_computer_use_enabled() {
+                    codex_core::tools::computer_use::disable_computer_use();
+                    self.push_system_message(
+                        "Computer-use tools DISABLED (screenshot, mouse, keyboard).".to_string(),
+                    );
+                } else {
+                    codex_core::tools::computer_use::enable_computer_use();
+                    self.push_system_message(
+                        "Computer-use tools ENABLED (screenshot, mouse, keyboard).".to_string(),
+                    );
+                }
+            }
             "/help" | "/h" | "/?" => {
                 let mode_name = {
                     let n = self.display_mode_name();
@@ -2212,6 +2225,7 @@ impl App {
                          /attach <ruta> — Adjuntar imagen desde ruta de archivo\n\
                          /revert /rv    — Restaurar archivos a un snapshot anterior\n\
                          /ask /a <profile> <pregunta> — Consultar a un oráculo (subagente) sin escribir la tool call\n\
+                         /computer-use /cu — Toggle computer-use tools (screenshot, mouse, keyboard); también --computer-use al lanzar\n\
                          /help /h /?    — Este mensaje\n\n\
                          Modos:\n\
                          chat           — Según tool_permissions.json\n\
