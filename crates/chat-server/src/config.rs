@@ -49,6 +49,9 @@ pub struct LlmConfig {
     pub stop_sequences: Vec<String>,
     #[serde(default)]
     pub system_prompt: Option<String>,
+    /// Whether this model supports vision (image) inputs. Defaults to true.
+    #[serde(default)]
+    pub vision_supported: Option<bool>,
 }
 
 impl LlmConfig {
@@ -63,7 +66,7 @@ impl LlmConfig {
             top_p: self.top_p,
             stop_sequences: self.stop_sequences.clone(),
             reasoning_effort: None,
-            vision_supported: false, // chat-server: set via config when model supports vision
+            vision_supported: self.vision_supported.unwrap_or(true),
         }
     }
 }
@@ -168,6 +171,7 @@ impl Default for LlmConfig {
             top_p: default_top_p(),
             stop_sequences: Vec::new(),
             system_prompt: None,
+            vision_supported: None,
         }
     }
 }

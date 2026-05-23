@@ -615,7 +615,7 @@ impl Default for ProviderConfig {
             top_p: 0.95,
             stop_sequences: vec!["<|im_end|>".into()],
             reasoning_effort: None,
-            vision_supported: false,
+            vision_supported: true,
         }
     }
 }
