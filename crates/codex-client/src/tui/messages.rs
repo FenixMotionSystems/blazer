@@ -1,6 +1,6 @@
 use crate::tui::theme::Theme;
 use ratatui::{
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
 };
 use std::path::Path;
@@ -314,36 +314,42 @@ pub fn render_markdown_prefixed(
         }
 
         let chunks = if let Some(rest) = trimmed.strip_prefix("###### ") {
+            // H6 — darkest gray, no bold
             parse_inline_chunks(
                 &format!("{}{}", indent_text, rest),
-                base_style.fg(theme.fg_dim).add_modifier(Modifier::BOLD),
+                base_style.fg(Color::Rgb(80, 82, 96)),
                 theme,
             )
         } else if let Some(rest) = trimmed.strip_prefix("##### ") {
+            // H5 — dark gray, bold
+            parse_inline_chunks(
+                &format!("{}{}", indent_text, rest),
+                base_style.fg(Color::Rgb(100, 103, 122)).add_modifier(Modifier::BOLD),
+                theme,
+            )
+        } else if let Some(rest) = trimmed.strip_prefix("#### ") {
+            // H4 — medium gray, bold
+            parse_inline_chunks(
+                &format!("{}{}", indent_text, rest),
+                base_style.fg(Color::Rgb(140, 143, 165)).add_modifier(Modifier::BOLD),
+                theme,
+            )
+        } else if let Some(rest) = trimmed.strip_prefix("### ") {
+            // H3 — fg_dim, bold
             parse_inline_chunks(
                 &format!("{}{}", indent_text, rest),
                 base_style.fg(theme.fg_dim).add_modifier(Modifier::BOLD),
                 theme,
             )
-        } else if let Some(rest) = trimmed.strip_prefix("#### ") {
-            parse_inline_chunks(
-                &format!("{}{}", indent_text, rest),
-                base_style.add_modifier(Modifier::BOLD),
-                theme,
-            )
-        } else if let Some(rest) = trimmed.strip_prefix("### ") {
-            parse_inline_chunks(
-                &format!("{}{}", indent_text, rest),
-                base_style.add_modifier(Modifier::BOLD),
-                theme,
-            )
         } else if let Some(rest) = trimmed.strip_prefix("## ") {
+            // H2 — accent color, bold
             parse_inline_chunks(
                 &format!("{}{}", indent_text, rest),
                 base_style.fg(theme.accent).add_modifier(Modifier::BOLD),
                 theme,
             )
         } else if let Some(rest) = trimmed.strip_prefix("# ") {
+            // H1 — primary color, bold + underline
             parse_inline_chunks(
                 &format!("{}{}", indent_text, rest),
                 base_style
