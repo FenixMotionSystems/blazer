@@ -105,6 +105,12 @@ pub enum ClientMessage {
         prompt: String,
         #[serde(default)]
         attachment_ids: Vec<String>,
+        /// Optional provider override (server catalog ID, e.g. "openai", "custom").
+        #[serde(default)]
+        provider_id: Option<String>,
+        /// Optional model name override for the selected provider.
+        #[serde(default)]
+        model: Option<String>,
     },
     /// Cancel a running coder job.
     CancelCoderJob {
@@ -275,12 +281,14 @@ pub enum ServerMessage {
     /// Job finished. pr_url is None if auto-PR was skipped/failed.
     CoderJobDone {
         session_id: String,
+        job_id: String,
         pr_url: Option<String>,
         branch: String,
     },
     /// Job failed or was cancelled.
     CoderJobError {
         session_id: String,
+        job_id: String,
         message: String,
     },
 
@@ -294,6 +302,10 @@ pub enum ServerMessage {
     /// GitHub has confirmed the user authenticated.
     GithubAuthed {
         login: String,
+    },
+    /// GitHub OAuth device flow expired or was rejected.
+    GithubAuthFailed {
+        reason: String,
     },
     /// A GitHub account was removed from the server.
     GithubLogout {
