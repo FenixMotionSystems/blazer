@@ -807,39 +807,51 @@ function handleMessage(msg: Record<string, unknown>): void {
 
     // --- Coder Job ---
     case 'coder_job_started': {
-       const job = {
-          id: msg.job_id as string,
-          session_id: msg.session_id as string,
-          repo: '', // fill later
-          base_branch: '',
-          agent_branch: msg.branch as string,
-          status: 'running',
-          created_at: new Date().toISOString(),
-       } as any;
-       app.coderJobs = [job, ...app.coderJobs];
-       app.activeJobId = job.id;
-       app.coderState = 'running';
-       break;
+      const form = app.pendingCoderForm;
+      const job: import('$lib/types').CoderJob = {
+        id: msg.job_id as string,
+        session_id: msg.session_id as string,
+        agent_branch: msg.branch as string,
+        repo: form?.repo ?? '',
+        base_branch: form?.base_branch ?? '',
+        task: form?.prompt ?? '',
+        provider_id: form?.provider_id,
+        model: form?.model,
+        status: 'cloning',
+        created_at: new Date().toISOString(),
+        agentMessages: [],
+      };
+      app.pendingCoderForm = null;
+      app.coderJobs = [job, ...app.coderJobs];
+      app.activeJobId = job.id;
+      app.coderState = 'running';
+      break;
     }
     case 'coder_job_progress': {
-       // Update UI with mini logs or step updates
-       break;
+      const job = app.coderJobs.find(j => j.id === (msg.job_id as string));
+      if (job) {
+        const text = msg.message as string;
+        if (text && !text.startsWith('[tool:')) {
+          job.agentMessages = [...job.agentMessages, text];
+        }
+        if (job.status === 'cloning') job.status = 'running';
+      }
+      break;
     }
     case 'coder_job_done': {
-       const job = app.coderJobs.find(j => j.id === (msg.id as string));
-       if (job) {
-          job.status = { type: 'done', pr_url: msg.pr_url as string };
-       }
-       if (app.activeJobId === msg.id) app.coderState = 'idle';
-       break;
+      const job = app.coderJobs.find(j => j.id === (msg.job_id as string));
+      if (job) {
+        job.status = { type: 'done', pr_url: msg.pr_url as string | undefined };
+        job.pr_url = msg.pr_url as string | undefined;
+      }
+      if (app.activeJobId === (msg.job_id as string)) app.coderState = 'idle';
+      break;
     }
     case 'coder_job_error': {
-        const job = app.coderJobs.find(j => j.id === (msg.id as string));
-        if (job) {
-           job.status = { type: 'error', message: msg.message as string };
-        }
-        if (app.activeJobId === msg.id) app.coderState = 'idle';
-        break;
+      const job = app.coderJobs.find(j => j.id === (msg.job_id as string));
+      if (job) job.status = { type: 'error', message: msg.message as string };
+      if (app.activeJobId === (msg.job_id as string)) app.coderState = 'idle';
+      break;
     }
 
     // --- GitHub ---
@@ -855,6 +867,11 @@ function handleMessage(msg: Record<string, unknown>): void {
        app.githubDeviceCode = null;
        fetchGithubAccounts();
        break;
+    }
+    case 'github_auth_failed': {
+      app.githubDeviceCode = null;
+      app.githubAuthError = msg.reason as string;
+      break;
     }
     case 'github_account_list': {
        app.githubAccounts = msg.accounts as any[];
