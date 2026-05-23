@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -784,13 +785,19 @@ pub fn create_provider(config: ProviderConfig) -> Arc<dyn LlmProvider> {
 pub struct OpenAiCompatClient {
     config: ProviderConfig,
     http: Client,
+    /// Runtime vision flag — starts from config.vision_supported but can be
+    /// flipped to false automatically when the backend returns a vision-related
+    /// 400 error, so that subsequent requests skip image content blocks.
+    vision_supported: Arc<AtomicBool>,
 }
 
 impl OpenAiCompatClient {
     pub fn new(config: ProviderConfig) -> Self {
+        let vision = Arc::new(AtomicBool::new(config.vision_supported));
         Self {
             config,
             http: Client::new(),
+            vision_supported: vision,
         }
     }
 
@@ -854,6 +861,23 @@ impl OpenAiCompatClient {
 
     fn is_loading_model_response(status: u16, body: &str) -> bool {
         status == 503 && body.to_ascii_lowercase().contains("loading model")
+    }
+
+    /// Returns true when the backend rejected the request because it does not
+    /// support image content blocks. Covers error messages from llama.cpp,
+    /// Ollama, vLLM, LM Studio and generic OpenAI-compatible servers.
+    fn is_vision_not_supported_error(status: u16, body: &str) -> bool {
+        if status != 400 && status != 422 {
+            return false;
+        }
+        let body = body.to_ascii_lowercase();
+        body.contains("image")
+            && (body.contains("not support")
+                || body.contains("unsupported")
+                || body.contains("does not support")
+                || body.contains("no support")
+                || body.contains("cannot process")
+                || body.contains("multimodal"))
     }
 
     /// Build the messages vec for async-openai from our provider-agnostic ChatInput.
@@ -1001,7 +1025,7 @@ impl LlmProvider for OpenAiCompatClient {
         let temperature = input.temperature.unwrap_or(self.config.temperature);
         let max_tokens = self.config.max_tokens;
         let stop = self.config.stop_sequences.clone();
-        let vision_supported = self.config.vision_supported;
+        let vision_flag = Arc::clone(&self.vision_supported);
         let url = self.chat_completions_url();
         let http = self.http.clone();
         let api_key = self.config.api_key.clone().unwrap_or_default();
@@ -1015,44 +1039,56 @@ impl LlmProvider for OpenAiCompatClient {
             let mut got_server_usage = false;
 
             let res: Result<(), String> = async {
-                let messages = Self::build_messages(&input, vision_supported);
+                // vision_flag may be flipped to false mid-session if the backend
+                // rejects an image-bearing request (auto-detection below).
+                let mut vision_active = vision_flag.load(Ordering::Relaxed);
+                let mut vision_retry = false; // set true to rebuild body without images
 
-                let request = CreateChatCompletionRequestArgs::default()
-                    .model(&model)
-                    .messages(messages)
-                    .temperature(temperature)
-                    .max_tokens(max_tokens)
-                    .stop(StopConfiguration::StringArray(stop))
-                    .stream(true)
-                    .build()
-                    .map_err(|e| format!("request build error: {e}"))?;
+                let build_body = |vision: bool| -> Result<serde_json::Value, String> {
+                    let messages = Self::build_messages(&input, vision);
+                    let request = CreateChatCompletionRequestArgs::default()
+                        .model(&model)
+                        .messages(messages)
+                        .temperature(temperature)
+                        .max_tokens(max_tokens)
+                        .stop(StopConfiguration::StringArray(stop.clone()))
+                        .stream(true)
+                        .build()
+                        .map_err(|e| format!("request build error: {e}"))?;
+                    let mut body = serde_json::to_value(&request)
+                        .map_err(|e| format!("request serialization error: {e}"))?;
+                    if let Some(effort) = reasoning_effort.as_deref() {
+                        body["reasoning_effort"] = serde_json::Value::String(effort.to_string());
+                    }
+                    body["stream_options"] = serde_json::json!({"include_usage": true});
+                    if let Some(top_p) = input.top_p {
+                        body["top_p"] = serde_json::Value::from(top_p);
+                    }
+                    if let Some(top_k) = input.top_k {
+                        body["top_k"] = serde_json::Value::from(top_k);
+                    }
+                    if let Some(pp) = input.presence_penalty {
+                        body["presence_penalty"] = serde_json::Value::from(pp);
+                    }
+                    if let Some(min_p) = input.min_p {
+                        body["min_p"] = serde_json::Value::from(min_p);
+                    }
+                    if let Some(ref kwargs) = input.chat_template_kwargs {
+                        body["chat_template_kwargs"] = kwargs.clone();
+                    }
+                    Ok(body)
+                };
 
-                let mut body = serde_json::to_value(&request)
-                    .map_err(|e| format!("request serialization error: {e}"))?;
-                if let Some(effort) = reasoning_effort.as_deref() {
-                    body["reasoning_effort"] = serde_json::Value::String(effort.to_string());
-                }
-                // Request usage stats in the final streaming chunk (OpenAI-compatible providers).
-                body["stream_options"] = serde_json::json!({"include_usage": true});
-                if let Some(top_p) = input.top_p {
-                    body["top_p"] = serde_json::Value::from(top_p);
-                }
-                if let Some(top_k) = input.top_k {
-                    body["top_k"] = serde_json::Value::from(top_k);
-                }
-                if let Some(pp) = input.presence_penalty {
-                    body["presence_penalty"] = serde_json::Value::from(pp);
-                }
-                if let Some(min_p) = input.min_p {
-                    body["min_p"] = serde_json::Value::from(min_p);
-                }
-                if let Some(ref kwargs) = input.chat_template_kwargs {
-                    body["chat_template_kwargs"] = kwargs.clone();
-                }
+                let mut body = build_body(vision_active)?;
 
                 let resp = {
                     let mut send_attempt: usize = 0;
                     loop {
+                        if vision_retry {
+                            vision_retry = false;
+                            body = build_body(false)?;
+                        }
+
                         if cancel.is_cancelled() {
                             return Ok(());
                         }
@@ -1071,6 +1107,21 @@ impl LlmProvider for OpenAiCompatClient {
                                 let status = resp.status().as_u16();
                                 let body = resp.text().await.unwrap_or_default();
                                 let snippet: String = body.chars().take(500).collect();
+
+                                // Auto-detect vision rejection: retry once without images
+                                // and remember the flag for the rest of this session.
+                                if vision_active
+                                    && Self::is_vision_not_supported_error(status, &body)
+                                {
+                                    warn!(
+                                        "Backend rejected image content ({}); retrying without images and disabling vision for this session",
+                                        status
+                                    );
+                                    vision_active = false;
+                                    vision_flag.store(false, Ordering::Relaxed);
+                                    vision_retry = true;
+                                    continue;
+                                }
 
                                 if Self::is_loading_model_response(status, &body)
                                     && send_attempt < 30
