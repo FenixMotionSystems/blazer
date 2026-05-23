@@ -313,7 +313,25 @@ pub fn render_markdown_prefixed(
             continue;
         }
 
-        let chunks = if let Some(rest) = trimmed.strip_prefix("### ") {
+        let chunks = if let Some(rest) = trimmed.strip_prefix("###### ") {
+            parse_inline_chunks(
+                &format!("{}{}", indent_text, rest),
+                base_style.fg(theme.fg_dim).add_modifier(Modifier::BOLD),
+                theme,
+            )
+        } else if let Some(rest) = trimmed.strip_prefix("##### ") {
+            parse_inline_chunks(
+                &format!("{}{}", indent_text, rest),
+                base_style.fg(theme.fg_dim).add_modifier(Modifier::BOLD),
+                theme,
+            )
+        } else if let Some(rest) = trimmed.strip_prefix("#### ") {
+            parse_inline_chunks(
+                &format!("{}{}", indent_text, rest),
+                base_style.add_modifier(Modifier::BOLD),
+                theme,
+            )
+        } else if let Some(rest) = trimmed.strip_prefix("### ") {
             parse_inline_chunks(
                 &format!("{}{}", indent_text, rest),
                 base_style.add_modifier(Modifier::BOLD),
