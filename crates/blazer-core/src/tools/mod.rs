@@ -5,13 +5,13 @@ use tokio::sync::Mutex;
 use crate::tools::bash::PersistentShell;
 
 // Re-export tool types from codex-common (single source of truth)
-pub use codex_common::tools::{
+pub use blazer_common::tools::{
     AppSettings, AppToolConfig, BashConfig, BashPermission, PermissionEvaluator, PermissionResult,
     ProjectToolConfig, SecurityRules, ToolType,
 };
 
 // Re-export execution types from codex-common protocol (also single source)
-pub use codex_common::protocol::{ToolExecution, ToolExecutionResult, ToolMetadata, ToolStatus};
+pub use blazer_common::protocol::{ToolExecution, ToolExecutionResult, ToolMetadata, ToolStatus};
 
 pub use search::McpToolEntry;
 
@@ -607,9 +607,13 @@ impl ToolExecutor {
                                     if let Some(section) = value.get(topic) {
                                         serde_json::to_string_pretty(section)?
                                     } else {
+                                        let mut available: Vec<&str> = vec!["all"];
+                                        if let Some(obj) = value.as_object() {
+                                            available.extend(obj.keys().map(|k| k.as_str()));
+                                        }
                                         serde_json::to_string_pretty(&serde_json::json!({
                                             "error": format!("unknown host capability topic '{}'", topic),
-                                            "available_topics": ["all", "summary", "runtime", "backend", "workspace", "storage", "attachments", "artifacts", "tools", "tool_profiles", "memory", "multimodal", "limits", "git", "policy", "mcp"]
+                                            "available_topics": available
                                         }))?
                                     }
                                 }
