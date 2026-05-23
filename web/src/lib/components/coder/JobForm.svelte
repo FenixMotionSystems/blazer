@@ -1,11 +1,20 @@
 <script lang="ts">
   import { app, fetchGithubAccounts, fetchGithubRepos } from '$lib/stores/app.svelte';
+  import { conn } from '$lib/stores/connection.svelte';
   import { sendSocketMessage } from '$lib/stores/ws.svelte';
   import { onMount } from 'svelte';
 
-  let repo   = $state(app.githubRepos[0] ?? '');
-  let branch = $state('main');
-  let prompt = $state('');
+  let repo       = $state(app.githubRepos[0] ?? '');
+  let branch     = $state('main');
+  let prompt     = $state('');
+  let providerId = $state<string | undefined>(undefined);
+  let model      = $state('');
+
+  // Auto-fill model when provider changes
+  $effect(() => {
+    const preset = conn.providers.find(p => p.id === providerId);
+    if (preset) model = preset.defaultModel;
+  });
 
   onMount(() => {
     fetchGithubAccounts();
@@ -13,12 +22,21 @@
 
   function launch() {
     if (!prompt.trim()) return;
+    app.pendingCoderForm = {
+      repo,
+      base_branch: branch,
+      prompt,
+      provider_id: providerId || undefined,
+      model: model || undefined,
+    };
     sendSocketMessage({
       type: 'launch_coder_job',
       session_id: app.activeChatId ?? crypto.randomUUID(),
       repo,
       base_branch: branch,
-      prompt
+      prompt,
+      provider_id: providerId || undefined,
+      model: model || undefined,
     });
   }
 
@@ -90,6 +108,25 @@
       <input class="finput" bind:value={branch} placeholder="main" />
     </div>
   </div>
+
+  <!-- Provider / model -->
+  {#if conn.providers.length > 0}
+  <div class="row-grid" style="margin-top: 10px">
+    <div class="field">
+      <label class="flabel">Provider <span class="flabel-hint">(optional — uses server default)</span></label>
+      <select class="finput" bind:value={providerId}>
+        <option value={undefined}>Server default</option>
+        {#each conn.providers as p}
+          <option value={p.id}>{p.label}</option>
+        {/each}
+      </select>
+    </div>
+    <div class="field">
+      <label class="flabel">Model</label>
+      <input class="finput" bind:value={model} placeholder="e.g. gpt-4o, qwen3:35b" />
+    </div>
+  </div>
+  {/if}
 
   <!-- Prompt -->
   <div class="field" style="margin-top: 10px">
