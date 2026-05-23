@@ -1,6 +1,7 @@
 import type { Attachment, ChatMessage } from '$lib/types';
 import {
   app,
+  fetchGithubAccounts,
   hydrateServerChatSession,
   replaceChatSessions,
   removeChatSession,

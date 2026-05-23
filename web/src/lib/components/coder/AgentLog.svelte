@@ -181,6 +181,3 @@
   color: #f87171; font-size: 12.5px;
 }
 </style>
-@keyframes bounce { 0%,80%,100%{transform:translateY(0)} 40%{transform:translateY(-4px)} }
-
-.status-chip {
