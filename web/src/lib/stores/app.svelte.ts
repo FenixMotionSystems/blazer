@@ -143,9 +143,11 @@ function buildSessionSummary(id: string, messages: ChatMessage[], existing?: Cha
     .reverse()
     .find((message) => message.content.trim().length > 0 || message.thinkingContent?.trim().length);
 
-  const title = firstUser?.content.trim().slice(0, 60)
-    || existing?.title
-    || (app.locale === 'en' ? 'New conversation' : 'Nueva conversación');
+  const rawFallbackTitle = firstUser ? firstUser.content.trim().slice(0, 60) : '';
+  const defaultTitle = app.locale === 'en' ? 'New conversation' : 'Nueva conversación';
+  const title = (existing?.title && existing.title !== defaultTitle && existing.title !== rawFallbackTitle)
+    ? existing.title
+    : (rawFallbackTitle || defaultTitle);
   const preview = lastMeaningful?.content.trim().slice(0, 120)
     || firstUser?.content.trim().slice(0, 120)
     || existing?.preview

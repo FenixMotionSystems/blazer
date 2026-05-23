@@ -1236,13 +1236,106 @@ pub fn render_mcp_registry_picker_modal(f: &mut Frame, app: &mut App, theme: &Th
     f.render_stateful_widget(List::new(items), chunks[2], &mut state);
 }
 
-pub fn render_image_preview_modal(f: &mut Frame, path: &str, theme: &Theme) {
+pub fn render_image_preview_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
+    let path = match &app.modal {
+        Some(AppModal::ImagePreview(path)) => path.clone(),
+        _ => return,
+    };
+
     let size = f.size();
-    let modal_width = 64u16.min(size.width);
-    let modal_height = 7u16;
-    let modal_x = (size.width.saturating_sub(modal_width)) / 2;
-    let modal_y = (size.height.saturating_sub(modal_height)).saturating_sub(2); // above input
-    let modal_area = Rect::new(modal_x, modal_y, modal_width, modal_height);
+    
+    // Detect image protocol to determine capabilities
+    let mut picker = match ratatui_image::picker::Picker::from_termios() {
+        Ok(p) => p,
+        Err(_) => ratatui_image::picker::Picker::new((8, 12)),
+    };
+
+    let is_kitty = std::env::var("KITTY_WINDOW_ID").is_ok()
+        || std::env::var("KITTY_PID").is_ok()
+        || std::env::var("KITTY_SHELL_LEVEL").is_ok()
+        || if let Ok(term) = std::env::var("TERM") {
+            term.contains("kitty")
+                || term.contains("tmux")
+                || term.contains("screen")
+                || term.contains("xterm")
+        } else {
+            false
+        } || if let Ok(prog) = std::env::var("TERM_PROGRAM") {
+            prog.eq_ignore_ascii_case("WezTerm") || prog.eq_ignore_ascii_case("tmux")
+        } else {
+            false
+        };
+
+    if is_kitty {
+        picker.protocol_type = ratatui_image::picker::ProtocolType::Kitty;
+    } else {
+        picker.protocol_type = ratatui_image::picker::ProtocolType::Halfblocks;
+    }
+
+    let is_graphical = match picker.protocol_type {
+        ratatui_image::picker::ProtocolType::Halfblocks => false,
+        _ => true,
+    };
+
+    // Load and cache the ResizeProtocol dynamically if it doesn't match the cached path
+    let cache_hit = app.image_preview_cache.as_ref()
+        .map_or(false, |(cached_path, _, _, _)| cached_path == &path);
+
+    if !cache_hit {
+        if let Ok(img) = image::io::Reader::open(&path)
+            .and_then(|r| r.decode().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e)))
+        {
+            let img_w = img.width();
+            let img_h = img.height();
+            let protocol = picker.new_resize_protocol(img);
+            app.image_preview_cache = Some((path.clone(), protocol, img_w, img_h));
+        }
+    }
+
+    // Now, if we have the cached protocol, we can use its image dimensions to compute a perfect aspect-ratio modal!
+    let modal_area = if is_graphical {
+        if let Some((_, _, img_w, img_h)) = app.image_preview_cache {
+            // Calculate a perfect aspect ratio bounding box that fits on screen!
+            let font_w = picker.font_size.0 as f32;
+            let font_h = picker.font_size.1 as f32;
+
+            let cell_w = img_w as f32 / font_w;
+            let cell_h = img_h as f32 / font_h;
+
+            let max_modal_w = (size.width * 80) / 100;
+            let max_modal_h = (size.height * 80) / 100;
+
+            let border_padding_w = 6; // borders + internal padding
+            let border_padding_h = 7; // borders + headers
+
+            let max_img_w = max_modal_w.saturating_sub(border_padding_w) as f32;
+            let max_img_h = max_modal_h.saturating_sub(border_padding_h) as f32;
+
+            if max_img_w > 0.0 && max_img_h > 0.0 {
+                let scale = (max_img_w / cell_w).min(max_img_h / cell_h);
+                let fit_img_w = (cell_w * scale).round() as u16;
+                let fit_img_h = (cell_h * scale).round() as u16;
+
+                let modal_w = fit_img_w + border_padding_w;
+                let modal_h = fit_img_h + border_padding_h;
+
+                let x = size.width.saturating_sub(modal_w) / 2;
+                let y = size.height.saturating_sub(modal_h) / 2;
+
+                Rect::new(x, y, modal_w, modal_h)
+            } else {
+                centered_rect(80, 80, size)
+            }
+        } else {
+            centered_rect(80, 80, size)
+        }
+    } else {
+        let modal_width = 64u16.min(size.width);
+        let modal_height = 7u16;
+        let modal_x = (size.width.saturating_sub(modal_width)) / 2;
+        let modal_y = (size.height.saturating_sub(modal_height)).saturating_sub(2); // above input
+        Rect::new(modal_x, modal_y, modal_width, modal_height)
+    };
 
     f.render_widget(Clear, modal_area);
 
@@ -1259,11 +1352,11 @@ pub fn render_image_preview_modal(f: &mut Frame, path: &str, theme: &Theme) {
     let inner = block.inner(modal_area);
     f.render_widget(block, modal_area);
 
-    let file_name = std::path::Path::new(path)
+    let file_name = std::path::Path::new(&path)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string());
-    let file_size = std::fs::metadata(path)
+    let file_size = std::fs::metadata(&path)
         .map(|m| {
             let b = m.len();
             if b >= 1_048_576 {
@@ -1276,7 +1369,7 @@ pub fn render_image_preview_modal(f: &mut Frame, path: &str, theme: &Theme) {
         })
         .unwrap_or_else(|_| "desconocido".to_string());
 
-    let lines = vec![
+    let mut lines = vec![
         Line::from(vec![
             Span::styled("  Archivo:  ", Style::default().fg(theme.fg_dim)),
             Span::styled(file_name, Style::default().fg(theme.fg)),
@@ -1285,13 +1378,36 @@ pub fn render_image_preview_modal(f: &mut Frame, path: &str, theme: &Theme) {
             Span::styled("  Tamaño:   ", Style::default().fg(theme.fg_dim)),
             Span::styled(file_size, Style::default().fg(theme.fg)),
         ]),
-        Line::from(""),
         Line::from(Span::styled(
-            "  Esc cerrar  ·  haz clic en × para quitar la imagen",
+            "  Esc cerrar  ·  [o]/[Enter] abrir en visor externo",
             Style::default().fg(theme.fg_dim),
         )),
+        Line::from(""),
     ];
+
+    // Pad with empty lines so we leave a blank canvas for ratatui-image to draw the image graphics on top.
+    let text_rows = 4;
+    let image_rows = inner.height.saturating_sub(text_rows);
+    for _ in 0..image_rows {
+        lines.push(Line::from(""));
+    }
+
     f.render_widget(Paragraph::new(lines), inner);
+
+    // Render using ratatui-image if cached successfully
+    if let Some((_, ref mut protocol, _, _)) = app.image_preview_cache {
+        let img_area = Rect::new(
+            inner.x + 2,
+            inner.y + text_rows,
+            inner.width.saturating_sub(4),
+            inner.height.saturating_sub(text_rows),
+        );
+
+        if img_area.width > 0 && img_area.height > 0 {
+            let widget = ratatui_image::StatefulImage::new(None);
+            f.render_stateful_widget(widget, img_area, protocol);
+        }
+    }
 }
 
 #[cfg(test)]

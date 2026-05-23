@@ -26,6 +26,8 @@ futures.workspace = true
 # TUI
 ratatui.workspace = true
 crossterm.workspace = true
+ratatui-image.workspace = true
+image.workspace = true
 
 # Database (sessions)
 sqlx.workspace = true

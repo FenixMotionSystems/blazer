@@ -315,6 +315,7 @@ pub struct App {
     // --- Sub-agent view state ---
     pub(crate) sub_agent_view: SubAgentView,
     pub(crate) sub_agent_focus: Option<String>, // session_id with keyboard focus in SubAgents grid
+    pub(crate) image_preview_cache: Option<(String, Box<dyn ratatui_image::protocol::StatefulProtocol>, u32, u32)>,
 }
 
 impl Default for App {
@@ -376,6 +377,7 @@ impl Default for App {
             swarm_coordinator_id: None,
             sub_agent_view: SubAgentView::Coordinator,
             sub_agent_focus: None,
+            image_preview_cache: None,
         }
     }
 }
@@ -2415,8 +2417,20 @@ pub async fn run_app<B: Backend>(
 
     let start_time = Instant::now();
     let mut last_draw_time = Instant::now();
+    let mut last_modal_was_image_preview = false;
 
     loop {
+        let is_currently_image_preview = matches!(app.modal, Some(AppModal::ImagePreview(_)));
+        if !is_currently_image_preview && last_modal_was_image_preview {
+            let mut stdout = std::io::stdout();
+            let _ = <std::io::Stdout as std::io::Write>::write_all(&mut stdout, b"\x1b_Ga=d,d=a\x1b\\");
+            let _ = <std::io::Stdout as std::io::Write>::flush(&mut stdout);
+            last_modal_was_image_preview = false;
+        }
+        if is_currently_image_preview {
+            last_modal_was_image_preview = true;
+        }
+
         app.frame_count = app.frame_count.wrapping_add(1);
 
         // Clear expired exit prompt
@@ -2704,27 +2718,7 @@ pub async fn run_app<B: Backend>(
                             }
                         }
                         (KeyCode::Esc, _) => {
-                            let is_running = app
-                                .active_session()
-                                .map_or(false, |s| s.agent_host_tx.is_some() || s.is_agent_running)
-                                || app.status == AppStatus::Generating
-                                || app.status == AppStatus::WaitingApproval
-                                || app.status == AppStatus::WaitingUserInput;
-                            if is_running {
-                                if let Some(s) = app.active_session_mut() {
-                                    if let Some(tx) = &s.agent_host_tx {
-                                        let _ = tx.send(HostMessage::Cancel);
-                                    }
-                                    s.agent_host_tx = None;
-                                    s.pending_approvals.clear();
-                                    s.pending_user_question = None;
-                                    s.suppress_next_empty_stream_warning = true;
-                                    s.streaming_response = None;
-                                }
-                                app.status = AppStatus::Ready;
-                                app.deny_input = None;
-                                app.push_system_message("Generación cancelada por el usuario.");
-                            } else {
+                            if app.modal.is_some() {
                                 // Check if ProviderPicker has api_key_step open (dismiss step only)
                                 let was_api_step =
                                     if let Some(AppModal::ProviderPicker(m)) = app.modal.as_mut() {
@@ -2747,9 +2741,34 @@ pub async fn run_app<B: Backend>(
                                     }
                                 } else if app.agent_delete_cancel() {
                                     // delete-confirm Esc → back to list, modal stays open
-                                } else if app.modal.is_some() {
+                                } else {
                                     app.close_modal();
-                                } else if app.mention_popup_selected.is_some() {
+                                }
+                                continue;
+                            }
+
+                            let is_running = app
+                                .active_session()
+                                .map_or(false, |s| s.agent_host_tx.is_some() || s.is_agent_running)
+                                || app.status == AppStatus::Generating
+                                || app.status == AppStatus::WaitingApproval
+                                || app.status == AppStatus::WaitingUserInput;
+                            if is_running {
+                                if let Some(s) = app.active_session_mut() {
+                                    if let Some(tx) = &s.agent_host_tx {
+                                        let _ = tx.send(HostMessage::Cancel);
+                                    }
+                                    s.agent_host_tx = None;
+                                    s.pending_approvals.clear();
+                                    s.pending_user_question = None;
+                                    s.suppress_next_empty_stream_warning = true;
+                                    s.streaming_response = None;
+                                }
+                                app.status = AppStatus::Ready;
+                                app.deny_input = None;
+                                app.push_system_message("Generación cancelada por el usuario.");
+                            } else {
+                                if app.mention_popup_selected.is_some() {
                                     app.mention_popup_selected = None;
                                 } else if app.command_menu_selected.is_some() {
                                     app.command_menu_selected = None;
@@ -2774,6 +2793,7 @@ pub async fn run_app<B: Backend>(
                                 }
                             }
                         }
+
                         (KeyCode::Enter, modifiers)
                             if modifiers == KeyModifiers::CONTROL
                                 && app.modal.is_none()
@@ -2865,6 +2885,10 @@ pub async fn run_app<B: Backend>(
                         }
                         (KeyCode::Enter, KeyModifiers::NONE) => {
                             if app.modal.is_some() && app.startup_complete {
+                                if let Some(AppModal::ImagePreview(ref path)) = app.modal.clone() {
+                                    open_image_externally(path);
+                                    continue;
+                                }
                                 if app.confirm_model_picker().await {
                                     continue;
                                 }
@@ -3005,6 +3029,12 @@ pub async fn run_app<B: Backend>(
                         }
                         (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                             if app.startup_complete {
+                                if let Some(AppModal::ImagePreview(ref path)) = app.modal.clone() {
+                                    if c == 'o' || c == 'O' {
+                                        open_image_externally(path);
+                                    }
+                                    continue;
+                                }
                                 // /revert confirmation step: 'y'/'Y' confirms, anything else
                                 // (besides Esc handled above) is swallowed so it doesn't leak
                                 // into the input field.
@@ -3806,6 +3836,26 @@ pub async fn run_app<B: Backend>(
             }
         }
     }
+}
+
+fn open_image_externally(path: &str) {
+    #[cfg(target_os = "linux")]
+    let program = "xdg-open";
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(target_os = "windows")]
+    let program = "start";
+
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        cmd.args(["", path]);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        cmd.arg(path);
+    }
+    let _ = cmd.spawn();
 }
 
 #[cfg(test)]

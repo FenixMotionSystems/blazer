@@ -157,9 +157,8 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         Some(AppModal::McpRegistryPicker(_)) => {
             render_mcp_registry_picker_modal(f, app, &theme);
         }
-        Some(AppModal::ImagePreview(path)) => {
-            let path = path.clone();
-            render_image_preview_modal(f, &path, &theme);
+        Some(AppModal::ImagePreview(_)) => {
+            render_image_preview_modal(f, app, &theme);
         }
         Some(AppModal::SwarmSpawnApproval(_)) => {
             render_swarm_spawn_approval_modal(f, app, &theme);
@@ -292,9 +291,8 @@ fn render_modals(f: &mut Frame, app: &mut App, theme: &crate::tui::theme::Theme)
         Some(AppModal::McpRegistryPicker(_)) => {
             render_mcp_registry_picker_modal(f, app, &theme);
         }
-        Some(AppModal::ImagePreview(path)) => {
-            let path = path.clone();
-            render_image_preview_modal(f, &path, &theme);
+        Some(AppModal::ImagePreview(_)) => {
+            render_image_preview_modal(f, app, &theme);
         }
         Some(AppModal::SwarmSpawnApproval(_)) => {
             render_swarm_spawn_approval_modal(f, app, &theme);

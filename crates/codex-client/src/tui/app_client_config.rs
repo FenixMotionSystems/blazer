@@ -2,16 +2,23 @@ use super::*;
 
 impl App {
     pub(super) fn current_prompt_profile(connection_mode: &str) -> PromptProfile {
+        // TUI always executes tools locally regardless of connection mode.
+        // "server" mode only proxies the LLM call — it does not move tool execution server-side.
+        let server_extras = (connection_mode == "server").then(|| {
+            "LLM relay: your provider API calls are proxied through a Blazer server. \
+This is transparent to you — all tools still run locally in the TUI.\n\
+Server extras available on top of local capabilities:\n\
+- Shared memory: memory files are synced with the web UI and other connected clients.\n\
+- Shadow-git: sessions are tracked in a git-backed store on the server for cross-device access.\n\
+These extras are additive. Prefer local tools for all file and workspace operations."
+                .to_string()
+        });
         PromptProfile {
             assistant_name: "Blazer".into(),
             surface: ClientSurface::Tui,
             workload: PromptWorkload::Coding,
-            execution_mode: if connection_mode == "server" {
-                PromptExecutionMode::Server
-            } else {
-                PromptExecutionMode::Direct
-            },
-            additional_instructions: None,
+            execution_mode: PromptExecutionMode::Direct,
+            additional_instructions: server_extras,
         }
     }
 

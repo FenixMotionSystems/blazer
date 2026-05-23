@@ -41,6 +41,8 @@ sqlx = { version = "0.7", features = ["runtime-tokio-native-tls", "sqlite"] }
 # TUI (client-side)
 ratatui = "0.25"
 crossterm = "0.27"
+ratatui-image = { version = "1.0.0", features = ["crossterm"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 # Filesystem
 walkdir = "2.4"
@@ -76,3 +78,31 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.jpeg-decoder]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.zune-core]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.fdeflate]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.ratatui-image]
+opt-level = 3
+

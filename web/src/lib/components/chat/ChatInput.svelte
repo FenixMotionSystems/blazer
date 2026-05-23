@@ -3,8 +3,9 @@
   import { copyFor } from '$lib/i18n';
   import AttachPopover      from '$lib/components/ui/AttachPopover.svelte';
   import { sendChatMessage, stopGeneration } from '$lib/stores/ws.svelte';
-  import { app, requestChatSearchFocus } from '$lib/stores/app.svelte';
-  import type { Attachment } from '$lib/types';
+  import { app, requestChatSearchFocus, ensureActiveChatSessionId, updateActiveChatSession } from '$lib/stores/app.svelte';
+  import { conn } from '$lib/stores/connection.svelte';
+  import type { AttachType, Attachment } from '$lib/types';
 
   let text = $state('');
   let pending: Attachment[] = $state([]);
@@ -50,6 +51,78 @@
   }
   function removeAtt(i: number) {
     pending = pending.filter((_, idx) => idx !== i);
+  }
+
+  async function onPaste(e: ClipboardEvent) {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+
+    let filesToUpload: File[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.kind === 'file') {
+        const file = item.getAsFile();
+        if (file) {
+          filesToUpload.push(file);
+        }
+      }
+    }
+
+    if (filesToUpload.length === 0) return;
+
+    e.preventDefault();
+
+    if (!app.activeChatId) updateActiveChatSession();
+    const sessionId = app.activeChatId ?? ensureActiveChatSessionId();
+    if (!sessionId) return;
+
+    const formData = new FormData();
+    for (const file of filesToUpload) {
+      formData.append('file', file);
+    }
+
+    try {
+      const res = await fetch(`${conn.config.serverUrl.replace(/\/$/, '')}/api/files/upload/${sessionId}`, {
+        method: 'POST',
+        body: formData
+      });
+      if (!res.ok) throw new Error('Upload failed');
+      const data = await res.json();
+      for (const f of data.files) {
+        addAttachment({
+          id: f.id,
+          type: classifyToAttachType(f.kind),
+          name: f.originalName ?? f.original_name ?? 'upload',
+          size: formatBytes(f.sizeBytes ?? f.size_bytes ?? 0),
+          mimeType: f.mimeType ?? f.mime_type,
+          kind: f.kind,
+          relativePath: f.relativePath ?? f.relative_path,
+        });
+      }
+    } catch (err) {
+      console.error('File upload err via paste:', err);
+    }
+  }
+
+  function formatBytes(bytes: number) {
+    if (bytes === 0) return '0 B';
+    const k = 1024, sizes = ['B', 'KB', 'MB', 'GB'], i = Math.floor(Math.log(bytes) / Math.log(k));
+    return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
+  }
+
+  function classifyToAttachType(backendKind: string): AttachType {
+    const k = (backendKind || '').toLowerCase();
+    switch (k) {
+      case 'image': return 'img';
+      case 'audio': return 'aud';
+      case 'pdf': return 'pdf';
+      case 'docx': return 'doc';
+      case 'spreadsheet': return 'xls';
+      case 'presentation': return 'ppt';
+      case 'markdown': return 'md';
+      case 'code': return 'code';
+      default: return 'code';
+    }
   }
 
   function autoGrow() {
@@ -120,6 +193,7 @@
         bind:value={text}
         oninput={autoGrow}
         onkeydown={onKeydown}
+        onpaste={onPaste}
         placeholder={copy.askAnything}
         rows={1}
       ></textarea>
