@@ -3137,6 +3137,17 @@ impl AgentBuilder {
                     | ToolType::SwitchMode
             ));
         }
+        // If the current model already supports vision natively, hide image_analysis:
+        // the model can see images as content blocks directly and doesn't need to
+        // call a separate tool to describe them.
+        let model_has_vision = provider_id
+            .as_deref()
+            .and_then(|pid| provider_catalog.get(pid))
+            .map(|cfg| cfg.vision_supported)
+            .unwrap_or(false);
+        if model_has_vision {
+            prompt_tools.retain(|t| !matches!(t, ToolType::ImageAnalysis));
+        }
         let full_system_prompt = format!(
             "{}\n\n{}",
             build_tool_definitions(tool_runtime_hint.as_deref(), &prompt_tools),

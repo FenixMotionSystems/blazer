@@ -3345,6 +3345,10 @@ pub async fn run_app<B: Backend>(
                             if app.agent_new_cycle_field(modifiers.contains(KeyModifiers::SHIFT)) {
                                 continue;
                             }
+                            // Toggle show/hide API key when in api_key_step
+                            if app.toggle_api_key_visibility() {
+                                continue;
+                            }
                             if app.move_model_picker_selection(
                                 if modifiers.contains(KeyModifiers::SHIFT) {
                                     -1

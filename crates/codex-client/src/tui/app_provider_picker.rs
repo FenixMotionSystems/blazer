@@ -106,6 +106,18 @@ impl App {
         true
     }
 
+    /// Toggle show/hide for the API key input field. Returns true if consumed.
+    pub(super) fn toggle_api_key_visibility(&mut self) -> bool {
+        let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        let Some(ref mut step) = modal.api_key_step else {
+            return false;
+        };
+        step.show_key = !step.show_key;
+        true
+    }
+
     pub(super) fn move_provider_picker_selection(&mut self, delta: isize) -> bool {
         let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() else {
             return false;
@@ -150,6 +162,7 @@ impl App {
                     source: entry.source,
                     input: String::new(),
                     cursor: 0,
+                    show_key: false,
                 });
             }
             return true;

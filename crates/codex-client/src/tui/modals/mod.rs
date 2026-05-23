@@ -577,6 +577,8 @@ pub struct ApiKeyStep {
     pub source: ProviderPickerSource,
     pub input: String,
     pub cursor: usize,
+    /// Whether to show the key as plain text (toggled with Tab)
+    pub show_key: bool,
 }
 
 #[derive(Clone)]
@@ -758,7 +760,9 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
             chunks[0],
         );
 
-        let masked: String = if step.input.len() > 8 {
+        let display_key: String = if step.show_key || step.input.is_empty() {
+            step.input.clone()
+        } else if step.input.len() > 8 {
             format!(
                 "{}…{}",
                 &step.input[..4],
@@ -767,24 +771,25 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
         } else {
             "*".repeat(step.input.len())
         };
+        let key_title = if step.show_key {
+            " API Key (visible) "
+        } else {
+            " API Key "
+        };
         f.render_widget(
-            Paragraph::new(if step.input.is_empty() {
-                step.input.clone()
-            } else {
-                masked
-            })
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" API Key ")
-                    .border_style(Style::default().fg(theme.primary)),
-            )
-            .style(Style::default().fg(theme.fg)),
+            Paragraph::new(display_key)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(key_title)
+                        .border_style(Style::default().fg(theme.primary)),
+                )
+                .style(Style::default().fg(theme.fg)),
             chunks[1],
         );
 
         f.render_widget(
-            Paragraph::new("[Enter] Guardar y activar  [Esc] Cancelar")
+            Paragraph::new("[Enter] Guardar y activar  [Tab] Mostrar/ocultar  [Esc] Cancelar")
                 .style(Style::default().fg(theme.fg_dim)),
             chunks[2],
         );
