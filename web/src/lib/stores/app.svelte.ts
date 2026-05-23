@@ -90,10 +90,18 @@ export const app = $state({
   coderState:  'idle' as 'idle' | 'running',
   activeJobId: null   as string | null,
   coderJobs:   [] as CoderJob[],
+  pendingCoderForm: null as {
+    repo: string;
+    base_branch: string;
+    prompt: string;
+    provider_id?: string;
+    model?: string;
+  } | null,
 
   // GitHub / Connections
   githubAccounts: [] as GitHubAccount[],
   githubDeviceCode: null as { user_code: string; verification_uri: string; expires_in: number } | null,
+  githubAuthError: null as string | null,
   githubRepos: [] as string[],
 
   // Agent Mode

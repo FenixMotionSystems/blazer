@@ -134,14 +134,14 @@ export interface CoderJob {
   session_id: string;
   repo: string;
   base_branch: string;
-  coderBranch: string;
+  agent_branch: string;
   task: string;
   status: CoderJobStatus;
   created_at: string;
-  createdAt: string;
-  prUrl?: string;
-  steps: PipelineStep[];
-  agentMessages: CoderMessage[];
+  provider_id?: string;
+  model?: string;
+  pr_url?: string;
+  agentMessages: string[];
 }
 
 export type AgentStatus = 'idle' | 'running' | 'paused' | 'error' | 'done';
