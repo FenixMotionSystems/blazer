@@ -1,12 +1,12 @@
 //! codex-server configuration (loaded from TOML).
 
 use anyhow::{Context, Result};
-use codex_common::llm::load_direct_provider_catalog;
-use codex_common::{
+use blazer_common::llm::load_direct_provider_catalog;
+use blazer_common::{
     auth_lookup_namespaces, expand_env_placeholders, load_dotenv_for_path, ClientSurface,
     PromptWorkload,
 };
-use codex_core::{UserAgentGenerationConfig, UserAgentProfile};
+use blazer_core::{UserAgentGenerationConfig, UserAgentProfile};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -118,7 +118,7 @@ pub struct LlmConfig {
     /// Where this endpoint lives from the app point of view.
     #[serde(default)]
     pub source: ProviderSource,
-    /// Base URL (see codex_common::llm::ProviderConfig for format)
+    /// Base URL (see blazer_common::llm::ProviderConfig for format)
     pub base_url: String,
     /// Model name — required for OpenAI-compat providers, ignored by llama.cpp
     #[serde(default)]
@@ -271,13 +271,13 @@ impl LlmConfig {
         })
     }
 
-    pub fn to_provider_config(&self) -> codex_common::llm::ProviderConfig {
+    pub fn to_provider_config(&self) -> blazer_common::llm::ProviderConfig {
         self.to_provider_config_for("")
     }
 
-    pub fn to_provider_config_for(&self, provider_id: &str) -> codex_common::llm::ProviderConfig {
-        codex_common::llm::ProviderConfig {
-            provider: codex_common::llm::ProviderKind::from_str(&self.provider),
+    pub fn to_provider_config_for(&self, provider_id: &str) -> blazer_common::llm::ProviderConfig {
+        blazer_common::llm::ProviderConfig {
+            provider: blazer_common::llm::ProviderKind::from_str(&self.provider),
             base_url: self.base_url.clone(),
             api_key: self.resolved_api_key(),
             model_name: self.api_model_name(provider_id),
@@ -347,7 +347,7 @@ impl LlmConfig {
 
     fn from_catalog_entry(
         defaults: &LlmConfig,
-        entry: codex_common::llm::DirectProviderCatalogEntry,
+        entry: blazer_common::llm::DirectProviderCatalogEntry,
     ) -> Self {
         let mut config = defaults.clone();
         config.label = entry.label;
@@ -553,7 +553,7 @@ pub struct AgentConfig {
     pub system_prompt: Option<String>,
 
     /// System prompt for the FIM endpoint. If empty, falls back to the
-    /// server-level PromptWorkload::Fim profile. ScalePad is the primary consumer.
+    /// server-level PromptWorkload::Fim profile. FenixPad is the primary consumer.
     #[serde(default)]
     pub fim_system_prompt: Option<String>,
 

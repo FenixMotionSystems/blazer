@@ -40,7 +40,7 @@ pub use diff::*;
 pub use handshake::*;
 pub use hooks::*;
 pub use host::*;
-pub use codex_common::llm;
+pub use blazer_common::llm;
 pub use protocol::*;
 pub use session::*;
 pub use snapshot::*;

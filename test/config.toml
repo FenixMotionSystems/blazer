@@ -1,7 +1,7 @@
 # test/config.toml — Configuración de ejemplo para pruebas
 
 [app]
-name = "codex-test"
+name = "blazer-test"
 version = "0.1.0"
 debug = true
 log_level = "info"

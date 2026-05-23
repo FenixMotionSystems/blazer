@@ -1,4 +1,4 @@
-# Codex Server Configuration Example
+# Blazer Server Configuration Example
 #
 # Backward compatible:
 # - keep using a single `[llm]` block, or
@@ -10,12 +10,12 @@ port = 8080
 web_dir = "web/build"
 
 [backend]
-active_provider = "${CODEX_ACTIVE_PROVIDER:-p100-local}"
+active_provider = "${BLAZER_ACTIVE_PROVIDER:-p100-local}"
 # Optional route overrides:
 # - FIM falls back to active_provider when unset.
 # - vision falls back to fim_provider, then active_provider.
-# fim_provider = "${CODEX_FIM_PROVIDER:-openrouter}"
-# vision_provider = "${CODEX_VISION_PROVIDER:-openrouter}"
+# fim_provider = "${BLAZER_FIM_PROVIDER:-openrouter}"
+# vision_provider = "${BLAZER_VISION_PROVIDER:-openrouter}"
 allow_outbound_api = true
 auth_namespace = "server"
 

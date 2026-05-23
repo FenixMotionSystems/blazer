@@ -244,8 +244,8 @@ pub fn metadata_needs_refresh(
 ) -> bool {
     let normalized_name = normalize_inline_text(session_name).to_lowercase();
     let raw_title = normalize_inline_text(&truncate_inline(first_user, 60)).to_lowercase();
-    let title_is_valid = codex_core::sanitize_session_title(session_name).is_some();
-    let preview_is_valid = session_preview.and_then(codex_core::sanitize_session_preview).is_some();
+    let title_is_valid = blazer_core::sanitize_session_title(session_name).is_some();
+    let preview_is_valid = session_preview.and_then(blazer_core::sanitize_session_preview).is_some();
     normalized_name.is_empty()
         || !title_is_valid
         || normalized_name == "new conversation"

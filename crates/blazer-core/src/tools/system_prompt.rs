@@ -1,6 +1,6 @@
 use super::bash::environment_info;
 use super::computer_use::is_computer_use_enabled;
-use codex_common::{PromptWorkload, ToolType};
+use blazer_common::{PromptWorkload, ToolType};
 
 fn is_computer_use_tool(tool: &ToolType) -> bool {
     matches!(
@@ -208,7 +208,7 @@ Core starter tools in this runtime:
 - Advanced host features such as artifact publishing, workspace profiles, MCP tools, or specialized server workflows are intentionally discoverable on demand through `host_capabilities` and `tool_search` instead of being exhaustively preloaded here.
 
 ## Artifact and output rules (server/web surface only)
-- These rules apply when `host_capabilities` confirms a server-managed sandbox (web or blazer-remote surface). Skip them for local surfaces (TUI, ScalePad).
+- These rules apply when `host_capabilities` confirms a server-managed sandbox (web or blazer-remote surface). Skip them for local surfaces (TUI, FenixPad).
 - **Always verify before publishing.** Before calling `artifact_publish`, confirm the output is correct.
 - **Workspace exec for generation.** Use `workspace_exec` to run compilers, interpreters, converters, or renderers inside the session sandbox. Available profiles: `git_lab` (Rust/git), `python_lab` (Python/scripts), `docs_lab` (Pandoc/LaTeX/docs), `general` (anything else).
 - **File creation inside workspace_exec.** Write files using simple names only — never absolute paths inside sandbox commands. The workspace_exec response includes a `relative_cwd` field.

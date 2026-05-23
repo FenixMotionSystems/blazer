@@ -6,8 +6,8 @@ const BASE_PROMPT: &str = include_str!("../../../prompts/profiles/base.md");
 const WEB_SURFACE_PROMPT: &str = include_str!("../../../prompts/profiles/surfaces/web.md");
 const TAURI_SURFACE_PROMPT: &str = include_str!("../../../prompts/profiles/surfaces/tauri.md");
 const TUI_SURFACE_PROMPT: &str = include_str!("../../../prompts/profiles/surfaces/tui.md");
-const HYPR_LINK_SURFACE_PROMPT: &str =
-    include_str!("../../../prompts/profiles/surfaces/hypr_link.md");
+const FENIXPAD_SURFACE_PROMPT: &str =
+    include_str!("../../../prompts/profiles/surfaces/fenixpad.md");
 const BLAZER_REMOTE_SURFACE_PROMPT: &str =
     include_str!("../../../prompts/profiles/surfaces/blazer_remote.md");
 const CHAT_WORKLOAD_PROMPT: &str = include_str!("../../../prompts/profiles/workloads/chat.md");
@@ -24,7 +24,7 @@ pub enum ClientSurface {
     Web,
     Tauri,
     Tui,
-    ScalePad,
+    FenixPad,
     BlazerRemote,
     #[default]
     Unknown,
@@ -36,7 +36,7 @@ impl ClientSurface {
             Self::Web => "web",
             Self::Tauri => "tauri",
             Self::Tui => "tui",
-            Self::ScalePad => "scalepad",
+            Self::FenixPad => "fenixpad",
             Self::BlazerRemote => "blazer_remote",
             Self::Unknown => "unknown",
         }
@@ -174,7 +174,7 @@ fn surface_prompt(surface: ClientSurface) -> &'static str {
         ClientSurface::Web => WEB_SURFACE_PROMPT,
         ClientSurface::Tauri => TAURI_SURFACE_PROMPT,
         ClientSurface::Tui => TUI_SURFACE_PROMPT,
-        ClientSurface::ScalePad => HYPR_LINK_SURFACE_PROMPT,
+        ClientSurface::FenixPad => FENIXPAD_SURFACE_PROMPT,
         ClientSurface::BlazerRemote => BLAZER_REMOTE_SURFACE_PROMPT,
         ClientSurface::Unknown => "",
     }
@@ -224,7 +224,7 @@ mod tests {
     fn fim_prompt_stays_strict() {
         let prompt = PromptProfile {
             assistant_name: "Blazer".into(),
-            surface: ClientSurface::ScalePad,
+            surface: ClientSurface::FenixPad,
             workload: PromptWorkload::Fim,
             execution_mode: PromptExecutionMode::Server,
             additional_instructions: None,

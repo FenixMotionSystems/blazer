@@ -1,16 +1,16 @@
-# Codex Server Configuration
+# Blazer Server Configuration
 #
 # Secrets are loaded automatically from:
 #   1. ./.env.local
 #   2. ./.env
-#   3. ~/.blazer/codex.env
+#   3. ~/.blazer/blazer.env
 #
 # Supported placeholder syntax inside TOML strings:
 #   "${VAR}"              -> env value or empty string
 #   "${VAR:-fallback}"    -> env value or fallback
 #
 # This keeps API keys out of git while letting the same config drive
-# codex-server and the TUI.
+# blazer-server and the TUI.
 
 [server]
 host = "0.0.0.0"
@@ -20,12 +20,12 @@ port = 8080
 web_dir = "web/build"
 
 [backend]
-active_provider = "${CODEX_ACTIVE_PROVIDER:-minimax}"
+active_provider = "${BLAZER_ACTIVE_PROVIDER:-minimax}"
 # Optional route overrides:
 # - FIM falls back to active_provider when unset.
 # - vision falls back to fim_provider, then active_provider.
-# fim_provider = "${CODEX_FIM_PROVIDER:-openrouter}"
-# vision_provider = "${CODEX_VISION_PROVIDER:-openrouter}"
+# fim_provider = "${BLAZER_FIM_PROVIDER:-openrouter}"
+# vision_provider = "${BLAZER_VISION_PROVIDER:-openrouter}"
 allow_outbound_api = true
 
 [providers.openrouter]

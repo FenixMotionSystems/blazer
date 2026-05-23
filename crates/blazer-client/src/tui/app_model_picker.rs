@@ -1,6 +1,6 @@
 use super::*;
 
-use codex_common::llm::fetch_openai_compat_models;
+use blazer_common::llm::fetch_openai_compat_models;
 
 impl App {
     pub(super) fn open_model_picker_modal(

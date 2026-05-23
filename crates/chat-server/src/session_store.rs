@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use codex_common::protocol::{ChatMessage, Session};
+use blazer_common::protocol::{ChatMessage, Session};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tokio::sync::RwLock;

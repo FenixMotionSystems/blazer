@@ -6,7 +6,7 @@ use super::agents_config_io::{
 };
 use super::modals::{AgentNewModal, AgentsListModal, AppModal};
 use super::App;
-use codex_common::llm::load_direct_provider_catalog;
+use blazer_common::llm::load_direct_provider_catalog;
 
 impl App {
     /// Open the `/agents` list modal. Loads profiles from disk; on parse

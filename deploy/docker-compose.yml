@@ -1,15 +1,15 @@
 # =============================================================================
-# server — Codex + llama.cpp (MI50 32GB)
+# server — Blazer + llama.cpp (MI50 32GB)
 #
 # Servicios:
 #   llama-mi50    — llama.cpp servidor, modelo Qwen3.6-35B-A3B, ROCm gfx906
-#   codex-server  — Servidor Rust del agente, conecta a llama-mi50
+#   blazer-server  — Servidor Rust del agente, conecta a llama-mi50
 #
 # ANTES DE ARRANCAR:
 #   1. Identificar el renderD correcto de la MI50 (ver README.md)
 #   2. Ajustar LLAMA_RENDER_DEVICE en .env o en la variable de entorno
 #   3. Descargar el modelo GGUF en /srv/models/
-#   4. docker compose build codex-server
+#   4. docker compose build blazer-server
 #   5. docker compose up -d
 # =============================================================================
 
@@ -73,14 +73,14 @@ services:
       - aura-net
 
   # ---------------------------------------------------------------------------
-  # codex-server: agente autónomo Rust, usa llama-mi50 como backend LLM
+  # blazer-server: agente autónomo Rust, usa llama-mi50 como backend LLM
   # ---------------------------------------------------------------------------
-  codex-server:
+  blazer-server:
     build:
       context: ..
-      dockerfile: deploy/Dockerfile.codex-server
-    image: codex/codex-server:aura
-    container_name: codex-server
+      dockerfile: deploy/Dockerfile.blazer-server
+    image: blazer/blazer-server:aura
+    container_name: blazer-server
     restart: unless-stopped
 
     depends_on:
@@ -92,16 +92,16 @@ services:
 
     volumes:
       # Persistencia de sesiones y shadow-git
-      - codex-sessions:/opt/codex/data/sessions
-      - codex-shadow-git:/opt/codex/data/shadow-git
-      - codex-worktrees:/opt/codex/data/worktrees
-      # Config montada en lectura; edita deploy/codex-server.toml y reinicia
-      - ./codex-server.toml:/opt/codex/config/codex-server.toml:ro
+      - blazer-sessions:/opt/blazer/data/sessions
+      - blazer-shadow-git:/opt/blazer/data/shadow-git
+      - blazer-worktrees:/opt/blazer/data/worktrees
+      # Config montada en lectura; edita deploy/blazer-server.toml y reinicia
+      - ./blazer-server.toml:/opt/blazer/config/blazer-server.toml:ro
 
     environment:
-      RUST_LOG: codex_server=info,tower_http=warn
+      RUST_LOG: blazer_server=info,tower_http=warn
       # El provider activo apunta a la MI50 local
-      CODEX_ACTIVE_PROVIDER: mi50-local
+      BLAZER_ACTIVE_PROVIDER: mi50-local
 
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://localhost:3000/health"]
@@ -117,11 +117,11 @@ services:
 # Volumes
 # =============================================================================
 volumes:
-  codex-sessions:
+  blazer-sessions:
     driver: local
-  codex-shadow-git:
+  blazer-shadow-git:
     driver: local
-  codex-worktrees:
+  blazer-worktrees:
     driver: local
 
 # =============================================================================

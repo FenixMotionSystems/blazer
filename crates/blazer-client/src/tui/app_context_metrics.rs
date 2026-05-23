@@ -2,10 +2,10 @@ use super::*;
 
 use super::config_paths::find_server_config_path;
 use super::text_utils::compact_token_count;
-use codex_common::{
+use blazer_common::{
     build_system_prompt_with_workspace, expand_env_placeholders, load_dotenv_for_path,
 };
-use codex_core::{
+use blazer_core::{
     build_tool_definitions, compute_context_window_metrics, estimate_context_window_tokens,
     latest_assistant_token_usage, prompt_tools_from_host_manifest, Agent, PermissionMode,
     DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use codex_common::llm::{ChatInput, ChatMessage, ImageAttachment, LlmProvider, StreamEvent};
+use blazer_common::llm::{ChatInput, ChatMessage, ImageAttachment, LlmProvider, StreamEvent};
 
 use crate::compaction::{
     check_compaction, estimate_conversation_tokens, estimate_tokens, parse_compaction_output,
@@ -128,7 +128,7 @@ pub struct Agent {
     // User-defined agent profiles available to this agent.
     user_profiles: BTreeMap<String, crate::UserAgentProfile>,
     // Provider configs keyed by provider ID for profile-based routing.
-    provider_catalog: std::collections::HashMap<String, codex_common::llm::ProviderConfig>,
+    provider_catalog: std::collections::HashMap<String, blazer_common::llm::ProviderConfig>,
 
     // Cached token estimate (avoids O(N) disk read per turn)
     cached_context_token_estimate: usize,
@@ -856,13 +856,13 @@ impl Agent {
     pub async fn run_with_images(
         &mut self,
         user_input: String,
-        images: Vec<codex_common::llm::ImageAttachment>,
+        images: Vec<blazer_common::llm::ImageAttachment>,
     ) -> anyhow::Result<()> {
         let ts = now_ts();
         let assets_dir = self.session.assets_dir();
         let _ = std::fs::create_dir_all(&assets_dir);
 
-        let mut resolved_images: Vec<codex_common::llm::ImageAttachment> = Vec::new();
+        let mut resolved_images: Vec<blazer_common::llm::ImageAttachment> = Vec::new();
         for img in &images {
             let src = std::path::Path::new(&img.path);
             let file_name = src
@@ -889,7 +889,7 @@ impl Agent {
                 preview: None,
                 ts: ts.clone(),
             });
-            resolved_images.push(codex_common::llm::ImageAttachment {
+            resolved_images.push(blazer_common::llm::ImageAttachment {
                 path: stored_path,
                 mime_type: img.mime_type.clone(),
             });
@@ -1911,7 +1911,7 @@ impl Agent {
                     Some(profile) => {
                         let provider = match &profile.provider {
                             Some(pid) => match self.provider_catalog.get(pid) {
-                                Some(cfg) => codex_common::llm::create_provider(cfg.clone()),
+                                Some(cfg) => blazer_common::llm::create_provider(cfg.clone()),
                                 None => return format!("sub_agent: provider '{pid}' not found for profile '{pname}'"),
                             },
                             None => Arc::clone(&self.main_provider),
@@ -2208,7 +2208,7 @@ impl Agent {
             })
             .await;
 
-        let input = codex_common::llm::ChatInput {
+        let input = blazer_common::llm::ChatInput {
             system: concat!(
                 "You are a senior software architect being consulted by a local AI coding agent that is stuck.\n",
                 "Provide clear, specific, and actionable guidance.\n",
@@ -2216,7 +2216,7 @@ impl Agent {
                 "Explain the key insight or approach rather than writing full implementations.\n",
                 "Be concise but complete — the agent needs to understand WHY, not just WHAT."
             ).to_string(),
-            messages: vec![codex_common::llm::ChatMessage::text("user", &oracle_prompt)],
+            messages: vec![blazer_common::llm::ChatMessage::text("user", &oracle_prompt)],
             ..Default::default()
         };
 
@@ -2224,11 +2224,11 @@ impl Agent {
         let mut oracle_response = String::new();
         while let Some(event) = rx.recv().await {
             match event {
-                codex_common::llm::StreamEvent::Token { content } => {
+                blazer_common::llm::StreamEvent::Token { content } => {
                     oracle_response.push_str(&content)
                 }
-                codex_common::llm::StreamEvent::Done { .. } => break,
-                codex_common::llm::StreamEvent::Error { message } => {
+                blazer_common::llm::StreamEvent::Done { .. } => break,
+                blazer_common::llm::StreamEvent::Error { message } => {
                     return format!("oracle_call error: {}", message);
                 }
             }
@@ -2379,7 +2379,7 @@ impl Agent {
                     Some(profile) => {
                         let provider = match &profile.provider {
                             Some(pid) => match self.provider_catalog.get(pid) {
-                                Some(cfg) => codex_common::llm::create_provider(cfg.clone()),
+                                Some(cfg) => blazer_common::llm::create_provider(cfg.clone()),
                                 None => return format!("swarm_spawn: provider '{pid}' not found for profile '{pname}'"),
                             },
                             None => Arc::clone(&self.main_provider),
@@ -2774,7 +2774,7 @@ pub struct AgentBuilder {
     exa_api_key: Option<String>,
     server_tool_base_url: Option<String>,
     swarm_events_tx: Option<tokio::sync::mpsc::UnboundedSender<(String, crate::protocol::AgentMessage)>>,
-    provider_catalog: std::collections::HashMap<String, codex_common::llm::ProviderConfig>,
+    provider_catalog: std::collections::HashMap<String, blazer_common::llm::ProviderConfig>,
     profile_generation_override: Option<GenerationConfig>,
 }
 
@@ -2988,7 +2988,7 @@ impl AgentBuilder {
         self
     }
 
-    pub fn provider_catalog(mut self, catalog: std::collections::HashMap<String, codex_common::llm::ProviderConfig>) -> Self {
+    pub fn provider_catalog(mut self, catalog: std::collections::HashMap<String, blazer_common::llm::ProviderConfig>) -> Self {
         self.provider_catalog = catalog;
         self
     }

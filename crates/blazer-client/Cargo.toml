@@ -1,12 +1,12 @@
 [package]
-name = "codex-client"
+name = "blazer-client"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "codex"
+name = "blazer"
 path = "src/main.rs"
 
 [features]
@@ -14,9 +14,9 @@ default = []
 demo = []
 
 [dependencies]
-codex-common = { path = "../codex-common" }
-codex-core = { path = "../codex-core", features = ["computer-use"] }
-codex-mcp = { path = "../codex-mcp" }
+blazer-common = { path = "../blazer-common" }
+blazer-core = { path = "../blazer-core", features = ["computer-use"] }
+blazer-mcp = { path = "../blazer-mcp" }
 
 # Async runtime
 tokio.workspace = true

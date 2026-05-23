@@ -1,7 +1,7 @@
 // Mock agent system - simulates server responses for UI testing without real backend
 
 use crate::protocol::{AgentMessage, ToolResult};
-use codex_common::{
+use blazer_common::{
     ChatMessage, MessageRole, Session, ToolExecutionResult, ToolMetadata, ToolType,
 };
 use std::time::Duration;

@@ -8,9 +8,9 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use codex_common::llm::{ChatInput, ChatMessage, StreamEvent};
-use codex_common::provider_error::{classify, is_retryable};
-use codex_common::retry::{backoff_delay, RetryConfig};
+use blazer_common::llm::{ChatInput, ChatMessage, StreamEvent};
+use blazer_common::provider_error::{classify, is_retryable};
+use blazer_common::retry::{backoff_delay, RetryConfig};
 use futures::stream;
 use serde::Deserialize;
 use tokio::sync::mpsc;
@@ -157,7 +157,7 @@ pub async fn relay_chat_completions(
 /// error metadata (or for the raw `reqwest` retry loops inside provider
 /// clients, which we intentionally leave untouched per task scope).
 async fn stream_with_retry(
-    provider: Arc<dyn codex_common::llm::LlmProvider>,
+    provider: Arc<dyn blazer_common::llm::LlmProvider>,
     input: ChatInput,
 ) -> mpsc::Receiver<StreamEvent> {
     let config = RetryConfig::default();

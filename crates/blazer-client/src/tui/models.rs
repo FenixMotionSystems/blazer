@@ -1,4 +1,4 @@
-use codex_common::ToolExecution;
+use blazer_common::ToolExecution;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -42,13 +42,13 @@ pub struct CodexServerToml {
     pub agent: CodexServerTomlAgent,
     /// User-defined agent profiles from [agents.*] TOML sections.
     #[serde(default)]
-    pub agents: BTreeMap<String, codex_core::UserAgentProfile>,
+    pub agents: BTreeMap<String, blazer_core::UserAgentProfile>,
 }
 
 #[derive(Deserialize, Default)]
 pub struct CodexServerTomlAgent {
     #[serde(default)]
-    pub generation: codex_core::UserAgentGenerationConfig,
+    pub generation: blazer_core::UserAgentGenerationConfig,
 }
 
 #[derive(Deserialize)]

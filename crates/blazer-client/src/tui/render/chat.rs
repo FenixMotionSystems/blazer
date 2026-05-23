@@ -8,7 +8,7 @@ use crate::tui::session_state::TuiSessionState;
 use crate::tui::theme::Theme;
 use crate::tui::utils::*;
 use crate::tui::App;
-use codex_common::{MessageRole, ToolStatus, ToolType};
+use blazer_common::{MessageRole, ToolStatus, ToolType};
 use ratatui::{
     layout::Rect,
     style::{Modifier, Style},

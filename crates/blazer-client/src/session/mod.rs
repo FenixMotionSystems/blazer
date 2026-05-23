@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use anyhow::Result;
-use codex_common::Session;
+use blazer_common::Session;
 use std::path::PathBuf;
 
 pub struct SessionManager {

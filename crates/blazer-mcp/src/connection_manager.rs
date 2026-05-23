@@ -11,7 +11,7 @@ use crate::expand_server_config;
 use crate::mcp_result_to_string;
 use crate::types::McpServerConfig;
 use async_trait::async_trait;
-use codex_core::agent::McpToolExecutor;
+use blazer_core::agent::McpToolExecutor;
 use dashmap::DashMap;
 use std::collections::HashMap;
 use std::sync::Arc;

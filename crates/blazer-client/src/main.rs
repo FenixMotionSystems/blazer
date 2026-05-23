@@ -57,7 +57,7 @@ async fn main() -> Result<()> {
 
     // --computer-use: enable computer-use tools at runtime
     if args.iter().any(|a| a == "--computer-use") {
-        codex_core::tools::computer_use::enable_computer_use();
+        blazer_core::tools::computer_use::enable_computer_use();
     }
 
     // Setup terminal

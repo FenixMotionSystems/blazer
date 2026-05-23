@@ -1,10 +1,10 @@
 # =============================================================================
-# codex-server — multi-stage build
+# blazer-server — multi-stage build
 #
 # Stage 1: builder  — compiles the binary
 # Stage 2: runtime  — minimal Debian image
 #
-# Note: codex-server connects to llama.cpp which runs on the HOST (GPU machine).
+# Note: blazer-server connects to llama.cpp which runs on the HOST (GPU machine).
 # It does NOT bundle llama.cpp — that's managed separately.
 # =============================================================================
 
@@ -19,32 +19,32 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /build
 
 COPY Cargo.toml Cargo.lock ./
-COPY crates/codex-common/Cargo.toml   crates/codex-common/Cargo.toml
-COPY crates/codex-core/Cargo.toml     crates/codex-core/Cargo.toml
-COPY crates/codex-server/Cargo.toml   crates/codex-server/Cargo.toml
-COPY crates/codex-client/Cargo.toml   crates/codex-client/Cargo.toml
+COPY crates/blazer-common/Cargo.toml   crates/blazer-common/Cargo.toml
+COPY crates/blazer-core/Cargo.toml     crates/blazer-core/Cargo.toml
+COPY crates/blazer-server/Cargo.toml   crates/blazer-server/Cargo.toml
+COPY crates/blazer-client/Cargo.toml   crates/blazer-client/Cargo.toml
 COPY crates/chat-server/Cargo.toml    crates/chat-server/Cargo.toml
-COPY crates/codex-mcp/Cargo.toml      crates/codex-mcp/Cargo.toml
+COPY crates/blazer-mcp/Cargo.toml      crates/blazer-mcp/Cargo.toml
 
 RUN mkdir -p \
-    crates/codex-common/src \
-    crates/codex-core/src \
-    crates/codex-server/src \
-    crates/codex-client/src \
+    crates/blazer-common/src \
+    crates/blazer-core/src \
+    crates/blazer-server/src \
+    crates/blazer-client/src \
     crates/chat-server/src \
-    crates/codex-mcp/src \
-    && echo 'fn main() {}' > crates/codex-server/src/main.rs \
-    && echo '' > crates/codex-common/src/lib.rs \
-    && echo '' > crates/codex-core/src/lib.rs \
-    && echo '' > crates/codex-mcp/src/lib.rs \
+    crates/blazer-mcp/src \
+    && echo 'fn main() {}' > crates/blazer-server/src/main.rs \
+    && echo '' > crates/blazer-common/src/lib.rs \
+    && echo '' > crates/blazer-core/src/lib.rs \
+    && echo '' > crates/blazer-mcp/src/lib.rs \
     && echo 'fn main() {}' > crates/chat-server/src/main.rs \
-    && echo 'fn main() {}' > crates/codex-client/src/main.rs
+    && echo 'fn main() {}' > crates/blazer-client/src/main.rs
 
 RUN cargo fetch
 
 COPY crates/ crates/
 COPY prompts/ prompts/
-RUN cargo build --release -p codex-server
+RUN cargo build --release -p blazer-server
 
 # ------- Web build stage -----------------------------------------------------
 FROM oven/bun:1-debian AS web-builder
@@ -75,13 +75,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /opt/codex
+WORKDIR /opt/blazer
 
-COPY --from=builder /build/target/release/codex-server ./bin/codex-server
+COPY --from=builder /build/target/release/blazer-server ./bin/blazer-server
 COPY --from=web-builder /web/build ./web/build
 
 # Default config
-COPY codex-server.toml ./config/codex-server.toml
+COPY blazer-server.toml ./config/blazer-server.toml
 
 # Data directories
 RUN mkdir -p \
@@ -91,6 +91,6 @@ RUN mkdir -p \
 
 EXPOSE 8080
 
-ENV RUST_LOG=codex_server=info,tower_http=warn
+ENV RUST_LOG=blazer_server=info,tower_http=warn
 
-CMD ["./bin/codex-server", "./config/codex-server.toml"]
+CMD ["./bin/blazer-server", "./config/blazer-server.toml"]

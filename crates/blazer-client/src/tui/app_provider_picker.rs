@@ -1,8 +1,8 @@
 use super::*;
 
 use super::text_utils::prev_char_boundary;
-use codex_common::llm::{load_direct_provider_catalog, DIRECT_PROVIDER_PRESETS};
-use codex_common::{auth_lookup_namespaces, resolve_provider_api_key, store_provider_api_key};
+use blazer_common::llm::{load_direct_provider_catalog, DIRECT_PROVIDER_PRESETS};
+use blazer_common::{auth_lookup_namespaces, resolve_provider_api_key, store_provider_api_key};
 use regex::RegexBuilder;
 
 impl App {

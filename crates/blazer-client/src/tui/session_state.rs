@@ -2,16 +2,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 use tokio::sync::mpsc;
 
-use codex_common::llm::ImageAttachment;
-use codex_common::ChatMessage;
-use codex_core::protocol::HostMessage;
+use blazer_common::llm::ImageAttachment;
+use blazer_common::ChatMessage;
+use blazer_core::protocol::HostMessage;
 
 use super::models::{PendingApproval, PendingUserQuestion, StreamingResponse, ToolStub};
 
 /// All state that belongs to one running (or paused) agent session in the TUI.
 pub struct TuiSessionState {
     pub id: String,
-    pub session: Option<codex_core::SessionIndexEntry>,
+    pub session: Option<blazer_core::SessionIndexEntry>,
     pub mode: String,
     pub messages: Vec<ChatMessage>,
     pub input: String,

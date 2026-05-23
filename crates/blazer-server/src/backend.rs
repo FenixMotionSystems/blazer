@@ -5,10 +5,10 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use codex_common::llm::{
+use blazer_common::llm::{
     create_provider, fetch_openai_compat_models, LlmProvider, DIRECT_PROVIDER_PRESETS,
 };
-use codex_common::{remove_provider_credential, resolve_provider_api_key, store_provider_api_key};
+use blazer_common::{remove_provider_credential, resolve_provider_api_key, store_provider_api_key};
 
 use crate::config::{Config, LlmConfig, ProviderSource};
 

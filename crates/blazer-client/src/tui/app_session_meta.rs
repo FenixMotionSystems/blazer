@@ -154,12 +154,12 @@ impl App {
         let title = metadata_xml
             .as_deref()
             .and_then(|value| extract_meta_tag(value, "TITLE"))
-            .and_then(|value| codex_core::sanitize_session_title(&value))
+            .and_then(|value| blazer_core::sanitize_session_title(&value))
             .unwrap_or_else(|| metadata_fallback_session_title(&first_user));
         let preview = metadata_xml
             .as_deref()
             .and_then(|value| extract_meta_tag(value, "SUMMARY"))
-            .and_then(|value| codex_core::sanitize_session_preview(&value))
+            .and_then(|value| blazer_core::sanitize_session_preview(&value))
             .unwrap_or_else(|| truncate_inline(&first_assistant, 90));
 
         self.apply_local_session_metadata(Some(title), Some(preview));

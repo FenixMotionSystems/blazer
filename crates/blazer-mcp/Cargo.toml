@@ -1,13 +1,13 @@
 [package]
-name = "codex-mcp"
+name = "blazer-mcp"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
 [dependencies]
-codex-common = { path = "../codex-common" }
-codex-core = { path = "../codex-core" }
+blazer-common = { path = "../blazer-common" }
+blazer-core = { path = "../blazer-core" }
 
 tokio = { workspace = true, features = ["full"] }
 tokio-util.workspace = true

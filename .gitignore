@@ -14,7 +14,7 @@ Cargo.lock
 
 # Config (user-specific)
 *.local.toml
-codex-client.toml
+blazer-client.toml
 .env
 .env.local
 .env.*.local
@@ -27,7 +27,7 @@ codex-client.toml
 /data/
 
 # Runtime-generated provider cache
-codex-providers.json
+blazer-providers.json
 
 # QA / test scratch files
 qa_blazer_*.md

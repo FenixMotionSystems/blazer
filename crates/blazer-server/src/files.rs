@@ -6,7 +6,7 @@ use axum::extract::multipart::Field;
 use axum::extract::Multipart;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::Utc;
-use codex_core::workspace_id_from_path;
+use blazer_core::workspace_id_from_path;
 use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;

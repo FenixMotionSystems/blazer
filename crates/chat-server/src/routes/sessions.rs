@@ -1,7 +1,7 @@
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
-use codex_common::protocol::{ChatMessage, Session};
+use blazer_common::protocol::{ChatMessage, Session};
 use serde::{Deserialize, Serialize};
 
 use crate::state::AppState;

@@ -1,4 +1,4 @@
-use codex_core::AgentMessage;
+use blazer_core::AgentMessage;
 
 pub fn compact_token_count(value: u64) -> String {
     match value {

@@ -2,7 +2,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use codex_common::llm::{ChatInput, ChatMessage, ImageAttachment, LlmProvider, StreamEvent};
+use blazer_common::llm::{ChatInput, ChatMessage, ImageAttachment, LlmProvider, StreamEvent};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::fs;

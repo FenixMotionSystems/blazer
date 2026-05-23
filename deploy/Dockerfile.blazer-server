@@ -1,5 +1,5 @@
 # =============================================================================
-# Dockerfile.codex-server — para server
+# Dockerfile.blazer-server — para server
 #
 # Build context: raíz del repositorio (deploy/docker-compose.yml usa `context: ..`)
 #
@@ -24,34 +24,34 @@ WORKDIR /build
 
 # Copiar manifiestos primero para aprovechar la caché de capas de cargo
 COPY Cargo.toml Cargo.lock ./
-COPY crates/codex-common/Cargo.toml   crates/codex-common/Cargo.toml
-COPY crates/codex-core/Cargo.toml     crates/codex-core/Cargo.toml
-COPY crates/codex-server/Cargo.toml   crates/codex-server/Cargo.toml
-COPY crates/codex-client/Cargo.toml   crates/codex-client/Cargo.toml
-COPY crates/codex-mcp/Cargo.toml      crates/codex-mcp/Cargo.toml
+COPY crates/blazer-common/Cargo.toml   crates/blazer-common/Cargo.toml
+COPY crates/blazer-core/Cargo.toml     crates/blazer-core/Cargo.toml
+COPY crates/blazer-server/Cargo.toml   crates/blazer-server/Cargo.toml
+COPY crates/blazer-client/Cargo.toml   crates/blazer-client/Cargo.toml
+COPY crates/blazer-mcp/Cargo.toml      crates/blazer-mcp/Cargo.toml
 COPY crates/chat-server/Cargo.toml    crates/chat-server/Cargo.toml
 
 # Stubs para que cargo fetch funcione sin el código real
 RUN mkdir -p \
-    crates/codex-common/src \
-    crates/codex-core/src \
-    crates/codex-server/src \
-    crates/codex-client/src \
-    crates/codex-mcp/src \
+    crates/blazer-common/src \
+    crates/blazer-core/src \
+    crates/blazer-server/src \
+    crates/blazer-client/src \
+    crates/blazer-mcp/src \
     crates/chat-server/src \
-    && echo 'fn main() {}' > crates/codex-server/src/main.rs \
-    && echo 'fn main() {}' > crates/codex-client/src/main.rs \
+    && echo 'fn main() {}' > crates/blazer-server/src/main.rs \
+    && echo 'fn main() {}' > crates/blazer-client/src/main.rs \
     && echo 'fn main() {}' > crates/chat-server/src/main.rs \
-    && echo ''             > crates/codex-common/src/lib.rs \
-    && echo ''             > crates/codex-core/src/lib.rs \
-    && echo ''             > crates/codex-mcp/src/lib.rs
+    && echo ''             > crates/blazer-common/src/lib.rs \
+    && echo ''             > crates/blazer-core/src/lib.rs \
+    && echo ''             > crates/blazer-mcp/src/lib.rs
 
 # Pre-fetch dependencias (cacheado mientras Cargo.toml no cambie)
 RUN cargo fetch
 
 # Copiar el código fuente real y compilar
 COPY crates/ crates/
-RUN cargo build --release -p codex-server
+RUN cargo build --release -p blazer-server
 
 # ---------------------------------------------------------------------------
 # Etapa 2: construir la SPA SvelteKit
@@ -85,10 +85,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /opt/codex
+WORKDIR /opt/blazer
 
 # Binario compilado
-COPY --from=builder /build/target/release/codex-server ./bin/codex-server
+COPY --from=builder /build/target/release/blazer-server ./bin/blazer-server
 
 # Assets web (SPA)
 COPY --from=web-builder /web-src/build ./web/build
@@ -102,10 +102,10 @@ RUN mkdir -p \
 
 # La config real se monta como volumen en docker-compose;
 # este TOML interno es solo el fallback de último recurso.
-COPY deploy/codex-server.toml ./config/codex-server.toml
+COPY deploy/blazer-server.toml ./config/blazer-server.toml
 
 EXPOSE 3000
 
-ENV RUST_LOG=codex_server=info,tower_http=warn
+ENV RUST_LOG=blazer_server=info,tower_http=warn
 
-CMD ["./bin/codex-server", "./config/codex-server.toml"]
+CMD ["./bin/blazer-server", "./config/blazer-server.toml"]

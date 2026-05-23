@@ -1,6 +1,6 @@
 use super::modals::{AppModal, RevertPickerModal};
 use super::App;
-use codex_core::SnapshotManager;
+use blazer_core::SnapshotManager;
 
 impl App {
     /// Resolve the workspace root (project root) for the current process,
@@ -8,7 +8,7 @@ impl App {
     fn workspace_root_for_snapshots() -> std::path::PathBuf {
         let cwd = std::env::current_dir().ok();
         cwd.as_deref()
-            .and_then(|p| codex_core::find_project_root(Some(p)).or_else(|| Some(p.to_path_buf())))
+            .and_then(|p| blazer_core::find_project_root(Some(p)).or_else(|| Some(p.to_path_buf())))
             .unwrap_or_else(|| std::path::PathBuf::from("."))
     }
 

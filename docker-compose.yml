@@ -1,9 +1,9 @@
 # =============================================================================
-# Codex Project — Docker Compose (local dev / CI)
+# Blazer Project — Docker Compose (local dev / CI)
 #
 # For production deployment on server, use deploy/server/docker-compose.yml
 #
-# codex-server: autonomous agent server (port 8080)
+# blazer-server: autonomous agent server (port 8080)
 # =============================================================================
 
 version: "3.9"
@@ -11,42 +11,42 @@ version: "3.9"
 services:
 
   # ---------------------------------------------------------------------------
-  # codex-server: autonomous agent (WebSocket, used by TUI + web dispatch)
+  # blazer-server: autonomous agent (WebSocket, used by TUI + web dispatch)
   # ---------------------------------------------------------------------------
-  codex-server:
+  blazer-server:
     build:
       context: .
-      dockerfile: Dockerfile.codex-server
-    image: codex/codex-server:latest
-    container_name: codex-server
+      dockerfile: Dockerfile.blazer-server
+    image: blazer/blazer-server:latest
+    container_name: blazer-server
     restart: unless-stopped
     ports:
       - "8080:8080"
     volumes:
-      - codex-sessions:/opt/codex/data/sessions
-      - codex-shadow-git:/opt/codex/data/shadow-git
-      - ./codex-server.toml:/opt/codex/config/codex-server.toml:ro
+      - blazer-sessions:/opt/blazer/data/sessions
+      - blazer-shadow-git:/opt/blazer/data/shadow-git
+      - ./blazer-server.toml:/opt/blazer/config/blazer-server.toml:ro
       # Mount workspace for the agent to operate on
       # - /home/user/my-project:/workspace:rw
     environment:
-      RUST_LOG: codex_server=info,tower_http=warn
+      RUST_LOG: blazer_server=info,tower_http=warn
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
-      - codex-net
+      - blazer-net
 
 # =============================================================================
 # Volumes
 # =============================================================================
 volumes:
-  codex-sessions:
+  blazer-sessions:
     driver: local
-  codex-shadow-git:
+  blazer-shadow-git:
     driver: local
 
 # =============================================================================
 # Networks
 # =============================================================================
 networks:
-  codex-net:
+  blazer-net:
     driver: bridge

@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/codex-common",
-    "crates/codex-core",
-    "crates/codex-server",
-    "crates/codex-client",
-    "crates/codex-mcp",
+    "crates/blazer-common",
+    "crates/blazer-core",
+    "crates/blazer-server",
+    "crates/blazer-client",
+    "crates/blazer-mcp",
     "crates/chat-server",
 ]
 

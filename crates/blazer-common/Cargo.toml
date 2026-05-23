@@ -1,5 +1,5 @@
 [package]
-name = "codex-common"
+name = "blazer-common"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

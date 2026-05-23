@@ -1,5 +1,5 @@
 # =============================================================================
-# codex-server — Configuración para server (MI50 local)
+# blazer-server — Configuración para server (MI50 local)
 #
 # El servidor escucha en el puerto 3000 (distinto del 8080 que usa el compose
 # raíz de desarrollo). llama.cpp es accesible por el nombre de servicio Docker
@@ -9,11 +9,11 @@
 [server]
 host = "0.0.0.0"
 port = 3000
-# La SPA SvelteKit se construye en la imagen; se sirve desde /opt/codex/web/build
+# La SPA SvelteKit se construye en la imagen; se sirve desde /opt/blazer/web/build
 web_dir = "web/build"
 
 [backend]
-active_provider = "${CODEX_ACTIVE_PROVIDER:-mi50-local}"
+active_provider = "${BLAZER_ACTIVE_PROVIDER:-mi50-local}"
 allow_outbound_api = false
 auth_namespace = "server"
 

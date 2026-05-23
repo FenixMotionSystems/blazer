@@ -101,7 +101,7 @@ impl App {
                             .unwrap_or(file_path.clone())
                     };
                     s.pending_images
-                        .push(codex_common::llm::ImageAttachment::from_path(abs_path));
+                        .push(blazer_common::llm::ImageAttachment::from_path(abs_path));
                 }
             } else {
                 if let Some(s) = self.active_session_mut() {

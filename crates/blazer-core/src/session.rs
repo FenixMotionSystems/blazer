@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use codex_common::{
+use blazer_common::{
     ChatAttachment as ProtocolChatAttachment, ChatMessage as ProtocolChatMessage, MessageRole,
     Session as ProtocolSession, ToolExecution, ToolExecutionResult, ToolMetadata, ToolStatus,
 };

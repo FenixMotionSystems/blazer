@@ -1,12 +1,12 @@
 [package]
-name = "codex-core"
+name = "blazer-core"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
 [dependencies]
-codex-common = { path = "../codex-common" }
+blazer-common = { path = "../blazer-common" }
 
 serde.workspace = true
 serde_json.workspace = true

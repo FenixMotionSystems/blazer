@@ -20,7 +20,7 @@ pub struct ExecEntry {
 }
 
 // =============================================================================
-// SuperShellEvent — broadcast to TUI / ScalePad
+// SuperShellEvent — broadcast to TUI / FenixPad
 // =============================================================================
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -67,7 +67,7 @@ pub struct SuperShellHandle {
 
 pub struct SuperShellRegistry {
     shells: Mutex<HashMap<String, SuperShellHandle>>,
-    /// Broadcast channel — TUI and ScalePad subscribe to receive SuperShellEvents
+    /// Broadcast channel — TUI and FenixPad subscribe to receive SuperShellEvents
     event_tx: tokio::sync::broadcast::Sender<SuperShellEvent>,
 }
 

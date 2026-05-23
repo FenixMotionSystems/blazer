@@ -10,7 +10,7 @@ name = "chat-server"
 path = "src/main.rs"
 
 [dependencies]
-codex-common = { path = "../codex-common" }
+blazer-common = { path = "../blazer-common" }
 
 # Async runtime
 tokio.workspace = true

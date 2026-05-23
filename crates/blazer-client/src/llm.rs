@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 use tokio::sync::mpsc;
 
-use codex_common::ServerMessage;
+use blazer_common::ServerMessage;
 
 /// Configuración del cliente LLM, cargada desde env vars.
 #[derive(Clone, Debug)]

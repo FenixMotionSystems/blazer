@@ -5,7 +5,7 @@ use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use tokio::time::{timeout, Duration};
 
-use codex_common::tools::{BashConfig, BashPermission};
+use blazer_common::tools::{BashConfig, BashPermission};
 use serde::{Deserialize, Serialize};
 
 // Lines beyond this threshold trigger truncation + temp file save

@@ -13,7 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use codex_core::{
+use blazer_core::{
     cleanup_tool_output_session, load_session_index_in_dir, remove_from_session_index_in_dir,
     session_dir,
 };

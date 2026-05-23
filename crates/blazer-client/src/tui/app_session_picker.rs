@@ -1,15 +1,15 @@
 use super::*;
 
 use super::text_utils::{delete_range, previous_word_boundary};
-use codex_common::Session;
-use codex_common::{ChatMessage, MessageRole};
-use codex_core::{load_protocol_session as load_local_protocol_session, SessionIndexEntry};
+use blazer_common::Session;
+use blazer_common::{ChatMessage, MessageRole};
+use blazer_core::{load_protocol_session as load_local_protocol_session, SessionIndexEntry};
 use regex::RegexBuilder;
 
 impl App {
     pub(super) fn open_session_picker(&mut self) -> String {
         let sessions_dir = Self::local_sessions_dir();
-        match codex_core::load_session_index_in_dir(&sessions_dir) {
+        match blazer_core::load_session_index_in_dir(&sessions_dir) {
             Ok(mut entries) => {
                 entries.sort_by(|a, b| b.last_updated.cmp(&a.last_updated));
                 if entries.is_empty() {
@@ -149,12 +149,12 @@ impl App {
                     name: entry
                         .title
                         .clone()
-                        .and_then(|value| codex_core::sanitize_session_title(&value))
+                        .and_then(|value| blazer_core::sanitize_session_title(&value))
                         .unwrap_or_else(|| "Sin título".to_string()),
                     preview: entry
                         .preview
                         .as_deref()
-                        .and_then(codex_core::sanitize_session_preview),
+                        .and_then(blazer_core::sanitize_session_preview),
                     mode: "chat".to_string(),
                     workspace: std::env::current_dir()
                         .unwrap_or_else(|_| PathBuf::from("."))

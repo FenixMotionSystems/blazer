@@ -61,15 +61,15 @@ impl App {
         automatic: bool,
         current_tokens: Option<usize>,
         threshold: Option<usize>,
-        level: Option<codex_core::CompactionLevel>,
+        level: Option<blazer_core::CompactionLevel>,
     ) -> std::result::Result<String, String> {
         // Fast path: micro-compact (no LLM required)
-        if matches!(level, Some(codex_core::CompactionLevel::Micro)) {
+        if matches!(level, Some(blazer_core::CompactionLevel::Micro)) {
             return self.micro_compact_current_session();
         }
 
         // Fast path: emergency compact (no LLM required)
-        if matches!(level, Some(codex_core::CompactionLevel::Emergency)) {
+        if matches!(level, Some(blazer_core::CompactionLevel::Emergency)) {
             return self.emergency_compact_current_session();
         }
         // Auto-compact falls through to the existing LLM-based path below.
@@ -184,8 +184,8 @@ impl App {
         if entries.is_empty() {
             return Err("No hay historial suficiente para micro-compactar.".into());
         }
-        let thresholds = codex_core::CompactionThresholds::default();
-        let compacted = codex_core::micro_compact_entries(&entries, &thresholds);
+        let thresholds = blazer_core::CompactionThresholds::default();
+        let compacted = blazer_core::micro_compact_entries(&entries, &thresholds);
         let messages = Self::session_entries_to_chat_messages(&compacted);
         if let Some(s) = self.active_session_mut() {
             s.messages = messages;
@@ -201,8 +201,8 @@ impl App {
         if entries.is_empty() {
             return Err("No hay historial suficiente para compactación de emergencia.".into());
         }
-        let thresholds = codex_core::CompactionThresholds::default();
-        let compacted = codex_core::emergency_compact_entries(&entries, &thresholds);
+        let thresholds = blazer_core::CompactionThresholds::default();
+        let compacted = blazer_core::emergency_compact_entries(&entries, &thresholds);
         let messages = Self::session_entries_to_chat_messages(&compacted);
         if let Some(s) = self.active_session_mut() {
             s.messages = messages;

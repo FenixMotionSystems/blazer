@@ -1,4 +1,4 @@
-use codex_mcp::McpServerConfig;
+use blazer_mcp::McpServerConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;

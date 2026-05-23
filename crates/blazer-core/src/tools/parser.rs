@@ -1,4 +1,4 @@
-use codex_common::tools::ToolType;
+use blazer_common::tools::ToolType;
 
 /// A parsed tool call request from the model's output.
 #[derive(Debug, Clone)]

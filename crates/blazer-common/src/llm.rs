@@ -624,7 +624,7 @@ impl Default for ProviderConfig {
 /// Normalize a Blazer/Codex server URL into the OpenAI-compatible relay base
 /// URL exposed by `codex-server`.
 ///
-/// Local surfaces such as the TUI and ScalePad embed `codex-core` directly but
+/// Local surfaces such as the TUI and FenixPad embed `codex-core` directly but
 /// may still use a remote `codex-server` as the LLM endpoint. This keeps that
 /// recipe shared instead of duplicating it per UI.
 pub fn server_relay_base_url(server_url: &str) -> Result<String> {

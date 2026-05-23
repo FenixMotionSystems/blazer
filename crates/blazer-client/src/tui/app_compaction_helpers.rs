@@ -2,7 +2,7 @@ use super::*;
 
 impl App {
     pub(super) fn local_sessions_dir() -> PathBuf {
-        codex_core::blazer_sessions_dir_for_project(
+        blazer_core::blazer_sessions_dir_for_project(
             &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         )
     }
@@ -93,7 +93,7 @@ impl App {
     pub(super) fn should_auto_compact(
         &self,
         next_user_input: &str,
-    ) -> Option<(codex_core::CompactionLevel, usize, usize)> {
+    ) -> Option<(blazer_core::CompactionLevel, usize, usize)> {
         let current_tokens = self.estimated_context_tokens(Some(next_user_input));
         let max_context_tokens = self.resolved_max_context_tokens();
         let enough_history = self.active_session().map_or(0, |s| {
@@ -109,10 +109,10 @@ impl App {
             return None;
         }
 
-        let level = codex_core::check_compaction_level(
+        let level = blazer_core::check_compaction_level(
             current_tokens,
             max_context_tokens,
-            &codex_core::CompactionThresholds::default(),
+            &blazer_core::CompactionThresholds::default(),
         )?;
 
         Some((level, current_tokens, max_context_tokens))

@@ -9,8 +9,8 @@ use tokio::sync::RwLock;
 use tokio::sync::broadcast;
 use tracing::{info, warn};
 
-use codex_common::{build_system_prompt_with_workspace, llm::create_provider, llm::ProviderConfig, PromptExecutionMode, PromptWorkload};
-use codex_core::{AgentBuilder, WorkspaceChangeHook};
+use blazer_common::{build_system_prompt_with_workspace, llm::create_provider, llm::ProviderConfig, PromptExecutionMode, PromptWorkload};
+use blazer_core::{AgentBuilder, WorkspaceChangeHook};
 
 use crate::host_capabilities::{
     build_host_capabilities_manifest, build_host_capabilities_prompt_hint,
@@ -186,10 +186,10 @@ async fn run_coder_job_pipeline(
     // Still need backend_routes for vision — fetch separately if override was used
     let backend_routes = state.backend.route_handles().await?;
 
-    let surface = codex_common::ClientSurface::Web;
+    let surface = blazer_common::ClientSurface::Web;
     let workload = PromptWorkload::Autonomous;
 
-    let profile = codex_common::PromptProfile {
+    let profile = blazer_common::PromptProfile {
         assistant_name: state.config.agent.assistant_name.clone(),
         surface,
         workload,
@@ -235,7 +235,7 @@ async fn run_coder_job_pipeline(
         .config
         .vision_supported_for_active_model()
     {
-        builder = builder.image_analysis_runtime(codex_core::tools::image::ImageAnalysisRuntime {
+        builder = builder.image_analysis_runtime(blazer_core::tools::image::ImageAnalysisRuntime {
             provider: Arc::clone(&backend_routes.vision.client),
             provider_label: backend_routes
                 .vision
@@ -247,7 +247,7 @@ async fn run_coder_job_pipeline(
 
     if let Some(mgr) = state.mcp_manager.read().await.clone() {
         builder = builder.mcp_executor(mgr.clone());
-        builder = builder.with_hook(Arc::new(codex_mcp::McpDetectionHook::new(mgr)));
+        builder = builder.with_hook(Arc::new(blazer_mcp::McpDetectionHook::new(mgr)));
     }
 
     let repo_dir_clone = repo_dir.clone();
@@ -270,17 +270,17 @@ async fn run_coder_job_pipeline(
     // Drain agent events: emit text chunks to the broadcast, wait for completion
     while let Some(msg) = agent_rx.recv().await {
         match &msg {
-            codex_core::AgentMessage::ResponseChunk(text) => {
+            blazer_core::AgentMessage::ResponseChunk(text) => {
                 let _ = progress_tx.send(text.clone());
             }
-            codex_core::AgentMessage::ThinkingChunk(text) if !text.trim().is_empty() => {
+            blazer_core::AgentMessage::ThinkingChunk(text) if !text.trim().is_empty() => {
                 let _ = progress_tx.send(format!("<think>{}</think>", text.trim()));
             }
-            codex_core::AgentMessage::ToolRequest { tool_name, .. } => {
+            blazer_core::AgentMessage::ToolRequest { tool_name, .. } => {
                 let _ = progress_tx.send(format!("[tool:{}]", tool_name));
             }
-            codex_core::AgentMessage::ResponseComplete { .. } => break,
-            codex_core::AgentMessage::Error { message } => {
+            blazer_core::AgentMessage::ResponseComplete { .. } => break,
+            blazer_core::AgentMessage::Error { message } => {
                 anyhow::bail!("Agent error: {}", message);
             }
             _ => {}

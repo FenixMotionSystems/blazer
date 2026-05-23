@@ -3,7 +3,7 @@ use axum::Json;
 use serde::Serialize;
 
 use crate::state::AppState;
-use codex_common::llm::LlmHealth;
+use blazer_common::llm::LlmHealth;
 
 #[derive(Serialize)]
 pub struct HealthResponse {

@@ -25,7 +25,7 @@
       id,
       repoName: 'new-project',
       workspacePath: '~/proyectos/new-project',
-      activeAgentName: 'Codex Agent',
+      activeAgentName: 'Blazer Agent',
       currentTask: 'Waiting for task...',
       status: 'idle',
       lastActive: new Date().toISOString(),

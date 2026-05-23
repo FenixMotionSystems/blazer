@@ -1,5 +1,5 @@
 use crate::connection_manager::{McpConnectionManager, McpServerStatus};
-use codex_core::hooks::{
+use blazer_core::hooks::{
     AgentHook, HookPostModelTurnResult, HookPreToolUseResult, HookToolContext,
 };
 use std::sync::Arc;

@@ -44,7 +44,7 @@ pub struct ClientInfo {
     /// Application type: "tui", "editor", "web_ui", "claude_code", "open_code"
     pub app_id: String,
 
-    /// Human-readable app name (e.g., "ScalePad Editor v0.1")
+    /// Human-readable app name (e.g., "FenixPad Editor v0.1")
     pub app_name: String,
 
     /// Device/machine name (for session routing)

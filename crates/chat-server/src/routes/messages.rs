@@ -1,13 +1,13 @@
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
-use codex_common::protocol::{ChatMessage, MessageRole};
+use blazer_common::protocol::{ChatMessage, MessageRole};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::state::{AppState, WsEvent};
-use codex_common::llm::{ChatInput, ChatMessage as LlmMessage, StreamEvent};
+use blazer_common::llm::{ChatInput, ChatMessage as LlmMessage, StreamEvent};
 
 // ---------------------------------------------------------------------------
 // Request / Response types

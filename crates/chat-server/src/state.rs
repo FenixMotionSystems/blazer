@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::session_store::SessionStore;
-use codex_common::llm::LlmProvider;
+use blazer_common::llm::LlmProvider;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;

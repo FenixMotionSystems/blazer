@@ -55,9 +55,9 @@ pub struct LlmConfig {
 }
 
 impl LlmConfig {
-    pub fn to_provider_config(&self) -> codex_common::llm::ProviderConfig {
-        codex_common::llm::ProviderConfig {
-            provider: codex_common::llm::ProviderKind::from_str(&self.provider),
+    pub fn to_provider_config(&self) -> blazer_common::llm::ProviderConfig {
+        blazer_common::llm::ProviderConfig {
+            provider: blazer_common::llm::ProviderKind::from_str(&self.provider),
             base_url: self.base_url.clone(),
             api_key: None,
             model_name: self.model_name.clone(),

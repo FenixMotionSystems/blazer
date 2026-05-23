@@ -9,17 +9,17 @@ use axum::{
     routing::{delete, get, post},
     Router,
 };
-use codex_common::llm::{
+use blazer_common::llm::{
     create_provider, load_direct_provider_catalog, ChatInput, ChatMessage as LlmChatMessage,
     StreamEvent,
 };
-use codex_common::{
+use blazer_common::{
     build_memory_prompt_with_roots, build_system_prompt_with_options, ClientMessage, ClientSurface,
     FimRequest, FimResponse, MemoryRoot, MemoryScope, PromptExecutionMode, PromptProfile,
     PromptWorkload, ServerMessage, ToolType,
 };
-use codex_core::lsp::hook::LspDiagnosticsHook;
-use codex_core::{
+use blazer_core::lsp::hook::LspDiagnosticsHook;
+use blazer_core::{
     find_project_root, load_protocol_session, load_protocol_sessions, run_git,
     sanitize_session_preview, sanitize_session_title, session_has_generated_meta, AgentBuilder,
     AgentMessage, PermissionMode, SessionStore, WorkspaceChangeHook, Worktree, WorktreeManager,
@@ -51,7 +51,7 @@ use backend::{
     AddProviderRequest, BackendManager, RefreshModelsRequest, SelectBackendRequest,
     UpdateBackendRequest, UpdateBackendRoutesRequest,
 };
-use codex_mcp::McpDetectionHook;
+use blazer_mcp::McpDetectionHook;
 use config::Config;
 use files::{
     attachment_context_note, current_workspace_id, ensure_session_workspace, global_memory_dir,
@@ -83,7 +83,7 @@ pub(crate) fn legacy_sessions_dir(config: &Config) -> PathBuf {
 pub struct AppState {
     pub config: Arc<Config>,
     pub backend: Arc<BackendManager>,
-    pub mcp_manager: Arc<RwLock<Option<Arc<codex_mcp::McpConnectionManager>>>>,
+    pub mcp_manager: Arc<RwLock<Option<Arc<blazer_mcp::McpConnectionManager>>>>,
     pub github: Arc<RwLock<github::GithubState>>,
     pub coder_manager: Arc<coder::CoderManager>,
     pub session_manager: Arc<SessionManager>,
@@ -527,7 +527,7 @@ fn migrate_sessions_base_dir(
     std::fs::create_dir_all(target_dir)?;
     let mut migrated = 0usize;
 
-    let _ = codex_core::migrate_flat_sessions(legacy_dir);
+    let _ = blazer_core::migrate_flat_sessions(legacy_dir);
 
     for entry in std::fs::read_dir(legacy_dir)?.flatten() {
         let path = entry.path();
@@ -549,11 +549,11 @@ fn migrate_sessions_base_dir(
         let Some(session_id) = path.file_name().and_then(|value| value.to_str()) else {
             continue;
         };
-        let target_session_dir = codex_core::session_dir(target_dir, session_id);
+        let target_session_dir = blazer_core::session_dir(target_dir, session_id);
         if target_session_dir.exists() {
             continue;
         }
-        if !codex_core::session_file_path(legacy_dir, session_id).exists() {
+        if !blazer_core::session_file_path(legacy_dir, session_id).exists() {
             continue;
         }
 
@@ -612,21 +612,21 @@ async fn ensure_session_metadata(
 
     let first_user = messages
         .iter()
-        .find(|message| matches!(message.role, codex_common::MessageRole::User))
+        .find(|message| matches!(message.role, blazer_common::MessageRole::User))
         .map(|message| message.content.trim())
         .filter(|content| !content.is_empty());
     // Use the LAST assistant message for the preview (most recent context).
     let last_assistant = messages
         .iter()
         .rev()
-        .find(|message| matches!(message.role, codex_common::MessageRole::Assistant))
+        .find(|message| matches!(message.role, blazer_common::MessageRole::Assistant))
         .map(|message| message.content.trim())
         .filter(|content| !content.is_empty());
     // Use the LAST user message for context if available, else first.
     let last_user = messages
         .iter()
         .rev()
-        .find(|message| matches!(message.role, codex_common::MessageRole::User))
+        .find(|message| matches!(message.role, blazer_common::MessageRole::User))
         .map(|message| message.content.trim())
         .filter(|content| !content.is_empty())
         .or(first_user);
@@ -694,7 +694,7 @@ async fn main() -> Result<()> {
         },
     });
 
-    codex_core::tools::bash::cleanup_old_tmp_files();
+    blazer_core::tools::bash::cleanup_old_tmp_files();
 
     let backend = Arc::new(BackendManager::new(&config)?);
     if let Ok(active) = backend.active_provider_handle().await {
@@ -714,7 +714,7 @@ async fn main() -> Result<()> {
             "Loading MCP config with {} servers",
             mcp_config.mcp_servers.len()
         );
-        let mgr = Arc::new(codex_mcp::McpConnectionManager::new(mcp_config.mcp_servers));
+        let mgr = Arc::new(blazer_mcp::McpConnectionManager::new(mcp_config.mcp_servers));
         let mgr_c = Arc::clone(&mgr);
         tokio::spawn(async move {
             if let Err(e) = mgr_c.connect_all().await {
@@ -741,7 +741,7 @@ async fn main() -> Result<()> {
     {
         let sess_dir = sessions_dir(&config);
         let legacy_dir = legacy_sessions_dir(&config);
-        let policy = codex_core::SessionRetentionPolicy {
+        let policy = blazer_core::SessionRetentionPolicy {
             retention_days: config.storage.session_retention_days,
             max_count: config.storage.session_max_count,
             max_total_mb: config.storage.session_max_total_mb,
@@ -760,13 +760,13 @@ async fn main() -> Result<()> {
             }
 
             // One-time migration: flat <uuid>.jsonl → <uuid>/conversation.jsonl
-            match codex_core::migrate_flat_sessions(&sess_dir) {
+            match blazer_core::migrate_flat_sessions(&sess_dir) {
                 Ok(n) if n > 0 => info!("Session migration: moved {} sessions to new layout", n),
                 Ok(_) => {}
                 Err(e) => warn!("Session migration failed: {}", e),
             }
             // Prune old sessions according to retention policy
-            match codex_core::prune_sessions(&sess_dir, None, &policy).await {
+            match blazer_core::prune_sessions(&sess_dir, None, &policy).await {
                 Ok(n) if n > 0 => info!("Session pruning: removed {} sessions", n),
                 Ok(_) => {}
                 Err(e) => warn!("Session pruning failed: {}", e),
@@ -1265,7 +1265,7 @@ async fn remote_tool_execute_handler(
         );
     }
 
-    let executor = codex_core::ToolExecutor::new(state.config.agent.tool_timeout_seconds);
+    let executor = blazer_core::ToolExecutor::new(state.config.agent.tool_timeout_seconds);
     executor.set_exa_api_key(state.config.tools.resolved_exa_api_key());
 
     match executor.execute(tool_type, request.args).await {
@@ -1288,24 +1288,24 @@ async fn remote_tool_execute_handler(
     }
 }
 
-fn build_mcp_server_view(name: &str, manager: &codex_mcp::McpConnectionManager) -> McpServerView {
+fn build_mcp_server_view(name: &str, manager: &blazer_mcp::McpConnectionManager) -> McpServerView {
     let status = manager
         .server_status(name)
-        .unwrap_or(codex_mcp::McpServerStatus::Disconnected { last_error: None });
+        .unwrap_or(blazer_mcp::McpServerStatus::Disconnected { last_error: None });
     let display = status.display();
     let (status_name, connected, last_error, retry_in_secs, fallback_tool_count) = match &status {
-        codex_mcp::McpServerStatus::Connected { tool_count } => {
+        blazer_mcp::McpServerStatus::Connected { tool_count } => {
             ("connected".to_string(), true, None, None, *tool_count)
         }
-        codex_mcp::McpServerStatus::Connecting => ("connecting".to_string(), false, None, None, 0),
-        codex_mcp::McpServerStatus::Disconnected { last_error } => (
+        blazer_mcp::McpServerStatus::Connecting => ("connecting".to_string(), false, None, None, 0),
+        blazer_mcp::McpServerStatus::Disconnected { last_error } => (
             "disconnected".to_string(),
             false,
             last_error.clone(),
             None,
             0,
         ),
-        codex_mcp::McpServerStatus::Failed { error, retry_at } => (
+        blazer_mcp::McpServerStatus::Failed { error, retry_at } => (
             "failed".to_string(),
             false,
             Some(error.clone()),
@@ -1373,13 +1373,13 @@ fn build_pending_mcp_server_view(name: &str, server_type: &str) -> McpServerView
     }
 }
 
-async fn active_mcp_manager(state: &AppState) -> Option<Arc<codex_mcp::McpConnectionManager>> {
+async fn active_mcp_manager(state: &AppState) -> Option<Arc<blazer_mcp::McpConnectionManager>> {
     state.mcp_manager.read().await.clone()
 }
 
 async fn reload_mcp_manager_from_disk(
     state: &AppState,
-) -> Result<Option<Arc<codex_mcp::McpConnectionManager>>> {
+) -> Result<Option<Arc<blazer_mcp::McpConnectionManager>>> {
     let previous = active_mcp_manager(state).await;
     if let Some(manager) = previous {
         let names = manager.server_names();
@@ -1390,7 +1390,7 @@ async fn reload_mcp_manager_from_disk(
 
     let next = match mcp_config::McpConfig::load_default()? {
         Some(config) if !config.mcp_servers.is_empty() => {
-            let manager = Arc::new(codex_mcp::McpConnectionManager::new(config.mcp_servers));
+            let manager = Arc::new(blazer_mcp::McpConnectionManager::new(config.mcp_servers));
             if let Err(error) = manager.connect_all().await {
                 warn!("MCP reload connect_all failed: {}", error);
             }
@@ -1461,8 +1461,8 @@ async fn mcp_registry_handler(Query(query): Query<McpRegistryQuery>) -> impl Int
         .filter(|value| !value.is_empty());
 
     let entries = match filter {
-        Some(filter) => codex_mcp::registry::search_registry(filter),
-        None => codex_mcp::registry::OFFICIAL_SERVERS
+        Some(filter) => blazer_mcp::registry::search_registry(filter),
+        None => blazer_mcp::registry::OFFICIAL_SERVERS
             .iter()
             .collect::<Vec<_>>(),
     }
@@ -1540,7 +1540,7 @@ async fn mcp_config_upsert_handler(
 
     config.mcp_servers.insert(
         name.to_string(),
-        codex_mcp::McpServerConfig {
+        blazer_mcp::McpServerConfig {
             name: name.to_string(),
             server_type: server_type.clone(),
             url,
@@ -2083,7 +2083,7 @@ async fn upload_files_handler(
             {
                 let _ = ensure_session_workspace(&worktrees_dir, &session_id).await;
                 for file in &result.files {
-                    let _ = store.append(&codex_core::SessionEntry::Attachment {
+                    let _ = store.append(&blazer_core::SessionEntry::Attachment {
                         file_id: file.id.clone(),
                         original_name: file.original_name.clone(),
                         stored_path: file.absolute_path.clone(),
@@ -2197,7 +2197,7 @@ async fn publish_artifact_handler(
                 SessionStore::new_in_dir(sessions_dir(&state.config), &session_id)
             {
                 let _ = ensure_session_workspace(&worktrees_dir, &session_id).await;
-                let _ = store.append(&codex_core::SessionEntry::Artifact {
+                let _ = store.append(&blazer_core::SessionEntry::Artifact {
                     artifact_id: record.id.clone(),
                     original_name: record.original_name.clone(),
                     stored_path: record.absolute_path.clone(),
@@ -2505,7 +2505,7 @@ async fn handle_client_message(
             surface,
         } => {
             let dir = sessions_dir_for_surface(&state.config, surface);
-            let path = codex_core::session_file_path(&dir, &id);
+            let path = blazer_core::session_file_path(&dir, &id);
             if !path.exists() {
                 let _ = tx.send(WsMessage::Text(serde_json::to_string(
                     &ServerMessage::Error {
@@ -2529,12 +2529,12 @@ async fn handle_client_message(
         ClientMessage::DeleteSession { id, surface } => {
             let dir = sessions_dir_for_surface(&state.config, surface);
             cleanup_autonomous_repo_context(&state.config, &id);
-            let sess_dir = codex_core::session_dir(&dir, &id);
+            let sess_dir = blazer_core::session_dir(&dir, &id);
             if sess_dir.exists() {
                 let _ = std::fs::remove_dir_all(&sess_dir);
             }
-            let _ = codex_core::remove_from_session_index_in_dir(&dir, &id);
-            let _ = codex_core::cleanup_tool_output_session(&id);
+            let _ = blazer_core::remove_from_session_index_in_dir(&dir, &id);
+            let _ = blazer_core::cleanup_tool_output_session(&id);
             let _ = tx.send(WsMessage::Text(serde_json::to_string(
                 &ServerMessage::SessionDeleted { id },
             )?));
@@ -2599,7 +2599,7 @@ async fn handle_client_message(
             let dir = sessions_dir_for_surface(&state.config, None);
             let workspace = PathBuf::from(&state.config.storage.worktrees_dir);
 
-            let revert_result = match codex_core::SnapshotManager::new(&workspace) {
+            let revert_result = match blazer_core::SnapshotManager::new(&workspace) {
                 Ok(manager) => manager.rollback_to(&snapshot_id).map_err(|e| e.to_string()),
                 Err(e) => Err(e.to_string()),
             };
@@ -2634,7 +2634,7 @@ async fn handle_client_message(
             if let Some(handle) = state.session_manager.get(&session_id).await {
                 if let Some(ref tx) = handle.host_tx {
                     if let Err(e) =
-                        tx.send(codex_core::protocol::HostMessage::UserInputResponse(answer))
+                        tx.send(blazer_core::protocol::HostMessage::UserInputResponse(answer))
                     {
                         warn!("Failed to send user answer to agent: {}", e);
                     }
@@ -2649,7 +2649,7 @@ async fn handle_client_message(
             for session_id in active_ids {
                 if let Some(handle) = state.session_manager.get(&session_id).await {
                     if let Some(tx) = &handle.host_tx {
-                        let _ = tx.send(codex_core::protocol::HostMessage::ApproveTool {
+                        let _ = tx.send(blazer_core::protocol::HostMessage::ApproveTool {
                             tool_id: id.clone(),
                         });
                     }
@@ -2662,7 +2662,7 @@ async fn handle_client_message(
             for session_id in active_ids {
                 if let Some(handle) = state.session_manager.get(&session_id).await {
                     if let Some(tx) = &handle.host_tx {
-                        let _ = tx.send(codex_core::protocol::HostMessage::RejectTool {
+                        let _ = tx.send(blazer_core::protocol::HostMessage::RejectTool {
                             tool_id: id.clone(),
                         });
                     }
@@ -2679,7 +2679,7 @@ async fn handle_client_message(
         } => {
             // Client executed a tool locally and is returning the result.
             // Forward as ApproveWithResult so the agent skips server-side execution.
-            let host_msg = codex_core::protocol::HostMessage::ApproveWithResult {
+            let host_msg = blazer_core::protocol::HostMessage::ApproveWithResult {
                 tool_id: id.clone(),
                 result: output,
                 is_error,
@@ -2832,7 +2832,7 @@ async fn handle_client_message(
             let provider_override = provider_id.as_deref().map(|pid| {
                 let anchor = std::env::current_dir().ok();
                 let catalog = load_direct_provider_catalog(anchor.as_deref());
-                let mut cfg = codex_common::llm::ProviderConfig::default();
+                let mut cfg = blazer_common::llm::ProviderConfig::default();
                 if let Some(entry) = catalog.iter().find(|e| e.id == pid) {
                     cfg.base_url = entry.base_url.clone();
                     cfg.model_name = entry.default_model.clone();
@@ -3026,7 +3026,7 @@ async fn handle_client_message(
             let mut effective_attachment_ids = Vec::new();
             // Images destined for direct injection into the first user message when
             // the active agent model supports vision natively (no image_analysis tool needed).
-            let mut native_vision_images: Vec<codex_common::llm::ImageAttachment> = Vec::new();
+            let mut native_vision_images: Vec<blazer_common::llm::ImageAttachment> = Vec::new();
             for attachment_id in attachment_ids {
                 let mut promoted_to_native_vision = false;
                 if agent_has_native_vision_early {
@@ -3034,7 +3034,7 @@ async fn handle_client_message(
                         load_session_file(&worktrees_root, &session_id, &attachment_id).await
                     {
                         if record.kind == "image" {
-                            native_vision_images.push(codex_common::llm::ImageAttachment {
+                            native_vision_images.push(blazer_common::llm::ImageAttachment {
                                 path: record.absolute_path,
                                 mime_type: record.mime_type,
                             });
@@ -3052,14 +3052,14 @@ async fn handle_client_message(
                 for att in upload_res.files {
                     if agent_has_native_vision_early && att.kind == "image" {
                         // Embed directly in the LLM message; skip the attachment_context_note path.
-                        native_vision_images.push(codex_common::llm::ImageAttachment {
+                        native_vision_images.push(blazer_common::llm::ImageAttachment {
                             path: att.absolute_path.clone(),
                             mime_type: att.mime_type.clone(),
                         });
                     } else {
                         effective_attachment_ids.push(att.id.clone());
                     }
-                    let _ = store.append(&codex_core::SessionEntry::Attachment {
+                    let _ = store.append(&blazer_core::SessionEntry::Attachment {
                         file_id: att.id,
                         original_name: att.original_name,
                         stored_path: att.absolute_path,
@@ -3116,7 +3116,7 @@ async fn handle_client_message(
             let host_manifest_str = serde_json::to_string_pretty(&host_capabilities_manifest)?;
 
             let (injection_tx, injection_rx) = mpsc::unbounded_channel::<String>();
-            let (host_tx, host_rx) = mpsc::unbounded_channel::<codex_core::protocol::HostMessage>();
+            let (host_tx, host_rx) = mpsc::unbounded_channel::<blazer_core::protocol::HostMessage>();
             let workspace_dir = if restrict_web_chat {
                 Some(session_workspace_root.clone())
             } else {
@@ -3186,7 +3186,7 @@ async fn handle_client_message(
                 && (dedicated_vision || !agent_has_native_vision)
             {
                 builder = builder.image_analysis_runtime(
-                    codex_core::tools::image::ImageAnalysisRuntime {
+                    blazer_core::tools::image::ImageAnalysisRuntime {
                         provider: Arc::clone(&backend_routes.vision.client),
                         provider_label: backend_routes
                             .vision
@@ -3457,9 +3457,9 @@ async fn handle_client_message(
 
 async fn list_github_accounts_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let accounts = state.github.read().await.list_accounts();
-    let views: Vec<codex_common::GithubAccountView> = accounts
+    let views: Vec<blazer_common::GithubAccountView> = accounts
         .into_iter()
-        .map(|a| codex_common::GithubAccountView {
+        .map(|a| blazer_common::GithubAccountView {
             login: a.login,
             avatar_url: a.avatar_url,
         })

@@ -1,16 +1,16 @@
-# Codex Client Configuration Example
-# Copy to `codex-client.toml` in your project root or `~/.blazer/client.toml`.
+# Blazer Client Configuration Example
+# Copy to `blazer-client.toml` in your project root or `~/.blazer/client.toml`.
 
 [connection]
 # `direct` = the app embeds the core and talks to the provider itself
-# `server` = the TUI sends chat requests to codex-server over /ws/chat
+# `server` = the TUI sends chat requests to blazer-server over /ws/chat
 # `offline` = disable LLM calls
 mode = "direct"
 server_url = "http://localhost:8080"
 auth_namespace = "tui"
 
-# Provider IDs are resolved from `.blazer/providers.json`, `codex-providers.json`,
-# or `CODEX_PROVIDERS_FILE`. See `codex-providers.example.json`.
+# Provider IDs are resolved from `.blazer/providers.json`, `blazer-providers.json`,
+# or `BLAZER_PROVIDERS_FILE`. See `blazer-providers.example.json`.
 provider = "openrouter"
 
 # Optional overrides. If omitted, the provider catalog supplies base_url/default_model.
@@ -23,9 +23,9 @@ provider = "openrouter"
 # api_key = "sk-or-v1-..."
 
 # Explicit env override still wins over TOML:
-# CODEX_LLM_ENDPOINT
-# CODEX_LLM_MODEL
-# CODEX_LLM_API_KEY
+# BLAZER_LLM_ENDPOINT
+# BLAZER_LLM_MODEL
+# BLAZER_LLM_API_KEY
 
 [ui]
 # Theme file (from themes/ directory)
@@ -91,7 +91,7 @@ bash_timeout = 30
 
 [sessions]
 # Database location
-db_path = "~/.local/share/codex/sessions.db"
+db_path = "~/.local/share/blazer/sessions.db"
 
 # Auto-save interval (seconds)
 autosave_interval = 30

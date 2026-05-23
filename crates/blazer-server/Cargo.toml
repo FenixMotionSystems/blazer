@@ -1,18 +1,18 @@
 [package]
-name = "codex-server"
+name = "blazer-server"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "codex-server"
+name = "blazer-server"
 path = "src/main.rs"
 
 [dependencies]
-codex-common = { path = "../codex-common" }
-codex-core   = { path = "../codex-core" }
-codex-mcp    = { path = "../codex-mcp" }
+blazer-common = { path = "../blazer-common" }
+blazer-core   = { path = "../blazer-core" }
+blazer-mcp    = { path = "../blazer-mcp" }
 
 # Async runtime
 tokio.workspace = true

@@ -97,7 +97,7 @@ impl App {
             let title = title
                 .or_else(|| {
                     metadata.as_ref().and_then(|m| {
-                        codex_core::sanitize_session_title(&m.title)
+                        blazer_core::sanitize_session_title(&m.title)
                     })
                 })
                 .unwrap_or_else(|| "Blazer Session".to_string());
@@ -105,7 +105,7 @@ impl App {
                 metadata
                     .as_ref()
                     .and_then(|m| m.preview.as_deref())
-                    .and_then(codex_core::sanitize_session_preview)
+                    .and_then(blazer_core::sanitize_session_preview)
             });
             let mode = mode.unwrap_or_else(|| "chat".to_string());
             let workspace = metadata

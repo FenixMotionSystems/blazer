@@ -2,11 +2,11 @@ use std::path::PathBuf;
 
 use dirs;
 
-use codex_common::{
+use blazer_common::{
     load_all_memory_files_with_roots, ClientSurface, MemoryRoot, MemoryScope, PromptWorkload,
     ToolType,
 };
-use codex_core::{find_project_root, run_git};
+use blazer_core::{find_project_root, run_git};
 use serde_json::{json, Value};
 
 use crate::backend::BackendRouteHandles;
@@ -66,14 +66,14 @@ fn memory_title(content: &str, path: &std::path::Path) -> String {
         })
 }
 
-/// True for surfaces that embed codex-core locally (TUI, ScalePad).
+/// True for surfaces that embed codex-core locally (TUI, FenixPad).
 /// These clients store sessions locally (~/.blazer/…), operate directly in
 /// projectRoot, and must NOT see server-internal storage paths or the
 /// blazer-remote session repo worktree.
 fn is_local_client(surface: ClientSurface) -> bool {
     matches!(
         surface,
-        ClientSurface::Tui | ClientSurface::ScalePad | ClientSurface::Unknown
+        ClientSurface::Tui | ClientSurface::FenixPad | ClientSurface::Unknown
     )
 }
 
@@ -173,7 +173,7 @@ fn available_host_tools_json(
             ToolType::MemorySave,
         ]
     } else {
-        let is_tui_or_scalepad = matches!(surface, ClientSurface::Tui | ClientSurface::ScalePad);
+        let is_tui_or_fenixpad = matches!(surface, ClientSurface::Tui | ClientSurface::FenixPad);
         let mut tools = vec![
             ToolType::ReadFile,
             ToolType::WriteFile,
@@ -199,15 +199,15 @@ fn available_host_tools_json(
             ToolType::MemorySave,
         ];
         // Artifact tools only make sense for web surface (they require an artifact panel to display)
-        if !is_tui_or_scalepad {
+        if !is_tui_or_fenixpad {
             tools.extend([
                 ToolType::ArtifactList,
                 ToolType::ArtifactRead,
                 ToolType::ArtifactPublish,
             ]);
         }
-        // SuperShell tools: only available on TUI and ScalePad (require PTY/terminal)
-        if is_tui_or_scalepad {
+        // SuperShell tools: only available on TUI and FenixPad (require PTY/terminal)
+        if is_tui_or_fenixpad {
             tools.extend([
                 ToolType::SuperShellSpawn,
                 ToolType::SuperShellWrite,
@@ -269,7 +269,7 @@ fn tool_profiles_json(is_local: bool) -> Value {
     ];
 
     // git_lab implies an isolated session repo worktree — only relevant for
-    // server-managed surfaces (web, blazer-remote). Local clients (TUI/ScalePad)
+    // server-managed surfaces (web, blazer-remote). Local clients (TUI/FenixPad)
     // use git directly on the project repo via the Git tool.
     if !is_local {
         profiles.push(json!({
@@ -341,7 +341,7 @@ pub fn build_host_capabilities_manifest(
     let bubblewrap_available = bubblewrap_available();
     let server_platform = std::env::consts::OS;
     let is_local = is_local_client(surface);
-    // For local clients (TUI/ScalePad) workspace memory is stored on the client
+    // For local clients (TUI/FenixPad) workspace memory is stored on the client
     // machine alongside sessions: ~/.blazer/workspaces/{id}/memory/.
     // Server-managed surfaces (web, blazer-remote) use server storage.
     let workspace_memory = if is_local {
@@ -357,7 +357,7 @@ pub fn build_host_capabilities_manifest(
     let restrict_web_chat =
         matches!(surface, ClientSurface::Web) && workload == PromptWorkload::Chat;
     // blazer-remote session repo worktree: only for server-managed autonomous runs,
-    // never exposed to local surfaces (TUI/ScalePad) or plain web chat.
+    // never exposed to local surfaces (TUI/FenixPad) or plain web chat.
     let session_repo = if is_local || restrict_web_chat {
         None
     } else {
@@ -701,7 +701,7 @@ pub fn build_host_capabilities_manifest(
             "defaultWriteScope": match surface {
                 ClientSurface::Web => "platform",
                 ClientSurface::Tauri => "platform",
-                ClientSurface::Tui | ClientSurface::ScalePad | ClientSurface::BlazerRemote => "workspace",
+                ClientSurface::Tui | ClientSurface::FenixPad | ClientSurface::BlazerRemote => "workspace",
                 ClientSurface::Unknown => "workspace",
             },
             "availableWriteScopes": ["workspace", "platform", "global"],
@@ -735,7 +735,7 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
         .and_then(|value| value.get("workload"))
         .and_then(|value| value.as_str())
         .unwrap_or("chat");
-    let is_local = matches!(surface, "tui" | "scalepad" | "unknown");
+    let is_local = matches!(surface, "tui" | "fenixpad" | "unknown");
     let is_web_chat = surface == "web" && workload == "chat";
     let workspace = manifest.get("workspace").unwrap_or(&Value::Null);
     let provider = manifest

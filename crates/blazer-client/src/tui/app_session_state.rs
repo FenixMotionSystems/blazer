@@ -183,7 +183,7 @@ impl App {
     /// messages; structural entries (SessionStart, SessionMeta, CompactionLink,
     /// Attachment, Artifact) are skipped or aggregated.
     pub(super) fn session_entries_to_chat_messages(entries: &[SessionEntry]) -> Vec<ChatMessage> {
-        use codex_common::ChatAttachment;
+        use blazer_common::ChatAttachment;
 
         let mut messages: Vec<ChatMessage> = Vec::new();
         let mut pending_attachments: Vec<ChatAttachment> = Vec::new();
@@ -197,7 +197,7 @@ impl App {
                     messages.push(ChatMessage {
                         id: uuid::Uuid::new_v4().to_string(),
                         role: MessageRole::User,
-                        content: codex_core::sanitize_user_content(content),
+                        content: blazer_core::sanitize_user_content(content),
                         thinking: None,
                         tools: vec![],
                         attachments: std::mem::take(&mut pending_attachments),

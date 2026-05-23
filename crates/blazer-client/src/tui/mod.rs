@@ -53,26 +53,26 @@ use crate::tui::theme::Theme;
 use crate::tui::tools_ui::{DiffLine, DiffType, ToolModal};
 use anyhow::Result;
 use clipboard::{clipboard_has_image, try_copy_to_clipboard, try_paste_from_clipboard};
-use codex_common::llm::{
+use blazer_common::llm::{
     create_provider, fetch_openai_compat_models, load_direct_provider_catalog,
     resolve_direct_provider, server_relay_base_url, server_relay_provider_config,
     valid_efforts_for_provider, ChatInput, ChatMessage as LlmChatMessage, ProviderConfig,
     ProviderKind, StreamEvent, DIRECT_PROVIDER_PRESETS,
 };
-use codex_common::ClientSurface;
-use codex_common::{
+use blazer_common::ClientSurface;
+use blazer_common::{
     auth_lookup_namespaces, remove_provider_credential, resolve_provider_api_key,
     store_provider_api_key,
 };
-use codex_common::{
+use blazer_common::{
     build_memory_prompt_with_roots, build_system_prompt_with_workspace, ChatMessage, ClientMessage,
     MemoryRoot, MemoryScope, MessageRole, PromptExecutionMode, PromptProfile, PromptWorkload,
     ServerMessage, Session, ToolExecution, ToolExecutionResult, ToolMetadata, ToolPermissions,
     ToolStatus, ToolType,
 };
-use codex_common::{expand_env_placeholders, load_dotenv_for_path};
-use codex_core::lsp::hook::LspDiagnosticsHook;
-use codex_core::{
+use blazer_common::{expand_env_placeholders, load_dotenv_for_path};
+use blazer_core::lsp::hook::LspDiagnosticsHook;
+use blazer_core::{
     blazer_sessions_dir_for_project, build_away_summary, build_tool_definitions,
     compute_context_window_metrics, estimate_context_window_tokens, estimate_conversation_tokens,
     latest_assistant_token_usage, load_entries_from_path,
@@ -117,18 +117,18 @@ fn tool_verb(tool_name: &str) -> &'static str {
 /// Load ~/.blazer/mcp.json, connect all servers, return (manager, tool entries, summary text).
 /// Returns None if no config found or all servers fail to connect.
 async fn init_mcp() -> Option<(
-    Arc<codex_mcp::McpConnectionManager>,
+    Arc<blazer_mcp::McpConnectionManager>,
     Vec<McpToolEntry>,
     String,
 )> {
-    let config = match codex_mcp::McpConfig::load_default() {
+    let config = match blazer_mcp::McpConfig::load_default() {
         Ok(c) => c,
         Err(_) => return None,
     };
     if config.mcp_servers.is_empty() {
         return None;
     }
-    let manager = Arc::new(codex_mcp::McpConnectionManager::new(config.mcp_servers));
+    let manager = Arc::new(blazer_mcp::McpConnectionManager::new(config.mcp_servers));
     // Non-fatal — partial success is fine
     let _ = manager.connect_all().await;
 
@@ -287,7 +287,7 @@ pub struct App {
     last_input_available_width: usize,
 
     // Tool executor for client-side tool execution in server mode
-    tool_executor: Arc<codex_core::ToolExecutor>,
+    tool_executor: Arc<blazer_core::ToolExecutor>,
 
     // Undo/redo stacks for the input field: (text, cursor)
     undo_stack: Vec<(String, usize)>,
@@ -299,12 +299,12 @@ pub struct App {
     /// Unified channel: every running agent forwards (session_id, AgentMessage) here.
     /// The event loop drains this each frame instead of polling a single agent_rx.
     pub(crate) session_events_tx:
-        tokio::sync::mpsc::UnboundedSender<(String, codex_core::protocol::AgentMessage)>,
+        tokio::sync::mpsc::UnboundedSender<(String, blazer_core::protocol::AgentMessage)>,
     pub(crate) session_events_rx:
-        tokio::sync::mpsc::UnboundedReceiver<(String, codex_core::protocol::AgentMessage)>,
+        tokio::sync::mpsc::UnboundedReceiver<(String, blazer_core::protocol::AgentMessage)>,
 
     /// Receives SuperShell lifecycle events for auto-wakeup (blocking detector, exit)
-    supershell_event_rx: tokio::sync::broadcast::Receiver<codex_core::tools::SuperShellEvent>,
+    supershell_event_rx: tokio::sync::broadcast::Receiver<blazer_core::tools::SuperShellEvent>,
 
     // --- Swarm mode ---
     /// true when the active session's coordinator is in swarm mode.
@@ -365,14 +365,14 @@ impl Default for App {
             mouse_dragged: false,
             input_selection_anchor: None,
             last_input_available_width: 0,
-            tool_executor: Arc::new(codex_core::ToolExecutor::new(30)),
+            tool_executor: Arc::new(blazer_core::ToolExecutor::new(30)),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             sessions,
             active_session_id: Some(initial_id),
             session_events_tx,
             session_events_rx,
-            supershell_event_rx: codex_core::tools::global_shell_registry().subscribe(),
+            supershell_event_rx: blazer_core::tools::global_shell_registry().subscribe(),
             swarm_mode: false,
             swarm_coordinator_id: None,
             sub_agent_view: SubAgentView::Coordinator,
@@ -628,7 +628,7 @@ impl App {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| img.path.clone());
                 let size = std::fs::metadata(&img.path).map(|m| m.len()).ok();
-                msg.attachments.push(codex_common::ChatAttachment {
+                msg.attachments.push(blazer_common::ChatAttachment {
                     id: uuid::Uuid::new_v4().to_string(),
                     name,
                     mime_type: Some(img.mime_type.clone()),
@@ -706,7 +706,7 @@ impl App {
         let workspace_dir = cwd
             .as_deref()
             .and_then(|path| {
-                codex_core::find_project_root(Some(path)).or_else(|| Some(path.to_path_buf()))
+                blazer_core::find_project_root(Some(path)).or_else(|| Some(path.to_path_buf()))
             })
             .unwrap_or_else(|| std::path::PathBuf::from("."));
 
@@ -715,8 +715,8 @@ impl App {
             .map(|h| h.join(".blazer").join("memory"))
             .unwrap_or_else(|| std::path::PathBuf::from(".blazer/memory"));
         let _ = std::fs::create_dir_all(&global_memory_dir);
-        let workspace_memory_dir = codex_core::blazer_workspaces_dir()
-            .join(codex_core::workspace_id_from_path(&workspace_dir))
+        let workspace_memory_dir = blazer_core::blazer_workspaces_dir()
+            .join(blazer_core::workspace_id_from_path(&workspace_dir))
             .join("memory");
         let _ = std::fs::create_dir_all(&workspace_memory_dir);
 
@@ -748,7 +748,7 @@ impl App {
             .then(|| Self::resolved_server_url())
             .filter(|url| !url.trim().is_empty());
 
-        let session_store_dir = codex_core::blazer_sessions_dir_for_project(&workspace_dir);
+        let session_store_dir = blazer_core::blazer_sessions_dir_for_project(&workspace_dir);
         let workspace_root = session_store_dir
             .parent()
             .map(|p| p.to_path_buf())
@@ -757,7 +757,7 @@ impl App {
         // Initialize MCP (non-blocking failures are ignored)
         let mcp_init = init_mcp().await;
         let user_hooks =
-            codex_core::UserConfigurableHook::new(session_id.clone(), Some(workspace_dir.clone()));
+            blazer_core::UserConfigurableHook::new(session_id.clone(), Some(workspace_dir.clone()));
         let lsp_hook_dir = workspace_dir.clone();
         let mut builder = AgentBuilder::new()
             .main_provider(provider)
@@ -2122,7 +2122,7 @@ impl App {
                     Ok(path) => {
                         if let Some(s) = self.active_session_mut() {
                             s.pending_images
-                                .push(codex_common::llm::ImageAttachment::from_path(path));
+                                .push(blazer_common::llm::ImageAttachment::from_path(path));
                         }
                     }
                     Err(e) => self.push_system_message(e),
@@ -2190,13 +2190,13 @@ impl App {
                 }
             }
             "/computer-use" | "/cu" => {
-                if codex_core::tools::computer_use::is_computer_use_enabled() {
-                    codex_core::tools::computer_use::disable_computer_use();
+                if blazer_core::tools::computer_use::is_computer_use_enabled() {
+                    blazer_core::tools::computer_use::disable_computer_use();
                     self.push_system_message(
                         "Computer-use tools DISABLED (screenshot, mouse, keyboard).".to_string(),
                     );
                 } else {
-                    codex_core::tools::computer_use::enable_computer_use();
+                    blazer_core::tools::computer_use::enable_computer_use();
                     self.push_system_message(
                         "Computer-use tools ENABLED (screenshot, mouse, keyboard).".to_string(),
                     );
@@ -2293,8 +2293,8 @@ fn build_local_memory_manifest(
     workspace_dir: &std::path::Path,
     global_memory_dir: &std::path::Path,
 ) -> String {
-    let workspace_memory = codex_core::blazer_workspaces_dir()
-        .join(codex_core::workspace_id_from_path(workspace_dir))
+    let workspace_memory = blazer_core::blazer_workspaces_dir()
+        .join(blazer_core::workspace_id_from_path(workspace_dir))
         .join("memory");
     let platform_memory = global_memory_dir.join("platform").join("tui");
     serde_json::json!({
@@ -2408,7 +2408,7 @@ pub async fn run_app<B: Backend>(
     // Resume a previous session if requested via --resume <id>
     if let Some(ref id) = resume_session_id {
         let sessions_dir = App::local_sessions_dir();
-        if let Ok(entries) = codex_core::load_session_index_in_dir(&sessions_dir) {
+        if let Ok(entries) = blazer_core::load_session_index_in_dir(&sessions_dir) {
             if let Some(entry) = entries.into_iter().find(|e| &e.id == id) {
                 let _ = app.load_session_from_picker_entry(&entry);
             }
@@ -2552,7 +2552,7 @@ pub async fn run_app<B: Backend>(
         // Poll SuperShell events — auto-wake agent when a shell is blocking and we're idle
         loop {
             match app.supershell_event_rx.try_recv() {
-                Ok(codex_core::tools::SuperShellEvent::StdinBlocking { shell_id, prompt_hint }) => {
+                Ok(blazer_core::tools::SuperShellEvent::StdinBlocking { shell_id, prompt_hint }) => {
                     app.push_system_message(format!(
                         "⚡ Shell '{}' waiting for input: {}",
                         shell_id, prompt_hint
@@ -2572,7 +2572,7 @@ pub async fn run_app<B: Backend>(
                         app.handle_submit().await;
                     }
                 }
-                Ok(codex_core::tools::SuperShellEvent::Exited { shell_id, exit_code }) => {
+                Ok(blazer_core::tools::SuperShellEvent::Exited { shell_id, exit_code }) => {
                     app.push_system_message(format!(
                         "Shell '{}' exited (code {}).", shell_id, exit_code
                     ));
@@ -2655,7 +2655,7 @@ pub async fn run_app<B: Backend>(
                                     if let Ok(path) = attach_image(None) {
                                         if let Some(s) = app.active_session_mut() {
                                             s.pending_images.push(
-                                                codex_common::llm::ImageAttachment::from_path(path),
+                                                blazer_common::llm::ImageAttachment::from_path(path),
                                             );
                                         }
                                     }
@@ -3764,7 +3764,7 @@ pub async fn run_app<B: Backend>(
                             if let Ok(path) = attach_image(None) {
                                 if let Some(s) = app.active_session_mut() {
                                     s.pending_images
-                                        .push(codex_common::llm::ImageAttachment::from_path(path));
+                                        .push(blazer_common::llm::ImageAttachment::from_path(path));
                                 }
                             } else {
                                 app.push_undo();

@@ -85,9 +85,9 @@ pub fn config_path() -> PathBuf {
 
 /// Names that may not be used for new profiles because they would collide
 /// with builtin agent types. Kept as a free-function so tests can call it
-/// without needing access to `codex_core`.
+/// without needing access to `blazer_core`.
 pub fn builtin_agent_names() -> Vec<String> {
-    codex_core::builtin_agent_definitions()
+    blazer_core::builtin_agent_definitions()
         .keys()
         .cloned()
         .collect()

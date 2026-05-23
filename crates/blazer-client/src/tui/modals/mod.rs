@@ -4,8 +4,8 @@ use crate::tui::theme::Theme;
 use crate::tui::tools_ui::ToolModal;
 use crate::tui::utils::*;
 use crate::tui::App;
-use codex_common::ToolExecution;
-use codex_core::SessionIndexEntry;
+use blazer_common::ToolExecution;
+use blazer_core::SessionIndexEntry;
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -253,12 +253,12 @@ impl RevertPickerModal {
     /// the given session and returned newest-first.
     pub fn new(
         session_id: &str,
-        manager: &codex_core::SnapshotManager,
+        manager: &blazer_core::SnapshotManager,
         message_count: usize,
-    ) -> Result<Self, codex_core::SnapshotError> {
+    ) -> Result<Self, blazer_core::SnapshotError> {
         // Pull a generous window of snapshots, then filter to this session.
         let raw = manager.list(500)?;
-        let mut filtered: Vec<codex_core::Snapshot> = raw
+        let mut filtered: Vec<blazer_core::Snapshot> = raw
             .into_iter()
             .filter(|s| s.session_id == session_id || session_id.is_empty())
             .collect();
@@ -332,7 +332,7 @@ impl RevertPickerModal {
     }
 }
 
-fn format_snapshot_summary(s: &codex_core::Snapshot, mi: usize) -> String {
+fn format_snapshot_summary(s: &blazer_core::Snapshot, mi: usize) -> String {
     // The description from the commit subject is normally:
     //   "snapshot: <tool> <description>"
     // We strip the leading "snapshot: " for display.
@@ -1414,8 +1414,8 @@ pub fn render_image_preview_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 mod revert_modal_tests {
     use super::*;
 
-    fn snap(id: &str, ts: u64, tool: &str, file: &str) -> codex_core::Snapshot {
-        codex_core::Snapshot {
+    fn snap(id: &str, ts: u64, tool: &str, file: &str) -> blazer_core::Snapshot {
+        blazer_core::Snapshot {
             id: id.into(),
             session_id: "sess-1".into(),
             tool: tool.into(),
@@ -1427,7 +1427,7 @@ mod revert_modal_tests {
 
     /// Build a modal from in-memory snapshot data — bypasses the
     /// `SnapshotManager` so we can exercise the modal logic without git.
-    fn modal_from(raw: Vec<codex_core::Snapshot>, message_count: usize) -> RevertPickerModal {
+    fn modal_from(raw: Vec<blazer_core::Snapshot>, message_count: usize) -> RevertPickerModal {
         let mut filtered = raw;
         filtered.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
         let snapshots: Vec<SnapshotEntry> = filtered
