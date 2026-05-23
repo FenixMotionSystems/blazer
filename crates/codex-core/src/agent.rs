@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use codex_common::llm::{ChatInput, ChatMessage, LlmProvider, StreamEvent};
+use codex_common::llm::{ChatInput, ChatMessage, ImageAttachment, LlmProvider, StreamEvent};
 
 use crate::compaction::{
     check_compaction, estimate_conversation_tokens, estimate_tokens, parse_compaction_output,
@@ -369,7 +369,19 @@ impl Agent {
                     | ToolType::PlanWrite
             ),
             PermissionMode::Default => {
-                self.config.auto_approve_read_only && is_read_only(tool_type)
+                if self.tool_executor.is_web_surface() {
+                    matches!(
+                        tool_type,
+                        ToolType::WriteFile
+                            | ToolType::EditFile
+                            | ToolType::MoveFile
+                            | ToolType::CopyFile
+                            | ToolType::WorkspaceExec
+                            | ToolType::ArtifactPublish
+                    ) || (self.config.auto_approve_read_only && is_read_only(tool_type))
+                } else {
+                    self.config.auto_approve_read_only && is_read_only(tool_type)
+                }
             }
             PermissionMode::Swarm => true,
         }
@@ -1692,9 +1704,16 @@ impl Agent {
                 ));
             }
 
-            // 7. Feed tool results back to model
-            self.history
-                .push(ChatMessage::text("user", tool_results_block));
+            // 7. Feed tool results back to model.
+            // Extract image paths from tool results (e.g. screenshot) so they
+            // reach vision models as proper image content blocks, not raw base64 text.
+            let (clean_block, tool_images) = extract_tool_result_images(&tool_results_block);
+            if tool_images.is_empty() {
+                self.history.push(ChatMessage::text("user", clean_block));
+            } else {
+                self.history
+                    .push(ChatMessage::with_images("user", clean_block, tool_images));
+            }
 
             // 8. Check compaction
             self.check_and_trigger_compaction().await?;
@@ -3342,6 +3361,47 @@ impl Agent {
 
         windowed
     }
+}
+
+/// Scan a tool-results block for screenshot output lines of the form:
+///   path: /some/file.png
+///   data:image/...;base64,...
+///
+/// Each such pair is turned into an `ImageAttachment`; the `data:image/` line is
+/// stripped from the returned text so the model doesn't receive redundant raw
+/// base64 as text (saves tokens and avoids confusing non-vision models).
+fn extract_tool_result_images(block: &str) -> (String, Vec<ImageAttachment>) {
+    let mut images: Vec<ImageAttachment> = Vec::new();
+    let mut cleaned_lines: Vec<&str> = Vec::new();
+    let mut skip_next = false;
+
+    let lines: Vec<&str> = block.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        if skip_next {
+            skip_next = false;
+            i += 1;
+            continue;
+        }
+        let line = lines[i];
+        if let Some(path) = line.strip_prefix("path: ") {
+            let path = path.trim();
+            // Peek ahead: if the next line is a data URL, consume it as an image
+            if let Some(next) = lines.get(i + 1) {
+                if next.starts_with("data:image/") {
+                    images.push(ImageAttachment::from_path(path));
+                    cleaned_lines.push(line); // keep the "path: ..." hint for context
+                    skip_next = true;
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        cleaned_lines.push(line);
+        i += 1;
+    }
+
+    (cleaned_lines.join("\n"), images)
 }
 
 #[cfg(test)]
