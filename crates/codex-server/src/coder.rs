@@ -6,9 +6,10 @@ use std::process::Command;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::sync::RwLock;
+use tokio::sync::broadcast;
 use tracing::{info, warn};
 
-use codex_common::{build_system_prompt_with_workspace, PromptExecutionMode, PromptWorkload};
+use codex_common::{build_system_prompt_with_workspace, llm::create_provider, llm::ProviderConfig, PromptExecutionMode, PromptWorkload};
 use codex_core::{AgentBuilder, WorkspaceChangeHook};
 
 use crate::host_capabilities::{
@@ -26,6 +27,8 @@ pub struct CoderJob {
     pub agent_branch: String,
     pub status: CoderJobStatus,
     pub created_at: DateTime<Utc>,
+    #[serde(skip)]
+    pub progress_tx: Option<broadcast::Sender<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -57,9 +60,11 @@ pub async fn launch_coder_job(
     base_branch: String,
     prompt: String,
     token: String,
-) -> Result<String> {
+    provider_override: Option<ProviderConfig>,
+) -> Result<(String, broadcast::Receiver<String>)> {
     let job_id = uuid::Uuid::new_v4().to_string();
     let agent_branch = format!("blazer-auto-{}", job_id.chars().take(8).collect::<String>());
+    let (progress_tx, progress_rx) = broadcast::channel::<String>(512);
 
     let job = CoderJob {
         id: job_id.clone(),
@@ -69,6 +74,7 @@ pub async fn launch_coder_job(
         agent_branch: agent_branch.clone(),
         status: CoderJobStatus::Cloning,
         created_at: Utc::now(),
+        progress_tx: Some(progress_tx.clone()),
     };
 
     state
@@ -86,6 +92,7 @@ pub async fn launch_coder_job(
     let agent_branch_c = agent_branch;
     let prompt_c = prompt;
     let token_c = token;
+    let tx_c = progress_tx.clone();
 
     tokio::spawn(async move {
         if let Err(e) = run_coder_job_pipeline(
@@ -97,6 +104,8 @@ pub async fn launch_coder_job(
             agent_branch_c,
             prompt_c,
             token_c,
+            provider_override,
+            tx_c.clone(),
         )
         .await
         {
@@ -107,10 +116,12 @@ pub async fn launch_coder_job(
                     message: e.to_string(),
                 };
             }
+            // Signal completion to any subscriber
+            let _ = tx_c.send(format!("[ERROR] {}", e));
         }
     });
 
-    Ok(job_id)
+    Ok((job_id, progress_rx))
 }
 
 async fn run_coder_job_pipeline(
@@ -122,6 +133,8 @@ async fn run_coder_job_pipeline(
     agent_branch: String,
     prompt: String,
     token: String,
+    provider_override: Option<ProviderConfig>,
+    progress_tx: broadcast::Sender<String>,
 ) -> Result<()> {
     info!("Starting Coder Job: {} -> {}", repo, agent_branch);
 
@@ -164,9 +177,14 @@ async fn run_coder_job_pipeline(
         }
     }
 
+    let provider = if let Some(cfg) = provider_override {
+        create_provider(cfg)
+    } else {
+        let backend_routes = state.backend.route_handles().await?;
+        Arc::clone(&backend_routes.agent.client)
+    };
+    // Still need backend_routes for vision — fetch separately if override was used
     let backend_routes = state.backend.route_handles().await?;
-    let active_backend = backend_routes.agent.clone();
-    let provider = Arc::clone(&active_backend.client);
 
     let surface = codex_common::ClientSurface::Web;
     let workload = PromptWorkload::Autonomous;
@@ -198,7 +216,7 @@ async fn run_coder_job_pipeline(
 
     let mut builder = AgentBuilder::new()
         .main_provider(provider)
-        .context_window_tokens(active_backend.config.context_size_for_active_model() as usize)
+        .context_window_tokens(backend_routes.agent.config.context_size_for_active_model() as usize)
         .session_store_dir(session_store_dir.clone())
         .workspace_dir(repo_dir.clone())
         .tool_runtime_hint(host_capabilities_prompt_hint)
@@ -249,13 +267,23 @@ async fn run_coder_job_pipeline(
         }
     });
 
-    // Wait for done
+    // Drain agent events: emit text chunks to the broadcast, wait for completion
     while let Some(msg) = agent_rx.recv().await {
-        if matches!(msg, codex_core::AgentMessage::ResponseComplete { .. }) {
-            break;
-        }
-        if matches!(msg, codex_core::AgentMessage::Error { .. }) {
-            anyhow::bail!("Agent encountered an error.");
+        match &msg {
+            codex_core::AgentMessage::ResponseChunk(text) => {
+                let _ = progress_tx.send(text.clone());
+            }
+            codex_core::AgentMessage::ThinkingChunk(text) if !text.trim().is_empty() => {
+                let _ = progress_tx.send(format!("<think>{}</think>", text.trim()));
+            }
+            codex_core::AgentMessage::ToolRequest { tool_name, .. } => {
+                let _ = progress_tx.send(format!("[tool:{}]", tool_name));
+            }
+            codex_core::AgentMessage::ResponseComplete { .. } => break,
+            codex_core::AgentMessage::Error { message } => {
+                anyhow::bail!("Agent error: {}", message);
+            }
+            _ => {}
         }
     }
 
