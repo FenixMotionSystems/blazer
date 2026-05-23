@@ -103,10 +103,8 @@ impl App {
     }
 
     pub(super) fn maybe_generate_local_session_metadata(&mut self) {
-        if Self::resolved_connection_mode() == "server" {
-            return;
-        }
-
+        // The TUI always manages sessions locally regardless of connection mode —
+        // "server" mode only changes the LLM endpoint, not session ownership.
         let s = match self.active_session() {
             Some(s) => s,
             None => return,
