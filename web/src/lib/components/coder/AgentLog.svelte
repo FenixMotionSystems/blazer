@@ -129,10 +129,6 @@
   border-radius: 10px; padding: 9px 13px;
   font-size: 13px; line-height: 1.62; max-width: 580px;
 }
-.amsg-bub.warn {
-  border-color: rgba(251,191,36,0.28);
-  background: rgba(251,191,36,0.04);
-}
 /* Inline code in agent messages */
 :global(.amsg-bub code) {
   font-family: var(--font-mono); font-size: 12px;
