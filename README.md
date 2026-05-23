@@ -278,7 +278,7 @@ Server-managed memory is now layered too:
 
 - `workspaces/<workspace_id>/memory` = workspace/project memory shared across sessions for that workspace
 - `memory/platforms/<surface>` = platform memory, for example the default memory layer for the web UI
-- `memory/global` = cross-surface memory shared by web, TUI, ScalePad, and other server-backed apps
+- `memory/global` = cross-surface memory shared by web, TUI, FenixPad, and other server-backed apps
 
 Today, the server exposes these layers as indexed/readable memory through the prompt and `host_capabilities("memory")`. Explicit write/save tools are still the next step.
 
@@ -314,7 +314,7 @@ For `codex-server`, the default namespace is `server`.
 The product split is now:
 
 - browser web UI: app -> codex-server -> provider
-- embedded/native apps (`codex-client`, future Tauri, Hypr-Link): either `direct` or `server`
+- embedded/native apps (`codex-client`, future Tauri, FenixPad): either `direct` or `server`
 
 In `server` mode, the settings screen can now update the active backend at runtime:
 
@@ -351,7 +351,7 @@ The server runtime also exposes a workspace-oriented execution path for autonomo
 - this is still not a microVM or full container runtime yet, but it is a much tighter server-side artifact sandbox than the old unrestricted process model
 - the intended production server target is Linux, ideally Ubuntu Server or Linux under WSL; Windows clients only need to talk to the server, not host the sandbox themselves
 
-Prompting now follows the same split. The active system prompt is composed from `assistant_name + surface + workload + execution_mode`, so `web`, `tui`, `tauri`, `hypr-link`, `blazer-remote`, and `fim` can diverge cleanly without hand-maintaining one giant prompt. The contract and future direction live in [PROMPTING.md](/home/user/proyectos/codex/PROMPTING.md).
+Prompting now follows the same split. The active system prompt is composed from `assistant_name + surface + workload + execution_mode`, so `web`, `tui`, `tauri`, `fenixpad`, `blazer-remote`, and `fim` can diverge cleanly without hand-maintaining one giant prompt. The contract and future direction live in [PROMPTING.md](/home/user/proyectos/codex/PROMPTING.md).
 
 One practical note about context windows: Blazer does not reliably learn token limits from `/v1/models`, because most OpenAI-compatible backends do not expose a trustworthy `context window` field there. In practice the active `context_size` comes from your provider catalog or TOML. For MiniMax, the examples and seeded catalog now default to `200000` so the server/TUI do not artificially clamp it to `32768`.
 

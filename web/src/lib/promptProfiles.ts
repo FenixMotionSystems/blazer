@@ -1,4 +1,4 @@
-export type PromptSurface = 'web' | 'tauri' | 'tui' | 'hypr_link' | 'blazer_remote' | 'unknown';
+export type PromptSurface = 'web' | 'tauri' | 'tui' | 'fenixpad' | 'blazer_remote' | 'unknown';
 export type PromptWorkload = 'chat' | 'coding' | 'autonomous' | 'fim';
 export type PromptExecutionMode = 'server' | 'direct';
 
@@ -41,7 +41,7 @@ This surface may expose local operating-system integrations and local folders, b
   tui: `Surface: terminal UI.
 
 This surface is coding-first and terminal-first. Optimize for repository work, concise status updates, correct shell commands, and fast verification.`,
-  hypr_link: `Surface: Hypr-Link.
+  fenixpad: `Surface: FenixPad.
 
 This surface is editor-oriented and deeply tied to coding workflows. Optimize for surgical code changes and concise developer help.`,
   blazer_remote: `Surface: blazer-remote autonomous worker.

@@ -16,7 +16,7 @@ In code, the effective order is:
 
 1. base identity
 2. execution mode (`server` vs `direct`)
-3. surface (`web`, `tauri`, `tui`, `hypr_link`, `blazer_remote`)
+3. surface (`web`, `tauri`, `tui`, `fenixpad`, `blazer_remote`)
 4. workload (`chat`, `coding`, `autonomous`, `fim`)
 5. execution-environment summary
 6. project/workspace memory index
@@ -36,7 +36,7 @@ That prompt stack is consumed today by:
 - `web`: browser UX, server-owned tools/workspaces, no implicit local-machine control
 - `tauri`: desktop UX, may expose local OS integrations if the host provides them
 - `tui`: terminal-first coding assistant
-- `hypr_link`: editor-oriented coding assistant
+- `fenixpad`: editor-oriented coding assistant
 - `blazer_remote`: strict autonomous coding worker
 
 ## Workloads
@@ -70,7 +70,7 @@ For server-managed runs, `codex-server.toml` contributes the host-level append-o
 - workspace/artifact conventions
 - product-level identity tweaks
 
-Surface-specific prompts stay in the shared prompt profiles, so `web`, `tauri`, `tui`, and `hypr_link` can differ without duplicating the whole host prompt.
+Surface-specific prompts stay in the shared prompt profiles, so `web`, `tauri`, `tui`, and `fenixpad` can differ without duplicating the whole host prompt.
 
 `POST /api/fim` may include:
 
@@ -78,7 +78,7 @@ Surface-specific prompts stay in the shared prompt profiles, so `web`, `tauri`, 
 {
   "prefix": "fn add(a: i32, b: i32) -> i32 {\\n    ",
   "suffix": "\\n}\\n",
-  "surface": "hypr_link"
+  "surface": "fenixpad"
 }
 ```
 
@@ -89,7 +89,7 @@ This is the foundation for the product split you described:
 - `web`: general assistant plus server-side artifact generation
 - `tauri`: similar to web, but with optional local-machine integrations
 - `tui`: coding-first local UX
-- `hypr_link`: embedded coding help plus a separate FIM lane
+- `fenixpad`: embedded coding help plus a separate FIM lane
 - `blazer_remote`: strict autonomous coding worker
 
 ## Tools And Prompting

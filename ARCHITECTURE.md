@@ -116,7 +116,7 @@ Small local model curates context → asks large cloud model for help.
 FIM is a **separate path from the agent loop** — direct call, not a tool call:
 
 ```
-User types code → TUI/ScalePad detects idle → FimProvider::complete() → insert
+User types code → TUI/FenixPad detects idle → FimProvider::complete() → insert
 ```
 
 FIM requires a local model running. Each FIM format needs its own token layout:
@@ -124,27 +124,27 @@ FIM requires a local model running. Each FIM format needs its own token layout:
 - StarCoder2:      `<fim_prefix>{prefix}<fim_suffix>{suffix}<fim_middle>`
 - CodeLlama:       `<PRE> {prefix} <SUF>{suffix} <MID>`
 
-FIM is NOT available in the web UI (requires local model). TUI + ScalePad only.
+FIM is NOT available in the web UI (requires local model). TUI + FenixPad only.
 
-### ScalePad / Tauri clients (TODO — Phase 3)
+### FenixPad / Tauri clients (TODO — Phase 3)
 
 Tauri apps embed `blazer-core` directly via `invoke()` — no HTTP between UI and core:
 
 ```
-ScalePad UI (SvelteKit in webview)
+FenixPad UI (SvelteKit in webview)
   ├── invoke("agent_send")    → blazer-core::Agent → OpenAiCompatClient → llama.cpp :8081
   ├── invoke("fim_complete")  → blazer-core::FimProvider → OpenAiCompatClient → :8082
   └── (vision via tool)       → blazer-core::ImageAnalysisTool → OpenAiCompatClient → :8082
 ```
 
-Config is shared: TUI and ScalePad both read `~/.blazer/config.toml`.
+Config is shared: TUI and FenixPad both read `~/.blazer/config.toml`.
 When a local surface wants to use a remote Blazer server only as the model
 runtime, it still embeds `codex-core` locally and builds the LLM provider with
 `codex_core::llm::server_relay_provider_config(server_url, model)`. That
 points to the server's OpenAI-compatible `/v1/chat/completions` relay while
 tools, sessions, memory, and approvals remain local.
 `codex-server` and `codex-client` now also auto-load `.env.local`, `.env`, and `~/.blazer/codex.env`, plus `${VAR}` / `${VAR:-fallback}` placeholders inside TOML strings.
-Tools always execute on the machine where the core runs (dev PC for TUI/ScalePad).
+Tools always execute on the machine where the core runs (dev PC for TUI/FenixPad).
 
 ---
 
@@ -187,7 +187,7 @@ run_autonomous_loop(user_input)
 File: `crates/codex-core/src/session.rs`
 
 - Session transcript format: append-only JSONL
-- **Local Storage (TUI & ScalePad)**: `~/.blazer/workspaces/<workspace_id>/<session_id>/conversation.jsonl` (with an `assets/` subfolder for raw images/files, avoiding base64).
+- **Local Storage (TUI & FenixPad)**: `~/.blazer/workspaces/<workspace_id>/<session_id>/conversation.jsonl` (with an `assets/` subfolder for raw images/files, avoiding base64).
 - **Server Storage (Web & blazer-remote)**: Managed on the server. Web uses a scratching system with temp directories per session to deliver artifacts. blazer-remote clones repos into a workspace and works autonomously.
 - **Global Memory**: A shared memory store exists (e.g., `~/.blazer/` for local surfaces, or server-side memory) allowing sessions to be passed from local to server or shared across devices by linking project names.
 - Entry types include `user`, `assistant`, `tool_call`, `compaction`, `attachment`
@@ -201,7 +201,7 @@ File: `crates/codex-core/src/session.rs`
 - Memory is layered separately from the session transcript:
   - `workspaces/<workspace_id>/memory` = workspace/project memory shared across sibling sessions
   - `memory/platforms/<surface>` = surface-level memory such as all web chats on the same server
-  - `memory/global` = cross-surface memory shared by web, TUI, ScalePad, and other server-backed clients
+  - `memory/global` = cross-surface memory shared by web, TUI, FenixPad, and other server-backed clients
 - Current status:
   - the server already indexes these layers and exposes them through `host_capabilities("memory")`
   - prompt construction already sees them as distinct scopes
@@ -232,7 +232,7 @@ Recommended mental model:
 - `direct`: the app embeds the core and talks to the provider itself
 - `server`: the app talks to `codex-server`, and the server owns provider routing
 
-Shared rule for future embedders like Hypr-Link:
+Shared rule for future embedders like FenixPad:
 
 - model/provider selection should exist at the app level for `direct`
 - direct provider catalogs should be app-local and data-driven (`.blazer/providers.json`, `codex-providers.json`, or app-native settings storage)
@@ -242,7 +242,7 @@ Shared rule for future embedders like Hypr-Link:
 - credentials should be resolved from a separate auth store (`~/.blazer/auth.json`) with per-app namespaces like `server`, `tui`, and `shared`
 - workloads such as `agent`, `fim`, and `vision` now share the same route shape in server mode, with fallbacks `vision -> fim -> agent`
 
-This is the same split we want for future Hypr-Link integration, where `agent`, `fim`, and `vision` may point at different workloads/providers.
+This is the same split we want for future FenixPad integration, where `agent`, `fim`, and `vision` may point at different workloads/providers.
 
 ### codex-server.toml structure
 ```toml
@@ -374,7 +374,7 @@ The server no longer needs to rely on a single flat `system_prompt`. The prompt 
 
 1. base identity
 2. execution mode (`server` vs `direct`)
-3. client surface (`web`, `tui`, `tauri`, `hypr_link`, `blazer_remote`)
+3. client surface (`web`, `tui`, `tauri`, `fenixpad`, `blazer_remote`)
 4. workload (`chat`, `coding`, `autonomous`, `fim`)
 5. optional host-specific append-only instructions from config
 
@@ -653,10 +653,10 @@ In production, server binary serves everything at port 8080 directly (no proxy n
 - [ ] Clipboard copy (arboard)
 - [ ] FIM ghost text inline
 
-### ScalePad / Tauri (Phase 3)
+### FenixPad / Tauri (Phase 3)
 - [ ] Tauri plugin / sidecar wrapping blazer-core
 - [ ] `invoke("agent_send")` + `invoke("fim_complete")` Tauri commands
-- [ ] Shared `~/.blazer/config.toml` between TUI and ScalePad
+- [ ] Shared `~/.blazer/config.toml` between TUI and FenixPad
 
 ### Housekeeping
 - [ ] Rename codebase `codex-*` → `blazer-*` (not urgent)

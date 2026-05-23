@@ -2420,7 +2420,7 @@ impl AppToolConfig {
         }
     }
 
-    /// Default config for the code editor (FenixPad / Hyper-Link)
+    /// Default config for the code editor (FenixPad)
     pub fn editor() -> Self {
         Self {
             app_id: "editor".into(),
