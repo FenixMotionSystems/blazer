@@ -1,11 +1,9 @@
 <script lang="ts">
-  import { sendChatMessage } from '$lib/stores/ws.svelte';
   import type { CoderJob } from '$lib/types';
 
   interface Props { job: CoderJob }
   let { job }: Props = $props();
 
-  // Render inline markdown (backtick code only)
   function render(text: string): string {
     return text
       .replace(/`([^`]+)`/g, '<code>$1</code>')
@@ -13,21 +11,22 @@
       .replace(/\n/g, '<br>');
   }
 
-  let interventionText = $state('');
-  
-  function handleIntervene(e: KeyboardEvent) {
-    if (e.key === 'Enter' && interventionText.trim()) {
-      sendChatMessage(interventionText);
-      interventionText = '';
-    }
-  }
+  const statusChip = $derived.by(() => {
+    if (typeof job.status !== 'string') return null;
+    if (job.status !== 'running') return null;
+    const last = job.agentMessages[job.agentMessages.length - 1] ?? '';
+    if (last.includes('git')) return 'Committing changes';
+    if (last.includes('pull_request') || last.includes('PR')) return 'Creating PR';
+    if (last.includes('write_file') || last.includes('edit_file')) return 'Editing files';
+    if (last.includes('bash') || last.includes('shell')) return 'Running commands';
+    return 'Agent working';
+  });
 
-  function submitIntervention() {
-    if (interventionText.trim()) {
-      sendChatMessage(interventionText);
-      interventionText = '';
-    }
-  }
+  let logEl: HTMLElement | undefined = $state();
+  $effect(() => {
+    job.agentMessages;
+    if (logEl) logEl.scrollTop = logEl.scrollHeight;
+  });
 </script>
 
 <div class="agent-log">
@@ -38,23 +37,20 @@
       <div class="done-dot"></div>
     {/if}
     <h3>Agent log</h3>
-    <span class="log-meta">{job.coderBranch} · {job.createdAt}</span>
+    <span class="log-meta">{job.agent_branch} · {new Date(job.created_at).toLocaleTimeString()}</span>
   </div>
 
-  <div class="log-msgs">
-    {#each job.agentMessages as msg (msg.id)}
+  <div class="log-msgs" bind:this={logEl}>
+    {#if statusChip}
+      <div class="status-chip">{statusChip}</div>
+    {/if}
+    {#each job.agentMessages as text, i (i)}
       <div class="amsg">
         <div class="amsg-ava">⚡</div>
         <div class="amsg-body">
-          <div class="amsg-meta">
-            {#if msg.stepId != null}
-              <span class="step-tag">Step {msg.stepId}</span>
-            {/if}
-            {msg.timestamp}
-          </div>
-          <div class="amsg-bub" class:warn={msg.isWarning}>
+          <div class="amsg-bub">
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-            <p>{@html render(msg.content)}</p>
+            <p>{@html render(text)}</p>
           </div>
         </div>
       </div>
@@ -68,23 +64,18 @@
         </div>
       </div>
     {/if}
-  </div>
 
-  {#if job.status === 'running'}
-    <div class="intervention-box">
-      <input 
-        type="text" 
-        placeholder="Guide the agent or ask for details..."
-        bind:value={interventionText}
-        onkeydown={handleIntervene}
-      />
-      <button onclick={submitIntervention} disabled={!interventionText.trim()}>
-        <svg viewBox="0 0 16 16" fill="currentColor">
-          <path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11ZM6.636 10.07l2.761 4.338L14.13 2.576 6.636 10.07Zm6.787-8.201L1.591 6.602l4.339 2.76 7.493-7.493Z"/>
-        </svg>
-      </button>
-    </div>
-  {/if}
+    {#if typeof job.status === 'object' && job.status.type === 'done' && job.pr_url}
+      <div class="pr-card">
+        <span class="pr-label">Pull Request ready</span>
+        <a href={job.pr_url} target="_blank" rel="noopener" class="pr-link">{job.pr_url}</a>
+      </div>
+    {/if}
+
+  {#if typeof job.status === 'object' && job.status.type === 'error'}
+      <div class="error-card">{job.status.message}</div>
+    {/if}
+  </div>
 </div>
 
 <style>
@@ -132,14 +123,6 @@
 }
 .amsg-ava.dim { opacity: .4; }
 .amsg-body { flex: 1; min-width: 0; }
-.amsg-meta {
-  font-size: 11px; color: var(--text-3);
-  margin-bottom: 4px; display: flex; align-items: center; gap: 6px;
-}
-.step-tag {
-  background: var(--surface-3); border: 1px solid var(--border);
-  color: var(--text-3); font-size: 10px; padding: 1px 6px; border-radius: 4px;
-}
 
 .amsg-bub {
   background: var(--surface-2); border: 1px solid var(--border);
@@ -181,26 +164,27 @@
 }
 @keyframes bounce { 0%,80%,100%{transform:translateY(0)} 40%{transform:translateY(-4px)} }
 
-.intervention-box {
-  padding: 12px 18px;
-  background: color-mix(in srgb, var(--surface) 60%, transparent);
-  backdrop-filter: blur(10px);
-  border-top: 1px solid var(--border);
-  display: flex; gap: 8px;
+.status-chip {
+  display: inline-flex; align-items: center;
+  padding: 3px 10px; border-radius: 20px;
+  background: var(--accent-soft); border: 1px solid rgba(124,106,247,0.25);
+  color: var(--accent); font-size: 11.5px; font-weight: 500;
+  align-self: flex-start;
 }
-.intervention-box input {
-  flex: 1; background: var(--bg); border: 1px solid var(--border);
-  border-radius: 8px; padding: 7px 12px; font-size: 13px; color: var(--text);
-  font-family: inherit; transition: border-color 0.2s;
+.pr-card {
+  padding: 12px 16px; border-radius: 10px;
+  background: rgba(74,222,128,0.06); border: 1px solid rgba(74,222,128,0.25);
+  display: flex; flex-direction: column; gap: 4px;
 }
-.intervention-box input:focus { outline: none; border-color: var(--accent); }
-.intervention-box button {
-  background: var(--accent); color: black; border: none;
-  border-radius: 8px; width: 32px; height: 32px;
-  display: flex; align-items: center; justify-content: center;
-  cursor: pointer; transition: all 0.2s; flex-shrink: 0;
+.pr-label { font-size: 11px; color: var(--green); font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; }
+.pr-link { font-size: 12.5px; color: var(--text-2); word-break: break-all; }
+.pr-link:hover { color: var(--text); }
+.error-card {
+  padding: 10px 14px; border-radius: 8px;
+  background: rgba(239,68,68,0.06); border: 1px solid rgba(239,68,68,0.2);
+  color: #f87171; font-size: 12.5px;
 }
-.intervention-box button:disabled { opacity: .4; cursor: not-allowed; filter: grayscale(1); }
-.intervention-box button:hover:not(:disabled) { transform: translateY(-1px); filter: brightness(1.1); }
-.intervention-box button svg { width: 14px; height: 14px; }
 </style>
+@keyframes bounce { 0%,80%,100%{transform:translateY(0)} 40%{transform:translateY(-4px)} }
+
+.status-chip {
