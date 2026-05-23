@@ -275,6 +275,7 @@ pub enum ServerMessage {
     /// Incremental progress event (step description).
     CoderJobProgress {
         session_id: String,
+        job_id: String,
         step: String,
         message: String,
     },

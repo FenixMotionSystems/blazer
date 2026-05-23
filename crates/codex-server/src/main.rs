@@ -2369,7 +2369,7 @@ fn prompt_for(
     let storage_root = PathBuf::from(&config.storage.worktrees_dir);
     let is_local_surface = matches!(
         surface,
-        ClientSurface::Tui | ClientSurface::ScalePad | ClientSurface::Unknown
+        ClientSurface::Tui | ClientSurface::FenixPad | ClientSurface::Unknown
     );
     // Local clients store workspace memory at ~/.blazer/workspaces/{id}/memory/
     // alongside sessions. Don't include server-storage workspace memory for them.
@@ -2751,7 +2751,15 @@ async fn handle_client_message(
                                 }
                             }
                         }
-                        Err(e) => warn!("GitHub OAuth polling failed: {}", e),
+                        Err(e) => {
+                            warn!("GitHub OAuth polling failed: {}", e);
+                            let _ = tx_c.send(WsMessage::Text(
+                                serde_json::to_string(&ServerMessage::GithubAuthFailed {
+                                    reason: e.to_string(),
+                                })
+                                .unwrap_or_default(),
+                            ));
+                        }
                     }
                 });
             }
@@ -2798,6 +2806,8 @@ async fn handle_client_message(
             repo,
             base_branch,
             prompt,
+            provider_id,
+            model,
             ..
         } => {
             let github = state.github.read().await;
@@ -2806,42 +2816,140 @@ async fn handle_client_message(
                 .values()
                 .next()
                 .map(|c| c.access_token.clone());
-            if let Some(token) = token {
-                match coder::launch_coder_job(
-                    Arc::clone(state),
-                    session_id.clone(),
-                    repo,
-                    base_branch,
-                    prompt,
-                    token,
-                )
-                .await
-                {
-                    Ok(job_id) => {
-                        let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                            &ServerMessage::CoderJobStarted {
-                                session_id,
-                                job_id,
-                                branch: "unknown".into(),
-                            },
-                        )?));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                            &ServerMessage::Error {
-                                message: e.to_string(),
-                                session_id: String::new(),
-                            },
-                        )?));
-                    }
-                }
-            } else {
+            drop(github);
+
+            let Some(token) = token else {
                 let _ = tx.send(WsMessage::Text(serde_json::to_string(
                     &ServerMessage::Error {
-                        message: "No GitHub account connected".into(),
-                        session_id: String::new(),
+                        message: "No GitHub account connected. Connect GitHub first.".into(),
+                        session_id: session_id.clone(),
                     },
                 )?));
+                return Ok(());
+            };
+
+            // Build provider config override if requested
+            let provider_override = provider_id.as_deref().map(|pid| {
+                let anchor = std::env::current_dir().ok();
+                let catalog = load_direct_provider_catalog(anchor.as_deref());
+                let mut cfg = codex_common::llm::ProviderConfig::default();
+                if let Some(entry) = catalog.iter().find(|e| e.id == pid) {
+                    cfg.base_url = entry.base_url.clone();
+                    cfg.model_name = entry.default_model.clone();
+                    cfg.api_key = entry.api_key.clone();
+                    cfg.temperature = entry.temperature.unwrap_or(0.7);
+                    cfg.max_tokens = entry.max_tokens.unwrap_or(4096);
+                    cfg.top_p = entry.top_p.unwrap_or(0.95);
+                    cfg.stop_sequences = entry.stop_sequences.clone();
+                    cfg.reasoning_effort = entry.reasoning_effort.clone();
+                    cfg.vision_supported = entry.vision_supported.unwrap_or(true);
+                }
+                if let Some(m) = model {
+                    cfg.model_name = Some(m);
+                }
+                cfg
+            });
+
+            match coder::launch_coder_job(
+                Arc::clone(state),
+                session_id.clone(),
+                repo,
+                base_branch,
+                prompt,
+                token,
+                provider_override,
+            )
+            .await
+            {
+                Ok((job_id, mut progress_rx)) => {
+                    // Get agent_branch from the freshly created job
+                    let agent_branch = state
+                        .coder_manager
+                        .jobs
+                        .read()
+                        .await
+                        .get(&job_id)
+                        .map(|j| j.agent_branch.clone())
+                        .unwrap_or_default();
+
+                    let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                        &ServerMessage::CoderJobStarted {
+                            session_id: session_id.clone(),
+                            job_id: job_id.clone(),
+                            branch: agent_branch.clone(),
+                        },
+                    )?));
+
+                    // Spawn forwarding task: relay progress messages to the WS client
+                    let tx_fwd = tx.clone();
+                    let state_fwd = Arc::clone(state);
+                    let job_id_fwd = job_id.clone();
+                    let session_id_fwd = session_id.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            match progress_rx.recv().await {
+                                Ok(message) => {
+                                    let _ = tx_fwd.send(WsMessage::Text(
+                                        serde_json::to_string(&ServerMessage::CoderJobProgress {
+                                            session_id: session_id_fwd.clone(),
+                                            job_id: job_id_fwd.clone(),
+                                            step: String::new(),
+                                            message,
+                                        })
+                                        .unwrap_or_default(),
+                                    ));
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    // Job task finished — read final status
+                                    let status = state_fwd
+                                        .coder_manager
+                                        .jobs
+                                        .read()
+                                        .await
+                                        .get(&job_id_fwd)
+                                        .map(|j| j.status.clone());
+                                    match status {
+                                        Some(coder::CoderJobStatus::Done { pr_url }) => {
+                                            let _ = tx_fwd.send(WsMessage::Text(
+                                                serde_json::to_string(&ServerMessage::CoderJobDone {
+                                                    session_id: session_id_fwd,
+                                                    job_id: job_id_fwd,
+                                                    pr_url,
+                                                    branch: agent_branch,
+                                                })
+                                                .unwrap_or_default(),
+                                            ));
+                                        }
+                                        Some(coder::CoderJobStatus::Error { message }) => {
+                                            let _ = tx_fwd.send(WsMessage::Text(
+                                                serde_json::to_string(&ServerMessage::CoderJobError {
+                                                    session_id: session_id_fwd,
+                                                    job_id: job_id_fwd,
+                                                    message,
+                                                })
+                                                .unwrap_or_default(),
+                                            ));
+                                        }
+                                        _ => {}
+                                    }
+                                    break;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    // Missed some messages — continue, don't disconnect
+                                    continue;
+                                }
+                            }
+                        }
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                        &ServerMessage::Error {
+                            message: e.to_string(),
+                            session_id: String::new(),
+                        },
+                    )?));
+                }
             }
         }
 
