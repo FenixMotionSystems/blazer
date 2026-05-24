@@ -7,6 +7,7 @@ members = [
     "crates/blazer-client",
     "crates/blazer-mcp",
     "crates/chat-server",
+    "desktop/src-tauri",
 ]
 
 [workspace.package]

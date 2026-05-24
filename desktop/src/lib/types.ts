@@ -1,0 +1,158 @@
+export type Mode = 'chat' | 'coder' | 'agent' | 'settings';
+
+export type ConnectionMode = 'server' | 'direct';
+
+export interface ServerCapabilities {
+  chat:        boolean;
+  coder:       boolean;   // blazer-remote
+  fim:         boolean;   // autocomplete
+  vision:      boolean;   // image/audio analysis
+  webSearch:   boolean;   // server-side web search
+  oracleCall:  boolean;   // cloud escalation
+  agentModel:  string;
+  providerId?: string;
+  providerLabel?: string;
+  fimModel?:   string;
+  visionModel?: string;
+  oracleModel?: string;
+}
+
+export interface ConnectionConfig {
+  mode:          ConnectionMode;
+  serverUrl:     string;
+  serverProviderId?: string;
+  serverModel?:  string;
+  providerKind?: string;
+  directBaseUrl?: string;
+  apiKey?:       string;
+  model?:        string;
+}
+
+export type ProviderSource = 'local' | 'lan' | 'cloud';
+
+export interface BackendProvider {
+  id:               string;
+  label:            string;
+  provider:         string;
+  source:           ProviderSource;
+  baseUrl:          string;
+  activeModel?:     string;
+  models:           string[];
+  visionSupported:  boolean;
+  apiKeyConfigured: boolean;
+  apiKeyEnv?:       string;
+}
+
+export interface BackendState {
+  activeProviderId:          string;
+  activeProviderLabel:       string;
+  activeProviderKind?:       string;
+  activeModel?:              string;
+  allowOutboundApi:          boolean;
+  configuredFimProviderId?:  string;
+  configuredVisionProviderId?: string;
+  configuredOracleProviderId?: string;
+  providers:                 BackendProvider[];
+}
+
+export type CoderJobStatus =
+  | 'cloning'
+  | 'running'
+  | { type: 'done'; pr_url?: string }
+  | { type: 'error'; message: string }
+  | 'cancelled';
+
+export type StepStatus = 'done' | 'running' | 'pending';
+
+export type AttachType = 'img' | 'pdf' | 'aud' | 'doc' | 'xls' | 'ppt' | 'code' | 'md';
+
+export interface Attachment {
+  id?: string;
+  type: AttachType;
+  name: string;
+  size?: string;
+  mimeType?: string;
+  kind?: string;
+  relativePath?: string;
+}
+
+export interface ToolCall {
+  id?: string; // WS correlation id
+  name: string;
+  args: string;
+  status: 'running' | 'done' | 'error';
+  output?: string;
+  requires_approval?: boolean; // if true, show approve/deny buttons
+}
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  timestamp: string;
+  attachments?: Attachment[];
+  toolCalls?: ToolCall[];
+  isThinking?: boolean;
+  isThinkingDone?: boolean; // true once first normal chunk arrives after a think block
+  thinkingContent?: string;
+  done?: boolean; // streaming complete
+}
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  lastAt: string;
+  preview?: string;
+  mode?: string;
+}
+
+export interface GitHubAccount {
+  login: string;
+  avatar_url?: string;
+}
+
+export interface PipelineStep {
+  id: number;
+  name: string;
+  status: StepStatus;
+  duration?: string;
+  detail?: string;
+  diffs?: { file: string; add: number; del: number }[];
+  log?: string[];
+}
+
+export interface CoderMessage {
+  id: string;
+  stepId?: number;
+  timestamp: string;
+  content: string;
+  isWarning?: boolean;
+}
+
+export interface CoderJob {
+  id: string;
+  session_id: string;
+  repo: string;
+  base_branch: string;
+  agent_branch: string;
+  task: string;
+  status: CoderJobStatus;
+  created_at: string;
+  provider_id?: string;
+  model?: string;
+  pr_url?: string;
+  agentMessages: string[];
+}
+
+export type AgentStatus = 'idle' | 'running' | 'paused' | 'error' | 'done';
+
+export interface AgentSession {
+  id: string;
+  workspacePath: string;
+  repoName: string;
+  activeAgentName: string;
+  currentTask: string;
+  status: AgentStatus;
+  lastActive: string;
+  logs: string[];
+}

@@ -1,0 +1,149 @@
+<script lang="ts">
+  import { app } from '$lib/stores/app.svelte';
+  import { conn, isServerMode as isServerConnectionMode } from '$lib/stores/connection.svelte';
+  import ModelSelector from '$lib/components/ModelSelector.svelte';
+  import JobForm    from './JobForm.svelte';
+  import Pipeline   from './Pipeline.svelte';
+  import AgentLog   from './AgentLog.svelte';
+  import GithubModal from './GithubModal.svelte';
+
+  const activeJob = $derived(
+    app.coderJobs.find(j => j.id === app.activeJobId) ?? null
+  );
+
+  const coderHint = $derived.by(() => {
+    if (isServerConnectionMode(conn.config)) {
+      const providerKind = conn.backend?.activeProviderKind?.trim();
+      return providerKind
+        ? `Server routing via ${providerKind}`
+        : 'Server-managed autonomous coding';
+    }
+    return 'Direct provider mode';
+  });
+</script>
+
+<div class="coder-view">
+  <!-- Subtle dot-grid decoration — differentiates coder mode visually -->
+  <div class="dot-grid" aria-hidden="true"></div>
+
+  <!-- Top accent line — thin laser-scan gradient -->
+  <div class="accent-line" aria-hidden="true"></div>
+
+  <div class="coder-topbar">
+    <div class="coder-copy">
+      <div class="coder-kicker">blazer-remote</div>
+      <div class="coder-title">Autonomous coding lane</div>
+      <div class="coder-subtitle">{coderHint}</div>
+    </div>
+    <ModelSelector tone="coder" />
+  </div>
+
+  {#if app.coderState === 'idle' || !activeJob}
+    <div class="idle-wrap">
+      <JobForm />
+    </div>
+  {:else}
+    <div class="running-wrap">
+      <Pipeline job={activeJob} />
+      <AgentLog job={activeJob} />
+    </div>
+  {/if}
+
+  <GithubModal />
+</div>
+
+<style>
+.coder-view {
+  display: flex; flex-direction: column;
+  height: 100%; overflow: hidden;
+  background: var(--bg);
+  position: relative;
+}
+
+.coder-topbar {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 24px 0;
+}
+
+.coder-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.coder-kicker {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  color: color-mix(in srgb, var(--accent) 72%, var(--text-3) 28%);
+}
+
+.coder-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.coder-subtitle {
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+/* Dot grid — radial-gradient trick, pure CSS, zero JS */
+.dot-grid {
+  position: absolute; inset: 0;
+  background-image: radial-gradient(circle, rgba(155,135,255,0.18) 1.5px, transparent 1.5px);
+  background-size: 20px 20px;
+  pointer-events: none; z-index: 0;
+}
+
+/* Accent line across the top */
+.accent-line {
+  position: absolute; top: 0; left: 0; right: 0; height: 1px;
+  background: linear-gradient(
+    to right,
+    transparent 0%,
+    rgba(155,135,255,0.5) 20%,
+    rgba(196,181,253,0.85) 50%,
+    rgba(155,135,255,0.5) 80%,
+    transparent 100%
+  );
+  pointer-events: none; z-index: 1;
+}
+
+/* Corner accent glows — subtle ambient colour in idle state */
+.coder-view::before {
+  content: ''; position: absolute; inset: 0;
+  background:
+    radial-gradient(ellipse 420px 260px at 50% 110%, rgba(155,135,255,0.05) 0%, transparent 70%);
+  pointer-events: none; z-index: 0;
+}
+
+.idle-wrap {
+  flex: 1; overflow-y: auto; position: relative; z-index: 2;
+  display: flex; align-items: flex-start; justify-content: center;
+  padding: 24px 32px 44px;
+}
+
+.running-wrap {
+  flex: 1; display: flex; overflow: hidden; position: relative; z-index: 2;
+}
+
+@media (max-width: 780px) {
+  .coder-topbar {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 14px 16px 0;
+  }
+
+  .idle-wrap {
+    padding: 20px 16px 32px;
+  }
+}
+</style>

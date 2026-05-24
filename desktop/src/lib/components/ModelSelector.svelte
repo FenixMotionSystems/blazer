@@ -1,0 +1,766 @@
+<script lang="ts">
+  import { copyFor } from '$lib/i18n';
+  import { app } from '$lib/stores/app.svelte';
+  import { conn, directBaseUrl, isServerMode as isServerConnectionMode, persistConfig, probeServer, refreshBackendModels, refreshDirectModels, selectBackend } from '$lib/stores/connection.svelte';
+
+  let { tone = 'chat' }: { tone?: 'chat' | 'coder' } = $props();
+
+  let open = $state(false);
+  let busy = $state(false);
+  let filter = $state('');
+  let manualModel = $state('');
+  let note = $state('');
+  let noteKind = $state<'idle' | 'ok' | 'error'>('idle');
+  let localProviderId = $state<string | null>(null);
+  let providerMenuOpen = $state(false);
+
+  const isServerMode = $derived(isServerConnectionMode(conn.config));
+  const copy = $derived(copyFor(app.locale));
+
+  const activeProvider = $derived(
+    isServerMode
+      ? (conn.backend?.providers.find((provider) => provider.id === (localProviderId || conn.backend?.activeProviderId)) ?? null)
+      : null
+  );
+
+  function providerKindLabel(value?: string): string {
+    const normalized = value?.trim().toLowerCase() ?? '';
+    switch (normalized) {
+      case 'llamacpp': return 'llama.cpp';
+      case 'lmstudio': return 'LM Studio';
+      case 'ollama': return 'Ollama';
+      case 'openrouter': return 'OpenRouter';
+      case 'openai': return 'OpenAI';
+      case 'minimax': return 'MiniMax';
+      case 'openai_compat': return 'OpenAI-compatible';
+      case 'anthropic_compat': return 'Anthropic-compatible';
+      default: return value?.trim() || copy.serverMode;
+    }
+  }
+
+  const currentModel = $derived.by(() => {
+    if (isServerMode) {
+      return conn.backend?.activeModel
+        ?? conn.caps.agentModel
+        ?? (app.locale === 'en' ? 'Select a model' : 'Elige un modelo');
+    }
+    return conn.config.model?.trim() || (app.locale === 'en' ? 'Select a model' : 'Elige un modelo');
+  });
+
+  const providerLabel = $derived.by(() => {
+    if (isServerMode) {
+      return providerKindLabel(
+        activeProvider?.provider
+        ?? conn.backend?.activeProviderKind
+      )
+        ?? conn.caps.providerLabel
+        ?? copy.serverMode;
+    }
+    return conn.config.providerKind?.trim() || copy.directApi;
+  });
+
+  const endpointLabel = $derived.by(() => {
+    if (isServerMode) {
+      return activeProvider?.baseUrl ?? conn.config.serverUrl;
+    }
+    return directBaseUrl() || (app.locale === 'en' ? 'No endpoint' : 'Sin endpoint');
+  });
+
+  const availableModels = $derived.by(() => {
+    const raw = isServerMode ? (activeProvider?.models ?? []) : conn.directModels;
+    return raw.filter((model, index, all) => model && all.indexOf(model) === index);
+  });
+
+  const filteredModels = $derived.by(() => {
+    const query = filter.trim().toLowerCase();
+    if (!query) return availableModels;
+    return availableModels.filter((model) => model.toLowerCase().includes(query));
+  });
+
+  const statusTone = $derived.by(() => {
+    if (busy || conn.status === 'connecting') return 'dot-busy';
+    if (conn.status === 'error') return 'dot-error';
+    return 'dot-ok';
+  });
+
+  function closePanel() {
+    open = false;
+    providerMenuOpen = false;
+    filter = '';
+    note = '';
+    noteKind = 'idle';
+  }
+
+  function onOverlayClick(event: MouseEvent) {
+    if (event.target === event.currentTarget) closePanel();
+  }
+
+  function onDocumentKeydown(event: KeyboardEvent) {
+    if (!open) return;
+    if (event.key === 'Escape') closePanel();
+  }
+
+  function seedDrafts() {
+    manualModel = currentModel === 'Select a model' ? '' : currentModel;
+    filter = '';
+    note = '';
+    noteKind = 'idle';
+  }
+
+  async function refreshModels() {
+    if (busy) return;
+    busy = true;
+    note = '';
+    noteKind = 'idle';
+
+    try {
+      if (isServerMode) {
+        if (!localProviderId && !conn.backend?.activeProviderId) {
+          await probeServer();
+        }
+        const providerId = localProviderId || conn.backend?.activeProviderId;
+        if (!providerId) throw new Error('No active backend provider');
+        await refreshBackendModels(providerId);
+        note = `${(conn.backend?.providers.find((provider) => provider.id === providerId)?.models?.length ?? availableModels.length)} ${app.locale === 'en' ? 'models loaded from the server' : 'modelos cargados desde el server'}`;
+      } else {
+        const models = await refreshDirectModels();
+        note = `${models.length} ${app.locale === 'en' ? 'models loaded from the direct provider' : 'modelos cargados desde el provider directo'}`;
+      }
+      noteKind = 'ok';
+    } catch (error) {
+      note = (error as Error).message;
+      noteKind = 'error';
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function openPanel() {
+    open = true;
+    localProviderId = conn.backend?.activeProviderId ?? null;
+    seedDrafts();
+    await refreshModels();
+  }
+
+  async function applyModel(modelId: string) {
+    const trimmed = modelId.trim();
+    if (!trimmed || busy) return;
+
+    busy = true;
+    note = '';
+    noteKind = 'idle';
+
+    try {
+      if (isServerMode) {
+        if (!localProviderId && !conn.backend?.activeProviderId) {
+          await probeServer();
+        }
+        const providerId = localProviderId || conn.backend?.activeProviderId;
+        if (!providerId) throw new Error('No active backend provider');
+        await selectBackend(providerId, trimmed);
+      } else {
+        conn.config.model = trimmed;
+        persistConfig();
+        await probeServer();
+      }
+
+      manualModel = trimmed;
+      closePanel();
+    } catch (error) {
+      note = (error as Error).message;
+      noteKind = 'error';
+    } finally {
+      busy = false;
+    }
+  }
+
+  function onManualKeydown(event: KeyboardEvent) {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      void applyModel(manualModel);
+    }
+  }
+</script>
+
+<svelte:document onkeydown={onDocumentKeydown} />
+
+<div class="selector-shell">
+  <button
+    class="model-pill"
+    class:coder-tone={tone === 'coder'}
+    type="button"
+    aria-haspopup="dialog"
+    aria-expanded={open}
+    onclick={() => void openPanel()}
+  >
+    <span class="status-dot" class:dot-ok={statusTone === 'dot-ok'} class:dot-busy={statusTone === 'dot-busy'} class:dot-error={statusTone === 'dot-error'}></span>
+    <span class="pill-copy">
+      <span class="pill-provider">{providerLabel}</span>
+      <span class="pill-model" title={currentModel}>{currentModel}</span>
+    </span>
+    <svg viewBox="0 0 16 16" fill="currentColor" class="arr">
+      <path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/>
+    </svg>
+  </button>
+
+  {#if open}
+    <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+    <div class="selector-overlay" role="presentation" onclick={onOverlayClick}>
+      <div class="selector-modal">
+        <div class="selector-head">
+          <div class="selector-title-wrap">
+            <div class="selector-kicker">{tone === 'coder' ? 'blazer-remote' : 'chat core'}</div>
+            <h3 class="selector-title">{copy.chooseActiveModel}</h3>
+            <p class="selector-subtitle">
+              {providerLabel} · {isServerMode ? copy.serverManagedRouting : copy.directProviderMode}
+            </p>
+          </div>
+          <button class="close-btn" type="button" onclick={closePanel}>×</button>
+        </div>
+
+        <div class="selector-meta">
+          {#if isServerMode && (conn.backend?.providers?.length ?? 0) > 1}
+            <div class="meta-chip is-clickable" onclick={() => providerMenuOpen = !providerMenuOpen}>
+              <span class="meta-k">Endpoint</span>
+              <div class="meta-v-wrap">
+                <span class="meta-v" title={activeProvider?.baseUrl}>{providerKindLabel(activeProvider?.provider)} ({activeProvider?.baseUrl})</span>
+                <svg viewBox="0 0 16 16" fill="currentColor" class="meta-arr" class:is-open={providerMenuOpen}>
+                  <path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/>
+                </svg>
+              </div>
+
+              {#if providerMenuOpen}
+                <div class="provider-dropdown">
+                  {#each conn.backend!.providers as provider (provider.id)}
+                    <button
+                      class="provider-option"
+                      class:is-active={provider.id === (localProviderId || conn.backend?.activeProviderId)}
+                      type="button"
+                      onclick={(e) => { e.stopPropagation(); localProviderId = provider.id; providerMenuOpen = false; void refreshModels(); }}
+                    >
+                      <div class="provider-option-label">{providerKindLabel(provider.provider)}</div>
+                      <div class="provider-option-url">{provider.baseUrl}</div>
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {:else}
+            <div class="meta-chip">
+              <span class="meta-k">Endpoint</span>
+              <span class="meta-v" title={endpointLabel}>{endpointLabel}</span>
+            </div>
+          {/if}
+          <div class="meta-chip">
+            <span class="meta-k">{app.locale === 'en' ? 'Current' : 'Actual'}</span>
+            <span class="meta-v">{currentModel}</span>
+          </div>
+          <div class="meta-chip">
+            <span class="meta-k">{app.locale === 'en' ? 'Models' : 'Modelos'}</span>
+            <span class="meta-v">{availableModels.length}</span>
+          </div>
+        </div>
+
+        <div class="selector-toolbar">
+          <input
+            class="selector-search"
+            bind:value={filter}
+            placeholder={copy.filterModels}
+            spellcheck="false"
+          />
+          <button class="refresh-btn" type="button" onclick={() => void refreshModels()} disabled={busy}>
+            {busy ? (app.locale === 'en' ? 'Refreshing…' : 'Refrescando…') : copy.refresh}
+          </button>
+        </div>
+
+        <div class="selector-list">
+          {#if filteredModels.length > 0}
+            {#each filteredModels as model}
+              <button
+                class="model-option"
+                class:is-active={model === currentModel}
+                type="button"
+                onclick={() => void applyModel(model)}
+                disabled={busy}
+                title={model}
+              >
+                <span class="model-option-name">{model}</span>
+                {#if model === currentModel}
+                  <span class="model-option-badge">Active</span>
+                {/if}
+              </button>
+            {/each}
+          {:else if availableModels.length > 0}
+            <div class="empty-state">{copy.noModelsMatch}</div>
+          {:else}
+            <div class="empty-state">{copy.noModelsLoaded}</div>
+          {/if}
+        </div>
+
+        <div class="manual-row">
+          <label class="manual-label" for="manual-model-input">{copy.exactModelId}</label>
+          <div class="manual-controls">
+            <input
+              id="manual-model-input"
+              class="manual-input"
+              bind:value={manualModel}
+              placeholder="google/gemma-4-26b-a4b-it:free"
+              spellcheck="false"
+              onkeydown={onManualKeydown}
+            />
+            <button class="apply-btn" type="button" onclick={() => void applyModel(manualModel)} disabled={busy || !manualModel.trim()}>
+              {copy.apply}
+            </button>
+          </div>
+        </div>
+
+        {#if note}
+          <div class="selector-note" class:note-ok={noteKind === 'ok'} class:note-error={noteKind === 'error'}>
+            {note}
+          </div>
+        {/if}
+      </div>
+    </div>
+  {/if}
+</div>
+
+<style>
+.selector-shell { position: relative; }
+
+.model-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 12px;
+  border-radius: 20px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  cursor: pointer;
+  transition: all 0.2s ease;
+  font-family: inherit;
+}
+
+.model-pill:hover {
+  border-color: rgba(155,135,255,0.3);
+  background: var(--surface-2);
+}
+
+.model-pill.coder-tone {
+  background: rgba(155,135,255,0.05);
+  border-color: rgba(155,135,255,0.2);
+}
+.model-pill.coder-tone:hover {
+  background: rgba(155,135,255,0.1);
+  border-color: rgba(155,135,255,0.35);
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.status-dot.dot-ok {
+  background: var(--green);
+  box-shadow: 0 0 14px rgba(74, 222, 128, 0.55);
+}
+
+.status-dot.dot-busy {
+  background: var(--yellow);
+  box-shadow: 0 0 14px rgba(251, 191, 36, 0.42);
+}
+
+.status-dot.dot-error {
+  background: var(--red);
+  box-shadow: 0 0 14px rgba(248, 113, 113, 0.42);
+}
+
+.pill-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+}
+
+.pill-provider {
+  font-size: 10px;
+  line-height: 1;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-3);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pill-model {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.arr {
+  width: 11px;
+  height: 11px;
+  color: var(--text-3);
+  flex-shrink: 0;
+}
+
+.selector-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: rgba(12, 12, 15, 0.7);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.selector-modal {
+  width: min(680px, calc(100vw - 32px));
+  max-height: min(85vh, 720px);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 24px;
+  border-radius: 20px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: 0 24px 80px rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.05);
+  animation: scale-pop 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.selector-head {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.selector-kicker {
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: color-mix(in srgb, var(--accent) 70%, var(--text-3) 30%);
+  margin-bottom: 6px;
+}
+
+.selector-title {
+  font-size: 22px;
+  line-height: 1.05;
+  color: var(--text);
+  margin-bottom: 5px;
+}
+
+.selector-subtitle {
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.close-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: rgba(255,255,255,0.02);
+  color: var(--text-2);
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.close-btn:hover { background: var(--surface-2); color: var(--text); }
+
+.selector-meta {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.meta-chip {
+  min-width: 0;
+  padding: 12px 13px;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: rgba(255,255,255,0.02);
+}
+
+.meta-k {
+  display: block;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--text-3);
+  margin-bottom: 6px;
+}
+
+.meta-v {
+  display: block;
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.meta-chip.is-clickable {
+  cursor: pointer;
+  position: relative;
+  transition: all 0.2s ease;
+}
+
+.meta-chip.is-clickable:hover {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(155, 135, 255, 0.3);
+}
+
+.meta-v-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.meta-arr {
+  width: 10px;
+  height: 10px;
+  color: var(--text-3);
+  transition: transform 0.2s ease;
+}
+
+.meta-arr.is-open {
+  transform: rotate(180deg);
+}
+
+.provider-dropdown {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  right: 0;
+  z-index: 100;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 6px;
+  box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+  animation: slide-up 0.2s ease;
+}
+
+.provider-option {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+  gap: 2px;
+}
+
+.provider-option:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.provider-option.is-active {
+  background: rgba(155, 135, 255, 0.1);
+  border-color: rgba(155, 135, 255, 0.2);
+}
+
+.provider-option-label {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.provider-option-url {
+  font-size: 11px;
+  color: var(--text-3);
+  word-break: break-all;
+}
+
+@keyframes slide-up {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.selector-toolbar {
+  display: flex;
+  gap: 10px;
+}
+
+.selector-search,
+.manual-input {
+  width: 100%;
+  min-width: 0;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface-2) 88%, black 12%);
+  color: var(--text);
+  padding: 11px 13px;
+  font: inherit;
+}
+
+.selector-search::placeholder,
+.manual-input::placeholder {
+  color: var(--text-3);
+}
+
+.selector-search:focus,
+.manual-input:focus {
+  outline: none;
+  border-color: color-mix(in srgb, var(--accent) 54%, var(--border) 46%);
+  box-shadow: 0 0 0 3px rgba(155, 135, 255, 0.11);
+}
+
+.refresh-btn,
+.apply-btn {
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border) 68%);
+  background: linear-gradient(180deg, rgba(155,135,255,0.14), rgba(155,135,255,0.06));
+  color: var(--text);
+  border-radius: 14px;
+  padding: 0 14px;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.refresh-btn:disabled,
+.apply-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.selector-list {
+  min-height: 220px;
+  max-height: 42vh;
+  overflow: auto;
+  padding: 4px;
+  border-radius: 18px;
+  border: 1px solid var(--border);
+  background:
+    linear-gradient(180deg, rgba(255,255,255,0.02), transparent),
+    color-mix(in srgb, var(--surface-2) 82%, black 18%);
+}
+
+.model-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+
+.model-option:hover {
+  background: rgba(255,255,255,0.03);
+  border-color: var(--border);
+}
+
+.model-option.is-active {
+  background: linear-gradient(180deg, rgba(155,135,255,0.18), rgba(155,135,255,0.08));
+  border-color: rgba(155,135,255,0.32);
+}
+
+.model-option-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-option-badge {
+  flex-shrink: 0;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: rgba(155,135,255,0.16);
+  color: color-mix(in srgb, var(--accent) 72%, white 28%);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.empty-state {
+  min-height: 220px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  color: var(--text-2);
+  padding: 18px;
+}
+
+.manual-row {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.manual-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--text-3);
+}
+
+.manual-controls {
+  display: flex;
+  gap: 10px;
+}
+
+.selector-note {
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  padding: 10px 12px;
+  color: var(--text-2);
+  background: rgba(255,255,255,0.02);
+}
+
+.selector-note.note-ok {
+  border-color: rgba(74, 222, 128, 0.26);
+  color: color-mix(in srgb, var(--green) 65%, white 35%);
+  background: rgba(74, 222, 128, 0.08);
+}
+
+.selector-note.note-error {
+  border-color: rgba(248, 113, 113, 0.26);
+  color: color-mix(in srgb, var(--red) 72%, white 28%);
+  background: rgba(248, 113, 113, 0.08);
+}
+
+@media (max-width: 840px) {
+  .selector-overlay { padding: 14px; }
+  .selector-modal { width: 100%; padding: 14px; border-radius: 18px; }
+  .selector-title { font-size: 18px; }
+  .selector-meta { grid-template-columns: 1fr; }
+  .selector-toolbar,
+  .manual-controls { flex-direction: column; }
+  .refresh-btn,
+  .apply-btn { min-height: 42px; }
+  .pill-model { max-width: 48vw; }
+}
+</style>
