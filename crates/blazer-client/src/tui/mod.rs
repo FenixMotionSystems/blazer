@@ -2420,12 +2420,17 @@ pub async fn run_app<B: Backend>(
     let mut last_modal_was_image_preview = false;
 
     loop {
+        // Track whether anything changed this iteration that requires a redraw.
+        // When idle this prevents spinning the terminal renderer at 20fps on slow platforms.
+        let mut needs_redraw = false;
+
         let is_currently_image_preview = matches!(app.modal, Some(AppModal::ImagePreview(_)));
         if !is_currently_image_preview && last_modal_was_image_preview {
             let mut stdout = std::io::stdout();
             let _ = <std::io::Stdout as std::io::Write>::write_all(&mut stdout, b"\x1b_Ga=d,d=a\x1b\\");
             let _ = <std::io::Stdout as std::io::Write>::flush(&mut stdout);
             last_modal_was_image_preview = false;
+            needs_redraw = true;
         }
         if is_currently_image_preview {
             last_modal_was_image_preview = true;
@@ -2436,9 +2441,11 @@ pub async fn run_app<B: Backend>(
         // Clear expired exit prompt
         if app.exit_prompt_until.map_or(false, |t| Instant::now() >= t) {
             app.exit_prompt_until = None;
+            needs_redraw = true;
         }
 
         if !app.startup_complete {
+            needs_redraw = true; // animation always needs to render
             // Wait until animation is fully done AND a minimum time has elapsed.
             // Hard cap at 3 s so slow machines don't get stuck.
             let elapsed = start_time.elapsed();
@@ -2482,12 +2489,18 @@ pub async fn run_app<B: Backend>(
             while let Ok(pair) = app.session_events_rx.try_recv() {
                 tagged.push(pair);
             }
+            if !tagged.is_empty() {
+                needs_redraw = true;
+            }
             for (session_id, msg) in tagged {
                 app.handle_session_agent_message(&session_id, msg);
             }
         }
 
         // Process approval option clicked via mouse
+        if app.pending_approval_click.is_some() || app.pending_modal_click.is_some() {
+            needs_redraw = true;
+        }
         if let Some(opt) = app.pending_approval_click.take() {
             app.approval_selected = opt;
             match opt {
@@ -2528,15 +2541,24 @@ pub async fn run_app<B: Backend>(
             }
         }
 
+        let queue_len_before = app.command_queue.len();
         app.process_next_queued_command().await;
+        if app.command_queue.len() != queue_len_before {
+            needs_redraw = true;
+        }
 
-        // During streaming throttle redraws to ~100ms so fast token streams
-        // don't cause unnecessary flicker; always draw when idle.
-        let should_draw = app
+        // Streaming: throttle to 100ms to avoid flicker on fast token streams.
+        // Idle: only redraw when something changed (input, agent msg, etc.) or
+        //       once per second to keep the status-bar clock current.
+        let is_streaming = app
             .active_session()
             .and_then(|s| s.streaming_response.as_ref())
-            .is_none()
-            || last_draw_time.elapsed() >= Duration::from_millis(100);
+            .is_some();
+        let should_draw = if is_streaming {
+            last_draw_time.elapsed() >= Duration::from_millis(100)
+        } else {
+            needs_redraw || last_draw_time.elapsed() >= Duration::from_millis(1000)
+        };
         if should_draw {
             terminal.draw(|f| render::ui(f, &mut app))?;
             last_draw_time = Instant::now();
@@ -2553,6 +2575,7 @@ pub async fn run_app<B: Backend>(
         loop {
             match app.supershell_event_rx.try_recv() {
                 Ok(blazer_core::tools::SuperShellEvent::StdinBlocking { shell_id, prompt_hint }) => {
+                    needs_redraw = true;
                     app.push_system_message(format!(
                         "⚡ Shell '{}' waiting for input: {}",
                         shell_id, prompt_hint
@@ -2587,6 +2610,7 @@ pub async fn run_app<B: Backend>(
         }
 
         if event::poll(Duration::from_millis(50))? {
+            needs_redraw = true;
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     let is_copy_shortcut = key.code == KeyCode::Char('c')
