@@ -40,9 +40,9 @@ tokio-util = "0.7"
 sqlx = { version = "0.7", features = ["runtime-tokio-native-tls", "sqlite"] }
 
 # TUI (client-side)
-ratatui = "0.25"
-crossterm = "0.27"
-ratatui-image = { version = "1.0.0", features = ["crossterm"] }
+ratatui = "0.29"
+crossterm = "0.28"
+ratatui-image = { version = "1.0.5", features = ["crossterm"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 # Filesystem

@@ -280,7 +280,7 @@ impl App {
             return None;
         }
 
-        let inner = area.inner(&ratatui::layout::Margin {
+        let inner = area.inner(ratatui::layout::Margin {
             vertical: 1,
             horizontal: 1,
         });

@@ -375,7 +375,7 @@ pub fn render_revert_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             .border_style(Style::default().fg(theme.error));
         f.render_widget(block, area);
 
-        let inner = area.inner(&ratatui::layout::Margin {
+        let inner = area.inner(ratatui::layout::Margin {
             vertical: 1,
             horizontal: 2,
         });
@@ -423,7 +423,7 @@ pub fn render_revert_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .border_style(Style::default().fg(theme.primary));
     f.render_widget(block, area);
 
-    let inner = area.inner(&ratatui::layout::Margin {
+    let inner = area.inner(ratatui::layout::Margin {
         vertical: 1,
         horizontal: 1,
     });
@@ -640,7 +640,7 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     f.render_widget(block, area);
 
-    let inner = area.inner(&ratatui::layout::Margin {
+    let inner = area.inner(ratatui::layout::Margin {
         vertical: 1,
         horizontal: 1,
     });
@@ -729,7 +729,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
 
     f.render_widget(block, area);
 
-    let inner = area.inner(&ratatui::layout::Margin {
+    let inner = area.inner(ratatui::layout::Margin {
         vertical: 1,
         horizontal: 1,
     });
@@ -957,7 +957,7 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
 
     f.render_widget(block, area);
 
-    let inner = area.inner(&ratatui::layout::Margin {
+    let inner = area.inner(ratatui::layout::Margin {
         vertical: 1,
         horizontal: 1,
     });
@@ -1071,7 +1071,7 @@ pub fn render_mcp_action_picker_modal(f: &mut Frame, app: &mut App, theme: &Them
 
     f.render_widget(block, area);
 
-    let inner = area.inner(&ratatui::layout::Margin {
+    let inner = area.inner(ratatui::layout::Margin {
         vertical: 1,
         horizontal: 1,
     });
@@ -1147,7 +1147,7 @@ pub fn render_mcp_registry_picker_modal(f: &mut Frame, app: &mut App, theme: &Th
 
     f.render_widget(block, area);
 
-    let inner = area.inner(&ratatui::layout::Margin {
+    let inner = area.inner(ratatui::layout::Margin {
         vertical: 1,
         horizontal: 1,
     });
@@ -1554,7 +1554,7 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .border_style(Style::default().fg(theme.primary));
     f.render_widget(block, area);
 
-    let inner = area.inner(&ratatui::layout::Margin {
+    let inner = area.inner(ratatui::layout::Margin {
         vertical: 1,
         horizontal: 1,
     });
@@ -1645,7 +1645,7 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .border_style(Style::default().fg(theme.primary));
     f.render_widget(block, area);
 
-    let inner = area.inner(&ratatui::layout::Margin {
+    let inner = area.inner(ratatui::layout::Margin {
         vertical: 1,
         horizontal: 2,
     });
@@ -1795,7 +1795,7 @@ pub fn render_agent_delete_confirm_modal(
         .border_style(Style::default().fg(theme.error));
     f.render_widget(block, area);
 
-    let inner = area.inner(&ratatui::layout::Margin {
+    let inner = area.inner(ratatui::layout::Margin {
         vertical: 1,
         horizontal: 2,
     });
