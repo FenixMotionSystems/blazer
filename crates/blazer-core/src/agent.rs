@@ -1015,7 +1015,50 @@ impl Agent {
             let mut full_response = String::new();
             let mut full_thinking = String::new();
             let mut parser = ThinkingParser::new();
-            while let Some(event) = rx.recv().await {
+            // Take host_rx so we can poll it for Cancel during streaming.
+            let mut host_rx = self.host_rx.take();
+            loop {
+                let event = if let Some(ref mut hrx) = host_rx {
+                    tokio::select! {
+                        biased;
+                        host_msg = hrx.recv() => {
+                            match host_msg {
+                                Some(HostMessage::Cancel) | None => {
+                                    self.cancel.cancel();
+                                    // Drain remaining stream tokens (provider will stop quickly)
+                                    while rx.recv().await.is_some() {}
+                                    break;
+                                }
+                                Some(HostMessage::Reminder { text }) => {
+                                    self.pending_system_reminders.push(format!(
+                                        "[User annotation while agent was running]: {}",
+                                        text
+                                    ));
+                                    continue;
+                                }
+                                Some(HostMessage::Steer { text }) => {
+                                    self.steer_pending = Some(text);
+                                    self.cancel.cancel();
+                                    while rx.recv().await.is_some() {}
+                                    break;
+                                }
+                                Some(_) => continue,
+                            }
+                        }
+                        ev = rx.recv() => {
+                            match ev {
+                                Some(e) => e,
+                                None => break,
+                            }
+                        }
+                    }
+                } else {
+                    match rx.recv().await {
+                        Some(e) => e,
+                        None => break,
+                    }
+                };
+
                 match event {
                     StreamEvent::Token { content } => {
                         full_response.push_str(&content);
@@ -1024,6 +1067,7 @@ impl Agent {
                                 full_thinking.push_str(chunk);
                             }
                             if self.event_tx.send(msg).await.is_err() {
+                                self.host_rx = host_rx;
                                 return Ok(());
                             }
                         }
@@ -1039,6 +1083,7 @@ impl Agent {
                                 full_thinking.push_str(chunk);
                             }
                             if self.event_tx.send(msg).await.is_err() {
+                                self.host_rx = host_rx;
                                 return Ok(());
                             }
                         }
@@ -1067,6 +1112,7 @@ impl Agent {
                         break;
                     }
                     StreamEvent::Error { message } => {
+                        self.host_rx = host_rx;
                         let _ = self
                             .event_tx
                             .send(AgentMessage::Error {
@@ -1080,6 +1126,7 @@ impl Agent {
                     }
                 }
             }
+            self.host_rx = host_rx;
 
             if self.cancel.is_cancelled() {
                 tracing::info!("Agent generation cancelled by user.");
