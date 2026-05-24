@@ -72,11 +72,12 @@ pub(crate) fn sessions_dir(config: &Config) -> PathBuf {
 
 pub(crate) fn sessions_dir_for_surface(config: &Config, surface: Option<ClientSurface>) -> PathBuf {
     let surface = surface.unwrap_or(config.agent.default_surface);
-    workspace_sessions_dir(&PathBuf::from(&config.storage.worktrees_dir)).join(surface.as_str())
+    PathBuf::from(&config.storage.sessions_dir).join(surface.as_str())
 }
 
+/// Old workspace-scoped path (pre-stable-sessions migration). Only used for migration.
 pub(crate) fn legacy_sessions_dir(config: &Config) -> PathBuf {
-    PathBuf::from(&config.storage.sessions_dir)
+    workspace_sessions_dir(&PathBuf::from(&config.storage.worktrees_dir))
 }
 
 #[derive(Clone)]
@@ -737,25 +738,39 @@ async fn main() -> Result<()> {
         session_manager: Arc::new(SessionManager::new()),
     };
 
-    // Background: migrate flat sessions + prune on startup.
+    // Background: migrate sessions from old workspace-scoped paths + prune on startup.
     {
         let sess_dir = sessions_dir(&config);
-        let legacy_dir = legacy_sessions_dir(&config);
+        let worktrees_root = PathBuf::from(&config.storage.worktrees_dir);
         let policy = blazer_core::SessionRetentionPolicy {
             retention_days: config.storage.session_retention_days,
             max_count: config.storage.session_max_count,
             max_total_mb: config.storage.session_max_total_mb,
         };
         tokio::spawn(async move {
-            if legacy_dir != sess_dir {
-                match migrate_sessions_base_dir(&legacy_dir, &sess_dir) {
-                    Ok(n) if n > 0 => info!(
-                        "Session migration: moved {} workspace sessions into {}",
-                        n,
-                        sess_dir.display()
-                    ),
-                    Ok(_) => {}
-                    Err(e) => warn!("Session base-dir migration failed: {}", e),
+            // Migrate sessions from any old workspace-scoped path
+            // (e.g. worktrees/workspaces/opt-codex/sessions/web/ → sessions/web/)
+            let workspaces_root = worktrees_root.join("workspaces");
+            if let Ok(entries) = std::fs::read_dir(&workspaces_root) {
+                for workspace in entries.flatten() {
+                    let workspace_sessions = workspace.path().join("sessions");
+                    if !workspace_sessions.is_dir() { continue; }
+                    if let Ok(surfaces) = std::fs::read_dir(&workspace_sessions) {
+                        for surface_entry in surfaces.flatten() {
+                            let src = surface_entry.path();
+                            if !src.is_dir() { continue; }
+                            let surface_name = surface_entry.file_name();
+                            let dst = sess_dir.parent().unwrap_or(&sess_dir).join(&surface_name);
+                            match migrate_sessions_base_dir(&src, &dst) {
+                                Ok(n) if n > 0 => info!(
+                                    "Session migration: moved {} sessions from {} → {}",
+                                    n, src.display(), dst.display()
+                                ),
+                                Ok(_) => {}
+                                Err(e) => warn!("Session migration failed: {}", e),
+                            }
+                        }
+                    }
                 }
             }
 

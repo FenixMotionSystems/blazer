@@ -169,6 +169,9 @@ impl LlmConfig {
     }
 
     pub fn advertised_models(&self) -> Vec<String> {
+        if self.models.is_empty() {
+            return vec![];
+        }
         let mut models = self.models.clone();
         if let Some(current) = self
             .model_name

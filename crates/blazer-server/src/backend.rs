@@ -711,7 +711,7 @@ impl BackendManager {
                 source: crate::config::ProviderSource::Cloud,
                 base_url: preset.base_url.to_string(),
                 model_name: Some(preset.default_model.to_string()),
-                models: vec![preset.default_model.to_string()],
+                models: vec![],
                 model_context_sizes: BTreeMap::new(),
                 model_vision_support: BTreeMap::new(),
                 api_key: api_key.clone(),
