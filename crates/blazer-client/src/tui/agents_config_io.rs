@@ -4,7 +4,7 @@
 //! TOML, preserving comments and formatting via `toml_edit::DocumentMut`.
 //!
 //! Path resolution matches `codex-server::Config::find_config_file`:
-//!   1. CWD walk for `codex-server.toml`
+//!   1. CWD walk for `blazer-server.toml`
 //!   2. Fallback `~/.blazer/config.toml`
 //! When no file exists, we materialise the fallback path on first write.
 
@@ -66,7 +66,7 @@ pub fn config_path() -> PathBuf {
     if let Ok(cwd) = std::env::current_dir() {
         let mut dir: &Path = &cwd;
         loop {
-            let candidate = dir.join("codex-server.toml");
+            let candidate = dir.join("blazer-server.toml");
             if candidate.exists() {
                 return candidate;
             }
@@ -334,7 +334,7 @@ provider = "minimax"
     #[test]
     fn load_profiles_from_synthetic_config() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("codex-server.toml");
+        let path = dir.path().join("blazer-server.toml");
         std::fs::write(&path, SAMPLE_TOML).unwrap();
 
         let profiles = load_profiles_from_path(&path).unwrap();
@@ -358,7 +358,7 @@ provider = "minimax"
     #[test]
     fn append_profile_preserves_existing_content() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("codex-server.toml");
+        let path = dir.path().join("blazer-server.toml");
         std::fs::write(&path, SAMPLE_TOML).unwrap();
 
         let new = NewProfile {
@@ -389,7 +389,7 @@ provider = "minimax"
     #[test]
     fn remove_profile_removes_section_only() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("codex-server.toml");
+        let path = dir.path().join("blazer-server.toml");
         std::fs::write(&path, SAMPLE_TOML).unwrap();
 
         remove_profile_from_path(&path, "oracle_deepseek").unwrap();
@@ -412,7 +412,7 @@ provider = "minimax"
     #[test]
     fn remove_unknown_profile_errors() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("codex-server.toml");
+        let path = dir.path().join("blazer-server.toml");
         std::fs::write(&path, SAMPLE_TOML).unwrap();
 
         let err = remove_profile_from_path(&path, "does_not_exist").unwrap_err();
@@ -446,7 +446,7 @@ provider = "minimax"
     #[test]
     fn append_validates_invalid_name_without_writing() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("codex-server.toml");
+        let path = dir.path().join("blazer-server.toml");
         std::fs::write(&path, SAMPLE_TOML).unwrap();
 
         let bad = NewProfile {
@@ -465,7 +465,7 @@ provider = "minimax"
     #[test]
     fn append_to_missing_file_creates_it() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("nested").join("codex-server.toml");
+        let path = dir.path().join("nested").join("blazer-server.toml");
         let new = NewProfile {
             name: "first".into(),
             base: "plan".into(),

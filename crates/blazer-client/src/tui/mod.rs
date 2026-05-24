@@ -2039,7 +2039,7 @@ impl App {
                                     AppStatus::Ready
                                 } else {
                                     AppStatus::Error(
-                                        "Crea codex-client.toml, ~/.blazer/client.toml o codex-server.toml"
+                                        "Crea blazer-client.toml, ~/.blazer/client.toml o blazer-server.toml"
                                             .to_string(),
                                     )
                                 };
@@ -2464,7 +2464,7 @@ pub async fn run_app<B: Backend>(
                                 AppStatus::Ready
                             } else {
                                 AppStatus::Error(
-                                    "Crea codex-client.toml, ~/.blazer/client.toml o codex-server.toml"
+                                    "Crea blazer-client.toml, ~/.blazer/client.toml o blazer-server.toml"
                                         .to_string(),
                                 )
                             }

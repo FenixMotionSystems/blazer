@@ -399,7 +399,7 @@ mod tests {
     #[test]
     fn save_with_valid_data_writes_file() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("codex-server.toml");
+        let path = dir.path().join("blazer-server.toml");
         let new = NewProfile {
             name: "ok_profile".into(),
             base: "plan".into(),
@@ -417,7 +417,7 @@ mod tests {
     #[test]
     fn save_with_invalid_name_does_not_write() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("codex-server.toml");
+        let path = dir.path().join("blazer-server.toml");
         // "plan" collides with a builtin.
         let new = NewProfile {
             name: "plan".into(),

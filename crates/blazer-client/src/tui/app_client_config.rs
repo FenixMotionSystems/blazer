@@ -28,7 +28,7 @@ These extras are additive. Prefer local tools for all file and workspace operati
             return Ok(path);
         }
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-        Ok(cwd.join("codex-client.toml"))
+        Ok(cwd.join("blazer-client.toml"))
     }
 
     pub(super) fn load_client_toml_for_write(
@@ -156,7 +156,7 @@ These extras are additive. Prefer local tools for all file and workspace operati
                 Err(err) => (
                     format!("[LLM no configurado: {}]", err),
                     AppStatus::Error(
-                        "Crea codex-client.toml, ~/.blazer/client.toml o codex-server.toml"
+                        "Crea blazer-client.toml, ~/.blazer/client.toml o blazer-server.toml"
                             .to_string(),
                     ),
                 ),

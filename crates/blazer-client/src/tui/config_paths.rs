@@ -2,7 +2,7 @@ pub fn find_client_config_path() -> Option<std::path::PathBuf> {
     let cwd = std::env::current_dir().ok()?;
     let mut dir: &std::path::Path = &cwd;
     loop {
-        let candidate = dir.join("codex-client.toml");
+        let candidate = dir.join("blazer-client.toml");
         if candidate.exists() {
             return Some(candidate);
         }
@@ -23,7 +23,7 @@ pub fn find_server_config_path() -> Option<std::path::PathBuf> {
     let cwd = std::env::current_dir().ok()?;
     let mut dir: &std::path::Path = &cwd;
     loop {
-        let candidate = dir.join("codex-server.toml");
+        let candidate = dir.join("blazer-server.toml");
         if candidate.exists() {
             return Some(candidate);
         }

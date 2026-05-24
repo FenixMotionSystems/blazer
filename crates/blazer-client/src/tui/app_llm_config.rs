@@ -200,13 +200,13 @@ impl App {
         Self::llm_config_from_toml(&path)
     }
 
-    /// Try `codex-client.toml` found by walking CWD → ancestors → `~/.blazer/client.toml`.
+    /// Try `blazer-client.toml` found by walking CWD → ancestors → `~/.blazer/client.toml`.
     pub(super) fn llm_from_client_toml() -> Option<ResolvedLlmConfig> {
         let path = find_client_config_path()?;
         Self::llm_config_from_client_toml(&path)
     }
 
-    /// Try `codex-server.toml` found by walking CWD → ancestors → `~/.blazer/config.toml`.
+    /// Try `blazer-server.toml` found by walking CWD → ancestors → `~/.blazer/config.toml`.
     pub(super) fn llm_from_codex_server_toml() -> Option<ResolvedLlmConfig> {
         let path = find_server_config_path()?;
         Self::llm_config_from_toml(&path)
@@ -214,9 +214,9 @@ impl App {
 
     /// LLM resolution priority:
     ///   1. Env vars CODEX_LLM_ENDPOINT / CODEX_LLM_MODEL / CODEX_LLM_API_KEY (partial overrides allowed)
-    ///   2. codex-client.toml / ~/.blazer/client.toml
+    ///   2. blazer-client.toml / ~/.blazer/client.toml
     ///   3. ~/.blazer/tui.toml
-    ///   4. codex-server.toml (CWD → ancestors → ~/.blazer/config.toml)
+    ///   4. blazer-server.toml (CWD → ancestors → ~/.blazer/config.toml)
     pub(super) fn llm_from_env() -> std::result::Result<ResolvedLlmConfig, String> {
         let endpoint = std::env::var("CODEX_LLM_ENDPOINT")
             .ok()
@@ -265,9 +265,9 @@ impl App {
         Err(concat!(
             "LLM no configurado. Opciones:\n",
             "  • CODEX_LLM_ENDPOINT + CODEX_LLM_MODEL (+ CODEX_LLM_API_KEY)\n",
-            "  • codex-client.toml o ~/.blazer/client.toml con [connection]\n",
+            "  • blazer-client.toml o ~/.blazer/client.toml con [connection]\n",
             "  • ~/.blazer/tui.toml con [llm] o [providers.*]\n",
-            "  • codex-server.toml en el directorio del proyecto (active_provider + providers)\n",
+            "  • blazer-server.toml en el directorio del proyecto (active_provider + providers)\n",
             "  • .env.local / .env junto al TOML para secretos y overrides"
         )
         .to_string())
