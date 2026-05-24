@@ -2418,11 +2418,11 @@ pub async fn run_app<B: Backend>(
     let start_time = Instant::now();
     let mut last_draw_time = Instant::now();
     let mut last_modal_was_image_preview = false;
+    // Persists across iterations: set by events/state changes, cleared after draw.
+    // This ensures the draw always follows the event that caused it, not the next heartbeat.
+    let mut needs_redraw = true; // draw on first frame
 
     loop {
-        // Track whether anything changed this iteration that requires a redraw.
-        // When idle this prevents spinning the terminal renderer at 20fps on slow platforms.
-        let mut needs_redraw = false;
 
         let is_currently_image_preview = matches!(app.modal, Some(AppModal::ImagePreview(_)));
         if !is_currently_image_preview && last_modal_was_image_preview {
@@ -2562,6 +2562,7 @@ pub async fn run_app<B: Backend>(
         if should_draw {
             terminal.draw(|f| render::ui(f, &mut app))?;
             last_draw_time = Instant::now();
+            needs_redraw = false;
         }
 
         if app.pending_selection_copy {
