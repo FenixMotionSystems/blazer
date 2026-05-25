@@ -671,7 +671,7 @@ impl App {
         };
 
         let config = if connection_mode == "server" {
-            match server_relay_provider_config(&llm.endpoint, llm.model) {
+            match server_relay_provider_config(&llm.endpoint, llm.model.clone()) {
                 Ok(config) => config,
                 Err(err) => {
                     self.status = AppStatus::Error(format!("LLM no configurado: {}", err));
@@ -686,11 +686,12 @@ impl App {
                 provider: Self::resolved_provider_kind(),
                 base_url: llm.endpoint,
                 api_key: llm.api_key,
-                model_name: Some(llm.model),
+                model_name: Some(llm.model.clone()),
                 reasoning_effort: llm.reasoning_effort,
                 ..ProviderConfig::default()
             }
         };
+        let native_vision_supported = config.vision_supported;
         let provider = create_provider(config);
         let cwd = std::env::current_dir().ok();
         let mode_str = self
@@ -743,12 +744,19 @@ impl App {
             format!("{}\n\n{}", base_system_prompt, memory_prompt)
         };
 
-        let local_memory_manifest = build_local_memory_manifest(&workspace_dir, &global_memory_dir);
         let server_tool_base_url = (connection_mode == "server")
             .then(|| Self::resolved_server_url())
             .filter(|url| !url.trim().is_empty());
 
         let session_store_dir = blazer_core::blazer_sessions_dir_for_project(&workspace_dir);
+        let local_host_manifest = build_local_host_manifest(
+            &workspace_dir,
+            &global_memory_dir,
+            &session_store_dir,
+            &session_id,
+            &pending_images,
+            native_vision_supported,
+        );
         let workspace_root = session_store_dir
             .parent()
             .map(|p| p.to_path_buf())
@@ -762,8 +770,10 @@ impl App {
         let mut builder = AgentBuilder::new()
             .main_provider(provider)
             .system_prompt(system_prompt)
-            .host_capabilities_manifest(local_memory_manifest)
+            .host_capabilities_manifest(local_host_manifest)
             .session_id(session_id.clone())
+            .model_name(llm.model.clone())
+            .native_vision_supported(native_vision_supported)
             .session_store_dir(session_store_dir.clone())
             .workspace_root(workspace_root)
             .workspace_dir(workspace_dir)
@@ -1262,7 +1272,15 @@ impl App {
                     let duration_ms = s
                         .tool_start_times
                         .remove(&tool_id)
-                        .map(|t| t.elapsed().as_millis() as u64)
+                        .map(|t| {
+                            let elapsed = t.elapsed();
+                            let millis = elapsed.as_millis() as u64;
+                            if millis == 0 && elapsed.as_nanos() > 0 {
+                                1
+                            } else {
+                                millis
+                            }
+                        })
                         .unwrap_or(0);
                     let status = if result.success {
                         ToolStatus::Success { duration_ms }
@@ -2301,22 +2319,153 @@ fn word_delete_left(app: &mut App) {
     app.refresh_command_menu();
 }
 
-/// Build a minimal host capabilities manifest JSON for local TUI usage.
-/// Only includes the `memory` section — enough for memory_index/read/save to work.
-fn build_local_memory_manifest(
+/// Build a host capabilities manifest JSON for local TUI usage.
+///
+/// The TUI runs tools locally and sends image attachments as native multimodal
+/// content when the configured provider can see images. Keep image_analysis out
+/// of the advertised tool inventory so the model does not waste a turn looking
+/// for a redundant vision helper.
+fn build_local_host_manifest(
     workspace_dir: &std::path::Path,
     global_memory_dir: &std::path::Path,
+    session_store_dir: &std::path::Path,
+    session_id: &str,
+    pending_images: &[blazer_common::llm::ImageAttachment],
+    native_vision_supported: bool,
 ) -> String {
     let workspace_memory = blazer_core::blazer_workspaces_dir()
         .join(blazer_core::workspace_id_from_path(workspace_dir))
         .join("memory");
     let platform_memory = global_memory_dir.join("platform").join("tui");
+    let session_dir = session_store_dir.join(session_id);
+    let assets_dir = session_dir.join("assets");
+    let attachment_entries = pending_images
+        .iter()
+        .map(|img| {
+            let path = std::path::Path::new(&img.path);
+            let name = path
+                .file_name()
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_else(|| img.path.clone());
+            let size_bytes = std::fs::metadata(&img.path).map(|m| m.len()).ok();
+            serde_json::json!({
+                "name": name,
+                "kind": "image",
+                "mimeType": img.mime_type,
+                "path": img.path,
+                "sizeBytes": size_bytes,
+                "delivery": if native_vision_supported { "native_vision_content" } else { "ui_attachment_only" }
+            })
+        })
+        .collect::<Vec<_>>();
+    let available_tools = ToolType::all()
+        .iter()
+        .filter(|tool| !matches!(tool, ToolType::ImageAnalysis))
+        .map(|tool| {
+            serde_json::json!({
+                "id": tool.name(),
+                "description": tool.description(),
+                "readOnly": tool.is_read_only(),
+                "destructive": tool.is_destructive(),
+                "parameters": tool.parameters_schema(),
+            })
+        })
+        .collect::<Vec<_>>();
+
     serde_json::json!({
+        "schema": "blazer.host_capabilities/v1",
+        "summary": {
+            "executionMode": "local",
+            "surface": "tui",
+            "workload": "coding",
+            "projectRoot": workspace_dir.display().to_string(),
+            "availableTopics": ["summary", "runtime", "workspace", "storage", "attachments", "tools", "memory", "multimodal", "policy", "git", "mcp"],
+            "callForDetails": "Call host_capabilities(topic) with one of: workspace, storage, attachments, tools, memory, multimodal, policy, git, mcp. Current-turn image attachments are delivered directly to native vision models; image_analysis is not advertised in the TUI."
+        },
+        "runtime": {
+            "executionMode": "local",
+            "surface": "tui",
+            "assistantName": "Blazer",
+            "localPlatform": std::env::consts::OS,
+            "filesystem": "real local filesystem",
+            "notes": [
+                "The TUI executes tools on the user's machine.",
+                "Attached images are sent as multimodal message parts when nativeVisionInput is true."
+            ]
+        },
+        "workspace": {
+            "root": workspace_dir.display().to_string(),
+            "projectRoot": workspace_dir.display().to_string(),
+            "attachmentsDir": assets_dir.display().to_string(),
+            "notes": [
+                "Use absolute paths for local files.",
+                "TUI image attachments are normal local files and are also copied into the session assets directory for history."
+            ]
+        },
+        "storage": {
+            "sessionStoredLocally": true,
+            "sessionDir": session_dir.display().to_string(),
+            "assetsDir": assets_dir.display().to_string(),
+            "workspaceMemoryDir": workspace_memory.display().to_string(),
+            "platformMemoryDir": platform_memory.display().to_string(),
+            "globalMemoryDir": global_memory_dir.display().to_string()
+        },
+        "attachments": {
+            "currentTurnCount": attachment_entries.len(),
+            "currentTurn": attachment_entries,
+            "supported": {
+                "image": native_vision_supported,
+                "text": true,
+                "code": true,
+                "audio": false,
+                "video": false
+            },
+            "notes": [
+                if native_vision_supported {
+                    "Current-turn images are already visible to the model as native image content. Do not call image_analysis for them."
+                } else {
+                    "The current provider is not marked vision-capable, so image attachments are displayed in the TUI but not sent as native image content."
+                },
+                "Use the local path only if a normal file tool needs to inspect metadata or move/copy the file."
+            ]
+        },
+        "tools": {
+            "available": available_tools,
+            "notes": [
+                "image_analysis is intentionally not exposed in the TUI when native image input is the expected path.",
+                "Use host_capabilities('multimodal') or host_capabilities('attachments') for image-delivery details."
+            ]
+        },
         "memory": {
             "workspace": workspace_memory.display().to_string(),
             "platform": platform_memory.display().to_string(),
             "global": global_memory_dir.display().to_string(),
             "project_root": workspace_dir.display().to_string(),
+        },
+        "multimodal": {
+            "nativeVisionInput": native_vision_supported,
+            "imageInput": native_vision_supported,
+            "imageAnalysisTool": false,
+            "notes": [
+                "When nativeVisionInput is true, attached images are in the prompt as image content blocks.",
+                "The separate image_analysis tool is disabled for this local TUI turn to avoid redundant tool calls."
+            ]
+        },
+        "policy": {
+            "approvalMode": "controlled by current TUI mode",
+            "notes": [
+                "Read-only tools can run automatically in chat mode.",
+                "Write/edit/bash/git approval depends on the selected TUI mode."
+            ]
+        },
+        "git": {
+            "projectRoot": workspace_dir.display().to_string()
+        },
+        "mcp": {
+            "configuredServers": [],
+            "notes": [
+                "Local MCP tools, when configured, are listed separately through tool_search."
+            ]
         }
     })
     .to_string()
@@ -3911,13 +4060,28 @@ mod server_attachment_tests {
 #[cfg(test)]
 mod memory_manifest_tests {
     #[test]
-    fn build_local_memory_manifest_json_has_memory_section() {
-        let manifest = super::build_local_memory_manifest(
+    fn build_local_host_manifest_json_has_memory_and_attachments_sections() {
+        let manifest = super::build_local_host_manifest(
             std::path::Path::new("/tmp/workspace"),
             std::path::Path::new("/tmp/global_memory"),
+            std::path::Path::new("/tmp/sessions"),
+            "session-123",
+            &[blazer_common::llm::ImageAttachment::from_path("/tmp/screen.png")],
+            true,
         );
         let v: serde_json::Value = serde_json::from_str(&manifest).unwrap();
         assert!(v.get("memory").is_some());
+        assert!(v.get("attachments").is_some());
+        assert_eq!(v["attachments"]["currentTurnCount"].as_u64().unwrap(), 1);
+        assert!(v["multimodal"]["nativeVisionInput"].as_bool().unwrap());
+        let tool_ids = v["tools"]["available"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["id"].as_str())
+            .collect::<Vec<_>>();
+        assert!(tool_ids.contains(&"host_capabilities"));
+        assert!(!tool_ids.contains(&"image_analysis"));
         // Workspace memory must be in the centralised blazer workspaces dir,
         // NOT inside the project directory.
         let ws_path = v["memory"]["workspace"].as_str().unwrap();

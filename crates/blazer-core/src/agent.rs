@@ -126,6 +126,7 @@ pub struct Agent {
     // Model/provider metadata for JSONL persistence
     model_name: Option<String>,
     provider_id: Option<String>,
+    native_vision_supported: Option<bool>,
 
     // Final merged generation config (builtin + user defaults + user per-type).
     generation: GenerationConfig,
@@ -2086,6 +2087,7 @@ impl Agent {
             .is_subagent(true)
             .use_builtin_agent(agent_type)
             .injection_receiver(inject_rx)
+            .native_vision_supported(self.native_vision_supported.unwrap_or(false))
             .provider_catalog(self.provider_catalog.clone());
         if let Some(gen) = profile_gen_override {
             builder = builder.profile_generation_override(gen);
@@ -2534,6 +2536,7 @@ impl Agent {
             .is_subagent(true)
             .use_builtin_agent(agent_type)
             .injection_receiver(inject_rx)
+            .native_vision_supported(self.native_vision_supported.unwrap_or(false))
             .provider_catalog(self.provider_catalog.clone());
         if let Some(gen) = profile_gen_override {
             builder = builder.profile_generation_override(gen);
@@ -2904,6 +2907,7 @@ pub struct AgentBuilder {
     cancel_token: Option<CancellationToken>,
     model_name: Option<String>,
     provider_id: Option<String>,
+    native_vision_supported: Option<bool>,
     user_generation: Option<UserAgentGenerationConfig>,
     exa_api_key: Option<String>,
     server_tool_base_url: Option<String>,
@@ -2940,6 +2944,7 @@ impl AgentBuilder {
             cancel_token: None,
             model_name: None,
             provider_id: None,
+            native_vision_supported: None,
             user_generation: None,
             exa_api_key: None,
             server_tool_base_url: None,
@@ -2956,6 +2961,11 @@ impl AgentBuilder {
 
     pub fn provider_id(mut self, id: String) -> Self {
         self.provider_id = Some(id);
+        self
+    }
+
+    pub fn native_vision_supported(mut self, supported: bool) -> Self {
+        self.native_vision_supported = Some(supported);
         self
     }
 
@@ -3162,6 +3172,7 @@ impl AgentBuilder {
             cancel_token,
             model_name,
             provider_id,
+            native_vision_supported,
             user_generation,
             exa_api_key,
             server_tool_base_url,
@@ -3280,11 +3291,13 @@ impl AgentBuilder {
         // If the current model already supports vision natively, hide image_analysis:
         // the model can see images as content blocks directly and doesn't need to
         // call a separate tool to describe them.
-        let model_has_vision = provider_id
-            .as_deref()
-            .and_then(|pid| provider_catalog.get(pid))
-            .map(|cfg| cfg.vision_supported)
-            .unwrap_or(false);
+        let model_has_vision = native_vision_supported.unwrap_or_else(|| {
+            provider_id
+                .as_deref()
+                .and_then(|pid| provider_catalog.get(pid))
+                .map(|cfg| cfg.vision_supported)
+                .unwrap_or(false)
+        });
         if model_has_vision {
             prompt_tools.retain(|t| !matches!(t, ToolType::ImageAnalysis));
         }
@@ -3379,6 +3392,7 @@ impl AgentBuilder {
             swarm_context: None,
             model_name,
             provider_id,
+            native_vision_supported,
             generation,
             user_profiles: user_generation
                 .as_ref()

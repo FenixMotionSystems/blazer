@@ -887,7 +887,15 @@ impl ToolExecutor {
             }
         };
 
-        let duration_ms = start.elapsed().as_millis() as u64;
+        let elapsed = start.elapsed();
+        let duration_ms = {
+            let millis = elapsed.as_millis() as u64;
+            if millis == 0 && elapsed.as_nanos() > 0 {
+                1
+            } else {
+                millis
+            }
+        };
 
         result.map(|output| ToolExecutionResult {
             success: true,
@@ -936,4 +944,3 @@ mod browser_dispatch_tests {
         assert!(r.output.contains("disabled") || r.output.contains("browser_open") || r.output.contains("Browser tools are disabled"));
     }
 }
-
