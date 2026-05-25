@@ -2202,6 +2202,19 @@ impl App {
                     );
                 }
             }
+            "/browser" | "/br" => {
+                if blazer_core::tools::browser::is_browser_enabled() {
+                    blazer_core::tools::browser::disable_browser();
+                    self.push_system_message(
+                        "Browser tools DISABLED.".to_string(),
+                    );
+                } else {
+                    blazer_core::tools::browser::enable_browser();
+                    self.push_system_message(
+                        "Browser tools ENABLED (browser_open, browser_screenshot, browser_click, …).".to_string(),
+                    );
+                }
+            }
             "/help" | "/h" | "/?" => {
                 let mode_name = {
                     let n = self.display_mode_name();
@@ -2228,6 +2241,7 @@ impl App {
                          /revert /rv    — Restaurar archivos a un snapshot anterior\n\
                          /ask /a <profile> <pregunta> — Consultar a un oráculo (subagente) sin escribir la tool call\n\
                          /computer-use /cu — Toggle computer-use tools (screenshot, mouse, keyboard); también --computer-use al lanzar\n\
+                         /browser /br      — Toggle browser tools (headed Chromium automation); también --browser al lanzar\n\
                          /help /h /?    — Este mensaje\n\n\
                          Modos:\n\
                          chat           — Según tool_permissions.json\n\
