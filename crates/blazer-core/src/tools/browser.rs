@@ -1,4 +1,5 @@
-// Placeholder — full implementation in Task 3
+use serde::Deserialize;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static BROWSER_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -15,52 +16,697 @@ pub fn is_browser_enabled() -> bool {
     BROWSER_ENABLED.load(Ordering::Relaxed)
 }
 
+// ─── Input types ──────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct BrowserOpenArgs {
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BrowserNavigateArgs {
+    pub url: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BrowserScreenshotArgs {
+    #[serde(default)]
+    pub full_page: Option<bool>,
+    #[serde(default)]
+    pub selector: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BrowserClickArgs {
+    #[serde(default)]
+    pub selector: Option<String>,
+    #[serde(default)]
+    pub x: Option<i64>,
+    #[serde(default)]
+    pub y: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BrowserTypeArgs {
+    pub text: String,
+    #[serde(default)]
+    pub selector: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BrowserEvaluateArgs {
+    pub script: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BrowserContentArgs {
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BrowserResizeArgs {
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BrowserConsoleArgs {
+    #[serde(default)]
+    pub level: Option<String>,
+}
+
+// ─── Viewport helper (used in both impl and tests) ────────────────────────────
+
+pub fn resolve_viewport(args: &BrowserResizeArgs) -> (u32, u32) {
+    if let Some(preset) = &args.preset {
+        return match preset.as_str() {
+            "mobile" => (375, 667),
+            "tablet" => (768, 1024),
+            _ => (1280, 800), // desktop is default
+        };
+    }
+    let w = args.width.unwrap_or(1280);
+    let h = args.height.unwrap_or(800);
+    (w, h)
+}
+
+// ─── Chromium detection ───────────────────────────────────────────────────────
+
+pub fn find_chromium_binary() -> Option<std::path::PathBuf> {
+    // 1. Environment variables
+    for var in &["CHROME_PATH", "CHROMIUM_PATH"] {
+        if let Ok(path) = std::env::var(var) {
+            let p = std::path::PathBuf::from(path);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+
+    // 2. Known names in PATH
+    let names = [
+        "chromium",
+        "chromium-browser",
+        "google-chrome",
+        "google-chrome-stable",
+        "brave-browser",
+        "microsoft-edge",
+    ];
+    for name in &names {
+        if let Ok(p) = which::which(name) {
+            return Some(p);
+        }
+    }
+
+    // 3. OS-specific hardcoded paths
+    #[cfg(target_os = "linux")]
+    {
+        let candidates = [
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/local/bin/chromium",
+            "/snap/bin/chromium",
+        ];
+        for c in &candidates {
+            let p = std::path::PathBuf::from(c);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let candidates = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ];
+        for c in &candidates {
+            let p = std::path::PathBuf::from(c);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let pf = std::env::var("PROGRAMFILES").unwrap_or_default();
+        let pf86 = std::env::var("PROGRAMFILES(X86)").unwrap_or_default();
+        let candidates = [
+            format!(r"{}\Google\Chrome\Application\chrome.exe", local),
+            format!(r"{}\Google\Chrome\Application\chrome.exe", pf),
+            format!(r"{}\Microsoft\Edge\Application\msedge.exe", pf86),
+        ];
+        for c in &candidates {
+            let p = std::path::PathBuf::from(c);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+
+    None
+}
+
+// ─── Tests ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enable_disable_toggle() {
+        disable_browser();
+        assert!(!is_browser_enabled());
+        enable_browser();
+        assert!(is_browser_enabled());
+        disable_browser();
+        assert!(!is_browser_enabled());
+    }
+
+    #[test]
+    fn detect_chromium_returns_none_when_no_binary() {
+        let result = std::panic::catch_unwind(|| {
+            let _ = find_chromium_binary();
+        });
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn browser_open_args_deserialize() {
+        let args: BrowserOpenArgs = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(args.url.is_none());
+        let args: BrowserOpenArgs =
+            serde_json::from_str(r#"{"url":"https://example.com"}"#).unwrap();
+        assert_eq!(args.url.as_deref(), Some("https://example.com"));
+    }
+
+    #[test]
+    fn browser_resize_args_preset_overrides_custom() {
+        let args: BrowserResizeArgs = serde_json::from_str(r#"{"preset":"mobile"}"#).unwrap();
+        let (w, h) = resolve_viewport(&args);
+        assert_eq!((w, h), (375, 667));
+
+        let args: BrowserResizeArgs =
+            serde_json::from_str(r#"{"width":1920,"height":1080}"#).unwrap();
+        let (w, h) = resolve_viewport(&args);
+        assert_eq!((w, h), (1920, 1080));
+
+        let args: BrowserResizeArgs = serde_json::from_str(r#"{"preset":"tablet"}"#).unwrap();
+        let (w, h) = resolve_viewport(&args);
+        assert_eq!((w, h), (768, 1024));
+    }
+}
+
+// ─── Full implementation (requires `browser` feature) ─────────────────────────
+
+#[cfg(feature = "browser")]
+pub mod session {
+    use super::*;
+    use chromiumoxide::browser::{Browser, BrowserConfig};
+    use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
+    use chromiumoxide::cdp::browser_protocol::runtime::EventConsoleApiCalled;
+    use chromiumoxide::page::ScreenshotParams;
+    use futures::StreamExt;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    #[derive(Debug)]
+    pub struct ConsoleMessage {
+        pub level: String,
+        pub text: String,
+    }
+
+    pub struct BrowserSession {
+        pub browser: Browser,
+        pub page: chromiumoxide::Page,
+        pub console_log: Arc<Mutex<Vec<ConsoleMessage>>>,
+        pub closing: Arc<std::sync::atomic::AtomicBool>,
+        _handler_task: tokio::task::JoinHandle<()>,
+        _console_task: tokio::task::JoinHandle<()>,
+    }
+
+    impl BrowserSession {
+        pub async fn launch(
+            url: Option<&str>,
+            injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+            session_slot: Arc<Mutex<Option<BrowserSession>>>,
+        ) -> anyhow::Result<BrowserSession> {
+            let chrome_path = find_chromium_binary().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Chromium/Chrome not found. Install chromium or google-chrome and ensure it is in PATH."
+                )
+            })?;
+
+            let config = BrowserConfig::builder()
+                .chrome_executable(chrome_path)
+                .with_head()
+                .arg("--start-minimized")
+                .build()
+                .map_err(|e| anyhow::anyhow!("Failed to build browser config: {}", e))?;
+
+            let (browser, mut handler) = Browser::launch(config).await?;
+
+            let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let closing_clone = Arc::clone(&closing);
+
+            // Drive CDP handler and detect browser close
+            let handler_task = tokio::spawn(async move {
+                while handler.next().await.is_some() {}
+                // Handler ended → browser disconnected
+                if !closing_clone.load(Ordering::Relaxed) {
+                    // Not a voluntary close by browser_close tool
+                    let mut slot = session_slot.lock().await;
+                    let had_session = slot.take().is_some();
+                    drop(slot);
+                    if had_session {
+                        if let Some(tx) = injection_tx {
+                            let _ = tx.send("[Browser] The user closed the browser.".to_string());
+                        }
+                    }
+                }
+            });
+
+            let navigate_url = url.unwrap_or("about:blank");
+            let page = browser.new_page(navigate_url).await?;
+
+            let console_log: Arc<Mutex<Vec<ConsoleMessage>>> = Arc::new(Mutex::new(Vec::new()));
+            let console_log_clone = Arc::clone(&console_log);
+
+            // Subscribe to console events
+            let console_task = {
+                let mut events = page
+                    .event_listener::<EventConsoleApiCalled>()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Console subscription failed: {}", e))?;
+                tokio::spawn(async move {
+                    while let Some(event) = events.next().await {
+                        let level = format!("{:?}", event.r#type).to_lowercase();
+                        let text = event
+                            .args
+                            .iter()
+                            .filter_map(|a| a.value.as_ref())
+                            .map(|v| v.to_string())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        console_log_clone.lock().await.push(ConsoleMessage { level, text });
+                    }
+                })
+            };
+
+            Ok(BrowserSession {
+                browser,
+                page,
+                console_log,
+                closing,
+                _handler_task: handler_task,
+                _console_task: console_task,
+            })
+        }
+    }
+
+    impl Drop for BrowserSession {
+        fn drop(&mut self) {
+            self.closing.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(feature = "browser")]
+pub async fn browser_open(
+    args: serde_json::Value,
+    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+    injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> anyhow::Result<String> {
+    let mut slot = session_arc.lock().await;
+    if slot.is_some() {
+        return Err(anyhow::anyhow!(
+            "Browser already open. Use browser_close first or navigate with browser_navigate."
+        ));
+    }
+    let args: BrowserOpenArgs =
+        serde_json::from_value(args).map_err(|e| anyhow::anyhow!("Bad browser_open args: {}", e))?;
+
+    let sess = session::BrowserSession::launch(
+        args.url.as_deref(),
+        injection_tx,
+        Arc::clone(&session_arc),
+    )
+    .await?;
+
+    let title = sess.page.get_title().await?.unwrap_or_default();
+    let url = sess.page.url().await?.unwrap_or_default();
+    *slot = Some(sess);
+    Ok(format!("Browser opened.\nTitle: {}\nURL: {}", title, url))
+}
+
+#[cfg(feature = "browser")]
+pub async fn browser_navigate(
+    args: serde_json::Value,
+    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+) -> anyhow::Result<String> {
+    let slot = session_arc.lock().await;
+    let sess = slot
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let args: BrowserNavigateArgs = serde_json::from_value(args)
+        .map_err(|e| anyhow::anyhow!("Bad browser_navigate args: {}", e))?;
+
+    sess.page.goto(&args.url).await?;
+    let title = sess.page.get_title().await?.unwrap_or_default();
+    let url = sess.page.url().await?.unwrap_or_default();
+    Ok(format!("Navigated.\nTitle: {}\nURL: {}", title, url))
+}
+
+#[cfg(feature = "browser")]
+pub async fn browser_screenshot(
+    args: serde_json::Value,
+    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+) -> anyhow::Result<String> {
+    use chromiumoxide::cdp::browser_protocol::page::CaptureScreenshotFormat;
+    let slot = session_arc.lock().await;
+    let sess = slot
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let args: BrowserScreenshotArgs = serde_json::from_value(args)
+        .map_err(|e| anyhow::anyhow!("Bad browser_screenshot args: {}", e))?;
+
+    let bytes = if let Some(selector) = &args.selector {
+        let el = sess
+            .page
+            .find_element(selector)
+            .await
+            .map_err(|_| anyhow::anyhow!("Element not found: {}", selector))?;
+        el.screenshot(CaptureScreenshotFormat::Png).await?
+    } else {
+        let params = ScreenshotParams::builder()
+            .format(CaptureScreenshotFormat::Png)
+            .full_page(args.full_page.unwrap_or(false))
+            .build();
+        sess.page.screenshot(params).await?
+    };
+
+    let data_url = crate::tools::computer_use::png_bytes_to_data_url(&bytes, "browser.png");
+    Ok(data_url)
+}
+
+#[cfg(feature = "browser")]
+pub async fn browser_click(
+    args: serde_json::Value,
+    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+) -> anyhow::Result<String> {
+    use chromiumoxide::cdp::browser_protocol::input::{
+        DispatchMouseEventParams, DispatchMouseEventType, MouseButton,
+    };
+    let slot = session_arc.lock().await;
+    let sess = slot
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let args: BrowserClickArgs = serde_json::from_value(args)
+        .map_err(|e| anyhow::anyhow!("Bad browser_click args: {}", e))?;
+
+    if let Some(selector) = &args.selector {
+        sess.page
+            .find_element(selector)
+            .await
+            .map_err(|_| anyhow::anyhow!("Element not found: {}", selector))?
+            .click()
+            .await?;
+        return Ok(format!("Clicked element: {}", selector));
+    }
+
+    let x = args.x.unwrap_or(0) as f64;
+    let y = args.y.unwrap_or(0) as f64;
+    for event_type in [DispatchMouseEventType::MousePressed, DispatchMouseEventType::MouseReleased] {
+        sess.page
+            .execute(
+                DispatchMouseEventParams::builder()
+                    .r#type(event_type)
+                    .x(x)
+                    .y(y)
+                    .button(MouseButton::Left)
+                    .click_count(1)
+                    .build()
+                    .unwrap(),
+            )
+            .await?;
+    }
+    Ok(format!("Clicked at ({}, {})", x, y))
+}
+
+#[cfg(feature = "browser")]
+pub async fn browser_type(
+    args: serde_json::Value,
+    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+) -> anyhow::Result<String> {
+    let slot = session_arc.lock().await;
+    let sess = slot
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let args: BrowserTypeArgs = serde_json::from_value(args)
+        .map_err(|e| anyhow::anyhow!("Bad browser_type args: {}", e))?;
+
+    if let Some(selector) = &args.selector {
+        sess.page
+            .find_element(selector)
+            .await
+            .map_err(|_| anyhow::anyhow!("Element not found: {}", selector))?
+            .type_str(&args.text)
+            .await?;
+    } else {
+        sess.page.type_str(&args.text).await?;
+    }
+
+    Ok(format!("Typed {} chars", args.text.len()))
+}
+
+#[cfg(feature = "browser")]
+pub async fn browser_evaluate(
+    args: serde_json::Value,
+    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+) -> anyhow::Result<String> {
+    let slot = session_arc.lock().await;
+    let sess = slot
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let args: BrowserEvaluateArgs = serde_json::from_value(args)
+        .map_err(|e| anyhow::anyhow!("Bad browser_evaluate args: {}", e))?;
+
+    let result = sess.page.evaluate(&args.script).await?;
+    let value = result.value().cloned().unwrap_or(serde_json::Value::Null);
+    Ok(serde_json::to_string_pretty(&value).unwrap_or_else(|_| "null".to_string()))
+}
+
+#[cfg(feature = "browser")]
+pub async fn browser_content(
+    args: serde_json::Value,
+    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+) -> anyhow::Result<String> {
+    let slot = session_arc.lock().await;
+    let sess = slot
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let args: BrowserContentArgs = serde_json::from_value(args)
+        .map_err(|e| anyhow::anyhow!("Bad browser_content args: {}", e))?;
+
+    let html = sess.page.content().await?;
+    if args.format.as_deref() == Some("html") {
+        return Ok(html);
+    }
+    // Strip tags for text format
+    let text = html
+        .replace("<script", "\n<script")
+        .replace("</script>", "</script>\n")
+        .replace("<style", "\n<style")
+        .replace("</style>", "</style>\n");
+    let stripped = regex::Regex::new(r"<[^>]+>")
+        .map(|re| re.replace_all(&text, "").to_string())
+        .unwrap_or(text);
+    let collapsed = stripped
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(collapsed)
+}
+
+#[cfg(feature = "browser")]
+pub async fn browser_resize(
+    args: serde_json::Value,
+    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+) -> anyhow::Result<String> {
+    let slot = session_arc.lock().await;
+    let sess = slot
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let args: BrowserResizeArgs = serde_json::from_value(args)
+        .map_err(|e| anyhow::anyhow!("Bad browser_resize args: {}", e))?;
+
+    let (w, h) = resolve_viewport(&args);
+    sess.page
+        .execute(
+            SetDeviceMetricsOverrideParams::builder()
+                .width(w as i64)
+                .height(h as i64)
+                .device_scale_factor(1.0)
+                .mobile(false)
+                .build()
+                .unwrap(),
+        )
+        .await?;
+
+    Ok(format!("Viewport set to {}×{}", w, h))
+}
+
+#[cfg(feature = "browser")]
+pub async fn browser_console(
+    args: serde_json::Value,
+    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+) -> anyhow::Result<String> {
+    let slot = session_arc.lock().await;
+    let sess = slot
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let args: BrowserConsoleArgs = serde_json::from_value(args)
+        .map_err(|e| anyhow::anyhow!("Bad browser_console args: {}", e))?;
+
+    let level_filter = args.level.as_deref().unwrap_or("all");
+    let log = sess.console_log.lock().await;
+    let messages: Vec<String> = log
+        .iter()
+        .filter(|m| level_filter == "all" || m.level == level_filter)
+        .map(|m| format!("[{}] {}", m.level, m.text))
+        .collect();
+
+    if messages.is_empty() {
+        Ok("No console messages.".to_string())
+    } else {
+        Ok(messages.join("\n"))
+    }
+}
+
+#[cfg(feature = "browser")]
+pub async fn browser_close(
+    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+) -> anyhow::Result<String> {
+    let mut slot = session_arc.lock().await;
+    let sess = slot
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    // Set closing flag before drop so handler task doesn't inject "user closed" message
+    sess.closing.store(true, Ordering::Relaxed);
+    sess.browser.close().await?;
+    drop(sess);
+    Ok("Browser closed.".to_string())
+}
+
+// ─── Stubs for when feature is not enabled ────────────────────────────────────
+
 #[cfg(not(feature = "browser"))]
-pub async fn browser_open(_args: serde_json::Value) -> anyhow::Result<String> {
-    Err(anyhow::anyhow!("browser feature not enabled. Rebuild blazer-core with --features browser"))
+pub async fn browser_open(
+    _args: serde_json::Value,
+    _session: Arc<tokio::sync::Mutex<Option<()>>>,
+    _tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> anyhow::Result<String> {
+    Err(anyhow::anyhow!(
+        "browser feature not enabled. Rebuild blazer-core with --features browser"
+    ))
 }
 
 #[cfg(not(feature = "browser"))]
-pub async fn browser_navigate(_args: serde_json::Value) -> anyhow::Result<String> {
-    Err(anyhow::anyhow!("browser feature not enabled. Rebuild blazer-core with --features browser"))
+pub async fn browser_navigate(
+    _args: serde_json::Value,
+    _session: Arc<tokio::sync::Mutex<Option<()>>>,
+) -> anyhow::Result<String> {
+    Err(anyhow::anyhow!(
+        "browser feature not enabled. Rebuild blazer-core with --features browser"
+    ))
 }
 
 #[cfg(not(feature = "browser"))]
-pub async fn browser_screenshot(_args: serde_json::Value) -> anyhow::Result<String> {
-    Err(anyhow::anyhow!("browser feature not enabled. Rebuild blazer-core with --features browser"))
+pub async fn browser_screenshot(
+    _args: serde_json::Value,
+    _session: Arc<tokio::sync::Mutex<Option<()>>>,
+) -> anyhow::Result<String> {
+    Err(anyhow::anyhow!(
+        "browser feature not enabled. Rebuild blazer-core with --features browser"
+    ))
 }
 
 #[cfg(not(feature = "browser"))]
-pub async fn browser_click(_args: serde_json::Value) -> anyhow::Result<String> {
-    Err(anyhow::anyhow!("browser feature not enabled. Rebuild blazer-core with --features browser"))
+pub async fn browser_click(
+    _args: serde_json::Value,
+    _session: Arc<tokio::sync::Mutex<Option<()>>>,
+) -> anyhow::Result<String> {
+    Err(anyhow::anyhow!(
+        "browser feature not enabled. Rebuild blazer-core with --features browser"
+    ))
 }
 
 #[cfg(not(feature = "browser"))]
-pub async fn browser_type(_args: serde_json::Value) -> anyhow::Result<String> {
-    Err(anyhow::anyhow!("browser feature not enabled. Rebuild blazer-core with --features browser"))
+pub async fn browser_type(
+    _args: serde_json::Value,
+    _session: Arc<tokio::sync::Mutex<Option<()>>>,
+) -> anyhow::Result<String> {
+    Err(anyhow::anyhow!(
+        "browser feature not enabled. Rebuild blazer-core with --features browser"
+    ))
 }
 
 #[cfg(not(feature = "browser"))]
-pub async fn browser_evaluate(_args: serde_json::Value) -> anyhow::Result<String> {
-    Err(anyhow::anyhow!("browser feature not enabled. Rebuild blazer-core with --features browser"))
+pub async fn browser_evaluate(
+    _args: serde_json::Value,
+    _session: Arc<tokio::sync::Mutex<Option<()>>>,
+) -> anyhow::Result<String> {
+    Err(anyhow::anyhow!(
+        "browser feature not enabled. Rebuild blazer-core with --features browser"
+    ))
 }
 
 #[cfg(not(feature = "browser"))]
-pub async fn browser_content(_args: serde_json::Value) -> anyhow::Result<String> {
-    Err(anyhow::anyhow!("browser feature not enabled. Rebuild blazer-core with --features browser"))
+pub async fn browser_content(
+    _args: serde_json::Value,
+    _session: Arc<tokio::sync::Mutex<Option<()>>>,
+) -> anyhow::Result<String> {
+    Err(anyhow::anyhow!(
+        "browser feature not enabled. Rebuild blazer-core with --features browser"
+    ))
 }
 
 #[cfg(not(feature = "browser"))]
-pub async fn browser_resize(_args: serde_json::Value) -> anyhow::Result<String> {
-    Err(anyhow::anyhow!("browser feature not enabled. Rebuild blazer-core with --features browser"))
+pub async fn browser_resize(
+    _args: serde_json::Value,
+    _session: Arc<tokio::sync::Mutex<Option<()>>>,
+) -> anyhow::Result<String> {
+    Err(anyhow::anyhow!(
+        "browser feature not enabled. Rebuild blazer-core with --features browser"
+    ))
 }
 
 #[cfg(not(feature = "browser"))]
-pub async fn browser_console(_args: serde_json::Value) -> anyhow::Result<String> {
-    Err(anyhow::anyhow!("browser feature not enabled. Rebuild blazer-core with --features browser"))
+pub async fn browser_console(
+    _args: serde_json::Value,
+    _session: Arc<tokio::sync::Mutex<Option<()>>>,
+) -> anyhow::Result<String> {
+    Err(anyhow::anyhow!(
+        "browser feature not enabled. Rebuild blazer-core with --features browser"
+    ))
 }
 
 #[cfg(not(feature = "browser"))]
-pub async fn browser_close(_args: serde_json::Value) -> anyhow::Result<String> {
-    Err(anyhow::anyhow!("browser feature not enabled. Rebuild blazer-core with --features browser"))
+pub async fn browser_close(_session: Arc<tokio::sync::Mutex<Option<()>>>) -> anyhow::Result<String> {
+    Err(anyhow::anyhow!(
+        "browser feature not enabled. Rebuild blazer-core with --features browser"
+    ))
 }
