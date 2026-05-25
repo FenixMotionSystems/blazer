@@ -25,6 +25,13 @@ base64 = "0.22"
 xcap = { version = "0.9.4", optional = true }
 enigo = { version = "0.6.1", optional = true }
 
+# Browser automation optional deps
+chromiumoxide = { version = "0.7", optional = true, default-features = false, features = ["tokio-runtime"] }
+which = "6"
+futures = { workspace = true }
+regex = { workspace = true }
+
+
 # Diff computation
 similar = "2.4"
 
@@ -55,6 +62,7 @@ async-trait = "0.1"
 default = []
 mock = []  # Enable mock agent for testing
 computer-use = ["xcap", "enigo"]
+browser = ["chromiumoxide"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
