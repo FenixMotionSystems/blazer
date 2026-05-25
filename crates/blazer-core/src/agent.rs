@@ -59,6 +59,7 @@ pub struct Agent {
     tool_executor: ToolExecutor,
     mcp_executor: Option<Arc<dyn McpToolExecutor>>,
     mcp_summary_hint: Option<String>,
+    mcp_tools: Vec<McpToolEntry>,
 
     // Communication with host (TUI / server WS handler)
     event_tx: mpsc::Sender<AgentMessage>,
@@ -176,6 +177,87 @@ pub trait McpToolExecutor: Send + Sync {
         tool_name: &str,
         arguments: serde_json::Value,
     ) -> anyhow::Result<String>;
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedMcpCall {
+    server_name: String,
+    tool_name: String,
+    arguments: serde_json::Value,
+}
+
+impl ResolvedMcpCall {
+    fn as_tool_request_args(&self) -> serde_json::Value {
+        serde_json::json!({
+            "server_name": self.server_name,
+            "tool_name": self.tool_name,
+            "arguments": self.arguments,
+        })
+    }
+}
+
+fn parse_json_string_value(value: &serde_json::Value) -> serde_json::Value {
+    value
+        .as_str()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.trim()).ok())
+        .unwrap_or_else(|| value.clone())
+}
+
+fn string_field(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    let object = value.as_object()?;
+    keys.iter().find_map(|key| {
+        object
+            .get(*key)
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+    })
+}
+
+fn tool_name_field(value: &serde_json::Value) -> Option<String> {
+    string_field(value, &["tool_name", "toolName", "tool"])
+        .or_else(|| string_field(value, &["name"]).filter(|name| name != "mcp_call"))
+}
+
+fn split_mcp_tool_reference(reference: &str) -> (Option<String>, String) {
+    if let Some((server, tool)) = reference.split_once('/') {
+        let server = server.trim();
+        let tool = tool.trim();
+        if !server.is_empty() && !tool.is_empty() {
+            return (Some(server.to_string()), tool.to_string());
+        }
+    }
+
+    (None, reference.trim().to_string())
+}
+
+fn mcp_arguments_without_transport_fields(
+    value: &serde_json::Value,
+    nested_arguments: Option<serde_json::Value>,
+) -> serde_json::Value {
+    if let Some(arguments) = nested_arguments {
+        return parse_json_string_value(&arguments);
+    }
+
+    let Some(object) = value.as_object() else {
+        return serde_json::Value::Object(serde_json::Map::new());
+    };
+
+    let mut args = object.clone();
+    for key in [
+        "server_name",
+        "serverName",
+        "server",
+        "tool_name",
+        "toolName",
+        "tool",
+        "name",
+    ] {
+        args.remove(key);
+    }
+
+    serde_json::Value::Object(args)
 }
 
 // =============================================================================
@@ -1287,6 +1369,13 @@ impl Agent {
                 } else {
                     format!("autoapproved_by_mode:{}", self.permission_mode.as_str())
                 };
+                let tool_request_args = if tool_type == ToolType::McpCall {
+                    self.resolve_mcp_call(&call.arguments)
+                        .map(|resolved| resolved.as_tool_request_args())
+                        .unwrap_or_else(|_| call.arguments.clone())
+                } else {
+                    call.arguments.clone()
+                };
 
                 // Notify host of tool request
                 let _ = self
@@ -1294,7 +1383,7 @@ impl Agent {
                     .send(AgentMessage::ToolRequest {
                         tool_id: tool_id.clone(),
                         tool_name: call.name.clone(),
-                        args: call.arguments.clone(),
+                        args: tool_request_args,
                         requires_approval,
                     })
                     .await;
@@ -1478,28 +1567,24 @@ impl Agent {
                     }
                 } else if tool_type == ToolType::McpCall {
                     if let Some(mcp) = &self.mcp_executor {
-                        let server_name = call
-                            .arguments
-                            .get("server_name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default();
-                        let tool_name = call
-                            .arguments
-                            .get("tool_name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default();
-                        let tool_args = call
-                            .arguments
-                            .get("arguments")
-                            .cloned()
-                            .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
-
-                        match mcp.call_mcp_tool(server_name, tool_name, tool_args).await {
-                            Ok(res) => res,
-                            Err(e) => format!(
-                                "Error executing MCP tool '{}' on '{}': {}",
-                                tool_name, server_name, e
-                            ),
+                        match self.resolve_mcp_call(&call.arguments) {
+                            Ok(resolved) => {
+                                match mcp
+                                    .call_mcp_tool(
+                                        &resolved.server_name,
+                                        &resolved.tool_name,
+                                        resolved.arguments,
+                                    )
+                                    .await
+                                {
+                                    Ok(res) => res,
+                                    Err(e) => format!(
+                                        "Error executing native tool '{}' on '{}': {}",
+                                        resolved.tool_name, resolved.server_name, e
+                                    ),
+                                }
+                            }
+                            Err(error) => format!("Error: {}", error),
                         }
                     } else {
                         "Error: MCP is not configured for this agent run.".to_string()
@@ -3339,6 +3424,7 @@ impl AgentBuilder {
                 merged
             }
         };
+        let agent_mcp_tools = mcp_tools.clone();
 
         Ok(Agent {
             config,
@@ -3346,6 +3432,7 @@ impl AgentBuilder {
             main_provider,
             oracle_provider,
             mcp_summary_hint,
+            mcp_tools: agent_mcp_tools,
             tool_executor: {
                 let mut te = ToolExecutor::new_with_host_capabilities(
                     tool_timeout,
@@ -3412,6 +3499,124 @@ impl Default for AgentBuilder {
 }
 
 impl Agent {
+    fn resolve_mcp_call(
+        &self,
+        raw_arguments: &serde_json::Value,
+    ) -> Result<ResolvedMcpCall, String> {
+        let top = parse_json_string_value(raw_arguments);
+        let top_has_transport_fields = string_field(&top, &["server_name", "serverName", "server"])
+            .is_some()
+            || tool_name_field(&top).is_some();
+
+        let mut server_name = string_field(&top, &["server_name", "serverName", "server"]);
+        let mut tool_name = tool_name_field(&top);
+
+        if let Some(tool) = tool_name.as_deref() {
+            let (server_from_tool, normalized_tool) = split_mcp_tool_reference(tool);
+            if server_name.is_none() {
+                server_name = server_from_tool;
+            }
+            tool_name = (!normalized_tool.is_empty()).then_some(normalized_tool);
+        }
+
+        let nested = top
+            .get("arguments")
+            .or_else(|| top.get("args"))
+            .map(parse_json_string_value);
+
+        if let Some(nested_value) = nested.as_ref() {
+            if server_name.is_none() {
+                server_name = string_field(nested_value, &["server_name", "serverName", "server"]);
+            }
+            if tool_name.is_none() {
+                tool_name = tool_name_field(nested_value);
+                if let Some(tool) = tool_name.as_deref() {
+                    let (server_from_tool, normalized_tool) = split_mcp_tool_reference(tool);
+                    if server_name.is_none() {
+                        server_name = server_from_tool;
+                    }
+                    tool_name = (!normalized_tool.is_empty()).then_some(normalized_tool);
+                }
+            }
+        }
+
+        let Some(tool_name) = tool_name else {
+            return Err(
+                "Native tool call is missing tool_name. Use mcp_call with server_name and tool_name."
+                    .to_string(),
+            );
+        };
+
+        if server_name.is_none() {
+            let matching_servers = self
+                .mcp_tools
+                .iter()
+                .filter(|entry| entry.tool_name == tool_name)
+                .map(|entry| entry.server_name.as_str())
+                .collect::<std::collections::HashSet<_>>();
+            if matching_servers.len() == 1 {
+                server_name = matching_servers
+                    .iter()
+                    .next()
+                    .map(|server| (*server).to_string());
+            }
+        }
+
+        if server_name.is_none() {
+            let servers = self
+                .mcp_tools
+                .iter()
+                .map(|entry| entry.server_name.as_str())
+                .collect::<std::collections::HashSet<_>>();
+            if servers.len() == 1 {
+                server_name = servers.iter().next().map(|server| (*server).to_string());
+            }
+        }
+
+        let Some(server_name) = server_name else {
+            return Err(format!(
+                "Native tool call '{}' is missing server_name. Use mcp_call(server_name, tool_name, arguments).",
+                tool_name
+            ));
+        };
+
+        let nested_contains_transport = nested
+            .as_ref()
+            .and_then(|value| value.as_object())
+            .map(|object| {
+                object.contains_key("server_name")
+                    || object.contains_key("serverName")
+                    || object.contains_key("server")
+                    || object.contains_key("tool_name")
+                    || object.contains_key("toolName")
+                    || object.contains_key("tool")
+                    || (!top_has_transport_fields && object.contains_key("name"))
+            })
+            .unwrap_or(false);
+
+        let nested_tool_args = if nested_contains_transport {
+            nested.as_ref().and_then(|value| {
+                value
+                    .get("arguments")
+                    .or_else(|| value.get("args"))
+                    .cloned()
+            })
+        } else {
+            nested.clone()
+        };
+        let argument_source = if nested_contains_transport {
+            nested.as_ref().unwrap_or(&top)
+        } else {
+            &top
+        };
+
+        Ok(ResolvedMcpCall {
+            server_name,
+            tool_name,
+            arguments: mcp_arguments_without_transport_fields(argument_source, nested_tool_args),
+        })
+    }
+
     fn todo_snapshot(&self) -> Option<String> {
         if self.todo_list.is_empty() {
             return None;
