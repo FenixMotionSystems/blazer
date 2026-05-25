@@ -15,7 +15,7 @@ demo = []
 
 [dependencies]
 blazer-common = { path = "../blazer-common" }
-blazer-core = { path = "../blazer-core", features = ["computer-use"] }
+blazer-core = { path = "../blazer-core", features = ["computer-use", "browser"] }
 blazer-mcp = { path = "../blazer-mcp" }
 
 # Async runtime

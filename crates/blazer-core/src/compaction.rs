@@ -462,16 +462,19 @@ pub fn parse_compaction_output(
     })
 }
 
-/// Extract text content between matching XML tags.
+/// Extract text content between matching XML tags (case-insensitive).
 /// Returns trimmed content or an error if the tag is not found.
 fn extract_tag(xml: &str, tag: &str) -> Result<String, String> {
-    let open = format!("<{}>", tag);
-    let close = format!("</{}>", tag);
+    // Search in lowercase so models generating <brief> or <BRIEF> both work.
+    // Byte positions are identical for ASCII tags.
+    let xml_lower = xml.to_lowercase();
+    let open = format!("<{}>", tag.to_lowercase());
+    let close = format!("</{}>", tag.to_lowercase());
 
-    let start = xml
+    let start = xml_lower
         .find(&open)
         .ok_or_else(|| format!("Missing opening tag <{}>", tag))?;
-    let end = xml
+    let end = xml_lower
         .find(&close)
         .ok_or_else(|| format!("Missing closing tag </{}>", tag))?;
 

@@ -4,9 +4,9 @@ import { APP_HOST } from '$lib/runtime';
 export type Locale = 'es' | 'en';
 
 export type ModalPayload =
-  | { type: 'img';  name: string }
-  | { type: 'pdf';  name: string }
-  | { type: 'aud';  name: string }
+  | { type: 'img';  name: string; url?: string }
+  | { type: 'pdf';  name: string; url?: string }
+  | { type: 'aud';  name: string; url?: string }
   | { type: 'code'; name: string; content?: string }
   | null;
 
@@ -149,15 +149,15 @@ function buildSessionSummary(id: string, messages: ChatMessage[], existing?: Cha
   const firstUser = messages.find((message) => message.role === 'user');
   const lastMeaningful = [...messages]
     .reverse()
-    .find((message) => message.content.trim().length > 0 || message.thinkingContent?.trim().length);
+    .find((message) => (message.content ?? '').trim().length > 0 || message.thinkingContent?.trim().length);
 
-  const rawFallbackTitle = firstUser ? firstUser.content.trim().slice(0, 60) : '';
+  const rawFallbackTitle = firstUser ? (firstUser.content ?? '').trim().slice(0, 60) : '';
   const defaultTitle = app.locale === 'en' ? 'New conversation' : 'Nueva conversación';
   const title = (existing?.title && existing.title !== defaultTitle && existing.title !== rawFallbackTitle)
     ? existing.title
     : (rawFallbackTitle || defaultTitle);
-  const preview = lastMeaningful?.content.trim().slice(0, 120)
-    || firstUser?.content.trim().slice(0, 120)
+  const preview = lastMeaningful?.content?.trim().slice(0, 120)
+    || firstUser?.content?.trim().slice(0, 120)
     || existing?.preview
     || '';
   const lastAt = lastMeaningful?.timestamp || existing?.lastAt || now();

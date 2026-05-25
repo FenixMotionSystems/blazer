@@ -1217,7 +1217,7 @@ impl App {
                         let tool_name2 = tool_name.clone();
                         let args2 = args.clone();
                         drop(s);
-                        self.auto_execute_or_approve_tool(tool_id2, tool_name2, args2);
+                        self.auto_execute_or_approve_tool(tool_id2, tool_name2, args2, requires_approval);
                     }
                 }
                 if is_active {

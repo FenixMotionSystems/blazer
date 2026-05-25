@@ -40,7 +40,7 @@ RUN mkdir -p \
     && echo 'fn main() {}' > crates/chat-server/src/main.rs \
     && echo 'fn main() {}' > crates/blazer-client/src/main.rs
 
-RUN cargo fetch
+RUN sed -i '/"desktop\/src-tauri",/d' Cargo.toml && cargo fetch
 
 COPY crates/ crates/
 COPY prompts/ prompts/

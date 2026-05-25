@@ -621,14 +621,14 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 push_stream_lines(&mut lines, &mut current_y, content);
             }
 
-            let cursor = if app.frame_count % 20 < 10 {
-                "▌"
+            let (cursor_char, cursor_style) = if app.frame_count % 20 < 10 {
+                ("▌", Style::default().fg(theme.accent))
             } else {
-                " "
+                ("▌", Style::default().fg(theme.bg))
             };
             lines.push(Line::from(Span::styled(
-                cursor,
-                Style::default().fg(theme.accent),
+                cursor_char,
+                cursor_style,
             )));
             current_y += 1;
         } // end has_content

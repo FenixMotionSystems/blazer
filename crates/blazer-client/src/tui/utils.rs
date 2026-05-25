@@ -68,6 +68,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "cu",
         "Toggle computer-use tools (screenshot, mouse, keyboard)",
     ),
+    (
+        "browser",
+        "br",
+        "Toggle browser tools (headed Chromium automation)",
+    ),
     ("help", "h", "Mostrar comandos disponibles"),
 ];
 

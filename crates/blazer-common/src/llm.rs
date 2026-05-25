@@ -660,6 +660,11 @@ pub fn server_relay_provider_config(
         base_url: server_relay_base_url(server_url)?,
         api_key: None,
         model_name: Some(model.to_string()),
+        // The relay itself can transport OpenAI-compatible image parts. The
+        // server-side active provider still decides whether the selected model
+        // truly supports vision, but local clients must not drop images before
+        // they reach the relay.
+        vision_supported: true,
         reasoning_effort: None,
         ..ProviderConfig::default()
     })
@@ -924,13 +929,27 @@ impl OpenAiCompatClient {
                             )];
                         for img in &msg.images {
                             if vision_supported {
-                                match std::fs::read(&img.path) {
-                                    Ok(bytes) => {
-                                        let data_url = format!(
-                                            "data:{};base64,{}",
-                                            img.mime_type,
-                                            B64.encode(&bytes)
-                                        );
+                                let data_url_result: Result<String, String> =
+                                    if img.path.starts_with("data:") {
+                                        Ok(img.path.clone())
+                                    } else {
+                                        std::fs::read(&img.path)
+                                            .map(|bytes| {
+                                                format!(
+                                                    "data:{};base64,{}",
+                                                    img.mime_type,
+                                                    B64.encode(&bytes)
+                                                )
+                                            })
+                                            .map_err(|e| {
+                                                format!(
+                                                    "[Image '{}' could not be read: {}]",
+                                                    img.path, e
+                                                )
+                                            })
+                                    };
+                                match data_url_result {
+                                    Ok(data_url) => {
                                         parts.push(
                                             ChatCompletionRequestUserMessageContentPart::ImageUrl(
                                                 ChatCompletionRequestMessageContentPartImage {
@@ -942,14 +961,11 @@ impl OpenAiCompatClient {
                                             ),
                                         );
                                     }
-                                    Err(e) => {
+                                    Err(msg_text) => {
                                         parts.push(
                                             ChatCompletionRequestUserMessageContentPart::Text(
                                                 ChatCompletionRequestMessageContentPartText {
-                                                    text: format!(
-                                                        "[Image '{}' could not be read: {}]",
-                                                        img.path, e
-                                                    ),
+                                                    text: msg_text,
                                                 },
                                             ),
                                         );
@@ -957,12 +973,17 @@ impl OpenAiCompatClient {
                                 }
                             } else {
                                 // Vision not supported — warn the model so it can tell the user
+                                let label = if img.path.starts_with("data:") {
+                                    "inline image"
+                                } else {
+                                    &img.path
+                                };
                                 parts.push(
                                     ChatCompletionRequestUserMessageContentPart::Text(
                                         ChatCompletionRequestMessageContentPartText {
                                             text: format!(
                                                 "[Image attached: '{}' — current model does not support vision, image ignored]",
-                                                img.path
+                                                label
                                             ),
                                         }
                                     )
@@ -1359,13 +1380,13 @@ mod openai_compat_tests {
 
     #[test]
     fn server_relay_provider_config_is_keyless_openai_compat() {
-        let config = server_relay_provider_config("http://server:8181", "qwen3.6-35b")
-            .unwrap();
+        let config = server_relay_provider_config("http://server:8181", "qwen3.6-35b").unwrap();
 
         assert_eq!(config.provider, ProviderKind::OpenAiCompat);
         assert_eq!(config.base_url, "http://server:8181/v1");
         assert_eq!(config.model_name.as_deref(), Some("qwen3.6-35b"));
         assert!(config.api_key.is_none());
+        assert!(config.vision_supported);
     }
 
     #[test]

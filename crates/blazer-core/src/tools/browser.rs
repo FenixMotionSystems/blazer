@@ -1,6 +1,6 @@
 use serde::Deserialize;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 #[cfg(feature = "browser")]
 use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
@@ -241,9 +241,9 @@ pub mod session {
     use chromiumoxide::browser::{Browser, BrowserConfig};
     use chromiumoxide::cdp::js_protocol::runtime::EventConsoleApiCalled;
     use futures::StreamExt;
+    use std::sync::atomic::Ordering;
     use std::sync::Arc;
     use tokio::sync::Mutex;
-    use std::sync::atomic::Ordering;
 
     #[derive(Debug)]
     pub struct ConsoleMessage {
@@ -272,8 +272,15 @@ pub mod session {
                 )
             })?;
 
+            // Use a fixed user data dir so we can reliably clean stale lock files
+            // left by previous crashed Chromium instances.
+            let user_data_dir = std::env::temp_dir().join("blazer-browser-session");
+            let _ = std::fs::create_dir_all(&user_data_dir);
+            let _ = std::fs::remove_file(user_data_dir.join("SingletonLock"));
+
             let config = BrowserConfig::builder()
                 .chrome_executable(chrome_path)
+                .user_data_dir(&user_data_dir)
                 .with_head()
                 .arg("--start-minimized")
                 .build()
@@ -309,11 +316,11 @@ pub mod session {
 
             // Subscribe to console events
             let console_task = {
-                let mut events: futures::stream::BoxStream<'static, Arc<EventConsoleApiCalled>> = page
-                    .event_listener::<EventConsoleApiCalled>()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Console subscription failed: {}", e))?
-                    .boxed();
+                let mut events: futures::stream::BoxStream<'static, Arc<EventConsoleApiCalled>> =
+                    page.event_listener::<EventConsoleApiCalled>()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("Console subscription failed: {}", e))?
+                        .boxed();
                 tokio::spawn(async move {
                     while let Some(event) = events.next().await {
                         let level = format!("{:?}", event.r#type).to_lowercase();
@@ -324,7 +331,10 @@ pub mod session {
                             .map(|v: &serde_json::Value| v.to_string())
                             .collect::<Vec<_>>()
                             .join(" ");
-                        console_log_clone.lock().await.push(ConsoleMessage { level, text });
+                        console_log_clone
+                            .lock()
+                            .await
+                            .push(ConsoleMessage { level, text });
                     }
                 })
             };
@@ -359,8 +369,8 @@ pub async fn browser_open(
             "Browser already open. Use browser_close first or navigate with browser_navigate."
         ));
     }
-    let args: BrowserOpenArgs =
-        serde_json::from_value(args).map_err(|e| anyhow::anyhow!("Bad browser_open args: {}", e))?;
+    let args: BrowserOpenArgs = serde_json::from_value(args)
+        .map_err(|e| anyhow::anyhow!("Bad browser_open args: {}", e))?;
 
     let sess = session::BrowserSession::launch(
         args.url.as_deref(),
@@ -421,8 +431,58 @@ pub async fn browser_screenshot(
         sess.page.screenshot(params).await?
     };
 
-    let data_url = crate::tools::computer_use::png_bytes_to_data_url(&bytes, "browser.png");
-    Ok(data_url)
+    let (image_bytes, mime_type, extension, dimensions) =
+        match compress_screenshot_to_jpeg_bytes(&bytes, 900, 70) {
+            Ok((jpeg, width, height)) => (jpeg, "image/jpeg", "jpg", Some((width, height))),
+            Err(_) => (bytes, "image/png", "png", None),
+        };
+    let size_bytes = image_bytes.len();
+    let path = std::env::temp_dir().join(format!(
+        "blazer-browser-screenshot-{}.{}",
+        uuid::Uuid::new_v4(),
+        extension
+    ));
+    tokio::fs::write(&path, &image_bytes).await?;
+
+    let mut out = format!(
+        "path: {}\nmime_type: {}\nsize_bytes: {}",
+        path.display(),
+        mime_type,
+        size_bytes
+    );
+    if let Some((width, height)) = dimensions {
+        out.push_str(&format!("\ndimensions: {}x{}", width, height));
+    }
+    out.push_str("\nImage captured. Use the path above for preview or vision.");
+    Ok(out)
+}
+
+/// Decode a PNG, scale down to `max_width` if wider, encode as JPEG at given quality (0-100).
+#[cfg(feature = "browser")]
+fn compress_screenshot_to_jpeg_bytes(
+    png_bytes: &[u8],
+    max_width: u32,
+    quality: u8,
+) -> anyhow::Result<(Vec<u8>, u32, u32)> {
+    use image::ImageReader;
+    use std::io::Cursor;
+
+    let img = ImageReader::new(Cursor::new(png_bytes))
+        .with_guessed_format()?
+        .decode()?;
+
+    let img = if img.width() > max_width {
+        img.resize(max_width, u32::MAX, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+
+    let mut final_buf = Vec::new();
+    let mut cursor = Cursor::new(&mut final_buf);
+    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, quality);
+    img.write_with_encoder(encoder)?;
+
+    Ok((final_buf, img.width(), img.height()))
 }
 
 #[cfg(feature = "browser")]
@@ -452,7 +512,10 @@ pub async fn browser_click(
 
     let x = args.x.unwrap_or(0) as f64;
     let y = args.y.unwrap_or(0) as f64;
-    for event_type in [DispatchMouseEventType::MousePressed, DispatchMouseEventType::MouseReleased] {
+    for event_type in [
+        DispatchMouseEventType::MousePressed,
+        DispatchMouseEventType::MouseReleased,
+    ] {
         sess.page
             .execute(
                 DispatchMouseEventParams::builder()
@@ -485,7 +548,12 @@ pub async fn browser_type(
         sess.page.find_element(selector).await
     } else {
         sess.page.find_element(":focus").await
-    }.map_err(|_| anyhow::anyhow!("Target element not found (no selector specified and no element currently focused)."))?;
+    }
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "Target element not found (no selector specified and no element currently focused)."
+        )
+    })?;
 
     el.type_str(&args.text).await?;
 
@@ -707,7 +775,9 @@ pub async fn browser_console(
 }
 
 #[cfg(not(feature = "browser"))]
-pub async fn browser_close(_session: Arc<tokio::sync::Mutex<Option<()>>>) -> anyhow::Result<String> {
+pub async fn browser_close(
+    _session: Arc<tokio::sync::Mutex<Option<()>>>,
+) -> anyhow::Result<String> {
     Err(anyhow::anyhow!(
         "browser feature not enabled. Rebuild blazer-core with --features browser"
     ))

@@ -55,6 +55,44 @@ pub fn parse_tool_calls(text: &str) -> Vec<ToolCallRequest> {
             }
             remaining = &after_open[end + close_len..];
         } else {
+            // Fallback for truncated/cut-off tool calls: parse the rest of the text
+            let json_str = after_open.trim();
+            let parsed = serde_json::from_str::<serde_json::Value>(json_str)
+                .ok()
+                .or_else(|| {
+                    let repaired = repair_json_strings(json_str);
+                    serde_json::from_str::<serde_json::Value>(&repaired).ok()
+                })
+                .or_else(|| {
+                    // Try to repair incomplete JSON by appending missing brackets/quotes
+                    let repaired_incomp = json_str.to_string();
+                    for suffix in ["}", "\"}", "\"]}", "\"]}}", "\"}}"] {
+                        let candidate = format!("{}{}", repaired_incomp, suffix);
+                        let candidate_repaired = repair_json_strings(&candidate);
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&candidate_repaired) {
+                            return Some(v);
+                        }
+                    }
+                    None
+                });
+
+            if let Some(val) = parsed {
+                tracing::debug!(
+                    name = val["name"].as_str().unwrap_or("?"),
+                    "truncated tool_call parsed ok"
+                );
+                let name = val["name"].as_str().unwrap_or("").to_string();
+                let args = val
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Object(Default::default()));
+                if !name.is_empty() {
+                    calls.push(ToolCallRequest {
+                        name,
+                        arguments: args,
+                    });
+                }
+            }
             break;
         }
     }

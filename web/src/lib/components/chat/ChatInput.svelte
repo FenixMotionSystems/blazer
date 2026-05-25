@@ -52,6 +52,20 @@
   function removeAtt(i: number) {
     pending = pending.filter((_, idx) => idx !== i);
   }
+  function attachmentPreviewUrl(att: Attachment): string | undefined {
+    if (att.previewUrl) return att.previewUrl;
+    if (!att.id || !app.activeChatId) return undefined;
+    const base = conn.config.serverUrl.replace(/\/$/, '');
+    return `${base}/api/files/download/${app.activeChatId}/${att.id}`;
+  }
+  function previewAtt(att: Attachment) {
+    if (att.type !== 'img' && att.type !== 'pdf' && att.type !== 'aud') return;
+    app.modal = {
+      type: att.type,
+      name: att.name,
+      url: attachmentPreviewUrl(att),
+    };
+  }
 
   async function onPaste(e: ClipboardEvent) {
     const items = e.clipboardData?.items;
@@ -89,14 +103,16 @@
       if (!res.ok) throw new Error('Upload failed');
       const data = await res.json();
       for (const f of data.files) {
+        const id = f.id;
         addAttachment({
-          id: f.id,
+          id,
           type: classifyToAttachType(f.kind),
           name: f.originalName ?? f.original_name ?? 'upload',
           size: formatBytes(f.sizeBytes ?? f.size_bytes ?? 0),
           mimeType: f.mimeType ?? f.mime_type,
           kind: f.kind,
           relativePath: f.relativePath ?? f.relative_path,
+          previewUrl: id ? `${conn.config.serverUrl.replace(/\/$/, '')}/api/files/download/${sessionId}/${id}` : undefined,
         });
       }
     } catch (err) {
@@ -178,10 +194,27 @@
     {#if pending.length > 0}
       <div class="pending-atts">
         {#each pending as att, i}
-          <span class="att-chip {CHIP_COLOR[att.type] ?? 'chip-accent'}">
+          <button
+            type="button"
+            class="att-chip {CHIP_COLOR[att.type] ?? 'chip-accent'}"
+            onclick={() => previewAtt(att)}
+            title={att.type === 'img' || att.type === 'pdf' || att.type === 'aud' ? att.name : undefined}
+          >
             {CHIP_ICON[att.type] ?? '📎'} {att.name}
-            <button class="chip-rm" onclick={() => removeAtt(i)}>×</button>
-          </span>
+            <span
+              class="chip-rm"
+              role="button"
+              tabindex="0"
+              aria-label="Remove attachment"
+              onclick={(event) => { event.stopPropagation(); removeAtt(i); }}
+              onkeydown={(event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  removeAtt(i);
+                }
+              }}>×</span>
+          </button>
         {/each}
       </div>
     {/if}
@@ -275,6 +308,7 @@
   padding: 3px 8px; border-radius: 20px;
   font-size: 11.5px; font-weight: 500;
   border: 1px solid transparent;
+  font-family: inherit; cursor: pointer;
   animation: scale-pop 0.2s ease-out;
 }
 .chip-rm {
@@ -336,4 +370,3 @@ textarea::placeholder { color: var(--text-3); }
   .input-card { border-radius: 14px; }
 }
 </style>
-

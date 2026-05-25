@@ -107,13 +107,18 @@ pub struct Agent {
     // Rewind store for file snapshots
     rewind_store: crate::tools::rewind::RewindStore,
 
- // For subagent async completion notifications
+    // For subagent async completion notifications
     parent_injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     // Map of session_id -> injection sender for running async subagents
-    running_subagents: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>>>,
+    running_subagents: std::sync::Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>,
+        >,
+    >,
     // Bridge channel: child swarm agent events are forwarded here for TUI routing.
     // Tagged as (child_session_id, AgentMessage) to match session_events_tx format.
-    swarm_events_tx: Option<tokio::sync::mpsc::UnboundedSender<(String, crate::protocol::AgentMessage)>>,
+    swarm_events_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<(String, crate::protocol::AgentMessage)>>,
 
     // Active swarm context (Some only when permission_mode == Swarm)
     swarm_context: Option<crate::swarm::SwarmContext>,
@@ -306,6 +311,10 @@ impl Agent {
                 "Work decisively and efficiently. Coordinate the swarm and synthesize results."
             ),
         }
+    }
+
+    pub fn set_permission_mode(&mut self, mode: PermissionMode) {
+        self.permission_mode = mode;
     }
 
     pub fn state(&self) -> &AgentState {
@@ -759,12 +768,7 @@ impl Agent {
             ToolType::PlanList => {
                 let mut entries: Vec<String> = std::fs::read_dir(&self.plans_dir)?
                     .filter_map(|e| e.ok())
-                    .filter(|e| {
-                        e.path()
-                            .extension()
-                            .and_then(|ext| ext.to_str())
-                            == Some("md")
-                    })
+                    .filter(|e| e.path().extension().and_then(|ext| ext.to_str()) == Some("md"))
                     .filter_map(|e| {
                         let path = e.path();
                         let filename = path.file_name()?.to_str()?.to_string();
@@ -830,8 +834,16 @@ impl Agent {
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
                     .join("-");
-                let slug = if slug.is_empty() { "plan".to_string() } else { slug };
-                let slug = if slug.len() > 80 { slug[..80].to_string() } else { slug };
+                let slug = if slug.is_empty() {
+                    "plan".to_string()
+                } else {
+                    slug
+                };
+                let slug = if slug.len() > 80 {
+                    slug[..80].to_string()
+                } else {
+                    slug
+                };
                 let filename = format!("{}.md", slug);
                 let path = self.plans_dir.join(&filename);
                 std::fs::write(&path, content)?;
@@ -929,6 +941,7 @@ impl Agent {
         let mut total_duration_ms: u64 = 0;
         let mut last_call_input_tokens: u64 = 0;
         let mut last_call_output_tokens: u64 = 0;
+        let mut thinking_only_retries: usize = 0;
 
         for _iter in 0..max_iter {
             // Drain non-interrupting host messages (Reminder → pending_system_reminders, Steer → steer_pending)
@@ -941,7 +954,10 @@ impl Agent {
                     steer_text
                 );
                 let ts = now_ts();
-                let _ = self.append_session_entry(&SessionEntry::User { content: wrapped.clone(), ts });
+                let _ = self.append_session_entry(&SessionEntry::User {
+                    content: wrapped.clone(),
+                    ts,
+                });
                 self.history.push(ChatMessage::text("user", wrapped));
             }
 
@@ -1001,9 +1017,10 @@ impl Agent {
                 top_k: self.generation.top_k,
                 presence_penalty: self.generation.presence_penalty,
                 min_p: self.generation.min_p,
-                chat_template_kwargs: self.generation.enable_thinking.map(|t| {
-                    serde_json::json!({"enable_thinking": t})
-                }),
+                chat_template_kwargs: self
+                    .generation
+                    .enable_thinking
+                    .map(|t| serde_json::json!({"enable_thinking": t})),
             };
 
             // 3. Stream completion
@@ -1170,6 +1187,19 @@ impl Agent {
             // 5. Parse tool calls
             let tool_calls = parse_tool_calls(&full_response);
             if tool_calls.is_empty() {
+                let visible_response = strip_model_internal_blocks(&full_response);
+                if visible_response.trim().is_empty()
+                    && !full_thinking.trim().is_empty()
+                    && thinking_only_retries < 1
+                {
+                    thinking_only_retries += 1;
+                    self.history.push(ChatMessage::text(
+                        "user",
+                        "[System note: your previous assistant turn contained reasoning only, with no visible answer and no tool_call. Continue now. If the user asked for an action, emit one valid <tool_call> outside any <think> block; otherwise answer visibly.]",
+                    ));
+                    continue;
+                }
+                thinking_only_retries = 0;
                 if self.permission_mode == PermissionMode::Plan
                     && !full_response.trim().is_empty()
                     && !user_input.trim().is_empty()
@@ -1249,7 +1279,8 @@ impl Agent {
                     continue;
                 }
 
-                let requires_approval = self.tool_requires_approval(&tool_type) || doom_loop_detected;
+                let requires_approval =
+                    self.tool_requires_approval(&tool_type) || doom_loop_detected;
                 let mut approval_origin = if requires_approval {
                     "pending_user_approval".to_string()
                 } else {
@@ -1472,7 +1503,7 @@ impl Agent {
                     } else {
                         "Error: MCP is not configured for this agent run.".to_string()
                     }
-             } else if tool_type == ToolType::SubAgent {
+                } else if tool_type == ToolType::SubAgent {
                     self.handle_subagent_call(&call.arguments).await
                 } else if tool_type == ToolType::SubAgentInject {
                     self.handle_subagent_inject(&call.arguments).await
@@ -1790,7 +1821,9 @@ impl Agent {
     /// Drain non-interrupting messages from host_rx. Call at the top of each agent loop iteration.
     /// Handles: HostMessage::Reminder → pending_system_reminders, HostMessage::Steer → steer_pending.
     pub(crate) fn drain_host_reminders(&mut self) {
-        let Some(ref mut hrx) = self.host_rx else { return };
+        let Some(ref mut hrx) = self.host_rx else {
+            return;
+        };
         while let Ok(msg) = hrx.try_recv() {
             match msg {
                 HostMessage::Reminder { text } => {
@@ -1895,6 +1928,24 @@ impl Agent {
             }
         }
 
+        // Strip <think>/<thinking> blocks before parsing — local models may
+        // include reasoning traces that are not part of the structured output.
+        let summary_xml = {
+            let mut s = summary_xml.clone();
+            for tag in &["<think>", "<thinking>"] {
+                let close = tag.replacen('<', "</", 1);
+                while let (Some(open_pos), Some(close_pos)) = (s.find(tag), s.find(close.as_str()))
+                {
+                    if open_pos < close_pos {
+                        s.drain(open_pos..close_pos + close.len());
+                    } else {
+                        break;
+                    }
+                }
+            }
+            s.trim().to_string()
+        };
+
         let summary = match parse_compaction_output(
             &summary_xml,
             compacted.len(),
@@ -1946,30 +1997,44 @@ impl Agent {
         Ok(())
     }
 
-// SubAgent — spawn a focused child agent session
+    // SubAgent — spawn a focused child agent session
     // -------------------------------------------------------------------------
 
     async fn handle_subagent_call(&self, args: &serde_json::Value) -> String {
         let profile_name = args.get("profile").and_then(|v| v.as_str());
-        let (agent_type_str, child_provider, profile_gen_override): (String, Arc<dyn LlmProvider>, Option<GenerationConfig>) =
-            if let Some(pname) = profile_name {
-                match self.user_profiles.get(pname) {
-                    None => return format!("sub_agent: unknown profile '{pname}'"),
-                    Some(profile) => {
-                        let provider = match &profile.provider {
+        let (agent_type_str, child_provider, profile_gen_override): (
+            String,
+            Arc<dyn LlmProvider>,
+            Option<GenerationConfig>,
+        ) = if let Some(pname) = profile_name {
+            match self.user_profiles.get(pname) {
+                None => return format!("sub_agent: unknown profile '{pname}'"),
+                Some(profile) => {
+                    let provider =
+                        match &profile.provider {
                             Some(pid) => match self.provider_catalog.get(pid) {
                                 Some(cfg) => blazer_common::llm::create_provider(cfg.clone()),
-                                None => return format!("sub_agent: provider '{pid}' not found for profile '{pname}'"),
+                                None => return format!(
+                                    "sub_agent: provider '{pid}' not found for profile '{pname}'"
+                                ),
                             },
                             None => Arc::clone(&self.main_provider),
                         };
-                        (profile.base.clone(), provider, Some(profile.generation.clone()))
-                    }
+                    (
+                        profile.base.clone(),
+                        provider,
+                        Some(profile.generation.clone()),
+                    )
                 }
-            } else {
-                let t = args.get("type").and_then(|v| v.as_str()).unwrap_or("execute").to_string();
-                (t, Arc::clone(&self.main_provider), None)
-            };
+            }
+        } else {
+            let t = args
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("execute")
+                .to_string();
+            (t, Arc::clone(&self.main_provider), None)
+        };
         let agent_type = agent_type_str.as_str();
 
         let task = args
@@ -2032,7 +2097,7 @@ impl Agent {
             Err(e) => return format!("sub_agent: failed to build agent: {e}"),
         };
 
- if mode == "async" {
+        if mode == "async" {
             {
                 let mut running = self.running_subagents.lock().unwrap();
                 running.insert(session_id.clone(), inject_tx);
@@ -2067,7 +2132,11 @@ impl Agent {
                     let notification = format!(
                         "[subagent {} completed]\n{}",
                         sid,
-                        if last_msg.is_empty() { "(no output)" } else { &last_msg }
+                        if last_msg.is_empty() {
+                            "(no output)"
+                        } else {
+                            &last_msg
+                        }
                     );
                     let _ = tx.send(notification);
                 }
@@ -2124,13 +2193,9 @@ impl Agent {
         match tx {
             Some(tx) => match tx.send(message) {
                 Ok(_) => format!("Message queued for subagent {session_id}"),
-                Err(_) => format!(
-                    "sub_agent_inject: subagent {session_id} is no longer running"
-                ),
+                Err(_) => format!("sub_agent_inject: subagent {session_id} is no longer running"),
             },
-            None => format!(
-                "sub_agent_inject: no running async subagent with id {session_id}"
-            ),
+            None => format!("sub_agent_inject: no running async subagent with id {session_id}"),
         }
     }
 
@@ -2308,10 +2373,7 @@ impl Agent {
     // -------------------------------------------------------------------------
 
     async fn handle_switch_mode(&mut self, args: &serde_json::Value) -> String {
-        let mode = args
-            .get("mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("swarm");
+        let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("swarm");
         let reason = args
             .get("reason")
             .and_then(|v| v.as_str())
@@ -2365,10 +2427,7 @@ impl Agent {
     }
 
     async fn handle_swarm_message(&self, args: &serde_json::Value) -> String {
-        let target_id = match args
-            .get("target_session_id")
-            .and_then(|v| v.as_str())
-        {
+        let target_id = match args.get("target_session_id").and_then(|v| v.as_str()) {
             Some(id) => id.to_string(),
             None => return "swarm_message: missing target_session_id".into(),
         };
@@ -2419,25 +2478,39 @@ impl Agent {
         };
 
         let profile_name = args.get("profile").and_then(|v| v.as_str());
-        let (agent_type_str, child_provider, profile_gen_override): (String, Arc<dyn LlmProvider>, Option<GenerationConfig>) =
-            if let Some(pname) = profile_name {
-                match self.user_profiles.get(pname) {
-                    None => return format!("swarm_spawn: unknown profile '{pname}'"),
-                    Some(profile) => {
-                        let provider = match &profile.provider {
+        let (agent_type_str, child_provider, profile_gen_override): (
+            String,
+            Arc<dyn LlmProvider>,
+            Option<GenerationConfig>,
+        ) = if let Some(pname) = profile_name {
+            match self.user_profiles.get(pname) {
+                None => return format!("swarm_spawn: unknown profile '{pname}'"),
+                Some(profile) => {
+                    let provider =
+                        match &profile.provider {
                             Some(pid) => match self.provider_catalog.get(pid) {
                                 Some(cfg) => blazer_common::llm::create_provider(cfg.clone()),
-                                None => return format!("swarm_spawn: provider '{pid}' not found for profile '{pname}'"),
+                                None => return format!(
+                                    "swarm_spawn: provider '{pid}' not found for profile '{pname}'"
+                                ),
                             },
                             None => Arc::clone(&self.main_provider),
                         };
-                        (profile.base.clone(), provider, Some(profile.generation.clone()))
-                    }
+                    (
+                        profile.base.clone(),
+                        provider,
+                        Some(profile.generation.clone()),
+                    )
                 }
-            } else {
-                let t = args.get("agent_type").and_then(|v| v.as_str()).unwrap_or("execute").to_string();
-                (t, Arc::clone(&self.main_provider), None)
-            };
+            }
+        } else {
+            let t = args
+                .get("agent_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("execute")
+                .to_string();
+            (t, Arc::clone(&self.main_provider), None)
+        };
         let agent_type = agent_type_str.as_str();
 
         let session_id = uuid::Uuid::new_v4().to_string();
@@ -2511,8 +2584,7 @@ impl Agent {
 
         let obj = objective.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = tokio::runtime::Handle::current()
-                .block_on(child.run_autonomous_loop(obj));
+            let _ = tokio::runtime::Handle::current().block_on(child.run_autonomous_loop(obj));
         });
 
         format!("{{\"session_id\": \"{}\"}}", session_id)
@@ -2709,6 +2781,20 @@ impl ThinkingParser {
                         self.pending = self.pending[pos + "</think>".len()..].to_string();
                         self.state = ParseState::Normal;
                     } else {
+                        // Check if the LLM forgot to close </think> but started a tool call
+                        let tc = self.pending.find("<tool_call>");
+                        let ta = self.pending.find("<tool_action>");
+                        if let Some(pos_tool) = tc.or(ta) {
+                            if pos_tool > 0 {
+                                out.push(AgentMessage::ThinkingChunk(
+                                    self.pending[..pos_tool].to_string(),
+                                ));
+                            }
+                            self.pending = self.pending[pos_tool..].to_string();
+                            self.state = ParseState::Normal;
+                            continue;
+                        }
+
                         let hold = suffix_prefix_len(&self.pending, "</think>");
                         let safe = self.pending.len() - hold;
                         if safe > 0 {
@@ -2781,12 +2867,13 @@ fn build_profile_listing(profiles: &BTreeMap<String, crate::UserAgentProfile>) -
     if profiles.is_empty() {
         return String::new();
     }
-    let mut lines = vec![
-        "\n\n---\nAvailable agent profiles (from user config):".to_string(),
-    ];
+    let mut lines = vec!["\n\n---\nAvailable agent profiles (from user config):".to_string()];
     for (name, profile) in profiles {
         let provider_str = profile.provider.as_deref().unwrap_or("default provider");
-        lines.push(format!("- {} (base: {}, provider: {})", name, profile.base, provider_str));
+        lines.push(format!(
+            "- {} (base: {}, provider: {})",
+            name, profile.base, provider_str
+        ));
     }
     lines.push("\nUse the `profile` field in sub_agent or swarm_spawn to select a profile. Omit to use the default provider.".to_string());
     lines.join("\n")
@@ -2805,7 +2892,7 @@ pub struct AgentBuilder {
     session_store_dir: Option<PathBuf>,
     workspace_root: Option<PathBuf>,
     compaction_config: CompactionConfig,
-   hooks: Vec<Arc<dyn AgentHook>>,
+    hooks: Vec<Arc<dyn AgentHook>>,
     mcp_executor: Option<Arc<dyn McpToolExecutor>>,
     mcp_tools: Vec<McpToolEntry>,
     mcp_summary_hint: Option<String>,
@@ -2820,7 +2907,8 @@ pub struct AgentBuilder {
     user_generation: Option<UserAgentGenerationConfig>,
     exa_api_key: Option<String>,
     server_tool_base_url: Option<String>,
-    swarm_events_tx: Option<tokio::sync::mpsc::UnboundedSender<(String, crate::protocol::AgentMessage)>>,
+    swarm_events_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<(String, crate::protocol::AgentMessage)>>,
     provider_catalog: std::collections::HashMap<String, blazer_common::llm::ProviderConfig>,
     profile_generation_override: Option<GenerationConfig>,
 }
@@ -2840,7 +2928,7 @@ impl AgentBuilder {
             session_store_dir: None,
             workspace_root: None,
             compaction_config: CompactionConfig::default(),
-     hooks: Vec::new(),
+            hooks: Vec::new(),
             mcp_executor: None,
             mcp_tools: Vec::new(),
             mcp_summary_hint: None,
@@ -3017,7 +3105,7 @@ impl AgentBuilder {
         self
     }
 
-  pub fn mcp_summary_hint(mut self, hint: String) -> Self {
+    pub fn mcp_summary_hint(mut self, hint: String) -> Self {
         self.mcp_summary_hint = Some(hint);
         self
     }
@@ -3035,7 +3123,10 @@ impl AgentBuilder {
         self
     }
 
-    pub fn provider_catalog(mut self, catalog: std::collections::HashMap<String, blazer_common::llm::ProviderConfig>) -> Self {
+    pub fn provider_catalog(
+        mut self,
+        catalog: std::collections::HashMap<String, blazer_common::llm::ProviderConfig>,
+    ) -> Self {
         self.provider_catalog = catalog;
         self
     }
@@ -3062,14 +3153,14 @@ impl AgentBuilder {
             hooks,
             mcp_executor,
             mcp_tools,
-        mcp_summary_hint,
+            mcp_summary_hint,
             is_subagent,
             agent_definition,
             host_rx,
             injection_rx,
             injection_tx: _injection_tx,
             cancel_token,
-         model_name,
+            model_name,
             provider_id,
             user_generation,
             exa_api_key,
@@ -3168,21 +3259,23 @@ impl AgentBuilder {
             system_prompt
         };
 
-    let prompt_tools = prompt_tools_from_host_manifest(host_capabilities_manifest.as_deref());
-    let mut prompt_tools = prompt_tools;
+        let prompt_tools = prompt_tools_from_host_manifest(host_capabilities_manifest.as_deref());
+        let mut prompt_tools = prompt_tools;
         if mcp_summary_hint.is_some() && !prompt_tools.contains(&ToolType::McpCall) {
             prompt_tools.push(ToolType::McpCall);
         }
         if is_subagent {
-            prompt_tools.retain(|t| !matches!(
-                t,
-                ToolType::SubAgent
-                    | ToolType::SubAgentInject
-                    | ToolType::AskUser
-                    | ToolType::OracleCall
-                    | ToolType::SwarmSpawn
-                    | ToolType::SwitchMode
-            ));
+            prompt_tools.retain(|t| {
+                !matches!(
+                    t,
+                    ToolType::SubAgent
+                        | ToolType::SubAgentInject
+                        | ToolType::AskUser
+                        | ToolType::OracleCall
+                        | ToolType::SwarmSpawn
+                        | ToolType::SwitchMode
+                )
+            });
         }
         // If the current model already supports vision natively, hide image_analysis:
         // the model can see images as content blocks directly and doesn't need to
@@ -3206,7 +3299,7 @@ impl AgentBuilder {
             Some(full_system_prompt.as_str()),
         );
 
-     // Create internal channel for tool-generated notifications (background task completions).
+        // Create internal channel for tool-generated notifications (background task completions).
         // The builder's external injection_tx (if any) is kept separate for other use cases.
         let (tool_tx, tool_rx) = mpsc::unbounded_channel::<String>();
         let parent_injection_tx = tool_tx.clone();
@@ -3217,7 +3310,10 @@ impl AgentBuilder {
                 .as_ref()
                 .map(|d| d.generation.clone())
                 .unwrap_or_default();
-            let agent_name = agent_definition.as_ref().map(|d| d.name.as_str()).unwrap_or("");
+            let agent_name = agent_definition
+                .as_ref()
+                .map(|d| d.name.as_str())
+                .unwrap_or("");
             let merged = if let Some(ref ucfg) = user_generation {
                 let with_defaults = builtin.merge(ucfg.defaults.clone());
                 with_defaults.merge(ucfg.per_type.get(agent_name).cloned().unwrap_or_default())
@@ -3244,7 +3340,7 @@ impl AgentBuilder {
                     image_analysis_runtime,
                 );
                 te.injection_tx = Some(tool_tx);
-             te.set_exa_api_key(exa_api_key);
+                te.set_exa_api_key(exa_api_key);
                 te.set_server_tool_base_url(server_tool_base_url);
                 te.set_mcp_tools(mcp_tools);
                 te
@@ -3272,11 +3368,13 @@ impl AgentBuilder {
             cancel: cancel_token.unwrap_or_else(CancellationToken::new),
             injection_rx,
             tool_injection_rx: Some(tool_rx),
-         files_read_this_session: std::collections::HashSet::new(),
+            files_read_this_session: std::collections::HashSet::new(),
             oracle_call_count: 0,
             rewind_store: crate::tools::rewind::RewindStore::new(),
             parent_injection_tx: Some(parent_injection_tx),
-            running_subagents: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            running_subagents: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             swarm_events_tx,
             swarm_context: None,
             model_name,
@@ -3442,6 +3540,21 @@ fn extract_tool_result_images(block: &str) -> (String, Vec<ImageAttachment>) {
             continue;
         }
         let line = lines[i];
+        // Standalone data URL (e.g. browser_screenshot output): lift as image attachment
+        // and strip the base64 blob from the text so it isn't tokenised as a string.
+        if line.starts_with("data:image/") {
+            let mime = line
+                .strip_prefix("data:")
+                .and_then(|s| s.split(';').next())
+                .unwrap_or("image/png")
+                .to_string();
+            images.push(ImageAttachment {
+                path: line.to_string(),
+                mime_type: mime,
+            });
+            i += 1;
+            continue;
+        }
         if let Some(path) = line.strip_prefix("path: ") {
             let path = path.trim();
             // Peek ahead: if the next line is a data URL, consume it as an image
@@ -3454,6 +3567,9 @@ fn extract_tool_result_images(block: &str) -> (String, Vec<ImageAttachment>) {
                     continue;
                 }
             }
+            if looks_like_image_path(path) {
+                images.push(ImageAttachment::from_path(path));
+            }
         }
         cleaned_lines.push(line);
         i += 1;
@@ -3462,31 +3578,116 @@ fn extract_tool_result_images(block: &str) -> (String, Vec<ImageAttachment>) {
     (cleaned_lines.join("\n"), images)
 }
 
+fn looks_like_image_path(path: &str) -> bool {
+    matches!(
+        path.rsplit('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+    )
+}
+
+fn strip_model_internal_blocks(content: &str) -> String {
+    let mut out = content.to_string();
+    for tag in ["think", "thinking", "tool_call", "tool_action"] {
+        out = strip_named_tag_blocks(&out, tag);
+    }
+    out
+}
+
+fn strip_named_tag_blocks(content: &str, tag: &str) -> String {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let mut output = content.to_string();
+
+    loop {
+        let Some(start) = output.find(&open) else {
+            break;
+        };
+        let search_from = start + open.len();
+        let Some(end_rel) = output[search_from..].find(&close) else {
+            output.truncate(start);
+            break;
+        };
+        let end = search_from + end_rel + close.len();
+        output.replace_range(start..end, "");
+    }
+
+    output
+}
+
+#[cfg(test)]
+mod image_tool_result_tests {
+    use super::*;
+
+    #[test]
+    fn path_only_image_result_becomes_image_attachment() {
+        let (clean, images) = extract_tool_result_images(
+            "[Tool: browser_screenshot]\npath: /tmp/blazer-browser-screenshot-1.jpg\nsize_bytes: 123\n",
+        );
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].path, "/tmp/blazer-browser-screenshot-1.jpg");
+        assert!(clean.contains("path: /tmp/blazer-browser-screenshot-1.jpg"));
+    }
+
+    #[test]
+    fn strips_thinking_only_visible_content() {
+        let visible = strip_model_internal_blocks("<think>Let's do it.</think>");
+        assert!(visible.trim().is_empty());
+    }
+}
+
 #[cfg(test)]
 mod profile_listing_tests {
     use super::*;
-    use crate::{UserAgentProfile, UserAgentGenerationConfig};
+    use crate::{UserAgentGenerationConfig, UserAgentProfile};
 
     #[test]
     fn profile_listing_appended_to_system_prompt() {
         let mut profiles: BTreeMap<String, UserAgentProfile> = BTreeMap::new();
-        profiles.insert("fast-explore".into(), UserAgentProfile {
-            base: "explore".into(),
-            provider: Some("deepseek".into()),
+        profiles.insert(
+            "fast-explore".into(),
+            UserAgentProfile {
+                base: "explore".into(),
+                provider: Some("deepseek".into()),
+                ..Default::default()
+            },
+        );
+        profiles.insert(
+            "local-exec".into(),
+            UserAgentProfile {
+                base: "execute".into(),
+                provider: None,
+                ..Default::default()
+            },
+        );
+        let ucfg = UserAgentGenerationConfig {
+            profiles,
             ..Default::default()
-        });
-        profiles.insert("local-exec".into(), UserAgentProfile {
-            base: "execute".into(),
-            provider: None,
-            ..Default::default()
-        });
-        let ucfg = UserAgentGenerationConfig { profiles, ..Default::default() };
+        };
         let listing = build_profile_listing(&ucfg.profiles);
-        assert!(listing.contains("fast-explore"), "listing must include 'fast-explore'");
-        assert!(listing.contains("explore"), "listing must include base type");
-        assert!(listing.contains("deepseek"), "listing must include provider id");
-        assert!(listing.contains("local-exec"), "listing must include 'local-exec'");
-        assert!(listing.contains("default provider"), "listing must note default provider");
+        assert!(
+            listing.contains("fast-explore"),
+            "listing must include 'fast-explore'"
+        );
+        assert!(
+            listing.contains("explore"),
+            "listing must include base type"
+        );
+        assert!(
+            listing.contains("deepseek"),
+            "listing must include provider id"
+        );
+        assert!(
+            listing.contains("local-exec"),
+            "listing must include 'local-exec'"
+        );
+        assert!(
+            listing.contains("default provider"),
+            "listing must note default provider"
+        );
     }
 }
 

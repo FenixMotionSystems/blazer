@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use blazer_common::llm::{ChatInput, ChatMessage, StreamEvent};
+use blazer_common::llm::{ChatInput, ChatMessage, ImageAttachment, StreamEvent};
 use blazer_common::provider_error::{classify, is_retryable};
 use blazer_common::retry::{backoff_delay, RetryConfig};
 use futures::stream;
@@ -42,6 +42,12 @@ enum OpenAiContent {
 struct OpenAiContentPart {
     #[serde(default)]
     text: Option<String>,
+    image_url: Option<OpenAiImageUrl>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiImageUrl {
+    url: String,
 }
 
 pub async fn relay_chat_completions(
@@ -261,26 +267,53 @@ fn split_messages(messages: Vec<OpenAiChatMessage>) -> (String, Vec<ChatMessage>
     let mut turns = Vec::new();
 
     for message in messages {
-        let content = message.content.map(content_text).unwrap_or_default();
-        if message.role == "system" {
-            if !content.trim().is_empty() {
-                system_parts.push(content);
+        let role = message.role;
+        match message.content {
+            None => {}
+            Some(OpenAiContent::Text(text)) => {
+                if role == "system" {
+                    if !text.trim().is_empty() {
+                        system_parts.push(text);
+                    }
+                } else {
+                    turns.push(ChatMessage::text(role, text));
+                }
             }
-        } else {
-            turns.push(ChatMessage::text(message.role, content));
+            Some(OpenAiContent::Parts(parts)) => {
+                let mut text_parts: Vec<String> = Vec::new();
+                let mut images: Vec<ImageAttachment> = Vec::new();
+                for part in parts {
+                    if let Some(text) = part.text {
+                        if !text.is_empty() {
+                            text_parts.push(text);
+                        }
+                    }
+                    if let Some(img) = part.image_url {
+                        let mime_type = if img.url.starts_with("data:image/jpeg") || img.url.starts_with("data:image/jpg") {
+                            "image/jpeg"
+                        } else if img.url.starts_with("data:image/webp") {
+                            "image/webp"
+                        } else if img.url.starts_with("data:image/gif") {
+                            "image/gif"
+                        } else {
+                            "image/png"
+                        };
+                        images.push(ImageAttachment { path: img.url, mime_type: mime_type.to_string() });
+                    }
+                }
+                let content = text_parts.join("\n");
+                if role == "system" {
+                    if !content.trim().is_empty() {
+                        system_parts.push(content);
+                    }
+                } else if images.is_empty() {
+                    turns.push(ChatMessage::text(role, content));
+                } else {
+                    turns.push(ChatMessage::with_images(role, content, images));
+                }
+            }
         }
     }
 
     (system_parts.join("\n\n"), turns)
-}
-
-fn content_text(content: OpenAiContent) -> String {
-    match content {
-        OpenAiContent::Text(text) => text,
-        OpenAiContent::Parts(parts) => parts
-            .into_iter()
-            .filter_map(|part| part.text)
-            .collect::<Vec<_>>()
-            .join("\n"),
-    }
 }

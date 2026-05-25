@@ -110,6 +110,21 @@ impl App {
             COMPACTION_RESPONSE_MAX_TOKENS,
         )
         .await?;
+        // Strip <think>...</think> blocks — local models include reasoning traces.
+        let raw_summary = {
+            let mut s = raw_summary;
+            for tag in &["<think>", "<thinking>"] {
+                let close = tag.replacen('<', "</", 1);
+                while let (Some(open_pos), Some(close_pos)) = (s.find(tag), s.find(close.as_str())) {
+                    if open_pos < close_pos {
+                        s.drain(open_pos..close_pos + close.len());
+                    } else {
+                        break;
+                    }
+                }
+            }
+            s.trim().to_string()
+        };
         let summary = parse_compaction_output(
             &raw_summary,
             compacted_messages,

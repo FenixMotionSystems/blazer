@@ -272,6 +272,7 @@ impl App {
         tool_id: String,
         tool_name: String,
         args: serde_json::Value,
+        requires_approval: bool,
     ) {
         let s = match self
             .active_session_id
@@ -284,6 +285,13 @@ impl App {
         // Direct mode: if the agent marked the request as not requiring approval,
         // it is already executing. Do not enqueue a stale approval message.
         if s.agent_host_tx.is_some() && self.server_ws_tx.is_none() {
+            if requires_approval {
+                if let Some(tx) = &s.agent_host_tx {
+                    let _ = tx.send(HostMessage::ApproveTool {
+                        tool_id: tool_id.clone(),
+                    });
+                }
+            }
             return;
         }
 

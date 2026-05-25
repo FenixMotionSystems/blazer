@@ -130,7 +130,7 @@ pub enum ToolType {
     /// Read the full content of a specific plan file by filename.
     PlanRead,
     /// Create or overwrite a plan file (upsert by title slug).
-   PlanWrite,
+    PlanWrite,
 
     // --- Memory ---
     /// Build a JSON index of memory files (headers + line ranges) for a given scope.
@@ -203,7 +203,7 @@ pub enum ToolType {
     BrowserNavigate,
 
     /// Capture a screenshot of the browser page (full-page or element).
-    /// Requires `browser` feature. Returns PNG as data URL.
+    /// Requires `browser` feature. Returns a compact image file path.
     BrowserScreenshot,
 
     /// Click on an element (by CSS selector) or at coordinates.
@@ -367,7 +367,9 @@ impl ToolType {
             "super_shell_spawn" | "SuperShellSpawn" => Some(Self::SuperShellSpawn),
             "super_shell_write" | "SuperShellWrite" => Some(Self::SuperShellWrite),
             "super_shell_read" | "SuperShellRead" => Some(Self::SuperShellRead),
-            "super_shell_list_executions" | "SuperShellListExecutions" => Some(Self::SuperShellListExecutions),
+            "super_shell_list_executions" | "SuperShellListExecutions" => {
+                Some(Self::SuperShellListExecutions)
+            }
             "super_shell_kill" | "SuperShellKill" => Some(Self::SuperShellKill),
             "screenshot" | "Screenshot" => Some(Self::Screenshot),
             "mouse_move" | "MouseMove" => Some(Self::MouseMove),
@@ -464,7 +466,7 @@ impl ToolType {
             Self::TypeText => "Type a string of text as keyboard input",
             Self::BrowserOpen => "Open a headed Chromium browser, optionally loading an initial URL",
             Self::BrowserNavigate => "Navigate the open browser to a URL and return the page title",
-            Self::BrowserScreenshot => "Capture a PNG screenshot of the browser page or a specific element",
+            Self::BrowserScreenshot => "Capture a compact browser screenshot file path for a page or specific element",
             Self::BrowserClick => "Click on a CSS selector element or at (x, y) coordinates in the browser",
             Self::BrowserType => "Type text into the focused element or a CSS selector in the browser",
             Self::BrowserEvaluate => "Evaluate JavaScript in the browser page context and return the result",
@@ -626,7 +628,15 @@ impl ToolType {
 
     /// Tools that are internal (not directly callable by user, used by agent).
     pub fn is_internal(&self) -> bool {
-        matches!(self, Self::SubAgent | Self::SubAgentInject | Self::AskUser | Self::SwarmSpawn | Self::SwarmMessage | Self::SwitchMode)
+        matches!(
+            self,
+            Self::SubAgent
+                | Self::SubAgentInject
+                | Self::AskUser
+                | Self::SwarmSpawn
+                | Self::SwarmMessage
+                | Self::SwitchMode
+        )
     }
 
     /// Tools that are always executed server-side (even when client has `executes_tools = true`).
@@ -654,7 +664,7 @@ impl ToolType {
             Self::WebFetch,
             Self::WebSearch,
             Self::ImageAnalysis,
-           Self::SubAgent,
+            Self::SubAgent,
             Self::SubAgentInject,
             Self::SwarmSpawn,
             Self::SwarmMessage,
@@ -1950,7 +1960,7 @@ impl ToolType {
                 "examples": [{ "url": "https://docs.rs/tokio" }]
             }),
             Self::BrowserScreenshot => serde_json::json!({
-                "summary": "Capture the browser page as a PNG data URL, usable with vision.",
+                "summary": "Capture the browser page as a compact image file path, usable with vision.",
                 "whenToUse": ["Inspect visual state, verify a form, see layout at a viewport size."],
                 "avoidWhen": ["No browser is open."],
                 "examples": [
@@ -2219,14 +2229,20 @@ mod tests {
     fn sub_agent_schema_has_profile_field() {
         let schema = ToolType::SubAgent.parameters_schema();
         let props = schema["properties"].as_object().unwrap();
-        assert!(props.contains_key("profile"), "sub_agent schema must have 'profile' field");
+        assert!(
+            props.contains_key("profile"),
+            "sub_agent schema must have 'profile' field"
+        );
     }
 
     #[test]
     fn swarm_spawn_schema_has_profile_field() {
         let schema = ToolType::SwarmSpawn.parameters_schema();
         let props = schema["properties"].as_object().unwrap();
-        assert!(props.contains_key("profile"), "swarm_spawn schema must have 'profile' field");
+        assert!(
+            props.contains_key("profile"),
+            "swarm_spawn schema must have 'profile' field"
+        );
     }
 
     #[test]
@@ -2700,7 +2716,7 @@ impl AppToolConfig {
                 ToolType::WebSearch,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
-               ToolType::SubAgent,
+                ToolType::SubAgent,
                 ToolType::SubAgentInject,
                 ToolType::SwarmSpawn,
                 ToolType::SwarmMessage,
@@ -2773,7 +2789,7 @@ impl AppToolConfig {
                 ToolType::WebSearch,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
-              ToolType::SubAgent,
+                ToolType::SubAgent,
                 ToolType::SubAgentInject,
                 ToolType::SwarmSpawn,
                 ToolType::SwarmMessage,
@@ -3173,4 +3189,3 @@ impl ToolPermissions {
         true
     }
 }
-
