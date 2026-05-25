@@ -193,6 +193,47 @@ pub enum ToolType {
     /// Requires `computer-use` feature.
     TypeText,
 
+    // --- Browser (headed Chromium control) ---
+    /// Open a headed Chromium browser, optionally navigating to an initial URL.
+    /// Requires `browser` feature. Session persists across calls.
+    BrowserOpen,
+
+    /// Navigate the open browser to a URL.
+    /// Requires `browser` feature.
+    BrowserNavigate,
+
+    /// Capture a screenshot of the browser page (full-page or element).
+    /// Requires `browser` feature. Returns PNG as data URL.
+    BrowserScreenshot,
+
+    /// Click on an element (by CSS selector) or at coordinates.
+    /// Requires `browser` feature.
+    BrowserClick,
+
+    /// Type text into the focused element or a specific selector.
+    /// Requires `browser` feature.
+    BrowserType,
+
+    /// Evaluate JavaScript in the page context and return the result.
+    /// Requires `browser` feature.
+    BrowserEvaluate,
+
+    /// Get the current page's HTML or text content.
+    /// Requires `browser` feature.
+    BrowserContent,
+
+    /// Resize the browser viewport to a preset or custom dimensions.
+    /// Requires `browser` feature.
+    BrowserResize,
+
+    /// Retrieve buffered console log messages from the browser.
+    /// Requires `browser` feature.
+    BrowserConsole,
+
+    /// Close the browser session.
+    /// Requires `browser` feature.
+    BrowserClose,
+
     // --- Backward compatibility alias ---
     /// Legacy alias for Grep. Will be removed in future.
     #[serde(alias = "search")]
@@ -255,6 +296,16 @@ impl ToolType {
             Self::MouseClick => "mouse_click",
             Self::KeyPress => "key_press",
             Self::TypeText => "type_text",
+            Self::BrowserOpen => "browser_open",
+            Self::BrowserNavigate => "browser_navigate",
+            Self::BrowserScreenshot => "browser_screenshot",
+            Self::BrowserClick => "browser_click",
+            Self::BrowserType => "browser_type",
+            Self::BrowserEvaluate => "browser_evaluate",
+            Self::BrowserContent => "browser_content",
+            Self::BrowserResize => "browser_resize",
+            Self::BrowserConsole => "browser_console",
+            Self::BrowserClose => "browser_close",
             Self::Search => "grep", // Legacy → maps to grep
         }
     }
@@ -323,6 +374,16 @@ impl ToolType {
             "mouse_click" | "MouseClick" => Some(Self::MouseClick),
             "key_press" | "KeyPress" => Some(Self::KeyPress),
             "type_text" | "TypeText" => Some(Self::TypeText),
+            "browser_open" | "BrowserOpen" => Some(Self::BrowserOpen),
+            "browser_navigate" | "BrowserNavigate" => Some(Self::BrowserNavigate),
+            "browser_screenshot" | "BrowserScreenshot" => Some(Self::BrowserScreenshot),
+            "browser_click" | "BrowserClick" => Some(Self::BrowserClick),
+            "browser_type" | "BrowserType" => Some(Self::BrowserType),
+            "browser_evaluate" | "BrowserEvaluate" => Some(Self::BrowserEvaluate),
+            "browser_content" | "BrowserContent" => Some(Self::BrowserContent),
+            "browser_resize" | "BrowserResize" => Some(Self::BrowserResize),
+            "browser_console" | "BrowserConsole" => Some(Self::BrowserConsole),
+            "browser_close" | "BrowserClose" => Some(Self::BrowserClose),
             _ => None,
         }
     }
@@ -401,6 +462,16 @@ impl ToolType {
             Self::MouseClick => "Click the mouse at absolute screen coordinates",
             Self::KeyPress => "Press a keyboard key or combination (e.g. 'ctrl+c', 'Return', 'Escape')",
             Self::TypeText => "Type a string of text as keyboard input",
+            Self::BrowserOpen => "Open a headed Chromium browser, optionally loading an initial URL",
+            Self::BrowserNavigate => "Navigate the open browser to a URL and return the page title",
+            Self::BrowserScreenshot => "Capture a PNG screenshot of the browser page or a specific element",
+            Self::BrowserClick => "Click on a CSS selector element or at (x, y) coordinates in the browser",
+            Self::BrowserType => "Type text into the focused element or a CSS selector in the browser",
+            Self::BrowserEvaluate => "Evaluate JavaScript in the browser page context and return the result",
+            Self::BrowserContent => "Retrieve the current page HTML or stripped text content",
+            Self::BrowserResize => "Resize the browser viewport to a preset (mobile/tablet/desktop) or custom size",
+            Self::BrowserConsole => "Return buffered console log messages captured since browser_open",
+            Self::BrowserClose => "Close the browser session and release all resources",
         }
     }
 
@@ -459,6 +530,16 @@ impl ToolType {
             Self::MouseClick => "🖱",
             Self::KeyPress => "⌨",
             Self::TypeText => "⌨",
+            Self::BrowserOpen => "🌐",
+            Self::BrowserNavigate => "🌐",
+            Self::BrowserScreenshot => "📸",
+            Self::BrowserClick => "🖱",
+            Self::BrowserType => "⌨",
+            Self::BrowserEvaluate => "⚡",
+            Self::BrowserContent => "📄",
+            Self::BrowserResize => "📐",
+            Self::BrowserConsole => "📋",
+            Self::BrowserClose => "🔒",
             Self::Search => "🔍", // Legacy alias
         }
     }
@@ -517,10 +598,25 @@ impl ToolType {
                 | Self::MouseClick   // clicks arbitrary UI elements
                 | Self::KeyPress     // sends arbitrary keyboard input
                 | Self::TypeText // types arbitrary text
+                | Self::BrowserOpen   // launches a browser process
+                | Self::BrowserNavigate // navigates to arbitrary URLs
+                | Self::BrowserClick  // clicks arbitrary page elements
+                | Self::BrowserType   // types into page inputs
+                | Self::BrowserEvaluate // executes arbitrary JS
+                | Self::BrowserContent // reads page content
+                | Self::BrowserScreenshot // captures browser screen
+                | Self::BrowserResize
+                | Self::BrowserConsole
+                | Self::BrowserClose
                 | Self::SuperShellSpawn
                 | Self::SuperShellWrite
                 | Self::SuperShellKill
         )
+    }
+
+    /// Alias for is_destructive, used by permissions tests and specs
+    pub fn security_sensitive(&self) -> bool {
+        self.is_destructive()
     }
 
     /// Tools that require network access.
@@ -594,6 +690,16 @@ impl ToolType {
             Self::MouseClick,
             Self::KeyPress,
             Self::TypeText,
+            Self::BrowserOpen,
+            Self::BrowserNavigate,
+            Self::BrowserScreenshot,
+            Self::BrowserClick,
+            Self::BrowserType,
+            Self::BrowserEvaluate,
+            Self::BrowserContent,
+            Self::BrowserResize,
+            Self::BrowserConsole,
+            Self::BrowserClose,
         ]
     }
 
@@ -1467,6 +1573,92 @@ impl ToolType {
                 },
                 "required": ["text"]
             }),
+            Self::BrowserOpen => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "URL to load on open. Omit to start at about:blank." }
+                },
+                "required": []
+            }),
+            Self::BrowserNavigate => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "URL to navigate to" }
+                },
+                "required": ["url"]
+            }),
+            Self::BrowserScreenshot => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "full_page": { "type": "boolean", "description": "Capture full scrollable page (default false)" },
+                    "selector": { "type": "string", "description": "CSS selector of element to screenshot (optional)" }
+                },
+                "required": []
+            }),
+            Self::BrowserClick => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string", "description": "CSS selector of element to click" },
+                    "x": { "type": "integer", "description": "X coordinate (if not using selector)" },
+                    "y": { "type": "integer", "description": "Y coordinate (if not using selector)" }
+                },
+                "required": []
+            }),
+            Self::BrowserType => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "Text to type" },
+                    "selector": { "type": "string", "description": "CSS selector to focus before typing (optional)" }
+                },
+                "required": ["text"]
+            }),
+            Self::BrowserEvaluate => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "script": { "type": "string", "description": "JavaScript expression or statement to evaluate" }
+                },
+                "required": ["script"]
+            }),
+            Self::BrowserContent => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "format": {
+                        "type": "string",
+                        "enum": ["html", "text"],
+                        "description": "Return raw HTML or stripped text (default: text)"
+                    }
+                },
+                "required": []
+            }),
+            Self::BrowserResize => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "preset": {
+                        "type": "string",
+                        "enum": ["mobile", "tablet", "desktop"],
+                        "description": "Preset viewport: mobile=375×667, tablet=768×1024, desktop=1280×800"
+                    },
+                    "width": { "type": "integer", "description": "Custom width in pixels" },
+                    "height": { "type": "integer", "description": "Custom height in pixels" }
+                },
+                "required": []
+            }),
+            Self::BrowserConsole => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "level": {
+                        "type": "string",
+                        "enum": ["error", "warn", "log", "all"],
+                        "description": "Filter by log level (default: all)"
+                    }
+                },
+                "required": []
+            }),
+            Self::BrowserClose => serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
         }
     }
 
@@ -1742,6 +1934,91 @@ impl ToolType {
                     { "text": "hello world" }
                 ]
             }),
+            Self::BrowserOpen => serde_json::json!({
+                "summary": "Launch a headed Chromium browser. Session persists across all browser_* calls until browser_close.",
+                "whenToUse": ["Starting browser automation, web debugging, or visual inspection of a website."],
+                "avoidWhen": ["A browser session is already open — use browser_navigate instead."],
+                "examples": [
+                    { "url": "https://example.com" },
+                    {}
+                ]
+            }),
+            Self::BrowserNavigate => serde_json::json!({
+                "summary": "Navigate to a URL and wait for the page to load.",
+                "whenToUse": ["Changing pages after the browser is already open."],
+                "avoidWhen": ["No browser is open yet — use browser_open first."],
+                "examples": [{ "url": "https://docs.rs/tokio" }]
+            }),
+            Self::BrowserScreenshot => serde_json::json!({
+                "summary": "Capture the browser page as a PNG data URL, usable with vision.",
+                "whenToUse": ["Inspect visual state, verify a form, see layout at a viewport size."],
+                "avoidWhen": ["No browser is open."],
+                "examples": [
+                    {},
+                    { "full_page": true },
+                    { "selector": "#main-content" }
+                ]
+            }),
+            Self::BrowserClick => serde_json::json!({
+                "summary": "Click an element by CSS selector or at (x, y) coordinates.",
+                "whenToUse": ["Pressing buttons, links, checkboxes, or any clickable element."],
+                "avoidWhen": ["No browser open."],
+                "examples": [
+                    { "selector": "button[type=submit]" },
+                    { "x": 400, "y": 300 }
+                ]
+            }),
+            Self::BrowserType => serde_json::json!({
+                "summary": "Type text into the focused or selected input element.",
+                "whenToUse": ["Filling form fields, search boxes, text areas."],
+                "avoidWhen": ["No browser open."],
+                "examples": [
+                    { "text": "hello world", "selector": "input[name=q]" },
+                    { "text": "hello" }
+                ]
+            }),
+            Self::BrowserEvaluate => serde_json::json!({
+                "summary": "Run arbitrary JavaScript in the page context and return the result as JSON.",
+                "whenToUse": ["Reading DOM state, calling page APIs, debugging JS, extracting data."],
+                "avoidWhen": ["No browser open."],
+                "examples": [
+                    { "script": "document.title" },
+                    { "script": "JSON.stringify(Array.from(document.querySelectorAll('a')).map(a => a.href))" }
+                ]
+            }),
+            Self::BrowserContent => serde_json::json!({
+                "summary": "Return the current page HTML or stripped text content.",
+                "whenToUse": ["Extracting page text for processing, reading rendered HTML structure."],
+                "avoidWhen": ["No browser open."],
+                "examples": [
+                    { "format": "text" },
+                    { "format": "html" }
+                ]
+            }),
+            Self::BrowserResize => serde_json::json!({
+                "summary": "Change the viewport size to test responsive layouts.",
+                "whenToUse": ["Checking mobile/tablet/desktop layout, testing responsive CSS."],
+                "avoidWhen": ["No browser open."],
+                "examples": [
+                    { "preset": "mobile" },
+                    { "width": 1440, "height": 900 }
+                ]
+            }),
+            Self::BrowserConsole => serde_json::json!({
+                "summary": "Retrieve console messages buffered since browser_open.",
+                "whenToUse": ["Debugging JavaScript errors, checking log output, inspecting warnings."],
+                "avoidWhen": ["No browser open."],
+                "examples": [
+                    { "level": "error" },
+                    { "level": "all" }
+                ]
+            }),
+            Self::BrowserClose => serde_json::json!({
+                "summary": "Close the browser and release all resources.",
+                "whenToUse": ["When done with browser automation."],
+                "avoidWhen": ["No browser open."],
+                "examples": [{}]
+            }),
             _ => serde_json::json!({
                 "summary": self.description(),
                 "whenToUse": [],
@@ -1804,6 +2081,16 @@ impl ToolType {
             Self::MouseClick => "x: int, y: int, button?: str",
             Self::KeyPress => "key: str",
             Self::TypeText => "text: str",
+            Self::BrowserOpen => "url?: str",
+            Self::BrowserNavigate => "url: str",
+            Self::BrowserScreenshot => "full_page?: bool, selector?: str",
+            Self::BrowserClick => "selector?: str, x?: int, y?: int",
+            Self::BrowserType => "text: str, selector?: str",
+            Self::BrowserEvaluate => "script: str",
+            Self::BrowserContent => "format?: str",
+            Self::BrowserResize => "preset?: str, width?: int, height?: int",
+            Self::BrowserConsole => "level?: str",
+            Self::BrowserClose => "(no params)",
             Self::SwarmSpawn => "objective: str, workspace: str, agent_type: str, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str",
             Self::SwitchMode => "mode: str, reason: str",
@@ -1868,6 +2155,16 @@ impl ToolType {
             Self::MouseClick => "x: int, y: int, button?: str",
             Self::KeyPress => "key: str",
             Self::TypeText => "text: str",
+            Self::BrowserOpen => "url?: str",
+            Self::BrowserNavigate => "url: str",
+            Self::BrowserScreenshot => "full_page?: bool, selector?: str",
+            Self::BrowserClick => "selector?: str, x?: int, y?: int",
+            Self::BrowserType => "text: str, selector?: str",
+            Self::BrowserEvaluate => "script: str",
+            Self::BrowserContent => "format?: str",
+            Self::BrowserResize => "preset?: str, width?: int, height?: int",
+            Self::BrowserConsole => "level?: str",
+            Self::BrowserClose => "(no params)",
             Self::SwarmSpawn => "objective: str, workspace: str, agent_type: plan|investigate|execute|build|review|explore, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str",
             Self::SwitchMode => "mode: plan|swarm|accept_edits, reason: str",
@@ -1930,6 +2227,42 @@ mod tests {
         let schema = ToolType::SwarmSpawn.parameters_schema();
         let props = schema["properties"].as_object().unwrap();
         assert!(props.contains_key("profile"), "swarm_spawn schema must have 'profile' field");
+    }
+
+    #[test]
+    fn browser_tool_names() {
+        assert_eq!(ToolType::BrowserOpen.name(), "browser_open");
+        assert_eq!(ToolType::BrowserNavigate.name(), "browser_navigate");
+        assert_eq!(ToolType::BrowserScreenshot.name(), "browser_screenshot");
+        assert_eq!(ToolType::BrowserClick.name(), "browser_click");
+        assert_eq!(ToolType::BrowserType.name(), "browser_type");
+        assert_eq!(ToolType::BrowserEvaluate.name(), "browser_evaluate");
+        assert_eq!(ToolType::BrowserContent.name(), "browser_content");
+        assert_eq!(ToolType::BrowserResize.name(), "browser_resize");
+        assert_eq!(ToolType::BrowserConsole.name(), "browser_console");
+        assert_eq!(ToolType::BrowserClose.name(), "browser_close");
+    }
+
+    #[test]
+    fn browser_tool_roundtrip() {
+        let t: ToolType = serde_json::from_str("\"browser_open\"").unwrap();
+        assert_eq!(t, ToolType::BrowserOpen);
+        let t: ToolType = serde_json::from_str("\"browser_screenshot\"").unwrap();
+        assert_eq!(t, ToolType::BrowserScreenshot);
+    }
+
+    #[test]
+    fn browser_tools_are_security_sensitive() {
+        assert!(ToolType::BrowserOpen.security_sensitive());
+        assert!(ToolType::BrowserClick.security_sensitive());
+        assert!(ToolType::BrowserEvaluate.security_sensitive());
+    }
+
+    #[test]
+    fn browser_tools_in_all() {
+        let all = ToolType::all();
+        assert!(all.contains(&ToolType::BrowserOpen));
+        assert!(all.contains(&ToolType::BrowserClose));
     }
 }
 
@@ -2840,3 +3173,4 @@ impl ToolPermissions {
         true
     }
 }
+
