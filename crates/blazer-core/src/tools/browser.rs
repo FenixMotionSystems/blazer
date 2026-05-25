@@ -2,6 +2,11 @@ use serde::Deserialize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(feature = "browser")]
+use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
+#[cfg(feature = "browser")]
+use chromiumoxide::page::ScreenshotParams;
+
 static BROWSER_ENABLED: AtomicBool = AtomicBool::new(false);
 
 pub fn enable_browser() {
@@ -234,12 +239,11 @@ mod tests {
 pub mod session {
     use super::*;
     use chromiumoxide::browser::{Browser, BrowserConfig};
-    use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
-    use chromiumoxide::cdp::browser_protocol::runtime::EventConsoleApiCalled;
-    use chromiumoxide::page::ScreenshotParams;
+    use chromiumoxide::cdp::js_protocol::runtime::EventConsoleApiCalled;
     use futures::StreamExt;
     use std::sync::Arc;
     use tokio::sync::Mutex;
+    use std::sync::atomic::Ordering;
 
     #[derive(Debug)]
     pub struct ConsoleMessage {
@@ -305,10 +309,11 @@ pub mod session {
 
             // Subscribe to console events
             let console_task = {
-                let mut events = page
+                let mut events: futures::stream::BoxStream<'static, Arc<EventConsoleApiCalled>> = page
                     .event_listener::<EventConsoleApiCalled>()
                     .await
-                    .map_err(|e| anyhow::anyhow!("Console subscription failed: {}", e))?;
+                    .map_err(|e| anyhow::anyhow!("Console subscription failed: {}", e))?
+                    .boxed();
                 tokio::spawn(async move {
                     while let Some(event) = events.next().await {
                         let level = format!("{:?}", event.r#type).to_lowercase();
@@ -316,7 +321,7 @@ pub mod session {
                             .args
                             .iter()
                             .filter_map(|a| a.value.as_ref())
-                            .map(|v| v.to_string())
+                            .map(|v: &serde_json::Value| v.to_string())
                             .collect::<Vec<_>>()
                             .join(" ");
                         console_log_clone.lock().await.push(ConsoleMessage { level, text });
@@ -476,16 +481,13 @@ pub async fn browser_type(
     let args: BrowserTypeArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_type args: {}", e))?;
 
-    if let Some(selector) = &args.selector {
-        sess.page
-            .find_element(selector)
-            .await
-            .map_err(|_| anyhow::anyhow!("Element not found: {}", selector))?
-            .type_str(&args.text)
-            .await?;
+    let el = if let Some(selector) = &args.selector {
+        sess.page.find_element(selector).await
     } else {
-        sess.page.type_str(&args.text).await?;
-    }
+        sess.page.find_element(":focus").await
+    }.map_err(|_| anyhow::anyhow!("Target element not found (no selector specified and no element currently focused)."))?;
+
+    el.type_str(&args.text).await?;
 
     Ok(format!("Typed {} chars", args.text.len()))
 }
@@ -502,7 +504,7 @@ pub async fn browser_evaluate(
     let args: BrowserEvaluateArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_evaluate args: {}", e))?;
 
-    let result = sess.page.evaluate(&args.script).await?;
+    let result = sess.page.evaluate(args.script.as_str()).await?;
     let value = result.value().cloned().unwrap_or(serde_json::Value::Null);
     Ok(serde_json::to_string_pretty(&value).unwrap_or_else(|_| "null".to_string()))
 }
@@ -601,7 +603,7 @@ pub async fn browser_close(
     session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
 ) -> anyhow::Result<String> {
     let mut slot = session_arc.lock().await;
-    let sess = slot
+    let mut sess = slot
         .take()
         .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
     // Set closing flag before drop so handler task doesn't inject "user closed" message
