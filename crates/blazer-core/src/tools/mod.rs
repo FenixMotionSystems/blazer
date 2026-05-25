@@ -23,6 +23,7 @@ pub mod supershell;
 pub use supershell::{global_shell_registry, SuperShellEvent};
 pub mod bash_classifier;
 pub mod computer_use;
+pub mod browser;
 pub mod file;
 pub mod image;
 pub mod memory;
@@ -50,6 +51,11 @@ pub use web::*;
 // Tool Executor — Routes tool calls to implementations
 // =============================================================================
 
+#[cfg(feature = "browser")]
+type BrowserSlot = std::sync::Arc<tokio::sync::Mutex<Option<browser::session::BrowserSession>>>;
+#[cfg(not(feature = "browser"))]
+type BrowserSlot = std::sync::Arc<tokio::sync::Mutex<Option<()>>>;
+
 /// Manages tool execution lifecycle
   pub struct ToolExecutor {
     timeout_seconds: u64,
@@ -61,6 +67,7 @@ pub use web::*;
     exa_api_key: std::sync::Mutex<Option<String>>,
     server_tool_base_url: std::sync::Mutex<Option<String>>,
     mcp_tools: Vec<McpToolEntry>,
+    pub browser_session: BrowserSlot,
 }
 
 #[derive(Clone, Debug)]
@@ -312,7 +319,7 @@ fn available_tool_names_from_manifest(manifest: Option<&str>) -> Option<HashSet<
 }
 
 impl ToolExecutor {
-   pub fn new(timeout_seconds: u64) -> Self {
+    pub fn new(timeout_seconds: u64) -> Self {
         Self {
             timeout_seconds,
             host_capabilities_manifest: None,
@@ -322,6 +329,7 @@ impl ToolExecutor {
             exa_api_key: std::sync::Mutex::new(None),
             server_tool_base_url: std::sync::Mutex::new(None),
             mcp_tools: Vec::new(),
+            browser_session: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -339,6 +347,7 @@ impl ToolExecutor {
             exa_api_key: std::sync::Mutex::new(None),
             server_tool_base_url: std::sync::Mutex::new(None),
             mcp_tools: Vec::new(),
+            browser_session: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -811,6 +820,64 @@ impl ToolExecutor {
                 }
             }
 
+            // Browser tools
+            ToolType::BrowserOpen
+            | ToolType::BrowserNavigate
+            | ToolType::BrowserScreenshot
+            | ToolType::BrowserClick
+            | ToolType::BrowserType
+            | ToolType::BrowserEvaluate
+            | ToolType::BrowserContent
+            | ToolType::BrowserResize
+            | ToolType::BrowserConsole
+            | ToolType::BrowserClose => {
+                if !browser::is_browser_enabled() {
+                    return Ok(ToolExecutionResult {
+                        success: false,
+                        output: "Browser tools are disabled. Run /browser in the TUI to enable.".to_string(),
+                        error: None,
+                        metadata: ToolMetadata::default(),
+                    });
+                }
+                #[cfg(feature = "browser")]
+                {
+                    let session = std::sync::Arc::clone(&self.browser_session);
+                    let tx = self.injection_tx.clone();
+                    match tool {
+                        ToolType::BrowserOpen => browser::browser_open(args, session, tx).await,
+                        ToolType::BrowserNavigate => browser::browser_navigate(args, session).await,
+                        ToolType::BrowserScreenshot => browser::browser_screenshot(args, session).await,
+                        ToolType::BrowserClick => browser::browser_click(args, session).await,
+                        ToolType::BrowserType => browser::browser_type(args, session).await,
+                        ToolType::BrowserEvaluate => browser::browser_evaluate(args, session).await,
+                        ToolType::BrowserContent => browser::browser_content(args, session).await,
+                        ToolType::BrowserResize => browser::browser_resize(args, session).await,
+                        ToolType::BrowserConsole => browser::browser_console(args, session).await,
+                        ToolType::BrowserClose => browser::browser_close(session).await,
+                        _ => unreachable!(),
+                    }
+                }
+                #[cfg(not(feature = "browser"))]
+                {
+                    // For non-feature case, invoke the stubs
+                    let session = std::sync::Arc::clone(&self.browser_session);
+                    let tx = self.injection_tx.clone();
+                    match tool {
+                        ToolType::BrowserOpen => browser::browser_open(args, session, tx).await,
+                        ToolType::BrowserNavigate => browser::browser_navigate(args, session).await,
+                        ToolType::BrowserScreenshot => browser::browser_screenshot(args, session).await,
+                        ToolType::BrowserClick => browser::browser_click(args, session).await,
+                        ToolType::BrowserType => browser::browser_type(args, session).await,
+                        ToolType::BrowserEvaluate => browser::browser_evaluate(args, session).await,
+                        ToolType::BrowserContent => browser::browser_content(args, session).await,
+                        ToolType::BrowserResize => browser::browser_resize(args, session).await,
+                        ToolType::BrowserConsole => browser::browser_console(args, session).await,
+                        ToolType::BrowserClose => browser::browser_close(session).await,
+                        _ => unreachable!(),
+                    }
+                }
+            }
+
             // Swarm tools — handled by the Agent directly, not the tool executor.
             ToolType::SwarmSpawn | ToolType::SwarmMessage | ToolType::SwitchMode => {
                 Err(anyhow::anyhow!(
@@ -852,3 +919,21 @@ mod bash_classifier_integration_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod browser_dispatch_tests {
+    use super::*;
+    use blazer_common::ToolType;
+
+    #[tokio::test]
+    async fn browser_open_returns_error_when_disabled() {
+        let executor = ToolExecutor::new(30);
+        // browser is disabled by default
+        let result = executor.execute(ToolType::BrowserOpen, serde_json::json!({})).await;
+        // Should succeed at dispatch level but return a ToolExecutionResult with success=false
+        let r = result.unwrap();
+        assert!(!r.success);
+        assert!(r.output.contains("disabled") || r.output.contains("browser_open") || r.output.contains("Browser tools are disabled"));
+    }
+}
+
