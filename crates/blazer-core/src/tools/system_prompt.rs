@@ -1,4 +1,5 @@
 use super::bash::environment_info;
+use super::browser::is_browser_enabled;
 use super::computer_use::is_computer_use_enabled;
 use blazer_common::{PromptWorkload, ToolType};
 
@@ -13,11 +14,28 @@ fn is_computer_use_tool(tool: &ToolType) -> bool {
     )
 }
 
+fn is_browser_tool(tool: &ToolType) -> bool {
+    matches!(
+        tool,
+        ToolType::BrowserOpen
+            | ToolType::BrowserNavigate
+            | ToolType::BrowserScreenshot
+            | ToolType::BrowserClick
+            | ToolType::BrowserType
+            | ToolType::BrowserEvaluate
+            | ToolType::BrowserContent
+            | ToolType::BrowserResize
+            | ToolType::BrowserConsole
+            | ToolType::BrowserClose
+    )
+}
+
 fn default_prompt_tools(surface: Option<&str>, workload: Option<PromptWorkload>) -> Vec<ToolType> {
     ToolType::all()
         .iter()
         .filter(|tool| should_expose_in_prompt(tool, surface, workload))
         .filter(|tool| !is_computer_use_tool(tool) || is_computer_use_enabled())
+        .filter(|tool| !is_browser_tool(tool) || is_browser_enabled())
         .cloned()
         .collect()
 }
@@ -81,6 +99,16 @@ fn should_expose_in_prompt(
             | ToolType::SwarmSpawn
             | ToolType::SwarmMessage
             | ToolType::SwitchMode
+            | ToolType::BrowserOpen
+            | ToolType::BrowserNavigate
+            | ToolType::BrowserScreenshot
+            | ToolType::BrowserClick
+            | ToolType::BrowserType
+            | ToolType::BrowserEvaluate
+            | ToolType::BrowserContent
+            | ToolType::BrowserResize
+            | ToolType::BrowserConsole
+            | ToolType::BrowserClose
     ) && workload != Some(PromptWorkload::Autonomous)
         && !(surface == Some("web")
             && matches!(
@@ -142,6 +170,7 @@ pub fn prompt_tools_from_host_manifest(manifest: Option<&str>) -> Vec<ToolType> 
         })
         .filter(|tool| should_expose_in_prompt(tool, surface.as_deref(), workload))
         .filter(|tool| !is_computer_use_tool(tool) || is_computer_use_enabled())
+        .filter(|tool| !is_browser_tool(tool) || is_browser_enabled())
         .collect::<Vec<_>>();
 
     if tools.is_empty() {
@@ -245,5 +274,30 @@ mod tests {
         assert!(should_expose_in_prompt(&ToolType::SwarmSpawn, None, None));
         assert!(should_expose_in_prompt(&ToolType::SwarmMessage, None, None));
         assert!(should_expose_in_prompt(&ToolType::SwitchMode, None, None));
+    }
+
+    #[test]
+    fn browser_tools_hidden_when_disabled() {
+        // browser is disabled by default in tests
+        let tools = default_prompt_tools(None, Some(PromptWorkload::Coding));
+        assert!(!tools.contains(&ToolType::BrowserOpen));
+        assert!(!tools.contains(&ToolType::BrowserClose));
+    }
+
+    #[test]
+    fn browser_tools_hidden_from_web_even_if_enabled() {
+        crate::tools::browser::enable_browser();
+        let tools = default_prompt_tools(Some("web"), Some(PromptWorkload::Chat));
+        assert!(!tools.contains(&ToolType::BrowserOpen));
+        crate::tools::browser::disable_browser();
+    }
+
+    #[test]
+    fn browser_tools_exposed_when_enabled_on_tui() {
+        crate::tools::browser::enable_browser();
+        let tools = default_prompt_tools(Some("tui"), None);
+        assert!(tools.contains(&ToolType::BrowserOpen));
+        assert!(tools.contains(&ToolType::BrowserScreenshot));
+        crate::tools::browser::disable_browser();
     }
 }
