@@ -2764,6 +2764,9 @@ pub async fn run_app<B: Backend>(
                         "Shell '{}' exited (code {}).", shell_id, exit_code
                     ));
                 }
+                Ok(blazer_core::tools::SuperShellEvent::Spawned { .. }) => {
+                    // No TUI action needed on shell spawn; handled by the agent internally.
+                }
                 Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
                 Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
                     app.push_system_message(format!("SuperShell: {} events dropped (lagged)", n));

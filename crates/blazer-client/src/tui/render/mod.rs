@@ -3,12 +3,14 @@ pub mod input;
 pub mod splash;
 pub mod utils;
 pub mod subagents;
+pub mod swarm;
 
 pub use self::chat::*;
 pub use self::input::*;
 pub use self::splash::*;
 pub use self::utils::*;
 pub use self::subagents::*;
+pub use self::swarm::*;
 
 use crate::tui::chrome::{render_status_bar, render_top_bar};
 use crate::tui::messages::wrap_char_ranges;
@@ -80,6 +82,14 @@ pub fn ui(f: &mut Frame, app: &mut App) {
 
     if tab_height > 0 {
         render_session_tabs(f, app, layout[1]);
+    }
+
+    // Swarm mode: use multi-panel layout instead of the normal single-chat view
+    if app.swarm_mode {
+        render_swarm_view(f, layout[2], app, &theme);
+        render_status_bar(f, layout[4], app, &theme);
+        render_modals(f, app, &theme);
+        return;
     }
 
     match &app.sub_agent_view.clone() {
