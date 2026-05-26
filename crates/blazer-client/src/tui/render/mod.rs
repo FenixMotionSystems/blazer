@@ -147,46 +147,7 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     render_mention_popup(f, layout[3], app, &theme);
     render_mode_popup(f, layout[3], app, &theme);
 
-    // Render modal on top if open
-    match app.modal.as_ref() {
-        Some(AppModal::Tool(tool_modal)) => {
-            render_tool_modal(f, app, tool_modal, &theme);
-        }
-        Some(AppModal::ModelPicker(_)) => {
-            render_model_picker_modal(f, app, &theme);
-        }
-        Some(AppModal::ProviderPicker(_)) => {
-            render_provider_picker_modal(f, app, &theme);
-        }
-        Some(AppModal::SessionPicker(_)) => {
-            render_session_picker_modal(f, app, &theme);
-        }
-        Some(AppModal::McpActionPicker(_)) => {
-            render_mcp_action_picker_modal(f, app, &theme);
-        }
-        Some(AppModal::McpRegistryPicker(_)) => {
-            render_mcp_registry_picker_modal(f, app, &theme);
-        }
-        Some(AppModal::ImagePreview(_)) => {
-            render_image_preview_modal(f, app, &theme);
-        }
-        Some(AppModal::SwarmSpawnApproval(_)) => {
-            render_swarm_spawn_approval_modal(f, app, &theme);
-        }
-        Some(AppModal::RevertPicker(_)) => {
-            render_revert_picker_modal(f, app, &theme);
-        }
-        Some(AppModal::AgentsList(_)) => {
-            render_agents_list_modal(f, app, &theme);
-        }
-        Some(AppModal::AgentNew(_)) => {
-            render_agent_new_modal(f, app, &theme);
-        }
-        Some(AppModal::AgentDeleteConfirm { .. }) => {
-            render_agent_delete_confirm_modal(f, app, &theme);
-        }
-        None => {}
-    }
+    render_modals(f, app, &theme);
 }
 
 fn render_swarm_spawn_approval_modal(f: &mut Frame, app: &App, theme: &crate::tui::theme::Theme) {
