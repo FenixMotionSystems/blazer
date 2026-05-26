@@ -107,6 +107,27 @@ fn parse_tool_call_json(json_str: &str, context: &'static str) -> Option<serde_j
                         return Some(value);
                     }
 
+                    if let Some(value) = recover_fenixpad_text_mcp_call(json_str) {
+                        tracing::warn!(
+                            tool_call_context = context,
+                            raw_bytes = json_str.len(),
+                            tool_name = value
+                                .get("arguments")
+                                .and_then(|v| v.get("tool_name"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("?"),
+                            text_chars = value
+                                .get("arguments")
+                                .and_then(|v| v.get("arguments"))
+                                .and_then(|v| v.get("text"))
+                                .and_then(|v| v.as_str())
+                                .map(|v| v.chars().count())
+                                .unwrap_or(0),
+                            "tool_call JSON recovered as lenient FenixPad text mcp_call"
+                        );
+                        return Some(value);
+                    }
+
                     log_tool_call_json_failure(
                         context,
                         json_str,
@@ -220,6 +241,159 @@ fn parse_with_completion_suffix(repaired: &str) -> Option<(serde_json::Value, St
     }
 
     None
+}
+
+fn recover_fenixpad_text_mcp_call(raw: &str) -> Option<serde_json::Value> {
+    let name = extract_simple_string_field(raw, "name")?;
+    if name != "mcp_call" {
+        return None;
+    }
+
+    let server_name = extract_simple_string_field(raw, "server_name")
+        .or_else(|| extract_simple_string_field(raw, "serverName"))?;
+    if server_name != "fenixpad" {
+        return None;
+    }
+
+    let tool_name = extract_simple_string_field(raw, "tool_name")
+        .or_else(|| extract_simple_string_field(raw, "toolName"))?;
+    if !matches!(
+        tool_name.as_str(),
+        "insert_at_cursor" | "replace_selection" | "replace_document"
+    ) {
+        return None;
+    }
+
+    let raw_text = extract_trailing_string_field(raw, "text")?;
+    let text = decode_lenient_json_string(raw_text);
+
+    Some(serde_json::json!({
+        "name": "mcp_call",
+        "arguments": {
+            "server_name": server_name,
+            "tool_name": tool_name,
+            "arguments": {
+                "text": text,
+            }
+        }
+    }))
+}
+
+fn extract_simple_string_field(raw: &str, key: &str) -> Option<String> {
+    let (start, _) = string_field_bounds(raw, key, false)?;
+    let end = find_next_unescaped_quote(raw, start)?;
+    Some(decode_lenient_json_string(&raw[start..end]))
+}
+
+fn extract_trailing_string_field<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+    let (start, _) = string_field_bounds(raw, key, true)?;
+    let end = find_trailing_string_quote(raw, start)?;
+    Some(&raw[start..end])
+}
+
+fn string_field_bounds(raw: &str, key: &str, last: bool) -> Option<(usize, usize)> {
+    let quoted_key = format!("\"{key}\"");
+    let key_pos = if last {
+        raw.rfind(&quoted_key)?
+    } else {
+        raw.find(&quoted_key)?
+    };
+    let after_key = key_pos + quoted_key.len();
+    let colon_rel = raw[after_key..].find(':')?;
+    let mut value_start = after_key + colon_rel + 1;
+    while let Some(ch) = raw[value_start..].chars().next() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        value_start += ch.len_utf8();
+    }
+    if !raw[value_start..].starts_with('"') {
+        return None;
+    }
+    Some((value_start + 1, key_pos))
+}
+
+fn find_next_unescaped_quote(raw: &str, start: usize) -> Option<usize> {
+    for (rel_idx, ch) in raw[start..].char_indices() {
+        let idx = start + rel_idx;
+        if ch == '"' && !is_escaped_at(raw, idx) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn find_trailing_string_quote(raw: &str, start: usize) -> Option<usize> {
+    for (rel_idx, ch) in raw[start..].char_indices().rev() {
+        let idx = start + rel_idx;
+        if ch != '"' || is_escaped_at(raw, idx) {
+            continue;
+        }
+        let trailing = raw[idx + ch.len_utf8()..].trim();
+        if !trailing.is_empty()
+            && trailing
+                .chars()
+                .all(|ch| matches!(ch, '}' | ']' | ',' | ' ' | '\n' | '\r' | '\t'))
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn is_escaped_at(raw: &str, byte_idx: usize) -> bool {
+    let mut slash_count = 0;
+    for ch in raw[..byte_idx].chars().rev() {
+        if ch == '\\' {
+            slash_count += 1;
+        } else {
+            break;
+        }
+    }
+    slash_count % 2 == 1
+}
+
+fn decode_lenient_json_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('/') => out.push('/'),
+            Some('b') => out.push('\u{0008}'),
+            Some('f') => out.push('\u{000c}'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('u') => {
+                let mut hex = String::new();
+                for _ in 0..4 {
+                    if let Some(h) = chars.next() {
+                        hex.push(h);
+                    }
+                }
+                if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                    if let Some(decoded) = char::from_u32(code) {
+                        out.push(decoded);
+                    }
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+
+    out
 }
 
 fn json_completion_suffix(s: &str) -> Option<String> {
@@ -485,6 +659,28 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read_file");
         assert_eq!(calls[0].arguments["path"], "src/main.rs");
+    }
+
+    #[test]
+    fn recover_fenixpad_insert_with_unescaped_code_quotes() {
+        let text = r#"<tool_call>{"name":"mcp_call","arguments":{"server_name":"fenixpad","tool_name":"insert_at_cursor","arguments":{"text":"int main() {\n    std::cout << "Distance: " << distance << std::endl;\n    return 0;\n}"}}</tool_call>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "mcp_call");
+        assert_eq!(calls[0].arguments["server_name"], "fenixpad");
+        assert_eq!(calls[0].arguments["tool_name"], "insert_at_cursor");
+        let inserted = calls[0].arguments["arguments"]["text"].as_str().unwrap();
+        assert!(inserted.contains("std::cout << \"Distance: \""));
+        assert!(inserted.contains("return 0;"));
+    }
+
+    #[test]
+    fn recover_fenixpad_insert_missing_outer_brace_with_code_quotes() {
+        let text = r#"<tool_call>{"name":"mcp_call","arguments":{"server_name":"fenixpad","tool_name":"insert_at_cursor","arguments":{"text":"auto s = "World";\nstd::cout << s;\n"}}</tool_call>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        let inserted = calls[0].arguments["arguments"]["text"].as_str().unwrap();
+        assert_eq!(inserted, "auto s = \"World\";\nstd::cout << s;\n");
     }
 }
 
