@@ -37,8 +37,8 @@ function defaultSessionTitle(): string {
   return app.locale === 'en' ? 'New conversation' : 'Nueva conversación';
 }
 
-function normalizeWhitespace(text: string): string {
-  return text.replace(/\s+/g, ' ').trim();
+function normalizeWhitespace(text: string | undefined | null): string {
+  return (text ?? '').replace(/\s+/g, ' ').trim();
 }
 
 function truncate(text: string, maxChars: number): string {
@@ -685,7 +685,7 @@ function handleMessage(msg: Record<string, unknown>): void {
       const shouldSplitAssistant =
         !last
         || last.role !== 'assistant'
-        || Boolean(last.content.trim().length)
+        || Boolean((last.content ?? '').trim().length)
         || Boolean((last.thinkingContent ?? '').trim().length);
       
       if (shouldSplitAssistant && last) {
