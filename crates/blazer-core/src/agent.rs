@@ -1018,6 +1018,7 @@ impl Agent {
     }
 
     async fn run_loop_from_history(&mut self, user_input: &str) -> anyhow::Result<()> {
+        let loop_started = std::time::Instant::now();
         let max_iter = self.config.max_iterations;
         let mut total_output_tokens: usize = 0;
         let mut total_input_tokens: usize = 0;
@@ -1231,11 +1232,12 @@ impl Agent {
             if self.cancel.is_cancelled() {
                 tracing::info!("Agent generation cancelled by user.");
                 let estimated_context_tokens = self.estimated_context_tokens_now(None);
+                let reported_duration_ms = total_duration_ms.max(elapsed_ms_u64(loop_started));
                 let _ = self
                     .event_tx
                     .send(AgentMessage::ResponseComplete {
                         tokens_used: total_input_tokens + total_output_tokens,
-                        duration_ms: total_duration_ms,
+                        duration_ms: reported_duration_ms,
                         estimated_context_tokens,
                         max_context_tokens: self.compaction_config.max_context_tokens,
                         compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
@@ -1245,6 +1247,21 @@ impl Agent {
                     .await;
                 let _ = self.set_state(AgentState::Idle).await;
                 return Ok(());
+            }
+
+            let tool_calls = parse_tool_calls(&full_response);
+            let visible_response = strip_model_internal_blocks(&full_response);
+            if tool_calls.is_empty()
+                && is_model_internal_only_response(&visible_response)
+                && (!full_thinking.trim().is_empty() || !full_response.trim().is_empty())
+                && thinking_only_retries < 2
+            {
+                thinking_only_retries += 1;
+                self.history.push(ChatMessage::text(
+                    "user",
+                    "[System note: your previous assistant turn contained only internal reasoning or a no-response placeholder, with no visible answer and no valid tool_call. Continue now. If the user asked for an action, emit exactly one valid <tool_call> outside any <think> block; otherwise answer visibly in natural language.]",
+                ));
+                continue;
             }
 
             // 4. Persist assistant response
@@ -1268,20 +1285,7 @@ impl Agent {
             self.history.push(history_msg);
 
             // 5. Parse tool calls
-            let tool_calls = parse_tool_calls(&full_response);
             if tool_calls.is_empty() {
-                let visible_response = strip_model_internal_blocks(&full_response);
-                if visible_response.trim().is_empty()
-                    && !full_thinking.trim().is_empty()
-                    && thinking_only_retries < 1
-                {
-                    thinking_only_retries += 1;
-                    self.history.push(ChatMessage::text(
-                        "user",
-                        "[System note: your previous assistant turn contained reasoning only, with no visible answer and no tool_call. Continue now. If the user asked for an action, emit one valid <tool_call> outside any <think> block; otherwise answer visibly.]",
-                    ));
-                    continue;
-                }
                 thinking_only_retries = 0;
                 if self.permission_mode == PermissionMode::Plan
                     && !full_response.trim().is_empty()
@@ -1301,11 +1305,12 @@ impl Agent {
                 }
                 // No more tool calls → agent loop is truly done
                 let estimated_context_tokens = self.estimated_context_tokens_now(None);
+                let reported_duration_ms = total_duration_ms.max(elapsed_ms_u64(loop_started));
                 let _ = self
                     .event_tx
                     .send(AgentMessage::ResponseComplete {
                         tokens_used: total_input_tokens + total_output_tokens,
-                        duration_ms: total_duration_ms,
+                        duration_ms: reported_duration_ms,
                         estimated_context_tokens,
                         max_context_tokens: self.compaction_config.max_context_tokens,
                         compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
@@ -3814,6 +3819,25 @@ fn strip_model_internal_blocks(content: &str) -> String {
         out = strip_named_tag_blocks(&out, tag);
     }
     out
+}
+
+fn is_model_internal_only_response(visible_response: &str) -> bool {
+    let normalized = visible_response
+        .trim()
+        .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']'))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+
+    normalized.is_empty()
+        || normalized == "no response needed"
+        || normalized == "no response needed for internal thought"
+}
+
+fn elapsed_ms_u64(started: std::time::Instant) -> u64 {
+    let elapsed = started.elapsed().as_millis();
+    elapsed.min(u64::MAX as u128) as u64
 }
 
 fn strip_named_tag_blocks(content: &str, tag: &str) -> String {
