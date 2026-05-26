@@ -75,13 +75,19 @@
     expandedThinking = s;
   }
 
+  function serverBaseUrl() {
+    return conn.config.serverUrl.replace(/\/$/, '');
+  }
+
   function getAttachmentUrl(att: Attachment) {
+    if (att.previewUrl) return att.previewUrl;
     if (isServerConnectionMode(conn.config)) {
+      if (!app.activeChatId || !att.id) return '#';
       const isArtifact = !att.relativePath || att.relativePath.includes('/artifacts/');
       if (isArtifact) {
-        return `/api/artifacts/download/${app.activeChatId}/${att.id}`;
+        return `${serverBaseUrl()}/api/artifacts/download/${app.activeChatId}/${att.id}`;
       } else {
-        return `/api/files/download/${app.activeChatId}/${att.id}`;
+        return `${serverBaseUrl()}/api/files/download/${app.activeChatId}/${att.id}`;
       }
     }
     // Local mode or fallback
@@ -90,7 +96,8 @@
 
   function clickAtt(att: Attachment) {
     if (att.type === 'img' || att.type === 'pdf' || att.type === 'aud') {
-      app.modal = { type: att.type, name: att.name };
+      const url = getAttachmentUrl(att);
+      app.modal = { type: att.type, name: att.name, url: url !== '#' ? url : undefined };
     } else {
       // For artifacts or unknown types, trigger a download
       const url = getAttachmentUrl(att);

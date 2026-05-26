@@ -32,17 +32,24 @@
 
         {#if app.modal.type === 'img'}
           <div class="img-wrap">
-            <div class="img-placeholder">
-              <svg viewBox="0 0 16 16" fill="currentColor">
-                <path d="M6.002 5.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0"/>
-                <path d="M2.002 1a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V3a2 2 0 0 0-2-2zm12 1a1 1 0 0 1 1 1v6.5l-3.777-1.947a.5.5 0 0 0-.577.093l-3.71 3.71-2.66-1.772a.5.5 0 0 0-.63.062L1.002 12V3a1 1 0 0 1 1-1z"/>
-              </svg>
-              <span>{app.modal.name} · preview</span>
-            </div>
+            {#if app.modal.url}
+              <img class="img-preview" src={app.modal.url} alt={app.modal.name} />
+            {:else}
+              <div class="img-placeholder">
+                <svg viewBox="0 0 16 16" fill="currentColor">
+                  <path d="M6.002 5.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0"/>
+                  <path d="M2.002 1a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V3a2 2 0 0 0-2-2zm12 1a1 1 0 0 1 1 1v6.5l-3.777-1.947a.5.5 0 0 0-.577.093l-3.71 3.71-2.66-1.772a.5.5 0 0 0-.63.062L1.002 12V3a1 1 0 0 1 1-1z"/>
+                </svg>
+                <span>{app.modal.name} · preview</span>
+              </div>
+            {/if}
           </div>
 
         {:else if app.modal.type === 'pdf'}
-          <div class="pdf-body">
+          {#if app.modal.url}
+            <iframe class="pdf-frame" src={app.modal.url} title={app.modal.name}></iframe>
+          {:else}
+            <div class="pdf-body">
             <div class="pdf-pages">Page 1 of 14 · Extracted text</div>
             <h4>System Architecture — Chat Server v2</h4>
             <p>This document describes the architecture of the chat server backend, including the authentication module, session management, and the WebSocket gateway for real-time messaging.</p>
@@ -53,11 +60,15 @@
               <span class="page-info">Page 1 / 14</span>
               <button class="nav-btn">Next →</button>
             </div>
-          </div>
+            </div>
+          {/if}
 
         {:else if app.modal.type === 'aud'}
           <div class="audio-body">
             <div class="audio-info">Recorded · 12 seconds · 22kHz mono · Transcribed</div>
+            {#if app.modal.url}
+              <audio class="audio-preview" controls src={app.modal.url}></audio>
+            {/if}
             <div class="waveform">
               {#each waveBars as h}
                 <div class="bar" style:height="{h}px" style:opacity={0.35 + h / 100}></div>
@@ -144,8 +155,22 @@
   gap: 10px; color: var(--text-3); font-size: 13px;
 }
 .img-placeholder svg { width: 44px; height: 44px; opacity: .25; }
+.img-preview {
+  display: block;
+  max-width: 100%;
+  max-height: 68vh;
+  object-fit: contain;
+  border-radius: var(--r);
+  background: var(--surface-2);
+}
 
 /* PDF */
+.pdf-frame {
+  width: 100%;
+  height: 68vh;
+  border: 0;
+  background: var(--bg);
+}
 .pdf-body { padding: 20px; }
 .pdf-pages { font-size: 11.5px; color: var(--text-3); margin-bottom: 12px; }
 .pdf-body h4 { font-size: 14px; font-weight: 600; margin-bottom: 10px; }
@@ -159,6 +184,7 @@
 /* Audio */
 .audio-body { padding: 22px 20px; }
 .audio-info { font-size: 12.5px; color: var(--text-3); margin-bottom: 14px; }
+.audio-preview { width: 100%; margin-bottom: 14px; }
 .waveform {
   height: 56px; background: var(--bg); border: 1px solid var(--border);
   border-radius: var(--r-sm); margin-bottom: 14px;

@@ -93,14 +93,16 @@
         if (!res.ok) throw new Error('Upload failed');
         const data = await res.json();
         for (const f of data.files) {
+          const id = f.id;
           onAttach({
-            id: f.id,
+            id,
             type: classifyToAttachType(f.kind),
             name: f.originalName ?? f.original_name ?? 'upload',
             size: formatBytes(f.sizeBytes ?? f.size_bytes ?? 0),
             mimeType: f.mimeType ?? f.mime_type,
             kind: f.kind,
             relativePath: f.relativePath ?? f.relative_path,
+            previewUrl: id ? `${conn.config.serverUrl.replace(/\/$/, '')}/api/files/download/${sessionId}/${id}` : undefined,
           });
         }
       } catch (err) {

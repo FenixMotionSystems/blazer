@@ -12,8 +12,9 @@
 
   // Auto-fill model when provider changes
   $effect(() => {
-    const preset = conn.providers.find(p => p.id === providerId);
-    if (preset) model = preset.defaultModel;
+    if (!conn.backend) return;
+    const preset = conn.backend.providers.find((p) => p.id === providerId);
+    if (preset) model = preset.activeModel ?? '';
   });
 
   onMount(() => {
@@ -110,13 +111,13 @@
   </div>
 
   <!-- Provider / model -->
-  {#if conn.providers.length > 0}
+  {#if conn.backend && conn.backend.providers.length > 0}
   <div class="row-grid" style="margin-top: 10px">
     <div class="field">
       <label class="flabel">Provider <span class="flabel-hint">(optional — uses server default)</span></label>
       <select class="finput" bind:value={providerId}>
         <option value={undefined}>Server default</option>
-        {#each conn.providers as p}
+        {#each conn.backend.providers as p}
           <option value={p.id}>{p.label}</option>
         {/each}
       </select>
