@@ -1,0 +1,32 @@
+version: "3.9"
+
+services:
+  blazer:
+    image: blazer/blazer-server:latest
+    container_name: blazer
+    restart: unless-stopped
+    ports:
+      - "8181:8080"
+    volumes:
+      - blazer-sessions:/opt/blazer/data/sessions
+      - blazer-shadow-git:/opt/blazer/data/shadow-git
+      - blazer-worktrees:/opt/blazer/data/worktrees
+      - ./blazer-server.toml:/opt/blazer/config/blazer-server.toml:ro
+    env_file:
+      - path: .env.local
+        required: false
+    environment:
+      RUST_LOG: blazer_server=info,tower_http=warn
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  blazer-sessions:
+    external: true
+    name: blazer_blazer-sessions
+  blazer-shadow-git:
+    external: true
+    name: blazer_blazer-shadow-git
+  blazer-worktrees:
+    external: true
+    name: blazer_blazer-worktrees

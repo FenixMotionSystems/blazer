@@ -1,0 +1,63 @@
+# Blazer Server — example production config
+# Copy this file to your server and edit to match your setup.
+
+[server]
+host = "0.0.0.0"
+port = 8080
+web_dir = "/opt/blazer/web/build"
+
+[backend]
+active_provider = "local"
+allow_outbound_api = true
+
+# ---- Local llama.cpp / Ollama compatible server ----
+[providers.local]
+label = "Local model"
+provider = "openai_compat"
+source = "local"
+base_url = "http://host.docker.internal:11434/v1"
+api_key_env = ""
+model_name = "your-model-name"
+models = ["your-model-name"]
+context_size = 32768
+temperature = 0.6
+max_tokens = 8192
+top_p = 0.95
+stop_sequences = []
+reasoning_effort = "none"
+
+# ---- Anthropic cloud (optional) ----
+# [providers.anthropic]
+# label = "Claude"
+# provider = "anthropic"
+# source = "cloud"
+# api_key_env = "ANTHROPIC_API_KEY"
+# model_name = "claude-sonnet-4-6"
+# models = ["claude-opus-4-7", "claude-sonnet-4-6", "claude-haiku-4-5-20251001"]
+# context_size = 200000
+
+# ---- OpenAI (optional) ----
+# [providers.openai]
+# label = "OpenAI"
+# provider = "openai"
+# source = "cloud"
+# api_key_env = "OPENAI_API_KEY"
+# model_name = "gpt-4o"
+# models = ["gpt-4o", "gpt-4o-mini", "o3-mini"]
+# context_size = 128000
+
+[storage]
+sessions_dir = "/opt/blazer/data/sessions"
+shadow_git_dir = "/opt/blazer/data/shadow-git"
+worktrees_dir = "/opt/blazer/data/worktrees"
+
+[agent]
+max_iterations = 50
+tool_timeout_seconds = 30
+auto_approve_read_only = true
+assistant_name = "Blazer"
+default_surface = "web"
+default_workload = "chat"
+
+[tools]
+exa_api_key_env = "EXA_API_KEY"
