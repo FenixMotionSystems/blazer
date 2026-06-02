@@ -1,9 +1,16 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use tokio::time::{timeout, Duration};
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+static DETECTED_SHELL: OnceLock<ShellKind> = OnceLock::new();
 
 use blazer_common::tools::{BashConfig, BashPermission};
 use serde::{Deserialize, Serialize};
@@ -45,33 +52,34 @@ pub enum ShellKind {
 }
 
 impl ShellKind {
-    /// Detect the best available shell for this platform.
+    /// Detect the best available shell for this platform (cached after first call).
     pub fn detect() -> Self {
-        #[cfg(target_os = "windows")]
-        {
-            // Prefer pwsh (PS7) → powershell (PS5) → cmd
-            if std::process::Command::new("pwsh")
-                .arg("--version")
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
+        *DETECTED_SHELL.get_or_init(|| {
+            #[cfg(target_os = "windows")]
             {
-                return ShellKind::Pwsh;
+                if std::process::Command::new("pwsh")
+                    .arg("--version")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+                {
+                    return ShellKind::Pwsh;
+                }
+                if std::process::Command::new("powershell")
+                    .arg("-version")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+                {
+                    return ShellKind::PowerShell;
+                }
+                ShellKind::Cmd
             }
-            if std::process::Command::new("powershell")
-                .arg("-version")
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-            {
-                return ShellKind::PowerShell;
-            }
-            ShellKind::Cmd
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
+            #[cfg(not(target_os = "windows"))]
             ShellKind::Bash
-        }
+        })
     }
 
     /// Human-readable name for the system prompt.
@@ -257,41 +265,34 @@ pub async fn execute_bash_with_log_and_notify(
             // Dispatch read_after through the platform shell.
             // Bash uses the $1 positional trick to avoid double-interpreting metacharacters;
             // on other shells we embed the path directly.
-            let child_result = match ShellKind::detect() {
-                ShellKind::Bash => {
-                    tokio::process::Command::new("bash")
-                        .args(["-c", &format!("{} \"$1\"", read_cmd), "--", log_str])
-                        .output()
-                        .await
-                }
-                ShellKind::Pwsh => {
-                    tokio::process::Command::new("pwsh")
-                        .args([
-                            "-NoProfile",
-                            "-NonInteractive",
-                            "-Command",
-                            &format!("{} '{}'", read_cmd, log_str),
-                        ])
-                        .output()
-                        .await
-                }
-                ShellKind::PowerShell => {
-                    tokio::process::Command::new("powershell")
-                        .args([
-                            "-NoProfile",
-                            "-NonInteractive",
-                            "-Command",
-                            &format!("{} '{}'", read_cmd, log_str),
-                        ])
-                        .output()
-                        .await
-                }
-                ShellKind::Cmd => {
-                    tokio::process::Command::new("cmd")
-                        .args(["/C", &format!("{} \"{}\"", read_cmd, log_str)])
-                        .output()
-                        .await
-                }
+            let child_result = {
+                let mut c = match ShellKind::detect() {
+                    ShellKind::Bash => {
+                        let mut c = tokio::process::Command::new("bash");
+                        c.args(["-c", &format!("{} \"$1\"", read_cmd), "--", log_str]);
+                        c
+                    }
+                    ShellKind::Pwsh => {
+                        let mut c = tokio::process::Command::new("pwsh");
+                        c.args(["-NoProfile", "-NonInteractive", "-Command",
+                            &format!("{} '{}'", read_cmd, log_str)]);
+                        c
+                    }
+                    ShellKind::PowerShell => {
+                        let mut c = tokio::process::Command::new("powershell");
+                        c.args(["-NoProfile", "-NonInteractive", "-Command",
+                            &format!("{} '{}'", read_cmd, log_str)]);
+                        c
+                    }
+                    ShellKind::Cmd => {
+                        let mut c = tokio::process::Command::new("cmd");
+                        c.args(["/C", &format!("{} \"{}\"", read_cmd, log_str)]);
+                        c
+                    }
+                };
+                #[cfg(target_os = "windows")]
+                c.creation_flags(CREATE_NO_WINDOW);
+                c.output().await
             };
             match child_result {
                 Ok(output) => String::from_utf8_lossy(&output.stdout).to_string(),
@@ -322,22 +323,31 @@ fn shell_escape(s: &str) -> String {
 /// Spawns a shell child process for the given command string without waiting.
 /// Returns the `Child` handle so the caller can wait on it (and kill it if needed).
 fn spawn_shell_child(cmd: &str) -> anyhow::Result<tokio::process::Child> {
-    let child = match ShellKind::detect() {
-        ShellKind::Bash => tokio::process::Command::new("bash")
-            .arg("-c")
-            .arg(cmd)
-            .spawn()?,
-        ShellKind::Pwsh => tokio::process::Command::new("pwsh")
-            .args(["-NoProfile", "-NonInteractive", "-Command", cmd])
-            .spawn()?,
-        ShellKind::PowerShell => tokio::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", cmd])
-            .spawn()?,
-        ShellKind::Cmd => tokio::process::Command::new("cmd")
-            .args(["/C", cmd])
-            .spawn()?,
+    let mut command = match ShellKind::detect() {
+        ShellKind::Bash => {
+            let mut c = tokio::process::Command::new("bash");
+            c.arg("-c").arg(cmd);
+            c
+        }
+        ShellKind::Pwsh => {
+            let mut c = tokio::process::Command::new("pwsh");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", cmd]);
+            c
+        }
+        ShellKind::PowerShell => {
+            let mut c = tokio::process::Command::new("powershell");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", cmd]);
+            c
+        }
+        ShellKind::Cmd => {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", cmd]);
+            c
+        }
     };
-    Ok(child)
+    #[cfg(target_os = "windows")]
+    command.creation_flags(CREATE_NO_WINDOW);
+    Ok(command.spawn()?)
 }
 
 /// Generates a unique `.log` path under `~/.blazer/tmp/` for command output.
@@ -442,6 +452,8 @@ async fn execute_with_timeout(
             c
         }
     };
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
 
     if let Some(cwd) = cwd {
         cmd.current_dir(cwd);
@@ -573,6 +585,8 @@ impl PersistentShell {
                 c
             }
         };
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null()); // discard stderr — avoids pipe buffer deadlock

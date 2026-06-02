@@ -11,6 +11,11 @@ use tokio::process::Command;
 use tokio::time::{timeout, Duration};
 use uuid::Uuid;
 
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 use super::bash::ShellKind;
 
 const MAX_TIMEOUT_MS: u64 = 900_000;
@@ -247,28 +252,31 @@ async fn resolve_cwd(
 }
 
 fn build_workspace_command(command: &str) -> Command {
-    match ShellKind::detect() {
+    let mut cmd = match ShellKind::detect() {
         ShellKind::Pwsh => {
-            let mut cmd = Command::new("pwsh");
-            cmd.args(["-NoProfile", "-NonInteractive", "-Command", command]);
-            cmd
+            let mut c = Command::new("pwsh");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+            c
         }
         ShellKind::PowerShell => {
-            let mut cmd = Command::new("powershell");
-            cmd.args(["-NoProfile", "-NonInteractive", "-Command", command]);
-            cmd
+            let mut c = Command::new("powershell");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+            c
         }
         ShellKind::Bash => {
-            let mut cmd = Command::new("bash");
-            cmd.args(["-lc", command]);
-            cmd
+            let mut c = Command::new("bash");
+            c.args(["-lc", command]);
+            c
         }
         ShellKind::Cmd => {
-            let mut cmd = Command::new("cmd");
-            cmd.args(["/C", command]);
-            cmd
+            let mut c = Command::new("cmd");
+            c.args(["/C", command]);
+            c
         }
-    }
+    };
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
 }
 
 fn bubblewrap_supported() -> bool {

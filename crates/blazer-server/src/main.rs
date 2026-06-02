@@ -21,7 +21,7 @@ use blazer_common::{
 use blazer_core::lsp::hook::LspDiagnosticsHook;
 use blazer_core::{
     find_project_root, load_protocol_session, load_protocol_sessions, run_git,
-    sanitize_session_preview, sanitize_session_title, session_has_generated_meta, AgentBuilder,
+    sanitize_session_preview, sanitize_session_title, session_metadata_refresh_due, AgentBuilder,
     AgentMessage, PermissionMode, SessionStore, WorkspaceChangeHook, Worktree, WorktreeManager,
     WorktreeStatus,
 };
@@ -604,9 +604,7 @@ async fn ensure_session_metadata(
     surface: ClientSurface,
 ) -> Result<()> {
     let dir = sessions_dir_for_surface(&state.config, Some(surface));
-    if session_has_generated_meta(&dir, &session_id) {
-        return Ok(());
-    }
+    let refresh_due_by_count = session_metadata_refresh_due(&dir, &session_id);
     let Some((session, messages)) = load_protocol_session(&dir, &session_id)? else {
         return Ok(());
     };
@@ -637,11 +635,13 @@ async fn ensure_session_metadata(
     };
     let first_user_for_fallback = first_user.unwrap_or(representative_user);
 
-    if !metadata_needs_refresh(
-        &session.name,
-        session.preview.as_deref(),
-        first_user_for_fallback,
-    ) {
+    if !refresh_due_by_count
+        && !metadata_needs_refresh(
+            &session.name,
+            session.preview.as_deref(),
+            first_user_for_fallback,
+        )
+    {
         return Ok(());
     }
 
@@ -1962,119 +1962,102 @@ async fn mcp_prompts_handler(
 async fn fim_handler(
     State(state): State<Arc<AppState>>,
     Json(request): Json<FimRequest>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
     if request.prefix.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({ "error": "prefix cannot be empty" })),
-        );
+        return (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({ "error": "prefix cannot be empty" }))).into_response();
     }
 
     let fim_backend = match state.backend.fim_provider_handle().await {
-        Ok(fim_backend) => fim_backend,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(serde_json::json!({ "error": e.to_string() })),
-            );
-        }
+        Ok(b) => b,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
     };
 
     let mut cfg = fim_backend.config.clone();
-    if let Some(model) = request
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(model) = request.model.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
         cfg.model_name = Some(model.to_string());
-        if !cfg.models.iter().any(|current| current == model) {
+        if !cfg.models.iter().any(|c| c == model) {
             cfg.models.insert(0, model.to_string());
         }
     }
-    if let Some(max_tokens) = request.max_tokens.filter(|value| *value > 0) {
-        cfg.max_tokens = max_tokens;
-    }
-    if let Some(temperature) = request.temperature {
-        cfg.temperature = temperature;
-    }
-    if !request.stop.is_empty() {
-        cfg.stop_sequences = request.stop.clone();
-    }
+    if let Some(max_tokens) = request.max_tokens.filter(|v| *v > 0) { cfg.max_tokens = max_tokens; }
+    if let Some(temperature) = request.temperature { cfg.temperature = temperature; }
+    if !request.stop.is_empty() { cfg.stop_sequences = request.stop.clone(); }
 
     let provider = create_provider(cfg.to_provider_config_for(&fim_backend.id));
     let suffix = request.suffix.unwrap_or_default();
-    let prompt = if let Some(fim_sp) = state
-        .config
-        .agent
-        .fim_system_prompt
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
+    let prompt = if let Some(fim_sp) = state.config.agent.fim_system_prompt.as_deref().filter(|s| !s.trim().is_empty()) {
         fim_sp.to_string()
     } else {
-        prompt_for(
-            &state.config,
-            request
-                .surface
-                .unwrap_or(state.config.agent.default_surface),
-            PromptWorkload::Fim,
-            PromptExecutionMode::Server,
-            None,
-            true,
-        )
+        prompt_for(&state.config, request.surface.unwrap_or(state.config.agent.default_surface), PromptWorkload::Fim, PromptExecutionMode::Server, None, true)
     };
     let input = ChatInput {
         system: prompt,
         messages: vec![LlmChatMessage::text(
             "user",
-            format!(
-                "<PREFIX>\n{}\n</PREFIX>\n<SUFFIX>\n{}\n</SUFFIX>\nReturn only the missing continuation.",
-                request.prefix, suffix
-            ),
+            format!("<PREFIX>\n{}\n</PREFIX>\n<SUFFIX>\n{}\n</SUFFIX>\nReturn only the missing continuation.", request.prefix, suffix),
         )],
+        chat_template_kwargs: Some(serde_json::json!({ "enable_thinking": false })),
         ..Default::default()
     };
 
+    let model_name = cfg.model_name.clone().unwrap_or_else(|| cfg.provider.clone());
+    let provider_id = fim_backend.id.clone();
     let mut rx = provider.stream_completion(input, CancellationToken::new());
-    let mut completion = String::new();
-    let mut duration_ms = 0u64;
-    let mut tokens_used = 0usize;
 
-    while let Some(event) = rx.recv().await {
-        match event {
-            StreamEvent::Token { content } => completion.push_str(&content),
-            StreamEvent::Done {
-                tokens_predicted,
-                duration_ms: dur,
-                ..
-            } => {
-                tokens_used = tokens_predicted;
-                duration_ms = dur;
-                break;
+    if request.stream {
+        // SSE streaming — emit data: {"delta":"..."} per token, then data: [DONE]
+        let (tx, rx_body) = tokio::sync::mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                match event {
+                    StreamEvent::Token { content } => {
+                        let line = format!("data: {}\n\n", serde_json::json!({ "delta": content }));
+                        if tx.send(line).is_err() { break; }
+                    }
+                    StreamEvent::Done { .. } => {
+                        let _ = tx.send("data: [DONE]\n\n".to_string());
+                        break;
+                    }
+                    StreamEvent::Error { message } => {
+                        let line = format!("data: {}\n\n", serde_json::json!({ "error": message }));
+                        let _ = tx.send(line);
+                        break;
+                    }
+                }
             }
-            StreamEvent::Error { message } => {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    axum::Json(serde_json::json!({ "error": message })),
-                );
+        });
+        let stream = futures::stream::unfold(rx_body, |mut rx_body| async move {
+            rx_body.recv().await.map(|s| (Ok::<_, std::convert::Infallible>(s), rx_body))
+        });
+        axum::response::Response::builder()
+            .status(200)
+            .header("Content-Type", "text/event-stream")
+            .header("Cache-Control", "no-cache")
+            .body(axum::body::Body::from_stream(stream))
+            .unwrap()
+    } else {
+        let mut completion = String::new();
+        let mut duration_ms = 0u64;
+        let mut tokens_used = 0usize;
+        while let Some(event) = rx.recv().await {
+            match event {
+                StreamEvent::Token { content } => completion.push_str(&content),
+                StreamEvent::Done { tokens_predicted, duration_ms: dur, .. } => {
+                    tokens_used = tokens_predicted;
+                    duration_ms = dur;
+                    break;
+                }
+                StreamEvent::Error { message } => {
+                    return (StatusCode::BAD_GATEWAY, axum::Json(serde_json::json!({ "error": message }))).into_response();
+                }
             }
         }
+        (StatusCode::OK, axum::Json(serde_json::json!(FimResponse {
+            completion, provider_id, model: model_name, duration_ms, tokens_used,
+        }))).into_response()
     }
-
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!(FimResponse {
-            completion,
-            provider_id: fim_backend.id,
-            model: cfg
-                .model_name
-                .clone()
-                .unwrap_or_else(|| cfg.provider.clone()),
-            duration_ms,
-            tokens_used,
-        })),
-    )
 }
 
 async fn upload_files_handler(

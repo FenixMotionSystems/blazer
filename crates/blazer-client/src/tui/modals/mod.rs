@@ -1244,11 +1244,16 @@ pub fn render_image_preview_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     let size = f.size();
     
-    // Detect image protocol to determine capabilities
+    // Detect image protocol to determine capabilities.
+    // `from_termios()` is Unix-only (queries the tty via rustix); on Windows fall
+    // back to a sensible default cell size — protocol is overridden below anyway.
+    #[cfg(unix)]
     let mut picker = match ratatui_image::picker::Picker::from_termios() {
         Ok(p) => p,
         Err(_) => ratatui_image::picker::Picker::new((8, 12)),
     };
+    #[cfg(not(unix))]
+    let mut picker = ratatui_image::picker::Picker::new((8, 12));
 
     let is_kitty = std::env::var("KITTY_WINDOW_ID").is_ok()
         || std::env::var("KITTY_PID").is_ok()

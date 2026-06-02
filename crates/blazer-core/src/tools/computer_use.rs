@@ -136,8 +136,6 @@ mod tests {
 
 #[cfg(feature = "computer-use")]
 pub async fn take_screenshot(args: serde_json::Value) -> anyhow::Result<String> {
-    use xcap::Monitor;
-
     let args: ScreenshotArgs =
         serde_json::from_value(args).map_err(|e| anyhow::anyhow!("Bad screenshot args: {}", e))?;
 
@@ -147,23 +145,36 @@ pub async fn take_screenshot(args: serde_json::Value) -> anyhow::Result<String> 
         tokio::fs::create_dir_all(parent).await?;
     }
 
-    let monitors = Monitor::all().map_err(|e| anyhow::anyhow!("Failed to list monitors: {}", e))?;
-    let monitor = monitors
-        .into_iter()
-        .find(|m| m.is_primary().unwrap_or(false))
-        .ok_or_else(|| anyhow::anyhow!("No primary monitor found"))?;
+    // xcap's `Monitor` holds a raw OS handle (`HMONITOR` on Windows) that is `!Send`,
+    // and the capture itself is blocking work. Confine all of it to a blocking thread
+    // and only return the PNG bytes (which ARE `Send`), so this future stays `Send`
+    // and can be `tokio::spawn`ed. Holding a `Monitor` across an `.await` would make
+    // the whole future non-Send and break compilation on Windows.
+    let capture_path = output_path.clone();
+    let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+        use xcap::Monitor;
 
-    let image = monitor
-        .capture_image()
-        .map_err(|e| anyhow::anyhow!("Screenshot failed: {}", e))?;
+        let monitors =
+            Monitor::all().map_err(|e| anyhow::anyhow!("Failed to list monitors: {}", e))?;
+        let monitor = monitors
+            .into_iter()
+            .find(|m| m.is_primary().unwrap_or(false))
+            .ok_or_else(|| anyhow::anyhow!("No primary monitor found"))?;
 
-    image
-        .save(&output_path)
-        .map_err(|e| anyhow::anyhow!("Failed to save screenshot to {:?}: {}", output_path, e))?;
+        let image = monitor
+            .capture_image()
+            .map_err(|e| anyhow::anyhow!("Screenshot failed: {}", e))?;
 
-    let bytes = tokio::fs::read(&output_path)
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to read screenshot from {:?}: {}", output_path, e))?;
+        image
+            .save(&capture_path)
+            .map_err(|e| anyhow::anyhow!("Failed to save screenshot to {:?}: {}", capture_path, e))?;
+
+        std::fs::read(&capture_path)
+            .map_err(|e| anyhow::anyhow!("Failed to read screenshot from {:?}: {}", capture_path, e))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Screenshot task panicked: {}", e))??;
+
     let name = output_path
         .file_name()
         .and_then(|n| n.to_str())

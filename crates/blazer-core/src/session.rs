@@ -11,6 +11,8 @@ use blazer_common::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub const SESSION_METADATA_REFRESH_EVERY_MESSAGES: usize = 6;
+
 // =============================================================================
 // Session entries — JSONL format
 // =============================================================================
@@ -681,6 +683,71 @@ pub fn session_has_generated_meta(base_dir: &Path, session_id: &str) -> bool {
                     if sanitize_session_title(t).is_some()
             )
         })
+    })
+}
+
+pub fn session_metadata_refresh_due(base_dir: &Path, session_id: &str) -> bool {
+    let path = session_file_path(base_dir, session_id);
+    if !path.exists() {
+        return false;
+    }
+    load_entries_from_path(&path)
+        .ok()
+        .is_some_and(|entries| session_metadata_refresh_due_for_entries(&entries))
+}
+
+pub fn session_metadata_refresh_due_for_entries(entries: &[SessionEntry]) -> bool {
+    let mut message_count = 0usize;
+    let mut last_valid_meta_message_count: Option<usize> = None;
+    let mut has_valid_title = false;
+    let mut has_valid_preview = false;
+
+    for entry in entries {
+        match entry {
+            SessionEntry::User { .. } | SessionEntry::Assistant { .. } => {
+                message_count += 1;
+            }
+            SessionEntry::SessionMeta { title, preview, .. } => {
+                let valid_title = title
+                    .as_deref()
+                    .and_then(sanitize_session_title)
+                    .is_some();
+                let valid_preview = preview
+                    .as_deref()
+                    .and_then(sanitize_session_preview)
+                    .is_some();
+                if valid_title || valid_preview {
+                    last_valid_meta_message_count = Some(message_count);
+                }
+                has_valid_title |= valid_title;
+                has_valid_preview |= valid_preview;
+            }
+            _ => {}
+        }
+    }
+
+    session_metadata_refresh_due_for_counts(
+        message_count,
+        last_valid_meta_message_count,
+        has_valid_title,
+        has_valid_preview,
+    )
+}
+
+pub fn session_metadata_refresh_due_for_counts(
+    message_count: usize,
+    last_valid_meta_message_count: Option<usize>,
+    has_valid_title: bool,
+    has_valid_preview: bool,
+) -> bool {
+    if message_count < 2 {
+        return false;
+    }
+    if !has_valid_title || !has_valid_preview {
+        return true;
+    }
+    last_valid_meta_message_count.is_some_and(|last| {
+        message_count.saturating_sub(last) >= SESSION_METADATA_REFRESH_EVERY_MESSAGES
     })
 }
 

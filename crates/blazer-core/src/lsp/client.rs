@@ -28,11 +28,17 @@ pub struct LspClient {
 
 impl LspClient {
     pub fn spawn(binary: &str, args: &[&str], workspace_root: &Path) -> Result<Arc<Self>> {
-        let mut child = std::process::Command::new(binary)
-            .args(args)
+        let mut cmd = std::process::Command::new(binary);
+        cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn LSP server '{}'", binary))?;
 

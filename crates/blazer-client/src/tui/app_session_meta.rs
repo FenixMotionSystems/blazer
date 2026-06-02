@@ -62,11 +62,12 @@ impl App {
         }
     }
 
-    pub(super) fn apply_local_session_metadata(
+    pub(super) fn apply_session_metadata(
         &mut self,
+        session_id: &str,
         title: Option<String>,
         preview: Option<String>,
-    ) {
+    ) -> bool {
         let title = title
             .as_deref()
             .map(str::trim)
@@ -78,7 +79,7 @@ impl App {
             .filter(|value| !value.is_empty())
             .map(str::to_string);
 
-        if let Some(s) = self.active_session_mut() {
+        if let Some(s) = self.sessions.get_mut(session_id) {
             if let Some(session) = s.session.as_mut() {
                 if let Some(title) = title.clone() {
                     session.title = Some(title);
@@ -90,16 +91,14 @@ impl App {
             }
         }
 
-        if let Some(s) = self.active_session() {
-            if let Some(session) = &s.session {
-                if let Ok(mut store) = SessionStore::new_for_project(
-                    &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-                    &session.id,
-                ) {
-                    let _ = store.append_metadata(title.as_deref(), preview.as_deref(), None);
-                }
-            }
+        if let Ok(mut store) = SessionStore::new_for_project(
+            &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+            session_id,
+        ) {
+            let _ = store.append_metadata(title.as_deref(), preview.as_deref(), None);
         }
+
+        title.is_some() || preview.is_some()
     }
 
     pub(super) fn maybe_generate_local_session_metadata(&mut self) {
@@ -113,6 +112,10 @@ impl App {
         let Some(session) = s.session.as_ref() else {
             return;
         };
+        let session_id = session.id.clone();
+        if self.session_metadata_inflight.contains(&session_id) {
+            return;
+        }
 
         let first_user = s
             .messages
@@ -120,49 +123,91 @@ impl App {
             .find(|message| matches!(message.role, MessageRole::User))
             .map(|message| message.content.trim().to_string())
             .filter(|content| !content.is_empty());
-        let first_assistant = s
+        let last_user = s
             .messages
             .iter()
+            .rev()
+            .find(|message| matches!(message.role, MessageRole::User))
+            .map(|message| message.content.trim().to_string())
+            .filter(|content| !content.is_empty())
+            .or_else(|| first_user.clone());
+        let last_assistant = s
+            .messages
+            .iter()
+            .rev()
             .find(|message| matches!(message.role, MessageRole::Assistant))
             .map(|message| message.content.trim().to_string())
             .filter(|content| !content.is_empty());
+        let message_count = s
+            .messages
+            .iter()
+            .filter(|message| matches!(message.role, MessageRole::User | MessageRole::Assistant))
+            .count();
 
-        let (Some(first_user), Some(first_assistant)) = (first_user, first_assistant) else {
+        let (Some(first_user), Some(representative_user), Some(last_assistant)) =
+            (first_user, last_user, last_assistant)
+        else {
             return;
         };
-
-        if !metadata_needs_refresh(
-            &session.title.as_deref().unwrap_or(""),
-            session.preview.as_deref(),
-            &first_user,
-        ) {
+        if message_count < 2 {
             return;
         }
 
+        let refresh_due_by_count = std::env::current_dir()
+            .ok()
+            .map(|cwd| blazer_core::blazer_sessions_dir_for_project(&cwd))
+            .is_some_and(|dir| blazer_core::session_metadata_refresh_due(&dir, &session_id));
+        if !refresh_due_by_count
+            && !metadata_needs_refresh(
+                &session.title.as_deref().unwrap_or(""),
+                session.preview.as_deref(),
+                &first_user,
+            )
+        {
+            return;
+        }
+
+        let existing_title = session
+            .title
+            .as_deref()
+            .and_then(blazer_core::sanitize_session_title);
+        let existing_preview = session
+            .preview
+            .as_deref()
+            .and_then(blazer_core::sanitize_session_preview);
         let system = "/no_think You generate chat session metadata. Given a conversation, output ONLY the following XML with no other text — replace the placeholders with real content:\n<META><TITLE>{{2-6 word title specific to the topic, never repeat a generic greeting}}</TITLE><SUMMARY>{{one-line summary, max 90 characters}}</SUMMARY></META>".to_string();
         let prompt = format!(
-            "User asked:\n{}\n\nAssistant replied:\n{}",
-            truncate_inline(&first_user, 500),
-            truncate_inline(&first_assistant, 700),
+            "Recent user message:\n{}\n\nRecent assistant reply:\n{}",
+            truncate_inline(&representative_user, 500),
+            truncate_inline(&last_assistant, 700),
         );
+        let tx = self.session_events_tx.clone();
+        self.session_metadata_inflight.insert(session_id.clone());
 
-        let raw = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(Self::backend_complete(system, prompt, 512))
+        tokio::spawn(async move {
+            let metadata_xml = Self::backend_complete(system, prompt, 512).await.ok();
+            let title = metadata_xml
+                .as_deref()
+                .and_then(|value| extract_meta_tag(value, "TITLE"))
+                .and_then(|value| blazer_core::sanitize_session_title(&value))
+                .or(existing_title)
+                .unwrap_or_else(|| metadata_fallback_session_title(&first_user));
+            let preview = metadata_xml
+                .as_deref()
+                .and_then(|value| extract_meta_tag(value, "SUMMARY"))
+                .and_then(|value| blazer_core::sanitize_session_preview(&value))
+                .or(existing_preview)
+                .unwrap_or_else(|| truncate_inline(&last_assistant, 90));
+
+            let _ = tx.send((
+                session_id.clone(),
+                AgentMessage::SessionMetadataUpdated {
+                    session_id,
+                    name: title,
+                    preview: Some(preview),
+                },
+            ));
         });
-
-        let metadata_xml = raw.ok();
-        let title = metadata_xml
-            .as_deref()
-            .and_then(|value| extract_meta_tag(value, "TITLE"))
-            .and_then(|value| blazer_core::sanitize_session_title(&value))
-            .unwrap_or_else(|| metadata_fallback_session_title(&first_user));
-        let preview = metadata_xml
-            .as_deref()
-            .and_then(|value| extract_meta_tag(value, "SUMMARY"))
-            .and_then(|value| blazer_core::sanitize_session_preview(&value))
-            .unwrap_or_else(|| truncate_inline(&first_assistant, 90));
-
-        self.apply_local_session_metadata(Some(title), Some(preview));
     }
 
     pub(super) fn load_permissions(&mut self) {

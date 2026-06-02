@@ -144,6 +144,8 @@ pub struct FimRequest {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub stop: Vec<String>,
+    #[serde(default)]
+    pub stream: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

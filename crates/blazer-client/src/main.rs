@@ -5,7 +5,7 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
-use std::io;
+use std::io::{self, BufWriter};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 mod session;
@@ -74,7 +74,12 @@ async fn main() -> Result<()> {
         EnableMouseCapture,
         EnableBracketedPaste
     )?;
-    let backend = CrosstermBackend::new(stdout);
+    // Wrap stdout in a large BufWriter so a whole frame is written in a single
+    // syscall. On Windows the console (ConPTY) is extremely slow with many small
+    // writes — ratatui queues one write per cell/style change, so without buffering
+    // a single redraw becomes hundreds of WriteConsole calls (~1fps). On Linux the
+    // pty makes those writes cheap, which is why only Windows is affected.
+    let backend = CrosstermBackend::new(BufWriter::with_capacity(256 * 1024, stdout));
     let mut terminal = Terminal::new(backend)?;
 
     // Run app

@@ -302,6 +302,7 @@ pub struct App {
         tokio::sync::mpsc::UnboundedSender<(String, blazer_core::protocol::AgentMessage)>,
     pub(crate) session_events_rx:
         tokio::sync::mpsc::UnboundedReceiver<(String, blazer_core::protocol::AgentMessage)>,
+    pub(crate) session_metadata_inflight: std::collections::HashSet<String>,
 
     /// Receives SuperShell lifecycle events for auto-wakeup (blocking detector, exit)
     supershell_event_rx: tokio::sync::broadcast::Receiver<blazer_core::tools::SuperShellEvent>,
@@ -372,6 +373,7 @@ impl Default for App {
             active_session_id: Some(initial_id),
             session_events_tx,
             session_events_rx,
+            session_metadata_inflight: std::collections::HashSet::new(),
             supershell_event_rx: blazer_core::tools::global_shell_registry().subscribe(),
             swarm_mode: false,
             swarm_coordinator_id: None,
@@ -1440,12 +1442,13 @@ impl App {
                 name,
                 preview,
             } => {
-                if self
-                    .active_session()
-                    .and_then(|s| s.session.as_ref())
-                    .map_or(false, |sess| sess.id == meta_session_id)
+                self.session_metadata_inflight.remove(&meta_session_id);
+                if self.apply_session_metadata(&meta_session_id, Some(name), preview)
+                    && self
+                        .active_session()
+                        .and_then(|s| s.session.as_ref())
+                        .map_or(false, |sess| sess.id == meta_session_id)
                 {
-                    self.apply_local_session_metadata(Some(name), preview);
                     self.save_history();
                 }
             }
@@ -2530,10 +2533,19 @@ fn attach_image(path_arg: Option<&str>) -> Result<String, String> {
     {
         let temp = std::env::var("TEMP").unwrap_or_else(|_| "C:\\Temp".to_string());
         let dest = format!("{}\\blazer-paste-{}.png", temp, uuid::Uuid::new_v4());
-        // PowerShell saves the clipboard image; exits 0 only if the file was written
+        // PowerShell saves the clipboard image as PNG; exits 0 only if it was written.
+        //   - $img.Save(path) WITHOUT a format throws "A generic error occurred in
+        //     GDI+" for clipboard images (their RawFormat is MemoryBmp), so we must
+        //     pass ImageFormat::Png explicitly.
+        //   - The path lives in a single-quoted PS string, which is literal: do NOT
+        //     double backslashes (that corrupts the path); only escape single quotes.
+        let safe_dest = dest.replace('\'', "''");
         let script = format!(
-            "$img = Get-Clipboard -Format Image; if ($img -ne $null) {{ $img.Save('{}'); exit 0 }} exit 1",
-            dest.replace('\\', "\\\\")
+            "Add-Type -AssemblyName System.Drawing; \
+             try {{ $img = Get-Clipboard -Format Image; \
+             if ($null -ne $img) {{ $img.Save('{}', [System.Drawing.Imaging.ImageFormat]::Png); exit 0 }} \
+             exit 1 }} catch {{ exit 1 }}",
+            safe_dest
         );
         if std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", &script])
@@ -2586,6 +2598,19 @@ pub async fn run_app<B: Backend>(
     let mut needs_redraw = true; // draw on first frame
 
     loop {
+
+        // Windows: ENABLE_PROCESSED_INPUT is a console-global flag, not per-process.
+        // Spawning children (llama.cpp/SuperShell, bash, git, clipboard helpers) can
+        // re-set it, which makes Ctrl+C revert to a CTRL_C_EVENT signal instead of
+        // reaching our key handler. crossterm clears it in enable_raw_mode(), so we
+        // just re-assert raw mode whenever it gets flipped back. Cheap (one
+        // GetConsoleMode per tick) and a no-op on other platforms.
+        #[cfg(windows)]
+        {
+            if !crossterm::terminal::is_raw_mode_enabled().unwrap_or(true) {
+                let _ = crossterm::terminal::enable_raw_mode();
+            }
+        }
 
         let is_currently_image_preview = matches!(app.modal, Some(AppModal::ImagePreview(_)));
         if !is_currently_image_preview && last_modal_was_image_preview {

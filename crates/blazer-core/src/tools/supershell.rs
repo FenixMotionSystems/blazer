@@ -26,6 +26,12 @@ pub struct ExecEntry {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SuperShellEvent {
+    /// Fired immediately after a new shell is registered in the registry.
+    Spawned {
+        shell_id: String,
+        name: Option<String>,
+        log_path: String,
+    },
     StdinBlocking {
         shell_id: String,
         prompt_hint: String,
@@ -61,6 +67,17 @@ pub struct SuperShellHandle {
     pub(crate) _tee_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
+impl SuperShellHandle {
+    /// Write raw bytes to the shell's stdin (used by Tauri commands for user input).
+    pub fn write_bytes(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        let mut writer = self.stdin_writer.lock().unwrap_or_else(|e| e.into_inner());
+        use std::io::Write;
+        writer.write_all(bytes)?;
+        writer.flush()?;
+        Ok(())
+    }
+}
+
 // =============================================================================
 // SuperShellRegistry — global singleton
 // =============================================================================
@@ -81,10 +98,16 @@ impl SuperShellRegistry {
     }
 
     pub fn insert(&self, handle: SuperShellHandle) {
+        let event = SuperShellEvent::Spawned {
+            shell_id: handle.id.clone(),
+            name: handle.name.clone(),
+            log_path: handle.log_path.to_string_lossy().to_string(),
+        };
         self.shells
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(handle.id.clone(), handle);
+        self.broadcast(event);
     }
 
     pub fn get(&self, id: &str) -> Option<SuperShellHandle> {
