@@ -431,9 +431,14 @@ pub async fn browser_screenshot(
         sess.page.screenshot(params).await?
     };
 
+    // Cap to the vision pixel budget (PNG keeps text crisp). The model downsamples
+    // to its max_pixels anyway, so shipping more is wasted bytes. See screenshot_util.
     let (image_bytes, mime_type, extension, dimensions) =
-        match compress_screenshot_to_jpeg_bytes(&bytes, 900, 70) {
-            Ok((jpeg, width, height)) => (jpeg, "image/jpeg", "jpg", Some((width, height))),
+        match super::screenshot_util::downscale_to_pixel_budget(
+            &bytes,
+            super::screenshot_util::MAX_SCREENSHOT_PIXELS,
+        ) {
+            Ok((png, width, height)) => (png, "image/png", "png", Some((width, height))),
             Err(_) => (bytes, "image/png", "png", None),
         };
     let size_bytes = image_bytes.len();
@@ -455,34 +460,6 @@ pub async fn browser_screenshot(
     }
     out.push_str("\nImage captured. Use the path above for preview or vision.");
     Ok(out)
-}
-
-/// Decode a PNG, scale down to `max_width` if wider, encode as JPEG at given quality (0-100).
-#[cfg(feature = "browser")]
-fn compress_screenshot_to_jpeg_bytes(
-    png_bytes: &[u8],
-    max_width: u32,
-    quality: u8,
-) -> anyhow::Result<(Vec<u8>, u32, u32)> {
-    use image::ImageReader;
-    use std::io::Cursor;
-
-    let img = ImageReader::new(Cursor::new(png_bytes))
-        .with_guessed_format()?
-        .decode()?;
-
-    let img = if img.width() > max_width {
-        img.resize(max_width, u32::MAX, image::imageops::FilterType::Triangle)
-    } else {
-        img
-    };
-
-    let mut final_buf = Vec::new();
-    let mut cursor = Cursor::new(&mut final_buf);
-    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, quality);
-    img.write_with_encoder(encoder)?;
-
-    Ok((final_buf, img.width(), img.height()))
 }
 
 #[cfg(feature = "browser")]

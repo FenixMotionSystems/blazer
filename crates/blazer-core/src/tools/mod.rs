@@ -24,6 +24,8 @@ pub use supershell::{global_shell_registry, SuperShellEvent};
 pub mod bash_classifier;
 pub mod computer_use;
 pub mod browser;
+#[cfg(any(feature = "browser", feature = "computer-use"))]
+pub mod screenshot_util;
 pub mod file;
 pub mod image;
 pub mod memory;

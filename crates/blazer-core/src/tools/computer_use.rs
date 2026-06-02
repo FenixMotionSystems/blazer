@@ -146,12 +146,12 @@ pub async fn take_screenshot(args: serde_json::Value) -> anyhow::Result<String> 
     }
 
     // xcap's `Monitor` holds a raw OS handle (`HMONITOR` on Windows) that is `!Send`,
-    // and the capture itself is blocking work. Confine all of it to a blocking thread
-    // and only return the PNG bytes (which ARE `Send`), so this future stays `Send`
-    // and can be `tokio::spawn`ed. Holding a `Monitor` across an `.await` would make
-    // the whole future non-Send and break compilation on Windows.
+    // and the capture + downscale are blocking work. Confine all of it to a blocking
+    // thread; this future captures only `Send` data, so it stays `Send` and can be
+    // `tokio::spawn`ed. Holding a `Monitor` across an `.await` would make the whole
+    // future non-Send and break compilation on Windows.
     let capture_path = output_path.clone();
-    let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         use xcap::Monitor;
 
         let monitors =
@@ -165,23 +165,32 @@ pub async fn take_screenshot(args: serde_json::Value) -> anyhow::Result<String> 
             .capture_image()
             .map_err(|e| anyhow::anyhow!("Screenshot failed: {}", e))?;
 
+        // xcap writes a full-resolution PNG (with its own bundled image version).
         image
             .save(&capture_path)
             .map_err(|e| anyhow::anyhow!("Failed to save screenshot to {:?}: {}", capture_path, e))?;
 
-        std::fs::read(&capture_path)
-            .map_err(|e| anyhow::anyhow!("Failed to read screenshot from {:?}: {}", capture_path, e))
+        // Cap to the vision pixel budget so we don't ship megapixels the model just
+        // downsamples away. Decode with our `image` crate, downscale, overwrite.
+        let raw = std::fs::read(&capture_path)
+            .map_err(|e| anyhow::anyhow!("Failed to read screenshot from {:?}: {}", capture_path, e))?;
+        if let Ok((bytes, _, _)) = crate::tools::screenshot_util::downscale_to_pixel_budget(
+            &raw,
+            crate::tools::screenshot_util::MAX_SCREENSHOT_PIXELS,
+        ) {
+            std::fs::write(&capture_path, &bytes).map_err(|e| {
+                anyhow::anyhow!("Failed to write screenshot to {:?}: {}", capture_path, e)
+            })?;
+        }
+        Ok(())
     })
     .await
     .map_err(|e| anyhow::anyhow!("Screenshot task panicked: {}", e))??;
 
-    let name = output_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("screenshot.png");
-    let data_url = png_bytes_to_data_url(&bytes, name);
-
-    Ok(format!("path: {}\n{}", output_path.display(), data_url))
+    // Return the path only. `extract_tool_result_images` in the agent lifts it into a
+    // vision image block — embedding base64 here would be tokenised as text (a huge
+    // token waste) before being stripped again.
+    Ok(format!("path: {}", output_path.display()))
 }
 
 #[cfg(feature = "computer-use")]

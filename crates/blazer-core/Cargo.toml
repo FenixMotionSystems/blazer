@@ -62,7 +62,7 @@ async-trait = "0.1"
 [features]
 default = []
 mock = []  # Enable mock agent for testing
-computer-use = ["xcap", "enigo"]
+computer-use = ["xcap", "enigo", "image"]
 browser = ["chromiumoxide", "image"]
 
 [target.'cfg(unix)'.dependencies]
