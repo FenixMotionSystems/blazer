@@ -234,6 +234,17 @@ pub enum ToolType {
     /// Requires `browser` feature.
     BrowserClose,
 
+    // --- Canvas (live preview panel) ---
+    /// Open or update the Canvas panel for live browser-renderable content.
+    /// Use when the user requests something visual: HTML pages, web apps,
+    /// dashboards, presentations, or documents that benefit from live preview.
+    /// After calling this, wrap your content in :::canvas ... :::end markers.
+    Canvas,
+
+    /// Edit an existing Canvas panel using a streamed SEARCH/REPLACE patch.
+    /// After calling this, wrap the patch in :::canvasedit ... :::end markers.
+    CanvasEdit,
+
     // --- Backward compatibility alias ---
     /// Legacy alias for Grep. Will be removed in future.
     #[serde(alias = "search")]
@@ -306,6 +317,8 @@ impl ToolType {
             Self::BrowserResize => "browser_resize",
             Self::BrowserConsole => "browser_console",
             Self::BrowserClose => "browser_close",
+            Self::Canvas => "canvas",
+            Self::CanvasEdit => "canvas_edit",
             Self::Search => "grep", // Legacy → maps to grep
         }
     }
@@ -386,6 +399,8 @@ impl ToolType {
             "browser_resize" | "BrowserResize" => Some(Self::BrowserResize),
             "browser_console" | "BrowserConsole" => Some(Self::BrowserConsole),
             "browser_close" | "BrowserClose" => Some(Self::BrowserClose),
+            "canvas" | "Canvas" => Some(Self::Canvas),
+            "canvas_edit" | "CanvasEdit" | "edit_canvas" => Some(Self::CanvasEdit),
             _ => None,
         }
     }
@@ -474,6 +489,8 @@ impl ToolType {
             Self::BrowserResize => "Resize the browser viewport to a preset (mobile/tablet/desktop) or custom size",
             Self::BrowserConsole => "Return buffered console log messages captured since browser_open",
             Self::BrowserClose => "Close the browser session and release all resources",
+            Self::Canvas => "Open or update the Canvas live preview panel",
+            Self::CanvasEdit => "Patch an existing Canvas using streamed SEARCH/REPLACE edits",
         }
     }
 
@@ -542,6 +559,8 @@ impl ToolType {
             Self::BrowserResize => "📐",
             Self::BrowserConsole => "📋",
             Self::BrowserClose => "🔒",
+            Self::Canvas => "📐",
+            Self::CanvasEdit => "📝",
             Self::Search => "🔍", // Legacy alias
         }
     }
@@ -575,6 +594,8 @@ impl ToolType {
                 | Self::MemoryRead
                 | Self::SuperShellRead
                 | Self::SuperShellListExecutions
+                | Self::Canvas
+                | Self::CanvasEdit
         )
     }
 
@@ -710,6 +731,8 @@ impl ToolType {
             Self::BrowserResize,
             Self::BrowserConsole,
             Self::BrowserClose,
+            Self::Canvas,
+            Self::CanvasEdit,
         ]
     }
 
@@ -1669,6 +1692,58 @@ impl ToolType {
                 "properties": {},
                 "required": []
             }),
+            Self::Canvas => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "description": "open, close, or update (default: open). Use update with the exact existing title to edit an existing canvas instead of creating a duplicate.",
+                        "enum": ["open", "close", "update"]
+                    },
+                    "type": {
+                        "type": "string",
+                        "description": "Content type: html, markdown, code, or slides",
+                        "enum": ["html", "markdown", "code", "slides"]
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Title for the canvas panel. Reusing the same title and type targets the same canvas."
+                    },
+                    "language": {
+                        "type": "string",
+                        "description": "Optional syntax language label, e.g. html, markdown, javascript, css, python"
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Optional initial source content to show immediately in the canvas. For large content, omit this and stream it with :::canvas ... :::end markers after opening."
+                    }
+                },
+                "required": []
+            }),
+            Self::CanvasEdit => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Exact title of the existing canvas to patch. If omitted, the active canvas is targeted."
+                    },
+                    "type": {
+                        "type": "string",
+                        "description": "Content type of the target canvas: html, markdown, code, or slides",
+                        "enum": ["html", "markdown", "code", "slides"]
+                    },
+                    "language": {
+                        "type": "string",
+                        "description": "Optional syntax language label, e.g. html, markdown, javascript, css, python"
+                    },
+                    "mode": {
+                        "type": "string",
+                        "description": "Patch mode. Use search_replace unless explicitly inserting around an anchor.",
+                        "enum": ["search_replace", "insert"]
+                    }
+                },
+                "required": []
+            }),
         }
     }
 
@@ -2101,6 +2176,8 @@ impl ToolType {
             Self::BrowserResize => "preset?: str, width?: int, height?: int",
             Self::BrowserConsole => "level?: str",
             Self::BrowserClose => "(no params)",
+            Self::Canvas => "action?: open|close, type?: html|markdown|code|slides, title?: str",
+            Self::CanvasEdit => "title?: str, type?: html|markdown|code|slides, mode?: search_replace|insert",
             Self::SwarmSpawn => "objective: str, workspace: str, agent_type: str, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str",
             Self::SwitchMode => "mode: str, reason: str",
@@ -2175,6 +2252,8 @@ impl ToolType {
             Self::BrowserResize => "preset?: str, width?: int, height?: int",
             Self::BrowserConsole => "level?: str",
             Self::BrowserClose => "(no params)",
+            Self::Canvas => "action?: open|close, type?: html|markdown|code|slides, title?: str",
+            Self::CanvasEdit => "title?: str, type?: html|markdown|code|slides, mode?: search_replace|insert",
             Self::SwarmSpawn => "objective: str, workspace: str, agent_type: plan|investigate|execute|build|review|explore, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str",
             Self::SwitchMode => "mode: plan|swarm|accept_edits, reason: str",
@@ -2257,6 +2336,7 @@ mod tests {
         assert_eq!(ToolType::BrowserResize.name(), "browser_resize");
         assert_eq!(ToolType::BrowserConsole.name(), "browser_console");
         assert_eq!(ToolType::BrowserClose.name(), "browser_close");
+        assert_eq!(ToolType::Canvas.name(), "canvas");
     }
 
     #[test]
@@ -2279,6 +2359,7 @@ mod tests {
         let all = ToolType::all();
         assert!(all.contains(&ToolType::BrowserOpen));
         assert!(all.contains(&ToolType::BrowserClose));
+        assert!(all.contains(&ToolType::Canvas));
     }
 }
 

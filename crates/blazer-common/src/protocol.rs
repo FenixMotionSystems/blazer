@@ -13,6 +13,14 @@ pub struct ClientCapabilities {
     pub surface: Option<ClientSurface>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct ClientContext {
+    /// True when the client has the Canvas preview panel open for this turn.
+    /// This is runtime metadata and must not be merged into the user message text.
+    #[serde(default)]
+    pub canvas_active: bool,
+}
+
 /// Messages sent from client (web UI / TUI) to server
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -69,6 +77,10 @@ pub enum ClientMessage {
         surface: Option<ClientSurface>,
         #[serde(default)]
         workload: Option<PromptWorkload>,
+        #[serde(default)]
+        ephemeral: bool,
+        #[serde(default)]
+        client_context: Option<ClientContext>,
     },
 
     /// Inject a user message into an already-running agent session.
@@ -78,6 +90,15 @@ pub enum ClientMessage {
         content: String,
         #[serde(default)]
         attachment_ids: Vec<String>,
+        #[serde(default)]
+        client_context: Option<ClientContext>,
+    },
+
+    /// Runtime/client metadata for an active agent. This is injected as a system
+    /// reminder, not as user-authored chat content.
+    RuntimeContext {
+        session_id: String,
+        content: String,
     },
 
     // Commands (/mode, /clear, etc)
@@ -119,12 +140,15 @@ pub enum ClientMessage {
 
     // GitHub OAuth (Device Flow)
     /// Initiate GitHub Device Flow — server returns GithubDeviceCode.
+    #[serde(rename = "github_connect", alias = "git_hub_connect")]
     GitHubConnect,
     /// Disconnect / remove a stored GitHub account.
+    #[serde(rename = "github_disconnect", alias = "git_hub_disconnect")]
     GitHubDisconnect {
         login: String,
     },
     /// List repos for a stored account.
+    #[serde(rename = "github_list_repos", alias = "git_hub_list_repos")]
     GitHubListRepos {
         login: String,
     },
