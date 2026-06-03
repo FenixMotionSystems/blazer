@@ -30,6 +30,8 @@ let _inThinking = false;
 // True once at least one thinking chunk has been received in the current turn.
 // Used to detect the transition from thinking → normal content and set isThinkingDone.
 let _hadThinkingInTurn = false;
+// Buffer to hold back partial <think> or </think> tags that span chunk boundaries.
+let _thinkTagBuffer = '';
 // Canvas streaming parser — one instance per streaming turn.
 const _canvasParser = new CanvasParser();
 const _canvasGeneratedContent = new Map<string, string>();
@@ -680,6 +682,7 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
 
   _inThinking = false; // reset thinking state for new turn
   _hadThinkingInTurn = false;
+  _thinkTagBuffer = '';
   _needsAssistantRollover = false;
   _canvasParser.reset();
   _canvasGeneratedContent.clear();
@@ -1260,31 +1263,32 @@ function routeChunk(raw: string): void {
   // Ensure there's an open assistant message to write into
   let msg = ensureAssistantStreamMessage();
 
-  let rest = chatContent;
+  // Prepend any buffered partial <think>/</ think> tag from previous chunk
+  let rest = _thinkTagBuffer + chatContent;
+  _thinkTagBuffer = '';
   while (rest.length > 0) {
     if (!_inThinking) {
       const idx = rest.indexOf('<think>');
       if (idx === -1) {
-        // No tag → pure content
-        if (!msg.content) {
-          rest = rest.replace(/^\s*\n+/, '');
+        // Check if the tail is a partial prefix of <think> — hold it back
+        const partial = partialTagSuffix(rest, '<think>');
+        const emit = partial > 0 ? rest.slice(0, rest.length - partial) : rest;
+        if (partial > 0) {
+          _thinkTagBuffer = rest.slice(rest.length - partial);
         }
-        // Mark thinking as done the first time real content follows a think block
-        if (_hadThinkingInTurn && !msg.isThinkingDone) {
-          msg.isThinkingDone = true;
+        if (emit.length > 0) {
+          let chunk = emit;
+          if (!msg.content) chunk = chunk.replace(/^\s*\n+/, '');
+          if (_hadThinkingInTurn && !msg.isThinkingDone) msg.isThinkingDone = true;
+          msg.content += chunk;
         }
-        msg.content += rest;
         break;
       }
       // Content before the tag
       if (idx > 0) {
         let prefix = rest.slice(0, idx);
-        if (!msg.content) {
-          prefix = prefix.replace(/^\s*\n+/, '');
-        }
-        if (_hadThinkingInTurn && !msg.isThinkingDone) {
-          msg.isThinkingDone = true;
-        }
+        if (!msg.content) prefix = prefix.replace(/^\s*\n+/, '');
+        if (_hadThinkingInTurn && !msg.isThinkingDone) msg.isThinkingDone = true;
         msg.content += prefix;
       }
       _inThinking = true;
@@ -1294,8 +1298,13 @@ function routeChunk(raw: string): void {
     } else {
       const idx = rest.indexOf('</think>');
       if (idx === -1) {
-        // Still inside think block
-        msg.thinkingContent = (msg.thinkingContent ?? '') + rest;
+        // Check if the tail is a partial prefix of </think> — hold it back
+        const partial = partialTagSuffix(rest, '</think>');
+        const emit = partial > 0 ? rest.slice(0, rest.length - partial) : rest;
+        if (partial > 0) {
+          _thinkTagBuffer = rest.slice(rest.length - partial);
+        }
+        msg.thinkingContent = (msg.thinkingContent ?? '') + emit;
         break;
       }
       msg.thinkingContent = (msg.thinkingContent ?? '') + rest.slice(0, idx);
@@ -1303,6 +1312,14 @@ function routeChunk(raw: string): void {
       rest = rest.slice(idx + 8); // skip '</think>'
     }
   }
+}
+
+/** Returns how many chars at the END of `s` form a prefix of `tag`. */
+function partialTagSuffix(s: string, tag: string): number {
+  for (let len = Math.min(tag.length - 1, s.length); len > 0; len--) {
+    if (s.endsWith(tag.slice(0, len))) return len;
+  }
+  return 0;
 }
 
 // ── Tool approval ──────────────────────────────────────────────────────

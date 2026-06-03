@@ -88,6 +88,9 @@
     border-bottom: 1px solid color-mix(in srgb, var(--border, #2a2a3e) 55%, transparent);
     min-height: 40px; flex-shrink: 0;
     backdrop-filter: blur(16px);
+    border-radius: 14px 14px 0 0;
+    position: relative;
+    z-index: 10;
   }
   .ch-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .ch-icon { width: 18px; height: 18px; color: var(--accent, #9b87ff); flex-shrink: 0; }
@@ -107,7 +110,7 @@
   .ch-dropdown {
     position: absolute; top: 100%; left: 0; margin-top: 4px;
     background: var(--surface, #1e1e2e); border: 1px solid var(--border-2);
-    border-radius: var(--r-sm, 7px); padding: 4px; z-index: 100;
+    border-radius: var(--r-sm, 7px); padding: 4px; z-index: 9999;
     min-width: 180px; box-shadow: 0 8px 24px rgba(0,0,0,0.4);
   }
   .ch-opt {

@@ -2413,7 +2413,11 @@ fn canvas_runtime_context(client_context: Option<&ClientContext>) -> Option<&'st
         .unwrap_or(false)
     {
         Some(
-            "Runtime context: the client Canvas preview panel is currently open. When HTML, Markdown, or other browser-renderable content would help, use the canvas tool and stream the renderable content with :::canvas ... :::end markers. Do not mention this runtime context unless it is directly relevant.",
+            "Runtime context: the Canvas panel is open in the client. \
+            If the user asks to EDIT, IMPROVE, UPDATE, CHANGE, FIX, ADD TO, or MODIFY the existing canvas content, \
+            you MUST call canvas_edit (NOT canvas) and stream a SEARCH/REPLACE patch inside :::canvasedit ... :::end. \
+            Only call canvas to create a NEW artifact with a DIFFERENT title. \
+            Do not repeat the full source code in chat after :::end.",
         )
     } else {
         None

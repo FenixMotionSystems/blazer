@@ -683,22 +683,6 @@
 }
 .chat-main.with-canvas {
   padding: 0 clamp(14px, 1.2vw, 22px) clamp(14px, 1.2vw, 22px) 0;
-  isolation: isolate;
-}
-.chat-main.with-canvas::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: 4;
-  pointer-events: none;
-  background:
-    linear-gradient(90deg,
-      transparent 0%,
-      transparent 36%,
-      color-mix(in srgb, var(--bg) 44%, transparent) 53%,
-      color-mix(in srgb, var(--bg) 86%, transparent) 70%,
-      var(--bg) 100%);
-  animation: canvas-scrim-in 0.28s ease-out both;
 }
 .chat-column {
   display: flex;
@@ -713,8 +697,7 @@
   transition: padding-right 0.24s ease, opacity 0.24s ease;
 }
 .chat-main.with-canvas .topbar {
-  border-bottom-color: transparent;
-  background: linear-gradient(90deg, color-mix(in srgb, var(--surface) 88%, transparent), transparent 92%);
+  border-bottom-color: var(--border);
 }
 .canvas-scrim {
   display: none;
@@ -722,8 +705,7 @@
   inset: 0;
   pointer-events: none;
   z-index: 10;
-  background:
-    linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--bg) 42%, transparent) 58%, color-mix(in srgb, var(--bg) 76%, transparent) 100%);
+  background: color-mix(in srgb, var(--bg) 60%, transparent);
   animation: canvas-scrim-in 0.28s ease-out both;
 }
 .canvas-column {

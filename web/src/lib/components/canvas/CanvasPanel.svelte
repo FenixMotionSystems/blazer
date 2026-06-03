@@ -72,15 +72,19 @@
     border-radius: 14px;
     box-shadow:
       0 26px 80px rgba(0, 0, 0, 0.46),
-      0 0 0 1px rgba(255, 255, 255, 0.025) inset;
-    overflow: hidden;
+      0 0 0 1px rgba(255, 255, 255, 0.025) inset,
+      -22px 0 52px rgba(155, 135, 255, 0.07);
+    /* overflow: visible so the canvas selector dropdown can escape the panel boundary */
+    overflow: visible;
     backdrop-filter: blur(14px);
+    position: relative;
   }
 
   .canvas-body {
     flex: 1;
     min-height: 0;
     overflow: hidden;
+    border-radius: 0 0 14px 14px;
   }
 
 </style>
