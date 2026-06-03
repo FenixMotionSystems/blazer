@@ -317,6 +317,24 @@ pub struct App {
     pub(crate) sub_agent_view: SubAgentView,
     pub(crate) sub_agent_focus: Option<String>, // session_id with keyboard focus in SubAgents grid
     pub(crate) image_preview_cache: Option<(String, Box<dyn ratatui_image::protocol::StatefulProtocol>, u32, u32)>,
+
+    // --- Render perf caches ---
+    /// Cached result of `resolved_max_context_tokens()`. Invalidated when model/provider changes.
+    cached_max_context_tokens: Option<usize>,
+    /// Cached result of `context_usage_text()`. Invalidated when token counts change.
+    cached_context_usage_text: Option<String>,
+    /// Hash of (last_input_tokens, last_output_tokens, last_response_tokens_used) to detect changes.
+    cached_context_usage_hash: u64,
+    /// Cached session entries for context estimation. Invalidated when messages change.
+    cached_session_entries: Option<Vec<blazer_core::SessionEntry>>,
+    /// Number of messages when session_entries was last computed (for invalidation).
+    cached_session_entries_msg_count: usize,
+    /// Cached system prompt for metrics. Invalidated when mode/connection changes.
+    cached_system_prompt_for_metrics: Option<String>,
+    /// Connection mode string when system prompt was last computed (for invalidation).
+    cached_system_prompt_connection_mode: Option<String>,
+    /// Session mode when system prompt was last computed (for invalidation).
+    cached_system_prompt_session_mode: Option<String>,
 }
 
 impl Default for App {
@@ -380,6 +398,14 @@ impl Default for App {
             sub_agent_view: SubAgentView::Coordinator,
             sub_agent_focus: None,
             image_preview_cache: None,
+            cached_max_context_tokens: None,
+            cached_context_usage_text: None,
+            cached_context_usage_hash: 0,
+            cached_session_entries: None,
+            cached_session_entries_msg_count: 0,
+            cached_system_prompt_for_metrics: None,
+            cached_system_prompt_connection_mode: None,
+            cached_system_prompt_session_mode: None,
         }
     }
 }
@@ -2596,6 +2622,7 @@ pub async fn run_app<B: Backend>(
     // Persists across iterations: set by events/state changes, cleared after draw.
     // This ensures the draw always follows the event that caused it, not the next heartbeat.
     let mut needs_redraw = true; // draw on first frame
+    let mut last_backend_retry = Instant::now();
 
     loop {
 
@@ -2735,6 +2762,23 @@ pub async fn run_app<B: Backend>(
             needs_redraw = true;
         }
 
+        // Periodically retry backend state when disconnected (fixes 16k default context).
+        if app.server_backend_state.is_none()
+            && matches!(app.status, AppStatus::Ready | AppStatus::Error(_))
+            && last_backend_retry.elapsed() >= Duration::from_secs(5)
+            && App::resolved_connection_mode() == "server"
+        {
+            last_backend_retry = Instant::now();
+            if let Ok(state) = app.refresh_server_backend_state() {
+                app.push_system_message(format!(
+                    "✓ Conectado al server — provider: {}, modelo: {}",
+                    state.active_provider_label,
+                    state.active_model.as_deref().unwrap_or("—"),
+                ));
+                needs_redraw = true;
+            }
+        }
+
         // Streaming: throttle to 100ms to avoid flicker on fast token streams.
         // Idle: only redraw when something changed (input, agent msg, etc.) or
         //       once per second to keep the status-bar clock current.
@@ -2748,6 +2792,7 @@ pub async fn run_app<B: Backend>(
             needs_redraw || last_draw_time.elapsed() >= Duration::from_millis(1000)
         };
         if should_draw {
+            app.update_context_caches();
             terminal.draw(|f| render::ui(f, &mut app))?;
             last_draw_time = Instant::now();
             needs_redraw = false;
@@ -2801,7 +2846,7 @@ pub async fn run_app<B: Backend>(
             }
         }
 
-        if event::poll(Duration::from_millis(50))? {
+        if event::poll(Duration::from_millis(5))? {
             needs_redraw = true;
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {

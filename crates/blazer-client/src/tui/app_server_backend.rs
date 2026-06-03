@@ -284,6 +284,7 @@ impl App {
 
     pub(super) fn update_server_backend_cache(&mut self, state: ServerBackendStateView) {
         self.server_backend_state = Some(state);
+        self.invalidate_max_context_cache();
     }
 
     pub(super) fn clear_server_backend_cache(&mut self) {

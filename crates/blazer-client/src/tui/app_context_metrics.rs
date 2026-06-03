@@ -29,6 +29,22 @@ impl App {
     }
 
     pub(super) fn context_usage_text(&self) -> String {
+        // Invalidate cache when token counts change (new LLM response arrived).
+        let hash = self.last_input_tokens
+            .wrapping_mul(31)
+            .wrapping_add(self.last_output_tokens)
+            .wrapping_add(self.last_response_tokens_used as u64);
+        if let Some(ref cached) = self.cached_context_usage_text {
+            if self.cached_context_usage_hash == hash {
+                return cached.clone();
+            }
+        }
+        // Caller needs &mut self to store cache — but context_usage_text takes &self.
+        // We'll compute and return; the mutable caller (render_top_bar path) stores it.
+        self.compute_context_usage_text_inner(hash)
+    }
+
+    fn compute_context_usage_text_inner(&self, hash: u64) -> String {
         let max_ctx = self.resolved_max_context_tokens();
 
         // Use real API token counts when available (like OpenCode).
@@ -72,7 +88,51 @@ impl App {
         format!("{model} · {ctx}")
     }
 
+    /// Pre-compute and cache context metrics. Call once per frame before rendering.
+    pub(super) fn update_context_caches(&mut self) {
+        let max_ctx = self.resolved_max_context_tokens_uncached();
+        self.cached_max_context_tokens = Some(max_ctx);
+
+        // Cache session entries (avoids disk I/O + message conversion per frame).
+        let entries = self.session_entries_for_current_context_uncached();
+        let msg_count = self.active_session().map_or(0, |s| s.messages.len());
+        self.cached_session_entries_msg_count = msg_count;
+        self.cached_session_entries = Some(entries);
+
+        // Cache system prompt (avoids rebuilding tool defs + permission prompt per frame).
+        let conn_mode = Self::resolved_connection_mode();
+        let session_mode = self
+            .active_session()
+            .map_or("chat".to_string(), |s| s.mode.clone());
+        if let Some(prompt) = self.current_system_prompt_for_metrics_uncached() {
+            self.cached_system_prompt_connection_mode = Some(conn_mode);
+            self.cached_system_prompt_session_mode = Some(session_mode);
+            self.cached_system_prompt_for_metrics = Some(prompt);
+        }
+
+        // Cache context usage text.
+        let hash = self.last_input_tokens
+            .wrapping_mul(31)
+            .wrapping_add(self.last_output_tokens)
+            .wrapping_add(self.last_response_tokens_used as u64);
+        self.cached_context_usage_hash = hash;
+        self.cached_context_usage_text = Some(self.compute_context_usage_text_inner(hash));
+    }
+
+    /// Invalidate max-context cache (call when model/provider changes).
+    pub(super) fn invalidate_max_context_cache(&mut self) {
+        self.cached_max_context_tokens = None;
+    }
+
     pub(super) fn resolved_max_context_tokens(&self) -> usize {
+        // Return cached value if available — invalidated when model/provider changes.
+        if let Some(cached) = self.cached_max_context_tokens {
+            return cached;
+        }
+        self.resolved_max_context_tokens_uncached()
+    }
+
+    fn resolved_max_context_tokens_uncached(&self) -> usize {
         if let Ok(value) = std::env::var("CODEX_MAX_CONTEXT_TOKENS") {
             if let Ok(parsed) = value.trim().parse::<usize>() {
                 if parsed > 0 {
@@ -219,6 +279,22 @@ impl App {
     }
 
     pub(super) fn current_system_prompt_for_metrics(&self) -> Option<String> {
+        // Return cached prompt if connection mode and session mode haven't changed.
+        let conn_mode = Self::resolved_connection_mode();
+        let session_mode = self
+            .active_session()
+            .map_or("chat".to_string(), |s| s.mode.clone());
+        if let Some(ref cached) = self.cached_system_prompt_for_metrics {
+            if self.cached_system_prompt_connection_mode.as_deref() == Some(&conn_mode)
+                && self.cached_system_prompt_session_mode.as_deref() == Some(&session_mode)
+            {
+                return Some(cached.clone());
+            }
+        }
+        self.current_system_prompt_for_metrics_uncached()
+    }
+
+    fn current_system_prompt_for_metrics_uncached(&self) -> Option<String> {
         let connection_mode = Self::resolved_connection_mode();
         let cwd = std::env::current_dir().ok();
         let profile = Self::current_prompt_profile(connection_mode.as_str());

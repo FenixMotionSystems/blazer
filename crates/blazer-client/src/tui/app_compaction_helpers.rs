@@ -52,6 +52,17 @@ impl App {
     }
 
     pub(super) fn session_entries_for_current_context(&self) -> Vec<SessionEntry> {
+        // Return cached entries if available and messages haven't changed.
+        if let Some(ref cached) = self.cached_session_entries {
+            let msg_count = self.active_session().map_or(0, |s| s.messages.len());
+            if msg_count == self.cached_session_entries_msg_count {
+                return cached.clone();
+            }
+        }
+        self.session_entries_for_current_context_uncached()
+    }
+
+    pub(super) fn session_entries_for_current_context_uncached(&self) -> Vec<SessionEntry> {
         if let Some(s) = self.active_session() {
             if let Some(session) = &s.session {
                 if let Ok(store) = SessionStore::new_for_project(
@@ -215,6 +226,7 @@ impl App {
                     preview,
                     mode,
                     ts,
+                    ..
                 } => {
                     rendered.push_str(&format!(
                         "SESSION_META [{}] title={:?} preview={:?} mode={:?}\n\n",
