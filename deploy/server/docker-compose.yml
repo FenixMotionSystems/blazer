@@ -11,6 +11,7 @@ services:
       - blazer-sessions:/opt/blazer/data/sessions
       - blazer-shadow-git:/opt/blazer/data/shadow-git
       - blazer-worktrees:/opt/blazer/data/worktrees
+      - blazer-home:/root/.blazer
       - ./blazer-server.toml:/opt/blazer/config/blazer-server.toml:ro
     env_file:
       - path: .env.local
@@ -30,3 +31,6 @@ volumes:
   blazer-worktrees:
     external: true
     name: blazer_blazer-worktrees
+  blazer-home:
+    external: true
+    name: blazer_blazer-home
