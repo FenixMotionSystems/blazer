@@ -7,11 +7,12 @@
 
   let searchInput = $state<HTMLInputElement | null>(null);
 
-  const statusDot: Record<string, string> = {
-    running: 'dot-accent',
-    done:    'dot-green',
-    failed:  'dot-red',
-  };
+  function jobStatusDotClass(status: import('$lib/types').CoderJobStatus): string {
+    if (status === 'cloning' || status === 'running') return 'dot-accent';
+    if (typeof status === 'object' && status.type === 'done') return 'dot-green';
+    if (typeof status === 'object' && status.type === 'error') return 'dot-red';
+    return 'dot-dim';
+  }
 
   // Coder available unless server explicitly reports it can't (only when connected)
   const copy = $derived(copyFor(app.locale));
@@ -284,12 +285,12 @@
               onclick={() => { app.activeJobId = job.id; app.coderState = 'running'; }}
             >
               <div class="cj-top">
-                <span class="cj-status {statusDot[job.status]}"></span>
-                <span class="cj-repo">{job.repo.split('/')[1]}</span>
-                <span class="cj-time">{job.createdAt}</span>
+                <span class="cj-status {jobStatusDotClass(job.status)}"></span>
+                <span class="cj-repo">{job.repo.split('/')[1] ?? job.repo}</span>
+                <span class="cj-time">{job.created_at ? new Date(job.created_at).toLocaleTimeString(app.locale === 'en' ? 'en-US' : 'es-ES', { hour: '2-digit', minute: '2-digit' }) : ''}</span>
               </div>
               <div class="cj-task">{job.task}</div>
-              <div class="cj-branch">⎇ {job.coderBranch}</div>
+              <div class="cj-branch">⎇ {job.agent_branch}</div>
             </button>
           {/each}
         {:else}
@@ -308,9 +309,9 @@
 
   <!-- Footer -->
   <div class="sidebar-footer">
-    <div class="user-ava">{app.githubUser?.[0]?.toUpperCase() ?? 'U'}</div>
+    <div class="user-ava">{app.githubAccounts[0]?.login?.[0]?.toUpperCase() ?? 'U'}</div>
     <div class="user-info">
-      <div class="user-name">{app.githubUser ?? copy.localUser}</div>
+      <div class="user-name">{app.githubAccounts[0]?.login ?? copy.localUser}</div>
       <div class="user-sub">{connLabel()}</div>
     </div>
     <!-- Theme toggle (sun / moon) -->

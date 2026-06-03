@@ -104,6 +104,7 @@ export const conn = $state({
   directModels: [] as string[],
   status:    'idle' as ConnStatus,
   statusMsg: '',
+  get providers() { return DIRECT_PROVIDER_PRESETS; }
 });
 
 function persistServerSelectionFromBackend(data: BackendState | null): void {

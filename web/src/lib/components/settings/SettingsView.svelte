@@ -162,7 +162,7 @@
     if (template === 'blank-lan') {
       newProviderId = '';
       newProviderLabel = '';
-      newProviderBaseUrl = 'http://server:11434/v1';
+      newProviderBaseUrl = 'http://localhost:11434/v1';
       newProviderModel = '';
       newProviderEngine = 'openai_compat';
       newProviderSource = 'lan';
@@ -489,20 +489,21 @@
     <!-- ── Capabilities ── -->
     {#if isServerMode}
       <section class="card">
-        <div class="card-label">Add provider</div>
+        <div class="card-label">{copy.addProvider}</div>
 
         {#if conn.backend}
           <div class="hint-box">
-            Usa el mismo formulario para un provider local, LAN/Tailscale o cloud.
-            Lo importante es a qué endpoint apunta y si necesita API key.
+            {app.locale === 'en'
+              ? 'Use the same form for a local, LAN/Tailscale, or cloud provider. What matters is the endpoint and whether it needs an API key.'
+              : 'Usa el mismo formulario para un provider local, LAN/Tailscale o cloud. Lo importante es a qué endpoint apunta y si necesita API key.'}
           </div>
 
           <div class="field">
-            <label class="flabel">Plantillas rápidas</label>
+            <label class="flabel">{copy.quickTemplates}</label>
             <div class="preset-row">
-              <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('blank-local')}>Blank local</button>
-              <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('blank-lan')}>LAN / Tailscale</button>
-              <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('blank-cloud')}>Blank cloud</button>
+              <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('blank-local')}>{copy.blankLocal}</button>
+              <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('blank-lan')}>{copy.lanTailscale}</button>
+              <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('blank-cloud')}>{copy.blankCloud}</button>
               {#each DIRECT_PROVIDER_PRESETS as preset}
                 <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate(preset.id)}>
                   {preset.label}
@@ -517,12 +518,12 @@
               id="new-provider-id"
               class="finput"
               bind:value={newProviderId}
-              placeholder="aura-local / my-provider"
+              placeholder="ollama / my-provider"
             />
           </div>
 
           <div class="field">
-            <label class="flabel" for="new-provider-label">Display name</label>
+            <label class="flabel" for="new-provider-label">{copy.displayName}</label>
             <input
               id="new-provider-label"
               class="finput"
@@ -532,38 +533,42 @@
           </div>
 
           <div class="field">
-            <label class="flabel" for="new-provider-source">Source</label>
+            <label class="flabel" for="new-provider-source">{copy.source}</label>
             <div class="select-wrap">
               <select id="new-provider-source" class="finput" bind:value={newProviderSource}>
-                <option value="local">Local machine</option>
-                <option value="lan">LAN / Tailscale</option>
-                <option value="cloud">Cloud</option>
+                <option value="local">{copy.sourceLocal}</option>
+                <option value="lan">{copy.sourceLan}</option>
+                <option value="cloud">{copy.sourceCloud}</option>
               </select>
             </div>
           </div>
 
           <div class="field">
-            <label class="flabel" for="new-provider-engine">Engine / provider kind</label>
-            <input
-              id="new-provider-engine"
-              class="finput"
-              bind:value={newProviderEngine}
-              placeholder="openai_compat / anthropic_compat"
-            />
+            <label class="flabel" for="new-provider-engine">{copy.providerEngine}</label>
+            <div class="select-wrap">
+              <select id="new-provider-engine" class="finput" bind:value={newProviderEngine}>
+                <option value="openai_compat">OpenAI-compatible</option>
+                <option value="anthropic_compat">Anthropic-compatible</option>
+                <option value="ollama">Ollama</option>
+                <option value="llamacpp">llama.cpp</option>
+                <option value="lmstudio">LM Studio</option>
+                <option value="openrouter">OpenRouter</option>
+              </select>
+            </div>
           </div>
 
           <div class="field">
-            <label class="flabel" for="new-provider-base-url">Backend endpoint</label>
+            <label class="flabel" for="new-provider-base-url">{copy.backendEndpoint}</label>
             <input
               id="new-provider-base-url"
               class="finput"
               bind:value={newProviderBaseUrl}
-              placeholder="http://server:11434/v1"
+              placeholder="http://localhost:11434/v1"
             />
           </div>
 
           <div class="field">
-            <label class="flabel" for="new-provider-model">Initial model</label>
+            <label class="flabel" for="new-provider-model">{copy.initialModel}</label>
             <input
               id="new-provider-model"
               class="finput"
@@ -573,7 +578,7 @@
           </div>
 
           <div class="field">
-            <div class="flabel">Authentication</div>
+            <div class="flabel">{copy.authentication}</div>
             <div class="preset-row">
               <button
                 class="preset-btn"
@@ -581,7 +586,7 @@
                 type="button"
                 onclick={() => newProviderSecretMode = 'none'}
               >
-                No key
+                {copy.noKey}
               </button>
               <button
                 class="preset-btn"
@@ -589,7 +594,7 @@
                 type="button"
                 onclick={() => newProviderSecretMode = 'env'}
               >
-                Env var
+                {copy.envVar}
               </button>
               <button
                 class="preset-btn"
@@ -597,7 +602,7 @@
                 type="button"
                 onclick={() => newProviderSecretMode = 'inline'}
               >
-                Inline key
+                {copy.inlineKey}
               </button>
             </div>
             {#if newProviderSecretMode === 'env'}
@@ -616,9 +621,7 @@
                 placeholder="•••••"
               />
             {:else}
-              <div class="hint-box">
-                Sin clave. Ideal para endpoints locales, LAN o Tailscale que no la necesiten.
-              </div>
+              <div class="hint-box">{copy.noKeyHint}</div>
             {/if}
           </div>
 
@@ -628,7 +631,7 @@
               onclick={createBackendProvider}
               disabled={newProviderBusy}
             >
-              {newProviderBusy ? 'Adding…' : 'Add provider'}
+              {newProviderBusy ? (app.locale === 'en' ? 'Adding…' : 'Añadiendo…') : copy.addProvider}
             </button>
           </div>
 
@@ -638,14 +641,12 @@
             </div>
           {/if}
         {:else}
-          <div class="conn-status">
-            Test the server first to enable runtime provider management.
-          </div>
+          <div class="conn-status">{copy.addProviderFirst}</div>
         {/if}
       </section>
 
       <section class="card">
-        <div class="card-label">Backend core</div>
+        <div class="card-label">{copy.activeProvider}</div>
 
         {#if conn.backend}
           <div class="field">
@@ -660,7 +661,7 @@
           </div>
 
           <div class="field">
-            <label class="flabel" for="backend-model-preset">Modelo desde core</label>
+            <label class="flabel" for="backend-model-preset">{copy.modelFromCore}</label>
             {#if selectedBackendModels.length > 0}
               <div class="select-wrap">
                 <select
@@ -688,17 +689,21 @@
           </div>
 
           <div class="field">
-            <label class="flabel" for="backend-engine">Engine / provider kind</label>
-            <input
-              id="backend-engine"
-              class="finput"
-              bind:value={backendEngineDraft}
-              placeholder="openai_compat / llamacpp / ollama"
-            />
+            <label class="flabel" for="backend-engine">{copy.providerEngine}</label>
+            <div class="select-wrap">
+              <select id="backend-engine" class="finput" bind:value={backendEngineDraft}>
+                <option value="openai_compat">OpenAI-compatible</option>
+                <option value="anthropic_compat">Anthropic-compatible</option>
+                <option value="ollama">Ollama</option>
+                <option value="llamacpp">llama.cpp</option>
+                <option value="lmstudio">LM Studio</option>
+                <option value="openrouter">OpenRouter</option>
+              </select>
+            </div>
           </div>
 
           <div class="field">
-            <label class="flabel" for="backend-base-url">Backend endpoint</label>
+            <label class="flabel" for="backend-base-url">{copy.backendEndpoint}</label>
             <input
               id="backend-base-url"
               class="finput"
@@ -708,7 +713,7 @@
           </div>
 
           <div class="field">
-            <div class="flabel">Backend secret</div>
+            <div class="flabel">{copy.backendSecretEnv}</div>
             <div class="preset-row">
               <button
                 class="preset-btn"
@@ -716,7 +721,7 @@
                 type="button"
                 onclick={() => backendSecretMode = 'keep'}
               >
-                Keep current
+                {copy.keepCurrent}
               </button>
               <button
                 class="preset-btn"
@@ -724,7 +729,7 @@
                 type="button"
                 onclick={() => backendSecretMode = 'env'}
               >
-                Env var
+                {copy.envVar}
               </button>
               <button
                 class="preset-btn"
@@ -732,7 +737,7 @@
                 type="button"
                 onclick={() => backendSecretMode = 'inline'}
               >
-                Inline key
+                {copy.inlineKey}
               </button>
             </div>
             {#if backendSecretMode === 'env'}
@@ -796,14 +801,14 @@
               onclick={refreshSelectedBackendModels}
               disabled={backendBusy || !backendProviderDraft}
             >
-              {backendBusy ? 'Refreshing…' : 'Refresh models'}
+              {backendBusy ? (app.locale === 'en' ? 'Refreshing…' : 'Refrescando…') : copy.refreshModels}
             </button>
             <button
               class="test-btn"
               onclick={applyBackendSelection}
               disabled={backendBusy}
             >
-              {backendBusy ? 'Applying…' : 'Apply backend'}
+              {backendBusy ? (app.locale === 'en' ? 'Applying…' : 'Aplicando…') : copy.applyBackend}
             </button>
           </div>
 
@@ -813,14 +818,12 @@
             </div>
           {/if}
         {:else}
-          <div class="conn-status">
-            Test the server first to load the providers exposed by the core.
-          </div>
+          <div class="conn-status">{copy.addProviderFirst}</div>
         {/if}
       </section>
 
       <section class="card">
-        <div class="card-label">Server capabilities</div>
+        <div class="card-label">{copy.serverCaps}</div>
         <div class="caps-grid">
           {#each CAPS as c}
             {@const available = conn.caps[c.key] as boolean}
@@ -858,12 +861,8 @@
 
       {#if isServerMode && conn.backend}
         <section class="card">
-          <div class="card-label">Oracle provider</div>
-          <p class="hint-box" style="margin:0">
-            The oracle is a powerful cloud model the agent can consult when stuck.
-            Select which provider handles oracle calls (always requires user approval).
-            Leave empty to disable.
-          </p>
+          <div class="card-label">{copy.oracleProvider}</div>
+          <p class="hint-box" style="margin:0">{copy.oracleDesc}</p>
           <div class="field">
             <label class="flabel" for="oracle-provider-select">Provider</label>
             <div class="select-wrap">
@@ -872,7 +871,7 @@
                 class="finput"
                 bind:value={oracleProviderDraft}
               >
-                <option value="">— disabled —</option>
+                <option value="">{copy.disabled}</option>
                 {#each conn.backend.providers as p}
                   <option value={p.id}>{p.label} ({p.id})</option>
                 {/each}
@@ -885,7 +884,7 @@
               onclick={applyOracleRoute}
               disabled={oracleRouteBusy}
             >
-              {oracleRouteBusy ? 'Applying…' : 'Apply oracle route'}
+              {oracleRouteBusy ? (app.locale === 'en' ? 'Applying…' : 'Aplicando…') : copy.applyOracleRoute}
             </button>
           </div>
           {#if oracleRouteMsg}

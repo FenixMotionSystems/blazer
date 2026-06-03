@@ -38,6 +38,18 @@
     }
   }
 
+  function formatModelLabel(modelName: string): string {
+    if (!modelName) return '';
+    const parts = modelName.split('/');
+    if (parts.length === 2) {
+      const [namespace, name] = parts;
+      if (/^[a-zA-Z0-9-]+$/.test(namespace)) {
+        return name;
+      }
+    }
+    return modelName;
+  }
+
   const currentModel = $derived.by(() => {
     if (isServerMode) {
       return conn.backend?.activeModel
@@ -49,10 +61,8 @@
 
   const providerLabel = $derived.by(() => {
     if (isServerMode) {
-      return providerKindLabel(
-        activeProvider?.provider
-        ?? conn.backend?.activeProviderKind
-      )
+      return activeProvider?.label
+        ?? conn.backend?.activeProviderLabel
         ?? conn.caps.providerLabel
         ?? copy.serverMode;
     }
@@ -196,7 +206,7 @@
     <span class="status-dot" class:dot-ok={statusTone === 'dot-ok'} class:dot-busy={statusTone === 'dot-busy'} class:dot-error={statusTone === 'dot-error'}></span>
     <span class="pill-copy">
       <span class="pill-provider">{providerLabel}</span>
-      <span class="pill-model" title={currentModel}>{currentModel}</span>
+      <span class="pill-model" title={currentModel}>{formatModelLabel(currentModel)}</span>
     </span>
     <svg viewBox="0 0 16 16" fill="currentColor" class="arr">
       <path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/>
@@ -223,7 +233,7 @@
             <div class="meta-chip is-clickable" onclick={() => providerMenuOpen = !providerMenuOpen}>
               <span class="meta-k">Endpoint</span>
               <div class="meta-v-wrap">
-                <span class="meta-v" title={activeProvider?.baseUrl}>{providerKindLabel(activeProvider?.provider)} ({activeProvider?.baseUrl})</span>
+                <span class="meta-v" title={activeProvider?.baseUrl}>{activeProvider?.label ?? providerKindLabel(activeProvider?.provider)} ({activeProvider?.baseUrl})</span>
                 <svg viewBox="0 0 16 16" fill="currentColor" class="meta-arr" class:is-open={providerMenuOpen}>
                   <path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/>
                 </svg>
@@ -238,8 +248,8 @@
                       type="button"
                       onclick={(e) => { e.stopPropagation(); localProviderId = provider.id; providerMenuOpen = false; void refreshModels(); }}
                     >
-                      <div class="provider-option-label">{providerKindLabel(provider.provider)}</div>
-                      <div class="provider-option-url">{provider.baseUrl}</div>
+                      <div class="provider-option-label">{provider.label}</div>
+                      <div class="provider-option-url">{providerKindLabel(provider.provider)} · {provider.baseUrl}</div>
                     </button>
                   {/each}
                 </div>
@@ -253,7 +263,7 @@
           {/if}
           <div class="meta-chip">
             <span class="meta-k">{app.locale === 'en' ? 'Current' : 'Actual'}</span>
-            <span class="meta-v">{currentModel}</span>
+            <span class="meta-v" title={currentModel}>{formatModelLabel(currentModel)}</span>
           </div>
           <div class="meta-chip">
             <span class="meta-k">{app.locale === 'en' ? 'Models' : 'Modelos'}</span>
@@ -284,7 +294,7 @@
                 disabled={busy}
                 title={model}
               >
-                <span class="model-option-name">{model}</span>
+                <span class="model-option-name">{formatModelLabel(model)}</span>
                 {#if model === currentModel}
                   <span class="model-option-badge">Active</span>
                 {/if}
