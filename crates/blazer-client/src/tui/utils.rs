@@ -48,6 +48,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("server", "srv", "Guardar URL del server para apps remotas"),
     ("thinking", "t", "Toggle bloque de pensamiento"),
     ("attach", "att", "Adjuntar imagen del portapapeles o ruta"),
+    ("paste", "clip", "Adjuntar imagen del portapapeles"),
     (
         "revert",
         "rv",

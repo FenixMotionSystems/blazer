@@ -67,6 +67,7 @@ impl App {
                         preview: p,
                         mode: m,
                         ts,
+                        ..
                     } => {
                         if t.as_deref().is_some_and(|v| !v.trim().is_empty()) {
                             title = t.clone();
@@ -96,9 +97,9 @@ impl App {
             // Prefer metadata file for title/preview if JSONL didn't have them
             let title = title
                 .or_else(|| {
-                    metadata.as_ref().and_then(|m| {
-                        blazer_core::sanitize_session_title(&m.title)
-                    })
+                    metadata
+                        .as_ref()
+                        .and_then(|m| blazer_core::sanitize_session_title(&m.title))
                 })
                 .unwrap_or_else(|| "Blazer Session".to_string());
             let preview = preview.or_else(|| {
@@ -176,6 +177,9 @@ impl App {
 
     /// Guarda los metadatos de la sesión activa en JSON.
     /// Los mensajes NO se guardan aquí — solo viven en el JSONL (fuente de verdad).
+    ///
+    /// Los datos se serializan en el hilo TUI (rápido, sin I/O) y los writes al disco
+    /// se delegan a un hilo de background para no bloquear el event loop en Windows.
     pub(super) fn save_history(&mut self) {
         self.sync_session_metadata();
 
@@ -187,61 +191,74 @@ impl App {
             return;
         };
 
-        // current_session.json: solo el ID de la sesión activa
-        if let Some(current_path) = Self::project_current_session_path() {
-            let slim = CurrentSessionRef {
-                session_id: session.id.clone(),
-            };
-            if let Ok(json) = serde_json::to_string_pretty(&slim) {
-                let _ = std::fs::write(current_path, json);
-            }
+        // Serialise current_session.json payload (sync, trivial cost)
+        let write_current: Option<(std::path::PathBuf, String)> =
+            Self::project_current_session_path().and_then(|path| {
+                let slim = CurrentSessionRef {
+                    session_id: session.id.clone(),
+                };
+                serde_json::to_string_pretty(&slim)
+                    .ok()
+                    .map(|json| (path, json))
+            });
+
+        // Serialise sessions/{uuid}.json metadata payload (sync, trivial cost)
+        let write_metadata: Option<(std::path::PathBuf, String)> =
+            Self::project_session_history_path(&session.id).and_then(|metadata_path| {
+                let updated_at = chrono::DateTime::parse_from_rfc3339(&session.last_updated)
+                    .map(|dt| dt.with_timezone(&chrono::Utc))
+                    .unwrap_or_else(|_| chrono::Utc::now());
+                let created_at = chrono::DateTime::parse_from_rfc3339(&session.created_at)
+                    .map(|dt| dt.with_timezone(&chrono::Utc))
+                    .unwrap_or_else(|_| updated_at);
+                let msg_count = s
+                    .messages
+                    .iter()
+                    .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
+                    .count();
+                let temp_session = Session {
+                    id: session.id.clone(),
+                    name: session
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| "Blazer Session".into()),
+                    preview: session.preview.clone(),
+                    mode: s.mode.clone(),
+                    workspace: session.project_dir.clone().unwrap_or_else(|| ".".into()),
+                    created_at,
+                    updated_at,
+                    message_count: msg_count,
+                    ephemeral: false,
+                };
+                let away_summary =
+                    build_away_summary(&temp_session, &s.messages, chrono::Utc::now());
+                let metadata = SessionMetadata {
+                    session_id: session.id.clone(),
+                    title: session.title.clone().unwrap_or_default(),
+                    preview: session.preview.clone(),
+                    last_opened: Some(chrono::Utc::now()),
+                    message_count: msg_count,
+                    away_summary,
+                    workspace: session.project_dir.clone().unwrap_or_default(),
+                };
+                serde_json::to_string_pretty(&metadata)
+                    .ok()
+                    .map(|json| (metadata_path, json))
+            });
+
+        if write_current.is_none() && write_metadata.is_none() {
+            return;
         }
 
-        // sessions/{uuid}.json: solo metadatos, sin mensajes
-        if let Some(metadata_path) = Self::project_session_history_path(&session.id) {
-            // Build a temporary Session for away_summary computation
-            let updated_at = chrono::DateTime::parse_from_rfc3339(&session.last_updated)
-                .map(|dt| dt.with_timezone(&chrono::Utc))
-                .unwrap_or_else(|_| chrono::Utc::now());
-            let created_at = chrono::DateTime::parse_from_rfc3339(&session.created_at)
-                .map(|dt| dt.with_timezone(&chrono::Utc))
-                .unwrap_or_else(|_| updated_at);
-            let msg_count = s
-                .messages
-                .iter()
-                .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
-                .count();
-            let temp_session = Session {
-                id: session.id.clone(),
-                name: session
-                    .title
-                    .clone()
-                    .unwrap_or_else(|| "Blazer Session".into()),
-                preview: session.preview.clone(),
-                mode: s.mode.clone(),
-                workspace: session.project_dir.clone().unwrap_or_else(|| ".".into()),
-                created_at,
-                updated_at,
-                message_count: msg_count,
-                ephemeral: false,
-            };
-
-            // Pre-compute the away summary so that on next load we can inject it
-            // instantly without needing an LLM call or expensive computation.
-            let away_summary = build_away_summary(&temp_session, &s.messages, chrono::Utc::now());
-
-            let metadata = SessionMetadata {
-                session_id: session.id.clone(),
-                title: session.title.clone().unwrap_or_default(),
-                preview: session.preview.clone(),
-                last_opened: Some(chrono::Utc::now()),
-                message_count: msg_count,
-                away_summary,
-                workspace: session.project_dir.clone().unwrap_or_default(),
-            };
-            if let Ok(json) = serde_json::to_string_pretty(&metadata) {
-                let _ = std::fs::write(metadata_path, json);
+        // Offload disk writes to a background thread so the TUI event loop is never
+        // blocked by slow NTFS/AV I/O on Windows (or any other slow filesystem).
+        std::thread::spawn(move || {
+            if let Some((path, json)) = write_current {
+                let _ = std::fs::write(path, json);
             }
-        }
+            if let Some((path, json)) = write_metadata {
+                let _ = std::fs::write(path, json);
+            }
+        });
     }
 }

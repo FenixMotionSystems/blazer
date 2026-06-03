@@ -62,7 +62,6 @@ impl App {
             s.tool_start_times.clear();
         }
         self.scroll_to_bottom();
-        self.save_history();
         self.maybe_generate_local_session_metadata();
         self.save_history();
     }
