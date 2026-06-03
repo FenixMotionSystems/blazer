@@ -1,11 +1,11 @@
 <script lang="ts">
   let isNavigating = $state(false);
-  let url = $state('https://github.com/javiju');
+  let url = $state('https://github.com/your-username');
   
   // Mock action stream for demo purposes
   let actions = $state([
     { id: 1, type: 'info', text: 'Agent node initialized. System: Linux x64.', time: '10:00' },
-    { id: 2, type: 'command', text: 'browser.navigate("https://github.com/javiju")', time: '10:01' },
+    { id: 2, type: 'command', text: 'browser.navigate("https://github.com/your-username")', time: '10:01' },
     { id: 3, type: 'action', text: 'Hovering over profile card...', time: '10:01' },
     { id: 4, type: 'vision', text: 'Analyzing page structure. 14 repos found.', time: '10:02', image: '/favicon.svg' },
     { id: 5, type: 'command', text: 'browser.click("#repositories-tab")', time: '10:03' },

@@ -384,7 +384,7 @@ The server no longer needs to rely on a single flat `system_prompt`. The prompt 
 
 ## Hardware Target
 
-- **Hardware**: The server target is a single **MI50 GPU**. (Previous 2x P100 plans have been discarded).
+- **Hardware**: The server target is a single **your GPU**. (Previous 2x P100 plans have been discarded).
 - **Stack**: Native `llama.cpp` is the primary path. OpenAI and Anthropic compatible APIs are supported as alternatives/fallbacks.
 - **Model**: Large agent models + FIM/vision.
 
@@ -393,7 +393,7 @@ The server no longer needs to rely on a single flat `system_prompt`. The prompt 
 ## Testing Plan
 
 - **LM Studio**: Previous testing using LM Studio on Windows has been successfully concluded. It was a temporary test that is now finished.
-- **Current Stage**: Moving towards native `llama.cpp` on the MI50 on Linux.
+- **Current Stage**: Moving towards native `llama.cpp` on your GPU on Linux.
 - **blazer-remote**: Autonomous testing in isolated worktrees cloning repos and delivering PRs.
 
 ---

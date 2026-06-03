@@ -25,6 +25,7 @@ services:
     volumes:
       - blazer-sessions:/opt/blazer/data/sessions
       - blazer-shadow-git:/opt/blazer/data/shadow-git
+      - blazer-home:/root/.blazer
       - ./blazer-server.toml:/opt/blazer/config/blazer-server.toml:ro
       # Mount workspace for the agent to operate on
       # - /home/user/my-project:/workspace:rw
@@ -42,6 +43,8 @@ volumes:
   blazer-sessions:
     driver: local
   blazer-shadow-git:
+    driver: local
+  blazer-home:
     driver: local
 
 # =============================================================================

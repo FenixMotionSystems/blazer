@@ -162,7 +162,7 @@
     if (template === 'blank-lan') {
       newProviderId = '';
       newProviderLabel = '';
-      newProviderBaseUrl = 'http://server:11434/v1';
+      newProviderBaseUrl = 'http://localhost:11434/v1';
       newProviderModel = '';
       newProviderEngine = 'openai_compat';
       newProviderSource = 'lan';
@@ -517,7 +517,7 @@
               id="new-provider-id"
               class="finput"
               bind:value={newProviderId}
-              placeholder="aura-local / my-provider"
+              placeholder="ollama / my-provider"
             />
           </div>
 
@@ -558,7 +558,7 @@
               id="new-provider-base-url"
               class="finput"
               bind:value={newProviderBaseUrl}
-              placeholder="http://server:11434/v1"
+              placeholder="http://localhost:11434/v1"
             />
           </div>
 

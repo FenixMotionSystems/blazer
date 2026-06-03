@@ -162,28 +162,6 @@ stop_sequences = []
 "opencode-go/minimax-m2.7" = 204800
 "opencode-go/minimax-m2.5" = 204800
 
-
-[providers.aura-local]
-label = "Aura — Qwen 3.6 35B (MI50)"
-provider = "openai_compat"
-source = "local"
-base_url = "http://server:11434/v1"
-api_key_env = ""
-model_name = "qwen3.6-35b"
-models = ["qwen3.6-35b"]
-context_size = 262144
-temperature = 0.6
-max_tokens = 32768
-top_p = 0.95
-stop_sequences = []
-reasoning_effort = "none"
-
-[providers.aura-local.model_context_sizes]
-"qwen3.6-35b" = 262144
-
-[providers.aura-local.model_vision_support]
-"qwen3.6-35b" = false
-
 [storage]
 sessions_dir = "./data/sessions"
 shadow_git_dir = "./data/shadow-git"
