@@ -1,20 +1,56 @@
 <script lang="ts">
-  import { app, fetchGithubAccounts, fetchGithubRepos } from '$lib/stores/app.svelte';
+  import { app, fetchGithubAccounts, fetchGithubBranches, fetchGithubRepos } from '$lib/stores/app.svelte';
   import { conn } from '$lib/stores/connection.svelte';
   import { sendSocketMessage } from '$lib/stores/ws.svelte';
   import { onMount } from 'svelte';
+  import { copyFor } from '$lib/i18n';
+  import type { AttachType, Attachment } from '$lib/types';
+
+  const copy = $derived(copyFor(app.locale));
+
+  function formatModelLabel(modelName: string): string {
+    if (!modelName) return '';
+    const parts = modelName.split('/');
+    if (parts.length === 2) {
+      const [namespace, name] = parts;
+      if (/^[a-zA-Z0-9-]+$/.test(namespace)) {
+        return name;
+      }
+    }
+    return modelName;
+  }
 
   let repo       = $state(app.githubRepos[0] ?? '');
   let branch     = $state('main');
   let prompt     = $state('');
   let providerId = $state<string | undefined>(undefined);
   let model      = $state('');
+  let attachments = $state<Attachment[]>([]);
+  let uploading  = $state(false);
+
+  // Server-configured providers (the real list with full model arrays)
+  const backendProviders = $derived(conn.backend?.providers ?? []);
+
+  const activeBackendProvider = $derived(
+    backendProviders.find(p => p.id === providerId) ?? null
+  );
+
+  const availableModels = $derived(activeBackendProvider?.models ?? []);
 
   // Auto-fill model when provider changes
   $effect(() => {
-    if (!conn.backend) return;
-    const preset = conn.backend.providers.find((p) => p.id === providerId);
-    if (preset) model = preset.activeModel ?? '';
+    if (activeBackendProvider) {
+      model = activeBackendProvider.activeModel || activeBackendProvider.models[0] || '';
+    } else {
+      model = '';
+    }
+  });
+
+  // Fetch branches when repo changes
+  $effect(() => {
+    if (repo && app.githubAccounts.length > 0) {
+      fetchGithubBranches(app.githubAccounts[0].login, repo);
+    }
   });
 
   onMount(() => {
@@ -23,6 +59,7 @@
 
   function launch() {
     if (!prompt.trim()) return;
+    const launchSessionId = app.activeChatId ?? crypto.randomUUID();
     app.pendingCoderForm = {
       repo,
       base_branch: branch,
@@ -32,17 +69,71 @@
     };
     sendSocketMessage({
       type: 'launch_coder_job',
-      session_id: app.activeChatId ?? crypto.randomUUID(),
+      session_id: launchSessionId,
       repo,
       base_branch: branch,
       prompt,
+      attachment_ids: attachments.map(a => a.id).filter((id): id is string => Boolean(id)),
       provider_id: providerId || undefined,
       model: model || undefined,
     });
   }
 
-  function connectGitHub() {
-    sendSocketMessage({ type: 'github_connect' });
+  let _githubPollTimer: ReturnType<typeof setInterval> | null = null;
+
+  async function connectGitHub() {
+    const baseUrl = conn.config.serverUrl.replace(/\/$/, '');
+    console.log('[blazer:github] connectGitHub via REST', baseUrl);
+
+    // Show device code immediately if we already have one from a previous attempt
+    // Otherwise, fire POST (which blocks while polling on server) but also
+    // start polling GET /api/github/accounts in parallel so the UI updates
+    // as soon as the user completes auth — regardless of whether the POST returns.
+    const pollController = new AbortController();
+
+    // Poll for accounts every 3s (non-blocking)
+    if (_githubPollTimer) clearInterval(_githubPollTimer);
+    _githubPollTimer = setInterval(async () => {
+      try {
+        const res = await fetch(`${baseUrl}/api/github/accounts`);
+        const data = await res.json();
+        if (data.accounts?.length > 0) {
+          console.log('[blazer:github] accounts found via poll:', data.accounts);
+          app.githubAccounts = data.accounts;
+          app.githubDeviceCode = null;
+          app.githubAuthError = null;
+          if (_githubPollTimer) { clearInterval(_githubPollTimer); _githubPollTimer = null; }
+          pollController.abort();
+        }
+      } catch { /* ignore */ }
+    }, 3000);
+
+    try {
+      const res = await fetch(`${baseUrl}/api/github/connect`, {
+        method: 'POST',
+        signal: pollController.signal,
+      });
+      const data = await res.json();
+      console.log('[blazer:github] REST response:', data);
+      if (data.user_code) {
+        app.githubDeviceCode = {
+          user_code: data.user_code,
+          verification_uri: data.verification_uri,
+          expires_in: data.expires_in,
+        };
+      } else if (data.error) {
+        app.githubAuthError = data.error;
+        if (_githubPollTimer) { clearInterval(_githubPollTimer); _githubPollTimer = null; }
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        console.log('[blazer:github] POST aborted (accounts found via poll)');
+      } else {
+        console.error('[blazer:github] REST error:', err);
+        app.githubAuthError = String(err);
+        if (_githubPollTimer) { clearInterval(_githubPollTimer); _githubPollTimer = null; }
+      }
+    }
   }
 
   function pickAccount(login: string) {
@@ -54,11 +145,91 @@
       repo = app.githubRepos[0];
     }
   });
+
+  // Attachments logic
+  function triggerFilePicker(accept: string) {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    input.accept = accept;
+    input.onchange = async (e) => {
+      const files = (e.target as HTMLInputElement).files;
+      if (!files || files.length === 0) return;
+
+      uploading = true;
+      const formData = new FormData();
+      for (let i = 0; i < files.length; i++) {
+        formData.append('file', files[i]);
+      }
+
+      const uploadSessionId = app.activeChatId ?? crypto.randomUUID();
+
+      try {
+        const res = await fetch(`${conn.config.serverUrl.replace(/\/$/, '')}/api/files/upload/${uploadSessionId}`, {
+          method: 'POST',
+          body: formData
+        });
+        if (!res.ok) throw new Error('Upload failed');
+        const data = await res.json();
+        for (const f of data.files) {
+          attachments = [...attachments, {
+            id: f.id,
+            type: classifyToAttachType(f.kind),
+            name: f.originalName ?? f.original_name ?? 'upload',
+            size: formatBytes(f.sizeBytes ?? f.size_bytes ?? 0),
+            mimeType: f.mimeType ?? f.mime_type,
+            kind: f.kind,
+            relativePath: f.relativePath ?? f.relative_path,
+          }];
+        }
+      } catch (err) {
+        console.error('File upload err:', err);
+      } finally {
+        uploading = false;
+      }
+    };
+    input.click();
+  }
+
+  function classifyToAttachType(backendKind: string): AttachType {
+    const k = (backendKind || '').toLowerCase();
+    switch (k) {
+      case 'image': return 'img';
+      case 'audio': return 'aud';
+      case 'pdf': return 'pdf';
+      case 'docx': return 'doc';
+      case 'spreadsheet': return 'xls';
+      case 'presentation': return 'ppt';
+      case 'markdown': return 'md';
+      case 'code': return 'code';
+      default: return 'code';
+    }
+  }
+
+  function formatBytes(bytes: number) {
+    if (bytes === 0) return '0 B';
+    const k = 1024, sizes = ['B', 'KB', 'MB', 'GB'], i = Math.floor(Math.log(bytes) / Math.log(k));
+    return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
+  }
+
+  function removeAttachment(index: number) {
+    attachments = attachments.filter((_, idx) => idx !== index);
+  }
+
+  const CHIP_COLOR: Record<string, string> = {
+    img: 'chip-green', pdf: 'chip-yellow', aud: 'chip-blue',
+    doc: 'chip-blue',  xls: 'chip-green', ppt: 'chip-red',
+    code: 'chip-accent', md: 'chip-dim',
+  };
+  const CHIP_ICON: Record<string, string> = {
+    img: '🖼', pdf: '📄', aud: '🎤', doc: '📝',
+    xls: '📊', ppt: '📋', code: '💻', md: '📋',
+  };
 </script>
 
 <div class="job-form">
-  <div class="form-title">New agent job</div>
-  <div class="form-sub">The agent clones, edits, and opens a PR autonomously on a parallel branch.</div>
+  <div class="form-title">{copy.newAgentJob}</div>
+  <div class="form-sub">{copy.agentJobDesc}</div>
 
   <!-- GitHub banner -->
   <div class="gh-banner">
@@ -70,27 +241,27 @@
     <div class="gh-info">
       {#if app.githubAccounts.length > 0}
         <b>@{app.githubAccounts[0].login}</b>
-        <span>GitHub linked · {app.githubRepos.length} repos available</span>
+        <span>{copy.githubLinked.replace('{count}', String(app.githubRepos.length))}</span>
       {:else}
-        <b>GitHub account</b>
-        <span>Link to browse repos and push on your behalf</span>
+        <b>{copy.githubAccount}</b>
+        <span>{copy.linkToBrowse}</span>
       {/if}
     </div>
     {#if app.githubAccounts.length > 0}
       {#if app.githubRepos.length === 0}
-        <button class="gh-badge connect" onclick={() => pickAccount(app.githubAccounts[0].login)}>Sync repos</button>
+        <button class="gh-badge connect" onclick={() => pickAccount(app.githubAccounts[0].login)}>{copy.syncRepos}</button>
       {:else}
-        <span class="gh-badge linked">✓ Linked</span>
+        <span class="gh-badge linked">{copy.linked}</span>
       {/if}
     {:else}
-      <button class="gh-badge connect" onclick={connectGitHub}>Connect GitHub</button>
+      <button class="gh-badge connect" onclick={connectGitHub}>{copy.connectGithub}</button>
     {/if}
   </div>
 
   <!-- Repo + branch -->
   <div class="row-grid">
     <div class="field">
-      <label class="flabel">Repository</label>
+      <label class="flabel">{copy.repository}</label>
       {#if app.githubRepos.length > 0}
         <select class="finput" bind:value={repo}>
           {#each app.githubRepos as r}
@@ -103,63 +274,92 @@
     </div>
     <div class="field">
       <label class="flabel">
-        Base branch
-        <span class="flabel-hint">→ agent creates {branch}-coder</span>
+        {copy.baseBranch}
+        <span class="flabel-hint">{copy.baseBranchHint} {branch}-coder</span>
       </label>
-      <input class="finput" bind:value={branch} placeholder="main" />
+      {#if app.githubBranches.length > 0}
+        <select class="finput" bind:value={branch}>
+          {#each app.githubBranches as b}
+            <option value={b}>{b}</option>
+          {/each}
+        </select>
+      {:else}
+        <input class="finput" bind:value={branch} placeholder="main" />
+      {/if}
     </div>
   </div>
 
   <!-- Provider / model -->
-  {#if conn.backend && conn.backend.providers.length > 0}
+  {#if backendProviders.length > 0}
   <div class="row-grid" style="margin-top: 10px">
     <div class="field">
-      <label class="flabel">Provider <span class="flabel-hint">(optional — uses server default)</span></label>
+      <label class="flabel">{copy.providerOptional}</label>
       <select class="finput" bind:value={providerId}>
-        <option value={undefined}>Server default</option>
-        {#each conn.backend.providers as p}
+        <option value={undefined}>{copy.serverDefault}</option>
+        {#each backendProviders as p}
           <option value={p.id}>{p.label}</option>
         {/each}
       </select>
     </div>
     <div class="field">
-      <label class="flabel">Model</label>
-      <input class="finput" bind:value={model} placeholder="e.g. gpt-4o, qwen3:35b" />
+      <label class="flabel">{copy.model}</label>
+      {#if availableModels.length > 0}
+        <select class="finput" bind:value={model}>
+          {#each availableModels as m}
+            <option value={m}>{formatModelLabel(m)}</option>
+          {/each}
+        </select>
+      {:else}
+        <input class="finput" bind:value={model} placeholder="e.g. gpt-4o, qwen3:35b" />
+      {/if}
     </div>
   </div>
   {/if}
 
   <!-- Prompt -->
   <div class="field" style="margin-top: 10px">
-    <label class="flabel">Describe what you want the agent to do</label>
+    <label class="flabel">{copy.describeWhatYouWant}</label>
     <div class="prompt-card" class:focused={prompt.length > 0}>
       <textarea
         class="prompt-ta"
         bind:value={prompt}
         placeholder="e.g. Add rate limiting middleware to all API routes. Use tower-governor. Limit: 100 req/min per IP. Exclude WebSocket routes."
       ></textarea>
+
+      <!-- Pending attachments display -->
+      {#if attachments.length > 0}
+        <div class="pending-attachments">
+          {#each attachments as att, idx}
+            <span class="att-chip {CHIP_COLOR[att.type] ?? 'chip-accent'}">
+              {CHIP_ICON[att.type] ?? '📎'} {att.name} ({att.size})
+              <button type="button" class="chip-rm" onclick={() => removeAttachment(idx)}>×</button>
+            </span>
+          {/each}
+        </div>
+      {/if}
+
       <div class="prompt-footer">
-        <button class="att-btn">
+        <button type="button" class="att-btn" onclick={() => triggerFilePicker('*/*')} disabled={uploading}>
           <svg viewBox="0 0 16 16" fill="currentColor">
             <path d="M4.5 3a2.5 2.5 0 0 1 5 0v9a1.5 1.5 0 0 1-3 0V5a.5.5 0 0 1 1 0v7a.5.5 0 0 0 1 0V3a1.5 1.5 0 1 0-3 0v9a2.5 2.5 0 0 0 5 0V5a.5.5 0 0 1 1 0v7a3.5 3.5 0 1 1-7 0z"/>
           </svg>
-          Attach context
+          {uploading ? '...' : copy.attachContext}
         </button>
-        <button class="att-btn">
+        <button type="button" class="att-btn" onclick={() => triggerFilePicker('.md')} disabled={uploading}>
           <svg viewBox="0 0 16 16" fill="currentColor">
             <path d="M14 14V4.5L9.5 0H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2M9.5 3A1.5 1.5 0 0 0 11 4.5h2V14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1h5.5z"/>
           </svg>
-          Add PDF spec
+          {uploading ? '...' : copy.addSpecFile}
         </button>
       </div>
     </div>
   </div>
 
-  <button class="launch-btn" onclick={launch} disabled={!prompt.trim()}>
+  <button class="launch-btn" onclick={launch} disabled={!prompt.trim() || uploading}>
     <svg viewBox="0 0 16 16" fill="currentColor">
       <path d="M11.596 8.697l-6.363 3.692c-.54.313-1.233-.066-1.233-.697V4.308c0-.63.692-1.01 1.233-.696l6.363 3.692a.802.802 0 0 1 0 1.393"/>
     </svg>
-    Launch agent
+    {copy.launchAgent}
   </button>
 </div>
 
@@ -213,6 +413,7 @@
 .prompt-card {
   background: var(--surface); border: 1px solid var(--border-2);
   border-radius: var(--r); overflow: hidden; transition: border-color 0.15s;
+  padding-bottom: 4px;
 }
 .prompt-card:focus-within, .prompt-card.focused { border-color: rgba(124,106,247,0.4); }
 .prompt-ta {
@@ -225,6 +426,7 @@
 .prompt-footer {
   display: flex; align-items: center; gap: 3px;
   padding: 5px 9px 8px; border-top: 1px solid var(--border);
+  margin-top: 6px;
 }
 .att-btn {
   display: flex; align-items: center; gap: 4px;
@@ -234,7 +436,8 @@
   font-family: inherit; transition: all 0.1s;
 }
 .att-btn svg { width: 12px; height: 12px; }
-.att-btn:hover { background: var(--surface-2); color: var(--text-2); }
+.att-btn:hover:not(:disabled) { background: var(--surface-2); color: var(--text-2); }
+.att-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
 /* Launch */
 .launch-btn {
@@ -248,4 +451,39 @@
 .launch-btn:not(:disabled):hover { opacity: 0.88; }
 .launch-btn:disabled { opacity: .35; cursor: default; }
 .launch-btn svg { width: 14px; height: 14px; }
+
+/* Pending attachments display inside JobForm */
+.pending-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 6px 12px;
+}
+
+.att-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 3px 8px; border-radius: 20px;
+  font-size: 11px; font-weight: 500;
+  border: 1px solid transparent;
+  animation: scale-pop 0.2s ease-out;
+}
+.chip-rm {
+  background: transparent; border: none; cursor: pointer;
+  color: inherit; opacity: .5; font-size: 14px; line-height: 1;
+  padding: 0 0 0 2px; font-family: inherit;
+  transition: opacity 0.15s;
+}
+.chip-rm:hover { opacity: 1; }
+
+.chip-green  { background: rgba(74,222,128,0.08);  border-color: rgba(74,222,128,0.25);  color: var(--green);  }
+.chip-yellow { background: rgba(251,191,36,0.08);  border-color: rgba(251,191,36,0.25);  color: var(--yellow); }
+.chip-blue   { background: rgba(96,165,250,0.08);  border-color: rgba(96,165,250,0.25);  color: var(--blue);   }
+.chip-red    { background: rgba(248,113,113,0.08); border-color: rgba(248,113,113,0.25); color: var(--red);    }
+.chip-accent { background: rgba(155,135,255,0.08); border-color: rgba(155,135,255,0.25); color: var(--accent); }
+.chip-dim    { background: rgba(255,255,255,0.04); border-color: rgba(255,255,255,0.1);  color: var(--text-2); }
+
+@keyframes scale-pop {
+  0% { transform: scale(0.9); opacity: 0; }
+  100% { transform: scale(1); opacity: 1; }
+}
 </style>
