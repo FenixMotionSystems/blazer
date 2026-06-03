@@ -155,6 +155,25 @@ pub async fn fetch_user(token: &str) -> Result<GithubUser> {
     Ok(data)
 }
 
+pub async fn fetch_repo_branches(token: &str, full_name: &str) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Branch {
+        name: String,
+    }
+    let client = Client::new();
+    let url = format!("https://api.github.com/repos/{}/branches?per_page=100", full_name);
+    let res = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", token))
+        .header("Accept", "application/vnd.github.v3+json")
+        .header("User-Agent", "Blazer-Remote")
+        .send()
+        .await?
+        .error_for_status()?;
+    let data: Vec<Branch> = res.json().await?;
+    Ok(data.into_iter().map(|b| b.name).collect())
+}
+
 pub async fn fetch_user_repos(token: &str) -> Result<Vec<String>> {
     let client = Client::new();
     let res = client

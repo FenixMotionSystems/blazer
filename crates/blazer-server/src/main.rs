@@ -14,9 +14,9 @@ use blazer_common::llm::{
     StreamEvent,
 };
 use blazer_common::{
-    build_memory_prompt_with_roots, build_system_prompt_with_options, ClientMessage, ClientSurface,
-    FimRequest, FimResponse, MemoryRoot, MemoryScope, PromptExecutionMode, PromptProfile,
-    PromptWorkload, ServerMessage, ToolType,
+    build_memory_prompt_with_roots, build_system_prompt_with_options, ClientContext,
+    ClientMessage, ClientSurface, FimRequest, FimResponse, MemoryRoot, MemoryScope,
+    PromptExecutionMode, PromptProfile, PromptWorkload, ServerMessage, ToolType,
 };
 use blazer_core::lsp::hook::LspDiagnosticsHook;
 use blazer_core::{
@@ -608,6 +608,9 @@ async fn ensure_session_metadata(
     let Some((session, messages)) = load_protocol_session(&dir, &session_id)? else {
         return Ok(());
     };
+    if session.ephemeral {
+        return Ok(());
+    }
 
     let first_user = messages
         .iter()
@@ -858,6 +861,7 @@ async fn main() -> Result<()> {
         .route("/api/github/connect", post(connect_github_handler))
         .route("/api/github/disconnect", post(disconnect_github_handler))
         .route("/api/github/repos/:login", get(list_github_repos_handler))
+        .route("/api/github/branches/:login/:owner/:repo", get(list_github_branches_handler))
         // Coder
         .route("/api/coder/jobs", get(list_coder_jobs_handler))
         .route("/api/coder/jobs/:id", get(get_coder_job_handler))
@@ -1042,6 +1046,8 @@ async fn available_server_tools(state: &AppState) -> Vec<ToolType> {
         ToolType::ArtifactList,
         ToolType::ArtifactRead,
         ToolType::ArtifactPublish,
+        ToolType::Canvas,
+        ToolType::CanvasEdit,
         ToolType::WebFetch,
         ToolType::WebSearch,
         ToolType::ImageAnalysis,
@@ -2401,6 +2407,28 @@ fn prompt_for(
     }
 }
 
+fn canvas_runtime_context(client_context: Option<&ClientContext>) -> Option<&'static str> {
+    if client_context
+        .map(|context| context.canvas_active)
+        .unwrap_or(false)
+    {
+        Some(
+            "Runtime context: the client Canvas preview panel is currently open. When HTML, Markdown, or other browser-renderable content would help, use the canvas tool and stream the renderable content with :::canvas ... :::end markers. Do not mention this runtime context unless it is directly relevant.",
+        )
+    } else {
+        None
+    }
+}
+
+fn append_runtime_context(mut system_prompt: String, runtime_context: Option<&str>) -> String {
+    if let Some(context) = runtime_context {
+        system_prompt.push_str("\n\n<runtime_context>\n");
+        system_prompt.push_str(context);
+        system_prompt.push_str("\n</runtime_context>");
+    }
+    system_prompt
+}
+
 fn normalize_client_mode(mode: Option<&str>) -> String {
     match mode
         .map(str::trim)
@@ -2542,8 +2570,17 @@ async fn handle_client_message(
             session_id,
             content,
             attachment_ids,
+            client_context,
         } => {
             if let Some(handle) = state.session_manager.get(&session_id).await {
+                if let (Some(runtime_context), Some(host_tx)) = (
+                    canvas_runtime_context(client_context.as_ref()),
+                    handle.host_tx.as_ref(),
+                ) {
+                    let _ = host_tx.send(blazer_core::protocol::HostMessage::RuntimeContext {
+                        text: runtime_context.to_string(),
+                    });
+                }
                 let worktrees_root = PathBuf::from(&state.config.storage.worktrees_dir);
                 let mut injected_content = content.clone();
                 if !attachment_ids.is_empty() {
@@ -2584,6 +2621,19 @@ async fn handle_client_message(
                         session_id: String::new(),
                     },
                 )?));
+            }
+        }
+
+        ClientMessage::RuntimeContext {
+            session_id,
+            content,
+        } => {
+            if let Some(handle) = state.session_manager.get(&session_id).await {
+                if let Some(host_tx) = handle.host_tx.as_ref() {
+                    let _ = host_tx.send(blazer_core::protocol::HostMessage::RuntimeContext {
+                        text: content,
+                    });
+                }
             }
         }
 
@@ -2972,8 +3022,10 @@ async fn handle_client_message(
             mode,
             surface,
             workload,
+            ephemeral,
             attachments,
             attachment_ids,
+            client_context,
         } => {
             let resolved_surface = surface.unwrap_or(state.config.agent.default_surface);
             let resolved_workload = workload.unwrap_or(state.config.agent.default_workload);
@@ -2999,16 +3051,24 @@ async fn handle_client_message(
                 };
                 let mut store = SessionStore::new_in_dir(&session_store_dir, &generated)?;
                 let _ = store.append_metadata(None, None, Some(session_mode));
+                if ephemeral {
+                    let _ = store.append_ephemeral_metadata(true);
+                }
                 if let Some((session, _)) = load_protocol_session(&session_store_dir, &generated)? {
-                    let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                        &ServerMessage::SessionCreated { session },
-                    )?));
+                    if !session.ephemeral {
+                        let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                            &ServerMessage::SessionCreated { session },
+                        )?));
+                    }
                 }
                 agent_session_id = Some(generated);
             }
 
             let session_id = agent_session_id.unwrap();
             let mut store = SessionStore::new_in_dir(&session_store_dir, &session_id)?;
+            if ephemeral {
+                let _ = store.append_ephemeral_metadata(true);
+            }
             let session_worktree_dir = worktrees_root.join("sessions").join(&session_id);
             if !session_worktree_dir.exists() {
                 let _ = std::fs::create_dir_all(&session_worktree_dir);
@@ -3093,13 +3153,16 @@ async fn handle_client_message(
                     .or_else(|| current_project_root.as_deref())
             };
 
-            let system_prompt = prompt_for(
-                &state.config,
-                resolved_surface,
-                resolved_workload,
-                PromptExecutionMode::Server,
-                prompt_workspace_root,
-                !restrict_web_chat,
+            let system_prompt = append_runtime_context(
+                prompt_for(
+                    &state.config,
+                    resolved_surface,
+                    resolved_workload,
+                    PromptExecutionMode::Server,
+                    prompt_workspace_root,
+                    !restrict_web_chat,
+                ),
+                canvas_runtime_context(client_context.as_ref()),
             );
 
             let host_capabilities_manifest = build_host_capabilities_manifest(
@@ -3392,7 +3455,7 @@ async fn handle_client_message(
 
                     if let Some(m) = server_msg {
                         let should_refresh_session_metadata =
-                            matches!(m, ServerMessage::Done { .. });
+                            !ephemeral && matches!(m, ServerMessage::Done { .. });
                         let is_terminal =
                             matches!(m, ServerMessage::Done { .. } | ServerMessage::Error { .. });
                         let json = match serde_json::to_string(&m) {
@@ -3542,6 +3605,29 @@ async fn list_github_repos_handler(
 
     match github::fetch_user_repos(&creds.access_token).await {
         Ok(repos) => axum::Json(serde_json::json!({ "repos": repos })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_github_branches_handler(
+    axum::extract::Path((login, owner, repo)): axum::extract::Path<(String, String, String)>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let github = state.github.read().await;
+    let Some(creds) = github.accounts.get(&login) else {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": "Account not found" })),
+        )
+            .into_response();
+    };
+    let full_name = format!("{}/{}", owner, repo);
+    match github::fetch_repo_branches(&creds.access_token, &full_name).await {
+        Ok(branches) => axum::Json(serde_json::json!({ "branches": branches })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(serde_json::json!({ "error": e.to_string() })),
