@@ -1,8 +1,10 @@
-import type { Attachment, ChatMessage } from '$lib/types';
+import type { Attachment, ChatMessage, CanvasState } from '$lib/types';
+import { CanvasParser, type ParsedCanvasEditState } from '$lib/canvas-parser';
 import {
   app,
   fetchGithubAccounts,
   hydrateServerChatSession,
+  ensureCanvasState,
   replaceChatSessions,
   removeChatSession,
   setChatSessionMetadata,
@@ -28,10 +30,202 @@ let _inThinking = false;
 // True once at least one thinking chunk has been received in the current turn.
 // Used to detect the transition from thinking → normal content and set isThinkingDone.
 let _hadThinkingInTurn = false;
+// Canvas streaming parser — one instance per streaming turn.
+const _canvasParser = new CanvasParser();
+const _canvasGeneratedContent = new Map<string, string>();
 // When the agent emits a tool request, the next streamed thinking/content should
 // start a fresh assistant message so reasoning after tools doesn't collapse into
 // the previous pre-tool block.
 let _needsAssistantRollover = false;
+
+function clientContext() {
+  const canvas = ensureCanvasState();
+  const active = canvas.canvases.find((entry) => entry.id === canvas.activeCanvasId) ?? null;
+  return {
+    canvas_active: canvas.active,
+    active_canvas: active ? {
+      id: active.id,
+      title: active.title,
+      type: active.type,
+      language: active.language,
+      content_length: active.content.length,
+    } : null,
+    canvases: canvas.canvases.map((entry) => ({
+      id: entry.id,
+      title: entry.title,
+      type: entry.type,
+      language: entry.language,
+      content_length: entry.content.length,
+    })),
+    canvas_instruction: 'If the user asks to edit or improve an existing canvas by title, use canvas_edit plus a :::canvasedit ... :::end SEARCH/REPLACE patch. Use canvas with a different title only for a separate artifact.',
+  };
+}
+
+function normalizeCanvasType(value: unknown): import('$lib/types').CanvasType {
+  return value === 'markdown' || value === 'code' || value === 'slides' ? value : 'html';
+}
+
+function canvasIdentity(title: string, type: import('$lib/types').CanvasType): string {
+  return `${type}:${title.trim().toLowerCase().replace(/\s+/g, ' ') || 'canvas'}`;
+}
+
+function findCanvasByIdentity(
+  canvas: CanvasState,
+  title: string,
+  type: import('$lib/types').CanvasType,
+) {
+  const key = canvasIdentity(title, type);
+  return canvas.canvases.find((entry) => canvasIdentity(entry.title, entry.type) === key);
+}
+
+function upsertCanvas(
+  canvas: CanvasState,
+  attrs: {
+    title?: string;
+    type?: unknown;
+    language?: string;
+    content?: string;
+  },
+  options: { clearGenerated?: boolean } = {},
+) {
+  const type = normalizeCanvasType(attrs.type);
+  const title = attrs.title?.trim() || 'Canvas';
+  const content = attrs.content ?? '';
+  let target = findCanvasByIdentity(canvas, title, type);
+  if (!target) {
+    target = {
+      id: crypto.randomUUID(),
+      title,
+      type,
+      content,
+      language: attrs.language,
+      createdAt: Date.now(),
+    };
+    canvas.canvases.push(target);
+  } else {
+    target.title = title;
+    target.type = type;
+    if (attrs.language !== undefined) target.language = attrs.language;
+    if (attrs.content !== undefined) target.content = content;
+  }
+  if (options.clearGenerated) {
+    _canvasGeneratedContent.set(target.id, content);
+  }
+  canvas.activeCanvasId = target.id;
+  canvas.active = true;
+  return target;
+}
+
+function stripOneTrailingNewline(value: string): string {
+  return value.replace(/\r?\n$/, '');
+}
+
+function replaceWithLineEndingFallback(source: string, oldText: string, newText: string) {
+  if (source.includes(oldText)) {
+    return { ok: true, content: source.replace(oldText, newText) };
+  }
+
+  const strippedOld = stripOneTrailingNewline(oldText);
+  const strippedNew = stripOneTrailingNewline(newText);
+  if (strippedOld !== oldText && source.includes(strippedOld)) {
+    return { ok: true, content: source.replace(strippedOld, strippedNew) };
+  }
+
+  const normalizedSource = source.replace(/\r\n/g, '\n');
+  const normalizedOld = oldText.replace(/\r\n/g, '\n');
+  if (normalizedSource.includes(normalizedOld)) {
+    const normalizedNew = newText.replace(/\r\n/g, '\n');
+    return { ok: true, content: normalizedSource.replace(normalizedOld, normalizedNew) };
+  }
+
+  const normalizedStrippedOld = stripOneTrailingNewline(normalizedOld);
+  if (normalizedStrippedOld !== normalizedOld && normalizedSource.includes(normalizedStrippedOld)) {
+    return {
+      ok: true,
+      content: normalizedSource.replace(normalizedStrippedOld, stripOneTrailingNewline(newText.replace(/\r\n/g, '\n'))),
+    };
+  }
+
+  return { ok: false, content: source };
+}
+
+function applySearchReplacePatch(source: string, patch: string) {
+  const blockRe = /<<<<<<< SEARCH\r?\n([\s\S]*?)\r?\n=======\r?\n([\s\S]*?)\r?\n>>>>>>> REPLACE/g;
+  let match: RegExpExecArray | null;
+  let next = source;
+  let count = 0;
+
+  while ((match = blockRe.exec(patch)) !== null) {
+    const oldText = match[1] ?? '';
+    const newText = match[2] ?? '';
+    const result = replaceWithLineEndingFallback(next, oldText, newText);
+    if (!result.ok) {
+      return {
+        ok: false,
+        content: source,
+        error: `SEARCH block not found:\n${stripOneTrailingNewline(oldText).slice(0, 600)}`,
+      };
+    }
+    next = result.content;
+    count += 1;
+  }
+
+  if (count > 0) {
+    return { ok: true, content: next, count };
+  }
+
+  const insertRe = /^@@\s+insert\s+(before|after)\s+(?:"([^"]+)"|'([^']+)')\s*\r?\n([\s\S]*)$/i;
+  const insert = patch.trimEnd().match(insertRe);
+  if (insert) {
+    const where = insert[1] as 'before' | 'after';
+    const needle = insert[2] ?? insert[3] ?? '';
+    const text = insert[4] ?? '';
+    const idx = source.indexOf(needle);
+    if (idx === -1) {
+      return { ok: false, content: source, error: `Insert anchor not found: ${needle.slice(0, 200)}` };
+    }
+    const at = where === 'before' ? idx : idx + needle.length;
+    return {
+      ok: true,
+      content: `${source.slice(0, at)}${text}${source.slice(at)}`,
+      count: 1,
+    };
+  }
+
+  return {
+    ok: false,
+    content: source,
+    error: 'No valid SEARCH/REPLACE or @@ insert operation found in canvas edit block.',
+  };
+}
+
+function applyCanvasEdit(edit: ParsedCanvasEditState): void {
+  const canvas = ensureCanvasState();
+  const type = normalizeCanvasType(edit.type);
+  const title = edit.title?.trim() || canvas.canvases.find(c => c.id === canvas.activeCanvasId)?.title || 'Canvas';
+  const target = findCanvasByIdentity(canvas, title, type)
+    ?? canvas.canvases.find(c => c.id === canvas.activeCanvasId);
+
+  if (!target) {
+    sendRuntimeContext(`Canvas edit failed: no canvas named "${title}" (${type}) is open.`);
+    return;
+  }
+
+  const result = applySearchReplacePatch(target.content, edit.content);
+  if (!result.ok) {
+    sendRuntimeContext(
+      `Canvas edit failed in "${target.title}" (${target.language || target.type}).\n${result.error}\n\nCurrent canvas starts with:\n${target.content.slice(0, 1200)}`,
+    );
+    return;
+  }
+
+  target.content = result.content;
+  if (edit.language) target.language = edit.language;
+  canvas.activeCanvasId = target.id;
+  canvas.active = true;
+  canvas.viewMode = target.type === 'code' ? 'code' : 'preview';
+  _canvasGeneratedContent.set(target.id, target.content);
+}
 
 function defaultSessionTitle(): string {
   return app.locale === 'en' ? 'New conversation' : 'Nueva conversación';
@@ -179,6 +373,7 @@ function mapWireSession(session: WireSession) {
     title: session.name,
     preview: session.preview ?? '',
     lastAt: session.updated_at || now(),
+    ephemeral: session.ephemeral ?? false,
   };
 }
 
@@ -243,8 +438,20 @@ function mapWireMessages(messages: WireChatMessage[]): ChatMessage[] {
 }
 
 export function sendSocketMessage(payload: Record<string, unknown>): void {
-  if (_socket?.readyState !== WebSocket.OPEN) return;
+  if (!_socket || _socket.readyState !== WebSocket.OPEN) {
+    console.warn('[blazer:ws] blocked send because WebSocket is not open:', payload.type);
+    return;
+  }
   _socket.send(JSON.stringify(payload));
+}
+
+export function sendRuntimeContext(content: string): void {
+  if (!app.activeChatId || !content.trim()) return;
+  sendSocketMessage({
+    type: 'runtime_context',
+    session_id: app.activeChatId,
+    content,
+  });
 }
 
 export function requestSessionList(): void {
@@ -322,6 +529,7 @@ async function runMetadataCompletion(system: string, prompt: string): Promise<st
 
 async function maybeGenerateSessionMetadata(sessionId: string | null): Promise<void> {
   if (!sessionId || _labelingSessions.has(sessionId)) return;
+  if (app.incognito) return;
 
   // In server mode the server already generates metadata and sends SessionUpdated.
   // Running a second client-side completion would race and could overwrite the
@@ -400,7 +608,7 @@ export function connectWs(): void {
     requestSessionList();
   };
   _socket.onclose = () => { ws.status = 'closed'; _socket = null; };
-  _socket.onerror = () => { ws.status = 'error'; };
+  _socket.onerror = (ev) => { console.error('[blazer:ws] error', ev); ws.status = 'error'; };
   _socket.onmessage = (ev: MessageEvent) => {
     try { handleMessage(JSON.parse(ev.data as string) as Record<string, unknown>); }
     catch { /* ignore malformed messages */ }
@@ -465,6 +673,7 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
        session_id: app.activeChatId,
        content,
        attachment_ids: attachmentIds,
+       client_context: clientContext(),
     }));
     return;
   }
@@ -472,6 +681,8 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
   _inThinking = false; // reset thinking state for new turn
   _hadThinkingInTurn = false;
   _needsAssistantRollover = false;
+  _canvasParser.reset();
+  _canvasGeneratedContent.clear();
   addUserMessage(content, attachments);
   updateActiveChatSession();
   _generatingSessionId = app.activeChatId;
@@ -486,6 +697,7 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
     surface:    'web',
     workload:   app.mode === 'coder' ? 'autonomous' : 'chat',
     ephemeral:  app.incognito,
+    client_context: clientContext(),
   }));
   app.isGenerating = true;
 }
@@ -681,6 +893,41 @@ function handleMessage(msg: Record<string, unknown>): void {
 
     case 'tool_request': {
       if (!isActiveSession) break;
+
+      // Canvas tool: open/update the canvas panel
+      const isCanvasTool = msg.name === 'canvas' || msg.name === 'canvas_edit';
+      if (isCanvasTool) {
+        const canvas = ensureCanvasState();
+        const args = (msg.args ?? {}) as Record<string, string | undefined>;
+        if (msg.name === 'canvas_edit') {
+          const type = normalizeCanvasType(args.type);
+          const title = args.title?.trim() || canvas.canvases.find(c => c.id === canvas.activeCanvasId)?.title || 'Canvas';
+          const target = findCanvasByIdentity(canvas, title, type)
+            ?? canvas.canvases.find(c => c.id === canvas.activeCanvasId);
+          if (target) {
+            canvas.activeCanvasId = target.id;
+            canvas.active = true;
+            canvas.viewMode = 'code';
+          }
+        } else if (args.action === 'open' || args.action === 'update' || !args.action) {
+          const target = upsertCanvas(
+            canvas,
+            {
+              title: args.title,
+              type: args.type,
+              language: args.language,
+              content: args.content ?? '',
+            },
+            { clearGenerated: true },
+          );
+          canvas.viewMode = target.content && target.type !== 'code' ? 'preview' : 'code';
+        } else if (args.action === 'close') {
+          // Don't clear content — keep last canvas for reopening
+          canvas.active = false;
+        }
+        // Still record the tool call in messages for history
+      }
+
       let last = app.messages.at(-1);
       const shouldSplitAssistant =
         !last
@@ -699,8 +946,11 @@ function handleMessage(msg: Record<string, unknown>): void {
         name:              msg.name as string,
         args:              JSON.stringify(msg.args),
         status:            'running',
-        requires_approval: (msg.requires_approval as boolean) ?? false,
+        requires_approval: isCanvasTool ? false : ((msg.requires_approval as boolean) ?? false),
       });
+      if (isCanvasTool && msg.requires_approval) {
+        approveTool(msg.id as string);
+      }
       last.done = true;
       _inThinking = false;
       _needsAssistantRollover = true;
@@ -760,6 +1010,7 @@ function handleMessage(msg: Record<string, unknown>): void {
     case 'session_created': {
       const session = msg.session as WireSession | undefined;
       if (!session) break;
+      if (session.ephemeral) break;
       replaceChatSessions([
         mapWireSession(session),
         ...app.chatSessions.filter((entry) => entry.id !== session.id),
@@ -770,6 +1021,7 @@ function handleMessage(msg: Record<string, unknown>): void {
     case 'session_updated': {
       const session = msg.session as WireSession | undefined;
       if (!session) break;
+      if (session.ephemeral || (app.incognito && session.id === app.activeChatId)) break;
       setChatSessionMetadata(session.id, {
         title: session.name,
         preview: session.preview ?? '',
@@ -870,6 +1122,7 @@ function handleMessage(msg: Record<string, unknown>): void {
        break;
     }
     case 'github_auth_failed': {
+      console.warn('[blazer:ws] github_auth_failed:', msg);
       app.githubDeviceCode = null;
       app.githubAuthError = msg.reason as string;
       break;
@@ -957,10 +1210,57 @@ function routeChunk(raw: string): void {
   // If user changed active chat during generation, drop incoming chunks
   if (_generatingSessionId && _generatingSessionId !== app.activeChatId) return;
 
+  // Canvas parser: extract canvas blocks, return chat content
+  const chatContent = _canvasParser.feed(raw);
+  if (_canvasParser.inCanvas || _canvasParser.hasCanvasContent) {
+    const canvas = ensureCanvasState();
+    const cs = _canvasParser.state;
+    canvas.active = cs.active || canvas.active;
+
+    const title = cs.title || 'Canvas';
+    const type = normalizeCanvasType(cs.type);
+    let target = findCanvasByIdentity(canvas, title, type)
+      ?? (cs.title ? undefined : canvas.canvases.find(c => c.id === canvas.activeCanvasId));
+    if (!target && cs.active) {
+      target = upsertCanvas(canvas, {
+        title,
+        type,
+        language: cs.language,
+        content: '',
+      }, { clearGenerated: true });
+      canvas.viewMode = 'code';
+    } else if (target) {
+      canvas.activeCanvasId = target.id;
+    }
+
+    if (target) {
+      const previousGenerated = _canvasGeneratedContent.get(target.id) ?? '';
+      const nextGenerated = cs.content;
+      if (previousGenerated === '' || target.content === previousGenerated) {
+        target.content = nextGenerated;
+      } else if (nextGenerated.startsWith(previousGenerated)) {
+        target.content += nextGenerated.slice(previousGenerated.length);
+      } else {
+        target.content = nextGenerated;
+      }
+      _canvasGeneratedContent.set(target.id, nextGenerated);
+      if (cs.title) target.title = title;
+      if (cs.type) target.type = type;
+      if (cs.language) target.language = cs.language;
+    }
+  }
+
+  for (const edit of _canvasParser.consumeCompletedEdits()) {
+    applyCanvasEdit(edit);
+  }
+
+  // If the entire chunk was consumed by canvas/canvas edit, nothing goes to chat
+  if (chatContent.length === 0 && (_canvasParser.inCanvas || _canvasParser.inCanvasEdit || _canvasParser.hasCanvasContent)) return;
+
   // Ensure there's an open assistant message to write into
   let msg = ensureAssistantStreamMessage();
 
-  let rest = raw;
+  let rest = chatContent;
   while (rest.length > 0) {
     if (!_inThinking) {
       const idx = rest.indexOf('<think>');

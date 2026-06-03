@@ -2,14 +2,15 @@
   import { tick } from 'svelte';
   import { slide } from 'svelte/transition';
   import { copyFor } from '$lib/i18n';
-  import { app, requestChatSearchFocus }            from '$lib/stores/app.svelte';
-  import { ws, connectWs, disconnectWs, approveTool, rejectTool } from '$lib/stores/ws.svelte';
+  import { app, ensureCanvasState, requestChatSearchFocus } from '$lib/stores/app.svelte';
+  import { ws, connectWs, disconnectWs, approveTool, rejectTool, sendRuntimeContext } from '$lib/stores/ws.svelte';
   import { conn, isServerMode as isServerConnectionMode, probeServer } from '$lib/stores/connection.svelte';
   import katex from 'katex';
   import 'katex/dist/katex.min.css';
   import ChatInput           from './ChatInput.svelte';
   import ModelSelector       from '$lib/components/ModelSelector.svelte';
-  import type { Attachment } from '$lib/types';
+  import CanvasPanel         from '$lib/components/canvas/CanvasPanel.svelte';
+  import type { Attachment, CanvasSnapshot, CanvasType } from '$lib/types';
 
   // Auto-connect WebSocket when entering chat (server modes only)
   $effect(() => {
@@ -283,12 +284,128 @@
   });
 
   const activeSessionTitle = $derived(
-    app.chatSessions.find(s => s.id === app.activeChatId)?.title ||
-    (app.locale === 'en' ? 'New conversation' : 'Nueva conversación')
+    app.incognito
+      ? (app.locale === 'en' ? 'Temporary conversation' : 'Conversación temporal')
+      : (app.chatSessions.find(s => s.id === app.activeChatId)?.title ||
+        (app.locale === 'en' ? 'New conversation' : 'Nueva conversación'))
   );
+  const incognitoAvailable = $derived(!app.activeChatId && app.messages.length === 0 && !app.isGenerating);
+
+  // Canvas
+  let canvasEditTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingCanvasEditReminder = '';
+
+  function toggleCanvasView() {
+    const canvas = ensureCanvasState();
+    canvas.viewMode = canvas.viewMode === 'code' ? 'preview' : 'code';
+  }
+
+  function closeCanvas() {
+    // Don't clear content — keep last canvas for reopening
+    ensureCanvasState().active = false;
+  }
+
+  function selectCanvas(id: string) {
+    const canvas = ensureCanvasState();
+    canvas.activeCanvasId = id;
+    canvas.active = true;
+  }
+
+  type CanvasCardInfo = {
+    title: string;
+    type: CanvasType;
+    language?: string;
+    content: string;
+  };
+
+  function parseCanvasAttrs(raw: string): Record<string, string> {
+    const attrs: Record<string, string> = {};
+    const re = /([a-zA-Z0-9_-]+)=(?:"([^"]*)"|'([^']*)'|([^\s]+))/g;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(raw)) !== null) {
+      attrs[match[1]] = match[2] ?? match[3] ?? match[4] ?? '';
+    }
+    return attrs;
+  }
+
+  function normalizeCanvasType(value?: string): CanvasType {
+    if (value === 'markdown' || value === 'code' || value === 'slides') return value;
+    return 'html';
+  }
+
+  function canvasIdentity(title: string, type: CanvasType): string {
+    return `${type}:${title.trim().toLowerCase().replace(/\s+/g, ' ') || 'canvas'}`;
+  }
+
+  function canvasCardInfo(msg: { role: string; content: string }): CanvasCardInfo | null {
+    if (msg.role !== 'assistant') return null;
+    const match = msg.content.match(/:::canvas([^\n]*)\n([\s\S]*?):::end/);
+    if (!match) return null;
+    const attrs = parseCanvasAttrs(match[1] ?? '');
+    const type = normalizeCanvasType(attrs.type);
+    const language = attrs.language || attrs.lang || (type === 'html' ? 'html' : type);
+    return {
+      title: attrs.title || (type === 'html' ? 'HTML Canvas' : 'Canvas'),
+      type,
+      language,
+      content: (match[2] ?? '').trim(),
+    };
+  }
+
+  function openCanvasFromMessage(card: CanvasCardInfo) {
+    const canvas = ensureCanvasState();
+    const key = canvasIdentity(card.title, card.type);
+    const existing = canvas.canvases.find(c => canvasIdentity(c.title, c.type) === key);
+    const snapshot = existing ?? {
+      id: crypto.randomUUID(),
+      title: card.title,
+      type: card.type,
+      language: card.language,
+      content: card.content,
+      createdAt: Date.now(),
+    };
+    if (existing) {
+      existing.content = card.content;
+      existing.language = card.language;
+    }
+    if (!existing) canvas.canvases.push(snapshot);
+    canvas.activeCanvasId = snapshot.id;
+    canvas.viewMode = card.type === 'code' ? 'code' : 'preview';
+    canvas.active = true;
+  }
+
+  function openCanvasFromChatMessage(msg: { role: string; content: string }) {
+    const card = canvasCardInfo(msg);
+    if (card) openCanvasFromMessage(card);
+  }
+
+  function handleCanvasEdited(canvas: CanvasSnapshot, diff: string) {
+    pendingCanvasEditReminder =
+      `Canvas edit in "${canvas.title || 'Canvas'}" (${canvas.language || canvas.type}).\n${diff}`;
+    if (canvasEditTimer) clearTimeout(canvasEditTimer);
+    canvasEditTimer = setTimeout(() => {
+      sendRuntimeContext(pendingCanvasEditReminder);
+      pendingCanvasEditReminder = '';
+      canvasEditTimer = null;
+    }, 650);
+  }
+
+  /** Strip canvas artifacts from message content for chat display */
+  function displayContent(msg: { role: string; content: string }): string {
+    let c = msg.content;
+    // Strip canvas context hint from user messages
+    if (msg.role === 'user') {
+      c = c.replace(/^\[CANVAS_ACTIVE\]\s*/, '');
+    }
+    // Strip canvas blocks from assistant messages (markers + HTML content between them)
+    c = c.replace(/:::canvas[^\n]*\n[\s\S]*?:::end/g, '');
+    return c.trim();
+  }
 </script>
 
 <div class="chat-view" class:is-incognito={app.incognito}>
+  <div class="chat-main" class:with-canvas={app.canvas?.active ?? false}>
+    <div class="chat-column">
   <!-- Topbar -->
   <div class="topbar">
     {#if !app.sidebarOpen}
@@ -335,11 +452,20 @@
           {/if}
         </div>
       {/if}
-      <button class="icon-btn incognito-btn" class:active={app.incognito} aria-label={copy.incognito} title={copy.incognito} onclick={() => app.incognito = !app.incognito}>
-        <svg viewBox="0 0 16 16" fill="currentColor">
-          <path d="M7.5 1A5.5 5.5 0 0 0 2 6.5C2 9.5 4.5 12 7.5 12s5.5-2.5 5.5-5.5A5.5 5.5 0 0 0 7.5 1zm3.7.8a4.5 4.5 0 1 1-7.4 0 4.5 4.5 0 0 1 7.4 0zM8 8.5a.5.5 0 0 1-1 0V4a.5.5 0 0 1 1 0v4.5zM7.5 10a.5.5 0 1 1 0-1 .5.5 0 0 1 0 1z"/>
-        </svg>
-      </button>
+      {#if incognitoAvailable || app.incognito}
+        <button
+          class="icon-btn incognito-btn"
+          class:active={app.incognito}
+          aria-label={copy.incognito}
+          title={app.incognito && !incognitoAvailable ? (app.locale === 'en' ? 'Temporary conversation' : 'Conversación temporal') : copy.incognito}
+          disabled={!incognitoAvailable}
+          onclick={() => app.incognito = !app.incognito}
+        >
+          <svg viewBox="0 0 16 16" fill="currentColor">
+            <path d="M7.5 1A5.5 5.5 0 0 0 2 6.5C2 9.5 4.5 12 7.5 12s5.5-2.5 5.5-5.5A5.5 5.5 0 0 0 7.5 1zm3.7.8a4.5 4.5 0 1 1-7.4 0 4.5 4.5 0 0 1 7.4 0zM8 8.5a.5.5 0 0 1-1 0V4a.5.5 0 0 1 1 0v4.5zM7.5 10a.5.5 0 1 1 0-1 .5.5 0 0 1 0 1z"/>
+          </svg>
+        </button>
+      {/if}
     </div>
   </div>
 
@@ -459,11 +585,29 @@
             </div>
           {/if}
 
-          {#if msg.content}
+          {#if displayContent(msg)}
             <div class="bubble">
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html renderContent(msg.content)}
+              {@html renderContent(displayContent(msg))}
             </div>
+          {/if}
+
+          {#if canvasCardInfo(msg)}
+            <button class="canvas-artifact-card" onclick={() => openCanvasFromChatMessage(msg)}>
+              <span class="canvas-art-icon" aria-hidden="true">
+                <svg viewBox="0 0 16 16" fill="currentColor">
+                  <rect x="2" y="2" width="5" height="5" rx="1" />
+                  <rect x="9" y="2" width="5" height="5" rx="1" />
+                  <rect x="2" y="9" width="5" height="5" rx="1" />
+                  <rect x="9" y="9" width="5" height="5" rx="1" />
+                </svg>
+              </span>
+              <span class="canvas-art-body">
+                <span class="canvas-art-name">{canvasCardInfo(msg)?.title}</span>
+                <span class="canvas-art-meta">{(canvasCardInfo(msg)?.language || canvasCardInfo(msg)?.type || 'html').toUpperCase()} · Canvas</span>
+              </span>
+              <span class="canvas-art-open">Abrir</span>
+            </button>
           {/if}
 
           {#if msg.toolCalls?.length}
@@ -503,6 +647,22 @@
   </div>
 
   <ChatInput />
+    </div><!-- .chat-column -->
+
+    {#if app.canvas?.active}
+      <div class="canvas-scrim" aria-hidden="true"></div>
+      <div class="canvas-column">
+        <CanvasPanel
+          canvas={app.canvas}
+          isStreaming={app.isGenerating}
+          onToggleView={toggleCanvasView}
+          onClose={closeCanvas}
+          onSelectCanvas={selectCanvas}
+          onCanvasEdited={handleCanvasEdited}
+        />
+      </div>
+    {/if}
+  </div><!-- .chat-main -->
 </div>
 
 <style>
@@ -511,6 +671,137 @@
   height: 100%; overflow: hidden;
   background: var(--bg);
   transition: background 0.3s ease;
+}
+
+/* Canvas floating workspace */
+.chat-main {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.chat-main.with-canvas {
+  padding: 0 clamp(14px, 1.2vw, 22px) clamp(14px, 1.2vw, 22px) 0;
+  isolation: isolate;
+}
+.chat-main.with-canvas::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+  background:
+    linear-gradient(90deg,
+      transparent 0%,
+      transparent 36%,
+      color-mix(in srgb, var(--bg) 44%, transparent) 53%,
+      color-mix(in srgb, var(--bg) 86%, transparent) 70%,
+      var(--bg) 100%);
+  animation: canvas-scrim-in 0.28s ease-out both;
+}
+.chat-column {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+}
+.chat-main.with-canvas .chat-column {
+  padding-right: clamp(660px, 56vw, 1220px);
+  transition: padding-right 0.24s ease, opacity 0.24s ease;
+}
+.chat-main.with-canvas .topbar {
+  border-bottom-color: transparent;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--surface) 88%, transparent), transparent 92%);
+}
+.canvas-scrim {
+  display: none;
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 10;
+  background:
+    linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--bg) 42%, transparent) 58%, color-mix(in srgb, var(--bg) 76%, transparent) 100%);
+  animation: canvas-scrim-in 0.28s ease-out both;
+}
+.canvas-column {
+  position: absolute;
+  z-index: 20;
+  top: clamp(12px, 1.3vw, 24px);
+  right: clamp(12px, 1.2vw, 22px);
+  bottom: clamp(12px, 1.2vw, 22px);
+  width: clamp(620px, 54vw, 1180px);
+  max-width: calc(100% - 400px);
+  min-width: 0;
+  height: auto;
+  animation: canvas-pop-in 0.34s cubic-bezier(0.16, 1, 0.3, 1) both;
+  transform-origin: top right;
+}
+@keyframes canvas-pop-in {
+  from { opacity: 0; transform: translate3d(24px, -10px, 0) scale(0.975); }
+  to   { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes canvas-scrim-in {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+@media (min-width: 1680px) {
+  .chat-main.with-canvas .chat-column {
+    padding-right: clamp(800px, 58vw, 1380px);
+  }
+  .canvas-column {
+    width: clamp(760px, 58vw, 1360px);
+  }
+}
+@media (max-width: 1500px) {
+  .chat-main.with-canvas .chat-column {
+    padding-right: clamp(560px, 58vw, 920px);
+  }
+  .canvas-column {
+    width: min(760px, 58vw);
+    max-width: calc(100% - 340px);
+  }
+}
+@media (max-width: 1180px) {
+  .chat-main.with-canvas {
+    padding: 0 12px 12px;
+  }
+  .chat-main.with-canvas::before {
+    background: color-mix(in srgb, var(--bg) 66%, transparent);
+  }
+  .chat-main.with-canvas .chat-column {
+    padding-right: 0;
+    min-width: 0;
+  }
+  .canvas-scrim {
+    display: block;
+    pointer-events: none;
+    background: color-mix(in srgb, var(--bg) 68%, transparent);
+  }
+  .canvas-column {
+    position: absolute;
+    inset: 54px 12px 12px;
+    width: auto;
+    max-width: none;
+    min-width: 0;
+    min-height: 0;
+    height: auto;
+    margin-top: 0;
+  }
+}
+@media (max-width: 720px) {
+  .canvas-scrim {
+    background: var(--bg);
+  }
+  .canvas-column {
+    inset: 0;
+  }
+  .chat-main.with-canvas .chat-column {
+    opacity: 0;
+    pointer-events: none;
+  }
 }
 
 /* Incognito Global State */
@@ -724,6 +1015,73 @@
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
   gap: 12px;
+}
+
+.canvas-artifact-card {
+  width: min(420px, 100%);
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 13px;
+  border: 1px solid rgba(155, 135, 255, 0.28);
+  border-radius: 8px;
+  background:
+    linear-gradient(135deg, rgba(41, 51, 118, 0.92), rgba(72, 51, 132, 0.78)),
+    var(--surface-2);
+  color: #f4f2ff;
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24);
+  transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+}
+.canvas-artifact-card:hover {
+  transform: translateY(-2px);
+  border-color: rgba(185, 172, 255, 0.56);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.32), 0 0 22px rgba(155, 135, 255, 0.13);
+}
+.canvas-art-icon {
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.12);
+  color: #d9d2ff;
+  flex-shrink: 0;
+}
+.canvas-art-icon svg {
+  width: 15px;
+  height: 15px;
+}
+.canvas-art-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+.canvas-art-name {
+  font-size: 13px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.canvas-art-meta {
+  margin-top: 3px;
+  font-size: 10px;
+  color: rgba(244, 242, 255, 0.68);
+  letter-spacing: 0.05em;
+}
+.canvas-art-open {
+  padding: 5px 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
 }
 
 .artifact-card {

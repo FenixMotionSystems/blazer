@@ -3,7 +3,7 @@
   import { copyFor } from '$lib/i18n';
   import AttachPopover      from '$lib/components/ui/AttachPopover.svelte';
   import { sendChatMessage, stopGeneration } from '$lib/stores/ws.svelte';
-  import { app, requestChatSearchFocus, ensureActiveChatSessionId, updateActiveChatSession } from '$lib/stores/app.svelte';
+  import { app, ensureCanvasState, requestChatSearchFocus, ensureActiveChatSessionId, updateActiveChatSession } from '$lib/stores/app.svelte';
   import { conn } from '$lib/stores/connection.svelte';
   import type { AttachType, Attachment } from '$lib/types';
 
@@ -156,6 +156,21 @@
 
   function send() {
     if (!text.trim() && !pending.length) return;
+    // Slash commands
+    if (text.trim() === '/canvas') {
+      const canvas = ensureCanvasState();
+      if (canvas.active) {
+        canvas.active = false;
+      } else {
+        if (canvas.canvases.length > 0 && !canvas.activeCanvasId) {
+          canvas.activeCanvasId = canvas.canvases[canvas.canvases.length - 1].id;
+        }
+        canvas.active = true;
+      }
+      text = '';
+      if (taEl) taEl.style.height = 'auto';
+      return;
+    }
     sendChatMessage(text.trim(), pending);
     text = '';
     pending = [];
@@ -180,6 +195,32 @@
     <!-- Toolbar -->
     <div class="toolbar">
       <AttachPopover onAttach={addAttachment} />
+      <button
+        type="button"
+        class="canvas-btn"
+        class:active={app.canvas?.active ?? false}
+        title="Canvas — editor en vivo con preview"
+        onclick={() => {
+          const canvas = ensureCanvasState();
+          if (canvas.active) {
+            canvas.active = false;
+          } else {
+            // Reopen last canvas or create empty state
+            if (canvas.canvases.length > 0 && !canvas.activeCanvasId) {
+              canvas.activeCanvasId = canvas.canvases[canvas.canvases.length - 1].id;
+            }
+            canvas.active = true;
+          }
+        }}
+      >
+        <svg viewBox="0 0 16 16" fill="currentColor">
+          <rect x="2" y="2" width="5" height="5" rx="1" />
+          <rect x="9" y="2" width="5" height="5" rx="1" />
+          <rect x="2" y="9" width="5" height="5" rx="1" />
+          <rect x="9" y="9" width="5" height="5" rx="1" />
+        </svg>
+        Canvas
+      </button>
       {#if app.incognito}
         <div class="inco-indicator">
           <svg viewBox="0 0 16 16" fill="currentColor">
@@ -285,6 +326,20 @@
 .toolbar {
   display: flex; align-items: center; gap: 4px;
   padding: 7px 9px 0;
+}
+.canvas-btn {
+  display: flex; align-items: center; gap: 4px;
+  padding: 4px 8px; border-radius: 5px;
+  background: transparent; border: 1px solid transparent;
+  color: var(--text-3); font-size: 12px; cursor: pointer;
+  font-family: inherit; transition: all 0.15s;
+}
+.canvas-btn svg { width: 12px; height: 12px; }
+.canvas-btn:hover { background: var(--surface-2); color: var(--text-2); }
+.canvas-btn.active {
+  background: rgba(155,135,255,0.12);
+  border-color: rgba(155,135,255,0.3);
+  color: var(--accent);
 }
 .sep { width: 1px; height: 13px; background: var(--border); margin: 0 2px; }
 .tool-btn {

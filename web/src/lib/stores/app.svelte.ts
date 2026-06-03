@@ -1,4 +1,5 @@
-import type { Mode, ChatSession, CoderJob, ChatMessage, GitHubAccount, AgentSession } from '$lib/types';
+import type { Mode, ChatSession, CoderJob, ChatMessage, GitHubAccount, AgentSession, CanvasSnapshot, CanvasState, CanvasType } from '$lib/types';
+import { createEmptyCanvas } from '$lib/types';
 import { APP_HOST } from '$lib/runtime';
 
 export type Locale = 'es' | 'en';
@@ -103,13 +104,136 @@ export const app = $state({
   githubDeviceCode: null as { user_code: string; verification_uri: string; expires_in: number } | null,
   githubAuthError: null as string | null,
   githubRepos: [] as string[],
+  githubBranches: [] as string[],
 
   // Agent Mode
   agentSessions: [] as AgentSession[],
   activeAgentSessionId: null as string | null,
 
+  // Canvas
+  canvas: createEmptyCanvas() as CanvasState,
+
   modal: null as ModalPayload,
 });
+
+export function ensureCanvasState(): CanvasState {
+  const holder = app as typeof app & { canvas?: Partial<CanvasState> | null };
+
+  if (!holder.canvas) {
+    app.canvas = createEmptyCanvas() as CanvasState;
+    return app.canvas;
+  }
+
+  const canvas = holder.canvas as CanvasState;
+  if (typeof canvas.active !== 'boolean') canvas.active = false;
+  if (!Array.isArray(canvas.canvases)) canvas.canvases = [];
+  if (typeof canvas.activeCanvasId !== 'string' && canvas.activeCanvasId !== null) {
+    canvas.activeCanvasId = null;
+  }
+  if (canvas.viewMode !== 'code' && canvas.viewMode !== 'preview') {
+    canvas.viewMode = 'preview';
+  }
+
+  return canvas;
+}
+
+function normalizeCanvasType(value: unknown): CanvasType {
+  return value === 'markdown' || value === 'code' || value === 'slides' ? value : 'html';
+}
+
+function canvasIdentity(title: string, type: CanvasType): string {
+  return `${type}:${title.trim().toLowerCase().replace(/\s+/g, ' ') || 'canvas'}`;
+}
+
+function parseCanvasAttrs(raw: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const re = /([a-zA-Z0-9_-]+)=(?:"([^"]*)"|'([^']*)'|([^\s]+))/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(raw)) !== null) {
+    attrs[match[1]] = match[2] ?? match[3] ?? match[4] ?? '';
+  }
+  return attrs;
+}
+
+function parseToolArgs(args: string | undefined): Record<string, unknown> {
+  if (!args) return {};
+  try {
+    const parsed = JSON.parse(args);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function rebuildCanvasFromMessages(messages: ChatMessage[]): CanvasState {
+  const canvas = createEmptyCanvas();
+  let active = false;
+
+  function upsertSnapshot(snapshot: Omit<CanvasSnapshot, 'id' | 'createdAt'>) {
+    const key = canvasIdentity(snapshot.title, snapshot.type);
+    const existing = canvas.canvases.find((entry) =>
+      canvasIdentity(entry.title, entry.type) === key
+    );
+    if (existing) {
+      existing.content = snapshot.content;
+      existing.language = snapshot.language;
+      canvas.activeCanvasId = existing.id;
+      active = true;
+      return;
+    }
+
+    const next: CanvasSnapshot = {
+      id: crypto.randomUUID(),
+      createdAt: Date.now(),
+      ...snapshot,
+    };
+    canvas.canvases.push(next);
+    canvas.activeCanvasId = next.id;
+    active = true;
+  }
+
+  for (const message of messages) {
+    for (const tool of message.toolCalls ?? []) {
+      if (tool.name !== 'canvas') continue;
+      const args = parseToolArgs(tool.args);
+      const action = typeof args.action === 'string' ? args.action : 'open';
+      if (action === 'close') {
+        active = false;
+        continue;
+      }
+
+      const type = normalizeCanvasType(args.type);
+      const title = typeof args.title === 'string' && args.title.trim()
+        ? args.title
+        : 'Canvas';
+      const language = typeof args.language === 'string' ? args.language : undefined;
+      const content = typeof args.content === 'string' ? args.content : '';
+      upsertSnapshot({ title, type, language, content });
+      canvas.viewMode = content && type !== 'code' ? 'preview' : 'code';
+    }
+
+    if (message.role === 'assistant' && message.content.includes(':::canvas')) {
+      const re = /:::canvas([^\n]*)\n([\s\S]*?):::end/g;
+      let match: RegExpExecArray | null;
+      while ((match = re.exec(message.content)) !== null) {
+        const attrs = parseCanvasAttrs(match[1] ?? '');
+        const type = normalizeCanvasType(attrs.type);
+        upsertSnapshot({
+          title: attrs.title || 'Canvas',
+          type,
+          language: attrs.language || attrs.lang || (type === 'html' ? 'html' : type),
+          content: (match[2] ?? '').trim(),
+        });
+        canvas.viewMode = type === 'code' ? 'code' : 'preview';
+      }
+    }
+  }
+
+  canvas.active = active && canvas.canvases.length > 0;
+  return canvas;
+}
 
 function persistLocale(): void {
   if (typeof localStorage === 'undefined') return;
@@ -118,7 +242,9 @@ function persistLocale(): void {
 
 function persistActiveChatId(): void {
   if (typeof localStorage === 'undefined') return;
-  if (app.activeChatId) {
+  if (app.incognito) {
+    localStorage.removeItem(ACTIVE_CHAT_STORAGE_KEY);
+  } else if (app.activeChatId) {
     localStorage.setItem(ACTIVE_CHAT_STORAGE_KEY, app.activeChatId);
   } else {
     localStorage.removeItem(ACTIVE_CHAT_STORAGE_KEY);
@@ -162,7 +288,7 @@ function buildSessionSummary(id: string, messages: ChatMessage[], existing?: Cha
     || '';
   const lastAt = lastMeaningful?.timestamp || existing?.lastAt || now();
 
-  return { id, title, preview, lastAt };
+  return { id, title, preview, lastAt, ephemeral: app.incognito || existing?.ephemeral };
 }
 
 export function updateActiveChatSession(): void {
@@ -189,6 +315,11 @@ export function updateActiveChatSession(): void {
 
   app.activeChatId = sessionId;
   app.chatMessages[sessionId] = cloneMessages(app.messages);
+  if (app.incognito) {
+    app.chatSessions = app.chatSessions.filter((session) => session.id !== sessionId);
+    persistChatSessions();
+    return;
+  }
   app.chatSessions = [
     summary,
     ...app.chatSessions.filter((session) => session.id !== sessionId),
@@ -201,6 +332,7 @@ export function setChatSessionMetadata(
   id: string,
   patch: { title?: string; preview?: string },
 ): void {
+  if (app.incognito && id === app.activeChatId) return;
   const existing = app.chatSessions.find((session) => session.id === id);
   // Upsert: if the session isn't in the local list yet (e.g. server emitted
   // SessionUpdated before the next session_list arrived), create a placeholder
@@ -228,8 +360,9 @@ export function setChatSessionMetadata(
 }
 
 export function replaceChatSessions(sessions: ChatSession[]): void {
+  const visibleSessions = sessions.filter((session) => !session.ephemeral);
   if (SERVER_BACKED_CHAT_STATE) {
-    app.chatSessions = [...sessions];
+    app.chatSessions = [...visibleSessions];
     return;
   }
 
@@ -237,7 +370,7 @@ export function replaceChatSessions(sessions: ChatSession[]): void {
     ? app.chatSessions.find((session) => session.id === app.activeChatId)
     : undefined;
 
-  const nextSessions = [...sessions];
+  const nextSessions = [...visibleSessions];
   if (
     currentActiveSummary
     && !nextSessions.some((session) => session.id === currentActiveSummary.id)
@@ -273,7 +406,16 @@ export function hydrateServerChatSession(session: ChatSession, messages: ChatMes
 
   app.chatMessages[session.id] = cloneMessages(messages);
   app.messages = cloneMessages(messages);
+  app.canvas = rebuildCanvasFromMessages(app.messages);
   app.activeChatId = session.id;
+  app.incognito = Boolean(session.ephemeral);
+  if (session.ephemeral) {
+    app.chatSessions = app.chatSessions.filter((entry) => entry.id !== session.id);
+    app.isGenerating = false;
+    app.mode = 'chat';
+    persistActiveChatId();
+    return;
+  }
   app.chatSessions = [
     session,
     ...app.chatSessions.filter((entry) => entry.id !== session.id),
@@ -298,7 +440,9 @@ export function loadChatSession(id: string): void {
   if (!messages) return;
 
   app.activeChatId = id;
+  app.incognito = Boolean(app.chatSessions.find((session) => session.id === id)?.ephemeral);
   app.messages = cloneMessages(messages);
+  app.canvas = rebuildCanvasFromMessages(app.messages);
   app.isGenerating = false;
   app.mode = 'chat';
   persistActiveChatId();
@@ -311,9 +455,11 @@ export function startNewChat(): void {
     app.isGenerating = false;
   }
   updateActiveChatSession();
+  app.incognito = false;
   app.messages = [];
   app.activeChatId = null;
   app.isGenerating = false;
+  app.canvas = createEmptyCanvas() as CanvasState;
   app.mode = 'chat';
   persistActiveChatId();
 }
@@ -325,6 +471,10 @@ export function ensureActiveChatSessionId(): string {
   const title = app.locale === 'en' ? 'New conversation' : 'Nueva conversación';
   app.activeChatId = id;
   app.chatMessages[id] = [];
+  if (app.incognito) {
+    persistActiveChatId();
+    return id;
+  }
   app.chatSessions = [
     {
       id,
@@ -358,6 +508,20 @@ export function fetchGithubRepos(login: string): void {
   fetch(`/api/github/repos/${login}`)
     .then(r => r.json())
     .then(data => { if (data.repos) app.githubRepos = data.repos; });
+}
+
+export function fetchGithubBranches(login: string, fullName: string): void {
+  if (!fullName.includes('/')) return;
+  app.githubBranches = [];
+  fetch(`/api/github/branches/${login}/${fullName}`)
+    .then(r => {
+      if (!r.ok || !r.headers.get('content-type')?.includes('json')) {
+        return { branches: [] }; // Server returned HTML or non-OK
+      }
+      return r.json();
+    })
+    .then(data => { if (data.branches) app.githubBranches = data.branches; })
+    .catch(() => { app.githubBranches = []; });
 }
 
 export function fetchCoderJobs(): void {

@@ -105,6 +105,7 @@ export interface ChatSession {
   lastAt: string;
   preview?: string;
   mode?: string;
+  ephemeral?: boolean;
 }
 
 export interface GitHubAccount {
@@ -146,6 +147,39 @@ export interface CoderJob {
 }
 
 export type AgentStatus = 'idle' | 'running' | 'paused' | 'error' | 'done';
+
+// ── Canvas ─────────────────────────────────────────────────────────────
+
+export type CanvasType = 'html' | 'markdown' | 'code' | 'slides';
+
+export interface CanvasSnapshot {
+  id: string;
+  title: string;
+  type: CanvasType;
+  content: string;
+  language?: string;
+  createdAt: number; // timestamp
+}
+
+export interface CanvasState {
+  active: boolean;
+  canvases: CanvasSnapshot[];   // all canvases in this session
+  activeCanvasId: string | null; // currently viewing
+  viewMode: 'code' | 'preview';
+}
+
+export function createEmptyCanvas(): CanvasState {
+  return {
+    active: false,
+    canvases: [],
+    activeCanvasId: null,
+    viewMode: 'preview',
+  };
+}
+
+export function activeCanvas(cs: CanvasState): CanvasSnapshot | null {
+  return cs.canvases.find(c => c.id === cs.activeCanvasId) ?? null;
+}
 
 export interface AgentSession {
   id: string;
