@@ -265,6 +265,14 @@ const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
         tool: ToolType::ImageAnalysis,
         keywords: &["image", "vision", "screenshot", "analyze"],
     },
+    ToolSearchEntry {
+        tool: ToolType::Canvas,
+        keywords: &["canvas", "preview", "html", "render", "artifact", "ui"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::CanvasEdit,
+        keywords: &["canvas", "edit", "patch", "replace", "preview", "html"],
+    },
    ToolSearchEntry {
         tool: ToolType::SubAgent,
         keywords: &["agent", "delegate", "parallel", "worker"],

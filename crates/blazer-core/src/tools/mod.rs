@@ -887,6 +887,48 @@ impl ToolExecutor {
                     tool.name()
                 ))
             }
+
+            // Canvas — UI-only signal, no backend execution needed.
+            ToolType::Canvas => {
+                let canvas_type = args
+                    .get("type")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("html");
+                let title = args
+                    .get("title")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("Canvas");
+                if args
+                    .get("content")
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .is_some_and(|content| !content.is_empty())
+                {
+                    Ok(format!(
+                        "Canvas panel '{}' is open and the provided {} content is visible to the user. Continue with a short explanation only; do not repeat the full source in chat.",
+                        title, canvas_type
+                    ))
+                } else {
+                    Ok(format!(
+                        "Canvas panel is open. Continue by streaming the renderable content inside markers exactly like:\n:::canvas type={} title=\"{}\"\n...\n:::end\nAfter :::end, add a brief normal chat explanation of what it does.",
+                        canvas_type, title
+                    ))
+                }
+            }
+            ToolType::CanvasEdit => {
+                let canvas_type = args
+                    .get("type")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("html");
+                let title = args
+                    .get("title")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("active canvas");
+                Ok(format!(
+                    "Canvas edit mode is open for '{}' ({}). Stream a patch inside:\n:::canvasedit type={} title=\"{}\"\n<<<<<<< SEARCH\nold exact snippet\n=======\nnew replacement snippet\n>>>>>>> REPLACE\n:::end\nAfter :::end, add a brief normal chat explanation. Do not repeat the full source.",
+                    title, canvas_type, canvas_type, title
+                ))
+            }
         };
 
         let elapsed = start.elapsed();

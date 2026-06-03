@@ -441,6 +441,7 @@ impl Agent {
                     | ToolType::CopyFile
                     | ToolType::HostCapabilities
                     | ToolType::ToolSearch
+                    | ToolType::Canvas
             ),
             PermissionMode::Plan => matches!(
                 tool_type,
@@ -456,6 +457,7 @@ impl Agent {
                     | ToolType::MemoryIndex
                     | ToolType::MemoryRead
                     | ToolType::AskUser
+                    | ToolType::Canvas
                     | ToolType::PlanList
                     | ToolType::PlanRead
                     | ToolType::PlanWrite
@@ -470,6 +472,7 @@ impl Agent {
                             | ToolType::CopyFile
                             | ToolType::WorkspaceExec
                             | ToolType::ArtifactPublish
+                            | ToolType::Canvas
                     ) || (self.config.auto_approve_read_only && is_read_only(tool_type))
                 } else {
                     self.config.auto_approve_read_only && is_read_only(tool_type)
@@ -592,6 +595,12 @@ impl Agent {
                         Some(HostMessage::Reminder { text }) => {
                             self.pending_system_reminders.push(format!(
                                 "[User annotation while agent was running]: {}",
+                                text
+                            ));
+                        }
+                        Some(HostMessage::RuntimeContext { text }) => {
+                            self.pending_system_reminders.push(format!(
+                                "[Runtime context while agent was running]: {}",
                                 text
                             ));
                         }
@@ -1133,6 +1142,13 @@ impl Agent {
                                 Some(HostMessage::Reminder { text }) => {
                                     self.pending_system_reminders.push(format!(
                                         "[User annotation while agent was running]: {}",
+                                        text
+                                    ));
+                                    continue;
+                                }
+                                Some(HostMessage::RuntimeContext { text }) => {
+                                    self.pending_system_reminders.push(format!(
+                                        "[Runtime context while agent was running]: {}",
                                         text
                                     ));
                                     continue;
@@ -1910,7 +1926,8 @@ impl Agent {
     // -------------------------------------------------------------------------
 
     /// Drain non-interrupting messages from host_rx. Call at the top of each agent loop iteration.
-    /// Handles: HostMessage::Reminder → pending_system_reminders, HostMessage::Steer → steer_pending.
+    /// Handles: HostMessage::Reminder/RuntimeContext → pending_system_reminders,
+    /// HostMessage::Steer → steer_pending.
     pub(crate) fn drain_host_reminders(&mut self) {
         let Some(ref mut hrx) = self.host_rx else {
             return;
@@ -1920,6 +1937,12 @@ impl Agent {
                 HostMessage::Reminder { text } => {
                     self.pending_system_reminders.push(format!(
                         "[User annotation while agent was running]: {}",
+                        text
+                    ));
+                }
+                HostMessage::RuntimeContext { text } => {
+                    self.pending_system_reminders.push(format!(
+                        "[Runtime context while agent was running]: {}",
                         text
                     ));
                 }

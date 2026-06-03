@@ -696,5 +696,7 @@ pub fn is_read_only(tool: &ToolType) -> bool {
             | ToolType::WebSearch
             | ToolType::ToolSearch
             | ToolType::HostCapabilities
+            | ToolType::Canvas
+            | ToolType::CanvasEdit
     )
 }

@@ -42,6 +42,10 @@ pub enum HostMessage {
     /// Does not interrupt current generation.
     Reminder { text: String },
 
+    /// Host/runtime metadata — added to system prompt notes on the next agent turn.
+    /// Does not interrupt current generation and is not user-authored content.
+    RuntimeContext { text: String },
+
     /// Direction change — abort current loop and start a new turn.
     /// Handled TUI-side as Cancel + queued UserMessage; variant exists for server relay.
     Steer { text: String },

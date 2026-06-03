@@ -53,6 +53,8 @@ fn should_expose_in_prompt(
                 | ToolType::WebFetch
                 | ToolType::WebSearch
                 | ToolType::ImageAnalysis
+                | ToolType::Canvas
+                | ToolType::CanvasEdit
         );
     }
 
@@ -109,6 +111,8 @@ fn should_expose_in_prompt(
             | ToolType::BrowserResize
             | ToolType::BrowserConsole
             | ToolType::BrowserClose
+            | ToolType::Canvas
+            | ToolType::CanvasEdit
     ) && workload != Some(PromptWorkload::Autonomous)
         && !(surface == Some("web")
             && matches!(
@@ -235,6 +239,39 @@ Core starter tools in this runtime:
 - Base your next action on the actual runtime context above (date, shell, environment, available tools).
 - Tools operate in the environment reported by `host_capabilities`. Call it to learn whether you are running locally on the user's machine or inside a server-managed sandbox. Do not assume either without checking.
 - Advanced host features such as artifact publishing, workspace profiles, MCP tools, or specialized server workflows are intentionally discoverable on demand through `host_capabilities` and `tool_search` instead of being exhaustively preloaded here.
+
+## Canvas (live preview panel)
+When the user requests something visual — a web page, dashboard, prototype, document, or anything that renders in a browser — use the `canvas` tool to open the Canvas panel, then wrap your content in special markers:
+
+\`\`\`
+:::canvas type=html title="My Page"
+<!DOCTYPE html>
+<html>...</html>
+:::end
+\`\`\`
+
+The Canvas panel shows a live preview of your HTML/Markdown. The user can toggle between code view and preview, and edit the code directly.
+- Use `type=html` for web pages, apps, dashboards (default).
+- Use `type=markdown` for documents, notes.
+- Use `type=code` for code snippets with syntax display.
+- Call `canvas` with `action=open` first, then stream content via markers.
+- To edit or improve an existing canvas, call `canvas_edit` with the exact title/type, then stream a patch inside `:::canvasedit ... :::end`.
+- Prefer SEARCH/REPLACE patches for edits because the user may edit the canvas while you work:
+
+\`\`\`
+:::canvasedit type=html title="My Page"
+<<<<<<< SEARCH
+old exact snippet
+=======
+new replacement snippet
+>>>>>>> REPLACE
+:::end
+\`\`\`
+
+- You may use multiple SEARCH/REPLACE blocks in one `:::canvasedit` block. If there is no stable snippet, use `@@ insert after "anchor"` or `@@ insert before "anchor"` followed by the inserted text.
+- A different title creates a separate canvas. Do not append a second complete HTML document to an existing canvas unless the user explicitly asked for one combined source file.
+- After `:::end`, continue in normal chat with a short explanation of what the canvas does and how to interact with it. Do not repeat the source code.
+- The user can also open Canvas manually via the UI button or \`/canvas\` command.
 
 ## Artifact and output rules (server/web surface only)
 - These rules apply when `host_capabilities` confirms a server-managed sandbox (web or blazer-remote surface). Skip them for local surfaces (TUI, FenixPad).

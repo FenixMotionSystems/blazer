@@ -85,6 +85,8 @@ pub enum SessionEntry {
         preview: Option<String>,
         #[serde(default)]
         mode: Option<String>,
+        #[serde(default)]
+        ephemeral: Option<bool>,
         ts: String,
     },
     Compaction {
@@ -381,6 +383,17 @@ impl SessionStore {
             title,
             preview,
             mode,
+            ephemeral: None,
+            ts: now_ts(),
+        })
+    }
+
+    pub fn append_ephemeral_metadata(&mut self, ephemeral: bool) -> anyhow::Result<()> {
+        self.append(&SessionEntry::SessionMeta {
+            title: None,
+            preview: None,
+            mode: None,
+            ephemeral: Some(ephemeral),
             ts: now_ts(),
         })
     }
@@ -646,6 +659,9 @@ pub fn load_protocol_sessions(base_dir: &Path) -> Result<Vec<ProtocolSession>> {
             continue;
         }
         if let Some((session, _messages)) = load_protocol_session(base_dir, session_id)? {
+            if session.ephemeral {
+                continue;
+            }
             sessions.push(session);
         }
     }
@@ -1229,6 +1245,7 @@ fn protocol_session_from_entries(
     let mut title: Option<String> = None;
     let mut preview: Option<String> = None;
     let mut mode: Option<String> = None;
+    let mut ephemeral = false;
     let mut created_at = Utc::now();
     let mut updated_at = created_at;
     let mut messages: Vec<ProtocolChatMessage> = Vec::new();
@@ -1250,8 +1267,12 @@ fn protocol_session_from_entries(
                 title: meta_title,
                 preview: meta_preview,
                 mode: meta_mode,
+                ephemeral: meta_ephemeral,
                 ts,
             } => {
+                if let Some(value) = meta_ephemeral {
+                    ephemeral = value;
+                }
                 if let Some(clean_title) = meta_title
                     .as_deref()
                     .and_then(sanitize_session_title)
@@ -1424,7 +1445,7 @@ fn protocol_session_from_entries(
             created_at,
             updated_at,
             message_count: messages.len(),
-            ephemeral: false,
+            ephemeral,
         },
         messages,
     )
