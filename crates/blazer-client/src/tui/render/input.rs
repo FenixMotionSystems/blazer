@@ -77,7 +77,7 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
         .map_or(String::new(), |s| s.input.clone());
     let session_cursor = app.active_session().map_or(0, |s| s.input_cursor);
 
-    let cursor_visible = app.frame_count % 20 < 15;
+    let cursor_visible = app.cursor_blink_on;
     let cursor_style = if cursor_visible {
         Style::default().fg(theme.bg).bg(theme.primary)
     } else {

@@ -218,6 +218,9 @@ pub struct App {
 
     // Animation state
     frame_count: u64,
+    /// Wall-clock-driven input cursor blink phase. Toggled by the run loop on a
+    /// fixed cadence so the blink is independent of the (event-driven) redraw rate.
+    cursor_blink_on: bool,
     startup_complete: bool,
     startup_frame: usize,
 
@@ -352,6 +355,7 @@ impl Default for App {
             status: AppStatus::Starting,
             theme: Theme::default(),
             frame_count: 0,
+            cursor_blink_on: true,
             startup_complete: false,
             startup_frame: 0,
             clickable_regions: vec![],
@@ -2791,6 +2795,16 @@ pub async fn run_app<B: Backend>(
             .active_session()
             .and_then(|s| s.streaming_response.as_ref())
             .is_some();
+        // Cursor blink: toggle phase on a ~530ms wall-clock cadence (independent of
+        // redraw rate). When idle, force a redraw on each phase flip so the input
+        // cursor actually blinks instead of sitting as a static block.
+        let blink_on = (start_time.elapsed().as_millis() / 530) % 2 == 0;
+        if blink_on != app.cursor_blink_on {
+            app.cursor_blink_on = blink_on;
+            if !is_streaming {
+                needs_redraw = true;
+            }
+        }
         let should_draw = if is_streaming {
             last_draw_time.elapsed() >= Duration::from_millis(100)
         } else {
