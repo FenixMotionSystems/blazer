@@ -262,6 +262,24 @@ function serverBaseUrl(): string | null {
   return normalizeUrl(conn.config.serverUrl);
 }
 
+/** Extract the most informative error string from a failed Response.
+ *  Surfaces the raw upstream provider error (e.g. a 451 HTML page from a
+ *  cross-border-blocked endpoint) instead of a generic "HTTP 500". */
+async function errorFromResponse(res: Response): Promise<string> {
+  const raw = await res.text().catch(() => '');
+  if (raw) {
+    try {
+      const json = JSON.parse(raw);
+      const detail = json?.error ?? json?.message ?? json?.detail;
+      if (typeof detail === 'string' && detail.trim()) return detail.trim();
+    } catch {
+      // Not JSON — return the raw body (HTML error pages, plain text, etc.).
+    }
+    return raw.trim().slice(0, 2000);
+  }
+  return `HTTP ${res.status} ${res.statusText}`.trim();
+}
+
 export async function fetchBackendState(): Promise<void> {
   const baseUrl = serverBaseUrl();
   if (!baseUrl) {
@@ -296,7 +314,7 @@ export async function selectBackend(providerId: string, modelName?: string): Pro
     signal: AbortSignal.timeout(5000),
   });
 
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok) throw new Error(await errorFromResponse(res));
   const data = await res.json() as BackendState & { error?: string };
   if (data.error) throw new Error(data.error);
   conn.backend = data;
@@ -315,7 +333,7 @@ export async function refreshBackendModels(providerId: string): Promise<void> {
     signal: AbortSignal.timeout(15000),
   });
 
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok) throw new Error(await errorFromResponse(res));
   const data = await res.json() as BackendState & { error?: string };
   if (data.error) throw new Error(data.error);
   conn.backend = data;

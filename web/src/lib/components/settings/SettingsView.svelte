@@ -927,7 +927,8 @@
 .s-body {
   flex: 1; overflow-y: auto;
   padding: 24px; display: flex; flex-direction: column; gap: 16px;
-  max-width: 540px; width: 100%;
+  max-width: 640px; width: 100%;
+  margin: 0 auto;
 }
 
 /* Cards */

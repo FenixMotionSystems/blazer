@@ -38,6 +38,25 @@
     }
   }
 
+  /** True when a label is just the engine/kind (openai_compat, etc.) and not a
+   *  real configured name. We hide the engine kind at use-time. */
+  function isGenericKindLabel(label?: string): boolean {
+    const l = label?.trim().toLowerCase() ?? '';
+    return l === ''
+      || l === 'openai-compatible' || l === 'openai_compat' || l === 'openai compatible'
+      || l === 'anthropic-compatible' || l === 'anthropic_compat' || l === 'anthropic compatible'
+      || l === 'server' || l === 'server mode';
+  }
+
+  /** The provider's configured display name. Falls back to its id when the
+   *  label is just the engine kind, so the user sees a real name — never
+   *  "OpenAI-compatible" — during normal use. */
+  function providerDisplayName(provider?: { label?: string; id?: string } | null): string {
+    if (!provider) return copy.serverMode;
+    if (provider.label && !isGenericKindLabel(provider.label)) return provider.label;
+    return provider.id || provider.label || copy.serverMode;
+  }
+
   function formatModelLabel(modelName: string): string {
     if (!modelName) return '';
     const parts = modelName.split('/');
@@ -61,8 +80,8 @@
 
   const providerLabel = $derived.by(() => {
     if (isServerMode) {
-      return activeProvider?.label
-        ?? conn.backend?.activeProviderLabel
+      if (activeProvider) return providerDisplayName(activeProvider);
+      return conn.backend?.activeProviderLabel
         ?? conn.caps.providerLabel
         ?? copy.serverMode;
     }
@@ -231,9 +250,12 @@
         <div class="selector-meta">
           {#if isServerMode && (conn.backend?.providers?.length ?? 0) > 1}
             <div class="meta-chip is-clickable" onclick={() => providerMenuOpen = !providerMenuOpen}>
-              <span class="meta-k">Endpoint</span>
+              <span class="meta-k">Provider</span>
               <div class="meta-v-wrap">
-                <span class="meta-v" title={activeProvider?.baseUrl}>{activeProvider?.label ?? providerKindLabel(activeProvider?.provider)} ({activeProvider?.baseUrl})</span>
+                <span class="meta-v" title={activeProvider?.baseUrl}>
+                  <span class="meta-name">{providerDisplayName(activeProvider)}</span>
+                  <span class="meta-endpoint">{activeProvider?.baseUrl}</span>
+                </span>
                 <svg viewBox="0 0 16 16" fill="currentColor" class="meta-arr" class:is-open={providerMenuOpen}>
                   <path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/>
                 </svg>
@@ -248,8 +270,8 @@
                       type="button"
                       onclick={(e) => { e.stopPropagation(); localProviderId = provider.id; providerMenuOpen = false; void refreshModels(); }}
                     >
-                      <div class="provider-option-label">{provider.label}</div>
-                      <div class="provider-option-url">{providerKindLabel(provider.provider)} · {provider.baseUrl}</div>
+                      <div class="provider-option-label">{providerDisplayName(provider)}</div>
+                      <div class="provider-option-url">{provider.baseUrl}</div>
                     </button>
                   {/each}
                 </div>
@@ -527,6 +549,25 @@
   text-overflow: ellipsis;
 }
 
+.meta-name {
+  display: block;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.meta-endpoint {
+  display: block;
+  color: var(--text-3);
+  font-size: 10.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .meta-chip.is-clickable {
   cursor: pointer;
   position: relative;
@@ -760,6 +801,14 @@
   border-color: rgba(248, 113, 113, 0.26);
   color: color-mix(in srgb, var(--red) 72%, white 28%);
   background: rgba(248, 113, 113, 0.08);
+  /* Surface raw upstream errors (HTML pages, long 451 bodies, …) readably. */
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow: auto;
+  font-size: 12px;
+  line-height: 1.45;
+  font-family: var(--mono, ui-monospace, monospace);
 }
 
 @media (max-width: 840px) {
