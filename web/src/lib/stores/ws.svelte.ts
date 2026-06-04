@@ -858,12 +858,23 @@ async function sendDirectChatMessage(content: string, attachments: Attachment[])
 
 function handleMessage(msg: Record<string, unknown>): void {
   const msgSessionId = msg.session_id as string | undefined;
-  const isActiveSession = !msgSessionId || msgSessionId === app.activeChatId;
+  // A message is "foreground" if it belongs to the chat the user is currently
+  // viewing OR the session we're actively generating in this tab. The second
+  // condition is critical for incognito/ephemeral chats: those sessions are not
+  // persisted to the sidebar, so app.activeChatId can momentarily diverge from
+  // the session id the server stamps on chunks — without this, streamed content
+  // would silently route to an invisible background buffer (thinking shows, the
+  // answer never does). _generatingSessionId is the source of truth mid-stream.
+  const isForegroundSession =
+    !msgSessionId
+    || msgSessionId === app.activeChatId
+    || (msgSessionId === _generatingSessionId && !app.activeChatId);
+  const isActiveSession = isForegroundSession;
 
   switch (msg.type as string) {
 
     case 'chunk': {
-      if (msgSessionId && msgSessionId !== app.activeChatId) {
+      if (!isForegroundSession && msgSessionId) {
         const buf = (app.chatMessages[msgSessionId] ??= []);
         const last = buf.at(-1);
         if (last?.role === 'assistant' && !last.done) {
@@ -1029,7 +1040,11 @@ function handleMessage(msg: Record<string, unknown>): void {
         title: session.name,
         preview: session.preview ?? '',
       });
-      if (session.id === app.activeChatId) {
+      // Refresh the open session only when it is idle. Reloading mid-stream
+      // would replace app.messages with the server snapshot and wipe the
+      // in-progress streamed answer (it reappears only after switching away
+      // and back). The title/metadata update above is enough while generating.
+      if (session.id === app.activeChatId && !app.isGenerating) {
         requestLoadSession(session.id);
       }
       break;
@@ -1047,6 +1062,25 @@ function handleMessage(msg: Record<string, unknown>): void {
       if (msgSessionId) app.generatingSessions.delete(msgSessionId);
       if (!isActiveSession) break;
       app.isGenerating = false;
+      // Surface the raw error to the user instead of silently stopping.
+      // Upstream provider failures (e.g. a 451 cross-border block) arrive here.
+      const errText = (msg.message as string) || (app.locale === 'en'
+        ? 'The model returned an error.'
+        : 'El modelo devolvió un error.');
+      const last = app.messages.at(-1);
+      if (last?.role === 'assistant' && !(last.content ?? '').trim() && !(last.thinkingContent ?? '').trim()) {
+        last.errorText = errText;
+        last.done = true;
+      } else {
+        app.messages.push({
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          content: '',
+          timestamp: now(),
+          done: true,
+          errorText: errText,
+        } as ChatMessage);
+      }
       updateActiveChatSession();
       break;
     }
@@ -1210,8 +1244,11 @@ function scheduleStreamFlush(): void {
 // whether we're currently inside a <think>…</think> block.
 
 function routeChunk(raw: string): void {
-  // If user changed active chat during generation, drop incoming chunks
-  if (_generatingSessionId && _generatingSessionId !== app.activeChatId) return;
+  // Drop chunks only if the user EXPLICITLY switched to a different (non-null)
+  // chat during generation. A null activeChatId means we're still on the
+  // generating session (e.g. incognito chats that aren't tracked in the sidebar),
+  // so we must NOT drop — otherwise the streamed answer silently disappears.
+  if (_generatingSessionId && app.activeChatId && _generatingSessionId !== app.activeChatId) return;
 
   // Canvas parser: extract canvas blocks, return chat content
   const chatContent = _canvasParser.feed(raw);

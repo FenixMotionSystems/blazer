@@ -97,6 +97,7 @@ export interface ChatMessage {
   isThinkingDone?: boolean; // true once first normal chunk arrives after a think block
   thinkingContent?: string;
   done?: boolean; // streaming complete
+  errorText?: string; // raw upstream/server error to surface in the bubble
 }
 
 export interface ChatSession {
