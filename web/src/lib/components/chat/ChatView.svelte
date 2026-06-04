@@ -174,7 +174,7 @@
     // 1. Temporarily store Code Blocks
     const codeBlocks: string[] = [];
     html = html.replace(/```(\w+)?\n([\s\S]*?)```/g, (_, lang, code) => {
-      codeBlocks.push(`<div class="pre-lang">${lang || 'code'}</div><pre>${escHtml(code.trim())}</pre>`);
+      codeBlocks.push(`<div class="pre-lang"><span>${lang || 'code'}</span><button class="code-copy" type="button" title="Copiar código" aria-label="Copiar código"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg><span class="code-copy-label">Copiar</span></button></div><pre>${escHtml(code.trim())}</pre>`);
       return `%%%CB_${codeBlocks.length - 1}%%%`;
     });
 
@@ -255,6 +255,26 @@
   }
   function escHtml(s: string) {
     return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  }
+
+  // Code blocks are injected via {@html}, so their copy buttons can't use Svelte
+  // handlers — delegate the click from the messages container instead.
+  function handleMsgsClick(e: MouseEvent) {
+    const btn = (e.target as HTMLElement)?.closest?.('.code-copy') as HTMLElement | null;
+    if (!btn) return;
+    const pre = btn.closest('.pre-lang')?.nextElementSibling as HTMLElement | null;
+    const text = pre?.innerText ?? '';
+    if (!text) return;
+    navigator.clipboard?.writeText(text).then(() => {
+      const label = btn.querySelector('.code-copy-label');
+      const prev = label?.textContent ?? '';
+      if (label) label.textContent = app.locale === 'en' ? 'Copied' : 'Copiado';
+      btn.classList.add('copied');
+      setTimeout(() => {
+        if (label) label.textContent = prev;
+        btn.classList.remove('copied');
+      }, 1200);
+    }).catch(() => {});
   }
 
   const copy = $derived(copyFor(app.locale));
@@ -469,7 +489,7 @@
     </div>
   </div>
 
-  {#if app.incognito}
+  {#if app.incognito && app.messages.length === 0}
     <div class="incognito-banner" transition:slide>
       <svg viewBox="0 0 16 16" fill="currentColor">
         <path d="M7.5 1A5.5 5.5 0 0 0 2 6.5C2 9.5 4.5 12 7.5 12s5.5-2.5 5.5-5.5A5.5 5.5 0 0 0 7.5 1zm3.7.8a4.5 4.5 0 1 1-7.4 0 4.5 4.5 0 0 1 7.4 0zM8 8.5a.5.5 0 0 1-1 0V4a.5.5 0 0 1 1 0v4.5zM7.5 10a.5.5 0 1 1 0-1 .5.5 0 0 1 0 1z"/>
@@ -479,7 +499,9 @@
   {/if}
 
   <!-- Messages -->
-  <div class="msgs" bind:this={msgsContainer}>
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="msgs" bind:this={msgsContainer} onclick={handleMsgsClick}>
     {#if app.messages.length === 0}
       <div class="empty-chat">
         {#if app.incognito}
@@ -1489,11 +1511,27 @@
 .msg-wrap :global(.pre-lang) {
   background: var(--surface); border: 1px solid var(--border); border-bottom: none;
   border-radius: var(--r-sm) var(--r-sm) 0 0;
-  padding: 5px 12px; font-size: 11px; font-family: var(--font-mono); color: var(--text-3);
-  text-transform: uppercase; font-weight: 600; letter-spacing: 0.05em; display: inline-block;
+  padding: 4px 8px 4px 12px; font-size: 11px; font-family: var(--font-mono); color: var(--text-3);
+  text-transform: uppercase; font-weight: 600; letter-spacing: 0.05em;
   margin-top: 10px;
   width: 100%; border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
 }
+.msg-wrap :global(.code-copy) {
+  display: inline-flex; align-items: center; gap: 5px;
+  background: transparent; border: 1px solid var(--border); border-radius: 6px;
+  padding: 2px 8px; cursor: pointer; color: var(--text-3);
+  font-family: var(--font-mono); font-size: 10px; font-weight: 600;
+  text-transform: none; letter-spacing: 0; line-height: 1.4;
+  transition: color .12s ease, border-color .12s ease, background .12s ease;
+}
+.msg-wrap :global(.code-copy:hover) {
+  color: var(--text); border-color: var(--accent); background: rgba(155,135,255,0.08);
+}
+.msg-wrap :global(.code-copy.copied) {
+  color: var(--accent); border-color: var(--accent);
+}
+.msg-wrap :global(.code-copy svg) { flex-shrink: 0; }
 .msg-wrap :global(code) {
   background: rgba(155,135,255,0.1); color: var(--accent);
   padding: 2px 5px; border-radius: 4px; font-family: var(--font-mono); font-size: 0.88em;

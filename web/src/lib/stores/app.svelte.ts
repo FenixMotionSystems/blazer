@@ -258,14 +258,16 @@ function persistChatSessions(): void {
   }
   if (typeof localStorage === 'undefined') return;
 
-  const records: PersistedChatSession[] = app.chatSessions.map((session) => ({
-    ...session,
-    messages: cloneMessages(
-      session.id === app.activeChatId
-        ? app.messages
-        : (app.chatMessages[session.id] ?? [])
-    ),
-  }));
+  const records: PersistedChatSession[] = app.chatSessions
+    .filter((session) => !session.ephemeral)
+    .map((session) => ({
+      ...session,
+      messages: cloneMessages(
+        session.id === app.activeChatId
+          ? app.messages
+          : (app.chatMessages[session.id] ?? [])
+      ),
+    }));
 
   localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(records));
   persistActiveChatId();
@@ -315,11 +317,9 @@ export function updateActiveChatSession(): void {
 
   app.activeChatId = sessionId;
   app.chatMessages[sessionId] = cloneMessages(app.messages);
-  if (app.incognito) {
-    app.chatSessions = app.chatSessions.filter((session) => session.id !== sessionId);
-    persistChatSessions();
-    return;
-  }
+  // Incognito sessions are listed in the sidebar in-memory (so you can navigate
+  // in and out of them) but never persisted — persistChatSessions() drops
+  // ephemeral entries, so they vanish on refresh (F5). That's the differentiator.
   app.chatSessions = [
     summary,
     ...app.chatSessions.filter((session) => session.id !== sessionId),

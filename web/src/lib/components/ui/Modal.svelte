@@ -16,7 +16,7 @@
 {#if app.modal}
   <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
   <div class="overlay" onclick={onOverlay}>
-    <div class="modal">
+    <div class="modal" class:img-modal={app.modal.type === 'img' && !!app.modal.url}>
       <div class="modal-head">
         <span class="modal-title">
           {#if app.modal.type === 'img'}  🖼 {app.modal.name}
@@ -142,7 +142,14 @@
 
 .modal-body { flex: 1; overflow: auto; }
 
-/* Image */
+/* Image — let the modal shrink-wrap a large preview (75% of the viewport in the
+   dominant dimension; the aspect ratio is preserved via object-fit). */
+.modal.img-modal {
+  max-width: 90vw; width: auto; max-height: 92vh;
+}
+.modal.img-modal .img-wrap { padding: 12px; min-height: 0; background: var(--bg); }
+.modal.img-modal .img-preview { max-width: 75vw; max-height: 75vh; }
+
 .img-wrap {
   display: flex; align-items: center; justify-content: center;
   padding: 24px; background: var(--bg); min-height: 220px;
