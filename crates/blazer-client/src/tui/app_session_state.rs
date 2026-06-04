@@ -438,6 +438,9 @@ impl App {
                 }
                 if let Some(s) = self.active_session_mut() {
                     s.agent_host_tx = None;
+                    if let Some(f) = s.agent_run_active.take() {
+                        f.store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
                     s.streaming_response = None;
                     s.pending_approvals.clear();
                     s.suppress_next_empty_stream_warning = true;

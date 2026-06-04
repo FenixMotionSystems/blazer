@@ -863,9 +863,13 @@ impl App {
         builder = builder.swarm_events_tx(self.session_events_tx.clone());
         match builder.build(tx) {
             Ok(mut agent) => {
+                // Gate that lets us silence this generation's trailing events the
+                // instant it is cancelled (see agent_run_active doc on the session).
+                let run_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
                 // Store host_tx in the session state
                 if let Some(s) = self.active_session_mut() {
                     s.agent_host_tx = Some(host_tx);
+                    s.agent_run_active = Some(run_active.clone());
                     s.is_agent_running = true;
                 }
                 let input = user_input.clone();
@@ -878,6 +882,11 @@ impl App {
                 let sid = self.active_session_id.clone().unwrap_or_default();
                 tokio::spawn(async move {
                     while let Some(msg) = rx.recv().await {
+                        // Stop forwarding once this generation has been cancelled, so
+                        // trailing events can't resurrect status or pending approvals.
+                        if !run_active.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
                         if events_tx.send((sid.clone(), msg)).is_err() {
                             break;
                         }
@@ -3039,6 +3048,9 @@ pub async fn run_app<B: Backend>(
                                         let _ = tx.send(HostMessage::Cancel);
                                     }
                                     s.agent_host_tx = None;
+                                    if let Some(f) = s.agent_run_active.take() {
+                                        f.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    }
                                     s.pending_approvals.clear();
                                     s.pending_user_question = None;
                                     s.suppress_next_empty_stream_warning = true;
@@ -3134,6 +3146,9 @@ pub async fn run_app<B: Backend>(
                                         let _ = tx.send(HostMessage::Cancel);
                                     }
                                     s.agent_host_tx = None;
+                                    if let Some(f) = s.agent_run_active.take() {
+                                        f.store(false, std::sync::atomic::Ordering::Relaxed);
+                                    }
                                     s.streaming_response = None;
                                     s.pending_approvals.clear();
                                     s.suppress_next_empty_stream_warning = true;
@@ -3262,6 +3277,9 @@ pub async fn run_app<B: Backend>(
                                                 let _ = tx.send(HostMessage::Cancel);
                                             }
                                             s.agent_host_tx = None;
+                                            if let Some(f) = s.agent_run_active.take() {
+                                                f.store(false, std::sync::atomic::Ordering::Relaxed);
+                                            }
                                             s.streaming_response = None;
                                             s.pending_approvals.clear();
                                             s.suppress_next_empty_stream_warning = true;

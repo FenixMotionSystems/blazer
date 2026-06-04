@@ -27,6 +27,11 @@ pub struct TuiSessionState {
     pub collapsed_thinking: HashSet<String>,
     pub collapsed_tools: HashSet<String>,
     pub agent_host_tx: Option<mpsc::UnboundedSender<HostMessage>>,
+    /// Gate shared with the current generation's event forwarder. Set to `false`
+    /// when a generation is cancelled so the forwarder drops any trailing events
+    /// (e.g. a ToolRequest emitted between Cancel and the agent actually aborting)
+    /// that would otherwise flip status away from Ready and strand queued input.
+    pub agent_run_active: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub denied_tool_ids: HashSet<String>,
     pub active_tool_catalog: BTreeMap<String, ToolStub>,
     pub tool_start_times: HashMap<String, Instant>,
@@ -68,6 +73,7 @@ impl TuiSessionState {
             collapsed_thinking: HashSet::new(),
             collapsed_tools: HashSet::new(),
             agent_host_tx: None,
+            agent_run_active: None,
             denied_tool_ids: HashSet::new(),
             active_tool_catalog: BTreeMap::new(),
             tool_start_times: HashMap::new(),
