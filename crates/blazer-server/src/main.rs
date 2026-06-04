@@ -11,7 +11,7 @@ use axum::{
 };
 use blazer_common::llm::{
     create_provider, load_direct_provider_catalog, ChatInput, ChatMessage as LlmChatMessage,
-    StreamEvent,
+    ImageAttachment, StreamEvent,
 };
 use blazer_common::{
     build_memory_prompt_with_roots, build_system_prompt_with_options, ClientContext,
@@ -818,6 +818,7 @@ async fn main() -> Result<()> {
         .route("/api/backend/refresh-models", post(refresh_models_handler))
         .route("/api/backend/add-provider", post(add_provider_handler))
         .route("/api/backend/complete", post(backend_complete_handler))
+        .route("/api/ocr", post(ocr_handler))
         .route("/api/tools/execute", post(remote_tool_execute_handler))
         .route("/api/provider-catalog", get(provider_catalog_handler))
         .route("/v1/chat/completions", post(relay::relay_chat_completions))
@@ -1237,6 +1238,148 @@ async fn backend_complete_handler(
         StatusCode::OK,
         axum::Json(serde_json::json!(BackendCompleteResponse {
             content,
+            provider_id,
+            model,
+        })),
+    )
+}
+
+// ── OCR endpoint ────────────────────────────────────────────────────────────
+// Dedicated text-extraction endpoint for images and (client-rasterised) PDF
+// pages. Distinct from the agent's image_analysis tool: this is product OCR, not
+// a vision delegation tool. Routes to the `ocr_provider` (e.g. GLM-OCR on the
+// P100), falling back to the vision/active provider. PDFs are sent as one image
+// per page in `images`; server-side rasterisation is intentionally omitted to
+// keep blazer-server lean (no pdfium dependency).
+
+#[derive(serde::Deserialize)]
+struct OcrRequest {
+    /// One image per entry, as data URLs (`data:image/png;base64,…`). For a PDF,
+    /// send one entry per page.
+    #[serde(default)]
+    images: Vec<String>,
+    /// Convenience single-image field, merged into `images`.
+    #[serde(default)]
+    image: Option<String>,
+    /// Optional user-prompt override; defaults to a plain transcription request.
+    #[serde(default)]
+    prompt: Option<String>,
+    /// Optional temperature; defaults low for deterministic transcription.
+    #[serde(default)]
+    temperature: Option<f32>,
+}
+
+#[derive(serde::Serialize)]
+struct OcrPageOut {
+    text: String,
+}
+
+#[derive(serde::Serialize)]
+struct OcrResponse {
+    /// All pages joined with blank lines.
+    text: String,
+    pages: Vec<OcrPageOut>,
+    provider_id: String,
+    model: Option<String>,
+}
+
+const OCR_SYSTEM_PROMPT: &str = "You are an OCR engine. Transcribe every piece of text in the image exactly as it appears, preserving reading order and layout. Output only the transcribed text — no commentary, no markdown fences, no explanations.";
+const OCR_USER_PROMPT: &str = "Transcribe all text in this image.";
+
+fn ocr_image_mime(data_url: &str) -> String {
+    if data_url.starts_with("data:image/jpeg") || data_url.starts_with("data:image/jpg") {
+        "image/jpeg".to_string()
+    } else if data_url.starts_with("data:image/webp") {
+        "image/webp".to_string()
+    } else if data_url.starts_with("data:image/gif") {
+        "image/gif".to_string()
+    } else {
+        "image/png".to_string()
+    }
+}
+
+async fn ocr_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<OcrRequest>,
+) -> impl IntoResponse {
+    let mut images = request.images;
+    if let Some(img) = request.image {
+        images.push(img);
+    }
+    if images.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "no images provided" })),
+        );
+    }
+
+    let handle = match state.backend.ocr_provider_handle().await {
+        Ok(handle) => handle,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(
+                    serde_json::json!({ "error": format!("ocr backend unavailable: {e}") }),
+                ),
+            );
+        }
+    };
+
+    let provider = handle.client;
+    let provider_id = handle.id.clone();
+    let model = handle.config.model_name.clone();
+    let temperature = request.temperature.unwrap_or(0.1);
+    let user_prompt = request
+        .prompt
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| OCR_USER_PROMPT.to_string());
+
+    let mut pages = Vec::with_capacity(images.len());
+    for data_url in &images {
+        let input = ChatInput {
+            system: OCR_SYSTEM_PROMPT.to_string(),
+            messages: vec![LlmChatMessage::with_images(
+                "user",
+                user_prompt.clone(),
+                vec![ImageAttachment {
+                    path: data_url.clone(),
+                    mime_type: ocr_image_mime(data_url),
+                }],
+            )],
+            temperature: Some(temperature),
+            ..Default::default()
+        };
+
+        let mut rx = provider.stream_completion(input, CancellationToken::new());
+        let mut text = String::new();
+        loop {
+            match rx.recv().await {
+                Some(StreamEvent::Token { content }) => text.push_str(&content),
+                Some(StreamEvent::Done { .. }) | None => break,
+                Some(StreamEvent::Error { message }) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        axum::Json(
+                            serde_json::json!({ "error": format!("ocr failed: {message}") }),
+                        ),
+                    );
+                }
+            }
+        }
+        pages.push(OcrPageOut { text: text.trim().to_string() });
+    }
+
+    let combined = pages
+        .iter()
+        .map(|p| p.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!(OcrResponse {
+            text: combined,
+            pages,
             provider_id,
             model,
         })),

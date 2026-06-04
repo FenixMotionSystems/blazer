@@ -473,6 +473,11 @@ pub struct BackendConfig {
     /// When set, enables the oracle_call tool so the local agent can ask for help.
     #[serde(default)]
     pub oracle_provider: Option<String>,
+    /// Optional dedicated provider key for OCR (image/PDF text extraction).
+    /// Points at a vision/OCR model (e.g. GLM-OCR via llama.cpp). Falls back to
+    /// the vision provider, then the active provider, when unset.
+    #[serde(default)]
+    pub ocr_provider: Option<String>,
     /// Credential namespace used in `~/.blazer/auth.json`.
     #[serde(default)]
     pub auth_namespace: Option<String>,
@@ -488,6 +493,7 @@ impl Default for BackendConfig {
             fim_provider: None,
             vision_provider: None,
             oracle_provider: None,
+            ocr_provider: None,
             auth_namespace: Some("server".into()),
             allow_outbound_api: false,
         }
@@ -690,6 +696,10 @@ impl Config {
         self.resolve_provider_id(self.backend.oracle_provider.as_deref())
     }
 
+    pub fn ocr_provider_id(&self) -> Option<String> {
+        self.resolve_provider_id(self.backend.ocr_provider.as_deref())
+    }
+
     pub fn auth_namespaces(&self) -> Vec<String> {
         auth_lookup_namespaces(self.backend.auth_namespace.as_deref().or(Some("server")))
     }
@@ -735,6 +745,12 @@ impl Config {
         self.backend.oracle_provider = self
             .backend
             .oracle_provider
+            .take()
+            .map(|value| expand_env_placeholders(&value))
+            .filter(|value| !value.trim().is_empty());
+        self.backend.ocr_provider = self
+            .backend
+            .ocr_provider
             .take()
             .map(|value| expand_env_placeholders(&value))
             .filter(|value| !value.trim().is_empty());

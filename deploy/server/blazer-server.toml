@@ -9,6 +9,21 @@ web_dir = "/opt/blazer/web/build"
 [backend]
 active_provider = "local"
 allow_outbound_api = true
+# Dedicated provider for the /api/ocr endpoint (image/PDF text extraction).
+# Falls back to vision_provider, then active_provider, when unset.
+# ocr_provider = "glm-ocr"
+
+# ---- GLM-OCR via llama.cpp (OCR endpoint backend) ----
+# Run on the GPU box, e.g.:
+#   llama-server -m GLM-OCR-Q4_K_M.gguf --mmproj GLM-OCR-mmproj.gguf \
+#       --no-flash-attn --temp 0.1 --host 0.0.0.0 --port 8090
+# [providers.glm-ocr]
+# label = "GLM-OCR"
+# provider = "openai_compat"
+# source = "lan"
+# base_url = "http://p100-host:8090/v1"
+# model_name = "glm-ocr"
+# temperature = 0.1
 
 # ---- Local llama.cpp / Ollama compatible server ----
 [providers.local]

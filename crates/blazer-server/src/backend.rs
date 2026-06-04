@@ -161,6 +161,7 @@ pub struct BackendManager {
     fim_provider_id: RwLock<Option<String>>,
     vision_provider_id: RwLock<Option<String>>,
     oracle_provider_id: RwLock<Option<String>>,
+    ocr_provider_id: RwLock<Option<String>>,
     allow_outbound_api: bool,
     auth_namespaces: Vec<String>,
     auth_primary_namespace: String,
@@ -192,6 +193,7 @@ impl BackendManager {
             fim_provider_id: RwLock::new(config.fim_provider_id()),
             vision_provider_id: RwLock::new(config.vision_provider_id()),
             oracle_provider_id: RwLock::new(config.oracle_provider_id()),
+            ocr_provider_id: RwLock::new(config.ocr_provider_id()),
             allow_outbound_api: config.backend.allow_outbound_api,
             auth_namespaces,
             auth_primary_namespace,
@@ -289,6 +291,20 @@ impl BackendManager {
 
     pub async fn vision_provider_handle(&self) -> Result<BackendProviderHandle> {
         Ok(self.route_handles().await?.vision)
+    }
+
+    /// Resolve the provider used for OCR: the dedicated `ocr_provider` if set,
+    /// otherwise the vision provider, otherwise the active provider. Resolved
+    /// independently of `route_handles` to keep the OCR endpoint self-contained.
+    pub async fn ocr_provider_handle(&self) -> Result<BackendProviderHandle> {
+        let active_id = self.active_provider_id.read().await.clone();
+        let configured_ocr = self.ocr_provider_id.read().await.clone();
+        let configured_vision = self.vision_provider_id.read().await.clone();
+        let resolved = configured_ocr
+            .or(configured_vision)
+            .unwrap_or(active_id);
+        let providers = self.providers.read().await;
+        Self::provider_handle_from_map(&providers, &resolved)
     }
 
     pub async fn snapshot(&self) -> Result<BackendStateView> {
