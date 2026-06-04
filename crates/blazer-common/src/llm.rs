@@ -374,7 +374,7 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
     },
 ];
 
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -568,6 +568,12 @@ pub fn load_direct_provider_catalog(anchor: Option<&Path>) -> Vec<DirectProvider
     // models.dev baked snapshot — overrides the minimal const seeds, but user/
     // project files (merged below) still win.
     for entry in crate::models_dev::baked_snapshot() {
+        merged.insert(entry.id.clone(), entry);
+    }
+
+    // Refreshed models.dev cache (~/.blazer/models.json) — fresher than the baked
+    // snapshot, still below user/project files.
+    for entry in crate::models_dev::cached_entries() {
         merged.insert(entry.id.clone(), entry);
     }
 

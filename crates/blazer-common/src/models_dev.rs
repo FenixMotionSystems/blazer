@@ -109,6 +109,83 @@ pub fn baked_snapshot() -> Vec<DirectProviderCatalogEntry> {
     parse_provider_catalog_bytes(SNAPSHOT)
 }
 
+use std::path::PathBuf;
+
+/// Default refresh interval: 24h.
+pub const REFRESH_TTL_SECS: u64 = 24 * 60 * 60;
+const MODELS_DEV_URL: &str = "https://models.dev/api.json";
+
+fn cache_path() -> Option<PathBuf> {
+    crate::llm::home_dir().map(|h| h.join(".blazer").join("models.json"))
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// True when a cache written at `written_at` is older than `ttl` (or has no stamp).
+pub fn cache_is_stale(written_at: u64, now: u64, ttl: u64) -> bool {
+    written_at == 0 || now.saturating_sub(written_at) >= ttl
+}
+
+/// The refreshed cache contents (entries + the unix timestamp we wrote it).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CacheFile {
+    fetched_at: u64,
+    providers: Vec<DirectProviderCatalogEntry>,
+}
+
+/// Load the cached models.dev entries (empty if absent/unreadable).
+pub fn cached_entries() -> Vec<DirectProviderCatalogEntry> {
+    let Some(path) = cache_path() else { return Vec::new() };
+    let Ok(text) = std::fs::read_to_string(&path) else { return Vec::new() };
+    serde_json::from_str::<CacheFile>(&text)
+        .map(|c| c.providers)
+        .unwrap_or_default()
+}
+
+fn cached_fetched_at() -> u64 {
+    let Some(path) = cache_path() else { return 0 };
+    let Ok(text) = std::fs::read_to_string(&path) else { return 0 };
+    serde_json::from_str::<CacheFile>(&text).map(|c| c.fetched_at).unwrap_or(0)
+}
+
+/// Fetch models.dev, map it, and write the shared cache. Best-effort; returns the
+/// number of providers written. Safe to call from any surface — the shared file +
+/// TTL gate (`refresh_cache_if_stale`) keeps it to one fetch across TUI/FenixPad/server.
+pub async fn refresh_cache() -> Result<usize> {
+    let body = reqwest::Client::new()
+        .get(MODELS_DEV_URL)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let providers = map_models_dev(&body)?;
+    let count = providers.len();
+    if let Some(path) = cache_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let file = CacheFile { fetched_at: now_secs(), providers };
+        std::fs::write(&path, serde_json::to_vec_pretty(&file)?)?;
+    }
+    Ok(count)
+}
+
+/// Refresh only if the cache is missing or older than `REFRESH_TTL_SECS`.
+pub async fn refresh_cache_if_stale() -> Result<()> {
+    if cache_is_stale(cached_fetched_at(), now_secs(), REFRESH_TTL_SECS) {
+        let _ = refresh_cache().await;
+    }
+    Ok(())
+}
+
+
 
 #[cfg(test)]
 mod tests {
@@ -146,5 +223,16 @@ mod tests {
             entries.iter().any(|e| e.id == "anthropic" && e.context_size == Some(200_000)),
             "baked snapshot should contain anthropic with a context size"
         );
+    }
+
+    #[test]
+    fn cache_is_stale_when_older_than_ttl() {
+        let now = 1_000_000u64;
+        // fresh: written 100s ago, ttl 3600s → not stale
+        assert!(!cache_is_stale(now - 100, now, 3600));
+        // stale: written 2h ago, ttl 1h
+        assert!(cache_is_stale(now - 7200, now, 3600));
+        // missing timestamp (0) → stale
+        assert!(cache_is_stale(0, now, 3600));
     }
 }
