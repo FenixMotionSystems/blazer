@@ -12,6 +12,28 @@ impl App {
         match blazer_core::load_session_index_in_dir(&sessions_dir) {
             Ok(mut entries) => {
                 entries.sort_by(|a, b| b.last_updated.cmp(&a.last_updated));
+
+                // #7: collapse compaction continuations. A compacted session keeps
+                // its parent's title (see compact_current_session #5), so same-titled
+                // entries are one logical session continued — show only the most
+                // recent per title (entries are sorted newest first). Display-only:
+                // the underlying session .jsonl files on disk are untouched, so the
+                // parent is still loadable/referenced from the summary.
+                {
+                    let mut seen_titles = std::collections::HashSet::new();
+                    entries.retain(|entry| {
+                        match entry
+                            .title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|title| !title.is_empty())
+                        {
+                            Some(title) => seen_titles.insert(title.to_string()),
+                            None => true,
+                        }
+                    });
+                }
+
                 if entries.is_empty() {
                     return "No hay sesiones guardadas. Usa /new para crear una.".into();
                 }

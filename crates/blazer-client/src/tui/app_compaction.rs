@@ -140,7 +140,15 @@ impl App {
             .and_then(|s| s.title.as_ref())
             .cloned()
             .unwrap_or_else(|| "sesión anterior".into());
-        let new_session_name = format!("Blazer Session {}", chrono::Local::now().format("%H:%M"));
+        // #5: the compacted session is a CONTINUATION of the parent — keep the
+        // parent's title so they read as one session, not a fresh "Blazer Session
+        // HH:MM". Falls back to a timestamped name only if the parent was untitled.
+        let new_session_name = old_session
+            .as_ref()
+            .and_then(|s| s.title.clone())
+            .map(|title| title.trim().to_string())
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| format!("Blazer Session {}", chrono::Local::now().format("%H:%M")));
         let now = chrono::Utc::now().to_rfc3339();
         let new_session = SessionIndexEntry {
             id: uuid::Uuid::new_v4().to_string(),
@@ -173,7 +181,8 @@ impl App {
             s.session = Some(new_session.clone());
         }
         self.reset_runtime_state();
-        self.add_welcome_message();
+        // #6: no welcome splash here — visually the user should just see the
+        // "contexto compactado" divider and keep going, not a fresh empty session.
         self.push_system_message("----------- contexto compactado -----------");
         self.push_system_message(summary_message);
 

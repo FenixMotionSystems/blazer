@@ -795,8 +795,13 @@ impl App {
         let user_hooks =
             blazer_core::UserConfigurableHook::new(session_id.clone(), Some(workspace_dir.clone()));
         let lsp_hook_dir = workspace_dir.clone();
+        // Give the agent the model's REAL context window so its mid-loop compaction
+        // (CompactionConfig at 90%) fires near the actual limit — not at 70% of the
+        // tiny 8192 default, which made it compact (and error) at ~12k tokens.
+        let agent_context_window = self.resolved_max_context_tokens();
         let mut builder = AgentBuilder::new()
             .main_provider(provider)
+            .context_window_tokens(agent_context_window)
             .system_prompt(system_prompt)
             .host_capabilities_manifest(local_host_manifest)
             .session_id(session_id.clone())

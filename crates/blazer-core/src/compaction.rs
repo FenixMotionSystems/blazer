@@ -56,9 +56,17 @@ pub struct CompactionConfig {
 impl Default for CompactionConfig {
     fn default() -> Self {
         Self {
-            max_context_tokens: 8192, // Conservative default, calibrate per hardware
-            trigger_threshold_pct: 0.70,
-            generation_reserve_tokens: 1024,
+            // Safety default if the caller forgets context_window_tokens(). The TUI
+            // now always passes the model's real window (e.g. 262k), so this is just
+            // a sane floor instead of the old tiny 8192 that made compaction fire
+            // absurdly early.
+            max_context_tokens: 32_768,
+            // The agent's own mid-loop compaction is the "sí o sí" one: only fire
+            // when we're genuinely near the window. The idle/TUI path compacts
+            // earlier (78%, see CompactionThresholds).
+            trigger_threshold_pct: 0.90,
+            // Headroom for the model's think + the compaction summary it generates.
+            generation_reserve_tokens: 4096,
             user_input_reserve_tokens: 512,
             keep_recent_messages: 5,
             summary_target_tokens: 300,
@@ -441,9 +449,18 @@ pub fn parse_compaction_output(
     original_jsonl: &str,
     todo_snapshot: Option<String>,
 ) -> Result<CompactionSummary, String> {
-    let brief = extract_tag(xml, "BRIEF")?;
-    let events = extract_tag(xml, "EVENTS")?;
-    let current_state = extract_tag(xml, "CURRENT_STATE")?.replace("{jsonl_path}", original_jsonl);
+    // Tolerant parsing: local models (e.g. Qwen) don't always wrap their summary in
+    // the exact <BRIEF>/<EVENTS>/<CURRENT_STATE> tags. Rather than fail the whole
+    // compaction — which produced a repeating "Missing opening tag <BRIEF>" error and
+    // degraded the chat — fall back to using the whole (think-stripped) text as the
+    // brief, and treat the structured sections as optional.
+    let brief = extract_tag_opt(xml, "BRIEF")
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| fallback_brief(xml));
+    let events = extract_tag_opt(xml, "EVENTS").unwrap_or_default();
+    let current_state = extract_tag_opt(xml, "CURRENT_STATE")
+        .unwrap_or_default()
+        .replace("{jsonl_path}", original_jsonl);
 
     let summary_tokens =
         estimate_tokens(&brief) + estimate_tokens(&events) + estimate_tokens(&current_state);
@@ -460,6 +477,32 @@ pub fn parse_compaction_output(
         is_continuation: part > 1,
         todo_snapshot,
     })
+}
+
+/// Like `extract_tag` but returns `None` instead of erroring when the tag is
+/// absent or malformed. Used for tolerant compaction parsing.
+fn extract_tag_opt(xml: &str, tag: &str) -> Option<String> {
+    extract_tag(xml, tag).ok()
+}
+
+/// Whole-text fallback for when the model didn't wrap its summary in `<BRIEF>`.
+/// Strips a leftover `<COMPACTION>` envelope and clamps the length (char-safe) so a
+/// runaway response can't bloat the carried-over summary.
+fn fallback_brief(xml: &str) -> String {
+    let mut text = xml.to_string();
+    for tag in ["<COMPACTION>", "</COMPACTION>", "<compaction>", "</compaction>"] {
+        text = text.replace(tag, "");
+    }
+    let text = text.trim();
+    const MAX_BRIEF_CHARS: usize = 4000;
+    if text.len() <= MAX_BRIEF_CHARS {
+        return text.to_string();
+    }
+    let mut end = MAX_BRIEF_CHARS;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
 }
 
 /// Extract text content between matching XML tags (case-insensitive).
@@ -579,8 +622,8 @@ mod tests {
     fn test_trigger_threshold() {
         let config = CompactionConfig::default();
         let threshold = config.trigger_threshold();
-        // 8192 * 0.70 = 5734, minus 1024 + 512 = 4198
-        assert_eq!(threshold, 4198);
+        // 32768 * 0.90 = 29491, minus 4096 + 512 = 24883
+        assert_eq!(threshold, 24883);
     }
 
     #[test]
@@ -684,9 +727,12 @@ For full conversation: {jsonl_path}
 
     #[test]
     fn test_parse_compaction_output_bad_xml() {
+        // Tolerant parsing: free-form text (no <BRIEF>) is accepted and used as the
+        // brief rather than failing the whole compaction.
         let xml = "This is not XML at all";
-        let result = parse_compaction_output(xml, 10, 2000, 1, "test.jsonl", None);
-        assert!(result.is_err());
+        let summary = parse_compaction_output(xml, 10, 2000, 1, "test.jsonl", None)
+            .expect("tolerant parser should accept free-form text");
+        assert_eq!(summary.brief, "This is not XML at all");
     }
 
     #[test]

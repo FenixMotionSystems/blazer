@@ -16,6 +16,14 @@ const MAX_TEXT_EXCERPT_CHARS: usize = 6000;
 const MAX_DIFF_HINTS: usize = 3;
 const MAX_DIFF_LINES_PER_HINT: usize = 8;
 
+// Hard caps so a snapshot from an unbounded root (running blazer from $HOME or /)
+// can't balloon RAM: the change-detector reads a text excerpt of every file, so an
+// uncapped walk over a huge tree grows to GBs. Bound it the way opencode (slice/
+// limit) and claurst (LRU 100 files / 25 MB) bound theirs.
+const MAX_SNAPSHOT_FILES: usize = 8_000;
+const MAX_SNAPSHOT_EXCERPT_BYTES: usize = 24 * 1024 * 1024; // ~24 MB of excerpts total
+const MAX_SNAPSHOT_DEPTH: usize = 24;
+
 pub struct WorkspaceChangeHook {
     snapshot_path: PathBuf,
     state: Mutex<WorkspaceChangeHookState>,
@@ -199,14 +207,31 @@ impl AgentHook for WorkspaceChangeHook {
 
 fn capture_workspace_snapshot(root: &Path) -> Result<WorkspaceSnapshot> {
     let mut files = BTreeMap::new();
+
+    // A coding workspace must be a bounded project tree. Running blazer from $HOME or
+    // / would otherwise walk — and read an excerpt of — the entire filesystem, which
+    // is the source of the multi-GB RAM growth. Skip the snapshot for such roots.
+    if is_unbounded_root(root) {
+        return Ok(WorkspaceSnapshot { files });
+    }
+
     let walker = WalkBuilder::new(root)
         .hidden(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
+        .max_depth(Some(MAX_SNAPSHOT_DEPTH))
         .build();
 
+    let mut excerpt_bytes: usize = 0;
+
     for entry in walker {
+        // Hard cap: stop once enough files or excerpt bytes are indexed. Bounds memory
+        // regardless of tree size (the leak fix).
+        if files.len() >= MAX_SNAPSHOT_FILES || excerpt_bytes >= MAX_SNAPSHOT_EXCERPT_BYTES {
+            break;
+        }
+
         let entry = match entry {
             Ok(entry) => entry,
             Err(_) => continue,
@@ -239,6 +264,7 @@ fn capture_workspace_snapshot(root: &Path) -> Result<WorkspaceSnapshot> {
             .map(|duration| duration.as_millis())
             .unwrap_or(0);
         let (text_excerpt, excerpt_complete) = read_text_excerpt(path, metadata.len());
+        excerpt_bytes += text_excerpt.as_ref().map_or(0, |s| s.len());
         files.insert(
             relative,
             FileFingerprint {
@@ -251,6 +277,18 @@ fn capture_workspace_snapshot(root: &Path) -> Result<WorkspaceSnapshot> {
     }
 
     Ok(WorkspaceSnapshot { files })
+}
+
+/// Detect roots that aren't a real project workspace (the filesystem root or the
+/// user's home dir), where a full recursive snapshot would be catastrophic.
+fn is_unbounded_root(root: &Path) -> bool {
+    if root == Path::new("/") {
+        return true;
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    matches!(home, Some(h) if h == root)
 }
 
 fn should_skip_path(root: &Path, path: &Path) -> bool {

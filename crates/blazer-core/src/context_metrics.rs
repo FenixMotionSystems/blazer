@@ -158,8 +158,13 @@ impl Default for CompactionThresholds {
     fn default() -> Self {
         Self {
             micro_pct: 0.75,
-            auto_pct: 0.90,
-            emergency_pct: 0.97,
+            // TUI / idle path (compaction fired when the user is talking, not mid
+            // agent-loop): full LLM compaction at 78%. The agent's own mid-loop
+            // compaction uses CompactionConfig at 90% ("sí o sí") instead.
+            auto_pct: 0.78,
+            // 95% leaves ~5% headroom (≈13k tokens at 256k) for the model's own
+            // think + the compaction summary it generates.
+            emergency_pct: 0.95,
             emergency_keep_messages: 10,
             micro_prune_threshold_chars: 1_500,
             micro_prune_target_chars: 500,
@@ -221,8 +226,8 @@ mod compaction_level_tests {
     fn compaction_thresholds_default_values() {
         let t = CompactionThresholds::default();
         assert_eq!(t.micro_pct, 0.75);
-        assert_eq!(t.auto_pct, 0.90);
-        assert_eq!(t.emergency_pct, 0.97);
+        assert_eq!(t.auto_pct, 0.78);
+        assert_eq!(t.emergency_pct, 0.95);
     }
 }
 
