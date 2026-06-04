@@ -9,7 +9,14 @@ impl App {
         match Self::resolved_connection_mode().as_str() {
             "server" => {
                 let base = Self::server_http_base_url(&Self::resolved_server_url());
-                let response = reqwest::Client::new()
+                // Bound the request: without a timeout a stalled server would hang
+                // this task forever, leaving session_metadata_inflight stuck so the
+                // title never regenerates ("no genera ningún título").
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(45))
+                    .build()
+                    .map_err(|error| error.to_string())?;
+                let response = client
                     .post(format!("{}/api/backend/complete", base))
                     .json(&serde_json::json!({
                         "system": system,
