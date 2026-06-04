@@ -15,15 +15,24 @@ allow_outbound_api = true
 
 # ---- GLM-OCR via llama.cpp (OCR endpoint backend) ----
 # Run on the GPU box, e.g.:
-#   llama-server -m GLM-OCR-Q4_K_M.gguf --mmproj GLM-OCR-mmproj.gguf \
-#       --no-flash-attn --temp 0.1 --host 0.0.0.0 --port 8090
+#   llama-server -m GLM-OCR-Q8_0.gguf --mmproj mmproj-GLM-OCR-Q8_0.gguf \
+#       --flash-attn off --temp 0.1 --host 0.0.0.0 --port 8080
+# NOTE: vision_supported = true is REQUIRED — without it the server drops the
+# image and the model receives text only. context_size/max_tokens/top_p/
+# stop_sequences are also required by LlmConfig (no defaults).
 # [providers.glm-ocr]
 # label = "GLM-OCR"
 # provider = "openai_compat"
 # source = "lan"
-# base_url = "http://p100-host:8090/v1"
+# base_url = "http://glm-ocr:8080/v1"
 # model_name = "glm-ocr"
+# models = ["glm-ocr"]
+# context_size = 16384
 # temperature = 0.1
+# max_tokens = 8192
+# top_p = 0.95
+# stop_sequences = []
+# vision_supported = true
 
 # ---- Local llama.cpp / Ollama compatible server ----
 [providers.local]

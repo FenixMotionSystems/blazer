@@ -47,12 +47,23 @@ vision/OCR model exposing an OpenAI-compatible API:
 ocr_provider = "glm-ocr"
 
 [providers.glm-ocr]
-provider  = "openai_compat"
-source    = "lan"
-base_url  = "http://glm-ocr:8080/v1"
+provider   = "openai_compat"
+source     = "lan"
+base_url   = "http://glm-ocr:8080/v1"
 model_name = "glm-ocr"
-temperature = 0.1
+models     = ["glm-ocr"]
+context_size = 16384
+temperature  = 0.1
+max_tokens   = 8192
+top_p        = 0.95
+stop_sequences = []
+vision_supported = true   # REQUIRED — without it the server drops the image
 ```
+
+`context_size` / `temperature` / `max_tokens` / `top_p` / `stop_sequences` are
+required by `LlmConfig` (no defaults); omitting any makes the whole config fail to
+parse and blazer silently falls back to defaults. `vision_supported = true` is
+what tells blazer to actually forward the image to the model.
 
 The endpoint is **engine-agnostic**: swapping GLM-OCR for another OCR model
 (Surya, etc.) is just a `base_url` change — clients never notice.

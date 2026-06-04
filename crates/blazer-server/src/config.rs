@@ -489,7 +489,7 @@ pub struct BackendConfig {
 impl Default for BackendConfig {
     fn default() -> Self {
         Self {
-            active_provider: Some("minimax".into()),
+            active_provider: None,
             fim_provider: None,
             vision_provider: None,
             oracle_provider: None,

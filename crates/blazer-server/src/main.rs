@@ -1288,8 +1288,9 @@ struct OcrResponse {
     model: Option<String>,
 }
 
-const OCR_SYSTEM_PROMPT: &str = "You are an OCR engine. Transcribe every piece of text in the image exactly as it appears, preserving reading order and layout. Output only the transcribed text — no commentary, no markdown fences, no explanations.";
-const OCR_USER_PROMPT: &str = "Transcribe all text in this image.";
+// GLM-OCR is a specialised OCR model that echoes a system prompt back instead of
+// obeying it, so the instruction lives in the user turn and `system` stays empty.
+const OCR_USER_PROMPT: &str = "Transcribe all text in this image exactly as it appears, preserving reading order and layout. Output only the transcribed text — no commentary, no markdown fences.";
 
 fn ocr_image_mime(data_url: &str) -> String {
     if data_url.starts_with("data:image/jpeg") || data_url.starts_with("data:image/jpg") {
@@ -1342,7 +1343,7 @@ async fn ocr_handler(
     let mut pages = Vec::with_capacity(images.len());
     for data_url in &images {
         let input = ChatInput {
-            system: OCR_SYSTEM_PROMPT.to_string(),
+            system: String::new(),
             messages: vec![LlmChatMessage::with_images(
                 "user",
                 user_prompt.clone(),

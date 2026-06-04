@@ -309,14 +309,6 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
         api_key_env: Some("OPENROUTER_API_KEY"),
     },
     DirectProviderPreset {
-        id: "minimax",
-        label: "MiniMax",
-        base_url: "https://api.minimax.io/v1",
-        default_model: "minimax-m2.7",
-        context_size: Some(200_000),
-        api_key_env: Some("MINIMAX_API_KEY"),
-    },
-    DirectProviderPreset {
         id: "openai",
         label: "OpenAI",
         base_url: "https://api.openai.com/v1",
