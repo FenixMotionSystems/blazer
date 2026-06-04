@@ -1,0 +1,29 @@
+name: Refresh models.dev catalog
+
+on:
+  schedule:
+    - cron: '17 4 * * 1'   # weekly, Monday 04:17 UTC
+  workflow_dispatch: {}
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Regenerate snapshot
+        run: cargo run -p blazer-common --example gen_models_catalog
+
+      - name: Open PR if the catalog changed
+        uses: peter-evans/create-pull-request@v6
+        with:
+          commit-message: "chore(common): refresh models.dev catalog"
+          title: "chore: refresh models.dev provider catalog"
+          body: |
+            Automated refresh of `crates/blazer-common/data/models_dev_catalog.json`
+            from models.dev. Review the diff (new models / context-window changes)
+            and merge if it looks right.
+          branch: chore/refresh-models-dev
+          add-paths: crates/blazer-common/data/models_dev_catalog.json
