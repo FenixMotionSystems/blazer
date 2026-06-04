@@ -279,7 +279,16 @@ impl AgentHook for UserConfigurableHook {
 
     fn post_tool_use(&self, tool_name: &str, success: bool, output: &str) -> Result<()> {
         let ws = self.workspace_dir.as_deref();
-        let args_val = serde_json::json!({ "success": success, "output_preview": &output[..output.len().min(200)] });
+        // Truncate to ~200 bytes at a char boundary — slicing mid-character (e.g. a
+        // 3-byte '—' in tool output like "Lines 1-250 of 450 …") panics and aborts.
+        let output_preview = {
+            let mut end = output.len().min(200);
+            while end > 0 && !output.is_char_boundary(end) {
+                end -= 1;
+            }
+            &output[..end]
+        };
+        let args_val = serde_json::json!({ "success": success, "output_preview": output_preview });
         let ctx = HookContext {
             event: HookEvent::PostToolUse,
             tool_name: Some(tool_name),

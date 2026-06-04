@@ -932,7 +932,7 @@ impl Agent {
                     slug
                 };
                 let slug = if slug.len() > 80 {
-                    slug[..80].to_string()
+                    crate::char_safe_prefix(&slug, 80).to_string()
                 } else {
                     slug
                 };
@@ -2354,7 +2354,7 @@ impl Agent {
             match tokio::fs::read_to_string(path).await {
                 Ok(content) => {
                     let truncated = if content.len() > 6000 {
-                        format!("{}…[truncated at 6000 chars]", &content[..6000])
+                        format!("{}…[truncated at 6000 chars]", crate::char_safe_prefix(&content, 6000))
                     } else {
                         content
                     };
@@ -2723,7 +2723,7 @@ impl Agent {
             .rev()
             .map(|m| {
                 let snippet = if m.content.len() > 400 {
-                    format!("{}…", &m.content[..400])
+                    format!("{}…", crate::char_safe_prefix(&m.content, 400))
                 } else {
                     m.content.clone()
                 };

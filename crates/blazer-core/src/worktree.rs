@@ -149,7 +149,7 @@ pub fn slugify(description: &str) -> String {
         return trimmed.to_string();
     }
 
-    let truncated = &trimmed[..50];
+    let truncated = crate::char_safe_prefix(trimmed, 50);
     if let Some(pos) = truncated.rfind('-') {
         truncated[..pos].to_string()
     } else {

@@ -54,6 +54,18 @@ pub use tools::*;
 pub use workspace_change_hook::*;
 pub use worktree::*;
 
+/// Largest prefix of `s` no longer than `max_bytes` that ends on a UTF-8 char
+/// boundary. Use instead of `&s[..max_bytes]` for any text that may contain
+/// multi-byte characters — slicing mid-character panics and aborts the process
+/// (e.g. a 3-byte `—` in tool output).
+pub fn char_safe_prefix(s: &str, max_bytes: usize) -> &str {
+    let mut end = s.len().min(max_bytes);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 pub mod session_manager;
 pub use session_manager::{AgentHandle, SessionManager};
 
