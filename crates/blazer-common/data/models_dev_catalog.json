@@ -1,0 +1,17 @@
+{
+  "providers": [
+    {
+      "id": "anthropic",
+      "label": "Anthropic",
+      "baseUrl": "https://api.anthropic.com/v1",
+      "defaultModel": "claude-haiku-4",
+      "models": ["claude-haiku-4", "claude-sonnet-4"],
+      "apiKeyEnv": "ANTHROPIC_API_KEY",
+      "provider": "openai_compat",
+      "source": "models.dev",
+      "contextSize": 200000,
+      "modelContextSizes": { "claude-haiku-4": 200000, "claude-sonnet-4": 200000 },
+      "modelVisionSupport": { "claude-haiku-4": false, "claude-sonnet-4": true }
+    }
+  ]
+}

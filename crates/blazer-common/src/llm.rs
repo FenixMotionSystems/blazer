@@ -538,28 +538,24 @@ fn normalize_direct_provider_entry(
     Some(entry)
 }
 
-fn parse_provider_catalog_file(path: &Path) -> Vec<DirectProviderCatalogEntry> {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let parsed: Result<DirectProviderCatalogFile, _> = serde_json::from_str(&content);
+pub fn parse_provider_catalog_bytes(text: &str) -> Vec<DirectProviderCatalogEntry> {
+    let parsed: Result<DirectProviderCatalogFile, _> = serde_json::from_str(text);
     let entries = match parsed {
         Ok(DirectProviderCatalogFile::Wrapped { providers }) => providers,
-        Ok(DirectProviderCatalogFile::List(entries)) => entries,
-        Err(error) => {
-            warn!(
-                "Failed to parse provider catalog {}: {}",
-                path.display(),
-                error
-            );
-            Vec::new()
-        }
+        Ok(DirectProviderCatalogFile::List(list)) => list,
+        Err(_) => return Vec::new(),
     };
-
     entries
         .into_iter()
         .filter_map(normalize_direct_provider_entry)
         .collect()
+}
+
+fn parse_provider_catalog_file(path: &Path) -> Vec<DirectProviderCatalogEntry> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    parse_provider_catalog_bytes(&text)
 }
 
 pub fn load_direct_provider_catalog(anchor: Option<&Path>) -> Vec<DirectProviderCatalogEntry> {
@@ -567,6 +563,12 @@ pub fn load_direct_provider_catalog(anchor: Option<&Path>) -> Vec<DirectProvider
 
     for seed in seed_direct_provider_catalog() {
         merged.insert(seed.id.clone(), seed);
+    }
+
+    // models.dev baked snapshot — overrides the minimal const seeds, but user/
+    // project files (merged below) still win.
+    for entry in crate::models_dev::baked_snapshot() {
+        merged.insert(entry.id.clone(), entry);
     }
 
     for path in provider_catalog_paths(anchor) {
