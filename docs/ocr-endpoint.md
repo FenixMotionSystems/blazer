@@ -1,0 +1,65 @@
+# OCR endpoint (`POST /api/ocr`)
+
+Dedicated text-extraction endpoint for **images and PDFs**. Built for **FenixPad**
+(its Suite/PDF/photo OCR), but it is a plain HTTP endpoint with no FenixPad
+coupling — **any blazer client can reuse it**, including the upcoming Fenix AI
+Nexus desktop app and any future tool that needs "image → text".
+
+> Not to be confused with the agent's `image_analysis` **tool**. That one lets a
+> text-only agent model delegate a visual question to a vision LLM. `/api/ocr` is
+> product OCR: pure transcription, no agent loop, no tool-calling.
+
+## Request
+
+```jsonc
+POST /api/ocr
+{
+  "images": ["data:image/png;base64,…"], // one entry per image; for a PDF, one per page
+  "image":   "data:image/png;base64,…",   // convenience single-image field (merged into images)
+  "prompt":  "Transcribe all text in this image.", // optional override
+  "temperature": 0.1                        // optional; defaults low for determinism
+}
+```
+
+PDFs are sent as **one image per page**. Rasterising the PDF is the **client's**
+job (e.g. FenixPad already renders PDF pages) — blazer-server deliberately carries
+no PDF/pdfium dependency, to stay lean.
+
+## Response
+
+```jsonc
+{
+  "text": "all pages joined with blank lines",
+  "pages": [{ "text": "page 1" }, { "text": "page 2" }],
+  "provider_id": "glm-ocr",
+  "model": "glm-ocr"
+}
+```
+
+## Backend / configuration
+
+Routes to a dedicated **`ocr_provider`** (config `[backend].ocr_provider`),
+falling back to `vision_provider`, then the active provider. Point it at a
+vision/OCR model exposing an OpenAI-compatible API:
+
+```toml
+[backend]
+ocr_provider = "glm-ocr"
+
+[providers.glm-ocr]
+provider  = "openai_compat"
+source    = "lan"
+base_url  = "http://glm-ocr:8080/v1"
+model_name = "glm-ocr"
+temperature = 0.1
+```
+
+The endpoint is **engine-agnostic**: swapping GLM-OCR for another OCR model
+(Surya, etc.) is just a `base_url` change — clients never notice.
+
+### Current deployment (aura)
+
+GLM-OCR runs as the `glm-ocr` Docker container on the P100
+(`ggml-org/llama.cpp:server-cuda`, `GLM-OCR-Q8_0.gguf` + mmproj,
+`--flash-attn off --temp 0.1`), on the `aura_default` network so blazer reaches it
+at `http://glm-ocr:8080/v1`. Remote for now (iteration); can move local later.
