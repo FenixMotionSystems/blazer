@@ -733,6 +733,10 @@ async fn main() -> Result<()> {
         mcp_manager = Some(mgr);
     }
 
+    tokio::spawn(async {
+        let _ = blazer_common::models_dev::refresh_cache_if_stale().await;
+    });
+
     let state = AppState {
         config: config.clone(),
         backend,
@@ -1140,6 +1144,7 @@ async fn refresh_models_handler(
     State(state): State<Arc<AppState>>,
     Json(request): Json<RefreshModelsRequest>,
 ) -> impl IntoResponse {
+    let _ = blazer_common::models_dev::refresh_cache().await;
     match state.backend.refresh_models(request).await {
         Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
         Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
