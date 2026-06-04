@@ -17,6 +17,9 @@ authors = ["Javier"]
 license = "MIT"
 
 [workspace.dependencies]
+# Global allocator that returns freed memory to the OS (glibc retains it, so RSS
+# balloons after tool-call bursts and never shrinks). Cross-platform.
+mimalloc = "0.1"
 # Async runtime
 tokio = { version = "1.35", features = ["full"] }
 tokio-tungstenite = "0.21"

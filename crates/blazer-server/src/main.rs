@@ -1,3 +1,8 @@
+// mimalloc returns freed memory to the OS (glibc retains it), keeping the server's
+// RSS tracking live usage instead of ballooning under tool-call load.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use anyhow::Result;
 use axum::{
     extract::{

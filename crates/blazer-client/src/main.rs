@@ -1,3 +1,9 @@
+// Use mimalloc so freed memory is returned to the OS. With the default glibc
+// allocator, RSS balloons after tool-call bursts (per-tool workspace snapshots +
+// file contents) and never shrinks back; mimalloc keeps RSS tracking live usage.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use anyhow::Result;
 use crossterm::{
     event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
