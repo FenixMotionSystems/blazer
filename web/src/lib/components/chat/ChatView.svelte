@@ -592,6 +592,18 @@
             </div>
           {/if}
 
+          {#if msg.errorText}
+            <div class="error-bubble">
+              <div class="error-bubble-head">
+                <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                  <path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM7.25 4.5a.75.75 0 0 1 1.5 0v4a.75.75 0 0 1-1.5 0v-4zM8 11.75a.9.9 0 1 1 0-1.8.9.9 0 0 1 0 1.8z"/>
+                </svg>
+                <span>{app.locale === 'en' ? 'Provider error' : 'Error del provider'}</span>
+              </div>
+              <div class="error-bubble-body">{msg.errorText}</div>
+            </div>
+          {/if}
+
           {#if canvasCardInfo(msg)}
             <button class="canvas-artifact-card" onclick={() => openCanvasFromChatMessage(msg)}>
               <span class="canvas-art-icon" aria-hidden="true">
@@ -673,6 +685,38 @@
   transition: background 0.3s ease;
 }
 
+.error-bubble {
+  margin-top: 8px;
+  max-width: min(640px, 100%);
+  border: 1px solid rgba(248, 113, 113, 0.32);
+  border-radius: 10px;
+  background: rgba(248, 113, 113, 0.07);
+  overflow: hidden;
+}
+.error-bubble-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--red, #f87171);
+  background: rgba(248, 113, 113, 0.1);
+  border-bottom: 1px solid rgba(248, 113, 113, 0.2);
+}
+.error-bubble-head svg { width: 14px; height: 14px; flex-shrink: 0; }
+.error-bubble-body {
+  padding: 10px 12px;
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 200px;
+  overflow: auto;
+}
+
 /* Canvas floating workspace */
 .chat-main {
   position: relative;
@@ -696,8 +740,33 @@
   padding-right: clamp(660px, 56vw, 1220px);
   transition: padding-right 0.24s ease, opacity 0.24s ease;
 }
+/* With the canvas open, dissolve the hard topbar line into a soft vertical
+   fade: the chat darkens and "hides" upward instead of being cut by a border.
+   Top = darker (var(--bg)), bottom = clear — like the chat slides under the
+   canvas. The topbar itself goes transparent and floats over the fade. */
 .chat-main.with-canvas .topbar {
-  border-bottom-color: var(--border);
+  border-bottom-color: transparent;
+  background: linear-gradient(
+    to bottom,
+    var(--bg) 0%,
+    color-mix(in srgb, var(--bg) 70%, transparent) 60%,
+    transparent 100%
+  );
+  backdrop-filter: blur(3px);
+}
+.chat-main.with-canvas .msgs {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    color-mix(in srgb, #000 25%, transparent) 22px,
+    #000 96px
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    color-mix(in srgb, #000 25%, transparent) 22px,
+    #000 96px
+  );
 }
 .canvas-scrim {
   display: none;
