@@ -318,16 +318,16 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
     },
     DirectProviderPreset {
         id: "ollama",
-        label: "Ollama",
-        base_url: "http://localhost:11434",
-        default_model: "llama3.2",
+        label: "Ollama (local)",
+        base_url: "http://localhost:11434/v1",
+        default_model: "qwen2.5-coder",
         context_size: None,
         api_key_env: None,
     },
     DirectProviderPreset {
         id: "lmstudio",
-        label: "LM Studio",
-        base_url: "http://localhost:1234",
+        label: "LM Studio (local)",
+        base_url: "http://localhost:1234/v1",
         default_model: "local-model",
         context_size: None,
         api_key_env: None,
@@ -1394,6 +1394,13 @@ mod openai_compat_tests {
         let input = ChatInput::default();
         assert!(input.temperature.is_none());
         assert!(input.top_p.is_none());
+    }
+
+    #[test]
+    fn local_providers_present_in_catalog() {
+        let cat = load_direct_provider_catalog(None);
+        assert!(cat.iter().any(|e| e.id == "ollama" && e.base_url == "http://localhost:11434/v1"));
+        assert!(cat.iter().any(|e| e.id == "lmstudio" && e.base_url.contains("1234")));
     }
 }
 
