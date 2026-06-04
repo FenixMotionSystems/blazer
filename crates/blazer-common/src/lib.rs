@@ -2,6 +2,7 @@ pub mod agentsmd;
 pub mod auth;
 pub mod env;
 pub mod llm;
+pub mod models_dev;
 pub mod prompting;
 pub mod protocol;
 pub mod provider_error;
