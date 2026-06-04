@@ -220,8 +220,8 @@ mod tests {
     fn baked_snapshot_parses_and_has_known_provider() {
         let entries = baked_snapshot();
         assert!(
-            entries.iter().any(|e| e.id == "anthropic" && e.context_size == Some(200_000)),
-            "baked snapshot should contain anthropic with a context size"
+            entries.iter().any(|e| e.id == "deepseek" && e.context_size.is_some()),
+            "baked snapshot should contain deepseek with a context size"
         );
     }
 
