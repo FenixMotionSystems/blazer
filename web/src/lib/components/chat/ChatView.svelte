@@ -740,33 +740,18 @@
   padding-right: clamp(660px, 56vw, 1220px);
   transition: padding-right 0.24s ease, opacity 0.24s ease;
 }
-/* With the canvas open, dissolve the hard topbar line into a soft vertical
-   fade: the chat darkens and "hides" upward instead of being cut by a border.
-   Top = darker (var(--bg)), bottom = clear — like the chat slides under the
-   canvas. The topbar itself goes transparent and floats over the fade. */
+/* With the canvas open the chat sits over a darker backdrop, so the topbar
+   fades into var(--bg) instead of var(--surface) and gets a light blur.
+   The message fade itself is the shared base mask on .msgs (kept short). */
 .chat-main.with-canvas .topbar {
   border-bottom-color: transparent;
   background: linear-gradient(
     to bottom,
     var(--bg) 0%,
-    color-mix(in srgb, var(--bg) 70%, transparent) 60%,
+    color-mix(in srgb, var(--bg) 60%, transparent) 66%,
     transparent 100%
   );
   backdrop-filter: blur(3px);
-}
-.chat-main.with-canvas .msgs {
-  -webkit-mask-image: linear-gradient(
-    to bottom,
-    transparent 0,
-    color-mix(in srgb, #000 25%, transparent) 22px,
-    #000 96px
-  );
-  mask-image: linear-gradient(
-    to bottom,
-    transparent 0,
-    color-mix(in srgb, #000 25%, transparent) 22px,
-    #000 96px
-  );
 }
 .canvas-scrim {
   display: none;
@@ -890,11 +875,19 @@
 }
 .incognito-banner svg { width: 13px; height: 13px; }
 
-/* Topbar */
+/* Topbar — soft bottom fade instead of a hard divider line, in every mode.
+   The chat dissolves upward into the header rather than being cut by a border. */
 .topbar {
   display: flex; align-items: center; gap: 10px;
-  padding: 11px 20px; border-bottom: 1px solid var(--border);
-  background: var(--surface); flex-shrink: 0;
+  padding: 11px 20px;
+  border-bottom: 1px solid transparent;
+  background: linear-gradient(
+    to bottom,
+    var(--surface) 0%,
+    color-mix(in srgb, var(--surface) 58%, transparent) 68%,
+    transparent 100%
+  );
+  flex-shrink: 0;
 }
 .sidebar-toggle {
   margin-right: 4px;
@@ -973,6 +966,20 @@
   flex: 1; overflow-y: auto;
   padding: 32px 0;
   display: flex; flex-direction: column;
+  /* Gentle top fade so messages dissolve into the header (both modes).
+     Short on purpose — just enough to kill the hard seam. */
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    color-mix(in srgb, #000 35%, transparent) 14px,
+    #000 46px
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    color-mix(in srgb, #000 35%, transparent) 14px,
+    #000 46px
+  );
 }
 
 .msg-wrap {
