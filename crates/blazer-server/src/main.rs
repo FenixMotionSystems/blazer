@@ -849,6 +849,8 @@ async fn main() -> Result<()> {
         .route("/api/backend/complete", post(backend_complete_handler))
         // OCR payloads carry base64 image pages; lift the default 2MB body cap.
         .route("/api/ocr", post(ocr_handler).layer(DefaultBodyLimit::max(64 * 1024 * 1024)))
+        // Internal: serves a stashed PDF to glmocr exactly once (full OCR pipeline hop).
+        .route("/internal/ocr-blob/:token", get(ocr_blob_handler))
         .route("/api/tools/execute", post(remote_tool_execute_handler))
         .route("/api/provider-catalog", get(provider_catalog_handler))
         .route("/v1/chat/completions", post(relay::relay_chat_completions))
@@ -1318,6 +1320,76 @@ struct OcrResponse {
 // obeying it, so the instruction lives in the user turn and `system` stays empty.
 const OCR_USER_PROMPT: &str = "Transcribe all text in this image exactly as it appears, preserving reading order and layout. Output only the transcribed text — no commentary, no markdown fences.";
 
+// ── Full OCR pipeline (glmocr) — native PDF + layout + structured markdown ────
+//
+// The glmocr Flask server rasterises PDFs only from a file:// or http URL, never
+// a `data:` URL. So PDF inputs are stashed here and handed to glmocr as an
+// internal, single-use http URL that resolves back to THIS server over the shared
+// docker network (blazer-net). Images are passed straight through as data URLs.
+static OCR_BLOBS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn glmocr_base_url() -> String {
+    std::env::var("BLAZER_OCR_FULL_URL").unwrap_or_else(|_| "http://glmocr:5002".to_string())
+}
+
+/// How glmocr reaches THIS server (container name + internal port) to fetch a PDF.
+fn blazer_self_url() -> String {
+    std::env::var("BLAZER_SELF_URL").unwrap_or_else(|_| "http://blazer:8080".to_string())
+}
+
+fn is_pdf_data_url(s: &str) -> bool {
+    s.trim_start().starts_with("data:application/pdf")
+}
+
+fn decode_data_url(s: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let comma = s.find(',')?;
+    base64::engine::general_purpose::STANDARD
+        .decode(s[comma + 1..].trim())
+        .ok()
+}
+
+#[derive(serde::Deserialize)]
+struct GlmOcrResponse {
+    #[serde(default)]
+    markdown_result: String,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+/// Serve a stashed PDF to glmocr exactly once (removed from the map on fetch).
+async fn ocr_blob_handler(Path(token): Path<String>) -> impl IntoResponse {
+    let blob = OCR_BLOBS.lock().ok().and_then(|mut m| m.remove(&token));
+    match blob {
+        Some(bytes) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "application/pdf")],
+            bytes,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn glmocr_parse(image_urls: Vec<String>) -> Result<GlmOcrResponse, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(180))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .post(format!("{}/glmocr/parse", glmocr_base_url()))
+        .json(&serde_json::json!({ "images": image_urls }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.json::<GlmOcrResponse>().await.map_err(|e| e.to_string())
+}
+
 fn ocr_image_mime(data_url: &str) -> String {
     if data_url.starts_with("data:image/jpeg") || data_url.starts_with("data:image/jpg") {
         "image/jpeg".to_string()
@@ -1343,6 +1415,57 @@ async fn ocr_handler(
             StatusCode::BAD_REQUEST,
             axum::Json(serde_json::json!({ "error": "no images provided" })),
         );
+    }
+
+    // PDF (or mixed) → full pipeline. glmocr does native PDF + layout + structured
+    // markdown; it fetches PDFs by URL, so stash each PDF and hand glmocr an
+    // internal one-shot URL. Image data-URLs pass straight through to glmocr.
+    if images.iter().any(|s| is_pdf_data_url(s)) {
+        let mut glm_inputs = Vec::with_capacity(images.len());
+        let mut tokens = Vec::new();
+        for inp in &images {
+            if is_pdf_data_url(inp) {
+                let Some(bytes) = decode_data_url(inp) else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(serde_json::json!({ "error": "invalid PDF data URL" })),
+                    );
+                };
+                let token = uuid::Uuid::new_v4().to_string();
+                if let Ok(mut m) = OCR_BLOBS.lock() {
+                    m.insert(token.clone(), bytes);
+                }
+                glm_inputs.push(format!("{}/internal/ocr-blob/{}", blazer_self_url(), token));
+                tokens.push(token);
+            } else {
+                glm_inputs.push(inp.clone());
+            }
+        }
+        let result = glmocr_parse(glm_inputs).await;
+        // Drop any blobs glmocr didn't fetch (errors, retries) so they don't leak.
+        if let Ok(mut m) = OCR_BLOBS.lock() {
+            for t in &tokens {
+                m.remove(t);
+            }
+        }
+        return match result {
+            Ok(r) => {
+                let text = r.markdown_result.trim().to_string();
+                (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!(OcrResponse {
+                        pages: vec![OcrPageOut { text: text.clone() }],
+                        text,
+                        provider_id: "glmocr".to_string(),
+                        model: r.model,
+                    })),
+                )
+            }
+            Err(e) => (
+                StatusCode::BAD_GATEWAY,
+                axum::Json(serde_json::json!({ "error": format!("glmocr failed: {e}") })),
+            ),
+        };
     }
 
     let handle = match state.backend.ocr_provider_handle().await {
