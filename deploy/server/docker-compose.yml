@@ -1,5 +1,3 @@
-version: "3.9"
-
 services:
   blazer:
     image: blazer/blazer-server:latest
@@ -24,6 +22,14 @@ services:
       RUST_LOG: blazer_server=info,tower_http=warn
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    networks:
+      # default = the compose project network (server_default).
+      # blazer-net = a STABLE external network shared with the manually-managed
+      # glm-ocr container (POST /api/ocr). Because it is external, it survives
+      # `docker compose down/up` and project renames, so OCR never breaks on a
+      # redeploy. glm-ocr must also be attached to blazer-net.
+      - default
+      - blazer-net
 
 volumes:
   blazer-sessions:
@@ -38,3 +44,7 @@ volumes:
   blazer-home:
     external: true
     name: blazer_blazer-home
+
+networks:
+  blazer-net:
+    external: true
