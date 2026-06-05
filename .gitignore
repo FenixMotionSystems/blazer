@@ -2,7 +2,8 @@
 /target/
 **/*.rs.bk
 *.pdb
-Cargo.lock
+# Cargo.lock is committed: this workspace ships binaries (blazer-server/-client)
+# and the Docker build COPYs it for reproducible, locked dependency builds.
 
 # IDE
 .vscode/
