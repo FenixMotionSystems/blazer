@@ -361,8 +361,14 @@ export function setChatSessionMetadata(
 
 export function replaceChatSessions(sessions: ChatSession[]): void {
   const visibleSessions = sessions.filter((session) => !session.ephemeral);
+  // In-memory incognito (ephemeral) sessions never come from the server or
+  // persistence, so a session_list refresh must not wipe them — they're listed
+  // in the sidebar and stay navigable until a full page reload (F5). Keep them.
+  const ephemeralInMemory = app.chatSessions.filter(
+    (session) => session.ephemeral && !visibleSessions.some((s) => s.id === session.id)
+  );
   if (SERVER_BACKED_CHAT_STATE) {
-    app.chatSessions = [...visibleSessions];
+    app.chatSessions = [...ephemeralInMemory, ...visibleSessions];
     return;
   }
 
@@ -370,7 +376,7 @@ export function replaceChatSessions(sessions: ChatSession[]): void {
     ? app.chatSessions.find((session) => session.id === app.activeChatId)
     : undefined;
 
-  const nextSessions = [...visibleSessions];
+  const nextSessions = [...ephemeralInMemory, ...visibleSessions];
   if (
     currentActiveSummary
     && !nextSessions.some((session) => session.id === currentActiveSummary.id)

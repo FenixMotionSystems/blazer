@@ -872,12 +872,23 @@
   background: color-mix(in srgb, var(--bg) 95%, rgba(155, 135, 255, 0.5) 5%);
 }
 
+/* Keep the soft bottom fade in incognito too — just tint it purple. A solid
+   background here would bring back the hard header divider we removed. */
 .chat-view.is-incognito .topbar {
-  background: rgba(12, 12, 16, 0.85);
-  border-bottom-color: rgba(155,135,255,0.15);
+  background: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--surface) 82%, rgba(155,135,255,0.16)) 0%,
+    color-mix(in srgb, var(--surface) 50%, transparent) 68%,
+    transparent 100%
+  );
 }
 :root.light .chat-view.is-incognito .topbar {
-  background: rgba(245, 245, 252, 0.85);
+  background: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--bg) 88%, rgba(155,135,255,0.18)) 0%,
+    color-mix(in srgb, var(--bg) 52%, transparent) 68%,
+    transparent 100%
+  );
 }
 
 .incognito-banner {
