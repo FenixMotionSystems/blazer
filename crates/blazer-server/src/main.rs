@@ -7,7 +7,7 @@ use anyhow::Result;
 use axum::{
     extract::{
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
-        Json, Multipart, Path, Query, State,
+        DefaultBodyLimit, Json, Multipart, Path, Query, State,
     },
     http::StatusCode,
     response::IntoResponse,
@@ -847,7 +847,8 @@ async fn main() -> Result<()> {
         .route("/api/backend/refresh-models", post(refresh_models_handler))
         .route("/api/backend/add-provider", post(add_provider_handler))
         .route("/api/backend/complete", post(backend_complete_handler))
-        .route("/api/ocr", post(ocr_handler))
+        // OCR payloads carry base64 image pages; lift the default 2MB body cap.
+        .route("/api/ocr", post(ocr_handler).layer(DefaultBodyLimit::max(64 * 1024 * 1024)))
         .route("/api/tools/execute", post(remote_tool_execute_handler))
         .route("/api/provider-catalog", get(provider_catalog_handler))
         .route("/v1/chat/completions", post(relay::relay_chat_completions))
