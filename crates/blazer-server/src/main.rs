@@ -31,6 +31,7 @@ use blazer_core::{
     WorktreeStatus,
 };
 use futures::{SinkExt, StreamExt};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock};
@@ -39,7 +40,7 @@ use tower_http::{
     cors::{Any, CorsLayer},
     services::{ServeDir, ServeFile},
 };
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 mod backend;
 mod coder;
@@ -62,7 +63,7 @@ use files::{
     attachment_context_note, current_workspace_id, ensure_session_workspace, global_memory_dir,
     list_session_artifacts, list_session_files, load_session_artifact, load_session_file,
     platform_memory_dir, publish_artifact, repo_worktree_dir, save_base64_uploads, save_uploads,
-    workspace_memory_dir, workspace_sessions_dir,
+    session_workspace_dir, workspace_memory_dir, workspace_sessions_dir,
 };
 use host_capabilities::{build_host_capabilities_manifest, build_host_capabilities_prompt_hint};
 use session_manager::{AgentHandle, SessionManager};
@@ -682,22 +683,41 @@ async fn main() -> Result<()> {
         .with_env_filter("codex_server=debug,tower_http=debug")
         .init();
 
-    // Config resolution: explicit arg → CWD + ancestors → ~/.blazer/config.toml → defaults
+    // Config resolution: explicit arg → CWD + ancestors → ~/.blazer/config.toml → defaults.
+    //
+    // Footgun guard: a config file that EXISTS but fails to parse used to fall back
+    // to built-in defaults SILENTLY (line was `unwrap_or_default()`), so a single
+    // missing field in a [providers.*] block left the server running on the wrong
+    // model/providers/OCR with no clue why. Scream loudly instead.
+    let load_or_scream = |path: &std::path::Path| -> Config {
+        match Config::load(path) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                error!("================== CONFIG PARSE FAILED ==================");
+                error!("file : {}", path.display());
+                error!("error: {:#}", e);
+                error!("Falling back to BUILT-IN DEFAULTS — every provider / model /");
+                error!("OCR setting in this file is IGNORED. One missing required field");
+                error!("in any [providers.*] block (context_size, temperature, max_tokens,");
+                error!("top_p, stop_sequences, vision_supported, …) fails the WHOLE TOML.");
+                error!("========================================================");
+                Config::default()
+            }
+        }
+    };
+
     let config = Arc::new(match std::env::args().nth(1) {
         Some(path) => {
             info!("Loading config from arg: {}", path);
-            Config::load(&path).unwrap_or_else(|e| {
-                warn!("Failed to load config '{}': {} — using defaults", path, e);
-                Config::default()
-            })
+            load_or_scream(std::path::Path::new(&path))
         }
         None => match Config::find_config_file() {
             Some(found) => {
                 info!("Found config at {}", found.display());
-                Config::load(&found).unwrap_or_default()
+                load_or_scream(&found)
             }
             None => {
-                warn!("No codex-server.toml found in CWD or ancestors — using defaults");
+                warn!("No blazer-server.toml found in CWD or ancestors — using defaults");
                 Config::default()
             }
         },
@@ -2437,6 +2457,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 
     // Per-connection state for server relay architecture
     let mut client_executes_tools = false;
+    let mut ephemeral_sessions = HashSet::<(PathBuf, String)>::new();
     let (forward_tool_tx, mut forward_tool_rx): (
         tokio::sync::mpsc::UnboundedSender<String>,
         tokio::sync::mpsc::UnboundedReceiver<String>,
@@ -2475,6 +2496,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                         &tx,
                         &mut client_executes_tools,
                         &forward_tool_tx,
+                        &mut ephemeral_sessions,
                     )
                     .await
                     {
@@ -2499,6 +2521,37 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             }
             _ => {}
         }
+    }
+
+    cleanup_connection_ephemeral_sessions(&state, ephemeral_sessions).await;
+}
+
+async fn cleanup_connection_ephemeral_sessions(
+    state: &Arc<AppState>,
+    sessions: HashSet<(PathBuf, String)>,
+) {
+    for (dir, id) in sessions {
+        if let Some(handle) = state.session_manager.get(&id).await {
+            handle.cancel.cancel();
+        }
+        for _ in 0..40 {
+            if state.session_manager.get(&id).await.is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let _ = std::fs::remove_dir_all(blazer_core::session_dir(&dir, &id));
+        let _ = blazer_core::remove_from_session_index_in_dir(&dir, &id);
+        let _ = std::fs::remove_dir_all(
+            PathBuf::from(&state.config.storage.worktrees_dir)
+                .join("sessions")
+                .join(&id),
+        );
+        let _ = std::fs::remove_dir_all(session_workspace_dir(
+            &PathBuf::from(&state.config.storage.worktrees_dir),
+            &id,
+        ));
+        let _ = blazer_core::cleanup_tool_output_session(&id);
     }
 }
 
@@ -2618,6 +2671,7 @@ async fn handle_client_message(
     tx: &tokio::sync::mpsc::UnboundedSender<WsMessage>,
     client_executes_tools: &mut bool,
     forward_tool_tx: &tokio::sync::mpsc::UnboundedSender<String>,
+    ephemeral_sessions: &mut HashSet<(PathBuf, String)>,
 ) -> Result<()> {
     match msg {
         ClientMessage::Hello { capabilities } => {
@@ -3211,6 +3265,10 @@ async fn handle_client_message(
                 let _ = store.append_metadata(None, None, Some(session_mode));
                 if ephemeral {
                     let _ = store.append_ephemeral_metadata(true);
+                    let _ = blazer_core::remove_from_session_index_in_dir(
+                        &session_store_dir,
+                        &generated,
+                    );
                 }
                 if let Some((session, _)) = load_protocol_session(&session_store_dir, &generated)? {
                     if !session.ephemeral {
@@ -3226,6 +3284,9 @@ async fn handle_client_message(
             let mut store = SessionStore::new_in_dir(&session_store_dir, &session_id)?;
             if ephemeral {
                 let _ = store.append_ephemeral_metadata(true);
+                let _ =
+                    blazer_core::remove_from_session_index_in_dir(&session_store_dir, &session_id);
+                ephemeral_sessions.insert((session_store_dir.clone(), session_id.clone()));
             }
             let session_worktree_dir = worktrees_root.join("sessions").join(&session_id);
             if !session_worktree_dir.exists() {
