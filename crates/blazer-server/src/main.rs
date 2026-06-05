@@ -1359,9 +1359,12 @@ struct GlmOcrResponse {
     model: Option<String>,
 }
 
-/// Serve a stashed PDF to glmocr exactly once (removed from the map on fetch).
+/// Serve a stashed PDF to glmocr. Does NOT remove on fetch — glmocr issues more
+/// than one request per document (e.g. HEAD then GET), and axum runs this handler
+/// for HEAD too, so removing here would 404 the real GET. ocr_handler drops the
+/// blob after the parse completes.
 async fn ocr_blob_handler(Path(token): Path<String>) -> impl IntoResponse {
-    let blob = OCR_BLOBS.lock().ok().and_then(|mut m| m.remove(&token));
+    let blob = OCR_BLOBS.lock().ok().and_then(|m| m.get(&token).cloned());
     match blob {
         Some(bytes) => (
             StatusCode::OK,
