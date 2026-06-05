@@ -14,16 +14,17 @@ Nexus desktop app and any future tool that needs "image → text".
 ```jsonc
 POST /api/ocr
 {
-  "images": ["data:image/png;base64,…"], // one entry per image; for a PDF, one per page
+  "images": ["data:image/png;base64,…"], // images, or a raw data:application/pdf URL
   "image":   "data:image/png;base64,…",   // convenience single-image field (merged into images)
   "prompt":  "Transcribe all text in this image.", // optional override
   "temperature": 0.1                        // optional; defaults low for determinism
 }
 ```
 
-PDFs are sent as **one image per page**. Rasterising the PDF is the **client's**
-job (e.g. FenixPad already renders PDF pages) — blazer-server deliberately carries
-no PDF/pdfium dependency, to stay lean.
+Complete PDFs can be sent raw as `data:application/pdf;base64,…`. Blazer stages
+them in a directory shared with the full `glmocr` container, which rasterises and
+parses the document natively. Image inputs and client-rasterised page selections
+continue through the configured llama.cpp OCR provider.
 
 ## Response
 

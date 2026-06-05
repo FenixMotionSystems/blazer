@@ -847,10 +847,8 @@ async fn main() -> Result<()> {
         .route("/api/backend/refresh-models", post(refresh_models_handler))
         .route("/api/backend/add-provider", post(add_provider_handler))
         .route("/api/backend/complete", post(backend_complete_handler))
-        // OCR payloads carry base64 image pages; lift the default 2MB body cap.
-        .route("/api/ocr", post(ocr_handler).layer(DefaultBodyLimit::max(64 * 1024 * 1024)))
-        // Internal: serves a stashed PDF to glmocr exactly once (full OCR pipeline hop).
-        .route("/internal/ocr-blob/:token", get(ocr_blob_handler))
+        // OCR payloads carry base64 images or complete PDFs; lift the default 2MB body cap.
+        .route("/api/ocr", post(ocr_handler).layer(DefaultBodyLimit::max(128 * 1024 * 1024)))
         .route("/api/tools/execute", post(remote_tool_execute_handler))
         .route("/api/provider-catalog", get(provider_catalog_handler))
         .route("/v1/chat/completions", post(relay::relay_chat_completions))
@@ -1322,21 +1320,32 @@ const OCR_USER_PROMPT: &str = "Transcribe all text in this image exactly as it a
 
 // ── Full OCR pipeline (glmocr) — native PDF + layout + structured markdown ────
 //
-// The glmocr Flask server rasterises PDFs only from a file:// or http URL, never
-// a `data:` URL. So PDF inputs are stashed here and handed to glmocr as an
-// internal, single-use http URL that resolves back to THIS server over the shared
-// docker network (blazer-net). Images are passed straight through as data URLs.
-static OCR_BLOBS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
+// glmocr OCRs PDFs correctly only from a `file://` path — its http-download path
+// returns empty markdown (verified). So PDFs are written to a directory that is
+// ALSO mounted in the glmocr container and passed as `file://` URLs in glmocr's
+// view of that directory. Images go through as `data:` URLs (glmocr handles them).
 fn glmocr_base_url() -> String {
     std::env::var("BLAZER_OCR_FULL_URL").unwrap_or_else(|_| "http://glmocr:5002".to_string())
 }
 
-/// How glmocr reaches THIS server (container name + internal port) to fetch a PDF.
-fn blazer_self_url() -> String {
-    std::env::var("BLAZER_SELF_URL").unwrap_or_else(|_| "http://blazer:8080".to_string())
+/// Directory in THIS container where PDFs are staged for glmocr. Must be a bind/
+/// volume the glmocr container also sees (default reuses glmocr's models bind).
+fn ocr_tmp_dir() -> String {
+    std::env::var("BLAZER_OCR_TMP_DIR").unwrap_or_else(|_| "/ocr-tmp".to_string())
+}
+
+/// How glmocr sees that same directory, as a `file://` URL prefix.
+fn ocr_glmocr_url_prefix() -> String {
+    std::env::var("BLAZER_OCR_GLMOCR_URL_PREFIX")
+        .unwrap_or_else(|_| "file:///models/blazer-ocr-tmp".to_string())
+}
+
+fn glmocr_timeout() -> std::time::Duration {
+    let seconds = std::env::var("BLAZER_OCR_FULL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1800);
+    std::time::Duration::from_secs(seconds)
 }
 
 fn is_pdf_data_url(s: &str) -> bool {
@@ -1359,26 +1368,9 @@ struct GlmOcrResponse {
     model: Option<String>,
 }
 
-/// Serve a stashed PDF to glmocr. Does NOT remove on fetch — glmocr issues more
-/// than one request per document (e.g. HEAD then GET), and axum runs this handler
-/// for HEAD too, so removing here would 404 the real GET. ocr_handler drops the
-/// blob after the parse completes.
-async fn ocr_blob_handler(Path(token): Path<String>) -> impl IntoResponse {
-    let blob = OCR_BLOBS.lock().ok().and_then(|m| m.get(&token).cloned());
-    match blob {
-        Some(bytes) => (
-            StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, "application/pdf")],
-            bytes,
-        )
-            .into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
-}
-
 async fn glmocr_parse(image_urls: Vec<String>) -> Result<GlmOcrResponse, String> {
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(180))
+        .timeout(glmocr_timeout())
         .build()
         .map_err(|e| e.to_string())?;
     let resp = client
@@ -1391,6 +1383,30 @@ async fn glmocr_parse(image_urls: Vec<String>) -> Result<GlmOcrResponse, String>
         return Err(format!("HTTP {}", resp.status()));
     }
     resp.json::<GlmOcrResponse>().await.map_err(|e| e.to_string())
+}
+
+async fn stage_pdf_for_glmocr(bytes: &[u8]) -> Result<(PathBuf, String), String> {
+    if !bytes.starts_with(b"%PDF-") {
+        return Err("invalid PDF payload".to_string());
+    }
+
+    let dir = PathBuf::from(ocr_tmp_dir());
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| format!("cannot create OCR staging directory {}: {e}", dir.display()))?;
+
+    let file_name = format!("{}.pdf", uuid::Uuid::new_v4());
+    let path = dir.join(&file_name);
+    tokio::fs::write(&path, bytes)
+        .await
+        .map_err(|e| format!("cannot stage PDF for glmocr: {e}"))?;
+
+    let url = format!(
+        "{}/{}",
+        ocr_glmocr_url_prefix().trim_end_matches('/'),
+        file_name
+    );
+    Ok((path, url))
 }
 
 fn ocr_image_mime(data_url: &str) -> String {
@@ -1421,11 +1437,11 @@ async fn ocr_handler(
     }
 
     // PDF (or mixed) → full pipeline. glmocr does native PDF + layout + structured
-    // markdown; it fetches PDFs by URL, so stash each PDF and hand glmocr an
-    // internal one-shot URL. Image data-URLs pass straight through to glmocr.
+    // markdown. PDFs are staged in a shared bind and passed as file:// URLs;
+    // image data URLs pass straight through to glmocr.
     if images.iter().any(|s| is_pdf_data_url(s)) {
         let mut glm_inputs = Vec::with_capacity(images.len());
-        let mut tokens = Vec::new();
+        let mut staged_paths = Vec::new();
         for inp in &images {
             if is_pdf_data_url(inp) {
                 let Some(bytes) = decode_data_url(inp) else {
@@ -1434,26 +1450,40 @@ async fn ocr_handler(
                         axum::Json(serde_json::json!({ "error": "invalid PDF data URL" })),
                     );
                 };
-                let token = uuid::Uuid::new_v4().to_string();
-                if let Ok(mut m) = OCR_BLOBS.lock() {
-                    m.insert(token.clone(), bytes);
+                match stage_pdf_for_glmocr(&bytes).await {
+                    Ok((path, url)) => {
+                        staged_paths.push(path);
+                        glm_inputs.push(url);
+                    }
+                    Err(e) => {
+                        for path in &staged_paths {
+                            let _ = tokio::fs::remove_file(path).await;
+                        }
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(serde_json::json!({ "error": e })),
+                        );
+                    }
                 }
-                glm_inputs.push(format!("{}/internal/ocr-blob/{}", blazer_self_url(), token));
-                tokens.push(token);
             } else {
                 glm_inputs.push(inp.clone());
             }
         }
         let result = glmocr_parse(glm_inputs).await;
-        // Drop any blobs glmocr didn't fetch (errors, retries) so they don't leak.
-        if let Ok(mut m) = OCR_BLOBS.lock() {
-            for t in &tokens {
-                m.remove(t);
-            }
+        for path in &staged_paths {
+            let _ = tokio::fs::remove_file(path).await;
         }
         return match result {
             Ok(r) => {
                 let text = r.markdown_result.trim().to_string();
+                if text.is_empty() {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        axum::Json(serde_json::json!({
+                            "error": "glmocr returned an empty result"
+                        })),
+                    );
+                }
                 (
                     StatusCode::OK,
                     axum::Json(serde_json::json!(OcrResponse {

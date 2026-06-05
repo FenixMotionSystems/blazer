@@ -10,6 +10,9 @@ services:
       - blazer-shadow-git:/opt/blazer/data/shadow-git
       - blazer-worktrees:/opt/blazer/data/worktrees
       - blazer-home:/root/.blazer
+      # Shared PDF staging area. glmocr sees this same host directory at
+      # /models/blazer-ocr-tmp and receives file:// URLs pointing there.
+      - /data/deploy/glmocr-models/blazer-ocr-tmp:/ocr-tmp
       # Bind the whole host config dir (read-only). The REAL production
       # blazer-server.toml (model qwen3.6-35b) lives at /opt/blazer/config on the
       # host and is NOT in git, so deploys never overwrite it. The repo's
@@ -20,6 +23,10 @@ services:
         required: false
     environment:
       RUST_LOG: blazer_server=info,tower_http=warn
+      BLAZER_OCR_FULL_URL: http://glmocr:5002
+      BLAZER_OCR_TMP_DIR: /ocr-tmp
+      BLAZER_OCR_GLMOCR_URL_PREFIX: file:///models/blazer-ocr-tmp
+      BLAZER_OCR_FULL_TIMEOUT_SECS: "1800"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
