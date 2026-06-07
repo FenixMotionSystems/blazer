@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
@@ -10,9 +10,8 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-static DETECTED_SHELL: OnceLock<ShellKind> = OnceLock::new();
+use blazer_common::sandbox::ShellKind;
 
-use blazer_common::tools::{BashConfig, BashPermission};
 use serde::{Deserialize, Serialize};
 
 // Lines beyond this threshold trigger truncation + temp file save
@@ -42,75 +41,6 @@ pub struct BashArgs {
 // Shell detection — cached at first call
 // =============================================================================
 
-/// Which shell is available on this machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShellKind {
-    Pwsh,       // PowerShell 7+ (cross-platform)
-    PowerShell, // Windows PowerShell 5
-    Bash,       // Unix bash
-    Cmd,        // Windows cmd fallback
-}
-
-impl ShellKind {
-    /// Detect the best available shell for this platform (cached after first call).
-    pub fn detect() -> Self {
-        *DETECTED_SHELL.get_or_init(|| {
-            #[cfg(target_os = "windows")]
-            {
-                if std::process::Command::new("pwsh")
-                    .arg("--version")
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false)
-                {
-                    return ShellKind::Pwsh;
-                }
-                if std::process::Command::new("powershell")
-                    .arg("-version")
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false)
-                {
-                    return ShellKind::PowerShell;
-                }
-                ShellKind::Cmd
-            }
-            #[cfg(not(target_os = "windows"))]
-            ShellKind::Bash
-        })
-    }
-
-    /// Human-readable name for the system prompt.
-    pub fn name(&self) -> &'static str {
-        match self {
-            ShellKind::Pwsh => "PowerShell 7 (pwsh)",
-            ShellKind::PowerShell => "Windows PowerShell 5",
-            ShellKind::Bash => "bash",
-            ShellKind::Cmd => "cmd",
-        }
-    }
-
-    /// Hint to include in the system prompt so the model generates correct commands.
-    pub fn usage_hint(&self) -> &'static str {
-        match self {
-            ShellKind::Pwsh | ShellKind::PowerShell =>
-                "Use native PowerShell cmdlets: Get-Content, Get-ChildItem, Copy-Item, \
-                 Remove-Item, Get-Location, Select-String, Measure-Object, Get-Process. \
-                 Avoid pure-Unix syntax (find, sed, awk, grep -r) — they don't exist here. \
-                 For file search use the Glob/Grep tools instead. \
-                 Paths: use / or \\. \
-                 Cross-platform tools available: cargo, git, rg (ripgrep).",
-            ShellKind::Bash =>
-                "Use bash syntax. Standard Unix commands available (ls, cat, find, grep, sed, awk). \
-                 Prefer rg over grep -r when available. \
-                 For file search use the Glob/Grep tools instead of find/grep where possible.",
-            ShellKind::Cmd =>
-                "Use cmd.exe syntax. Prefer cross-platform tools: cargo, git, rustfmt.",
-        }
-    }
-}
 
 /// Returns a one-line description of the execution environment for the system prompt.
 pub fn environment_info() -> String {
@@ -660,6 +590,7 @@ impl PersistentShell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blazer_common::tools::{BashConfig, BashPermission};
 
     #[tokio::test]
     async fn bash_args_deserializes_all_fields() {

@@ -1,0 +1,304 @@
+//! Bubblewrap jail builder shared by blazer-core's local workspace_exec and the
+//! blazer-runner exec daemon. One source of truth for how a workspace command is
+//! sandboxed: read-only system, read-write only the workspace dirs.
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceManifest {
+    pub surface: Option<String>,
+    pub workspace_root: PathBuf,
+    pub repo_dir: Option<PathBuf>,
+    pub attachments_dir: PathBuf,
+    pub artifacts_dir: PathBuf,
+    pub scratch_dir: PathBuf,
+    pub logs_dir: PathBuf,
+}
+
+impl WorkspaceManifest {
+    pub fn is_web_surface(&self) -> bool {
+        self.surface.as_deref() == Some("web")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellKind {
+    Pwsh,       // PowerShell 7+ (cross-platform)
+    PowerShell, // Windows PowerShell 5
+    Bash,       // Unix bash
+    Cmd,        // Windows cmd fallback
+}
+
+static DETECTED_SHELL: std::sync::OnceLock<ShellKind> = std::sync::OnceLock::new();
+
+impl ShellKind {
+    /// Detect the best available shell for this platform (cached after first call).
+    pub fn detect() -> Self {
+        *DETECTED_SHELL.get_or_init(|| {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                if std::process::Command::new("pwsh")
+                    .arg("--version")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+                {
+                    return ShellKind::Pwsh;
+                }
+                if std::process::Command::new("powershell")
+                    .arg("-version")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+                {
+                    return ShellKind::PowerShell;
+                }
+                ShellKind::Cmd
+            }
+            #[cfg(not(target_os = "windows"))]
+            ShellKind::Bash
+        })
+    }
+
+    /// Human-readable name for the system prompt.
+    pub fn name(&self) -> &'static str {
+        match self {
+            ShellKind::Pwsh => "PowerShell 7 (pwsh)",
+            ShellKind::PowerShell => "Windows PowerShell 5",
+            ShellKind::Bash => "bash",
+            ShellKind::Cmd => "cmd",
+        }
+    }
+
+    /// Hint to include in the system prompt so the model generates correct commands.
+    pub fn usage_hint(&self) -> &'static str {
+        match self {
+            ShellKind::Pwsh | ShellKind::PowerShell =>
+                "Use native PowerShell cmdlets: Get-Content, Get-ChildItem, Copy-Item, \
+                 Remove-Item, Get-Location, Select-String, Measure-Object, Get-Process. \
+                 Avoid pure-Unix syntax (find, sed, awk, grep -r) — they don't exist here. \
+                 For file search use the Glob/Grep tools instead. \
+                 Paths: use / or \\. \
+                 Cross-platform tools available: cargo, git, rg (ripgrep).",
+            ShellKind::Bash =>
+                "Use bash syntax. Standard Unix commands available (ls, cat, find, grep, sed, awk). \
+                 Prefer rg over grep -r when available. \
+                 For file search use the Glob/Grep tools instead of find/grep where possible.",
+            ShellKind::Cmd =>
+                "Use cmd.exe syntax. Prefer cross-platform tools: cargo, git, rustfmt.",
+        }
+    }
+}
+
+pub fn normalize_path(path: &Path) -> anyhow::Result<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err(anyhow::anyhow!(
+                        "Path traversal detected: {} would escape the root",
+                        path.display()
+                    ));
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
+
+pub fn path_is_within(path: &Path, root: &Path) -> bool {
+    match (normalize_path(path), normalize_path(root)) {
+        (Ok(normalized_path), Ok(normalized_root)) => normalized_path.starts_with(&normalized_root),
+        _ => false,
+    }
+}
+
+pub fn bubblewrap_supported() -> bool {
+    #[cfg(not(target_os = "linux"))]
+    {
+        return false;
+    }
+
+    #[cfg(target_os = "linux")]
+    std::process::Command::new("bwrap")
+        .arg("--version")
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+pub fn build_bwrap_command(
+    command: &str,
+    cwd: &Path,
+    manifest: &WorkspaceManifest,
+    scratch_home: &Path,
+    scratch_tmp: &Path,
+    profile: &str,
+) -> std::process::Command {
+    let shell = ShellKind::detect();
+    let mut cmd = std::process::Command::new("bwrap");
+    cmd.arg("--die-with-parent")
+        .arg("--new-session")
+        .arg("--unshare-all")
+        .arg("--share-net") // allow npm/pip/cargo to fetch packages
+        .arg("--proc")
+        .arg("/proc")
+        .arg("--dev")
+        .arg("/dev")
+        .arg("--tmpfs")
+        .arg("/tmp")
+        .arg("--dir")
+        .arg("/run");
+
+    for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt"] {
+        if Path::new(path).exists() {
+            cmd.arg("--ro-bind").arg(path).arg(path);
+        }
+    }
+
+    if let Ok(path_value) = std::env::var("PATH") {
+        for entry in path_value
+            .split(':')
+            .filter(|value| !value.trim().is_empty())
+        {
+            let entry_path = Path::new(entry);
+            if entry_path.exists() {
+                cmd.arg("--ro-bind").arg(entry).arg(entry);
+            }
+        }
+    }
+
+    cmd.arg("--ro-bind")
+        .arg(&manifest.attachments_dir)
+        .arg(&manifest.attachments_dir)
+        .arg("--bind")
+        .arg(&manifest.artifacts_dir)
+        .arg(&manifest.artifacts_dir)
+        .arg("--bind")
+        .arg(&manifest.scratch_dir)
+        .arg(&manifest.scratch_dir)
+        .arg("--bind")
+        .arg(&manifest.logs_dir)
+        .arg(&manifest.logs_dir)
+        .arg("--chdir")
+        .arg(cwd)
+        .arg("--setenv")
+        .arg("PATH")
+        .arg(sanitized_path_value())
+        .arg("--setenv")
+        .arg("LANG")
+        .arg(
+            std::env::var("LANG")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "C.UTF-8".into()),
+        )
+        .arg("--setenv")
+        .arg("HOME")
+        .arg(scratch_home)
+        .arg("--setenv")
+        .arg("TMPDIR")
+        .arg(scratch_tmp)
+        .arg("--setenv")
+        .arg("TMP")
+        .arg(scratch_tmp)
+        .arg("--setenv")
+        .arg("TEMP")
+        .arg(scratch_tmp)
+        .arg("--setenv")
+        .arg("BLAZER_WORKSPACE_ROOT")
+        .arg(&manifest.workspace_root)
+        .arg("--setenv")
+        .arg("BLAZER_ATTACHMENTS_DIR")
+        .arg(&manifest.attachments_dir)
+        .arg("--setenv")
+        .arg("BLAZER_ARTIFACTS_DIR")
+        .arg(&manifest.artifacts_dir)
+        .arg("--setenv")
+        .arg("BLAZER_SCRATCH_DIR")
+        .arg(&manifest.scratch_dir)
+        .arg("--setenv")
+        .arg("BLAZER_LOGS_DIR")
+        .arg(&manifest.logs_dir)
+        .arg("--setenv")
+        .arg("BLAZER_WORKSPACE_EXEC_PROFILE")
+        .arg(profile);
+
+    match shell {
+        ShellKind::Pwsh => {
+            cmd.arg("pwsh")
+                .arg("-NoProfile")
+                .arg("-NonInteractive")
+                .arg("-Command")
+                .arg(command);
+        }
+        ShellKind::PowerShell => {
+            cmd.arg("powershell")
+                .arg("-NoProfile")
+                .arg("-NonInteractive")
+                .arg("-Command")
+                .arg(command);
+        }
+        ShellKind::Bash => {
+            cmd.arg("bash").arg("-lc").arg(command);
+        }
+        ShellKind::Cmd => {
+            cmd.arg("cmd").arg("/C").arg(command);
+        }
+    }
+
+    cmd
+}
+
+pub fn sanitized_path_value() -> String {
+    std::env::var("PATH")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(root: &Path) -> WorkspaceManifest {
+        WorkspaceManifest {
+            surface: Some("web".into()),
+            workspace_root: root.to_path_buf(),
+            repo_dir: Some(root.join("repo")),
+            attachments_dir: root.join("attachments"),
+            artifacts_dir: root.join("artifacts"),
+            scratch_dir: root.join("scratch"),
+            logs_dir: root.join("logs"),
+        }
+    }
+
+    #[test]
+    fn bwrap_binds_only_workspace_dirs_rw() {
+        let root = PathBuf::from("/workspaces/abc");
+        let m = manifest(&root);
+        let cmd = build_bwrap_command(
+            "echo hi", &root.join("scratch"), &m,
+            &root.join("scratch"), &root.join("scratch/tmp"), "general",
+        );
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into()).collect();
+        // System is read-only; workspace dirs are read-write.
+        assert!(args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/usr"));
+        assert!(args.windows(3).any(|w| w[0] == "--bind" && w[1] == root.join("scratch").to_string_lossy()));
+        // Never a parent bind that would expose the whole volume.
+        assert!(!args.windows(2).any(|w| w[0] == "--bind" && w[1] == "/workspaces"));
+    }
+
+    #[test]
+    fn within_check_rejects_parent_escape() {
+        let root = Path::new("/workspaces/abc");
+        assert!(path_is_within(&root.join("repo/x"), root));
+        assert!(!path_is_within(Path::new("/workspaces/abc/../def"), root));
+    }
+}

@@ -784,6 +784,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "blazer-runner"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "blazer-common",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "blazer-server"
 version = "0.1.0"
 dependencies = [

@@ -16,26 +16,13 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-use super::bash::ShellKind;
+use blazer_common::sandbox::{
+    build_bwrap_command, bubblewrap_supported, normalize_path, path_is_within,
+    sanitized_path_value, ShellKind, WorkspaceManifest,
+};
 
 const MAX_TIMEOUT_MS: u64 = 900_000;
 
-#[derive(Debug, Clone)]
-struct WorkspaceManifest {
-    surface: Option<String>,
-    workspace_root: PathBuf,
-    repo_dir: Option<PathBuf>,
-    attachments_dir: PathBuf,
-    artifacts_dir: PathBuf,
-    scratch_dir: PathBuf,
-    logs_dir: PathBuf,
-}
-
-impl WorkspaceManifest {
-    fn is_web_surface(&self) -> bool {
-        self.surface.as_deref() == Some("web")
-    }
-}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,31 +51,6 @@ struct WorkspaceExecRecord {
     notes: Vec<String>,
 }
 
-fn normalize_path(path: &Path) -> anyhow::Result<PathBuf> {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !normalized.pop() {
-                    return Err(anyhow::anyhow!(
-                        "Path traversal detected: {} would escape the root",
-                        path.display()
-                    ));
-                }
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    Ok(normalized)
-}
-
-fn path_is_within(path: &Path, root: &Path) -> bool {
-    match (normalize_path(path), normalize_path(root)) {
-        (Ok(normalized_path), Ok(normalized_root)) => normalized_path.starts_with(&normalized_root),
-        _ => false,
-    }
-}
 
 fn preview_text(value: &str, max_chars: usize) -> String {
     if value.is_empty() {
@@ -279,149 +241,6 @@ fn build_workspace_command(command: &str) -> Command {
     cmd
 }
 
-fn bubblewrap_supported() -> bool {
-    #[cfg(not(target_os = "linux"))]
-    {
-        return false;
-    }
-
-    #[cfg(target_os = "linux")]
-    std::process::Command::new("bwrap")
-        .arg("--version")
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
-}
-
-fn build_bwrap_command(
-    command: &str,
-    cwd: &Path,
-    manifest: &WorkspaceManifest,
-    scratch_home: &Path,
-    scratch_tmp: &Path,
-    profile: &str,
-) -> Command {
-    let shell = ShellKind::detect();
-    let mut cmd = Command::new("bwrap");
-    cmd.arg("--die-with-parent")
-        .arg("--new-session")
-        .arg("--unshare-all")
-        .arg("--share-net") // allow npm/pip/cargo to fetch packages
-        .arg("--proc")
-        .arg("/proc")
-        .arg("--dev")
-        .arg("/dev")
-        .arg("--tmpfs")
-        .arg("/tmp")
-        .arg("--dir")
-        .arg("/run");
-
-    for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt"] {
-        if Path::new(path).exists() {
-            cmd.arg("--ro-bind").arg(path).arg(path);
-        }
-    }
-
-    if let Ok(path_value) = std::env::var("PATH") {
-        for entry in path_value
-            .split(':')
-            .filter(|value| !value.trim().is_empty())
-        {
-            let entry_path = Path::new(entry);
-            if entry_path.exists() {
-                cmd.arg("--ro-bind").arg(entry).arg(entry);
-            }
-        }
-    }
-
-    cmd.arg("--ro-bind")
-        .arg(&manifest.attachments_dir)
-        .arg(&manifest.attachments_dir)
-        .arg("--bind")
-        .arg(&manifest.artifacts_dir)
-        .arg(&manifest.artifacts_dir)
-        .arg("--bind")
-        .arg(&manifest.scratch_dir)
-        .arg(&manifest.scratch_dir)
-        .arg("--bind")
-        .arg(&manifest.logs_dir)
-        .arg(&manifest.logs_dir)
-        .arg("--chdir")
-        .arg(cwd)
-        .arg("--setenv")
-        .arg("PATH")
-        .arg(sanitized_path_value())
-        .arg("--setenv")
-        .arg("LANG")
-        .arg(
-            std::env::var("LANG")
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| "C.UTF-8".into()),
-        )
-        .arg("--setenv")
-        .arg("HOME")
-        .arg(scratch_home)
-        .arg("--setenv")
-        .arg("TMPDIR")
-        .arg(scratch_tmp)
-        .arg("--setenv")
-        .arg("TMP")
-        .arg(scratch_tmp)
-        .arg("--setenv")
-        .arg("TEMP")
-        .arg(scratch_tmp)
-        .arg("--setenv")
-        .arg("BLAZER_WORKSPACE_ROOT")
-        .arg(&manifest.workspace_root)
-        .arg("--setenv")
-        .arg("BLAZER_ATTACHMENTS_DIR")
-        .arg(&manifest.attachments_dir)
-        .arg("--setenv")
-        .arg("BLAZER_ARTIFACTS_DIR")
-        .arg(&manifest.artifacts_dir)
-        .arg("--setenv")
-        .arg("BLAZER_SCRATCH_DIR")
-        .arg(&manifest.scratch_dir)
-        .arg("--setenv")
-        .arg("BLAZER_LOGS_DIR")
-        .arg(&manifest.logs_dir)
-        .arg("--setenv")
-        .arg("BLAZER_WORKSPACE_EXEC_PROFILE")
-        .arg(profile);
-
-    match shell {
-        ShellKind::Pwsh => {
-            cmd.arg("pwsh")
-                .arg("-NoProfile")
-                .arg("-NonInteractive")
-                .arg("-Command")
-                .arg(command);
-        }
-        ShellKind::PowerShell => {
-            cmd.arg("powershell")
-                .arg("-NoProfile")
-                .arg("-NonInteractive")
-                .arg("-Command")
-                .arg(command);
-        }
-        ShellKind::Bash => {
-            cmd.arg("bash").arg("-lc").arg(command);
-        }
-        ShellKind::Cmd => {
-            cmd.arg("cmd").arg("/C").arg(command);
-        }
-    }
-
-    cmd
-}
-
-fn sanitized_path_value() -> String {
-    std::env::var("PATH")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into())
-}
 
 async fn write_log_file(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
@@ -490,14 +309,14 @@ pub async fn execute(args: &Value, timeout_seconds: u64, manifest: Option<&str>)
 
     let using_bwrap = manifest.is_web_surface() && bubblewrap_supported();
     let mut cmd = if using_bwrap {
-        build_bwrap_command(
+        tokio::process::Command::from(build_bwrap_command(
             command,
             &cwd,
             &manifest,
             &scratch_home,
             &scratch_tmp,
             &profile,
-        )
+        ))
     } else {
         let mut cmd = build_workspace_command(command);
         cmd.current_dir(&cwd);
@@ -638,12 +457,4 @@ mod tests {
         assert!(blocked_workspace_command("python3 script.py").is_none());
     }
 
-    #[test]
-    fn within_check_rejects_parent_escape() {
-        let root = PathBuf::from("/tmp/workspaces/root");
-        let ok = PathBuf::from("/tmp/workspaces/root/scratch/job");
-        let bad = PathBuf::from("/tmp/workspaces/root/scratch/../../etc");
-        assert!(path_is_within(&ok, &root));
-        assert!(!path_is_within(&bad, &root));
-    }
 }

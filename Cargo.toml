@@ -6,6 +6,7 @@ members = [
     "crates/blazer-server",
     "crates/blazer-client",
     "crates/blazer-mcp",
+    "crates/blazer-runner",
     "crates/chat-server",
     "desktop/src-tauri",
 ]

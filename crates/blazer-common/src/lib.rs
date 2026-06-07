@@ -7,6 +7,7 @@ pub mod prompting;
 pub mod protocol;
 pub mod provider_error;
 pub mod retry;
+pub mod sandbox;
 pub mod tools;
 pub mod types;
 

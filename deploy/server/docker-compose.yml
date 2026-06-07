@@ -38,6 +38,18 @@ services:
       - default
       - blazer-net
 
+  blazer-runner:
+    image: blazer/blazer-runner:latest
+    container_name: blazer-runner
+    restart: unless-stopped
+    security_opt:
+      - seccomp:unconfined
+    volumes:
+      - blazer-workspaces:/workspaces
+    networks:
+      - default
+      - blazer-net
+
 volumes:
   blazer-sessions:
     external: true
@@ -51,6 +63,9 @@ volumes:
   blazer-home:
     external: true
     name: blazer_blazer-home
+  blazer-workspaces:
+    external: true
+    name: blazer-workspaces
 
 networks:
   blazer-net:
