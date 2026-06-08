@@ -9,9 +9,15 @@ RUN cargo build --release -p blazer-runner
 
 # Runtime: the toolbox + bwrap + the daemon
 FROM debian:bookworm-slim
+# Core investigation + coding toolbox. Heavy/visual tools (chromium, pandoc,
+# imagemagick, freecad, …) are deliberately deferred to a later phase.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bubblewrap git ca-certificates ripgrep python3 python3-venv pipx curl unzip \
+    tree fd-find jq bat cloc less nodejs npm build-essential \
     && rm -rf /var/lib/apt/lists/*
+# Debian names these batcat/fdfind — expose the conventional names too.
+RUN ln -s /usr/bin/batcat /usr/local/bin/bat 2>/dev/null || true; \
+    ln -s /usr/bin/fdfind /usr/local/bin/fd 2>/dev/null || true
 # bun
 RUN curl -fsSL https://bun.sh/install | bash && ln -s /root/.bun/bin/bun /usr/local/bin/bun
 # rust (cargo) for git_lab profile
