@@ -571,6 +571,15 @@ pub struct AgentConfig {
     #[serde(default = "AgentConfig::default_oracle_escalation_threshold")]
     pub oracle_escalation_threshold: u32,
 
+    /// When true (default), skills engine is active: the SKILLS.md index is injected
+    /// into the system prompt and skill tools are registered.
+    #[serde(default = "AgentConfig::default_true")]
+    pub skills_enabled: bool,
+
+    /// Interval in hours between periodic skill audit runs. 0 = disabled (default).
+    #[serde(default)]
+    pub skills_audit_interval_hours: u64,
+
     /// Per-agent-type generation parameter overrides read from `[agent.generation.*]`.
     #[serde(default)]
     pub generation: UserAgentGenerationConfig,
@@ -588,6 +597,8 @@ impl Default for AgentConfig {
             system_prompt: None,
             fim_system_prompt: None,
             oracle_escalation_threshold: 3,
+            skills_enabled: true,
+            skills_audit_interval_hours: 0,
             generation: UserAgentGenerationConfig::default(),
         }
     }
@@ -600,6 +611,10 @@ impl AgentConfig {
 
     fn default_oracle_escalation_threshold() -> u32 {
         3
+    }
+
+    fn default_true() -> bool {
+        true
     }
 }
 

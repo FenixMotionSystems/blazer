@@ -757,6 +757,25 @@ async fn main() -> Result<()> {
         let _ = blazer_common::models_dev::refresh_cache_if_stale().await;
     });
 
+    // Periodic skills audit: prune consistently-failing skills in background.
+    // Gated by `skills_audit_interval_hours > 0` in config (default 0 = disabled).
+    if config.agent.skills_audit_interval_hours > 0 {
+        let interval_hours = config.agent.skills_audit_interval_hours;
+        tokio::spawn(async move {
+            let base = dirs::home_dir().unwrap_or_default().join(".blazer");
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(interval_hours * 3600)).await;
+                match blazer_core::tools::skills_audit::audit_skills(&base).await {
+                    Ok(n) if n > 0 => {
+                        tracing::info!(pruned = n, "skills audit: archived {} failing skill(s)", n)
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("skills audit failed: {}", e),
+                }
+            }
+        });
+    }
+
     let state = AppState {
         config: config.clone(),
         backend,
@@ -3641,6 +3660,7 @@ async fn handle_client_message(
             }
             builder =
                 builder.oracle_escalation_threshold(state.config.agent.oracle_escalation_threshold);
+            builder = builder.skills_enabled(state.config.agent.skills_enabled);
 
             if let Some(workspace_dir) = workspace_dir {
                 let lsp_hook_dir = workspace_dir.clone();

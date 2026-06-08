@@ -168,10 +168,13 @@ fn available_host_tools_json(
             ToolType::WebFetch,
             ToolType::WebSearch,
             ToolType::ImageAnalysis,
-            ToolType::McpCall,
             ToolType::MemoryIndex,
             ToolType::MemoryRead,
             ToolType::MemorySave,
+            ToolType::SkillIndex,
+            ToolType::SkillRead,
+            ToolType::SkillWrite,
+            ToolType::SkillRefine,
         ]
     } else {
         let is_tui_or_fenixpad = matches!(surface, ClientSurface::Tui | ClientSurface::FenixPad);
@@ -199,6 +202,10 @@ fn available_host_tools_json(
             ToolType::MemoryIndex,
             ToolType::MemoryRead,
             ToolType::MemorySave,
+            ToolType::SkillIndex,
+            ToolType::SkillRead,
+            ToolType::SkillWrite,
+            ToolType::SkillRefine,
         ];
         // Artifact tools only make sense for web surface (they require an artifact panel to display)
         if !is_tui_or_fenixpad {

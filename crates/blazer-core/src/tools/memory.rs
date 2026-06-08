@@ -71,7 +71,7 @@ fn local_scope_dir(scope: &str, project_root: Option<&Path>) -> Result<PathBuf> 
     }
 }
 
-fn resolve_scope_dir(scope: &str, manifest: Option<&str>) -> Result<PathBuf> {
+pub(crate) fn resolve_scope_dir(scope: &str, manifest: Option<&str>) -> Result<PathBuf> {
     let (ws, plat, global, project_root) = memory_dirs_from_manifest(manifest);
     match scope {
         "workspace" => ws.ok_or_else(|| anyhow::anyhow!("workspace memory dir not available")),

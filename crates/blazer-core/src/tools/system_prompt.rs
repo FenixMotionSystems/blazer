@@ -87,6 +87,10 @@ fn should_expose_in_prompt(
             | ToolType::MemoryIndex
             | ToolType::MemoryRead
             | ToolType::MemorySave
+            | ToolType::SkillIndex
+            | ToolType::SkillRead
+            | ToolType::SkillWrite
+            | ToolType::SkillRefine
             | ToolType::TodoCreate
             | ToolType::TodoEdit
             | ToolType::TodoDelete

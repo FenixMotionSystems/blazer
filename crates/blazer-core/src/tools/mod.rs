@@ -29,6 +29,8 @@ pub mod screenshot_util;
 pub mod file;
 pub mod image;
 pub mod memory;
+pub mod skills;
+pub mod skills_audit;
 pub mod parser;
 pub mod rewind;
 pub mod search;
@@ -669,6 +671,20 @@ impl ToolExecutor {
             ToolType::MemoryRead => memory::memory_read(&args).await,
             ToolType::MemorySave => {
                 memory::memory_save(&args, self.host_capabilities_manifest.as_deref()).await
+            }
+
+            // Skills tools
+            ToolType::SkillIndex => {
+                skills::skill_index(&args, self.host_capabilities_manifest.as_deref()).await
+            }
+            ToolType::SkillRead => {
+                skills::skill_read(&args, self.host_capabilities_manifest.as_deref()).await
+            }
+            ToolType::SkillWrite => {
+                skills::skill_write(&args, self.host_capabilities_manifest.as_deref()).await
+            }
+            ToolType::SkillRefine => {
+                skills::skill_refine(&args, self.host_capabilities_manifest.as_deref()).await
             }
 
             // Code intelligence

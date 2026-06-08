@@ -140,6 +140,16 @@ pub enum ToolType {
     /// Write or update a markdown file in a memory scope (workspace/platform/global).
     MemorySave,
 
+    // --- Skills ---
+    /// Build an index of skill files for a given scope.
+    SkillIndex,
+    /// Read a skill file, returning the YAML frontmatter + procedure body.
+    SkillRead,
+    /// Write or overwrite a skill procedural markdown file.
+    SkillWrite,
+    /// Refine an existing skill markdown file by appending a learned note.
+    SkillRefine,
+
     // --- Model Context Protocol ---
     /// Call an external tool provided by an MCP server.
     McpCall,
@@ -291,6 +301,10 @@ impl ToolType {
             Self::MemoryIndex => "memory_index",
             Self::MemoryRead => "memory_read",
             Self::MemorySave => "memory_save",
+            Self::SkillIndex => "skill_index",
+            Self::SkillRead => "skill_read",
+            Self::SkillWrite => "skill_write",
+            Self::SkillRefine => "skill_refine",
             Self::McpCall => "mcp_call",
             Self::HostCapabilities => "host_capabilities",
             Self::ToolSearch => "tool_search",
@@ -368,6 +382,10 @@ impl ToolType {
             "memory_index" | "MemoryIndex" => Some(Self::MemoryIndex),
             "memory_read" | "MemoryRead" => Some(Self::MemoryRead),
             "memory_save" | "MemorySave" => Some(Self::MemorySave),
+            "skill_index" | "SkillIndex" => Some(Self::SkillIndex),
+            "skill_read" | "SkillRead" => Some(Self::SkillRead),
+            "skill_write" | "SkillWrite" => Some(Self::SkillWrite),
+            "skill_refine" | "SkillRefine" => Some(Self::SkillRefine),
             "mcp_call" | "McpCall" | "mcp" => Some(Self::McpCall),
             "host_capabilities"
             | "HostCapabilities"
@@ -457,6 +475,10 @@ impl ToolType {
             Self::MemoryIndex => "Build a JSON index of memory files with section headers and line ranges for a scope",
             Self::MemoryRead => "Read a memory file, optionally scoped to a specific section by header text",
             Self::MemorySave => "Write or update a markdown file in a memory scope (workspace / platform / global)",
+            Self::SkillIndex => "Build an index of available skills in a given scope",
+            Self::SkillRead => "Read the full contents of a skill by name",
+            Self::SkillWrite => "Write or overwrite a skill procedural markdown file",
+            Self::SkillRefine => "Refine an existing skill by appending a learned note",
             Self::McpCall => {
                 "Execute a tool provided by an active Model Context Protocol (MCP) server"
             }
@@ -533,6 +555,10 @@ impl ToolType {
             Self::MemoryIndex => "🗃",
             Self::MemoryRead => "🧠",
             Self::MemorySave => "💾",
+            Self::SkillIndex => "🗂",
+            Self::SkillRead => "📖",
+            Self::SkillWrite => "✏️",
+            Self::SkillRefine => "📝",
             Self::McpCall => "🔌",
             Self::HostCapabilities => "🧭",
             Self::ToolSearch => "🧰",
@@ -592,6 +618,8 @@ impl ToolType {
                 | Self::ArtifactRead
                 | Self::MemoryIndex
                 | Self::MemoryRead
+                | Self::SkillIndex
+                | Self::SkillRead
                 | Self::SuperShellRead
                 | Self::SuperShellListExecutions
                 | Self::Canvas
@@ -607,6 +635,8 @@ impl ToolType {
                 | Self::EditFile
                 | Self::MoveFile
                 | Self::CopyFile
+                | Self::SkillWrite
+                | Self::SkillRefine
                 | Self::Bash
                 | Self::Git
                 | Self::WorkspaceExec
@@ -707,6 +737,10 @@ impl ToolType {
             Self::MemoryIndex,
             Self::MemoryRead,
             Self::MemorySave,
+            Self::SkillIndex,
+            Self::SkillRead,
+            Self::SkillWrite,
+            Self::SkillRefine,
             Self::McpCall,
             Self::ReadTaskOutput,
             Self::WaitTask,
@@ -1423,6 +1457,94 @@ impl ToolType {
                     }
                 },
                 "required": ["scope", "path", "content"]
+            }),
+
+            Self::SkillIndex => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "scope": {
+                        "type": "string",
+                        "enum": [
+                            "global",
+                            "workspace"
+                        ],
+                        "description": "Which skill scope to index. 'global' for cross-workspace skills (~/.blazer/skills/), 'workspace' for project-specific skills (~/.blazer/workspaces/<slug>/skills/). Defaults to 'global'."
+                    }
+                },
+                "required": []
+            }),
+
+            Self::SkillRead => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Name of the skill to read (matching the name in SKILLS.md)"
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": [
+                            "global",
+                            "workspace"
+                        ],
+                        "description": "Optional scope. If omitted, searches workspace first, then global."
+                    }
+                },
+                "required": ["name"]
+            }),
+
+            Self::SkillWrite => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Unique, URL-safe/filename-safe name for the skill (e.g. 'render-step-to-png')"
+                    },
+                    "category": {
+                        "type": "string",
+                        "description": "Category for classification (e.g. 'cad', 'rust', 'testing'). Defaults to 'general'."
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "One-line description of what the skill does"
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Full markdown procedure body of the skill (e.g. '# When to use\\n...\\n# Steps\\n...')"
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": [
+                            "global",
+                            "workspace"
+                        ],
+                        "description": "Scope to save in. Defaults to 'global'."
+                    }
+                },
+                "required": ["name", "description", "body"]
+            }),
+
+            Self::SkillRefine => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Name of the skill to refine"
+                    },
+                    "notes": {
+                        "type": "string",
+                        "description": "Notes or improvements learned to append to the skill"
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": [
+                            "global",
+                            "workspace"
+                        ],
+                        "description": "Optional scope to find and edit the skill. If omitted, searches workspace first, then global."
+                    }
+                },
+                "required": ["name", "notes"]
             }),
 
             Self::ListDir => serde_json::json!({
@@ -2153,6 +2275,10 @@ impl ToolType {
             Self::MemoryIndex => "scope?: str",
             Self::MemoryRead => "path: str, section?: str",
             Self::MemorySave => "scope: str, path: str, content: str",
+            Self::SkillIndex => "scope?: str",
+            Self::SkillRead => "name: str, scope?: str",
+            Self::SkillWrite => "name: str, description: str, body: str, category?: str, scope?: str",
+            Self::SkillRefine => "name: str, notes: str, scope?: str",
             Self::ReadTaskOutput => "task_id: str, offset?: int",
             Self::WaitTask => "task_id: str",
             Self::KillTask => "task_id: str",
@@ -2229,6 +2355,10 @@ impl ToolType {
             Self::MemoryIndex => "scope?: str",
             Self::MemoryRead => "path: str, section?: str",
             Self::MemorySave => "scope: str, path: str, content: str",
+            Self::SkillIndex => "scope?: str",
+            Self::SkillRead => "name: str, scope?: str",
+            Self::SkillWrite => "name: str, description: str, body: str, category?: str, scope?: str",
+            Self::SkillRefine => "name: str, notes: str, scope?: str",
             Self::ReadTaskOutput => "task_id: str, offset?: int",
             Self::WaitTask => "task_id: str",
             Self::KillTask => "task_id: str",
@@ -2816,6 +2946,10 @@ impl AppToolConfig {
                 ToolType::MemoryIndex,
                 ToolType::MemoryRead,
                 ToolType::MemorySave,
+                ToolType::SkillIndex,
+                ToolType::SkillRead,
+                ToolType::SkillWrite,
+                ToolType::SkillRefine,
                 ToolType::ReadTaskOutput,
                 ToolType::WaitTask,
                 ToolType::KillTask,
@@ -2835,6 +2969,8 @@ impl AppToolConfig {
                 ToolType::ToolSearch,
                 ToolType::MemoryIndex,
                 ToolType::MemoryRead,
+                ToolType::SkillIndex,
+                ToolType::SkillRead,
                 ToolType::ReadTaskOutput,
                 ToolType::WaitTask,
                 ToolType::KillTask,
@@ -2941,6 +3077,10 @@ impl AppToolConfig {
                 ToolType::MemoryIndex,
                 ToolType::MemoryRead,
                 ToolType::MemorySave,
+                ToolType::SkillIndex,
+                ToolType::SkillRead,
+                ToolType::SkillWrite,
+                ToolType::SkillRefine,
                 // NO: WriteFile, EditFile, Bash, Git (security), OracleCall (agentic mode only)
             ],
             auto_approve: vec![
@@ -2957,6 +3097,8 @@ impl AppToolConfig {
                 ToolType::ToolSearch,
                 ToolType::MemoryIndex,
                 ToolType::MemoryRead,
+                ToolType::SkillIndex,
+                ToolType::SkillRead,
             ],
             settings: AppSettings {
                 edits_block_until_reviewed: false,
@@ -3008,6 +3150,10 @@ impl AppToolConfig {
                 ToolType::MemoryIndex,
                 ToolType::MemoryRead,
                 ToolType::MemorySave,
+                ToolType::SkillIndex,
+                ToolType::SkillRead,
+                ToolType::SkillWrite,
+                ToolType::SkillRefine,
                 // NO: AskUser (nobody to ask), ImageAnalysis (no vision in remote)
             ],
             auto_approve: vec![
@@ -3024,6 +3170,8 @@ impl AppToolConfig {
                 ToolType::ToolSearch,
                 ToolType::MemoryIndex,
                 ToolType::MemoryRead,
+                ToolType::SkillIndex,
+                ToolType::SkillRead,
                 // WebFetch/WebSearch: auto-approve handled by SecurityRules domain check
                 // Write/Edit/Bash/Git: always require approval (or go through plan flow)
             ],
