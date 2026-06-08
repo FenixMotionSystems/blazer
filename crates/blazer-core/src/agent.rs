@@ -1340,16 +1340,12 @@ impl Agent {
                 // No more tool calls → agent loop is truly done
                 let visible_response = strip_model_internal_blocks(&full_response);
 
-                // Outcome tracking: bump success stats for every skill loaded this turn.
-                for name in std::mem::take(&mut self.skills_used_this_turn) {
-                    let _ = crate::tools::skills::bump_skill_stats(
-                        self.host_capabilities_manifest.as_deref(), &name, true);
-                }
-
                 // Auto-author a skill if the turn was non-trivial (gated by skills_enabled).
                 if self.config.skills_enabled {
                     self.reflect_and_maybe_save_skill(user_input, &visible_response).await;
                 }
+                self.skills_used_this_turn.clear();
+
 
                 let estimated_context_tokens = self.estimated_context_tokens_now(None);
                 let reported_duration_ms = total_duration_ms.max(elapsed_ms_u64(loop_started));
@@ -2806,7 +2802,8 @@ impl Agent {
             ""
         };
 
-        let system = format!(
+        let used_now = self.skills_used_this_turn.clone();
+        let mut system = format!(
             "/no_think You decide if the just-finished task produced a REUSABLE, generalizable procedure worth saving as a skill (not a one-off answer).\n\
 If NOT worth saving, reply exactly: NONE\n\
 If worth saving, reply ONLY with this XML and nothing else:\n\
@@ -2814,6 +2811,12 @@ If worth saving, reply ONLY with this XML and nothing else:\n\
 Do not duplicate an existing skill from this list:\n{}",
             existing
         );
+        if !used_now.is_empty() {
+            system.push_str(&format!(
+                "\nYou loaded these skills this turn: {}. ALSO append exactly one block telling which actually helped:\n<USED><HELPFUL>comma,separated</HELPFUL><UNHELPFUL>comma,separated</UNHELPFUL></USED>\nOmit any you are unsure about.",
+                used_now.join(", ")
+            ));
+        }
 
         let prompt = format!(
             "User asked:\n{}\n\nFinal answer/outcome:\n{}\n\nWas a reusable skill demonstrated?{}",
@@ -2840,6 +2843,14 @@ Do not duplicate an existing skill from this list:\n{}",
             }
         }
         let out = out.trim().to_string();
+
+        if !used_now.is_empty() {
+            for (name, ok) in skill_used_verdict(&out, &used_now) {
+                let _ = crate::tools::skills::bump_skill_stats(
+                    self.host_capabilities_manifest.as_deref(), &name, ok);
+            }
+        }
+
         if out.is_empty() || out.starts_with("NONE") {
             return;
         }
