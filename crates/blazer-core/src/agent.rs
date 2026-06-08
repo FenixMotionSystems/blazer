@@ -60,6 +60,9 @@ pub struct Agent {
     mcp_executor: Option<Arc<dyn McpToolExecutor>>,
     mcp_summary_hint: Option<String>,
     mcp_tools: Vec<McpToolEntry>,
+    /// Copy of the host capabilities manifest JSON (used for scope resolution in
+    /// skill tools and similar manifest-aware helpers from within Agent methods).
+    host_capabilities_manifest: Option<String>,
 
     // Communication with host (TUI / server WS handler)
     event_tx: mpsc::Sender<AgentMessage>,
@@ -144,6 +147,13 @@ pub struct Agent {
     // If three consecutive batches produce the same signature, we force user
     // approval before executing again to break the loop.
     recent_toolcall_signatures: std::collections::VecDeque<String>,
+
+    // Skills self-improvement tracking (per turn)
+    /// Names of skills read via skill_read during this turn (for stat bumping).
+    skills_used_this_turn: Vec<String>,
+    /// True if the oracle was consulted during this turn (so reflection prefers
+    /// capturing the oracle's fix as the new skill body).
+    oracle_used_this_turn: bool,
 }
 
 // =============================================================================
@@ -288,6 +298,7 @@ pub struct AgentConfig {
     /// Number of oracle consultations after which an escalation prompt is generated.
     /// 0 = never escalate automatically.
     pub oracle_escalation_threshold: u32,
+    pub skills_enabled: bool,
 }
 
 impl Default for AgentConfig {
@@ -299,6 +310,7 @@ impl Default for AgentConfig {
             ask_user_tool_enabled: true,
             permission_mode: PermissionMode::Default,
             oracle_escalation_threshold: 3,
+            skills_enabled: true,
         }
     }
 }
@@ -354,7 +366,7 @@ impl Agent {
         match mode {
             PermissionMode::Default => concat!(
                 "## Permission mode: default\n",
-                "Read-only tools (read_file, list_dir, grep, glob, tool_search, host_capabilities, artifact_list, artifact_read, memory_index, memory_read) execute automatically.\n",
+                "Read-only tools (read_file, list_dir, grep, glob, tool_search, host_capabilities, artifact_list, artifact_read, memory_index, memory_read, skill_index, skill_read) execute automatically.\n",
                 "Write/edit/bash/git tools require explicit user approval for each call.\n",
                 "Work methodically: plan before acting, ask if uncertain, prefer small reversible changes."
             ),
@@ -379,7 +391,7 @@ impl Agent {
             ),
             PermissionMode::Plan => concat!(
                 "## Permission mode: plan\n",
-                "Read-only inspection tools are available: read_file, list_dir, grep, glob, tool_search, host_capabilities, memory_index, memory_read, ask_user.\n",
+                "Read-only inspection tools are available: read_file, list_dir, grep, glob, tool_search, host_capabilities, memory_index, memory_read, skill_index, skill_read, ask_user.\n",
                 "Plan tools are available: plan_list, plan_read, plan_write. Use plan_write to record your plan.\n",
                 "Do NOT attempt write_file, edit_file, bash, git, workspace_exec, or any destructive tool — they will be blocked.\n",
                 "Your job is to inspect, analyze, and write a concrete plan using plan_write."
@@ -456,6 +468,8 @@ impl Agent {
                     | ToolType::ToolSearch
                     | ToolType::MemoryIndex
                     | ToolType::MemoryRead
+                    | ToolType::SkillIndex
+                    | ToolType::SkillRead
                     | ToolType::AskUser
                     | ToolType::Canvas
                     | ToolType::PlanList
@@ -1036,6 +1050,10 @@ impl Agent {
         let mut last_call_output_tokens: u64 = 0;
         let mut thinking_only_retries: usize = 0;
 
+        // Reset per-turn skills tracking
+        self.skills_used_this_turn.clear();
+        self.oracle_used_this_turn = false;
+
         for _iter in 0..max_iter {
             // Drain non-interrupting host messages (Reminder → pending_system_reminders, Steer → steer_pending)
             self.drain_host_reminders();
@@ -1320,6 +1338,19 @@ impl Agent {
                     continue;
                 }
                 // No more tool calls → agent loop is truly done
+                let visible_response = strip_model_internal_blocks(&full_response);
+
+                // Outcome tracking: bump success stats for every skill loaded this turn.
+                for name in std::mem::take(&mut self.skills_used_this_turn) {
+                    let _ = crate::tools::skills::bump_skill_stats(
+                        self.host_capabilities_manifest.as_deref(), &name, true);
+                }
+
+                // Auto-author a skill if the turn was non-trivial (gated by skills_enabled).
+                if self.config.skills_enabled {
+                    self.reflect_and_maybe_save_skill(user_input, &visible_response).await;
+                }
+
                 let estimated_context_tokens = self.estimated_context_tokens_now(None);
                 let reported_duration_ms = total_duration_ms.max(elapsed_ms_u64(loop_started));
                 let _ = self
@@ -1365,6 +1396,15 @@ impl Agent {
                         continue;
                     }
                 };
+
+                // Track skills read this turn for outcome stat bumping at completion.
+                if tool_type == ToolType::SkillRead {
+                    if let Some(n) = call.arguments.get("name").and_then(|v| v.as_str()) {
+                        if !self.skills_used_this_turn.iter().any(|s| s == n) {
+                            self.skills_used_this_turn.push(n.to_string());
+                        }
+                    }
+                }
 
                 if let Some(reason) = self.blocked_tool_reason(&tool_type, &call.name) {
                     let _ = self
@@ -2462,6 +2502,7 @@ impl Agent {
         }
 
         self.oracle_call_count += 1;
+        self.oracle_used_this_turn = true;
 
         let threshold = self.config.oracle_escalation_threshold;
         if threshold > 0 && self.oracle_call_count >= threshold {
@@ -2740,6 +2781,91 @@ impl Agent {
             oracle_response,
             history_snippet
         )
+    }
+
+    /// One-shot reflection: ask the main model whether this turn produced a
+    /// reusable, generalizable procedure. If yes, save it as a new skill.
+    /// Gated to non-trivial turns (tool use, oracle consultation, or ≥2 tool
+    /// call batches) and only when not in Plan mode.
+    async fn reflect_and_maybe_save_skill(&self, user_input: &str, final_answer: &str) {
+        let did_work = !self.skills_used_this_turn.is_empty()
+            || self.oracle_used_this_turn
+            || self.recent_toolcall_signatures.len() >= 2;
+        if !did_work || self.permission_mode == PermissionMode::Plan {
+            return;
+        }
+
+        let existing = crate::tools::skills::build_skills_prompt(
+            self.host_capabilities_manifest.as_deref(),
+        )
+        .unwrap_or_default();
+
+        let oracle_hint = if self.oracle_used_this_turn {
+            " If the oracle was consulted, capture its fix as the skill body."
+        } else {
+            ""
+        };
+
+        let system = format!(
+            "/no_think You decide if the just-finished task produced a REUSABLE, generalizable procedure worth saving as a skill (not a one-off answer).\n\
+If NOT worth saving, reply exactly: NONE\n\
+If worth saving, reply ONLY with this XML and nothing else:\n\
+<SKILL><NAME>kebab-case-name</NAME><CATEGORY>one-word</CATEGORY><DESC>one line: when to use it</DESC><BODY>## When to use\n...\n## Steps\n1. ...</BODY></SKILL>\n\
+Do not duplicate an existing skill from this list:\n{}",
+            existing
+        );
+
+        let prompt = format!(
+            "User asked:\n{}\n\nFinal answer/outcome:\n{}\n\nWas a reusable skill demonstrated?{}",
+            skill_truncate(user_input, 1500),
+            skill_truncate(final_answer, 2500),
+            oracle_hint,
+        );
+
+        let mut rx = self.main_provider.stream_completion(
+            blazer_common::llm::ChatInput {
+                system,
+                messages: vec![blazer_common::llm::ChatMessage::text("user", &prompt)],
+                temperature: Some(0.2),
+                ..Default::default()
+            },
+            self.cancel.clone(),
+        );
+
+        let mut out = String::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                blazer_common::llm::StreamEvent::Token { content } => out.push_str(&content),
+                _ => break,
+            }
+        }
+        let out = out.trim().to_string();
+        if out.is_empty() || out.starts_with("NONE") {
+            return;
+        }
+
+        let pick = |tag: &str| extract_xml_tag(&out, tag);
+        if let (Some(name), Some(desc), Some(body)) = (pick("NAME"), pick("DESC"), pick("BODY")) {
+            let category = pick("CATEGORY").unwrap_or_else(|| "general".into());
+            let args = serde_json::json!({
+                "name": name,
+                "category": category,
+                "description": desc,
+                "body": body,
+                "scope": "global"
+            });
+            if crate::tools::skills::skill_write(&args, self.host_capabilities_manifest.as_deref())
+                .await
+                .is_ok()
+            {
+                let _ = self
+                    .event_tx
+                    .send(AgentMessage::ResponseChunk(format!(
+                        "\n\n_📎 Saved a new skill: {name}_\n"
+                    )))
+                    .await;
+            }
+        }
     }
 
     pub async fn handle_todo_update(&mut self, args: serde_json::Value) -> anyhow::Result<String> {
@@ -3187,6 +3313,11 @@ impl AgentBuilder {
         self
     }
 
+    pub fn skills_enabled(mut self, enabled: bool) -> Self {
+        self.config.skills_enabled = enabled;
+        self
+    }
+
     pub fn exa_api_key(mut self, key: Option<String>) -> Self {
         self.exa_api_key = key;
         self
@@ -3383,11 +3514,23 @@ impl AgentBuilder {
             system_prompt
         };
 
-        let prompt_tools = prompt_tools_from_host_manifest(host_capabilities_manifest.as_deref());
-        let mut prompt_tools = prompt_tools;
+        let mut prompt_tools = prompt_tools_from_host_manifest(host_capabilities_manifest.as_deref());
         if mcp_summary_hint.is_some() && !prompt_tools.contains(&ToolType::McpCall) {
             prompt_tools.push(ToolType::McpCall);
         }
+
+        if !config.skills_enabled {
+            prompt_tools.retain(|t| {
+                !matches!(
+                    t,
+                    ToolType::SkillIndex
+                        | ToolType::SkillRead
+                        | ToolType::SkillWrite
+                        | ToolType::SkillRefine
+                )
+            });
+        }
+
         if is_subagent {
             prompt_tools.retain(|t| {
                 !matches!(
@@ -3414,6 +3557,17 @@ impl AgentBuilder {
         if model_has_vision {
             prompt_tools.retain(|t| !matches!(t, ToolType::ImageAnalysis));
         }
+
+        let system_prompt = if config.skills_enabled {
+            if let Some(skills_prompt) = crate::tools::skills::build_skills_prompt(host_capabilities_manifest.as_deref()) {
+                format!("{}\n\n{}", system_prompt, skills_prompt)
+            } else {
+                system_prompt
+            }
+        } else {
+            system_prompt
+        };
+
         let full_system_prompt = format!(
             "{}\n\n{}",
             build_tool_definitions(tool_runtime_hint.as_deref(), &prompt_tools),
@@ -3461,6 +3615,7 @@ impl AgentBuilder {
             oracle_provider,
             mcp_summary_hint,
             mcp_tools: agent_mcp_tools,
+            host_capabilities_manifest: host_capabilities_manifest.clone(),
             tool_executor: {
                 let mut te = ToolExecutor::new_with_host_capabilities(
                     tool_timeout,
@@ -3516,6 +3671,8 @@ impl AgentBuilder {
             provider_catalog,
             cached_context_token_estimate: current_tokens,
             recent_toolcall_signatures: std::collections::VecDeque::with_capacity(3),
+            skills_used_this_turn: Vec::new(),
+            oracle_used_this_turn: false,
         })
     }
 }
@@ -3863,6 +4020,39 @@ fn elapsed_ms_u64(started: std::time::Instant) -> u64 {
     elapsed.min(u64::MAX as u128) as u64
 }
 
+/// Truncate `s` to at most `n` bytes at a char boundary (used in skill reflection prompts).
+fn skill_truncate(s: &str, n: usize) -> String {
+    if s.len() <= n {
+        s.to_string()
+    } else {
+        format!("{}…", crate::char_safe_prefix(s, n))
+    }
+}
+
+/// Extract the content of a single `<TAG>…</TAG>` pair from `s`.
+fn extract_xml_tag(s: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = s.find(&open)? + open.len();
+    let end = s[start..].find(&close)? + start;
+    Some(s[start..end].trim().to_string())
+}
+
+/// For each skill loaded this turn, decide success: explicitly UNHELPFUL → false,
+/// otherwise true (HELPFUL or unmentioned). Robust to a missing/garbled block.
+fn skill_used_verdict(reflection_out: &str, used: &[String]) -> std::collections::HashMap<String, bool> {
+    let csv = |tag: &str| -> Vec<String> {
+        extract_xml_tag(reflection_out, tag)
+            .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+            .unwrap_or_default()
+    };
+    let unhelpful = csv("UNHELPFUL");
+    used.iter()
+        .map(|name| (name.clone(), !unhelpful.iter().any(|u| u == name)))
+        .collect()
+}
+
+
 fn strip_named_tag_blocks(content: &str, tag: &str) -> String {
     let open = format!("<{}>", tag);
     let close = format!("</{}>", tag);
@@ -4106,3 +4296,27 @@ mod doom_loop_tests {
         assert_eq!(batch_signature(&batch), batch_signature(&batch));
     }
 }
+
+#[cfg(test)]
+mod skill_verdict_tests {
+    use super::skill_used_verdict;
+
+    #[test]
+    fn maps_used_skills_by_verdict() {
+        let out = "<SKILL>...</SKILL>\n<USED><HELPFUL>a, b</HELPFUL><UNHELPFUL>c</UNHELPFUL></USED>";
+        let used = vec!["a".to_string(), "b".to_string(), "c".to_string(), "d".to_string()];
+        let v = skill_used_verdict(out, &used);
+        assert_eq!(v.get("a"), Some(&true));
+        assert_eq!(v.get("b"), Some(&true));
+        assert_eq!(v.get("c"), Some(&false));   // explicitly unhelpful
+        assert_eq!(v.get("d"), Some(&true));     // used but unmentioned → presumed ok
+    }
+
+    #[test]
+    fn malformed_verdict_defaults_all_true() {
+        let used = vec!["a".to_string()];
+        let v = skill_used_verdict("garbage no tags", &used);
+        assert_eq!(v.get("a"), Some(&true));
+    }
+}
+
