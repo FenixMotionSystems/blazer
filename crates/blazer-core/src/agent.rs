@@ -1264,7 +1264,13 @@ impl Agent {
             self.host_rx = host_rx;
 
             if self.cancel.is_cancelled() {
+                // A reject/steer cancels the turn → the skills loaded this turn are a wrong fit.
+                for name in std::mem::take(&mut self.skills_used_this_turn) {
+                    let _ = crate::tools::skills::bump_skill_stats(
+                        self.host_capabilities_manifest.as_deref(), &name, false);
+                }
                 tracing::info!("Agent generation cancelled by user.");
+
                 let estimated_context_tokens = self.estimated_context_tokens_now(None);
                 let reported_duration_ms = total_duration_ms.max(elapsed_ms_u64(loop_started));
                 let _ = self
@@ -1507,6 +1513,12 @@ impl Agent {
                                     message: message.clone(),
                                 })
                                 .await;
+                            if self.cancel.is_cancelled() {
+                                for name in std::mem::take(&mut self.skills_used_this_turn) {
+                                    let _ = crate::tools::skills::bump_skill_stats(
+                                        self.host_capabilities_manifest.as_deref(), &name, false);
+                                }
+                            }
                             self.set_state(AgentState::Error { message }).await?;
                             return Ok(());
                         }
