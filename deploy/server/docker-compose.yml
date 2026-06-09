@@ -42,13 +42,31 @@ services:
     image: blazer/blazer-runner:latest
     container_name: blazer-runner
     restart: unless-stopped
+    # seccomp:unconfined lets bwrap create user namespaces. It widens the kernel
+    # surface for a jail escape — audit finding #3, to be narrowed to a targeted
+    # profile once we can test which syscalls bwrap actually needs on aura.
     security_opt:
       - seccomp:unconfined
+    # Resource caps so a runaway/fork-bomb command in the jail can't starve the
+    # host (the exec wall-clock timeout is the other half — audit finding #4).
+    pids_limit: 512
+    mem_limit: 2g
+    cpus: 2.0
+    env_file:
+      - path: .env.local
+        required: false
+    environment:
+      # If set, every runner request must carry `Authorization: Bearer <token>`.
+      # Unset = open (back-compat until blazer-server is wired to send it).
+      BLAZER_RUNNER_TOKEN: ${BLAZER_RUNNER_TOKEN:-}
+      BLAZER_RUNNER_EXEC_TIMEOUT_SECS: "300"
     volumes:
       - blazer-workspaces:/workspaces
+    # ONLY the project network (server↔runner). Deliberately NOT on blazer-net:
+    # jailed web code must not reach the OCR containers or anything else there
+    # (audit finding #2 — "the web chat shouldn't roam docker freely").
     networks:
       - default
-      - blazer-net
 
 volumes:
   blazer-sessions:
