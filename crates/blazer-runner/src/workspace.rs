@@ -31,6 +31,17 @@ impl Store {
     fn index_path(&self) -> PathBuf { self.root.join("index.json") }
     fn ws_dir(&self, id: &str) -> PathBuf { self.root.join(id) }
 
+    /// Workspace ids are server-generated UUIDs. Reject anything else so a crafted
+    /// id (e.g. "../../etc") can never escape the workspaces root into an arbitrary
+    /// host path for a rw bind (exec) or a `remove_dir_all` (delete).
+    fn ensure_valid_id(id: &str) -> Result<()> {
+        if uuid::Uuid::parse_str(id).is_ok() {
+            Ok(())
+        } else {
+            anyhow::bail!("invalid workspace id")
+        }
+    }
+
     pub fn create(&self, name: Option<String>, kind: Kind) -> Result<WorkspaceMeta> {
         let id = uuid::Uuid::new_v4().to_string();
         let base = self.ws_dir(&id);
@@ -51,6 +62,7 @@ impl Store {
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
+        Self::ensure_valid_id(id)?;
         let _g = self.index_lock.lock().unwrap();
         let dir = self.ws_dir(id);
         if dir.exists() { std::fs::remove_dir_all(&dir)?; }
@@ -89,6 +101,7 @@ impl Store {
 
     /// Build the bwrap manifest for this workspace (web surface = bwrap on).
     pub fn manifest(&self, id: &str) -> Result<WorkspaceManifest> {
+        Self::ensure_valid_id(id)?;
         let base = self.ws_dir(id);
         if !base.is_dir() { anyhow::bail!("workspace {id} not found"); }
         Ok(WorkspaceManifest {
@@ -118,6 +131,20 @@ mod tests {
         let listed = store.list().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name.as_deref(), Some("demo"));
+    }
+
+    #[test]
+    fn rejects_path_traversal_workspace_id() {
+        let dir = tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        // A crafted id must never escape the workspaces root.
+        assert!(store.manifest("../../etc").is_err());
+        assert!(store.delete("../../etc/../foo").is_err());
+        assert!(store.manifest("not-a-uuid").is_err());
+        // Legit uuid ids still resolve.
+        let ws = store.create(None, Kind::Ephemeral).unwrap();
+        assert!(store.manifest(&ws.id).is_ok());
+        assert!(store.delete(&ws.id).is_ok());
     }
 
     #[test]
