@@ -6,7 +6,7 @@
 //!
 //! Workflow:
 //! 1. User dispatches task from chat-server: "fix the auth bug in repo X"
-//! 2. WorktreeManager creates a worktree: `codex/<task-slug>`
+//! 2. WorktreeManager creates a worktree: `blazer/<task-slug>`
 //! 3. Agent works in the worktree directory (all tools scoped here)
 //! 4. Agent commits + optionally creates a PR
 //! 5. Worktree is cleaned up (or kept for review)
@@ -81,7 +81,7 @@ pub enum WorktreeStatus {
 /// Represents an active git worktree managed by Codex.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Worktree {
-    /// Branch name, e.g. `"codex/fix-auth-bug"`.
+    /// Branch name, e.g. `"blazer/fix-auth-bug"`.
     pub branch: String,
     /// The branch this worktree was forked from, e.g. `"main"`.
     pub base_branch: String,
@@ -229,7 +229,7 @@ pub fn parse_worktree_list(output: &str) -> Result<Vec<WorktreeInfo>, WorktreeEr
 pub struct WorktreeManager {
     /// Path to the main repository.
     pub repo_path: PathBuf,
-    /// Directory where worktrees are stored (`.codex/worktrees/` inside the repo).
+    /// Directory where worktrees are stored (`.blazer/worktrees/` inside the repo).
     pub worktrees_dir: PathBuf,
 }
 
@@ -243,18 +243,18 @@ impl WorktreeManager {
         };
         if suffix {
             let short = session_id.chars().take(8).collect::<String>();
-            format!("codex/{slug}-{short}")
+            format!("blazer/{slug}-{short}")
         } else {
-            format!("codex/{slug}")
+            format!("blazer/{slug}")
         }
     }
 
     /// Create a new manager rooted at `repo_path`.
     ///
-    /// Worktrees will be placed under `<repo_path>/.codex/worktrees/`.
+    /// Worktrees will be placed under `<repo_path>/.blazer/worktrees/`.
     pub fn new(repo_path: impl Into<PathBuf>) -> Self {
         let repo_path = repo_path.into();
-        let worktrees_dir = repo_path.join(".codex").join("worktrees");
+        let worktrees_dir = repo_path.join(".blazer").join("worktrees");
         Self {
             repo_path,
             worktrees_dir,
@@ -266,7 +266,7 @@ impl WorktreeManager {
     /// This will:
     /// 1. Ensure the worktrees directory exists.
     /// 2. Fetch `origin/<base_branch>`.
-    /// 3. Create a new git worktree on branch `codex/<slug>` based on
+    /// 3. Create a new git worktree on branch `blazer/<slug>` based on
     ///    `origin/<base_branch>`.
     pub fn create(
         &self,
@@ -529,18 +529,18 @@ worktree /home/user/project
 HEAD abc1234567890abcdef1234567890abcdef123456
 branch refs/heads/main
 
-worktree /home/user/project/.codex/worktrees/fix-auth
+worktree /home/user/project/.blazer/worktrees/fix-auth
 HEAD def4567890abcdef1234567890abcdef1234567890
-branch refs/heads/codex/fix-auth
+branch refs/heads/blazer/fix-auth
 
 ";
         let result = parse_worktree_list(output).unwrap();
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].branch.as_deref(), Some("main"));
-        assert_eq!(result[1].branch.as_deref(), Some("codex/fix-auth"));
+        assert_eq!(result[1].branch.as_deref(), Some("blazer/fix-auth"));
         assert_eq!(
             result[1].path,
-            PathBuf::from("/home/user/project/.codex/worktrees/fix-auth")
+            PathBuf::from("/home/user/project/.blazer/worktrees/fix-auth")
         );
     }
 

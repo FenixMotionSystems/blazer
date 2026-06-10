@@ -207,7 +207,7 @@ impl App {
     }
 
     /// Try `blazer-server.toml` found by walking CWD → ancestors → `~/.blazer/config.toml`.
-    pub(super) fn llm_from_codex_server_toml() -> Option<ResolvedLlmConfig> {
+    pub(super) fn llm_from_blazer_server_toml() -> Option<ResolvedLlmConfig> {
         let path = find_server_config_path()?;
         Self::llm_config_from_toml(&path)
     }
@@ -233,7 +233,7 @@ impl App {
 
         let file_cfg = Self::llm_from_client_toml()
             .or_else(Self::llm_from_tui_toml)
-            .or_else(Self::llm_from_codex_server_toml);
+            .or_else(Self::llm_from_blazer_server_toml);
 
         if endpoint.is_some() || model.is_some() || api_key.is_some() {
             let mut resolved = file_cfg.clone().unwrap_or(ResolvedLlmConfig {

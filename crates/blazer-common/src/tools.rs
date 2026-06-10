@@ -2844,9 +2844,9 @@ impl Default for SecurityRules {
                 "id_ed25519".into(),
                 ".ssh/".into(),
                 // Shadow snapshot repo (agent must not tamper with its own history)
-                ".codex/snapshots/".into(),
+                ".blazer/snapshots/".into(),
                 // Worktree management directory (managed by WorktreeManager, not direct edits)
-                ".codex/worktrees/".into(),
+                ".blazer/worktrees/".into(),
             ],
             blocked_commands: vec![
                 "sudo".into(),
@@ -3159,9 +3159,9 @@ impl AppToolConfig {
     /// - No ImageAnalysis (no vision model in remote mode)
     /// - AskUser disabled (nobody to ask)
     /// Pair with SecurityRules { web_block_unknown_domains: true } for safety.
-    pub fn codex_remote() -> Self {
+    pub fn blazer_remote() -> Self {
         Self {
-            app_id: "codex_remote".into(),
+            app_id: "blazer_remote".into(),
             enabled_tools: vec![
                 ToolType::ReadFile,
                 ToolType::WriteFile,

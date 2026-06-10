@@ -29,7 +29,7 @@ impl App {
 
     /// Devuelve la carpeta del proyecto en config dir, creándola si falta.
     pub(super) fn project_config_dir() -> Option<std::path::PathBuf> {
-        let base = dirs::config_dir()?.join("codex");
+        let base = dirs::config_dir()?.join("blazer");
         let folder_name = std::env::current_dir()
             .ok()?
             .file_name()?
@@ -218,8 +218,8 @@ impl App {
                 return;
             }
         }
-        // 2) Global: config_dir / codex / tool_permissions.json
-        if let Some(base) = dirs::config_dir().map(|d| d.join("codex")) {
+        // 2) Global: config_dir / blazer / tool_permissions.json
+        if let Some(base) = dirs::config_dir().map(|d| d.join("blazer")) {
             std::fs::create_dir_all(&base).ok();
             if let Ok(content) = std::fs::read_to_string(base.join("tool_permissions.json")) {
                 if let Ok(perms) = serde_json::from_str::<ToolPermissions>(&content) {

@@ -216,7 +216,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         std::env::temp_dir().join(format!(
-            "codex-auth-test-{}-{}-{}.json",
+            "blazer-auth-test-{}-{}-{}.json",
             std::process::id(),
             now,
             name

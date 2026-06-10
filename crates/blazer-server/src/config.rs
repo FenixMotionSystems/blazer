@@ -631,14 +631,14 @@ impl Config {
         Ok(config)
     }
 
-    /// Search for `codex-server.toml` in CWD → every ancestor → `~/.blazer/config.toml`.
+    /// Search for `blazer-server.toml` in CWD → every ancestor → `~/.blazer/config.toml`.
     /// Returns the first path found, or `None` if no config exists anywhere.
     pub fn find_config_file() -> Option<std::path::PathBuf> {
         // Walk CWD upward
         let cwd = std::env::current_dir().ok()?;
         let mut dir: &Path = &cwd;
         loop {
-            let candidate = dir.join("codex-server.toml");
+            let candidate = dir.join("blazer-server.toml");
             if candidate.exists() {
                 return Some(candidate);
             }

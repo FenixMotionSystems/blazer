@@ -6,7 +6,7 @@ use walkdir::WalkDir;
 
 use super::bash::truncate_if_long;
 
-/// A tool discovered from a connected MCP server. Plain strings — no codex-mcp types.
+/// A tool discovered from a connected MCP server. Plain strings — no blazer-mcp types.
 #[derive(Debug, Clone)]
 pub struct McpToolEntry {
     pub server_name: String,

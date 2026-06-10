@@ -1,7 +1,7 @@
 //! Shadow Git Snapshots
 //!
 //! Every file edit made by the agent is automatically committed to a separate
-//! shadow git repository (`.codex/snapshots/`). This enables:
+//! shadow git repository (`.blazer/snapshots/`). This enables:
 //!
 //! - **Granular rollback** of individual agent edits
 //! - **Diff history** of what the agent changed across a session
@@ -15,7 +15,7 @@
 //! ## How it works
 //!
 //! 1. On first use, `SnapshotManager::new()` creates a bare-ish git repo at
-//!    `<workspace>/.codex/snapshots/` with an empty initial commit.
+//!    `<workspace>/.blazer/snapshots/` with an empty initial commit.
 //! 2. Every time the agent writes or edits a file (via `WriteFile` or
 //!    `EditFile`), `take_snapshot()` stages that single file and commits it
 //!    to the shadow repo with structured metadata in the commit message.
@@ -24,7 +24,7 @@
 //!
 //! ## Security
 //!
-//! The `.codex/snapshots/` directory is added to the global `SecurityRules`
+//! The `.blazer/snapshots/` directory is added to the global `SecurityRules`
 //! blocked paths so the agent itself cannot tamper with the snapshot repo.
 
 use std::path::{Path, PathBuf};
@@ -61,7 +61,7 @@ pub struct Snapshot {
 pub struct SnapshotManager {
     /// Path to the workspace root (the actual project directory)
     workspace: PathBuf,
-    /// Path to the shadow `.git` directory (`.codex/snapshots/`)
+    /// Path to the shadow `.git` directory (`.blazer/snapshots/`)
     git_dir: PathBuf,
 }
 
@@ -72,7 +72,7 @@ impl SnapshotManager {
     /// with an empty commit so there is always a valid `HEAD` to diff
     /// against.
     pub fn new(workspace: &Path) -> Result<Self, SnapshotError> {
-        let git_dir = workspace.join(".codex").join("snapshots");
+        let git_dir = workspace.join(".blazer").join("snapshots");
         let mgr = Self {
             workspace: workspace.to_path_buf(),
             git_dir,
@@ -283,7 +283,7 @@ fn parse_snapshot_log(log: &str) -> Result<Vec<Snapshot>, SnapshotError> {
 /// Errors that can occur during snapshot operations.
 #[derive(Debug)]
 pub enum SnapshotError {
-    /// An I/O error (e.g. creating the `.codex/snapshots/` directory).
+    /// An I/O error (e.g. creating the `.blazer/snapshots/` directory).
     Io(std::io::Error),
     /// Failed to spawn the `git` process at all.
     GitExec(String),

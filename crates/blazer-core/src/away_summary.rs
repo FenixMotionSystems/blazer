@@ -378,7 +378,7 @@ mod tests {
             ChatMessage {
                 id: uuid::Uuid::new_v4().to_string(),
                 role: MessageRole::System,
-                content: "<workspace_changes>\n- Modified: crates/codex-client/src/tui/mod.rs, README.md\n- Added: docs/notes.md\nAdjust your reasoning to the updated workspace before acting again.\n</workspace_changes>".into(),
+                content: "<workspace_changes>\n- Modified: crates/blazer-client/src/tui/mod.rs, README.md\n- Added: docs/notes.md\nAdjust your reasoning to the updated workspace before acting again.\n</workspace_changes>".into(),
                 thinking: None,
                 tools: Vec::new(),
                 attachments: Vec::new(),
@@ -388,7 +388,7 @@ mod tests {
 
         let summary = build_away_summary(&session, &messages, now).unwrap();
         assert!(summary.contains("Cambios externos recientes"));
-        assert!(summary.contains("crates/codex-client/src/tui/mod.rs"));
+        assert!(summary.contains("crates/blazer-client/src/tui/mod.rs"));
         assert!(summary.contains("docs/notes.md"));
     }
 }

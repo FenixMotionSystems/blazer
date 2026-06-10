@@ -171,11 +171,11 @@ async fn init_mcp() -> Option<(
 }
 
 // =============================================================================
-// Session metadata — stored in ~/.config/codex/codex/sessions/{uuid}.json
+// Session metadata — stored in ~/.config/blazer/blazer/sessions/{uuid}.json
 // Only metadata, never message content. Messages come from the JSONL.
 // =============================================================================
 
-/// Slim metadata file stored in ~/.config/codex/codex/sessions/{uuid}.json.
+/// Slim metadata file stored in ~/.config/blazer/blazer/sessions/{uuid}.json.
 /// The JSONL at ~/.blazer/workspaces/.../sessions/{uuid}/conversation.jsonl
 /// is the authoritative source of messages.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]

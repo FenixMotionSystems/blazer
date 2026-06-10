@@ -10,7 +10,7 @@ pub struct Config {
     #[serde(default)]
     pub storage: StorageConfig,
     #[serde(default)]
-    pub codex: CodexDispatchConfig,
+    pub blazer: BlazerDispatchConfig,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -78,8 +78,8 @@ pub struct StorageConfig {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct CodexDispatchConfig {
-    #[serde(default = "default_codex_url")]
+pub struct BlazerDispatchConfig {
+    #[serde(default = "default_blazer_url")]
     pub server_url: String,
     #[serde(default)]
     pub enabled: bool,
@@ -116,7 +116,7 @@ fn default_top_p() -> f32 {
 fn default_sessions_dir() -> String {
     "./data/chat-sessions".into()
 }
-fn default_codex_url() -> String {
+fn default_blazer_url() -> String {
     "ws://localhost:8080/ws".into()
 }
 
@@ -143,7 +143,7 @@ impl Default for Config {
             server: ServerConfig::default(),
             llm: LlmConfig::default(),
             storage: StorageConfig::default(),
-            codex: CodexDispatchConfig::default(),
+            blazer: BlazerDispatchConfig::default(),
         }
     }
 }
@@ -184,10 +184,10 @@ impl Default for StorageConfig {
     }
 }
 
-impl Default for CodexDispatchConfig {
+impl Default for BlazerDispatchConfig {
     fn default() -> Self {
         Self {
-            server_url: default_codex_url(),
+            server_url: default_blazer_url(),
             enabled: false,
         }
     }

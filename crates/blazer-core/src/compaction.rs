@@ -224,7 +224,7 @@ pub enum CompactionEvent {
 /// 2. New session file starts with the summary as first message
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionFileInfo {
-    /// Base path for session files (e.g., /data/matebook/cli/codex-project/)
+    /// Base path for session files (e.g., /data/matebook/cli/blazer-project/)
     pub base_path: String,
     /// Session ID (UUID)
     pub session_id: String,

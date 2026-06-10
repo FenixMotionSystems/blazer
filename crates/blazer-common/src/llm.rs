@@ -402,7 +402,7 @@ fn provider_catalog_paths(anchor: Option<&Path>) -> Vec<PathBuf> {
         };
         loop {
             paths.push(current.join(".blazer").join("providers.json"));
-            paths.push(current.join("codex-providers.json"));
+            paths.push(current.join("blazer-providers.json"));
             if !current.pop() {
                 break;
             }

@@ -41,7 +41,7 @@ pub enum WsEvent {
 }
 
 // =============================================================================
-// Dispatch Task (remote codex work)
+// Dispatch Task (remote blazer work)
 // =============================================================================
 
 #[derive(Clone, Debug, Serialize)]

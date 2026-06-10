@@ -278,7 +278,7 @@ pub struct ResolvedPermissions {
 /// Structure: /data/{device_name}/{app_id}/{project_name}/
 ///
 /// Examples:
-/// - /data/matebook/tui/codex-project/
+/// - /data/matebook/tui/blazer-project/
 /// - /data/desktop-windows/editor/my-web-app/
 /// - /data/matebook/web_ui/general-chat/
 pub fn resolve_session_path(req: &HandshakeRequest, data_root: &str) -> String {

@@ -502,7 +502,7 @@ fn cleanup_autonomous_repo_context(config: &Config, session_id: &str) {
         return;
     }
 
-    let branch = git_branch(&repo_dir).unwrap_or_else(|| format!("codex/{}", session_id));
+    let branch = git_branch(&repo_dir).unwrap_or_else(|| format!("blazer/{}", session_id));
     let manager = WorktreeManager::new(&project_root);
     let worktree = Worktree {
         branch: branch.clone(),
@@ -681,7 +681,7 @@ async fn ensure_session_metadata(
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter("codex_server=debug,tower_http=debug")
+        .with_env_filter("blazer_server=debug,tower_http=debug")
         .init();
 
     // Config resolution: explicit arg → CWD + ancestors → ~/.blazer/config.toml → defaults.
@@ -801,7 +801,7 @@ async fn main() -> Result<()> {
         };
         tokio::spawn(async move {
             // Migrate sessions from any old workspace-scoped path
-            // (e.g. worktrees/workspaces/opt-codex/sessions/web/ → sessions/web/)
+            // (e.g. worktrees/workspaces/opt-blazer/sessions/web/ → sessions/web/)
             let workspaces_root = worktrees_root.join("workspaces");
             if let Ok(entries) = std::fs::read_dir(&workspaces_root) {
                 for workspace in entries.flatten() {

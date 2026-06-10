@@ -15,7 +15,7 @@ pub fn load_dotenv_for_path(anchor: Option<&Path>) {
     }
 
     if let Some(home) = home_dir() {
-        candidates.push(home.join(".blazer").join("codex.env"));
+        candidates.push(home.join(".blazer").join("blazer.env"));
     }
 
     for candidate in candidates {

@@ -29,10 +29,10 @@ pub async fn create_dispatch(
     State(state): State<AppState>,
     Json(req): Json<DispatchRequest>,
 ) -> Result<(StatusCode, Json<DispatchTask>), (StatusCode, String)> {
-    if !state.config.codex.enabled {
+    if !state.config.blazer.enabled {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "Codex dispatch is not enabled. Set [codex] enabled = true in config.".into(),
+            "Blazer dispatch is not enabled. Set [blazer] enabled = true in config.".into(),
         ));
     }
 
@@ -53,7 +53,7 @@ pub async fn create_dispatch(
     // TODO: Spawn background worker that connects to blazer-server via WS
     // and sends the task. For now, just queues it.
     // The worker would:
-    // 1. Connect to state.config.codex.server_url via tokio-tungstenite
+    // 1. Connect to state.config.blazer.server_url via tokio-tungstenite
     // 2. Send a CreateSession + SendMessage
     // 3. Monitor progress, update dispatch_tasks status
     // 4. Broadcast WsEvent::DispatchStatus updates

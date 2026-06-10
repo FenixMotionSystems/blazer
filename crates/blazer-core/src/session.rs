@@ -955,7 +955,7 @@ pub fn migrate_flat_sessions(base_dir: &Path) -> anyhow::Result<usize> {
             std::fs::create_dir_all(&target_dir).and_then(|_| std::fs::rename(&path, &target_file))
         {
             eprintln!(
-                "[codex] migrate_flat_sessions: failed to migrate {} → {}: {}",
+                "[blazer] migrate_flat_sessions: failed to migrate {} → {}: {}",
                 path.display(),
                 target_file.display(),
                 e

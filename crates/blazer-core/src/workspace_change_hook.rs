@@ -308,7 +308,7 @@ fn should_skip_path(root: &Path, path: &Path) -> bool {
                 | ".next"
                 | ".cache"
                 | ".blazer"
-                | ".codex"
+                | ".blazer"
                 | ".claude"
         )
     })
