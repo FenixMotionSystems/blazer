@@ -839,7 +839,7 @@ impl App {
             .with_hook(Arc::new(user_hooks));
         if let Some(url) = server_tool_base_url {
             builder = builder.tool_runtime_hint(format!(
-                "When connected in server mode, web_search and web_fetch execute on the remote codex-server runtime at {}. Other tools continue using the local runtime unless a tool description says otherwise.",
+                "When connected in server mode, web_search and web_fetch execute on the remote blazer-server runtime at {}. Other tools continue using the local runtime unless a tool description says otherwise.",
                 url
             ));
         }
@@ -2299,7 +2299,7 @@ impl App {
                          /provider ...  — Configurar provider / credenciales\n\
                          /provider models — Listar modelos del provider activo\n\
                          /provider oracle [id|clear] — Ver/cambiar oracle provider (server mode)\n\
-                         /server <url>  — Guardar URL del codex-server\n\
+                         /server <url>  — Guardar URL del blazer-server\n\
                          /thinking /t   — Toggle pensamiento\n\
                          /attach /att   — Adjuntar imagen del portapapeles\n\
                          /attach <ruta> — Adjuntar imagen desde ruta de archivo\n\

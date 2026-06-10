@@ -317,34 +317,34 @@ pub async fn type_text(args: serde_json::Value) -> anyhow::Result<String> {
 #[cfg(not(feature = "computer-use"))]
 pub async fn take_screenshot(_args: serde_json::Value) -> anyhow::Result<String> {
     Err(anyhow::anyhow!(
-        "computer-use feature is not enabled. Rebuild codex-core with --features computer-use"
+        "computer-use feature is not enabled. Rebuild blazer-core with --features computer-use"
     ))
 }
 
 #[cfg(not(feature = "computer-use"))]
 pub async fn mouse_move(_args: serde_json::Value) -> anyhow::Result<String> {
     Err(anyhow::anyhow!(
-        "computer-use feature is not enabled. Rebuild codex-core with --features computer-use"
+        "computer-use feature is not enabled. Rebuild blazer-core with --features computer-use"
     ))
 }
 
 #[cfg(not(feature = "computer-use"))]
 pub async fn mouse_click(_args: serde_json::Value) -> anyhow::Result<String> {
     Err(anyhow::anyhow!(
-        "computer-use feature is not enabled. Rebuild codex-core with --features computer-use"
+        "computer-use feature is not enabled. Rebuild blazer-core with --features computer-use"
     ))
 }
 
 #[cfg(not(feature = "computer-use"))]
 pub async fn key_press(_args: serde_json::Value) -> anyhow::Result<String> {
     Err(anyhow::anyhow!(
-        "computer-use feature is not enabled. Rebuild codex-core with --features computer-use"
+        "computer-use feature is not enabled. Rebuild blazer-core with --features computer-use"
     ))
 }
 
 #[cfg(not(feature = "computer-use"))]
 pub async fn type_text(_args: serde_json::Value) -> anyhow::Result<String> {
     Err(anyhow::anyhow!(
-        "computer-use feature is not enabled. Rebuild codex-core with --features computer-use"
+        "computer-use feature is not enabled. Rebuild blazer-core with --features computer-use"
     ))
 }

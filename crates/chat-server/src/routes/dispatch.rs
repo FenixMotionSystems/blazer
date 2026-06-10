@@ -21,10 +21,10 @@ pub struct DispatchRequest {
 // Handlers
 // ---------------------------------------------------------------------------
 
-/// POST /api/dispatch — dispatch work to codex-server (remote agent mode).
+/// POST /api/dispatch — dispatch work to blazer-server (remote agent mode).
 ///
 /// Creates a task, queues it, and spawns a background worker that communicates
-/// with the codex-server via WebSocket. Returns 202 with the task info.
+/// with the blazer-server via WebSocket. Returns 202 with the task info.
 pub async fn create_dispatch(
     State(state): State<AppState>,
     Json(req): Json<DispatchRequest>,
@@ -50,7 +50,7 @@ pub async fn create_dispatch(
         tasks.insert(task.task_id.clone(), task.clone());
     }
 
-    // TODO: Spawn background worker that connects to codex-server via WS
+    // TODO: Spawn background worker that connects to blazer-server via WS
     // and sends the task. For now, just queues it.
     // The worker would:
     // 1. Connect to state.config.codex.server_url via tokio-tungstenite

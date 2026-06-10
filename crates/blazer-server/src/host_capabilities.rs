@@ -66,7 +66,7 @@ fn memory_title(content: &str, path: &std::path::Path) -> String {
         })
 }
 
-/// True for surfaces that embed codex-core locally (TUI, FenixPad).
+/// True for surfaces that embed blazer-core locally (TUI, FenixPad).
 /// These clients store sessions locally (~/.blazer/…), operate directly in
 /// projectRoot, and must NOT see server-internal storage paths or the
 /// blazer-remote session repo worktree.

@@ -1,4 +1,4 @@
-//! codex-server configuration (loaded from TOML).
+//! blazer-server configuration (loaded from TOML).
 
 use anyhow::{Context, Result};
 use blazer_common::llm::load_direct_provider_catalog;

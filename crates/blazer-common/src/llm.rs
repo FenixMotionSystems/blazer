@@ -622,10 +622,10 @@ impl Default for ProviderConfig {
 }
 
 /// Normalize a Blazer/Codex server URL into the OpenAI-compatible relay base
-/// URL exposed by `codex-server`.
+/// URL exposed by `blazer-server`.
 ///
-/// Local surfaces such as the TUI and FenixPad embed `codex-core` directly but
-/// may still use a remote `codex-server` as the LLM endpoint. This keeps that
+/// Local surfaces such as the TUI and FenixPad embed `blazer-core` directly but
+/// may still use a remote `blazer-server` as the LLM endpoint. This keeps that
 /// recipe shared instead of duplicating it per UI.
 pub fn server_relay_base_url(server_url: &str) -> Result<String> {
     let base = server_url.trim().trim_end_matches('/');
@@ -641,7 +641,7 @@ pub fn server_relay_base_url(server_url: &str) -> Result<String> {
 }
 
 /// Build the shared provider config for local-agent surfaces that route LLM
-/// traffic through a `codex-server` relay.
+/// traffic through a `blazer-server` relay.
 ///
 /// This is intentionally OpenAI-compatible and keyless: auth, if any, belongs at
 /// the server boundary. The server then resolves its active backend provider.

@@ -72,7 +72,7 @@ pub struct UserAgentProfile {
 }
 
 /// Parsed from `[agent.defaults]` and `[agent.<type>]` TOML sections by each surface.
-/// `codex-core` never reads files — surfaces construct this and pass it to `AgentBuilder`.
+/// `blazer-core` never reads files — surfaces construct this and pass it to `AgentBuilder`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UserAgentGenerationConfig {
     #[serde(default)]

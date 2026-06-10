@@ -1,9 +1,9 @@
 //! Config I/O for `/agents` modal.
 //!
-//! Reads and writes `[agents.<name>]` sections in the codex-server config
+//! Reads and writes `[agents.<name>]` sections in the blazer-server config
 //! TOML, preserving comments and formatting via `toml_edit::DocumentMut`.
 //!
-//! Path resolution matches `codex-server::Config::find_config_file`:
+//! Path resolution matches `blazer-server::Config::find_config_file`:
 //!   1. CWD walk for `blazer-server.toml`
 //!   2. Fallback `~/.blazer/config.toml`
 //! When no file exists, we materialise the fallback path on first write.
@@ -58,8 +58,8 @@ impl From<std::io::Error> for AgentsConfigError {
     }
 }
 
-/// Resolve the codex-server config path. Mirrors the cwd-walk + global
-/// fallback used by `codex-server::Config::find_config_file`. When no
+/// Resolve the blazer-server config path. Mirrors the cwd-walk + global
+/// fallback used by `blazer-server::Config::find_config_file`. When no
 /// file currently exists, returns the global fallback path so callers
 /// can use it as the write destination.
 pub fn config_path() -> PathBuf {

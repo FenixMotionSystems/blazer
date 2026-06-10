@@ -159,7 +159,7 @@ pub async fn relay_chat_completions(
 /// errors as message strings — there are no HTTP headers reachable here, so
 /// `Retry-After` parsing isn't usable at this layer. We fall back to the
 /// exponential-backoff schedule. The header-aware `parse_retry_after` helper
-/// exists in `codex-common::retry` for future use when the trait grows richer
+/// exists in `blazer-common::retry` for future use when the trait grows richer
 /// error metadata (or for the raw `reqwest` retry loops inside provider
 /// clients, which we intentionally leave untouched per task scope).
 async fn stream_with_retry(

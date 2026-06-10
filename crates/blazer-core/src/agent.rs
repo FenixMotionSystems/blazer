@@ -2417,7 +2417,7 @@ impl Agent {
         let oracle = match &self.oracle_provider {
             Some(p) => Arc::clone(p),
             None => {
-                return "oracle_call: no oracle provider configured. Add an 'oracle_provider' key to [backend] in your codex-server.toml pointing to a cloud provider (e.g. anthropic, openai).".to_string();
+                return "oracle_call: no oracle provider configured. Add an 'oracle_provider' key to [backend] in your blazer-server.toml pointing to a cloud provider (e.g. anthropic, openai).".to_string();
             }
         };
 

@@ -4,13 +4,13 @@ use tokio::sync::Mutex;
 
 use crate::tools::bash::PersistentShell;
 
-// Re-export tool types from codex-common (single source of truth)
+// Re-export tool types from blazer-common (single source of truth)
 pub use blazer_common::tools::{
     AppSettings, AppToolConfig, BashConfig, BashPermission, PermissionEvaluator, PermissionResult,
     ProjectToolConfig, SecurityRules, ToolType,
 };
 
-// Re-export execution types from codex-common protocol (also single source)
+// Re-export execution types from blazer-common protocol (also single source)
 pub use blazer_common::protocol::{ToolExecution, ToolExecutionResult, ToolMetadata, ToolStatus};
 
 pub use search::McpToolEntry;
@@ -416,7 +416,7 @@ impl ToolExecutor {
             .lock()
             .unwrap()
             .clone()
-            .ok_or_else(|| anyhow::anyhow!("No remote codex-server URL configured for server-side tool execution"))?;
+            .ok_or_else(|| anyhow::anyhow!("No remote blazer-server URL configured for server-side tool execution"))?;
         let url = format!("{}/api/tools/execute", base_url);
         let response = reqwest::Client::new()
             .post(url)
@@ -426,13 +426,13 @@ impl ToolExecutor {
             })
             .send()
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to reach remote codex-server tool runtime: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("Failed to reach remote blazer-server tool runtime: {}", e))?;
 
         let status = response.status();
         let payload = response
             .json::<RemoteToolExecuteResponse>()
             .await
-            .map_err(|e| anyhow::anyhow!("Remote codex-server returned an invalid tool response: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("Remote blazer-server returned an invalid tool response: {}", e))?;
 
         if !status.is_success() || !payload.success {
             return Err(anyhow::anyhow!(

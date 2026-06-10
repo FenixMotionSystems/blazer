@@ -24,7 +24,7 @@ mod demo;
 #[tokio::main]
 async fn main() -> Result<()> {
     // File logger — writes to ~/.blazer/tui.log so the TUI screen isn't polluted.
-    // Enable with: RUST_LOG=debug cargo run -p codex-client
+    // Enable with: RUST_LOG=debug cargo run -p blazer-client
     // Tail live:   tail -f ~/.blazer/tui.log
     let log_path = dirs::home_dir()
         .unwrap_or_else(std::env::temp_dir)

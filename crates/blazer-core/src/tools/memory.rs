@@ -45,7 +45,7 @@ fn memory_dirs_from_manifest(
     )
 }
 
-/// Return the directory the loader (`crates/codex-common/src/agentsmd.rs`)
+/// Return the directory the loader (`crates/blazer-common/src/agentsmd.rs`)
 /// reads from for a given local scope.
 ///
 /// Conventions (see `load_all_memory_files_from`):

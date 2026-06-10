@@ -14,8 +14,8 @@ use axum::{
     Json,
 };
 use blazer_core::{
-    cleanup_tool_output_session, load_session_index_in_dir, remove_from_session_index_in_dir,
-    session_dir,
+    cleanup_tool_output_session, load_protocol_sessions, load_session_index_in_dir,
+    remove_from_session_index_in_dir, session_dir,
 };
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
@@ -33,6 +33,16 @@ pub async fn list_sessions_handler(State(state): State<Arc<crate::AppState>>) ->
     let dir = sessions_dir(&state.config);
     match load_session_index_in_dir(&dir) {
         Ok(mut entries) => {
+            // The on-disk index predates ephemeral sessions and can contain
+            // stale incognito entries. Protocol loading is authoritative and
+            // deliberately excludes ephemeral sessions.
+            if let Ok(visible_sessions) = load_protocol_sessions(&dir) {
+                let visible_ids = visible_sessions
+                    .into_iter()
+                    .map(|session| session.id)
+                    .collect::<std::collections::HashSet<_>>();
+                entries.retain(|entry| visible_ids.contains(&entry.id));
+            }
             entries.sort_by(|a, b| b.last_updated.cmp(&a.last_updated));
             Json(json!({ "sessions": entries })).into_response()
         }
