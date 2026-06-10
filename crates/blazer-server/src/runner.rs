@@ -70,6 +70,30 @@ pub async fn ensure_workspace_for_session(session_id: &str) -> Option<RunnerWork
     }
 }
 
+/// Fetch the workspace's living skill doc (`WORKSPACE.md`) so it can be injected
+/// into host capabilities — the agent reads "how to use this workspace, what's
+/// here, known issues" up front instead of re-discovering it. Best-effort: any
+/// failure (or an empty doc) yields `None`.
+pub async fn fetch_workspace_doc(ws: &RunnerWorkspace) -> Option<String> {
+    let client = reqwest::Client::new();
+    let mut req = client
+        .get(format!("{}/workspace/{}/doc", ws.base_url, ws.workspace_id))
+        .timeout(std::time::Duration::from_secs(10));
+    if let Some(token) = runner_token() {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let value: Value = resp.json().await.ok()?;
+    value
+        .get("doc")
+        .and_then(|d| d.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty())
+}
+
 async fn create_workspace(base_url: &str, session_id: &str) -> Result<String> {
     // Ephemeral so the idle reaper cleans it up; the `repo_analysis` profile seeds
     // a WORKSPACE.md and signals "clone & investigate" as the default intent.

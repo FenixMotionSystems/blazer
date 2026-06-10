@@ -270,6 +270,7 @@ pub async fn persist(args: &Value, manifest: Option<&str>) -> Result<String> {
         "name": payload.get("name"),
         "notes": [
             "This workspace is now persistent — it will no longer be garbage-collected.",
+            "Bring WORKSPACE.md (the workspace's skill doc) up to date so it records what's here, how to use it, and any gotchas for next time.",
             "Consider saving a short reusable recipe with skill_write(category='workspace') describing what this workspace is for and its setup steps.",
         ],
     });

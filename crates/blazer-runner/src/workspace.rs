@@ -150,6 +150,18 @@ impl Store {
         Ok(())
     }
 
+    /// Read the workspace's living skill document (`WORKSPACE.md`) if present.
+    /// This is the "how to use this workspace, what's here, known issues" doc the
+    /// agent maintains; the server injects it into host capabilities on re-entry.
+    pub fn read_doc(&self, id: &str) -> Result<Option<String>> {
+        Self::ensure_valid_id(id)?;
+        match std::fs::read_to_string(self.ws_dir(id).join("WORKSPACE.md")) {
+            Ok(s) => Ok(Some(s)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Promote an ephemeral workspace to persistent: it stops being garbage-
     /// collected and (optionally) gets a friendly name. This is the mechanic
     /// behind "this throwaway workspace turned out useful — keep it".
@@ -254,6 +266,17 @@ mod tests {
         assert!(remaining.contains(&persistent.id));
         assert!(remaining.contains(&fresh.id));
         assert!(!remaining.contains(&stale.id));
+    }
+
+    #[test]
+    fn read_doc_returns_seeded_skill_then_none_without_profile() {
+        let dir = tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let with = store.create(None, Kind::Ephemeral, Some("docs".into())).unwrap();
+        let doc = store.read_doc(&with.id).unwrap().expect("seeded doc");
+        assert!(doc.contains("Self-improvement log"));
+        let without = store.create(None, Kind::Ephemeral, None).unwrap();
+        assert!(store.read_doc(&without.id).unwrap().is_none());
     }
 
     #[test]

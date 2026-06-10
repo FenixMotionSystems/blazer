@@ -51,7 +51,24 @@ impl Profile {
              preview into `artifacts/` (e.g. a `vis_*` render, a matplotlib `savefig`, a\n\
              PDF first page). Blazer's vision then *sees* the real output, so the next\n\
              message already reflects what was produced — and \"that's not what I expected\"\n\
-             gets caught by the model, not just by you.\n",
+             gets caught by the model, not just by you.\n\n\
+             ---\n\
+             ## What's here\n\n\
+             _Maintained by the agent._ Record what this workspace already contains so a\n\
+             future visit doesn't re-discover it: cloned repos (and where), installed\n\
+             toolchains/venvs, generated artifacts, important scratch files.\n\n\
+             - _(nothing recorded yet — fill this in as you set things up)_\n\n\
+             ## Known issues / gotchas\n\n\
+             _Maintained by the agent._ Things that bit you and how you worked around them\n\
+             (a flag that's needed, a package that must be pinned, a path that's odd).\n\n\
+             - _(none yet)_\n\n\
+             ## Self-improvement log\n\n\
+             _Maintained by the agent._ Append a dated line whenever you learn something\n\
+             that makes this workspace faster or safer to use next time.\n\n\
+             - _(empty)_\n\n\
+             > **This file is the workspace's skill.** Treat it like a `SKILL.md`: read it\n\
+             > before you start, and keep it current as you work — it is what you (or another\n\
+             > agent) will rely on next time instead of re-investigating from scratch.\n",
             title = self.title,
             description = self.description,
             kind = self.recommended_kind,

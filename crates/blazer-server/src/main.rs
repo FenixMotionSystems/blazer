@@ -3568,6 +3568,12 @@ async fn handle_client_message(
             } else {
                 None
             };
+            // The workspace's living skill doc (WORKSPACE.md) — injected so the agent
+            // reads "how to use this, what's here, known issues" before acting.
+            let runner_doc = match runner_workspace.as_ref() {
+                Some(ws) => runner::fetch_workspace_doc(ws).await,
+                None => None,
+            };
             let host_capabilities_manifest = build_host_capabilities_manifest(
                 &state.config,
                 &backend_routes,
@@ -3577,6 +3583,7 @@ async fn handle_client_message(
                 runner_workspace
                     .as_ref()
                     .map(|r| (r.base_url.as_str(), r.workspace_id.as_str())),
+                runner_doc.as_deref(),
             );
             let host_capabilities_prompt_hint =
                 build_host_capabilities_prompt_hint(&host_capabilities_manifest);

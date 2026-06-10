@@ -47,6 +47,17 @@ pub async fn delete_workspace(State(store): State<Store>, Path(id): Path<String>
     }
 }
 
+/// Read the workspace's living skill doc (`WORKSPACE.md`).
+pub async fn get_workspace_doc(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+) -> impl axum::response::IntoResponse {
+    match store.read_doc(&id) {
+        Ok(doc) => (StatusCode::OK, Json(json!({ "doc": doc }))),
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct PersistReq { pub name: Option<String> }
 

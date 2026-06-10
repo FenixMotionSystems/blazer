@@ -328,6 +328,9 @@ pub fn build_host_capabilities_manifest(
     workload: PromptWorkload,
     session_id: Option<&str>,
     runner: Option<(&str, &str)>,
+    // The workspace's living skill doc (`WORKSPACE.md`), if any — injected so the
+    // agent reads "how to use this, what's here, known issues" before acting.
+    runner_doc: Option<&str>,
 ) -> Value {
     let backend = &routes.agent;
     let fim_backend = &routes.fim;
@@ -773,9 +776,19 @@ pub fn build_host_capabilities_manifest(
                     {"id": "go", "for": "Go", "tools": "go, gofmt"},
                     {"id": "compile", "for": "C/C++/Rust (ephemeral)", "tools": "gcc, g++, make, cargo, rustc"}
                 ],
-                "lifecycle": "This workspace is EPHEMERAL — it is garbage-collected when idle. If it turns out reusable (configured repo, installed toolchain, useful state), propose keeping it to the user, then call workspace_persist(name?) — the approval prompt is their accept. After persisting, save a short reusable recipe with skill_write(category='workspace') describing what it's for and its setup steps.",
+                "lifecycle": "This workspace is EPHEMERAL — it is garbage-collected when idle. If it turns out reusable (configured repo, installed toolchain, useful state), propose keeping it to the user, then call workspace_persist(name?) — the approval prompt is their accept. When you persist, first bring WORKSPACE.md (the workspace's skill doc) up to date so it reflects the kept state, and also save a short reusable recipe with skill_write(category='workspace') describing what it's for and its setup steps.",
                 "heavyToolsNote": "Heavy/specialised tools (LaTeX, KiCad/EDA, FreeCAD/OpenSCAD CAD) are not preinstalled; they are separate ephemeral recipes — mention them to the user rather than trying to apt-install inside the jail (the system is read-only there).",
-                "readTools": "read_file/list_dir/grep target uploaded attachments on the server, NOT this workspace. To read or search the cloned code, always use workspace_exec (cat/ls/rg/bat/tree)."
+                "readTools": "read_file/list_dir/grep target uploaded attachments on the server, NOT this workspace. To read or search the cloned code, always use workspace_exec (cat/ls/rg/bat/tree).",
+                // The workspace's own skill document — treat it like a SKILL.md.
+                "skill": {
+                    "file": "WORKSPACE.md",
+                    "summary": "This workspace carries a living skill doc that records what it's for, what's already here (cloned repos, installed toolchains, artifacts), known gotchas and a self-improvement log.",
+                    "howToUse": [
+                        "READ it before acting — it's the workspace's memory of itself, so you don't re-investigate from scratch.",
+                        "KEEP it current: when you set something up, hit a gotcha, or learn a faster path, update WORKSPACE.md (workspace_exec writing the file). On persist, make sure it reflects the kept state.",
+                    ],
+                    "current": runner_doc,
+                }
             }));
         }
     }
