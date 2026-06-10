@@ -61,3 +61,10 @@ node_modules/
 docs/porting/
 docs/research/
 docs/architecture/SESSION_MEMORY_ARCHITECTURE.md
+
+# Local-only MCP server (dogfooding harness, not shipped)
+crates/blazer-mcp-server/
+.mcp.json
+docs/superpowers/
+docs/porting/
+docs/research/
