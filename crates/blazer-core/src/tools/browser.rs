@@ -9,6 +9,12 @@ use chromiumoxide::page::ScreenshotParams;
 
 static BROWSER_ENABLED: AtomicBool = AtomicBool::new(false);
 
+/// Serializes tests that mutate the process-global browser flag, so parallel test
+/// threads (within one test binary) don't observe each other's transient state.
+/// Test-only; the product never needs it.
+#[cfg(test)]
+pub(crate) static BROWSER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn enable_browser() {
     BROWSER_ENABLED.store(true, Ordering::Relaxed);
 }
@@ -191,6 +197,7 @@ mod tests {
 
     #[test]
     fn enable_disable_toggle() {
+        let _g = BROWSER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         disable_browser();
         assert!(!is_browser_enabled());
         enable_browser();

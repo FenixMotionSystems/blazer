@@ -324,7 +324,10 @@ mod tests {
 
     #[test]
     fn browser_tools_hidden_when_disabled() {
-        // browser is disabled by default in tests
+        let _g = crate::tools::browser::BROWSER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::tools::browser::disable_browser();
         let tools = default_prompt_tools(None, Some(PromptWorkload::Coding));
         assert!(!tools.contains(&ToolType::BrowserOpen));
         assert!(!tools.contains(&ToolType::BrowserClose));
@@ -332,6 +335,9 @@ mod tests {
 
     #[test]
     fn browser_tools_hidden_from_web_even_if_enabled() {
+        let _g = crate::tools::browser::BROWSER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         crate::tools::browser::enable_browser();
         let tools = default_prompt_tools(Some("web"), Some(PromptWorkload::Chat));
         assert!(!tools.contains(&ToolType::BrowserOpen));
@@ -340,6 +346,9 @@ mod tests {
 
     #[test]
     fn browser_tools_exposed_when_enabled_on_tui() {
+        let _g = crate::tools::browser::BROWSER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         crate::tools::browser::enable_browser();
         let tools = default_prompt_tools(Some("tui"), None);
         assert!(tools.contains(&ToolType::BrowserOpen));
