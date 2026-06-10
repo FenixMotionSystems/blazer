@@ -57,6 +57,17 @@
     fetchGithubAccounts();
   });
 
+  // Once an account is linked, auto-load its repos so the form shows the repo
+  // picker (not the free-text fallback). Without this, a connected user could land
+  // on the raw "github.com/user/repo" input and have to click "Sync repos" by hand.
+  let _autoReposFetched = false;
+  $effect(() => {
+    if (app.githubAccounts.length > 0 && app.githubRepos.length === 0 && !_autoReposFetched) {
+      _autoReposFetched = true;
+      fetchGithubRepos(app.githubAccounts[0].login);
+    }
+  });
+
   function launch() {
     if (!prompt.trim()) return;
     const launchSessionId = app.activeChatId ?? crypto.randomUUID();
