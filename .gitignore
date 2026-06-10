@@ -52,3 +52,6 @@ qa_blazer_*.json
 *.dylib
 *.dll
 *.exe
+
+# Node deps (never commit)
+node_modules/
