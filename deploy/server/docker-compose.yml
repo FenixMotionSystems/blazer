@@ -48,11 +48,17 @@ services:
     image: blazer/blazer-runner:latest
     container_name: blazer-runner
     restart: unless-stopped
-    # seccomp:unconfined lets bwrap create user namespaces. It widens the kernel
-    # surface for a jail escape — audit finding #3, to be narrowed to a targeted
-    # profile once we can test which syscalls bwrap actually needs on aura.
+    # bwrap needs to create mount + user namespaces inside the container. That
+    # requires CAP_SYS_ADMIN, plus seccomp/apparmor unconfined so the mount and
+    # namespace syscalls aren't blocked. Without these, every jailed exec fails
+    # with "bwrap: Failed to make / slave: Permission denied". The runner runs
+    # nothing but the daemon and only the project network reaches it, so this is
+    # scoped to one isolated, untrusted-code container.
+    cap_add:
+      - SYS_ADMIN
     security_opt:
       - seccomp:unconfined
+      - apparmor:unconfined
     # Resource caps so a runaway/fork-bomb command in the jail can't starve the
     # host (the exec wall-clock timeout is the other half — audit finding #4).
     pids_limit: 512

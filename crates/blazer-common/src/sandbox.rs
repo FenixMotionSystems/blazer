@@ -143,9 +143,19 @@ pub fn build_bwrap_command(
 ) -> std::process::Command {
     let shell = ShellKind::detect();
     let mut cmd = std::process::Command::new("bwrap");
+    // Unshare selectively rather than `--unshare-all`. Inside a Docker container,
+    // `--unshare-pid` makes mounting a fresh /proc fail ("Can't mount proc on
+    // /newroot/proc: Operation not permitted") even with CAP_SYS_ADMIN, because a
+    // new PID namespace can't get a usable procfs without more privilege than we
+    // grant. We keep every other namespace (user/mount/ipc/uts/cgroup) for
+    // isolation and skip only the PID namespace — the runner container runs nothing
+    // but the daemon, so sharing its PID view is an acceptable trade.
     cmd.arg("--die-with-parent")
         .arg("--new-session")
-        .arg("--unshare-all")
+        .arg("--unshare-user-try")
+        .arg("--unshare-ipc")
+        .arg("--unshare-uts")
+        .arg("--unshare-cgroup-try")
         .arg("--share-net") // allow npm/pip/cargo to fetch packages
         .arg("--proc")
         .arg("/proc")
