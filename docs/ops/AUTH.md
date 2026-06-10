@@ -2,11 +2,11 @@
 
 Blazer separates provider routing/configuration from provider credentials.
 
-- Provider catalogs live in `providers.json`-style files or in `codex-server.toml`
+- Provider catalogs live in `providers.json`-style files or in `blazer-server.toml`
 - Credentials live in a dedicated auth store
 - The same auth store can be shared by the server and embedded/native apps, while still keeping credentials separated by namespace
 
-This matches the general shape used by tools like Claurst and OpenCode: config is data-driven, and secrets are stored separately.
+This is a common shape for local-first tools: config is data-driven, and secrets are stored separately.
 
 ## Auth Store Path
 

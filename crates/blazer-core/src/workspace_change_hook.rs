@@ -18,8 +18,8 @@ const MAX_DIFF_LINES_PER_HINT: usize = 8;
 
 // Hard caps so a snapshot from an unbounded root (running blazer from $HOME or /)
 // can't balloon RAM: the change-detector reads a text excerpt of every file, so an
-// uncapped walk over a huge tree grows to GBs. Bound it the way opencode (slice/
-// limit) and claurst (LRU 100 files / 25 MB) bound theirs.
+// uncapped walk over a huge tree grows to GBs. Cap the file count and the total
+// excerpt bytes.
 const MAX_SNAPSHOT_FILES: usize = 8_000;
 const MAX_SNAPSHOT_EXCERPT_BYTES: usize = 24 * 1024 * 1024; // ~24 MB of excerpts total
 const MAX_SNAPSHOT_DEPTH: usize = 24;

@@ -55,3 +55,9 @@ qa_blazer_*.json
 
 # Node deps (never commit)
 node_modules/
+
+
+# Internal competitor-research / porting notes (kept local, not public)
+docs/porting/
+docs/research/
+docs/architecture/SESSION_MEMORY_ARCHITECTURE.md

@@ -10,7 +10,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 /// Shared text formatting helpers for the TUI transcript and input widgets.
 ///
 /// This intentionally lives outside `mod.rs` so we can keep growing it toward a
-/// richer renderer like the Claurst message pipeline without burying layout
+/// richer renderer without burying layout
 /// logic inside the event loop.
 ///
 /// TODO(blazer): finish emoji-perfect cursor/selection handling by moving the
