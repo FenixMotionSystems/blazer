@@ -158,6 +158,7 @@ fn available_host_tools_json(
             ToolType::ReadFile,
             ToolType::ListDir,
             ToolType::WorkspaceExec,
+            ToolType::WorkspacePersist,
             ToolType::ArtifactList,
             ToolType::ArtifactRead,
             ToolType::ArtifactPublish,
@@ -772,6 +773,7 @@ pub fn build_host_capabilities_manifest(
                     {"id": "go", "for": "Go", "tools": "go, gofmt"},
                     {"id": "compile", "for": "C/C++/Rust (ephemeral)", "tools": "gcc, g++, make, cargo, rustc"}
                 ],
+                "lifecycle": "This workspace is EPHEMERAL — it is garbage-collected when idle. If it turns out reusable (configured repo, installed toolchain, useful state), propose keeping it to the user, then call workspace_persist(name?) — the approval prompt is their accept. After persisting, save a short reusable recipe with skill_write(category='workspace') describing what it's for and its setup steps.",
                 "heavyToolsNote": "Heavy/specialised tools (LaTeX, KiCad/EDA, FreeCAD/OpenSCAD CAD) are not preinstalled; they are separate ephemeral recipes — mention them to the user rather than trying to apt-install inside the jail (the system is read-only there).",
                 "readTools": "read_file/list_dir/grep target uploaded attachments on the server, NOT this workspace. To read or search the cloned code, always use workspace_exec (cat/ls/rg/bat/tree)."
             }));

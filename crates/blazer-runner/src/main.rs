@@ -53,6 +53,7 @@ async fn main() -> anyhow::Result<()> {
     let protected = Router::new()
         .route("/workspaces", get(api::list_workspaces).post(api::create_workspace))
         .route("/workspace/:id", axum::routing::delete(api::delete_workspace))
+        .route("/workspace/:id/persist", axum::routing::post(api::persist_workspace))
         .route("/profiles", get(api::list_profiles))
         .route("/recipes", get(api::list_recipes))
         .route("/clone", axum::routing::post(api::clone_repo))

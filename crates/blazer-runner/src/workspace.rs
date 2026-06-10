@@ -150,6 +150,26 @@ impl Store {
         Ok(())
     }
 
+    /// Promote an ephemeral workspace to persistent: it stops being garbage-
+    /// collected and (optionally) gets a friendly name. This is the mechanic
+    /// behind "this throwaway workspace turned out useful — keep it".
+    pub fn promote(&self, id: &str, name: Option<String>) -> Result<WorkspaceMeta> {
+        Self::ensure_valid_id(id)?;
+        let mut metas = self.list()?;
+        let m = metas
+            .iter_mut()
+            .find(|m| m.id == id)
+            .ok_or_else(|| anyhow::anyhow!("workspace {id} not found"))?;
+        m.kind = Kind::Persistent;
+        if let Some(name) = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) {
+            m.name = Some(name);
+        }
+        m.last_used_at = chrono::Utc::now().to_rfc3339();
+        let updated = m.clone();
+        self.upsert_index(&updated)?;
+        Ok(updated)
+    }
+
     fn upsert_index(&self, meta: &WorkspaceMeta) -> Result<()> {
         let _g = self.index_lock.lock().unwrap();
         let p = self.index_path();
@@ -234,6 +254,28 @@ mod tests {
         assert!(remaining.contains(&persistent.id));
         assert!(remaining.contains(&fresh.id));
         assert!(!remaining.contains(&stale.id));
+    }
+
+    #[test]
+    fn promote_makes_ephemeral_persistent_and_survives_reap() {
+        let dir = tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let ws = store.create(None, Kind::Ephemeral, None).unwrap();
+        // Backdate it well past any TTL.
+        {
+            let mut metas = store.list().unwrap();
+            let m = metas.iter_mut().find(|m| m.id == ws.id).unwrap();
+            m.last_used_at = (chrono::Utc::now() - chrono::Duration::hours(48)).to_rfc3339();
+            let clone = m.clone();
+            store.upsert_index(&clone).unwrap();
+        }
+        let promoted = store.promote(&ws.id, Some("keeper".into())).unwrap();
+        assert_eq!(promoted.kind, Kind::Persistent);
+        assert_eq!(promoted.name.as_deref(), Some("keeper"));
+        // Now a reap with a tiny TTL must NOT evict it (it's persistent).
+        let reaped = store.reap(1, None).unwrap();
+        assert!(!reaped.contains(&ws.id));
+        assert!(store.list().unwrap().iter().any(|m| m.id == ws.id));
     }
 
     #[test]

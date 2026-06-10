@@ -48,6 +48,21 @@ pub async fn delete_workspace(State(store): State<Store>, Path(id): Path<String>
 }
 
 #[derive(Deserialize)]
+pub struct PersistReq { pub name: Option<String> }
+
+/// Promote an ephemeral workspace to persistent (stops being garbage-collected).
+pub async fn persist_workspace(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(req): Json<PersistReq>,
+) -> impl axum::response::IntoResponse {
+    match store.promote(&id, req.name) {
+        Ok(meta) => (StatusCode::OK, Json(json!(meta))),
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error": e.to_string()}))),
+    }
+}
+
+#[derive(Deserialize)]
 pub struct CloneReq { pub workspace_id: String, pub repo_url: String }
 
 pub async fn clone_repo(State(store): State<Store>, Json(req): Json<CloneReq>) -> impl axum::response::IntoResponse {

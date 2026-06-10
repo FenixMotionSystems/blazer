@@ -223,6 +223,59 @@ async fn execute_via_runner(
     Ok(serde_json::to_string_pretty(&record)?)
 }
 
+/// Promote the current (ephemeral) runner workspace to persistent so it stops
+/// being garbage-collected. The agent calls this after proposing it to the user;
+/// because the tool is permissioned, the approval prompt *is* the user's accept.
+pub async fn persist(args: &Value, manifest: Option<&str>) -> Result<String> {
+    let Some(runner) = parse_runner(manifest) else {
+        bail!("workspace_persist is only available for a runner-backed workspace");
+    };
+    let name = args
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let token = std::env::var("BLAZER_RUNNER_TOKEN")
+        .ok()
+        .filter(|t| !t.trim().is_empty());
+    let mut body = serde_json::json!({});
+    if let Some(name) = name {
+        body["name"] = Value::String(name.to_string());
+    }
+
+    let client = reqwest::Client::new();
+    let mut req = client
+        .post(format!("{}/workspace/{}/persist", runner.base_url, runner.workspace_id))
+        .timeout(Duration::from_secs(20))
+        .json(&body);
+    if let Some(token) = token {
+        req = req.bearer_auth(token);
+    }
+    let response = req
+        .send()
+        .await
+        .with_context(|| format!("reaching blazer-runner at {}", runner.base_url))?;
+    let status = response.status();
+    let payload: Value = response.json().await.context("runner returned non-JSON")?;
+    if !status.is_success() {
+        let err = payload.get("error").and_then(|e| e.as_str()).unwrap_or("unknown");
+        bail!("workspace_persist failed: {err}");
+    }
+
+    let record = serde_json::json!({
+        "status": "ok",
+        "persisted": true,
+        "workspaceId": runner.workspace_id,
+        "name": payload.get("name"),
+        "notes": [
+            "This workspace is now persistent — it will no longer be garbage-collected.",
+            "Consider saving a short reusable recipe with skill_write(category='workspace') describing what this workspace is for and its setup steps.",
+        ],
+    });
+    Ok(serde_json::to_string_pretty(&record)?)
+}
+
 fn blocked_workspace_command(command: &str) -> Option<&'static str> {
     let lowered = command.trim_start().to_lowercase();
     [

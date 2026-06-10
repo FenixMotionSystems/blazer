@@ -54,6 +54,11 @@ pub enum ToolType {
     /// constrained process environment and profile-aware default directories.
     WorkspaceExec,
 
+    /// Promote the current ephemeral runner workspace to persistent so it is kept
+    /// (no longer garbage-collected) — used when a throwaway workspace turns out
+    /// reusable. Only meaningful for a runner-backed (web) workspace.
+    WorkspacePersist,
+
     /// List published artifacts available in the current session workspace.
     ArtifactList,
 
@@ -275,6 +280,7 @@ impl ToolType {
             Self::Bash => "bash",
             Self::Git => "git",
             Self::WorkspaceExec => "workspace_exec",
+            Self::WorkspacePersist => "workspace_persist",
             Self::ArtifactList => "artifact_list",
             Self::ArtifactRead => "artifact_read",
             Self::ArtifactPublish => "artifact_publish",
@@ -351,6 +357,9 @@ impl ToolType {
             "glob" | "find" | "Glob" => Some(Self::Glob),
             "bash" | "shell" | "Bash" | "terminal" => Some(Self::Bash),
             "git" | "Git" => Some(Self::Git),
+            "workspace_persist" | "WorkspacePersist" | "persist_workspace" => {
+                Some(Self::WorkspacePersist)
+            }
             "workspace_exec" | "WorkspaceExec" | "workspace" | "sandbox_exec" => {
                 Some(Self::WorkspaceExec)
             }
@@ -437,6 +446,9 @@ impl ToolType {
             Self::Glob => "Find files by glob pattern (e.g., '**/*.rs', 'src/**/*.ts')",
             Self::Bash => "Execute a shell command with configurable timeout",
             Self::Git => "Execute git operations (status, diff, log, commit, etc.)",
+            Self::WorkspacePersist => {
+                "Keep the current (ephemeral) workspace: promote it to persistent so it is not garbage-collected. Use after the user agrees it's worth keeping."
+            }
             Self::WorkspaceExec => {
                 "Execute a command inside the current session workspace with profile-aware directories and persisted logs"
             }
@@ -529,6 +541,7 @@ impl ToolType {
             Self::Bash => "⚡",
             Self::Git => "🔀",
             Self::WorkspaceExec => "🧪",
+            Self::WorkspacePersist => "📌",
             Self::ArtifactList => "🗂",
             Self::ArtifactRead => "📖",
             Self::ArtifactPublish => "📤",
@@ -640,6 +653,7 @@ impl ToolType {
                 | Self::Bash
                 | Self::Git
                 | Self::WorkspaceExec
+                | Self::WorkspacePersist // requires user approval — the prompt IS the "keep it?" accept
                 | Self::ArtifactPublish
                 |                 Self::SubAgent
                 | Self::SubAgentInject
@@ -709,6 +723,7 @@ impl ToolType {
             Self::Bash,
             Self::Git,
             Self::WorkspaceExec,
+            Self::WorkspacePersist,
             Self::ArtifactList,
             Self::ArtifactRead,
             Self::ArtifactPublish,
@@ -943,6 +958,17 @@ impl ToolType {
                     }
                 },
                 "required": ["command"]
+            }),
+
+            Self::WorkspacePersist => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Optional friendly name for the kept workspace."
+                    }
+                },
+                "required": []
             }),
 
             Self::WorkspaceExec => serde_json::json!({
@@ -1942,6 +1968,20 @@ impl ToolType {
                     { "command": "python3 server.py", "background": true, "description": "Start server in background" }
                 ]
             }),
+            Self::WorkspacePersist => serde_json::json!({
+                "summary": "Keep an ephemeral workspace by promoting it to persistent (no longer garbage-collected).",
+                "whenToUse": [
+                    "The throwaway workspace turned out reusable (a configured repo, an installed toolchain, useful scratch state) and the user wants to keep it.",
+                    "Propose it first ('want me to keep this workspace?'); calling the tool prompts the user to approve."
+                ],
+                "avoidWhen": [
+                    "The work is one-off — let the workspace be garbage-collected.",
+                    "There is no runner-backed workspace (this tool only applies to web workspaces)."
+                ],
+                "examples": [
+                    { "name": "rust-monorepo-review" }
+                ]
+            }),
             Self::WorkspaceExec => serde_json::json!({
                 "summary": "Run a command inside the current session workspace with profile-aware directories, sanitized environment variables, and persisted logs.",
                 "whenToUse": [
@@ -2246,6 +2286,7 @@ impl ToolType {
             Self::Bash => "command: str, read_after?: str, background?: bool, description?: str, timeout_ms?: int",
             Self::Git => "subcommand: str, args?: [str]",
             Self::WorkspaceExec => "command: str, profile?: str, cwd?: str",
+            Self::WorkspacePersist => "name?: str",
             Self::ArtifactList => "path_prefix?: str, kind?: str",
             Self::ArtifactRead => "path: str, offset?: int, limit?: int",
             Self::ArtifactPublish => "source_path: str, label?: str",
@@ -2324,6 +2365,7 @@ impl ToolType {
             Self::Bash => "command: str, read_after?: str, background?: bool, description?: str, timeout_ms?: int",
             Self::Git => "subcommand: str, args?: [str]",
             Self::WorkspaceExec => "command: str, profile?: str, cwd?: str, timeout_ms?: int",
+            Self::WorkspacePersist => "name?: str",
             Self::ArtifactList => "path_prefix?: str, kind?: str, limit?: int",
             Self::ArtifactRead => "path: str, offset?: int, limit?: int",
             Self::ArtifactPublish => "source_path: str, label?: str, move_source?: bool",
