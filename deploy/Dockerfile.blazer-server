@@ -27,7 +27,10 @@ COPY Cargo.toml Cargo.lock ./
 # El workspace incluye desktop/src-tauri, pero esa crate no se necesita
 # para blazer-server y arrastra dependencias pesadas (tauri-build, etc.).
 # La sacamos del workspace para este build.
-RUN sed -i '/"desktop\/src-tauri"/d' Cargo.toml
+# blazer-runner is built by its own Dockerfile; blazer-server doesn't need it.
+# Both it and the tauri desktop crate are dropped from the workspace for this build
+# (otherwise `cargo fetch` fails: their Cargo.toml isn't copied below).
+RUN sed -i '/"desktop\/src-tauri"/d; /"crates\/blazer-runner"/d' Cargo.toml
 COPY crates/blazer-common/Cargo.toml   crates/blazer-common/Cargo.toml
 COPY crates/blazer-core/Cargo.toml     crates/blazer-core/Cargo.toml
 COPY crates/blazer-server/Cargo.toml   crates/blazer-server/Cargo.toml
