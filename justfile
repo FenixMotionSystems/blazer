@@ -1,0 +1,44 @@
+# Blazer — common tasks. Install `just` (https://just.systems) then run `just <task>`.
+# Everything here mirrors the README quickstart exactly.
+
+# List available tasks
+default:
+    @just --list
+
+# Build the web SPA (served by blazer-server from web/build)
+web:
+    cd web && bun install && bun run build
+
+# Build the server (release)
+build-server:
+    cargo build --release -p blazer-server
+
+# Build the TUI client (release) — binary name: `blazer`
+build-tui:
+    cargo build --release -p blazer-client
+
+# Build web + server, then run the server (the demo: http://localhost:8080)
+dev: web build-server
+    ./target/release/blazer-server
+
+# Run the already-built server
+server:
+    ./target/release/blazer-server
+
+# Run the TUI (needs blazer-client.toml — copy from client.example.toml)
+tui: build-tui
+    ./target/release/blazer
+
+# First-time config scaffolding (won't overwrite existing files)
+init:
+    test -f blazer-server.toml || cp server.example.toml blazer-server.toml
+    test -f blazer-client.toml || cp client.example.toml blazer-client.toml
+    @echo "Edit blazer-server.toml [providers.*] to point at your LLM, then: just dev"
+
+# Run the full test suite
+test:
+    cargo test --workspace
+
+# Build everything (release)
+build: web
+    cargo build --release
