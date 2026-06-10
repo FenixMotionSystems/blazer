@@ -1,6 +1,6 @@
 # Prompt Profiles
 
-`codex` now builds system prompts from a small shared contract instead of a single flat string.
+Blazer builds system prompts from a small shared contract instead of a single flat string.
 
 The shape is:
 
@@ -26,9 +26,9 @@ That means yes: the prompts concatenate, but in a controlled stack instead of on
 
 That prompt stack is consumed today by:
 
-- `codex-server` chat sessions
-- `codex-server` FIM calls
-- `codex-client` in direct mode
+- `blazer-server` chat sessions
+- `blazer-server` FIM calls
+- `blazer-client` in direct mode
 - `web` direct mode with a lightweight mirror of the same contract
 
 ## Surfaces
@@ -61,9 +61,9 @@ That prompt stack is consumed today by:
 }
 ```
 
-The server falls back to `agent.default_surface` and `agent.default_workload` from `codex-server.toml` if the client omits them.
+The server falls back to `agent.default_surface` and `agent.default_workload` from `blazer-server.toml` if the client omits them.
 
-For server-managed runs, `codex-server.toml` contributes the host-level append-only tail via `agent.system_prompt`. This is the right place for rules like:
+For server-managed runs, `blazer-server.toml` contributes the host-level append-only tail via `agent.system_prompt`. This is the right place for rules like:
 
 - backend-owned capabilities
 - server-only policies
