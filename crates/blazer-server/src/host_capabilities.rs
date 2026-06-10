@@ -331,6 +331,8 @@ pub fn build_host_capabilities_manifest(
     // The workspace's living skill doc (`WORKSPACE.md`), if any — injected so the
     // agent reads "how to use this, what's here, known issues" before acting.
     runner_doc: Option<&str>,
+    // A nudge to consolidate look-alike ephemeral workspaces, if they're piling up.
+    runner_consolidation: Option<&str>,
 ) -> Value {
     let backend = &routes.agent;
     let fim_backend = &routes.fim;
@@ -788,7 +790,8 @@ pub fn build_host_capabilities_manifest(
                         "KEEP it current: when you set something up, hit a gotcha, or learn a faster path, update WORKSPACE.md (workspace_exec writing the file). On persist, make sure it reflects the kept state.",
                     ],
                     "current": runner_doc,
-                }
+                },
+                "consolidationHint": runner_consolidation,
             }));
         }
     }

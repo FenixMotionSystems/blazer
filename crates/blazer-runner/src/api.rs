@@ -1,7 +1,7 @@
 use crate::{clone, exec, workspace::{Kind, Store}};
 use axum::{extract::{Path, State}, http::StatusCode, Json};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 
 #[derive(Deserialize)]
 pub struct CreateReq {
@@ -44,6 +44,25 @@ pub async fn delete_workspace(State(store): State<Store>, Path(id): Path<String>
     match store.delete(&id) {
         Ok(()) => (StatusCode::OK, Json(json!({"deleted": id}))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))),
+    }
+}
+
+/// Suggest consolidating look-alike ephemeral workspaces into one kept workspace.
+pub async fn consolidation_suggestions(
+    State(store): State<Store>,
+) -> impl axum::response::IntoResponse {
+    match store.consolidation_suggestions(2) {
+        Ok(clusters) => {
+            let body: Vec<Value> = clusters
+                .into_iter()
+                .map(|(profile, ids)| json!({ "profile": profile, "workspaceIds": ids }))
+                .collect();
+            (StatusCode::OK, Json(json!({ "clusters": body })))
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        ),
     }
 }
 

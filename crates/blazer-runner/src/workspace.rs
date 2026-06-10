@@ -150,6 +150,29 @@ impl Store {
         Ok(())
     }
 
+    /// Cluster ephemeral workspaces that look alike (same profile) so the caller
+    /// can suggest consolidating them into one kept workspace instead of letting
+    /// near-duplicates pile up and get reaped over and over. Returns clusters of at
+    /// least `min_cluster` members, each as `(profile, [ids])`, largest first.
+    pub fn consolidation_suggestions(&self, min_cluster: usize) -> Result<Vec<(String, Vec<String>)>> {
+        let min = min_cluster.max(2);
+        let mut by_profile: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for meta in self.list()? {
+            if meta.kind != Kind::Ephemeral {
+                continue;
+            }
+            if let Some(profile) = meta.profile.clone() {
+                by_profile.entry(profile).or_default().push(meta.id);
+            }
+        }
+        let mut clusters: Vec<(String, Vec<String>)> = by_profile
+            .into_iter()
+            .filter(|(_, ids)| ids.len() >= min)
+            .collect();
+        clusters.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+        Ok(clusters)
+    }
+
     /// Read the workspace's living skill document (`WORKSPACE.md`) if present.
     /// This is the "how to use this workspace, what's here, known issues" doc the
     /// agent maintains; the server injects it into host capabilities on re-entry.
@@ -266,6 +289,25 @@ mod tests {
         assert!(remaining.contains(&persistent.id));
         assert!(remaining.contains(&fresh.id));
         assert!(!remaining.contains(&stale.id));
+    }
+
+    #[test]
+    fn consolidation_groups_similar_ephemerals() {
+        let dir = tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        for _ in 0..3 {
+            store.create(None, Kind::Ephemeral, Some("python".into())).unwrap();
+        }
+        store.create(None, Kind::Ephemeral, Some("docs".into())).unwrap();
+        // Persistent ones must never be suggested for consolidation.
+        store.create(None, Kind::Persistent, Some("python".into())).unwrap();
+
+        let clusters = store.consolidation_suggestions(2).unwrap();
+        assert_eq!(clusters.len(), 1, "only the 3 ephemeral python ones cluster");
+        assert_eq!(clusters[0].0, "python");
+        assert_eq!(clusters[0].1.len(), 3);
+        // With a higher threshold nothing qualifies.
+        assert!(store.consolidation_suggestions(4).unwrap().is_empty());
     }
 
     #[test]

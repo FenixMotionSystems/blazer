@@ -94,6 +94,35 @@ pub async fn fetch_workspace_doc(ws: &RunnerWorkspace) -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
+/// Ask the runner whether look-alike ephemeral workspaces are piling up, and if so
+/// render a one-line nudge for the model to propose consolidating them into one kept
+/// workspace. Only fires for a cluster of 3+ (below that it's just noise).
+pub async fn fetch_consolidation_hint(base_url: &str) -> Option<String> {
+    let client = reqwest::Client::new();
+    let mut req = client
+        .get(format!("{base_url}/workspaces/consolidation"))
+        .timeout(std::time::Duration::from_secs(10));
+    if let Some(token) = runner_token() {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let value: Value = resp.json().await.ok()?;
+    let clusters = value.get("clusters")?.as_array()?;
+    for cluster in clusters {
+        let count = cluster.get("workspaceIds").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+        let profile = cluster.get("profile").and_then(|p| p.as_str()).unwrap_or("");
+        if count >= 3 && !profile.is_empty() {
+            return Some(format!(
+                "{count} throwaway '{profile}' workspaces are piling up. If this kind of work recurs, at a natural stopping point propose keeping ONE as a persistent workspace (workspace_persist) instead of spawning a fresh ephemeral each time."
+            ));
+        }
+    }
+    None
+}
+
 async fn create_workspace(base_url: &str, session_id: &str) -> Result<String> {
     // Ephemeral so the idle reaper cleans it up; the `repo_analysis` profile seeds
     // a WORKSPACE.md and signals "clone & investigate" as the default intent.
