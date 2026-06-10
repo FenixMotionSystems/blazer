@@ -19,9 +19,37 @@ struct MdProvider {
     #[serde(default)]
     api: Option<String>,
     #[serde(default)]
+    npm: Option<String>,
+    #[serde(default)]
     env: Vec<String>,
     #[serde(default)]
     models: BTreeMap<String, MdModel>,
+}
+
+/// Resolve a base_url and wire protocol from the `npm` field when `api` is absent.
+/// models.dev omits `api` for providers that don't use an OpenAI-compatible endpoint
+/// (Anthropic, Google, etc.) — but the `npm` SDK package reveals the protocol.
+fn resolve_from_npm(npm: &str, id: &str) -> Option<(String, String)> {
+    // (base_url, provider_kind)
+    let known: &[(&str, &str, &str)] = &[
+        ("@ai-sdk/anthropic", "https://api.anthropic.com/v1", "anthropic"),
+        ("@ai-sdk/openai", "https://api.openai.com/v1", "openai"),
+        ("@ai-sdk/google", "https://generativelanguage.googleapis.com/v1beta", "openai"),
+        ("@ai-sdk/groq", "https://api.groq.com/openai/v1", "openai"),
+        ("@ai-sdk/mistral", "https://api.mistral.ai/v1", "openai"),
+        ("@ai-sdk/xai", "https://api.x.ai/v1", "openai"),
+        ("@ai-sdk/cohere", "https://api.cohere.com/v2", "openai"),
+        ("@ai-sdk/deepinfra", "https://api.deepinfra.com/v1/openai", "openai"),
+        ("@ai-sdk/togetherai", "https://api.together.xyz/v1", "openai"),
+        ("@ai-sdk/perplexity", "https://api.perplexity.ai", "openai"),
+        ("@ai-sdk/cerebras", "https://api.cerebras.ai/v1", "openai"),
+    ];
+    for (pkg, url, kind) in known {
+        if npm.starts_with(pkg) {
+            return Some((url.to_string(), kind.to_string()));
+        }
+    }
+    None
 }
 
 #[derive(Debug, Deserialize)]
@@ -52,9 +80,26 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
     let mut out = Vec::new();
     for (key, p) in providers {
         let id = p.id.clone().unwrap_or(key);
-        let base_url = match p.api {
-            Some(api) if !api.trim().is_empty() => api,
-            _ => continue, // no OpenAI-compatible base URL → skip
+
+        // Resolve base_url and provider kind: prefer `api` field, fall back to `npm` mapping.
+        let (base_url, provider_kind) = if let Some(api) = &p.api {
+            if !api.trim().is_empty() {
+                (api.clone(), "openai_compat".to_string())
+            } else if let Some(npm) = &p.npm {
+                match resolve_from_npm(npm, &id) {
+                    Some((url, kind)) => (url, kind),
+                    None => continue,
+                }
+            } else {
+                continue;
+            }
+        } else if let Some(npm) = &p.npm {
+            match resolve_from_npm(npm, &id) {
+                Some((url, kind)) => (url, kind),
+                None => continue,
+            }
+        } else {
+            continue;
         };
 
         let mut models: Vec<String> = Vec::new();
@@ -83,7 +128,7 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             models,
             api_key_env: p.env.first().cloned(),
             api_key: None,
-            provider: Some("openai_compat".to_string()),
+            provider: Some(provider_kind),
             source: Some("models.dev".to_string()),
             context_size,
             model_context_sizes,
@@ -214,6 +259,17 @@ mod tests {
         // vision: sonnet yes (image input), haiku no
         assert_eq!(anthropic.model_vision_support.get("claude-sonnet-4"), Some(&true));
         assert_eq!(anthropic.model_vision_support.get("claude-haiku-4"), Some(&false));
+    }
+
+    #[test]
+    fn resolves_provider_from_npm_when_api_absent() {
+        let entries = map_models_dev(sample()).expect("parse");
+        // groq-npm-only has no `api` field, only `npm: @ai-sdk/groq`
+        let groq = entries.iter().find(|e| e.id == "groq").expect("groq present via npm");
+        assert_eq!(groq.base_url, "https://api.groq.com/openai/v1");
+        assert_eq!(groq.provider.as_deref(), Some("openai"));
+        assert_eq!(groq.api_key_env.as_deref(), Some("GROQ_API_KEY"));
+        assert!(groq.models.contains(&"llama-3.3-70b".to_string()));
     }
 
     #[test]

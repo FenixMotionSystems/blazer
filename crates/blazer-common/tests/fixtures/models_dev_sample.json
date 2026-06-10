@@ -22,5 +22,19 @@
         "limit": { "context": 200000, "output": 32000 }
       }
     }
+  },
+  "groq-npm-only": {
+    "id": "groq",
+    "name": "Groq",
+    "npm": "@ai-sdk/groq",
+    "env": ["GROQ_API_KEY"],
+    "models": {
+      "llama-3.3-70b": {
+        "id": "llama-3.3-70b",
+        "name": "Llama 3.3 70B",
+        "modalities": { "input": ["text"], "output": ["text"] },
+        "limit": { "context": 128000 }
+      }
+    }
   }
 }
