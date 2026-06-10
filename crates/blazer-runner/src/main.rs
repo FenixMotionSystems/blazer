@@ -12,6 +12,7 @@ mod api;
 mod clone;
 mod exec;
 mod profiles;
+mod recipes;
 mod workspace;
 
 /// If BLAZER_RUNNER_TOKEN is set, every non-health request must carry
@@ -53,6 +54,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/workspaces", get(api::list_workspaces).post(api::create_workspace))
         .route("/workspace/:id", axum::routing::delete(api::delete_workspace))
         .route("/profiles", get(api::list_profiles))
+        .route("/recipes", get(api::list_recipes))
         .route("/clone", axum::routing::post(api::clone_repo))
         .route("/exec", axum::routing::post(api::exec))
         .layer(middleware::from_fn(move |req, next| {

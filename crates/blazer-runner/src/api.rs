@@ -21,6 +21,11 @@ pub async fn list_profiles() -> Json<serde_json::Value> {
     Json(json!({ "profiles": crate::profiles::PROFILES }))
 }
 
+/// Heavy/specialised toolchains offered as ephemeral build recipes (not baked).
+pub async fn list_recipes() -> Json<serde_json::Value> {
+    Json(json!({ "recipes": crate::recipes::RECIPES }))
+}
+
 pub async fn create_workspace(State(store): State<Store>, Json(req): Json<CreateReq>) -> impl axum::response::IntoResponse {
     // A named profile must exist in the catalog — reject typos loudly rather than
     // silently creating a workspace with no guidance.

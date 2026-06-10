@@ -45,7 +45,13 @@ impl Profile {
              - `scratch/` — your working dir and `$HOME` (read-write)\n\
              - `artifacts/` — write final, user-facing deliverables here (PDFs, binaries, reports)\n\
              - `logs/` — command logs\n\
-             - `attachments/` — inputs handed to the workspace (read-only)\n",
+             - `attachments/` — inputs handed to the workspace (read-only)\n\n\
+             **Close the loop with vision.** When a result is visual or binary (a PDF, a\n\
+             chart, a rendered 3D model, a PCB), don't stop at logs — also write a PNG\n\
+             preview into `artifacts/` (e.g. a `vis_*` render, a matplotlib `savefig`, a\n\
+             PDF first page). Blazer's vision then *sees* the real output, so the next\n\
+             message already reflects what was produced — and \"that's not what I expected\"\n\
+             gets caught by the model, not just by you.\n",
             title = self.title,
             description = self.description,
             kind = self.recommended_kind,
@@ -75,34 +81,33 @@ pub static PROFILES: &[Profile] = &[
             Network is available (clones, submodules). Nothing you run can see outside this workspace.",
     },
     Profile {
-        id: "pdf",
-        title: "PDF / documents",
-        description: "Author and convert documents to PDF — from Typst or Markdown markup, \
-                      or programmatically from Python. No LaTeX install required.",
+        id: "docs",
+        title: "Docs & PDF",
+        description: "Author and convert documents across formats (Markdown, HTML, docx, \
+                      reStructuredText → PDF/HTML/docx), and produce PDFs. Lean by default \
+                      (Typst, no LaTeX); publication-grade LaTeX is an on-demand recipe.",
         recommended_kind: "persistent",
         exec_profile: "docs_lab",
-        toolchain: &["typst", "pandoc", "python3", "reportlab", "markdown"],
-        guidance: "## How to make a PDF\n\n\
-            **From Typst markup (recommended, fast):**\n\
+        toolchain: &["pandoc", "typst", "python3", "reportlab", "markdown", "poppler (vis_pdf)"],
+        guidance: "## How to make a document / PDF\n\n\
+            **Convert with pandoc** (Markdown/HTML/docx/rst in, many formats out):\n\
             ```bash\n\
-            cat > scratch/doc.typ <<'EOF'\n\
-            = My document\n\
-            Hello from a Blazer workspace.\n\
-            EOF\n\
+            pandoc scratch/in.md -o artifacts/out.pdf --pdf-engine=typst   # lean, no LaTeX\n\
+            pandoc scratch/in.md -o artifacts/out.docx                     # or html, epub, ...\n\
+            ```\n\n\
+            **Typst markup directly** (fast, no LaTeX):\n\
+            ```bash\n\
+            printf '= Title\\nHello.' > scratch/doc.typ\n\
             typst compile scratch/doc.typ artifacts/doc.pdf\n\
             ```\n\n\
-            **From Markdown via pandoc (uses Typst as the PDF engine):**\n\
-            ```bash\n\
-            pandoc scratch/in.md -o artifacts/out.pdf --pdf-engine=typst\n\
-            ```\n\n\
-            **Programmatically from Python:**\n\
-            ```bash\n\
-            python3 - <<'EOF'\n\
-            from reportlab.pdfgen import canvas\n\
-            c = canvas.Canvas(\"artifacts/hello.pdf\"); c.drawString(72,720,\"Hello PDF\"); c.save()\n\
-            EOF\n\
-            ```\n\n\
-            Always write the finished PDF into `artifacts/` so it can be handed back to the user.",
+            **Programmatic PDF from Python:** `reportlab` (or `weasyprint` for HTML/CSS).\n\n\
+            **Need real LaTeX** (journals, heavy math)? It's too big to bake — use the\n\
+            ephemeral `texlive` recipe (`GET /recipes`): `pandoc ... --pdf-engine=xelatex`.\n\n\
+            **OCR:** if an OCR endpoint is wired into blazer-server, scanned/handwritten\n\
+            inputs can be turned into clean text before you process them — ask for it\n\
+            rather than reaching for brittle local OCR.\n\n\
+            **See your result:** after producing a PDF, render its first page so vision can\n\
+            check it: `vis_pdf artifacts/out.pdf artifacts/preview` → `artifacts/preview-1.png`.",
     },
     Profile {
         id: "node",
@@ -135,6 +140,47 @@ pub static PROFILES: &[Profile] = &[
             - Or just run a script: `python3 scratch/script.py`.\n\
             - `$HOME` is `scratch/`, so the uv/pip caches stay inside the workspace.\n\
             - Network is available for installs.",
+    },
+    Profile {
+        id: "data",
+        title: "Data & notebooks",
+        description: "Explore data and make charts — pandas for wrangling, DuckDB for SQL \
+                      over files, matplotlib for plots. Pairs with vision: render the chart \
+                      and the model sees the actual result.",
+        recommended_kind: "persistent",
+        exec_profile: "python_lab",
+        toolchain: &["python3", "pandas", "duckdb", "matplotlib", "uv"],
+        guidance: "## How to use\n\n\
+            - Wrangle with **pandas**; query files directly with **DuckDB**:\n\
+            ```python\n\
+            import duckdb\n\
+            duckdb.sql(\"SELECT count(*) FROM 'repo/data/*.csv'\").show()\n\
+            ```\n\
+            - **Always render the chart to an image** so it lands in `artifacts/` and the\n\
+            model's vision can see it (matplotlib's Agg backend needs no display):\n\
+            ```python\n\
+            import matplotlib; matplotlib.use(\"Agg\")\n\
+            import matplotlib.pyplot as plt\n\
+            plt.plot([1,2,3]); plt.savefig(\"artifacts/chart.png\", dpi=150)\n\
+            ```\n\
+            - Need more packages? `uv pip install ...` (network is available).",
+    },
+    Profile {
+        id: "go",
+        title: "Go",
+        description: "Go development — run, test, and build static binaries with the \
+                      official toolchain.",
+        recommended_kind: "persistent",
+        exec_profile: "general",
+        toolchain: &["go", "gofmt"],
+        guidance: "## How to use\n\n\
+            ```bash\n\
+            cd scratch && go mod init demo && go run .            # quick run\n\
+            go test ./...                                          # tests\n\
+            go build -o ../artifacts/app . && ../artifacts/app     # static binary\n\
+            ```\n\
+            `GOPATH`/`GOCACHE` default under `$HOME = scratch/`, so module/build caches\n\
+            stay inside the workspace. Network is available for `go get`.",
     },
     Profile {
         id: "compile",
@@ -175,9 +221,9 @@ mod tests {
 
     #[test]
     fn lookup_finds_known_profiles_and_rejects_unknown() {
-        assert!(lookup("pdf").is_some());
-        assert!(lookup("repo_analysis").is_some());
-        assert!(lookup("compile").is_some());
+        for id in ["repo_analysis", "docs", "node", "python", "data", "go", "compile"] {
+            assert!(lookup(id).is_some(), "missing profile {id}");
+        }
         assert!(lookup("does-not-exist").is_none());
     }
 

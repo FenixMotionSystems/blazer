@@ -202,8 +202,8 @@ mod tests {
     fn create_with_profile_seeds_guidance_file() {
         let dir = tempdir().unwrap();
         let store = Store::new(dir.path().to_path_buf());
-        let ws = store.create(None, Kind::Ephemeral, Some("pdf".into())).unwrap();
-        assert_eq!(ws.profile.as_deref(), Some("pdf"));
+        let ws = store.create(None, Kind::Ephemeral, Some("docs".into())).unwrap();
+        assert_eq!(ws.profile.as_deref(), Some("docs"));
         assert!(dir.path().join(&ws.id).join("WORKSPACE.md").is_file());
     }
 
