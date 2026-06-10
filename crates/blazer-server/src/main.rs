@@ -50,6 +50,7 @@ mod github;
 mod host_capabilities;
 mod mcp_config;
 mod relay;
+mod runner;
 mod session_manager;
 mod sessions;
 
@@ -3560,12 +3561,35 @@ async fn handle_client_message(
                 canvas_runtime_context(client_context.as_ref()),
             );
 
+            // Web chat: ensure an isolated runner workspace for this session (if a
+            // runner is configured) so workspace_exec runs in the sidecar's jail.
+            let runner_workspace = if restrict_web_chat {
+                runner::ensure_workspace_for_session(&session_id).await
+            } else {
+                None
+            };
+            // The workspace's living skill doc (WORKSPACE.md) — injected so the agent
+            // reads "how to use this, what's here, known issues" before acting.
+            let runner_doc = match runner_workspace.as_ref() {
+                Some(ws) => runner::fetch_workspace_doc(ws).await,
+                None => None,
+            };
+            // Nudge to consolidate look-alike ephemeral workspaces if they're piling up.
+            let runner_consolidation = match runner_workspace.as_ref() {
+                Some(ws) => runner::fetch_consolidation_hint(&ws.base_url).await,
+                None => None,
+            };
             let host_capabilities_manifest = build_host_capabilities_manifest(
                 &state.config,
                 &backend_routes,
                 resolved_surface,
                 resolved_workload,
                 Some(&session_id),
+                runner_workspace
+                    .as_ref()
+                    .map(|r| (r.base_url.as_str(), r.workspace_id.as_str())),
+                runner_doc.as_deref(),
+                runner_consolidation.as_deref(),
             );
             let host_capabilities_prompt_hint =
                 build_host_capabilities_prompt_hint(&host_capabilities_manifest);

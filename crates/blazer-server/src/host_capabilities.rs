@@ -158,6 +158,7 @@ fn available_host_tools_json(
             ToolType::ReadFile,
             ToolType::ListDir,
             ToolType::WorkspaceExec,
+            ToolType::WorkspacePersist,
             ToolType::ArtifactList,
             ToolType::ArtifactRead,
             ToolType::ArtifactPublish,
@@ -326,6 +327,12 @@ pub fn build_host_capabilities_manifest(
     surface: ClientSurface,
     workload: PromptWorkload,
     session_id: Option<&str>,
+    runner: Option<(&str, &str)>,
+    // The workspace's living skill doc (`WORKSPACE.md`), if any — injected so the
+    // agent reads "how to use this, what's here, known issues" before acting.
+    runner_doc: Option<&str>,
+    // A nudge to consolidate look-alike ephemeral workspaces, if they're piling up.
+    runner_consolidation: Option<&str>,
 ) -> Value {
     let backend = &routes.agent;
     let fim_backend = &routes.fim;
@@ -469,7 +476,7 @@ pub fn build_host_capabilities_manifest(
         has_oracle,
     );
 
-    json!({
+    let mut manifest = json!({
         "schema": "blazer.host_capabilities/v1",
         "summary": {
             "executionMode": "server",
@@ -730,7 +737,66 @@ pub fn build_host_capabilities_manifest(
                 "On web-originated runs, prefer the artifact workspace over raw repo/filesystem operations."
             ]
         }
-    })
+    });
+
+    // When a blazer-runner workspace is wired in (web chat), advertise it: flip the
+    // isolation mode and splice a `runner` block into `workspace` so the agent —
+    // even a small model — knows it has a real, isolated, network-enabled sandbox
+    // and exactly how to drive it via workspace_exec. The bearer token is NEVER
+    // included here; blazer-core reads it from the environment.
+    if let Some((base_url, workspace_id)) = runner {
+        if let Some(runtime) = manifest.get_mut("runtime").and_then(|v| v.as_object_mut()) {
+            runtime.insert("isolationMode".into(), json!("bubblewrap_runner_sidecar"));
+            runtime.insert("bubblewrapAvailable".into(), json!(true));
+        }
+        if let Some(workspace) = manifest.get_mut("workspace").and_then(|v| v.as_object_mut()) {
+            workspace.insert("runner".into(), json!({
+                "baseUrl": base_url,
+                "workspaceId": workspace_id,
+                "isolation": "Each command runs in a bubblewrap jail that sees ONLY this workspace's dirs (repo/scratch/artifacts/logs) — never the host. Network IS available (clone, pip, npm, cargo).",
+                "layout": {
+                    "repo": "git clones go here (read-write)",
+                    "scratch": "your working dir and $HOME (read-write)",
+                    "artifacts": "write FINAL user-facing files here (PDFs, binaries, reports)",
+                    "logs": "command logs"
+                },
+                "howToUse": [
+                    "Run everything with the workspace_exec tool. Paths are relative to the workspace root.",
+                    "Clone a repo:   workspace_exec command=\"git clone --depth 1 <url> .\" cwd=\"repo\" profile=\"git_lab\"",
+                    "Read a file:    workspace_exec command=\"cat repo/<name>/README.md\"",
+                    "Search code:    workspace_exec command=\"rg -n <pattern> repo/<name>\"",
+                    "List/tree:      workspace_exec command=\"ls repo\"  or  \"tree -L 2 repo/<name>\"",
+                    "Make a PDF:     workspace_exec command=\"typst compile scratch/d.typ artifacts/d.pdf\" profile=\"docs_lab\"",
+                    "Show a result:  render visual/binary output to a PNG in artifacts/ (vis_pdf, matplotlib savefig) so vision can see it."
+                ],
+                "profiles": [
+                    {"id": "repo_analysis", "for": "clone & investigate code", "tools": "git, rg, fd, bat, tree, cloc, jq"},
+                    {"id": "docs", "for": "documents & PDF (no LaTeX)", "tools": "pandoc, typst, reportlab, vis_pdf", "exec_profile": "docs_lab"},
+                    {"id": "node", "for": "JS/TS", "tools": "bun, node, npm"},
+                    {"id": "python", "for": "Python + fast installs", "tools": "python3, uv, pip", "exec_profile": "python_lab"},
+                    {"id": "data", "for": "data & charts", "tools": "pandas, duckdb, matplotlib", "exec_profile": "python_lab"},
+                    {"id": "go", "for": "Go", "tools": "go, gofmt"},
+                    {"id": "compile", "for": "C/C++/Rust (ephemeral)", "tools": "gcc, g++, make, cargo, rustc"}
+                ],
+                "lifecycle": "This workspace is EPHEMERAL — it is garbage-collected when idle. If it turns out reusable (configured repo, installed toolchain, useful state), propose keeping it to the user, then call workspace_persist(name?) — the approval prompt is their accept. When you persist, first bring WORKSPACE.md (the workspace's skill doc) up to date so it reflects the kept state, and also save a short reusable recipe with skill_write(category='workspace') describing what it's for and its setup steps.",
+                "heavyToolsNote": "Heavy/specialised tools (LaTeX, KiCad/EDA, FreeCAD/OpenSCAD CAD) are not preinstalled; they are separate ephemeral recipes — mention them to the user rather than trying to apt-install inside the jail (the system is read-only there).",
+                "readTools": "read_file/list_dir/grep target uploaded attachments on the server, NOT this workspace. To read or search the cloned code, always use workspace_exec (cat/ls/rg/bat/tree).",
+                // The workspace's own skill document — treat it like a SKILL.md.
+                "skill": {
+                    "file": "WORKSPACE.md",
+                    "summary": "This workspace carries a living skill doc that records what it's for, what's already here (cloned repos, installed toolchains, artifacts), known gotchas and a self-improvement log.",
+                    "howToUse": [
+                        "READ it before acting — it's the workspace's memory of itself, so you don't re-investigate from scratch.",
+                        "KEEP it current: when you set something up, hit a gotcha, or learn a faster path, update WORKSPACE.md (workspace_exec writing the file). On persist, make sure it reflects the kept state.",
+                    ],
+                    "current": runner_doc,
+                },
+                "consolidationHint": runner_consolidation,
+            }));
+        }
+    }
+
+    manifest
 }
 
 pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
@@ -850,7 +916,24 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
         _ => String::new(),
     };
 
-    let workspace_hint = if is_web_chat {
+    let has_runner = workspace.get("runner").is_some();
+    let workspace_hint = if is_web_chat && has_runner {
+        // Runner-backed: one tool (workspace_exec) drives an isolated, network-enabled
+        // jail. Keep it concrete and step-by-step so even a small model follows it.
+        "\nYou have an ISOLATED SANDBOX WORKSPACE (a bubblewrap jail with network). \
+         Drive it with ONE tool: workspace_exec. Layout (paths relative to the workspace root): \
+         repo/ (clone code here), scratch/ (working dir + $HOME), artifacts/ (put FINAL files for the user here), logs/.\n\
+         The clone → investigate → produce loop:\n\
+         1. Clone:   workspace_exec command=\"git clone --depth 1 <url> .\" cwd=\"repo\" profile=\"git_lab\"\n\
+         2. Look:    workspace_exec command=\"ls repo\"  then  \"tree -L 2 repo/<name>\"\n\
+         3. Read:    workspace_exec command=\"cat repo/<name>/<file>\"   (read_file/list_dir do NOT see this workspace — only uploads)\n\
+         4. Search:  workspace_exec command=\"rg -n <pattern> repo/<name>\"\n\
+         5. Produce: write outputs into artifacts/ (e.g. typst/pandoc for PDFs, profile=\"docs_lab\").\n\
+         Specialised toolchains via profile: docs (PDF), python/data, node, go, compile (C/C++/Rust). \
+         When a result is visual/binary, render a PNG into artifacts/ so vision can see it. \
+         Call host_capabilities(\"workspace\") for the full profile list and examples."
+            .to_string()
+    } else if is_web_chat {
         format!(
             "\nWeb workspace layout:\n  attachments={} (read-only uploads)\n  scratch={} (persistent working area, cwd persists between workspace_exec calls)\n  artifacts={} (final outputs for user download)\n  logs={} (execution traces)\nUse write_file/edit_file for direct file ops in scratch/ or artifacts/. Use workspace_exec for shell commands. Always use absolute paths from the directories listed above.",
             attachments_dir, scratch_dir, artifacts_dir, logs_dir

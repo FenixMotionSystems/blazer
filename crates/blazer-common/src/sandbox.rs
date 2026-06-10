@@ -174,6 +174,18 @@ pub fn build_bwrap_command(
         }
     }
 
+    // repo/ holds git clones (rw). It is a first-class workspace dir per the
+    // web-workspaces design, and the runner's clone target — without this bind
+    // `git clone` into repo/ and `--chdir repo/<name>` both fail because the
+    // directory simply does not exist inside the jail's mount namespace. Bind it
+    // only when present (the runner always creates it; the local core path may
+    // not), exactly like the optional system dirs above.
+    if let Some(repo_dir) = &manifest.repo_dir {
+        if repo_dir.exists() {
+            cmd.arg("--bind").arg(repo_dir).arg(repo_dir);
+        }
+    }
+
     cmd.arg("--ro-bind")
         .arg(&manifest.attachments_dir)
         .arg(&manifest.attachments_dir)
@@ -293,6 +305,28 @@ mod tests {
         assert!(args.windows(3).any(|w| w[0] == "--bind" && w[1] == root.join("scratch").to_string_lossy()));
         // Never a parent bind that would expose the whole volume.
         assert!(!args.windows(2).any(|w| w[0] == "--bind" && w[1] == "/workspaces"));
+    }
+
+    #[test]
+    fn bwrap_binds_repo_dir_rw_when_present() {
+        // The repo/ dir must be bound rw so `git clone` into it and `--chdir
+        // repo/...` work inside the jail. We create it on disk because the
+        // builder only binds repo when the source path exists (bwrap --bind
+        // fails on a missing source).
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let m = manifest(&root);
+        let cmd = build_bwrap_command(
+            "git clone x", &repo, &m,
+            &root.join("scratch"), &root.join("scratch/tmp"), "git_lab",
+        );
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into()).collect();
+        assert!(
+            args.windows(3).any(|w| w[0] == "--bind" && w[1] == repo.to_string_lossy()),
+            "repo/ should be bound rw into the jail; args were: {args:?}"
+        );
     }
 
     #[test]

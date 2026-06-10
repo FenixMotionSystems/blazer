@@ -154,11 +154,30 @@ pub struct Agent {
     /// True if the oracle was consulted during this turn (so reflection prefers
     /// capturing the oracle's fix as the new skill body).
     oracle_used_this_turn: bool,
+    /// True if a runner workspace_exec ran this turn — gates the end-of-turn
+    /// "keep this workspace?" proposal to turns that actually built sandbox state.
+    workspace_exec_used_this_turn: bool,
+    /// Set once we've proposed keeping the workspace this session, so the prompt
+    /// to persist is offered at most once (no nagging every turn).
+    workspace_keep_proposed: bool,
 }
 
 // =============================================================================
 // Doom-loop detection helpers (free functions for testability)
 // =============================================================================
+
+/// True when the host-capabilities manifest wires a runner workspace (web chat),
+/// i.e. `workspace.runner` is present. Gates the "keep this workspace?" proposal.
+fn runner_backed(manifest: Option<&str>) -> bool {
+    manifest
+        .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
+        .and_then(|v| {
+            v.get("workspace")
+                .and_then(|w| w.get("runner"))
+                .map(|r| r.is_object())
+        })
+        .unwrap_or(false)
+}
 
 fn batch_signature(tool_calls: &[crate::tools::parser::ToolCallRequest]) -> String {
     tool_calls
@@ -1053,6 +1072,7 @@ impl Agent {
         // Reset per-turn skills tracking
         self.skills_used_this_turn.clear();
         self.oracle_used_this_turn = false;
+        self.workspace_exec_used_this_turn = false;
 
         for _iter in 0..max_iter {
             // Drain non-interrupting host messages (Reminder → pending_system_reminders, Steer → steer_pending)
@@ -1398,6 +1418,11 @@ impl Agent {
                         continue;
                     }
                 };
+
+                // Track sandbox work this turn so reflection can offer to keep the workspace.
+                if tool_type == ToolType::WorkspaceExec {
+                    self.workspace_exec_used_this_turn = true;
+                }
 
                 // Track skills read this turn for outcome stat bumping at completion.
                 if tool_type == ToolType::SkillRead {
@@ -2795,13 +2820,20 @@ impl Agent {
     /// reusable, generalizable procedure. If yes, save it as a new skill.
     /// Gated to non-trivial turns (tool use, oracle consultation, or ≥2 tool
     /// call batches) and only when not in Plan mode.
-    async fn reflect_and_maybe_save_skill(&self, user_input: &str, final_answer: &str) {
+    async fn reflect_and_maybe_save_skill(&mut self, user_input: &str, final_answer: &str) {
         let did_work = !self.skills_used_this_turn.is_empty()
             || self.oracle_used_this_turn
             || self.recent_toolcall_signatures.len() >= 2;
         if !did_work || self.permission_mode == PermissionMode::Plan {
             return;
         }
+
+        // Also offer to KEEP the workspace when this runner-backed turn built up
+        // reusable sandbox state (cloned repo, installed toolchain, configured env).
+        // At most once per session, and the model judges whether it's worth it.
+        let propose_keep = self.workspace_exec_used_this_turn
+            && !self.workspace_keep_proposed
+            && runner_backed(self.host_capabilities_manifest.as_deref());
 
         let existing = crate::tools::skills::build_skills_prompt(
             self.host_capabilities_manifest.as_deref(),
@@ -2828,6 +2860,11 @@ Do not duplicate an existing skill from this list:\n{}",
                 "\nYou loaded these skills this turn: {}. ALSO append exactly one block telling which actually helped:\n<USED><HELPFUL>comma,separated</HELPFUL><UNHELPFUL>comma,separated</UNHELPFUL></USED>\nOmit any you are unsure about.",
                 used_now.join(", ")
             ));
+        }
+        if propose_keep {
+            system.push_str(
+                "\nThis turn ran commands inside an EPHEMERAL runner workspace. If it built up state that's worth keeping beyond this session (a cloned repo, an installed toolchain, a configured environment), ALSO append exactly one block:\n<KEEPWS><REASON>one short line: what's worth keeping</REASON></KEEPWS>\nOmit it entirely if the work was one-off or trivial.",
+            );
         }
 
         let prompt = format!(
@@ -2860,6 +2897,23 @@ Do not duplicate an existing skill from this list:\n{}",
             for (name, ok) in skill_used_verdict(&out, &used_now) {
                 let _ = crate::tools::skills::bump_skill_stats(
                     self.host_capabilities_manifest.as_deref(), &name, ok);
+            }
+        }
+
+        // Offer to keep the workspace if the model flagged durable, reusable state.
+        if propose_keep {
+            if let Some(reason) = extract_xml_tag(&out, "REASON")
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty())
+                .filter(|_| out.contains("<KEEPWS>"))
+            {
+                self.workspace_keep_proposed = true;
+                let _ = self
+                    .event_tx
+                    .send(AgentMessage::ResponseChunk(format!(
+                        "\n\n_💾 This workspace is ephemeral and will be cleaned up when idle, but it now holds something worth keeping: {reason}. Want me to keep it? Say the word and I'll persist it so it survives — and save it as a reusable workspace recipe._\n"
+                    )))
+                    .await;
             }
         }
 
@@ -3695,6 +3749,8 @@ impl AgentBuilder {
             cached_context_token_estimate: current_tokens,
             recent_toolcall_signatures: std::collections::VecDeque::with_capacity(3),
             skills_used_this_turn: Vec::new(),
+            workspace_exec_used_this_turn: false,
+            workspace_keep_proposed: false,
             oracle_used_this_turn: false,
         })
     }
@@ -4322,7 +4378,17 @@ mod doom_loop_tests {
 
 #[cfg(test)]
 mod skill_verdict_tests {
-    use super::skill_used_verdict;
+    use super::{runner_backed, skill_used_verdict};
+
+    #[test]
+    fn runner_backed_detects_runner_block() {
+        assert!(!runner_backed(None));
+        assert!(!runner_backed(Some("{\"workspace\":{}}")));
+        assert!(!runner_backed(Some("not json")));
+        assert!(runner_backed(Some(
+            "{\"workspace\":{\"runner\":{\"workspaceId\":\"x\"}}}"
+        )));
+    }
 
     #[test]
     fn maps_used_skills_by_verdict() {

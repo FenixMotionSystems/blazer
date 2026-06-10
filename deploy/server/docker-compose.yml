@@ -23,6 +23,12 @@ services:
         required: false
     environment:
       RUST_LOG: blazer_server=info,tower_http=warn
+      # Web-chat workspaces: route workspace_exec into the blazer-runner sidecar's
+      # bubblewrap jail. Unset BLAZER_RUNNER_URL to fall back to local execution.
+      # The token (if any) is read here and forwarded by blazer-core, never placed
+      # in the model-visible host-capabilities manifest.
+      BLAZER_RUNNER_URL: http://blazer-runner:5100
+      BLAZER_RUNNER_TOKEN: ${BLAZER_RUNNER_TOKEN:-}
       BLAZER_OCR_FULL_URL: http://glmocr:5002
       BLAZER_OCR_TMP_DIR: /ocr-tmp
       BLAZER_OCR_GLMOCR_URL_PREFIX: file:///models/blazer-ocr-tmp
@@ -60,6 +66,11 @@ services:
       # Unset = open (back-compat until blazer-server is wired to send it).
       BLAZER_RUNNER_TOKEN: ${BLAZER_RUNNER_TOKEN:-}
       BLAZER_RUNNER_EXEC_TIMEOUT_SECS: "300"
+      # Idle-TTL garbage collection for *ephemeral* workspaces (compile/throwaway).
+      # Persistent workspaces are never reaped. Optional size cap evicts ephemeral
+      # workspaces over N MB on disk (unset = no size cap).
+      BLAZER_RUNNER_EPHEMERAL_TTL_SECS: "86400"
+      BLAZER_RUNNER_MAX_WORKSPACE_MB: ${BLAZER_RUNNER_MAX_WORKSPACE_MB:-}
     volumes:
       - blazer-workspaces:/workspaces
     # ONLY the project network (server↔runner). Deliberately NOT on blazer-net:

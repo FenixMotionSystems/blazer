@@ -1,7 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use serde::Serialize;
 use serde_json::Value;
@@ -118,6 +118,163 @@ fn parse_workspace_manifest(manifest: Option<&str>) -> Result<WorkspaceManifest>
         scratch_dir,
         logs_dir,
     })
+}
+
+/// A runner-backed workspace: when the host capabilities manifest carries
+/// `workspace.runner = { baseUrl, workspaceId }`, web-surface `workspace_exec`
+/// runs the command in the blazer-runner sidecar's bubblewrap jail over HTTP
+/// instead of spawning bwrap locally (which can't create namespaces inside the
+/// server container). The bearer token is read from the environment, never from
+/// the manifest, so it is never exposed to the model.
+struct RunnerRef {
+    base_url: String,
+    workspace_id: String,
+}
+
+fn parse_runner(manifest: Option<&str>) -> Option<RunnerRef> {
+    let value: Value = serde_json::from_str(manifest?).ok()?;
+    let runner = value.get("workspace")?.get("runner")?;
+    let base_url = runner
+        .get("baseUrl")?
+        .as_str()?
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    let workspace_id = runner.get("workspaceId")?.as_str()?.trim().to_string();
+    if base_url.is_empty() || workspace_id.is_empty() {
+        return None;
+    }
+    Some(RunnerRef { base_url, workspace_id })
+}
+
+/// Execute `command` in the runner's jail over HTTP and shape the result like the
+/// local `workspace_exec` record so the agent sees a consistent payload.
+async fn execute_via_runner(
+    runner: &RunnerRef,
+    profile: &str,
+    command: &str,
+    requested_cwd: Option<&str>,
+    timeout_ms: u64,
+) -> Result<String> {
+    let token = std::env::var("BLAZER_RUNNER_TOKEN")
+        .ok()
+        .filter(|t| !t.trim().is_empty());
+    let mut body = serde_json::json!({
+        "workspace_id": runner.workspace_id,
+        "command": command,
+        "profile": profile,
+    });
+    if let Some(cwd) = requested_cwd.map(str::trim).filter(|c| !c.is_empty()) {
+        body["cwd"] = Value::String(cwd.to_string());
+    }
+
+    let client = reqwest::Client::new();
+    let mut req = client
+        .post(format!("{}/exec", runner.base_url))
+        .timeout(Duration::from_millis(timeout_ms.saturating_add(30_000)))
+        .json(&body);
+    if let Some(token) = token {
+        req = req.bearer_auth(token);
+    }
+
+    let response = req
+        .send()
+        .await
+        .with_context(|| format!("reaching blazer-runner at {}", runner.base_url))?;
+    let status = response.status();
+    let payload: Value = response
+        .json()
+        .await
+        .context("blazer-runner returned a non-JSON response")?;
+
+    if !status.is_success() {
+        let err = payload
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or("unknown runner error");
+        bail!("workspace_exec (runner) failed: {err}");
+    }
+
+    let stdout = payload.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
+    let stderr = payload.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
+    let exit_code = payload.get("exit_code").and_then(|v| v.as_i64());
+    let status_label = if exit_code == Some(0) { "ok" } else { "failed" };
+    let cwd_display = requested_cwd
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .unwrap_or("scratch");
+
+    let record = serde_json::json!({
+        "status": status_label,
+        "sandboxMode": "bubblewrap_runner_sidecar",
+        "profile": profile,
+        "command": command,
+        "cwd": cwd_display,
+        "relativeCwd": cwd_display,
+        "exitCode": exit_code,
+        "stdoutPreview": preview_text(stdout, 4000),
+        "stderrPreview": preview_text(stderr, 4000),
+        "notes": [
+            "Ran inside the blazer-runner sidecar's bubblewrap jail — isolated to this workspace, with network.",
+            "Write final user-facing files into artifacts/; use scratch/ for intermediate work; clone repos into repo/.",
+            "To read or search the workspace, run workspace_exec with cat/ls/rg/bat/tree — read_file/list_dir only see uploaded attachments.",
+        ],
+    });
+    Ok(serde_json::to_string_pretty(&record)?)
+}
+
+/// Promote the current (ephemeral) runner workspace to persistent so it stops
+/// being garbage-collected. The agent calls this after proposing it to the user;
+/// because the tool is permissioned, the approval prompt *is* the user's accept.
+pub async fn persist(args: &Value, manifest: Option<&str>) -> Result<String> {
+    let Some(runner) = parse_runner(manifest) else {
+        bail!("workspace_persist is only available for a runner-backed workspace");
+    };
+    let name = args
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let token = std::env::var("BLAZER_RUNNER_TOKEN")
+        .ok()
+        .filter(|t| !t.trim().is_empty());
+    let mut body = serde_json::json!({});
+    if let Some(name) = name {
+        body["name"] = Value::String(name.to_string());
+    }
+
+    let client = reqwest::Client::new();
+    let mut req = client
+        .post(format!("{}/workspace/{}/persist", runner.base_url, runner.workspace_id))
+        .timeout(Duration::from_secs(20))
+        .json(&body);
+    if let Some(token) = token {
+        req = req.bearer_auth(token);
+    }
+    let response = req
+        .send()
+        .await
+        .with_context(|| format!("reaching blazer-runner at {}", runner.base_url))?;
+    let status = response.status();
+    let payload: Value = response.json().await.context("runner returned non-JSON")?;
+    if !status.is_success() {
+        let err = payload.get("error").and_then(|e| e.as_str()).unwrap_or("unknown");
+        bail!("workspace_persist failed: {err}");
+    }
+
+    let record = serde_json::json!({
+        "status": "ok",
+        "persisted": true,
+        "workspaceId": runner.workspace_id,
+        "name": payload.get("name"),
+        "notes": [
+            "This workspace is now persistent — it will no longer be garbage-collected.",
+            "Bring WORKSPACE.md (the workspace's skill doc) up to date so it records what's here, how to use it, and any gotchas for next time.",
+            "Consider saving a short reusable recipe with skill_write(category='workspace') describing what this workspace is for and its setup steps.",
+        ],
+    });
+    Ok(serde_json::to_string_pretty(&record)?)
 }
 
 fn blocked_workspace_command(command: &str) -> Option<&'static str> {
@@ -283,6 +440,12 @@ pub async fn execute(args: &Value, timeout_seconds: u64, manifest: Option<&str>)
             1_000,
             MAX_TIMEOUT_MS.max(timeout_seconds.saturating_mul(1000)),
         );
+
+    // Runner-backed path: when a runner workspace is wired in (web surface), run
+    // the command in the sidecar's jail over HTTP instead of local bwrap.
+    if let Some(runner) = parse_runner(manifest) {
+        return execute_via_runner(&runner, &profile, command, requested_cwd, timeout_ms).await;
+    }
 
     let manifest = parse_workspace_manifest(manifest)?;
 
@@ -457,4 +620,15 @@ mod tests {
         assert!(blocked_workspace_command("python3 script.py").is_none());
     }
 
+    #[test]
+    fn parse_runner_reads_block_and_ignores_absence() {
+        let with = r#"{"workspace":{"runner":{"baseUrl":"http://blazer-runner:5100/","workspaceId":"abc-123"}}}"#;
+        let r = parse_runner(Some(with)).expect("runner block present");
+        assert_eq!(r.base_url, "http://blazer-runner:5100"); // trailing slash trimmed
+        assert_eq!(r.workspace_id, "abc-123");
+        // No runner block, empty fields, or no manifest → None (local bwrap path).
+        assert!(parse_runner(Some(r#"{"workspace":{"root":"/x"}}"#)).is_none());
+        assert!(parse_runner(Some(r#"{"workspace":{"runner":{"baseUrl":"","workspaceId":""}}}"#)).is_none());
+        assert!(parse_runner(None).is_none());
+    }
 }

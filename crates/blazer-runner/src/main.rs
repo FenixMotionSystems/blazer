@@ -11,6 +11,8 @@ use std::net::SocketAddr;
 mod api;
 mod clone;
 mod exec;
+mod profiles;
+mod recipes;
 mod workspace;
 
 /// If BLAZER_RUNNER_TOKEN is set, every non-health request must carry
@@ -40,6 +42,10 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&root)?;
     let state = workspace::Store::new(root.into());
 
+    // Garbage-collect idle ephemeral workspaces so compile/throwaway workspaces
+    // can't accumulate and fill the volume. Persistent workspaces are never reaped.
+    spawn_reaper(state.clone());
+
     let token = std::env::var("BLAZER_RUNNER_TOKEN").ok().filter(|t| !t.is_empty());
     if token.is_none() {
         tracing::warn!("BLAZER_RUNNER_TOKEN unset — runner accepts unauthenticated requests");
@@ -47,6 +53,11 @@ async fn main() -> anyhow::Result<()> {
     let protected = Router::new()
         .route("/workspaces", get(api::list_workspaces).post(api::create_workspace))
         .route("/workspace/:id", axum::routing::delete(api::delete_workspace))
+        .route("/workspace/:id/persist", axum::routing::post(api::persist_workspace))
+        .route("/workspace/:id/doc", axum::routing::get(api::get_workspace_doc))
+        .route("/workspaces/consolidation", axum::routing::get(api::consolidation_suggestions))
+        .route("/profiles", get(api::list_profiles))
+        .route("/recipes", get(api::list_recipes))
         .route("/clone", axum::routing::post(api::clone_repo))
         .route("/exec", axum::routing::post(api::exec))
         .layer(middleware::from_fn(move |req, next| {
@@ -70,4 +81,34 @@ async fn health() -> Json<serde_json::Value> {
         "status": "ok",
         "bwrap": blazer_common::sandbox::bubblewrap_supported(),
     }))
+}
+
+const DEFAULT_EPHEMERAL_TTL_SECS: i64 = 24 * 3600;
+const REAPER_INTERVAL_SECS: u64 = 30 * 60;
+
+/// Read a positive i64 from env, falling back to `default` on unset/invalid.
+fn env_i64(key: &str, default: i64) -> i64 {
+    std::env::var(key).ok().and_then(|v| v.parse::<i64>().ok()).filter(|&n| n > 0).unwrap_or(default)
+}
+
+/// Background task: periodically reap idle ephemeral workspaces (idle TTL) and,
+/// if `BLAZER_RUNNER_MAX_WORKSPACE_MB` is set, any ephemeral workspace over that
+/// on-disk size. Tunable via `BLAZER_RUNNER_EPHEMERAL_TTL_SECS`.
+fn spawn_reaper(store: workspace::Store) {
+    let ttl = env_i64("BLAZER_RUNNER_EPHEMERAL_TTL_SECS", DEFAULT_EPHEMERAL_TTL_SECS);
+    let max_mb = std::env::var("BLAZER_RUNNER_MAX_WORKSPACE_MB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(REAPER_INTERVAL_SECS));
+        loop {
+            tick.tick().await;
+            let store = store.clone();
+            match tokio::task::spawn_blocking(move || store.reap(ttl, max_mb)).await {
+                Ok(Ok(reaped)) if !reaped.is_empty() => {
+                    tracing::info!(count = reaped.len(), ?reaped, "reaped idle ephemeral workspaces");
+                }
+                Ok(Err(e)) => tracing::warn!("workspace reap failed: {e}"),
+                _ => {}
+            }
+        }
+    });
 }

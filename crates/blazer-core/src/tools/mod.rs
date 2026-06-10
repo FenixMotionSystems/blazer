@@ -541,6 +541,9 @@ impl ToolExecutor {
                 )
                 .await
             }
+            ToolType::WorkspacePersist => {
+                workspace::persist(&args, self.host_capabilities_manifest.as_deref()).await
+            }
             ToolType::ArtifactList => {
                 artifact::list(&args, self.host_capabilities_manifest.as_deref()).await
             }
