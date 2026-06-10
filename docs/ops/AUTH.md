@@ -24,8 +24,8 @@ Credentials are grouped by namespace. This keeps the same provider ID usable fro
 
 Current defaults:
 
-- `server` for `codex-server`
-- `tui` for `codex-client` direct mode
+- `server` for `blazer-server`
+- `tui` for `blazer-client` direct mode
 - `shared` as a fallback namespace checked after the primary one
 
 That means:
@@ -38,7 +38,7 @@ If you want separate tokens, keep them under `server`, `tui`, `hypr_link`, or an
 
 ## File Format
 
-Use [codex-auth.example.json](./codex-auth.example.json) as the template.
+Use [blazer-auth.example.json](./blazer-auth.example.json) as the template.
 
 Current structure:
 
@@ -88,7 +88,7 @@ For the TUI, `auth_namespace = "tui"` is the default.
 
 ### Server
 
-When `codex-server` resolves the active backend provider, credentials are used in this order:
+When `blazer-server` resolves the active backend provider, credentials are used in this order:
 
 1. inline `api_key` from TOML/runtime update
 2. `api_key_env`
@@ -102,8 +102,8 @@ The auth store does not define providers by itself.
 
 Providers still come from:
 
-- provider catalog files like `codex-providers.json`
-- or `[providers.<id>]` in `codex-server.toml`
+- provider catalog files like `blazer-providers.json`
+- or `[providers.<id>]` in `blazer-server.toml`
 - or `[llm]` as the final legacy fallback on the server
 
 The auth store only answers:
@@ -176,8 +176,8 @@ Use `shared`:
 
 This setup is designed to scale to:
 
-- `codex-server`
-- `codex-client` / TUI
+- `blazer-server`
+- `blazer-client` / TUI
 - Hypr-Link
 - Tauri/native shells
 

@@ -19,7 +19,7 @@ No todos los MCP deben vivir en el mismo sitio:
   Ejemplos: KiCad, CAD, DCC, herramientas creativas, automatización del navegador local, integración con apps instaladas en el PC.
 
 Regla práctica:
-- si el MCP depende de un binario/servicio que tiene sentido en el host compartido, puede vivir en `codex-server`
+- si el MCP depende de un binario/servicio que tiene sentido en el host compartido, puede vivir en `blazer-server`
 - si el MCP depende de software grande instalado en la máquina del usuario o de una sesión gráfica local, debe vivir en el **core embebido por la app cliente** (TUI/Tauri/Hypr-Link), no en el server remoto
 
 Hoy el camino más maduro es:

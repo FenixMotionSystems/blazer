@@ -1,6 +1,6 @@
 # Mini Kanban Lab
 
-Pequeña app de práctica para probar `codex-server`, la web y luego la TUI con tareas de coding reales.
+Pequeña app de práctica para probar `blazer-server`, la web y luego la TUI con tareas de coding reales.
 
 ## Cómo usarlo
 
