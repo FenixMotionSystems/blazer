@@ -97,6 +97,8 @@ Blazer is used daily; it's also moving fast. Honest state:
 | Self-improving skills (auto-author, outcome scoring, prune) | ✅ working |
 | Terminal UI | ⚙️ working, rougher edges |
 | Sandboxed web "workspaces" (clone & investigate repos in a bwrap jail) | 🚧 built, not yet wired to the agent |
+| Browser tools (drive a headless Chromium) | 🧪 experimental, off by default — works for simple flows (open → navigate → screenshot), heavy on vision tokens |
+| Computer-use tools | 🧪 experimental, off by default — rough |
 | Hosted/auto-deploy, OCR endpoint | 🚧 infra, optional |
 
 More on the broader vision (desktop, office suite, and where this is heading): **[fenixmotionsystems.com](https://fenixmotionsystems.com)**.
