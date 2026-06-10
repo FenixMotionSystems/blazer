@@ -204,6 +204,8 @@ async fn run_coder_job_pipeline(
         surface,
         workload,
         Some(&session_id),
+        // Autonomous coder operates on a local repo worktree, not the runner sidecar.
+        None,
     );
     let host_capabilities_prompt_hint =
         build_host_capabilities_prompt_hint(&host_capabilities_manifest);
