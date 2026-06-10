@@ -4,6 +4,7 @@ export const I18N = {
   es: {
     chat: 'Chat',
     coder: 'Coder',
+    docs: 'Docs',
     searchChats: 'Buscar sesiones…',
     searchButton: 'Buscar',
     newChat: 'Nuevo chat',
@@ -113,6 +114,7 @@ export const I18N = {
   en: {
     chat: 'Chat',
     coder: 'Coder',
+    docs: 'Docs',
     searchChats: 'Search sessions…',
     searchButton: 'Search',
     newChat: 'New chat',

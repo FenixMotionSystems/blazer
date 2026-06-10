@@ -1,4 +1,4 @@
-export type Mode = 'chat' | 'coder' | 'agent' | 'settings';
+export type Mode = 'chat' | 'coder' | 'agent' | 'docs' | 'settings';
 
 export type ConnectionMode = 'server' | 'direct';
 
