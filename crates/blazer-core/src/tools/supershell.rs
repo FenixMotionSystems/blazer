@@ -719,8 +719,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "spawns an interactive shell; the write/exec path can block without a PTY \
-                (non-interactive/CI) and hang the suite. Run with --ignored in a real terminal."]
     async fn list_executions_shows_commands() {
         let handle = spawn_supershell(None, None).await.unwrap();
         tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
@@ -732,7 +730,10 @@ mod tests {
         assert!(result.contains("echo first"), "missing first: {result}");
         assert!(result.contains("echo second"), "missing second: {result}");
 
-        global_shell_registry().remove(&handle.id);
+        // Clean teardown: kill the shell so the PTY closes and the tee blocking-read
+        // task gets EOF. Just removing it from the registry (the old bug) left that
+        // task blocked, so the tokio runtime couldn't shut down → the suite hung.
+        let _ = supershell_kill(&handle.id).await;
     }
 
     #[tokio::test]
