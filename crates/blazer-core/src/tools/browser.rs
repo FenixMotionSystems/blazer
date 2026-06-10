@@ -33,6 +33,9 @@ pub fn is_browser_enabled() -> bool {
 pub struct BrowserOpenArgs {
     #[serde(default)]
     pub url: Option<String>,
+    /// Run Chromium headless (no visible window). Default: headed.
+    #[serde(default)]
+    pub headless: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -272,6 +275,7 @@ pub mod session {
             url: Option<&str>,
             injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
             session_slot: Arc<Mutex<Option<BrowserSession>>>,
+            headless: bool,
         ) -> anyhow::Result<BrowserSession> {
             let chrome_path = find_chromium_binary().ok_or_else(|| {
                 anyhow::anyhow!(
@@ -285,11 +289,14 @@ pub mod session {
             let _ = std::fs::create_dir_all(&user_data_dir);
             let _ = std::fs::remove_file(user_data_dir.join("SingletonLock"));
 
-            let config = BrowserConfig::builder()
+            let mut builder = BrowserConfig::builder()
                 .chrome_executable(chrome_path)
-                .user_data_dir(&user_data_dir)
-                .with_head()
-                .arg("--start-minimized")
+                .user_data_dir(&user_data_dir);
+            // Headed by default (visible window); headless on request (no window).
+            if !headless {
+                builder = builder.with_head().arg("--start-minimized");
+            }
+            let config = builder
                 .build()
                 .map_err(|e| anyhow::anyhow!("Failed to build browser config: {}", e))?;
 
@@ -383,6 +390,7 @@ pub async fn browser_open(
         args.url.as_deref(),
         injection_tx,
         Arc::clone(&session_arc),
+        args.headless.unwrap_or(false),
     )
     .await?;
 
