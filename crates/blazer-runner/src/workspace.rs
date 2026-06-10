@@ -13,8 +13,42 @@ pub struct WorkspaceMeta {
     pub id: String,
     pub name: Option<String>,
     pub kind: Kind,
+    /// Optional template this workspace was seeded from (see `profiles`).
+    #[serde(default)]
+    pub profile: Option<String>,
     pub created_at: String,
     pub last_used_at: String,
+}
+
+/// Has an ephemeral workspace been idle past its TTL? Persistent workspaces never
+/// expire by time. Returns false for persistent kinds or unparseable timestamps
+/// (fail-safe: never reap on a parse error).
+pub fn is_idle_expired(meta: &WorkspaceMeta, now: chrono::DateTime<chrono::Utc>, ttl_secs: i64) -> bool {
+    if meta.kind != Kind::Ephemeral {
+        return false;
+    }
+    match chrono::DateTime::parse_from_rfc3339(&meta.last_used_at) {
+        Ok(last) => (now - last.with_timezone(&chrono::Utc)).num_seconds() > ttl_secs,
+        Err(_) => false,
+    }
+}
+
+/// Recursively sum the byte size of a directory's regular files. Best-effort:
+/// unreadable entries are skipped rather than aborting the whole walk.
+pub fn dir_size_bytes(path: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(path) else { return 0 };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            total += dir_size_bytes(&entry.path());
+        } else if ft.is_file() {
+            if let Ok(meta) = entry.metadata() {
+                total += meta.len();
+            }
+        }
+    }
+    total
 }
 
 #[derive(Clone)]
@@ -42,16 +76,47 @@ impl Store {
         }
     }
 
-    pub fn create(&self, name: Option<String>, kind: Kind) -> Result<WorkspaceMeta> {
+    pub fn create(&self, name: Option<String>, kind: Kind, profile: Option<String>) -> Result<WorkspaceMeta> {
         let id = uuid::Uuid::new_v4().to_string();
         let base = self.ws_dir(&id);
         for sub in ["repo", "scratch", "scratch/tmp", "artifacts", "logs", "attachments"] {
             std::fs::create_dir_all(base.join(sub)).with_context(|| format!("mkdir {sub}"))?;
         }
+        // Seed the workspace with its template's guidance so an agent (or a human
+        // poking at the volume) sees what the workspace is for and how to use it.
+        if let Some(p) = profile.as_deref() {
+            if let Some(tpl) = crate::profiles::lookup(p) {
+                let _ = std::fs::write(base.join("WORKSPACE.md"), tpl.guidance_markdown());
+            }
+        }
         let now = chrono::Utc::now().to_rfc3339();
-        let meta = WorkspaceMeta { id, name, kind, created_at: now.clone(), last_used_at: now };
+        let meta = WorkspaceMeta { id, name, kind, profile, created_at: now.clone(), last_used_at: now };
         self.upsert_index(&meta)?;
         Ok(meta)
+    }
+
+    /// Delete every ephemeral workspace that is idle past `ttl_secs`, plus (when
+    /// `max_mb` is set) any ephemeral workspace whose on-disk size exceeds the cap.
+    /// Persistent workspaces are never touched. Returns the ids reaped.
+    pub fn reap(&self, ttl_secs: i64, max_mb: Option<u64>) -> Result<Vec<String>> {
+        let now = chrono::Utc::now();
+        let mut reaped = Vec::new();
+        for meta in self.list()? {
+            if meta.kind != Kind::Ephemeral {
+                continue;
+            }
+            let expired = is_idle_expired(&meta, now, ttl_secs);
+            let oversized = match max_mb {
+                Some(cap) => dir_size_bytes(&self.ws_dir(&meta.id)) > cap.saturating_mul(1024 * 1024),
+                None => false,
+            };
+            if expired || oversized {
+                if self.delete(&meta.id).is_ok() {
+                    reaped.push(meta.id);
+                }
+            }
+        }
+        Ok(reaped)
     }
 
     pub fn list(&self) -> Result<Vec<WorkspaceMeta>> {
@@ -125,12 +190,63 @@ mod tests {
     fn create_makes_dirs_and_index_entry() {
         let dir = tempdir().unwrap();
         let store = Store::new(dir.path().to_path_buf());
-        let ws = store.create(Some("demo".into()), Kind::Persistent).unwrap();
+        let ws = store.create(Some("demo".into()), Kind::Persistent, None).unwrap();
         assert!(dir.path().join(&ws.id).join("repo").is_dir());
         assert!(dir.path().join(&ws.id).join("scratch").is_dir());
         let listed = store.list().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name.as_deref(), Some("demo"));
+    }
+
+    #[test]
+    fn create_with_profile_seeds_guidance_file() {
+        let dir = tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let ws = store.create(None, Kind::Ephemeral, Some("pdf".into())).unwrap();
+        assert_eq!(ws.profile.as_deref(), Some("pdf"));
+        assert!(dir.path().join(&ws.id).join("WORKSPACE.md").is_file());
+    }
+
+    #[test]
+    fn reap_evicts_idle_ephemeral_keeps_persistent_and_fresh() {
+        let dir = tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        // An idle ephemeral workspace: backdate its last_used_at well past the TTL.
+        let stale = store.create(None, Kind::Ephemeral, None).unwrap();
+        // A persistent one that is equally idle — must survive.
+        let persistent = store.create(None, Kind::Persistent, None).unwrap();
+        // A fresh ephemeral one — must survive.
+        let fresh = store.create(None, Kind::Ephemeral, None).unwrap();
+
+        let old = (chrono::Utc::now() - chrono::Duration::hours(48)).to_rfc3339();
+        for id in [&stale.id, &persistent.id] {
+            let mut metas = store.list().unwrap();
+            let m = metas.iter_mut().find(|m| &m.id == id).unwrap();
+            m.last_used_at = old.clone();
+            let clone = m.clone();
+            store.upsert_index(&clone).unwrap();
+        }
+
+        // TTL = 24h.
+        let reaped = store.reap(24 * 3600, None).unwrap();
+        assert_eq!(reaped, vec![stale.id.clone()]);
+        let remaining: Vec<String> = store.list().unwrap().into_iter().map(|m| m.id).collect();
+        assert!(remaining.contains(&persistent.id));
+        assert!(remaining.contains(&fresh.id));
+        assert!(!remaining.contains(&stale.id));
+    }
+
+    #[test]
+    fn idle_expiry_only_applies_to_ephemeral() {
+        let now = chrono::Utc::now();
+        let old = (now - chrono::Duration::hours(48)).to_rfc3339();
+        let ephemeral = WorkspaceMeta {
+            id: "a".into(), name: None, kind: Kind::Ephemeral, profile: None,
+            created_at: old.clone(), last_used_at: old.clone(),
+        };
+        let persistent = WorkspaceMeta { kind: Kind::Persistent, ..ephemeral.clone() };
+        assert!(is_idle_expired(&ephemeral, now, 24 * 3600));
+        assert!(!is_idle_expired(&persistent, now, 24 * 3600));
     }
 
     #[test]
@@ -142,7 +258,7 @@ mod tests {
         assert!(store.delete("../../etc/../foo").is_err());
         assert!(store.manifest("not-a-uuid").is_err());
         // Legit uuid ids still resolve.
-        let ws = store.create(None, Kind::Ephemeral).unwrap();
+        let ws = store.create(None, Kind::Ephemeral, None).unwrap();
         assert!(store.manifest(&ws.id).is_ok());
         assert!(store.delete(&ws.id).is_ok());
     }
@@ -151,7 +267,7 @@ mod tests {
     fn manifest_points_at_workspace_subdirs() {
         let dir = tempdir().unwrap();
         let store = Store::new(dir.path().to_path_buf());
-        let ws = store.create(None, Kind::Ephemeral).unwrap();
+        let ws = store.create(None, Kind::Ephemeral, None).unwrap();
         let m = store.manifest(&ws.id).unwrap();
         assert_eq!(m.scratch_dir, dir.path().join(&ws.id).join("scratch"));
         assert!(m.is_web_surface());

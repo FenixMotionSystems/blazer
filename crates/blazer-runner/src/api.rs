@@ -4,15 +4,32 @@ use serde::Deserialize;
 use serde_json::json;
 
 #[derive(Deserialize)]
-pub struct CreateReq { pub name: Option<String>, #[serde(default = "ephemeral")] pub kind: Kind }
+pub struct CreateReq {
+    pub name: Option<String>,
+    #[serde(default = "ephemeral")] pub kind: Kind,
+    /// Optional workspace template id (see `GET /profiles`).
+    pub profile: Option<String>,
+}
 fn ephemeral() -> Kind { Kind::Ephemeral }
 
 pub async fn list_workspaces(State(store): State<Store>) -> Json<serde_json::Value> {
     Json(json!({ "workspaces": store.list().unwrap_or_default() }))
 }
 
+/// The catalog of workspace templates the runner ships.
+pub async fn list_profiles() -> Json<serde_json::Value> {
+    Json(json!({ "profiles": crate::profiles::PROFILES }))
+}
+
 pub async fn create_workspace(State(store): State<Store>, Json(req): Json<CreateReq>) -> impl axum::response::IntoResponse {
-    match store.create(req.name, req.kind) {
+    // A named profile must exist in the catalog — reject typos loudly rather than
+    // silently creating a workspace with no guidance.
+    if let Some(p) = req.profile.as_deref() {
+        if crate::profiles::lookup(p).is_none() {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("unknown profile '{p}'")})));
+        }
+    }
+    match store.create(req.name, req.kind, req.profile) {
         Ok(meta) => (StatusCode::OK, Json(json!(meta))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))),
     }

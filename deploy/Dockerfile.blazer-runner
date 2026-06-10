@@ -10,21 +10,52 @@ COPY prompts/ prompts/
 RUN sed -i '/"desktop\/src-tauri"/d' Cargo.toml
 RUN cargo build --release -p blazer-runner
 
-# Runtime: the toolbox + bwrap + the daemon
+# Runtime: the toolbox + bwrap + the daemon.
+# Toolbox is organised around the first workspace profiles (see crates/blazer-runner/
+# src/profiles.rs): repo_analysis, pdf, node, python, compile. Heavier/visual tools
+# (chromium, imagemagick, libreoffice, freecad, …) remain deferred to a later phase.
 FROM debian:bookworm-slim
-# Core investigation + coding toolbox. Heavy/visual tools (chromium, pandoc,
-# imagemagick, freecad, …) are deliberately deferred to a later phase.
+# Core investigation + coding toolbox.
+#   repo_analysis: git, ripgrep, fd, bat, tree, cloc, jq, less
+#   node:          nodejs, npm (+ bun below)
+#   compile:       build-essential (gcc/g++/make) (+ rust below)
+#   pdf:           pandoc + typst (below) + python reportlab/markdown
+#   python:        python3 + venv + uv (below)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    bubblewrap git ca-certificates ripgrep python3 python3-venv pipx curl unzip \
-    tree fd-find jq bat cloc less nodejs npm build-essential \
+    bubblewrap git ca-certificates ripgrep python3 python3-venv python3-pip pipx curl unzip xz-utils \
+    tree fd-find jq bat cloc less nodejs npm build-essential pandoc \
     && rm -rf /var/lib/apt/lists/*
 # Debian names these batcat/fdfind — expose the conventional names too.
 RUN ln -s /usr/bin/batcat /usr/local/bin/bat 2>/dev/null || true; \
     ln -s /usr/bin/fdfind /usr/local/bin/fd 2>/dev/null || true
-# bun
-RUN curl -fsSL https://bun.sh/install | bash && ln -s /root/.bun/bin/bun /usr/local/bin/bun
-# rust (cargo) for git_lab profile
-RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal && ln -s /root/.cargo/bin/* /usr/local/bin/ || true
+# IMPORTANT — jail reachability: each bwrap jail ro-binds /usr, /bin, /opt, /etc
+# (+ $PATH entries) but NOT /root. So every tool a *jailed* command needs must
+# live under a bound path (here: /usr/local or /opt) — tools under /root would
+# dangle inside the jail. The jail runs `bash -lc`, a login shell, so it sources
+# /etc/profile.d/*.sh; we use that to put /opt tools on PATH and set RUSTUP_HOME.
+#
+# pdf profile: typst (single static binary, no LaTeX) + pure-python PDF libs.
+RUN curl -fsSL https://github.com/typst/typst/releases/latest/download/typst-x86_64-unknown-linux-musl.tar.xz \
+      -o /tmp/typst.tar.xz \
+    && tar -xJf /tmp/typst.tar.xz -C /tmp \
+    && mv /tmp/typst-x86_64-unknown-linux-musl/typst /usr/local/bin/typst \
+    && rm -rf /tmp/typst*
+# pip installs into /usr/local (bound) — reachable in the jail.
+RUN pip install --no-cache-dir --break-system-packages reportlab markdown uv
+# bun (node profile): install under /opt (bound), not /root.
+RUN BUN_INSTALL=/opt/bun bash -c 'curl -fsSL https://bun.sh/install | bash' \
+    && ln -sf /opt/bun/bin/bun /usr/local/bin/bun
+# rust (compile / git_lab profiles): toolchain under /opt (bound), not /root.
+RUN curl -fsSL https://sh.rustup.rs | \
+      CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup sh -s -- -y --profile minimal --no-modify-path \
+    && for b in cargo rustc rustup; do ln -sf /opt/cargo/bin/$b /usr/local/bin/$b; done
+# In-jail toolchain env (login shell sources this; /etc is bound, /root is not).
+# cargo's registry/cache fall back to $HOME/.cargo = scratch/.cargo (writable),
+# so RUSTUP_HOME (read-only toolchain in /opt) is all the jail needs.
+RUN printf '%s\n' \
+    'export RUSTUP_HOME=/opt/rustup' \
+    'export PATH=/usr/local/bin:/opt/cargo/bin:/opt/bun/bin:$PATH' \
+    > /etc/profile.d/blazer-toolbox.sh
 COPY --from=builder /build/target/release/blazer-runner /usr/local/bin/blazer-runner
 ENV BLAZER_WORKSPACES_DIR=/workspaces BLAZER_RUNNER_PORT=5100
 EXPOSE 5100
