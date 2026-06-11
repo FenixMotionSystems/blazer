@@ -639,7 +639,7 @@ pub fn build_host_capabilities_manifest(
                 "video": "not supported yet",
             },
             "notes": [
-                "Uploaded files are stored per session and can be inspected with normal file tools using their absolute paths.",
+                "Uploaded files are listed in the workspace's available_attachments catalog; pull one into the active workspace with workspace_put_attachment, then read it from attachments/<name> (a relative path).",
                 "When a message references uploaded attachments, the host injects attachment context automatically."
             ]
         },
@@ -950,10 +950,11 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
          Call host_capabilities(\"workspace\") for the full profile list and examples."
             .to_string()
     } else if is_web_chat {
-        format!(
-            "\nWeb workspace layout:\n  attachments={} (read-only uploads)\n  scratch={} (persistent working area, cwd persists between workspace_exec calls)\n  artifacts={} (final outputs for user download)\n  logs={} (execution traces)\nUse write_file/edit_file for direct file ops in scratch/ or artifacts/. Use workspace_exec for shell commands. Always use absolute paths from the directories listed above.",
-            attachments_dir, scratch_dir, artifacts_dir, logs_dir
-        )
+        // Jail-relative layout only — the runner-backed workspace sees these as
+        // relative dirs, NOT the server's host paths. Emitting absolute
+        // /opt/blazer/data/... paths here was the source of the "phantom path"
+        // failures (the model tried to cd into paths that don't exist in the jail).
+        "\nWorkspace layout (paths are relative to the workspace root):\n  attachments/ (inputs you pulled with workspace_put_attachment)\n  scratch/ (working area; cwd persists between workspace_exec calls)\n  artifacts/ (final outputs for user download)\n  logs/ (execution traces)\nTo work on an uploaded file: first workspace_put_attachment(attachment_id), then read it from attachments/<name>. Use workspace_exec for shell commands. NEVER use absolute host paths like /opt/blazer/...; they do not exist inside the workspace.".to_string()
     } else {
         String::new()
     };
