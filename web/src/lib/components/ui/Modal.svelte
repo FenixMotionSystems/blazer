@@ -16,7 +16,7 @@
 {#if app.modal}
   <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
   <div class="overlay" onclick={onOverlay}>
-    <div class="modal" class:img-modal={app.modal.type === 'img' && !!app.modal.url}>
+    <div class="modal" class:img-modal={app.modal.type === 'img' && !!app.modal.url} class:pdf-modal={app.modal.type === 'pdf' && !!app.modal.url}>
       <div class="modal-head">
         <span class="modal-title">
           {#if app.modal.type === 'img'}  🖼 {app.modal.name}
@@ -47,7 +47,8 @@
 
         {:else if app.modal.type === 'pdf'}
           {#if app.modal.url}
-            <iframe class="pdf-frame" src={app.modal.url} title={app.modal.name}></iframe>
+            <iframe class="pdf-frame" src="{app.modal.url}#toolbar=1&view=FitH" title={app.modal.name}></iframe>
+            <a class="pdf-open" href={app.modal.url} target="_blank" rel="noopener">Abrir en pestaña nueva ↗</a>
           {:else}
             <div class="pdf-body">
               <p>No se puede previsualizar este PDF.</p>
@@ -163,12 +164,21 @@
 }
 
 /* PDF */
+.modal.pdf-modal { max-width: 90vw; width: 900px; }
 .pdf-frame {
   width: 100%;
-  height: 68vh;
+  height: 78vh;
   border: 0;
   background: var(--bg);
 }
+.pdf-open {
+  display: inline-block;
+  margin: 10px 4px 2px;
+  font-size: 12px;
+  color: var(--accent);
+  text-decoration: none;
+}
+.pdf-open:hover { text-decoration: underline; }
 .pdf-body { padding: 20px; }
 .pdf-pages { font-size: 11.5px; color: var(--text-3); margin-bottom: 12px; }
 .pdf-body h4 { font-size: 14px; font-weight: 600; margin-bottom: 10px; }
