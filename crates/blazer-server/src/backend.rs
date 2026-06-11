@@ -313,6 +313,19 @@ impl BackendManager {
         let active_id = routes.agent.id.clone();
         let providers = self.providers.read().await;
 
+        // Read the configured-provider ids ONCE (not once per provider): with the
+        // full models.dev catalog loaded, the per-entry variant re-parsed
+        // providers.json ~130 times per snapshot.
+        let configured_ids: std::collections::HashSet<String> =
+            blazer_common::llm::writable_providers_path()
+                .map(|p| {
+                    blazer_common::providers_store::load_at(&p)
+                        .into_iter()
+                        .map(|e| e.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+
         let views = providers
             .iter()
             .map(|(id, runtime)| BackendProviderView {
@@ -328,9 +341,7 @@ impl BackendManager {
                 vision_supported: runtime.config.vision_supported_for_active_model(),
                 api_key_configured: runtime.config.resolved_api_key().is_some(),
                 api_key_env: runtime.config.api_key_env.clone(),
-                configured: blazer_common::llm::writable_providers_path()
-                    .map(|p| blazer_common::providers_store::is_configured_at(&p, id))
-                    .unwrap_or(false),
+                configured: configured_ids.contains(id),
             })
             .collect();
 
