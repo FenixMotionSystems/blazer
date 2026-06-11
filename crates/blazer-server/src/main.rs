@@ -866,6 +866,7 @@ async fn main() -> Result<()> {
         .route("/api/backend/routes", post(update_backend_routes_handler))
         .route("/api/backend/refresh-models", post(refresh_models_handler))
         .route("/api/backend/add-provider", post(add_provider_handler))
+        .route("/api/backend/remove-provider", post(remove_provider_handler))
         .route("/api/backend/complete", post(backend_complete_handler))
         // OCR payloads carry base64 images or complete PDFs; lift the default 2MB body cap.
         .route("/api/ocr", post(ocr_handler).layer(DefaultBodyLimit::max(128 * 1024 * 1024)))
@@ -1203,6 +1204,21 @@ async fn add_provider_handler(
     Json(request): Json<AddProviderRequest>,
 ) -> impl IntoResponse {
     match state.backend.add_provider(request).await {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct RemoveProviderRequest {
+    id: String,
+}
+
+async fn remove_provider_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<RemoveProviderRequest>,
+) -> impl IntoResponse {
+    match state.backend.remove_provider(&request.id).await {
         Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
         Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
     }

@@ -51,6 +51,7 @@ pub struct BackendProviderView {
     pub vision_supported: bool,
     pub api_key_configured: bool,
     pub api_key_env: Option<String>,
+    pub configured: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -327,6 +328,9 @@ impl BackendManager {
                 vision_supported: runtime.config.vision_supported_for_active_model(),
                 api_key_configured: runtime.config.resolved_api_key().is_some(),
                 api_key_env: runtime.config.api_key_env.clone(),
+                configured: blazer_common::llm::writable_providers_path()
+                    .map(|p| blazer_common::providers_store::is_configured_at(&p, id))
+                    .unwrap_or(false),
             })
             .collect();
 
@@ -753,15 +757,81 @@ impl BackendManager {
             }
         }
 
-        let runtime = Self::build_runtime_provider(&id, config, &self.auth_namespaces)?;
+        let runtime = Self::build_runtime_provider(&id, config.clone(), &self.auth_namespaces)?;
 
         {
             let mut providers = self.providers.write().await;
             providers.insert(id.clone(), runtime);
         }
 
+        // Persist the provider to the configured providers.json file.
+        if let Some(path) = blazer_common::llm::writable_providers_path() {
+            let source_str = match &config.source {
+                crate::config::ProviderSource::Local => "local",
+                crate::config::ProviderSource::Lan => "lan",
+                crate::config::ProviderSource::Cloud => "cloud",
+            };
+            let entry = blazer_common::llm::DirectProviderCatalogEntry {
+                id: id.clone(),
+                label: config.label.clone(),
+                base_url: config.base_url.clone(),
+                default_model: config.model_name.clone(),
+                models: config.advertised_models(),
+                api_key_env: config.api_key_env.clone(),
+                api_key: None, // never persist a raw key to the catalog file
+                provider: Some(config.provider.to_string()),
+                source: Some(source_str.to_string()),
+                context_size: Some(config.context_size_for_active_model()),
+                ..Default::default()
+            };
+            let _ = blazer_common::providers_store::upsert_at(&path, entry);
+        }
+
         // Activar el nuevo provider
         *self.active_provider_id.write().await = id;
+
+        self.snapshot().await
+    }
+
+    pub async fn remove_provider(&self, id: &str) -> Result<BackendStateView> {
+        let id = id.trim().to_lowercase();
+        if id.is_empty() {
+            return Err(anyhow!("provider id cannot be empty"));
+        }
+
+        // Drop from the configured file (de-configure → back to catalog-only).
+        if let Some(path) = blazer_common::llm::writable_providers_path() {
+            let _ = blazer_common::providers_store::remove_at(&path, &id);
+        }
+
+        // Unload from memory.
+        {
+            let mut providers = self.providers.write().await;
+            providers.remove(&id);
+        }
+
+        // If it was the active provider for any role, reassign to a safe default so
+        // the system always has a valid active provider.
+        let fallback = {
+            let providers = self.providers.read().await;
+            providers
+                .keys()
+                .find(|k| *k == "local")
+                .or_else(|| providers.keys().next())
+                .cloned()
+        };
+        if let Some(fallback) = fallback {
+            let mut active = self.active_provider_id.write().await;
+            if *active == id {
+                *active = fallback.clone();
+            }
+            for role in [&self.fim_provider_id, &self.vision_provider_id, &self.oracle_provider_id] {
+                let mut r = role.write().await;
+                if r.as_deref() == Some(id.as_str()) {
+                    *r = None; // role falls back to active
+                }
+            }
+        }
 
         self.snapshot().await
     }
