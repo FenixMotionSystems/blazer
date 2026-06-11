@@ -54,6 +54,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/workspaces", get(api::list_workspaces).post(api::create_workspace))
         .route("/workspace/:id", axum::routing::delete(api::delete_workspace))
         .route("/workspace/:id/persist", axum::routing::post(api::persist_workspace))
+        .route("/workspace/:id/put-file", axum::routing::post(api::put_file))
         .route("/workspace/:id/doc", axum::routing::get(api::get_workspace_doc))
         .route("/workspaces/consolidation", axum::routing::get(api::consolidation_suggestions))
         .route("/profiles", get(api::list_profiles))

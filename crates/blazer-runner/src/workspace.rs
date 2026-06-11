@@ -371,6 +371,20 @@ mod tests {
     }
 
     #[test]
+    fn put_file_writes_into_attachments() {
+        let dir = tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let meta = store.create(None, Kind::Ephemeral, None).unwrap();
+        let manifest = store.manifest(&meta.id).unwrap();
+
+        crate::api::write_attachment(&manifest, "tmc9660.pdf", b"%PDF-1.4 test").unwrap();
+
+        let written = manifest.attachments_dir.join("tmc9660.pdf");
+        assert!(written.exists());
+        assert_eq!(std::fs::read(&written).unwrap(), b"%PDF-1.4 test");
+    }
+
+    #[test]
     fn manifest_points_at_workspace_subdirs() {
         let dir = tempdir().unwrap();
         let store = Store::new(dir.path().to_path_buf());

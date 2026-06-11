@@ -1,5 +1,6 @@
 use crate::{clone, exec, workspace::{Kind, Store}};
 use axum::{extract::{Path, State}, http::StatusCode, Json};
+use blazer_common::sandbox::{path_is_within, WorkspaceManifest};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -141,4 +142,61 @@ pub async fn exec(State(store): State<Store>, Json(req): Json<ExecReq>) -> impl 
         }))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))),
     }
+}
+
+/// Write `bytes` into the workspace's attachments/ under a SANITISED file name.
+/// The name is basename-only and must resolve inside attachments_dir (no traversal).
+pub fn write_attachment(
+    manifest: &WorkspaceManifest,
+    file_name: &str,
+    bytes: &[u8],
+) -> std::io::Result<std::path::PathBuf> {
+    let base = std::path::Path::new(file_name)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty() && n != "." && n != "..")
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad file name"))?;
+    std::fs::create_dir_all(&manifest.attachments_dir)?;
+    let dest = manifest.attachments_dir.join(&base);
+    if !path_is_within(&dest, &manifest.attachments_dir) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "path escapes attachments"));
+    }
+    std::fs::write(&dest, bytes)?;
+    Ok(dest)
+}
+
+#[derive(Deserialize)]
+pub struct PutFileReq {
+    pub workspace_id: String,
+    pub file_name: String,
+    /// base64-encoded file contents.
+    pub content_b64: String,
+}
+
+pub async fn put_file(
+    State(store): State<Store>,
+    Json(req): Json<PutFileReq>,
+) -> impl axum::response::IntoResponse {
+    let manifest = match store.manifest(&req.workspace_id) {
+        Ok(m) => m,
+        Err(e) => return (StatusCode::NOT_FOUND, Json(json!({"error": e.to_string()}))),
+    };
+    let bytes = match base64_decode(&req.content_b64) {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))),
+    };
+    match write_attachment(&manifest, &req.file_name, &bytes) {
+        Ok(path) => {
+            let _ = store.touch(&req.workspace_id);
+            (StatusCode::OK, Json(json!({"written": path.file_name().and_then(|n| n.to_str())})))
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))),
+    }
+}
+
+fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(s.trim())
+        .map_err(|e| e.to_string())
 }
