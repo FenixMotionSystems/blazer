@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
@@ -163,6 +163,7 @@ pub struct BackendManager {
     vision_provider_id: RwLock<Option<String>>,
     oracle_provider_id: RwLock<Option<String>>,
     ocr_provider_id: RwLock<Option<String>>,
+    configured_provider_ids: RwLock<HashSet<String>>,
     allow_outbound_api: bool,
     auth_namespaces: Vec<String>,
     auth_primary_namespace: String,
@@ -171,6 +172,19 @@ pub struct BackendManager {
 impl BackendManager {
     pub fn new(config: &Config) -> Result<Self> {
         let mut providers = BTreeMap::new();
+        let mut configured_provider_ids = config.providers.keys().cloned().collect::<HashSet<_>>();
+        if let Some(path) = blazer_common::llm::writable_providers_path() {
+            configured_provider_ids.extend(
+                blazer_common::providers_store::load_at(&path)
+                    .into_iter()
+                    .map(|entry| entry.id),
+            );
+        }
+        configured_provider_ids.insert(config.active_provider_id());
+        configured_provider_ids.extend(config.fim_provider_id());
+        configured_provider_ids.extend(config.vision_provider_id());
+        configured_provider_ids.extend(config.oracle_provider_id());
+        configured_provider_ids.extend(config.ocr_provider_id());
         let auth_namespaces = config.auth_namespaces();
         let auth_primary_namespace = config
             .backend
@@ -195,6 +209,7 @@ impl BackendManager {
             vision_provider_id: RwLock::new(config.vision_provider_id()),
             oracle_provider_id: RwLock::new(config.oracle_provider_id()),
             ocr_provider_id: RwLock::new(config.ocr_provider_id()),
+            configured_provider_ids: RwLock::new(configured_provider_ids),
             allow_outbound_api: config.backend.allow_outbound_api,
             auth_namespaces,
             auth_primary_namespace,
@@ -313,18 +328,7 @@ impl BackendManager {
         let active_id = routes.agent.id.clone();
         let providers = self.providers.read().await;
 
-        // Read the configured-provider ids ONCE (not once per provider): with the
-        // full models.dev catalog loaded, the per-entry variant re-parsed
-        // providers.json ~130 times per snapshot.
-        let configured_ids: std::collections::HashSet<String> =
-            blazer_common::llm::writable_providers_path()
-                .map(|p| {
-                    blazer_common::providers_store::load_at(&p)
-                        .into_iter()
-                        .map(|e| e.id)
-                        .collect()
-                })
-                .unwrap_or_default();
+        let configured_ids = self.configured_provider_ids.read().await;
 
         let views = providers
             .iter()
@@ -459,7 +463,7 @@ impl BackendManager {
             return Err(anyhow!("provider_id cannot be empty"));
         }
 
-        {
+        let updated_config = {
             let mut providers = self.providers.write().await;
             let runtime = providers
                 .get_mut(&provider_id)
@@ -506,9 +510,7 @@ impl BackendManager {
                     );
                 }
                 runtime.config.api_key = (!trimmed.is_empty()).then_some(trimmed);
-                if runtime.config.api_key.is_some() {
-                    runtime.config.api_key_env = None;
-                }
+                runtime.config.api_key_env = None;
             }
 
             if let Some(api_key_env) = request.api_key_env {
@@ -535,7 +537,14 @@ impl BackendManager {
             }
 
             runtime.client = create_provider(runtime.config.to_provider_config_for(&provider_id));
-        }
+            runtime.config.clone()
+        };
+
+        persist_provider_config(&provider_id, &updated_config)?;
+        self.configured_provider_ids
+            .write()
+            .await
+            .insert(provider_id.clone());
 
         *self.active_provider_id.write().await = provider_id;
         self.snapshot().await
@@ -641,11 +650,8 @@ impl BackendManager {
             ));
         }
 
-        {
-            let providers = self.providers.read().await;
-            if providers.contains_key(&id) {
-                return Err(anyhow!("provider '{}' already exists", id));
-            }
+        if self.configured_provider_ids.read().await.contains(&id) {
+            return Err(anyhow!("provider '{}' already exists", id));
         }
 
         let label = request
@@ -775,28 +781,8 @@ impl BackendManager {
             providers.insert(id.clone(), runtime);
         }
 
-        // Persist the provider to the configured providers.json file.
-        if let Some(path) = blazer_common::llm::writable_providers_path() {
-            let source_str = match &config.source {
-                crate::config::ProviderSource::Local => "local",
-                crate::config::ProviderSource::Lan => "lan",
-                crate::config::ProviderSource::Cloud => "cloud",
-            };
-            let entry = blazer_common::llm::DirectProviderCatalogEntry {
-                id: id.clone(),
-                label: config.label.clone(),
-                base_url: config.base_url.clone(),
-                default_model: config.model_name.clone(),
-                models: config.advertised_models(),
-                api_key_env: config.api_key_env.clone(),
-                api_key: None, // never persist a raw key to the catalog file
-                provider: Some(config.provider.to_string()),
-                source: Some(source_str.to_string()),
-                context_size: Some(config.context_size_for_active_model()),
-                ..Default::default()
-            };
-            let _ = blazer_common::providers_store::upsert_at(&path, entry);
-        }
+        persist_provider_config(&id, &config)?;
+        self.configured_provider_ids.write().await.insert(id.clone());
 
         // Activar el nuevo provider
         *self.active_provider_id.write().await = id;
@@ -810,10 +796,22 @@ impl BackendManager {
             return Err(anyhow!("provider id cannot be empty"));
         }
 
+        {
+            let providers = self.providers.read().await;
+            if !providers.contains_key(&id) {
+                return Err(anyhow!("provider '{}' is not configured", id));
+            }
+            if providers.len() <= 1 {
+                return Err(anyhow!("cannot disconnect the last backend provider"));
+            }
+        }
+
         // Drop from the configured file (de-configure → back to catalog-only).
         if let Some(path) = blazer_common::llm::writable_providers_path() {
-            let _ = blazer_common::providers_store::remove_at(&path, &id);
+            blazer_common::providers_store::remove_at(&path, &id)?;
         }
+        let _ = remove_provider_credential(&self.auth_primary_namespace, &id);
+        self.configured_provider_ids.write().await.remove(&id);
 
         // Unload from memory.
         {
@@ -825,9 +823,12 @@ impl BackendManager {
         // the system always has a valid active provider.
         let fallback = {
             let providers = self.providers.read().await;
+            let configured_ids = self.configured_provider_ids.read().await;
             providers
                 .keys()
-                .find(|k| *k == "local")
+                .find(|key| configured_ids.contains(*key) && key.as_str() == "local")
+                .or_else(|| providers.keys().find(|key| configured_ids.contains(*key)))
+                .or_else(|| providers.keys().find(|key| key.as_str() == "local"))
                 .or_else(|| providers.keys().next())
                 .cloned()
         };
@@ -846,6 +847,34 @@ impl BackendManager {
 
         self.snapshot().await
     }
+}
+
+fn persist_provider_config(id: &str, config: &LlmConfig) -> Result<()> {
+    let Some(path) = blazer_common::llm::writable_providers_path() else {
+        return Ok(());
+    };
+    let source = match &config.source {
+        ProviderSource::Local => "local",
+        ProviderSource::Lan => "lan",
+        ProviderSource::Cloud => "cloud",
+    };
+    let entry = blazer_common::llm::DirectProviderCatalogEntry {
+        id: id.to_string(),
+        label: config.label.clone(),
+        base_url: config.base_url.clone(),
+        default_model: config.model_name.clone(),
+        models: config.advertised_models(),
+        api_key_env: config.api_key_env.clone(),
+        api_key: None,
+        provider: Some(config.provider.clone()),
+        source: Some(source.to_string()),
+        context_size: Some(config.context_size_for_active_model()),
+        reasoning_effort: config.reasoning_effort.clone(),
+        vision_supported: Some(config.vision_supported),
+        ..Default::default()
+    };
+    blazer_common::providers_store::upsert_at(&path, entry)?;
+    Ok(())
 }
 
 fn dedupe_models(models: Vec<String>) -> Vec<String> {

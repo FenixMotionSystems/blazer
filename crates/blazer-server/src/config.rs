@@ -673,6 +673,18 @@ impl Config {
             providers.insert(id.clone(), config.clone());
         }
 
+        // Runtime provider management writes here. Apply it last so edits made
+        // from the web/TUI survive a server restart, even when the provider was
+        // originally declared in blazer-server.toml.
+        if let Some(path) = blazer_common::llm::writable_providers_path() {
+            for entry in blazer_common::providers_store::load_at(&path) {
+                providers.insert(
+                    entry.id.clone(),
+                    LlmConfig::from_catalog_entry(&self.llm, entry),
+                );
+            }
+        }
+
         if providers.is_empty() {
             let mut providers = BTreeMap::new();
             providers.insert("default".into(), self.llm.clone());

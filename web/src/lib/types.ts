@@ -41,6 +41,7 @@ export interface BackendProvider {
   visionSupported:  boolean;
   apiKeyConfigured: boolean;
   apiKeyEnv?:       string;
+  configured?:      boolean;
 }
 
 export interface BackendState {

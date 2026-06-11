@@ -802,6 +802,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                 Constraint::Length(1), // Subtitle
                 Constraint::Length(3), // Filter
                 Constraint::Min(0),    // List
+                Constraint::Length(1), // Help
             ])
             .split(inner);
 
@@ -892,6 +893,15 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                                     .add_modifier(Modifier::BOLD)
                             },
                         ));
+                    } else if entry.configured {
+                        spans.push(Span::styled(
+                            " [CONECTADO] ",
+                            if is_selected {
+                                Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(Color::Green)
+                            },
+                        ));
                     }
 
                     if entry.requires_api_key() && !entry.api_key_configured {
@@ -937,6 +947,12 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
 
         let mut state = ListState::default().with_selected(Some(modal.selected));
         f.render_stateful_widget(List::new(items), chunks[2], &mut state);
+
+        f.render_widget(
+            Paragraph::new("[Enter] Activar  [K] Cambiar API key  [Del] Desconectar  [Esc] Cerrar")
+                .style(Style::default().fg(theme.fg_dim)),
+            chunks[3],
+        );
     }
 }
 

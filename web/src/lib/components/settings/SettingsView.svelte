@@ -99,6 +99,11 @@
       ?? conn.backend?.providers.find((provider) => provider.id === conn.backend?.activeProviderId)
       ?? null
   );
+  const configuredBackendProviders = $derived(
+    conn.backend?.providers.filter((provider) =>
+      provider.configured !== false || provider.id === conn.backend?.activeProviderId
+    ) ?? []
+  );
 
   const selectedBackendModels = $derived(selectedBackendProvider?.models ?? []);
 
@@ -207,7 +212,7 @@
       newProviderMsgKind = 'error';
       return;
     }
-    if (conn.backend?.providers.some((provider) => provider.id === providerId)) {
+    if (conn.backend?.providers.some((provider) => provider.id === providerId && provider.configured !== false)) {
       newProviderMsg = `Ya existe un provider con ID '${providerId}'`;
       newProviderMsgKind = 'error';
       return;
@@ -249,10 +254,18 @@
 
   async function confirmRemove(id: string) {
     if (!confirm((app.locale === 'en' ? 'Disconnect ' : 'Desconectar ') + id + '?')) return;
+    backendBusy = true;
+    backendMsg = '';
+    backendMsgKind = 'idle';
     try {
       await removeProvider(id);
+      backendMsg = app.locale === 'en' ? `Provider '${id}' disconnected` : `Provider '${id}' desconectado`;
+      backendMsgKind = 'ok';
     } catch (error) {
-      console.error('Failed to remove provider:', error);
+      backendMsg = (error as Error).message;
+      backendMsgKind = 'error';
+    } finally {
+      backendBusy = false;
     }
   }
 
@@ -502,7 +515,7 @@
         <div class="card-label">{copy.myProviders}</div>
         {#if conn.backend}
           <div class="provider-list">
-            {#each conn.backend.providers.filter((p) => p.configured) as provider (provider.id)}
+            {#each conn.backend.providers.filter((p) => p.configured !== false) as provider (provider.id)}
               <div class="provider-row">
                 <div>
                   <div class="prov-name">{provider.label || provider.id}</div>
@@ -683,7 +696,7 @@
           <div class="field">
             <label class="flabel" for="backend-provider">Provider activo</label>
             <select id="backend-provider" class="finput" bind:value={backendProviderDraft}>
-              {#each conn.backend.providers as provider}
+              {#each configuredBackendProviders as provider}
                 <option value={provider.id}>
                   {provider.label} · {provider.source}
                 </option>
@@ -841,6 +854,14 @@
             >
               {backendBusy ? (app.locale === 'en' ? 'Applying…' : 'Aplicando…') : copy.applyBackend}
             </button>
+            <button
+              class="btn-danger"
+              type="button"
+              onclick={() => confirmRemove(backendProviderDraft)}
+              disabled={backendBusy || !backendProviderDraft || (conn.backend?.providers.length ?? 0) <= 1}
+            >
+              {copy.disconnect}
+            </button>
           </div>
 
           {#if backendMsg}
@@ -903,7 +924,7 @@
                 bind:value={oracleProviderDraft}
               >
                 <option value="">{copy.disabled}</option>
-                {#each conn.backend.providers as p}
+                {#each configuredBackendProviders as p}
                   <option value={p.id}>{p.label} ({p.id})</option>
                 {/each}
               </select>

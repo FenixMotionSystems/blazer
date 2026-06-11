@@ -16,6 +16,7 @@
 # Config (user-specific)
 *.local.toml
 blazer-client.toml
+codex-client.toml
 .env
 .env.local
 .env.*.local

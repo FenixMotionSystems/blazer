@@ -152,30 +152,45 @@ impl App {
             return false;
         };
 
-        // If provider is configured, disconnect it
-        if entry.configured {
-            return self.disconnect_provider_from_picker(&entry).await;
-        }
-
         if entry.requires_api_key() && !entry.api_key_configured {
             // Provider needs a key — switch to API key input step instead of confirming.
-            if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() {
-                modal.api_key_step = Some(ApiKeyStep {
-                    provider_id: entry.provider_id.clone(),
-                    label: entry.label.clone(),
-                    api_key_env: entry.api_key_env.clone(),
-                    source: entry.source,
-                    input: String::new(),
-                    cursor: 0,
-                    show_key: false,
-                });
-            }
-            return true;
+            return self.begin_provider_picker_api_key_edit();
         }
 
         self.close_modal();
         self.handle_command(&format!("/provider {}", entry.provider_id));
         true
+    }
+
+    pub(super) fn begin_provider_picker_api_key_edit(&mut self) -> bool {
+        let Some(entry) = self.current_provider_picker_entry() else {
+            return false;
+        };
+        if entry.source == ProviderPickerSource::ServerAddable {
+            return false;
+        }
+        if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() {
+            modal.api_key_step = Some(ApiKeyStep {
+                provider_id: entry.provider_id,
+                label: entry.label,
+                api_key_env: entry.api_key_env,
+                source: entry.source,
+                input: String::new(),
+                cursor: 0,
+                show_key: false,
+            });
+        }
+        true
+    }
+
+    pub(super) async fn disconnect_current_provider_picker_entry(&mut self) -> bool {
+        let Some(entry) = self.current_provider_picker_entry() else {
+            return false;
+        };
+        if entry.source == ProviderPickerSource::ServerAddable {
+            return false;
+        }
+        self.disconnect_provider_from_picker(&entry).await
     }
 
     async fn disconnect_provider_from_picker(&mut self, entry: &ProviderPickerEntry) -> bool {
@@ -197,9 +212,28 @@ impl App {
                 }
             }
             ProviderPickerSource::Direct => {
+                let auth_namespace = Self::current_client_connection()
+                    .ok()
+                    .and_then(|connection| connection.auth_namespace)
+                    .unwrap_or_else(|| "tui".into());
+                let _ = blazer_common::remove_provider_credential(&auth_namespace, &provider_id);
                 if let Some(path) = blazer_common::llm::writable_providers_path() {
                     match blazer_common::providers_store::remove_at(&path, &provider_id) {
-                        Ok(true) => format!("Provider '{}' desconectado.", label),
+                        Ok(true) => {
+                            let is_current = Self::current_client_connection()
+                                .ok()
+                                .and_then(|connection| connection.provider)
+                                .as_deref()
+                                == Some(provider_id.as_str());
+                            if is_current {
+                                let _ = self.update_client_connection(|connection| {
+                                    connection.provider = None;
+                                    connection.api_key = None;
+                                    connection.api_key_env = None;
+                                });
+                            }
+                            format!("Provider '{}' desconectado.", label)
+                        }
                         Ok(false) => format!("Provider '{}' no estaba configurado.", label),
                         Err(error) => format!("No se pudo desconectar '{}': {}", label, error),
                     }
@@ -327,6 +361,7 @@ impl App {
                 let payload = serde_json::json!({
                     "providerId": provider_id,
                     "apiKey": api_key,
+                    "apiKeyEnv": if api_key.is_empty() { Some("") } else { None },
                 });
                 let res = reqwest::Client::new()
                     .post(format!("{}/api/backend/update", base))
@@ -425,12 +460,17 @@ impl App {
                     Ok(state) => {
                         let active = state.active_provider_id.clone();
                         // IDs ya configurados en el server
-                        let configured_ids: std::collections::HashSet<String> =
-                            state.providers.iter().map(|p| p.id.clone()).collect();
+                        let configured_ids: std::collections::HashSet<String> = state
+                            .providers
+                            .iter()
+                            .filter(|provider| provider.configured || provider.id == active)
+                            .map(|provider| provider.id.clone())
+                            .collect();
 
                         let mut entries: Vec<ProviderPickerEntry> = state
                             .providers
                             .iter()
+                            .filter(|provider| provider.configured || provider.id == active)
                             .map(|provider| ProviderPickerEntry {
                                 label: provider.label.clone(),
                                 detail: format!(
@@ -481,6 +521,14 @@ impl App {
                     .ok()
                     .and_then(|connection| connection.provider);
                 let auth_namespaces = auth_lookup_namespaces(Some("tui"));
+                let configured_ids = blazer_common::llm::writable_providers_path()
+                    .map(|path| {
+                        blazer_common::providers_store::load_at(&path)
+                            .into_iter()
+                            .map(|entry| entry.id)
+                            .collect::<std::collections::HashSet<_>>()
+                    })
+                    .unwrap_or_default();
                 let entries = load_direct_provider_catalog(cwd.as_deref())
                     .into_iter()
                     .map(|entry| {
@@ -497,6 +545,7 @@ impl App {
                             // No key info in catalog — assume local provider, no key needed
                             resolve_provider_api_key(&auth_namespaces, &entry.id).is_some() || true
                         };
+                        let configured = configured_ids.contains(&entry.id);
                         ProviderPickerEntry {
                             label: entry.label.clone().unwrap_or_else(|| entry.id.clone()),
                             detail: format!(
@@ -512,7 +561,7 @@ impl App {
                             provider_id: entry.id,
                             source: ProviderPickerSource::Direct,
                             api_key_configured,
-                            configured: false, // Direct mode doesn't have a configured concept yet
+                            configured,
                         }
                     })
                     .collect::<Vec<_>>();

@@ -10,6 +10,9 @@ members = [
     "crates/chat-server",
     "desktop/src-tauri",
 ]
+exclude = [
+    "crates/blazer-mcp-server",
+]
 
 [workspace.package]
 version = "0.1.0"

@@ -1746,6 +1746,94 @@ impl App {
                             }
                         }
                     }
+                    ("server", Some("api-key")) => {
+                        let api_key = parts.iter().skip(2).copied().collect::<Vec<_>>().join(" ");
+                        if api_key.trim().is_empty() {
+                            "Usa /provider api-key <token|clear>".to_string()
+                        } else {
+                            let server_url = Self::resolved_server_url();
+                            let provider_id = self
+                                .server_backend_state
+                                .as_ref()
+                                .map(|state| state.active_provider_id.clone())
+                                .or_else(|| {
+                                    self.refresh_server_backend_state()
+                                        .ok()
+                                        .map(|state| state.active_provider_id)
+                                });
+                            match provider_id {
+                                Some(provider_id) => {
+                                    let key = if matches!(
+                                        api_key.trim().to_lowercase().as_str(),
+                                        "clear" | "none" | "remove"
+                                    ) {
+                                        ""
+                                    } else {
+                                        api_key.trim()
+                                    };
+                                    match Self::update_server_backend_api_key(
+                                        &server_url,
+                                        &provider_id,
+                                        key,
+                                    ) {
+                                        Ok(()) => {
+                                            if let Ok(updated) =
+                                                self.refresh_server_backend_state()
+                                            {
+                                                self.update_server_backend_cache(updated);
+                                            }
+                                            if key.is_empty() {
+                                                format!(
+                                                    "API key eliminada del provider '{}'.",
+                                                    provider_id
+                                                )
+                                            } else {
+                                                format!(
+                                                    "API key actualizada para el provider '{}'.",
+                                                    provider_id
+                                                )
+                                            }
+                                        }
+                                        Err(error) => {
+                                            format!("No se pudo actualizar la API key: {}", error)
+                                        }
+                                    }
+                                }
+                                None => "No se pudo resolver el provider activo del server.".into(),
+                            }
+                        }
+                    }
+                    ("server", Some("disconnect" | "remove")) => {
+                        let server_url = Self::resolved_server_url();
+                        let provider_id = parts
+                            .get(2)
+                            .map(|value| value.trim().to_string())
+                            .filter(|value| !value.is_empty())
+                            .or_else(|| {
+                                self.server_backend_state
+                                    .as_ref()
+                                    .map(|state| state.active_provider_id.clone())
+                            })
+                            .or_else(|| {
+                                self.refresh_server_backend_state()
+                                    .ok()
+                                    .map(|state| state.active_provider_id)
+                            });
+                        match provider_id {
+                            Some(provider_id) => {
+                                match Self::remove_server_provider(&server_url, &provider_id) {
+                                    Ok(updated) => {
+                                        self.update_server_backend_cache(updated);
+                                        format!("Provider '{}' desconectado del server.", provider_id)
+                                    }
+                                    Err(error) => {
+                                        format!("No se pudo desconectar '{}': {}", provider_id, error)
+                                    }
+                                }
+                            }
+                            None => "No se pudo resolver el provider a desconectar.".into(),
+                        }
+                    }
                     ("server", Some(provider_id)) if !provider_id.trim().is_empty() => {
                         let server_url = Self::resolved_server_url();
                         match Self::select_server_backend(&server_url, provider_id.trim(), None) {
@@ -2298,6 +2386,8 @@ impl App {
                           /provider      — Abrir selector de providers\n\
                          /provider ...  — Configurar provider / credenciales\n\
                          /provider models — Listar modelos del provider activo\n\
+                         /provider api-key <token|clear> — Cambiar la key del provider activo\n\
+                         /provider disconnect [id] — Desconectar un provider del server\n\
                          /provider oracle [id|clear] — Ver/cambiar oracle provider (server mode)\n\
                          /server <url>  — Guardar URL del blazer-server\n\
                          /thinking /t   — Toggle pensamiento\n\
@@ -3325,6 +3415,11 @@ pub async fn run_app<B: Backend>(
                                 }
                             }
                         }
+                        (KeyCode::Delete, KeyModifiers::NONE) => {
+                            if app.disconnect_current_provider_picker_entry().await {
+                                continue;
+                            }
+                        }
                         (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                             if app.startup_complete {
                                 if let Some(AppModal::ImagePreview(ref path)) = app.modal.clone() {
@@ -3344,6 +3439,9 @@ pub async fn run_app<B: Backend>(
                                     if c == 'y' || c == 'Y' {
                                         app.confirm_revert_picker();
                                     }
+                                    continue;
+                                }
+                                if c == 'K' && app.begin_provider_picker_api_key_edit() {
                                     continue;
                                 }
                                 if app.update_model_picker_filter(Some(c), false) {

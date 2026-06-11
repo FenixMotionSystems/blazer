@@ -22,6 +22,11 @@
       ? (conn.backend?.providers.find((provider) => provider.id === (localProviderId || conn.backend?.activeProviderId)) ?? null)
       : null
   );
+  const selectableProviders = $derived(
+    conn.backend?.providers.filter((provider) =>
+      provider.configured !== false || provider.id === conn.backend?.activeProviderId
+    ) ?? []
+  );
 
   function providerKindLabel(value?: string): string {
     const normalized = value?.trim().toLowerCase() ?? '';
@@ -248,7 +253,7 @@
         </div>
 
         <div class="selector-meta">
-          {#if isServerMode && (conn.backend?.providers?.length ?? 0) > 1}
+          {#if isServerMode && selectableProviders.length > 1}
             <div class="meta-chip is-clickable" onclick={() => providerMenuOpen = !providerMenuOpen}>
               <span class="meta-k">Provider</span>
               <div class="meta-v-wrap">
@@ -263,7 +268,7 @@
 
               {#if providerMenuOpen}
                 <div class="provider-dropdown">
-                  {#each conn.backend!.providers.filter((p) => p.configured) as provider (provider.id)}
+                  {#each selectableProviders as provider (provider.id)}
                     <button
                       class="provider-option"
                       class:is-active={provider.id === (localProviderId || conn.backend?.activeProviderId)}
