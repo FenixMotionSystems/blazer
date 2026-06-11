@@ -59,6 +59,10 @@ pub enum ToolType {
     /// reusable. Only meaningful for a runner-backed (web) workspace.
     WorkspacePersist,
 
+    /// Copy one of the session's uploaded files into the active workspace so you
+    /// can read/process it with workspace_exec.
+    WorkspacePutAttachment,
+
     /// List published artifacts available in the current session workspace.
     ArtifactList,
 
@@ -281,6 +285,7 @@ impl ToolType {
             Self::Git => "git",
             Self::WorkspaceExec => "workspace_exec",
             Self::WorkspacePersist => "workspace_persist",
+            Self::WorkspacePutAttachment => "workspace_put_attachment",
             Self::ArtifactList => "artifact_list",
             Self::ArtifactRead => "artifact_read",
             Self::ArtifactPublish => "artifact_publish",
@@ -359,6 +364,9 @@ impl ToolType {
             "git" | "Git" => Some(Self::Git),
             "workspace_persist" | "WorkspacePersist" | "persist_workspace" => {
                 Some(Self::WorkspacePersist)
+            }
+            "workspace_put_attachment" | "WorkspacePutAttachment" | "put_attachment" => {
+                Some(Self::WorkspacePutAttachment)
             }
             "workspace_exec" | "WorkspaceExec" | "workspace" | "sandbox_exec" => {
                 Some(Self::WorkspaceExec)
@@ -448,6 +456,9 @@ impl ToolType {
             Self::Git => "Execute git operations (status, diff, log, commit, etc.)",
             Self::WorkspacePersist => {
                 "Keep the current (ephemeral) workspace: promote it to persistent so it is not garbage-collected. Use after the user agrees it's worth keeping."
+            }
+            Self::WorkspacePutAttachment => {
+                "Copy one of the session's uploaded files into the active workspace so you can read/process it with workspace_exec. Args: { \"attachment_id\": \"<id from the attachments catalog>\" }. The file lands in attachments/ inside the workspace (a relative path). Only pull files you actually need."
             }
             Self::WorkspaceExec => {
                 "Execute a command inside the current session workspace with profile-aware directories and persisted logs"
@@ -542,6 +553,7 @@ impl ToolType {
             Self::Git => "🔀",
             Self::WorkspaceExec => "🧪",
             Self::WorkspacePersist => "📌",
+            Self::WorkspacePutAttachment => "📎",
             Self::ArtifactList => "🗂",
             Self::ArtifactRead => "📖",
             Self::ArtifactPublish => "📤",
@@ -654,6 +666,7 @@ impl ToolType {
                 | Self::Git
                 | Self::WorkspaceExec
                 | Self::WorkspacePersist // requires user approval — the prompt IS the "keep it?" accept
+                | Self::WorkspacePutAttachment
                 | Self::ArtifactPublish
                 |                 Self::SubAgent
                 | Self::SubAgentInject
@@ -724,6 +737,7 @@ impl ToolType {
             Self::Git,
             Self::WorkspaceExec,
             Self::WorkspacePersist,
+            Self::WorkspacePutAttachment,
             Self::ArtifactList,
             Self::ArtifactRead,
             Self::ArtifactPublish,
@@ -969,6 +983,17 @@ impl ToolType {
                     }
                 },
                 "required": []
+            }),
+
+            Self::WorkspacePutAttachment => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "attachment_id": {
+                        "type": "string",
+                        "description": "The id of the attachment from the available_attachments catalog."
+                    }
+                },
+                "required": ["attachment_id"]
             }),
 
             Self::WorkspaceExec => serde_json::json!({
@@ -1982,6 +2007,20 @@ impl ToolType {
                     { "name": "rust-monorepo-review" }
                 ]
             }),
+            Self::WorkspacePutAttachment => serde_json::json!({
+                "summary": "Pull an uploaded file from the session into the workspace so you can process it.",
+                "whenToUse": [
+                    "The user uploaded a file and you need to read, transform, or analyze it inside the workspace.",
+                    "You want to run a command (pdftotext, python, etc.) on an uploaded file."
+                ],
+                "avoidWhen": [
+                    "The file is already in the workspace (you can read it directly with workspace_exec).",
+                    "You only need to view the file metadata — use the attachments catalog instead."
+                ],
+                "examples": [
+                    { "attachment_id": "abc123" }
+                ]
+            }),
             Self::WorkspaceExec => serde_json::json!({
                 "summary": "Run a command inside the current session workspace with profile-aware directories, sanitized environment variables, and persisted logs.",
                 "whenToUse": [
@@ -2287,6 +2326,7 @@ impl ToolType {
             Self::Git => "subcommand: str, args?: [str]",
             Self::WorkspaceExec => "command: str, profile?: str, cwd?: str",
             Self::WorkspacePersist => "name?: str",
+            Self::WorkspacePutAttachment => "attachment_id: str",
             Self::ArtifactList => "path_prefix?: str, kind?: str",
             Self::ArtifactRead => "path: str, offset?: int, limit?: int",
             Self::ArtifactPublish => "source_path: str, label?: str",
@@ -2366,6 +2406,7 @@ impl ToolType {
             Self::Git => "subcommand: str, args?: [str]",
             Self::WorkspaceExec => "command: str, profile?: str, cwd?: str, timeout_ms?: int",
             Self::WorkspacePersist => "name?: str",
+            Self::WorkspacePutAttachment => "attachment_id: str",
             Self::ArtifactList => "path_prefix?: str, kind?: str, limit?: int",
             Self::ArtifactRead => "path: str, offset?: int, limit?: int",
             Self::ArtifactPublish => "source_path: str, label?: str, move_source?: bool",

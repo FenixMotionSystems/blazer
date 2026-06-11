@@ -277,6 +277,64 @@ pub async fn persist(args: &Value, manifest: Option<&str>) -> Result<String> {
     Ok(serde_json::to_string_pretty(&record)?)
 }
 
+/// Copy a session attachment into the active workspace's attachments/ directory.
+/// The file lives on the server (sessions volume) and is pushed to the runner via
+/// the server's `put_attachment` helper — the runner never mounts the sessions volume.
+pub async fn put_attachment(args: &Value, manifest: Option<&str>) -> Result<String> {
+    let Some(runner) = parse_runner(manifest) else {
+        bail!("workspace_put_attachment requires a runner-backed workspace");
+    };
+    let attachment_id = args
+        .get("attachment_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("workspace_put_attachment requires an attachment_id"))?;
+
+    // Extract session_id from the manifest — the server needs it to locate the file.
+    let value: Value = serde_json::from_str(manifest.unwrap_or("{}"))?;
+    let session_id = value
+        .get("workspace")
+        .and_then(|w| w.get("sessionId"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("workspace_put_attachment: sessionId not found in manifest"))?;
+
+    // Forward to the server which holds the file and can push it to the runner.
+    let server_base = std::env::var("BLAZER_SERVER_URL")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("BLAZER_SERVER_URL not set — cannot reach server to push attachment"))?;
+
+    let client = reqwest::Client::new();
+    let body = serde_json::json!({
+        "tool_name": "workspace_put_attachment",
+        "args": {
+            "session_id": session_id,
+            "attachment_id": attachment_id,
+            "runner_base_url": runner.base_url,
+            "runner_workspace_id": runner.workspace_id,
+        }
+    });
+    let resp = client
+        .post(format!("{server_base}/api/tools/execute"))
+        .timeout(Duration::from_secs(60))
+        .json(&body)
+        .send()
+        .await
+        .context("failed to reach server for workspace_put_attachment")?;
+
+    let status = resp.status();
+    let payload: Value = resp.json().await.context("server returned non-JSON")?;
+    if !status.is_success() {
+        let err = payload.get("error").and_then(|e| e.as_str()).unwrap_or("unknown server error");
+        bail!("workspace_put_attachment failed: {err}");
+    }
+    let output = payload.get("output").and_then(|v| v.as_str()).unwrap_or("done");
+    Ok(output.to_string())
+}
+
 fn blocked_workspace_command(command: &str) -> Option<&'static str> {
     let lowered = command.trim_start().to_lowercase();
     [

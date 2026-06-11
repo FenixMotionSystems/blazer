@@ -1101,6 +1101,7 @@ async fn available_server_tools(state: &AppState) -> Vec<ToolType> {
         ToolType::Bash,
         ToolType::Git,
         ToolType::WorkspaceExec,
+        ToolType::WorkspacePutAttachment,
         ToolType::ArtifactList,
         ToolType::ArtifactRead,
         ToolType::ArtifactPublish,
@@ -1616,6 +1617,65 @@ async fn ocr_handler(
     )
 }
 
+async fn handle_put_attachment_tool(
+    state: &AppState,
+    request: &RemoteToolExecuteRequest,
+) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+    let args = &request.args;
+    let session_id = args.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+    let attachment_id = args.get("attachment_id").and_then(|v| v.as_str()).unwrap_or("");
+    let runner_base_url = args.get("runner_base_url").and_then(|v| v.as_str()).unwrap_or("");
+    let runner_workspace_id = args.get("runner_workspace_id").and_then(|v| v.as_str()).unwrap_or("");
+
+    if session_id.is_empty() || attachment_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some("workspace_put_attachment needs session_id and attachment_id".to_string()),
+            }),
+        );
+    }
+
+    let ws = crate::runner::RunnerWorkspace {
+        base_url: runner_base_url.to_string(),
+        workspace_id: runner_workspace_id.to_string(),
+    };
+
+    let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+    match crate::files::load_session_file(&worktrees_dir, session_id, attachment_id).await {
+        Ok(record) => {
+            match crate::runner::put_attachment(&ws, std::path::Path::new(&record.absolute_path), &record.original_name).await {
+                Ok(name) => (
+                    StatusCode::OK,
+                    axum::Json(RemoteToolExecuteResponse {
+                        success: true,
+                        output: format!("Copied '{name}' into the workspace at attachments/{name}"),
+                        error: None,
+                    }),
+                ),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(RemoteToolExecuteResponse {
+                        success: false,
+                        output: String::new(),
+                        error: Some(format!("put_attachment failed: {e}")),
+                    }),
+                ),
+            }
+        }
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(format!("attachment not found: {e}")),
+            }),
+        ),
+    }
+}
+
 async fn remote_tool_execute_handler(
     State(state): State<Arc<AppState>>,
     Json(request): Json<RemoteToolExecuteRequest>,
@@ -1630,6 +1690,12 @@ async fn remote_tool_execute_handler(
             }),
         );
     };
+
+    // workspace_put_attachment needs special handling: the server holds the file
+    // and pushes it to the runner. It does not go through the generic executor.
+    if tool_type == ToolType::WorkspacePutAttachment {
+        return handle_put_attachment_tool(&state, &request).await;
+    }
 
     if !tool_type.is_server_side() {
         return (
