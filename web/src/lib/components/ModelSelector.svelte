@@ -263,7 +263,7 @@
 
               {#if providerMenuOpen}
                 <div class="provider-dropdown">
-                  {#each conn.backend!.providers as provider (provider.id)}
+                  {#each conn.backend!.providers.filter((p) => p.configured) as provider (provider.id)}
                     <button
                       class="provider-option"
                       class:is-active={provider.id === (localProviderId || conn.backend?.activeProviderId)}
@@ -645,6 +645,16 @@
   font-size: 11px;
   color: var(--text-3);
   word-break: break-all;
+}
+
+.prov-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.prov-endpoint {
+  font-size: 10.5px;
+  color: var(--text-3);
 }
 
 @keyframes slide-up {
