@@ -152,6 +152,11 @@ impl App {
             return false;
         };
 
+        // If provider is configured, disconnect it
+        if entry.configured {
+            return self.disconnect_provider_from_picker(&entry).await;
+        }
+
         if entry.requires_api_key() && !entry.api_key_configured {
             // Provider needs a key — switch to API key input step instead of confirming.
             if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() {
@@ -170,6 +175,44 @@ impl App {
 
         self.close_modal();
         self.handle_command(&format!("/provider {}", entry.provider_id));
+        true
+    }
+
+    async fn disconnect_provider_from_picker(&mut self, entry: &ProviderPickerEntry) -> bool {
+        let provider_id = entry.provider_id.clone();
+        let label = entry.label.clone();
+        let source = entry.source;
+
+        self.close_modal();
+
+        let msg = match source {
+            ProviderPickerSource::Server => {
+                let server_url = Self::resolved_server_url();
+                match Self::remove_server_provider(&server_url, &provider_id) {
+                    Ok(updated) => {
+                        self.update_server_backend_cache(updated.clone());
+                        format!("Provider '{}' desconectado del server.", label)
+                    }
+                    Err(error) => format!("No se pudo desconectar '{}': {}", label, error),
+                }
+            }
+            ProviderPickerSource::Direct => {
+                if let Some(path) = blazer_common::llm::writable_providers_path() {
+                    match blazer_common::providers_store::remove_at(&path, &provider_id) {
+                        Ok(true) => format!("Provider '{}' desconectado.", label),
+                        Ok(false) => format!("Provider '{}' no estaba configurado.", label),
+                        Err(error) => format!("No se pudo desconectar '{}': {}", label, error),
+                    }
+                } else {
+                    "No se pudo determinar la ruta de providers.json".into()
+                }
+            }
+            ProviderPickerSource::ServerAddable => {
+                "Este provider no está configurado aún.".into()
+            }
+        };
+
+        self.push_system_message(msg);
         true
     }
 
@@ -306,6 +349,38 @@ impl App {
         })
     }
 
+    pub(super) fn remove_server_provider(
+        server_url: &str,
+        provider_id: &str,
+    ) -> std::result::Result<ServerBackendStateView, String> {
+        let base = Self::server_http_base_url(server_url);
+        let provider_id = provider_id.trim().to_string();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let payload = serde_json::json!({
+                    "id": provider_id,
+                });
+                let res = reqwest::Client::new()
+                    .post(format!("{}/api/backend/remove-provider", base))
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !res.status().is_success() {
+                    return Err(format!("HTTP {}", res.status()));
+                }
+                let value = res
+                    .json::<serde_json::Value>()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+                    return Err(error.to_string());
+                }
+                serde_json::from_value(value).map_err(|e| e.to_string())
+            })
+        })
+    }
+
     /// Añade un preset conocido al server enviando su API key vía `/api/backend/add-provider`.
     pub(super) fn add_server_provider(
         server_url: &str,
@@ -371,6 +446,7 @@ impl App {
                                 source: ProviderPickerSource::Server,
                                 api_key_configured: provider.api_key_configured,
                                 api_key_env: provider.api_key_env.clone(),
+                                configured: provider.configured,
                             })
                             .collect();
 
@@ -385,6 +461,7 @@ impl App {
                                     source: ProviderPickerSource::ServerAddable,
                                     api_key_configured: false,
                                     api_key_env: preset.api_key_env.map(|s| s.to_string()),
+                                    configured: false,
                                 });
                             }
                         }
@@ -435,6 +512,7 @@ impl App {
                             provider_id: entry.id,
                             source: ProviderPickerSource::Direct,
                             api_key_configured,
+                            configured: false, // Direct mode doesn't have a configured concept yet
                         }
                     })
                     .collect::<Vec<_>>();

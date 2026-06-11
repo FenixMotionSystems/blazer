@@ -592,6 +592,8 @@ pub struct ProviderPickerEntry {
     pub api_key_configured: bool,
     /// Env var name that holds the API key, shown as hint during key entry.
     pub api_key_env: Option<String>,
+    /// Whether this provider is configured in the user's providers.json file.
+    pub configured: bool,
 }
 
 impl ProviderPickerEntry {

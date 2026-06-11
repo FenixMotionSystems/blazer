@@ -126,6 +126,8 @@ pub struct ServerBackendProviderView {
     pub api_key_configured: bool,
     #[serde(default)]
     pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub configured: bool,
 }
 
 pub fn default_true() -> bool {
