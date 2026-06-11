@@ -1013,19 +1013,11 @@ impl Agent {
             } else {
                 img.path.clone()
             };
-            let size_bytes = std::fs::metadata(&stored_path)
-                .map(|m| m.len())
-                .unwrap_or(0);
-            let _ = self.append_session_entry(&SessionEntry::Attachment {
-                file_id: uuid::Uuid::new_v4().to_string(),
-                original_name: file_name,
-                stored_path: stored_path.clone(),
-                mime_type: img.mime_type.clone(),
-                kind: "image".to_string(),
-                size_bytes,
-                preview: None,
-                ts: ts.clone(),
-            });
+            // Copy the file so it travels with the session, but do NOT persist a
+            // second Attachment entry: the upload handler already recorded the
+            // user-facing attachment. Appending another one here surfaced a
+            // duplicate chip (the internal copy, named "<uuid>-<original>") whenever
+            // the session was reloaded from the server.
             resolved_images.push(blazer_common::llm::ImageAttachment {
                 path: stored_path,
                 mime_type: img.mime_type.clone(),

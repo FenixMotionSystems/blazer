@@ -67,24 +67,9 @@
     };
   }
 
-  async function onPaste(e: ClipboardEvent) {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-
-    let filesToUpload: File[] = [];
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i];
-      if (item.kind === 'file') {
-        const file = item.getAsFile();
-        if (file) {
-          filesToUpload.push(file);
-        }
-      }
-    }
-
+  // Shared upload path for paste and drag-and-drop.
+  async function uploadFiles(filesToUpload: File[]) {
     if (filesToUpload.length === 0) return;
-
-    e.preventDefault();
 
     if (!app.activeChatId) updateActiveChatSession();
     const sessionId = app.activeChatId ?? ensureActiveChatSessionId();
@@ -116,8 +101,47 @@
         });
       }
     } catch (err) {
-      console.error('File upload err via paste:', err);
+      console.error('File upload err:', err);
     }
+  }
+
+  async function onPaste(e: ClipboardEvent) {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+
+    let filesToUpload: File[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.kind === 'file') {
+        const file = item.getAsFile();
+        if (file) filesToUpload.push(file);
+      }
+    }
+
+    if (filesToUpload.length === 0) return;
+    e.preventDefault();
+    await uploadFiles(filesToUpload);
+  }
+
+  let isDragOver = $state(false);
+
+  function onDragOver(e: DragEvent) {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    isDragOver = true;
+  }
+
+  function onDragLeave(e: DragEvent) {
+    // Only clear when leaving the drop zone itself, not a child element.
+    if (e.currentTarget === e.target) isDragOver = false;
+  }
+
+  async function onDrop(e: DragEvent) {
+    const files = e.dataTransfer?.files;
+    if (!files || files.length === 0) return;
+    e.preventDefault();
+    isDragOver = false;
+    await uploadFiles(Array.from(files));
   }
 
   function formatBytes(bytes: number) {
@@ -191,7 +215,21 @@
 </script>
 
 <div class="input-zone">
-  <div class="input-card" class:incognito={app.incognito}>
+  <div
+    class="input-card"
+    class:incognito={app.incognito}
+    class:drag-over={isDragOver}
+    role="group"
+    ondragover={onDragOver}
+    ondragleave={onDragLeave}
+    ondrop={onDrop}
+  >
+    {#if isDragOver}
+      <div class="drop-overlay">
+        <svg viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 1.146a.5.5 0 0 1 .708 0l3 3a.5.5 0 0 1-.708.708L8.5 2.707V11.5a.5.5 0 0 1-1 0V2.707L5.354 4.854a.5.5 0 1 1-.708-.708l3-3z"/></svg>
+        <span>Suelta para adjuntar</span>
+      </div>
+    {/if}
     <!-- Toolbar -->
     <div class="toolbar">
       <AttachPopover onAttach={addAttachment} />
@@ -307,6 +345,29 @@
   border-color: rgba(155,135,255,0.45);
   box-shadow: 0 0 0 3px rgba(155,135,255,0.08), 0 4px 20px rgba(0,0,0,0.12);
 }
+.input-card.drag-over {
+  border-color: var(--accent);
+  border-style: dashed;
+  box-shadow: 0 0 0 3px rgba(155,135,255,0.18);
+}
+.drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: color-mix(in srgb, var(--surface) 86%, var(--accent));
+  border-radius: 16px;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+  pointer-events: none;
+  backdrop-filter: blur(2px);
+}
+.drop-overlay svg { width: 26px; height: 26px; opacity: 0.85; }
 .input-card.incognito {
   border-color: rgba(155,135,255,0.4);
   background: rgba(155,135,255,0.03);
