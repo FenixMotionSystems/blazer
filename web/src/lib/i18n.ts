@@ -80,6 +80,9 @@ export const I18N = {
     tryAgain: 'Reintentar',
     githubLinked: '{count} repos vinculados',
     // Settings — provider management
+    myProviders: 'Mis providers',
+    disconnect: 'Desconectar',
+    noProvidersConfigured: 'No hay providers configurados. Añade uno desde el catálogo.',
     addProvider: 'Añadir provider',
     quickTemplates: 'Plantillas rápidas',
     blankLocal: 'Blank local',
@@ -190,6 +193,9 @@ export const I18N = {
     tryAgain: 'Try again',
     githubLinked: '{count} repos linked',
     // Settings — provider management
+    myProviders: 'My providers',
+    disconnect: 'Disconnect',
+    noProvidersConfigured: 'No providers configured. Add one from the catalog.',
     addProvider: 'Add provider',
     quickTemplates: 'Quick templates',
     blankLocal: 'Blank local',

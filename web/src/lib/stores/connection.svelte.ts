@@ -415,6 +415,25 @@ export async function addBackendProvider(input: {
   await probeServer();
 }
 
+export async function removeProvider(id: string): Promise<void> {
+  const baseUrl = serverBaseUrl();
+  if (!baseUrl) return;
+
+  const res = await fetch(`${baseUrl}/api/backend/remove-provider`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ id }),
+    signal: AbortSignal.timeout(10000),
+  });
+
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json() as BackendState & { error?: string };
+  if (data.error) throw new Error(data.error);
+  conn.backend = data;
+  persistServerSelectionFromBackend(data);
+  await probeServer();
+}
+
 export async function updateBackendRoutes(patch: {
   activeProviderId?: string;
   fimProviderId?: string;

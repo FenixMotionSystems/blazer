@@ -11,6 +11,7 @@
     probeServer,
     persistConfig,
     refreshBackendModels,
+    removeProvider,
     updateBackendConfig,
     updateBackendRoutes,
   } from '$lib/stores/connection.svelte';
@@ -243,6 +244,15 @@
       newProviderMsgKind = 'error';
     } finally {
       newProviderBusy = false;
+    }
+  }
+
+  async function confirmRemove(id: string) {
+    if (!confirm((app.locale === 'en' ? 'Disconnect ' : 'Desconectar ') + id + '?')) return;
+    try {
+      await removeProvider(id);
+    } catch (error) {
+      console.error('Failed to remove provider:', error);
     }
   }
 
@@ -488,6 +498,27 @@
 
     <!-- ── Capabilities ── -->
     {#if isServerMode}
+      <section class="card">
+        <div class="card-label">{copy.myProviders}</div>
+        {#if conn.backend}
+          <div class="provider-list">
+            {#each conn.backend.providers.filter((p) => p.configured) as provider (provider.id)}
+              <div class="provider-row">
+                <div>
+                  <div class="prov-name">{provider.label || provider.id}</div>
+                  <div class="prov-endpoint">{provider.baseUrl}</div>
+                </div>
+                <button class="btn-danger" type="button" onclick={() => confirmRemove(provider.id)}>
+                  {copy.disconnect}
+                </button>
+              </div>
+            {/each}
+          </div>
+        {:else}
+          <div class="conn-status">{copy.noProvidersConfigured}</div>
+        {/if}
+      </section>
+
       <section class="card">
         <div class="card-label">{copy.addProvider}</div>
 
@@ -1114,6 +1145,47 @@
 }
 .model-k { color: var(--text-3); min-width: 48px; }
 .model-v { color: var(--text-2); font-family: var(--font-mono); }
+
+/* Provider list */
+.provider-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.provider-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+}
+.prov-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.prov-endpoint {
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+.btn-danger {
+  padding: 6px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid rgba(248, 113, 113, 0.3);
+  background: rgba(248, 113, 113, 0.1);
+  color: var(--red);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.btn-danger:hover {
+  background: rgba(248, 113, 113, 0.2);
+  border-color: rgba(248, 113, 113, 0.5);
+}
 
 @media (max-width: 720px) {
   .s-body { padding: 16px; }
