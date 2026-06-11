@@ -333,6 +333,9 @@ pub fn build_host_capabilities_manifest(
     runner_doc: Option<&str>,
     // A nudge to consolidate look-alike ephemeral workspaces, if they're piling up.
     runner_consolidation: Option<&str>,
+    // Catalog of session attachments (id, name, kind, size) — injected so the model
+    // knows what files it can pull with workspace_put_attachment.
+    available_attachments: Option<Value>,
 ) -> Value {
     let backend = &routes.agent;
     let fim_backend = &routes.fim;
@@ -750,6 +753,19 @@ pub fn build_host_capabilities_manifest(
             runtime.insert("bubblewrapAvailable".into(), json!(true));
         }
         if let Some(workspace) = manifest.get_mut("workspace").and_then(|v| v.as_object_mut()) {
+            // Drop host-absolute paths from the model-visible manifest — the model
+            // only needs the jail-relative layout. The core uses parse_runner() for
+            // runner-backed workspaces and never reads these absolute paths.
+            for key in ["root", "repoDir", "attachmentsDir", "artifactsDir", "scratchDir", "logsDir", "workspaceRoot"] {
+                workspace.remove(key);
+            }
+            workspace.insert("attachmentsLayout".into(), json!("attachments/ (files you pull with workspace_put_attachment land here)"));
+
+            // Inject the attachments catalog so the model knows what files it can pull.
+            if let Some(catalog) = available_attachments {
+                workspace.insert("available_attachments".into(), catalog);
+            }
+
             workspace.insert("runner".into(), json!({
                 "baseUrl": base_url,
                 "workspaceId": workspace_id,

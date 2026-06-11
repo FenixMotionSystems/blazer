@@ -3671,6 +3671,21 @@ async fn handle_client_message(
                 Some(ws) => runner::fetch_consolidation_hint(&ws.base_url).await,
                 None => None,
             };
+            // Build the attachments catalog for the model — only when a runner
+            // workspace is active (the model needs it to call workspace_put_attachment).
+            let attachments_catalog = if runner_workspace.is_some() {
+                let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+                let atts = list_session_files(&worktrees_dir, &session_id).await.unwrap_or_default();
+                let catalog: Vec<serde_json::Value> = atts.iter().map(|r| serde_json::json!({
+                    "attachment_id": r.id,
+                    "name": r.original_name,
+                    "kind": r.kind,
+                    "size_bytes": r.size_bytes,
+                })).collect();
+                Some(serde_json::Value::Array(catalog))
+            } else {
+                None
+            };
             let host_capabilities_manifest = build_host_capabilities_manifest(
                 &state.config,
                 &backend_routes,
@@ -3682,6 +3697,7 @@ async fn handle_client_message(
                     .map(|r| (r.base_url.as_str(), r.workspace_id.as_str())),
                 runner_doc.as_deref(),
                 runner_consolidation.as_deref(),
+                attachments_catalog,
             );
             let host_capabilities_prompt_hint =
                 build_host_capabilities_prompt_hint(&host_capabilities_manifest);

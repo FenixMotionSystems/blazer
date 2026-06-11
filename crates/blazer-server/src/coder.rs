@@ -208,6 +208,7 @@ async fn run_coder_job_pipeline(
         None,
         None,
         None,
+        None,
     );
     let host_capabilities_prompt_hint =
         build_host_capabilities_prompt_hint(&host_capabilities_manifest);
