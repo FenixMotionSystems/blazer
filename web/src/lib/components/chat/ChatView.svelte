@@ -84,7 +84,10 @@
     if (att.previewUrl) return att.previewUrl;
     if (isServerConnectionMode(conn.config)) {
       if (!app.activeChatId || !att.id) return '#';
-      const isArtifact = !att.relativePath || att.relativePath.includes('/artifacts/');
+      // Only assistant-produced artifacts live under /artifacts/. A user upload
+      // (image/pdf/audio) is a file even when relativePath is missing — defaulting
+      // those to the artifacts endpoint returned 404 and broke the PDF preview.
+      const isArtifact = !!att.relativePath && att.relativePath.includes('/artifacts/');
       if (isArtifact) {
         return `${serverBaseUrl()}/api/artifacts/download/${app.activeChatId}/${att.id}`;
       } else {

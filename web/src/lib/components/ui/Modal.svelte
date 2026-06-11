@@ -50,16 +50,7 @@
             <iframe class="pdf-frame" src={app.modal.url} title={app.modal.name}></iframe>
           {:else}
             <div class="pdf-body">
-            <div class="pdf-pages">Page 1 of 14 · Extracted text</div>
-            <h4>System Architecture — Chat Server v2</h4>
-            <p>This document describes the architecture of the chat server backend, including the authentication module, session management, and the WebSocket gateway for real-time messaging.</p>
-            <p><strong>Section 3.2 — Authentication Flow:</strong> All API requests must include a valid JWT token in the Authorization header. Token refresh is handled via <code>/api/v2/token</code> with a valid refresh token. Refresh tokens expire after 30 days.</p>
-            <p><strong>Section 3.3 — Session Store:</strong> Revoked tokens are tracked in a Redis instance (default: localhost:6379). The TTL matches the original token expiry to avoid unbounded growth.</p>
-            <div class="pdf-nav">
-              <button class="nav-btn">← Prev</button>
-              <span class="page-info">Page 1 / 14</span>
-              <button class="nav-btn">Next →</button>
-            </div>
+              <p>No se puede previsualizar este PDF.</p>
             </div>
           {/if}
 

@@ -2490,11 +2490,13 @@ async fn download_file_handler(
     match load_session_file(&worktrees_dir, session_id.trim(), file_id.trim()).await {
         Ok(record) => match tokio::fs::read(&record.absolute_path).await {
             Ok(bytes) => {
+                // `inline` (not `attachment`) so PDFs and images render in the
+                // modal's iframe/img instead of being force-downloaded by the browser.
                 let headers = [
                     ("content-type", record.mime_type.as_str()),
                     (
                         "content-disposition",
-                        &format!("attachment; filename=\"{}\"", record.original_name),
+                        &format!("inline; filename=\"{}\"", record.original_name),
                     ),
                 ];
                 (StatusCode::OK, headers, bytes).into_response()
@@ -2588,11 +2590,13 @@ async fn download_artifact_handler(
     match load_session_artifact(&worktrees_dir, session_id.trim(), artifact_id.trim()).await {
         Ok(record) => match tokio::fs::read(&record.absolute_path).await {
             Ok(bytes) => {
+                // `inline` (not `attachment`) so PDFs and images render in the
+                // modal's iframe/img instead of being force-downloaded by the browser.
                 let headers = [
                     ("content-type", record.mime_type.as_str()),
                     (
                         "content-disposition",
-                        &format!("attachment; filename=\"{}\"", record.original_name),
+                        &format!("inline; filename=\"{}\"", record.original_name),
                     ),
                 ];
                 (StatusCode::OK, headers, bytes).into_response()
