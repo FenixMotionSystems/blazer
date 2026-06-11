@@ -152,6 +152,41 @@ async fn create_workspace(base_url: &str, session_id: &str) -> Result<String> {
         .context("runner create workspace response missing 'id'")
 }
 
+/// Push a session attachment into the runner workspace's attachments/. Reads the
+/// file from the server's sessions volume and POSTs it base64-encoded. Returns the
+/// written file name on success.
+pub async fn put_attachment(
+    ws: &RunnerWorkspace,
+    absolute_path: &std::path::Path,
+    file_name: &str,
+) -> Result<String> {
+    use base64::Engine;
+    let bytes = tokio::fs::read(absolute_path)
+        .await
+        .with_context(|| format!("reading attachment {}", absolute_path.display()))?;
+    let content_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+
+    let client = reqwest::Client::new();
+    let mut req = client
+        .post(format!("{}/workspace/{}/put-file", ws.base_url, ws.workspace_id))
+        .timeout(std::time::Duration::from_secs(60))
+        .json(&serde_json::json!({
+            "workspace_id": ws.workspace_id,
+            "file_name": file_name,
+            "content_b64": content_b64,
+        }));
+    if let Some(token) = runner_token() {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().await.context("runner put-file request failed")?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let err = resp.text().await.unwrap_or_default();
+        anyhow::bail!("runner put-file {status}: {err}");
+    }
+    Ok(file_name.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
