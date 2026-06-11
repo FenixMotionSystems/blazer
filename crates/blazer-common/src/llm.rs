@@ -251,7 +251,7 @@ pub struct DirectProviderPreset {
     pub api_key_env: Option<&'static str>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DirectProviderCatalogEntry {
     pub id: String,
@@ -410,6 +410,18 @@ fn provider_catalog_paths(anchor: Option<&Path>) -> Vec<PathBuf> {
     }
 
     paths
+}
+
+/// The path the provider manager writes to: the explicit override if set,
+/// otherwise `~/.blazer/providers.json`. None only if there is no home dir and no
+/// override (writes are then impossible).
+pub fn writable_providers_path() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("BLAZER_PROVIDERS_FILE")
+        .or_else(|| std::env::var_os("CODEX_PROVIDERS_FILE"))
+    {
+        return Some(PathBuf::from(explicit));
+    }
+    home_dir().map(|h| h.join(".blazer").join("providers.json"))
 }
 
 fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
