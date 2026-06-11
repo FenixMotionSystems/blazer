@@ -891,7 +891,13 @@ async fn main() -> Result<()> {
         .route("/api/sessions/:id/export", get(export_session_handler))
         .route("/api/sessions/import", post(import_session_handler))
         // Files
-        .route("/api/files/upload/:session_id", post(upload_files_handler))
+        .route(
+            "/api/files/upload/:session_id",
+            // Axum's default body limit is 2 MB, so larger attachments (e.g. a
+            // 2.5 MB PDF) silently failed while smaller ones worked. Raise it to
+            // match the OCR endpoint.
+            post(upload_files_handler).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
         .route("/api/files/:session_id", get(list_files_handler))
         .route(
             "/api/files/download/:session_id/:file_id",

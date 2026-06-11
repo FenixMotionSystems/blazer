@@ -46,7 +46,14 @@ function loadLocale(): Locale {
 function loadActiveChatId(records: PersistedChatSession[]): string | null {
   if (typeof localStorage === 'undefined') return records[0]?.id ?? null;
   const stored = localStorage.getItem(ACTIVE_CHAT_STORAGE_KEY);
-  if (stored && records.some((record) => record.id === stored)) return stored;
+  if (stored) {
+    // Server-backed chat keeps sessions on the server, so `records` (from
+    // localStorage) is empty on a fresh load — trust the stored id and let the
+    // session_list handler reload it. Local-backed chat still validates against
+    // the persisted records so we don't point at a deleted session.
+    if (SERVER_BACKED_CHAT_STATE) return stored;
+    if (records.some((record) => record.id === stored)) return stored;
+  }
   return records[0]?.id ?? null;
 }
 
