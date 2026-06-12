@@ -11,7 +11,7 @@ use axum::{
     },
     http::StatusCode,
     response::IntoResponse,
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Router,
 };
 use blazer_common::llm::{
@@ -867,6 +867,12 @@ async fn main() -> Result<()> {
         .route("/api/backend/refresh-models", post(refresh_models_handler))
         .route("/api/backend/add-provider", post(add_provider_handler))
         .route("/api/backend/remove-provider", post(remove_provider_handler))
+        .route(
+            "/api/tools/exa-key",
+            get(get_exa_key_handler)
+                .put(set_exa_key_handler)
+                .delete(delete_exa_key_handler),
+        )
         .route("/api/backend/complete", post(backend_complete_handler))
         // OCR payloads carry base64 images or complete PDFs; lift the default 2MB body cap.
         .route("/api/ocr", post(ocr_handler).layer(DefaultBodyLimit::max(128 * 1024 * 1024)))
@@ -1216,12 +1222,45 @@ struct RemoveProviderRequest {
     id: String,
 }
 
+#[derive(serde::Deserialize)]
+struct SetExaKeyRequest {
+    #[serde(rename = "apiKey", default)]
+    api_key: String,
+}
+
 async fn remove_provider_handler(
     State(state): State<Arc<AppState>>,
     Json(request): Json<RemoveProviderRequest>,
 ) -> impl IntoResponse {
     match state.backend.remove_provider(&request.id).await {
         Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+async fn get_exa_key_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    axum::Json(serde_json::json!({
+        "configured": state.backend.exa_api_key_configured(&state.config.tools),
+    }))
+}
+
+async fn set_exa_key_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<SetExaKeyRequest>,
+) -> impl IntoResponse {
+    let key = request.api_key.trim();
+    if key.is_empty() {
+        return axum::Json(serde_json::json!({ "error": "apiKey is required" }));
+    }
+    match state.backend.set_exa_api_key(key) {
+        Ok(()) => axum::Json(serde_json::json!({ "configured": true })),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+async fn delete_exa_key_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.backend.clear_exa_api_key() {
+        Ok(()) => axum::Json(serde_json::json!({ "configured": false })),
         Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
     }
 }
