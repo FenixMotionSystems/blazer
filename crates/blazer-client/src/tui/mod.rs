@@ -2370,6 +2370,51 @@ impl App {
                     );
                 }
             }
+            "/exa" => {
+                use crate::tui::utils::{mask_secret, parse_exa_command, ExaCommand};
+                let namespace = Self::current_client_connection()
+                    .ok()
+                    .and_then(|connection| connection.auth_namespace)
+                    .unwrap_or_else(|| "tui".to_string());
+                match parse_exa_command(cmd) {
+                    ExaCommand::Set(key) => {
+                        match blazer_common::store_provider_api_key(
+                            &namespace,
+                            blazer_common::EXA_PROVIDER_ID,
+                            key.trim(),
+                        ) {
+                            Ok(_) => self.push_system_message(format!(
+                                "Exa key guardada ({}). Aplica en el próximo turno.",
+                                mask_secret(&key)
+                            )),
+                            Err(e) => self.push_system_message(format!("No se pudo guardar la Exa key: {}", e)),
+                        }
+                    }
+                    ExaCommand::Clear => {
+                        match blazer_common::remove_provider_credential(
+                            &namespace,
+                            blazer_common::EXA_PROVIDER_ID,
+                        ) {
+                            Ok(_) => self.push_system_message("Exa key borrada.".to_string()),
+                            Err(e) => self.push_system_message(format!("No se pudo borrar la Exa key: {}", e)),
+                        }
+                    }
+                    ExaCommand::Status => {
+                        let namespaces = blazer_common::auth_lookup_namespaces(Some(namespace.as_str()));
+                        let configured = blazer_common::resolve_provider_api_key(
+                            &namespaces,
+                            blazer_common::EXA_PROVIDER_ID,
+                        )
+                        .is_some()
+                            || std::env::var("EXA_API_KEY").ok().filter(|v| !v.trim().is_empty()).is_some();
+                        let status = if configured { "configurada" } else { "sin configurar" };
+                        self.push_system_message(format!(
+                            "Exa: {}.  Uso: /exa <api-key>  |  /exa clear",
+                            status
+                        ));
+                    }
+                }
+            }
             "/help" | "/h" | "/?" => {
                 let mode_name = {
                     let n = self.display_mode_name();
