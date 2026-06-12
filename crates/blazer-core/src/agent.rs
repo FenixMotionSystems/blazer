@@ -4152,6 +4152,44 @@ fn skill_used_verdict(reflection_out: &str, used: &[String]) -> std::collections
         .collect()
 }
 
+/// Builds the system prompt for the post-turn skill reflection. Pure (no `self`)
+/// so the BODY/non-BODY branch is unit-testable. `autonomous` = BypassPermissions:
+/// only that mode writes the skill and therefore needs the full `<BODY>`.
+fn build_reflection_system(
+    existing_skills: &str,
+    used_now: &[String],
+    propose_keep: bool,
+    oracle_used: bool,
+    autonomous: bool,
+) -> String {
+    let _ = oracle_used; // oracle only changes the user-prompt hint, not the system text
+    let skill_shape = if autonomous {
+        "<SKILL><NAME>kebab-case-name</NAME><CATEGORY>one-word</CATEGORY><DESC>one line: when to use it</DESC><BODY>## When to use\n...\n## Steps\n1. ...</BODY></SKILL>"
+    } else {
+        "<SKILL><NAME>kebab-case-name</NAME><CATEGORY>one-word</CATEGORY><DESC>one line: when to use it</DESC></SKILL>"
+    };
+    let mut system = format!(
+        "/no_think You decide if the just-finished task produced a REUSABLE, generalizable procedure worth saving as a skill (not a one-off answer).\n\
+If NOT worth saving, reply exactly: NONE\n\
+If worth saving, reply ONLY with this XML and nothing else:\n\
+{}\n\
+Do not duplicate an existing skill from this list:\n{}",
+        skill_shape, existing_skills
+    );
+    if !used_now.is_empty() {
+        system.push_str(&format!(
+            "\nYou loaded these skills this turn: {}. ALSO append exactly one block telling which actually helped:\n<USED><HELPFUL>comma,separated</HELPFUL><UNHELPFUL>comma,separated</UNHELPFUL></USED>\nOmit any you are unsure about.",
+            used_now.join(", ")
+        ));
+    }
+    if propose_keep {
+        system.push_str(
+            "\nThis turn ran commands inside an EPHEMERAL runner workspace. If it built up state that's worth keeping beyond this session (a cloned repo, an installed toolchain, a configured environment), ALSO append exactly one block:\n<KEEPWS><REASON>one short line: what's worth keeping</REASON></KEEPWS>\nOmit it entirely if the work was one-off or trivial.",
+        );
+    }
+    system
+}
+
 
 fn strip_named_tag_blocks(content: &str, tag: &str) -> String {
     let open = format!("<{}>", tag);
@@ -4399,7 +4437,7 @@ mod doom_loop_tests {
 
 #[cfg(test)]
 mod skill_verdict_tests {
-    use super::{runner_backed, skill_used_verdict};
+    use super::{runner_backed, skill_used_verdict, build_reflection_system};
 
     #[test]
     fn runner_backed_detects_runner_block() {
@@ -4427,6 +4465,24 @@ mod skill_verdict_tests {
         let used = vec!["a".to_string()];
         let v = skill_used_verdict("garbage no tags", &used);
         assert_eq!(v.get("a"), Some(&true));
+    }
+
+    #[test]
+    fn reflection_system_includes_body_only_when_autonomous() {
+        let with_body = build_reflection_system("", &[], false, false, /*autonomous=*/ true);
+        assert!(with_body.contains("<BODY>"), "bypass mode must request the full skill body");
+
+        let no_body = build_reflection_system("", &[], false, false, /*autonomous=*/ false);
+        assert!(!no_body.contains("<BODY>"), "non-bypass must NOT request a body (wasted tokens)");
+        assert!(no_body.contains("<NAME>") && no_body.contains("<DESC>"), "still needs name + desc");
+    }
+
+    #[test]
+    fn reflection_system_adds_used_and_keepws_blocks_when_flagged() {
+        let used = vec!["alpha".to_string(), "beta".to_string()];
+        let s = build_reflection_system("", &used, /*propose_keep=*/ true, /*oracle=*/ false, false);
+        assert!(s.contains("<USED>"), "must ask which loaded skills helped");
+        assert!(s.contains("<KEEPWS>"), "must offer the workspace-keep block");
     }
 }
 
