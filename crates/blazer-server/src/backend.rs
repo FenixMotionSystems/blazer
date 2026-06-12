@@ -6,12 +6,51 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use blazer_common::llm::{
-    create_provider, fetch_openai_compat_models, load_direct_provider_catalog, LlmProvider,
+    create_provider, fetch_openai_compat_models, DirectProviderCatalogEntry, LlmProvider,
     DIRECT_PROVIDER_PRESETS,
 };
 use blazer_common::{remove_provider_credential, resolve_provider_api_key, store_provider_api_key};
 
 use crate::config::{Config, LlmConfig, ProviderSource};
+
+/// Pick the models.dev catalog entry that should enrich a configured provider.
+/// Prefers an exact provider-id match; falls back to a matching endpoint so a
+/// provider the user named differently than models.dev still gets enriched.
+///
+/// Callers pass the models.dev catalog *layer* (cached + baked), never the
+/// merged catalog: a cloud/user provider of the same id shadows the models.dev
+/// entry there, so a merged lookup would return the empty config's own gap.
+fn select_catalog_enrichment<'a>(
+    provider_id: &str,
+    base_url: &str,
+    candidates: &'a [DirectProviderCatalogEntry],
+) -> Option<&'a DirectProviderCatalogEntry> {
+    let normalize = |url: &str| url.trim_end_matches('/').to_ascii_lowercase();
+    let wanted_url = normalize(base_url);
+    candidates
+        .iter()
+        .find(|entry| entry.id == provider_id)
+        .or_else(|| {
+            candidates.iter().find(|entry| {
+                !entry.base_url.is_empty() && normalize(&entry.base_url) == wanted_url
+            })
+        })
+}
+
+/// Fill empty per-model metadata maps (context window, vision support) from a
+/// models.dev catalog entry. Gap-fill only — never overrides values the user
+/// explicitly set. Configuring a catalog provider via the web persists only
+/// base_url + chosen model, leaving these maps empty, so without this mimo-v2.5
+/// fell back to the generic context default and lost its vision flag.
+fn enrich_provider_metadata(config: &mut LlmConfig, entry: Option<DirectProviderCatalogEntry>) {
+    let Some(entry) = entry else { return };
+    if config.model_context_sizes.is_empty() {
+        config.model_context_sizes = entry.model_context_sizes;
+    }
+    if config.model_vision_support.is_empty() {
+        config.model_vision_support = entry.model_vision_support;
+    }
+}
 
 #[derive(Clone)]
 pub struct BackendProviderHandle {
@@ -233,18 +272,19 @@ impl BackendManager {
         // this, mimo-v2.5 (real context = 1M) fell back to the generic 16k
         // default. We only fill gaps — never override values the user set.
         if config.model_context_sizes.is_empty() || config.model_vision_support.is_empty() {
-            let anchor = std::env::current_dir().ok();
-            if let Some(entry) = load_direct_provider_catalog(anchor.as_deref())
-                .into_iter()
-                .find(|entry| entry.id == provider_id)
-            {
-                if config.model_context_sizes.is_empty() {
-                    config.model_context_sizes = entry.model_context_sizes;
-                }
-                if config.model_vision_support.is_empty() {
-                    config.model_vision_support = entry.model_vision_support;
-                }
-            }
+            // Consult the models.dev catalog *layer* directly (fresh cache first,
+            // then the baked fallback). We must NOT use the merged
+            // load_direct_provider_catalog here: a cloud/user provider of the same
+            // id has already shadowed the models.dev entry with its empty maps, so
+            // a merged lookup returns our own gap. Match by id, then by endpoint.
+            let candidates: Vec<DirectProviderCatalogEntry> =
+                blazer_common::models_dev::cached_entries()
+                    .into_iter()
+                    .chain(blazer_common::models_dev::baked_snapshot())
+                    .collect();
+            let entry =
+                select_catalog_enrichment(provider_id, &config.base_url, &candidates).cloned();
+            enrich_provider_metadata(&mut config, entry);
         }
         if config.resolved_api_key().is_none() {
             if let Some(key) = resolve_provider_api_key(auth_namespaces, provider_id) {
@@ -992,6 +1032,93 @@ mod tests {
             models: vec![model.into()],
             ..LlmConfig::default()
         }
+    }
+
+    fn catalog_entry(id: &str, base_url: &str, model: &str, vision: bool) -> DirectProviderCatalogEntry {
+        DirectProviderCatalogEntry {
+            id: id.into(),
+            base_url: base_url.into(),
+            model_vision_support: BTreeMap::from([(model.to_string(), vision)]),
+            model_context_sizes: BTreeMap::from([(model.to_string(), 1_048_576)]),
+            ..DirectProviderCatalogEntry::default()
+        }
+    }
+
+    // ── select_catalog_enrichment: id preferred, endpoint fallback ──────────
+
+    #[test]
+    fn select_enrichment_prefers_id_match() {
+        let candidates = vec![
+            catalog_entry("other", "https://example.test/v1", "mimo-v2.5", false),
+            catalog_entry("xiaomi-token-plan-ams", "https://api.xiaomi.test/v1", "mimo-v2.5", true),
+        ];
+        let chosen = select_catalog_enrichment(
+            "xiaomi-token-plan-ams",
+            "https://api.xiaomi.test/v1",
+            &candidates,
+        );
+        assert_eq!(chosen.map(|e| e.id.as_str()), Some("xiaomi-token-plan-ams"));
+    }
+
+    #[test]
+    fn select_enrichment_falls_back_to_endpoint() {
+        // A provider the user named differently than models.dev, but pointing at
+        // a known endpoint, still gets enriched. Trailing slash is normalized.
+        let candidates = vec![catalog_entry(
+            "xiaomi-token-plan-ams",
+            "https://api.xiaomi.test/v1",
+            "mimo-v2.5",
+            true,
+        )];
+        let chosen =
+            select_catalog_enrichment("my-mimo", "https://api.xiaomi.test/v1/", &candidates);
+        assert_eq!(chosen.map(|e| e.id.as_str()), Some("xiaomi-token-plan-ams"));
+    }
+
+    #[test]
+    fn select_enrichment_returns_none_when_nothing_matches() {
+        let candidates = vec![catalog_entry(
+            "xiaomi-token-plan-ams",
+            "https://api.xiaomi.test/v1",
+            "mimo-v2.5",
+            true,
+        )];
+        assert!(select_catalog_enrichment("nope", "https://unknown.test/v1", &candidates).is_none());
+    }
+
+    // ── enrich_provider_metadata: gap-fill only, never override ─────────────
+
+    #[test]
+    fn enrich_fills_empty_maps_from_modelsdev_entry() {
+        // A cloud provider added via the web carries empty per-model maps; the
+        // models.dev layer holds the real vision flag and 1M context.
+        let mut cfg = local_provider("Xiaomi", "mimo-v2.5");
+        assert!(cfg.model_vision_support.is_empty());
+        assert!(cfg.model_context_sizes.is_empty());
+        let entry = catalog_entry("xiaomi-token-plan-ams", "x", "mimo-v2.5", true);
+        enrich_provider_metadata(&mut cfg, Some(entry));
+        assert_eq!(cfg.model_vision_support.get("mimo-v2.5"), Some(&true));
+        assert_eq!(cfg.model_context_sizes.get("mimo-v2.5"), Some(&1_048_576));
+    }
+
+    #[test]
+    fn enrich_never_overrides_user_set_values() {
+        let mut cfg = local_provider("Xiaomi", "mimo-v2.5");
+        cfg.model_vision_support.insert("mimo-v2.5".into(), false);
+        cfg.model_context_sizes.insert("mimo-v2.5".into(), 32_768);
+        let entry = catalog_entry("xiaomi-token-plan-ams", "x", "mimo-v2.5", true);
+        enrich_provider_metadata(&mut cfg, Some(entry));
+        // explicit user values win — gap-fill only
+        assert_eq!(cfg.model_vision_support.get("mimo-v2.5"), Some(&false));
+        assert_eq!(cfg.model_context_sizes.get("mimo-v2.5"), Some(&32_768));
+    }
+
+    #[test]
+    fn enrich_is_noop_without_an_entry() {
+        let mut cfg = local_provider("Xiaomi", "mimo-v2.5");
+        enrich_provider_metadata(&mut cfg, None);
+        assert!(cfg.model_vision_support.is_empty());
+        assert!(cfg.model_context_sizes.is_empty());
     }
 
     #[tokio::test]
