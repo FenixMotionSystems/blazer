@@ -3978,14 +3978,23 @@ async fn handle_client_message(
                             message,
                             session_id: sid,
                         }),
+                        AgentMessage::SkillNotice { text } => Some(ServerMessage::SkillNotice {
+                            text,
+                            session_id: sid,
+                        }),
                         _ => None,
                     };
 
                     if let Some(m) = server_msg {
                         let should_refresh_session_metadata =
                             !ephemeral && matches!(m, ServerMessage::Done { .. });
+                        // NOTE: do NOT break on Done. The post-turn skill reflection is
+                        // spawned and may emit a SkillNotice AFTER Done; it keeps a clone
+                        // of the agent's event_tx, so agent_rx stays open until it finishes,
+                        // then closes and ends this loop. `should_refresh_session_metadata`
+                        // still fires on Done (below). Only a hard Error abandons the stream.
                         let is_terminal =
-                            matches!(m, ServerMessage::Done { .. } | ServerMessage::Error { .. });
+                            matches!(m, ServerMessage::Error { .. });
                         let json = match serde_json::to_string(&m) {
                             Ok(j) => j,
                             Err(e) => {
