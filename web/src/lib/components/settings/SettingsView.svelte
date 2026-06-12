@@ -84,6 +84,10 @@
   let oracleRouteMsg = $state('');
   let oracleRouteMsgKind = $state<'idle' | 'ok' | 'error'>('idle');
 
+  let exaKey = $state('');
+  let exaConfigured = $state(false);
+  let exaSaving = $state(false);
+
   const BACKEND_CUSTOM_MODEL = '__custom__';
 
   const isServerMode = $derived(isServerConnectionMode(conn.config));
@@ -332,6 +336,47 @@
       oracleRouteBusy = false;
     }
   }
+
+  async function loadExaStatus() {
+    const base = (conn.config.serverUrl ?? '').trim().replace(/\/$/, '');
+    if (!base) return;
+    try {
+      const res = await fetch(`${base}/api/tools/exa-key`);
+      if (res.ok) exaConfigured = (await res.json()).configured ?? false;
+    } catch { /* ignore */ }
+  }
+
+  async function saveExaKey() {
+    if (!exaKey.trim()) return;
+    const base = (conn.config.serverUrl ?? '').trim().replace(/\/$/, '');
+    if (!base) return;
+    exaSaving = true;
+    try {
+      const res = await fetch(`${base}/api/tools/exa-key`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ apiKey: exaKey.trim() }),
+      });
+      const body = await res.json();
+      exaConfigured = body.configured ?? false;
+      exaKey = '';
+    } finally {
+      exaSaving = false;
+    }
+  }
+
+  async function clearExaKey() {
+    const base = (conn.config.serverUrl ?? '').trim().replace(/\/$/, '');
+    if (!base) return;
+    try {
+      const res = await fetch(`${base}/api/tools/exa-key`, { method: 'DELETE' });
+      if (res.ok) exaConfigured = (await res.json()).configured ?? false;
+    } catch { /* ignore */ }
+  }
+
+  $effect(() => {
+    if (isServerMode) loadExaStatus();
+  });
 </script>
 
 <div class="settings-view">
@@ -944,6 +989,49 @@
               {oracleRouteMsg}
             </div>
           {/if}
+        </section>
+      {/if}
+
+      {#if isServerMode && conn.backend}
+        <section class="card">
+          <div class="card-label">{app.locale === 'en' ? 'Web search (Exa)' : 'Búsqueda web (Exa)'}</div>
+          <p class="hint-box" style="margin:0">
+            {app.locale === 'en'
+              ? 'API key for Exa web search. When configured and outbound API is enabled, the agent can search the web.'
+              : 'API key para la búsqueda web de Exa. Cuando está configurada y la API saliente está habilitada, el agente puede buscar en la web.'}
+          </p>
+          <div class="field">
+            <label class="flabel" for="exa-api-key">{app.locale === 'en' ? 'API Key' : 'Clave API'}</label>
+            <div class="input-row">
+              <input
+                id="exa-api-key"
+                class="finput"
+                type="password"
+                bind:value={exaKey}
+                placeholder="exa-…"
+              />
+              <button
+                class="test-btn"
+                onclick={saveExaKey}
+                disabled={exaSaving || !exaKey.trim()}
+              >
+                {exaSaving ? '…' : (app.locale === 'en' ? 'Save' : 'Guardar')}
+              </button>
+              <button
+                class="btn-danger"
+                type="button"
+                onclick={clearExaKey}
+                disabled={!exaConfigured}
+              >
+                {app.locale === 'en' ? 'Clear' : 'Borrar'}
+              </button>
+            </div>
+          </div>
+          <div class="conn-status" class:s-ok={exaConfigured} class:s-err={!exaConfigured}>
+            {exaConfigured
+              ? (app.locale === 'en' ? 'Configured' : 'Configurada')
+              : (app.locale === 'en' ? 'Not configured' : 'Sin configurar')}
+          </div>
         </section>
       {/if}
     {/if}
