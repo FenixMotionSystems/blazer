@@ -1024,7 +1024,8 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
         "coder":       true,
         "fim":         true,
         "vision":      vision.config.vision_supported_for_active_model(),
-        "webSearch":   state.backend.allow_outbound_api(),
+        "webSearch":   state.backend.allow_outbound_api()
+            && state.backend.exa_api_key_configured(&state.config.tools),
         "oracleCall":  has_oracle,
         "agentModel":  agent_model,
         "fimModel":    fim_model,
