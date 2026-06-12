@@ -1045,6 +1045,14 @@ mod tests {
             auth.get_api_key("server", "beta").as_deref(),
             Some("new-secret")
         );
+        // Hard invariant: the raw api_key must NEVER be persisted to
+        // providers.json — it lives only in auth.json. Regression lock so a
+        // future caller of persist_provider_config can't reintroduce a leak.
+        let raw_providers = std::fs::read_to_string(&providers_path).unwrap();
+        assert!(
+            !raw_providers.contains("new-secret"),
+            "api_key leaked into providers.json:\n{raw_providers}"
+        );
 
         let after_remove = manager.remove_provider("beta").await.unwrap();
         assert_eq!(after_remove.active_provider_id, "alpha");
