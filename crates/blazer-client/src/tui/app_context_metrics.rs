@@ -5,6 +5,7 @@ use super::text_utils::compact_token_count;
 use blazer_common::{
     build_system_prompt_with_workspace, expand_env_placeholders, load_dotenv_for_path,
 };
+use blazer_common::llm::load_direct_provider_catalog;
 use blazer_core::{
     build_tool_definitions, compute_context_window_metrics, estimate_context_window_tokens,
     latest_assistant_token_usage, prompt_tools_from_host_manifest, Agent, PermissionMode,
@@ -132,6 +133,40 @@ impl App {
         self.resolved_max_context_tokens_uncached()
     }
 
+    /// Look up the enriched per-model context window for `model` from the
+    /// direct-provider catalog (`model_context_sizes`). Returns `None` when the
+    /// provider isn't in the catalog, no model is given, or the catalog has no
+    /// per-model size for it — callers then fall back to coarser sources. This
+    /// is what surfaces e.g. mimo's true 1M context instead of a provider's
+    /// flat/stale `context_size`.
+    fn catalog_model_context_tokens(provider_id: &str, model: Option<&str>) -> Option<usize> {
+        let model = model.map(str::trim).filter(|m| !m.is_empty())?;
+        let cwd = std::env::current_dir().ok();
+        let entry = load_direct_provider_catalog(cwd.as_deref())
+            .into_iter()
+            .find(|entry| entry.id == provider_id)?;
+        if let Some(size) = entry
+            .model_context_sizes
+            .get(model)
+            .copied()
+            .filter(|value| *value > 0)
+        {
+            return Some(size as usize);
+        }
+        // Suffix-insensitive match (e.g. "vendor/mimo-v2.5" vs "mimo-v2.5").
+        entry.model_context_sizes.iter().find_map(|(known, size)| {
+            let matches = known
+                .rsplit_once('/')
+                .map(|(_, suffix)| suffix == model)
+                .unwrap_or(false)
+                || model
+                    .rsplit_once('/')
+                    .map(|(_, suffix)| suffix == known.as_str())
+                    .unwrap_or(false);
+            (matches && *size > 0).then_some(*size as usize)
+        })
+    }
+
     fn resolved_max_context_tokens_uncached(&self) -> usize {
         if let Ok(value) = std::env::var("CODEX_MAX_CONTEXT_TOKENS") {
             if let Ok(parsed) = value.trim().parse::<usize>() {
@@ -151,6 +186,18 @@ impl App {
                 .iter()
                 .find(|provider| provider.id == state.active_provider_id)
             {
+                // Prefer the enriched per-model catalog context (e.g. mimo's 1M)
+                // over the provider's coarse flat context_size (which can be a
+                // stale/rounded 262k). Env and workspace overrides above still win.
+                let active_model = provider
+                    .active_model
+                    .as_deref()
+                    .or(state.active_model.as_deref());
+                if let Some(size) =
+                    Self::catalog_model_context_tokens(&provider.id, active_model)
+                {
+                    return size;
+                }
                 if let Some(size) = provider.context_size.filter(|value| *value > 0) {
                     return size as usize;
                 }
