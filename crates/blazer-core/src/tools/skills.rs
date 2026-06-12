@@ -168,13 +168,77 @@ pub async fn skill_read(args: &Value, manifest: Option<&str>) -> Result<String> 
     Ok(serde_json::json!({ "skill": name, "body": body, "files": files }).to_string())
 }
 
+/// Description must stay a one-liner — don't let it balloon into an essay.
+const SKILL_DESC_MAX: usize = 200;
+/// A skill is a concise recipe, not a document. Cap the body to keep the store
+/// lean and reject weak-model output that dumps a whole transcript as a "skill".
+const SKILL_BODY_MAX: usize = 8000;
+
+/// Lowercase kebab-case slug: alphanumerics kept, everything else collapses to a
+/// single `-`. Also keeps `name`/`category` safe as path segments (no traversal).
+fn slugify(input: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in input.trim().to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// Validate + normalize skill fields before persisting. Rejects template
+/// placeholders, empty fields and over-long content so a weak model can't flood
+/// the store with junk or turn a "one line" description into 200 lines. Returns
+/// the normalized `(name_slug, description)`.
+fn validate_skill_fields(name: &str, description: &str, body: &str) -> Result<(String, String)> {
+    let slug = slugify(name);
+    if slug.is_empty() || slug == "kebab-case-name" {
+        anyhow::bail!("invalid skill name '{name}' (empty or the template placeholder)");
+    }
+    // Collapse the description to a single trimmed line.
+    let description = description
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if description.is_empty() || description.eq_ignore_ascii_case("one line: when to use it") {
+        anyhow::bail!("invalid skill description (empty or the template placeholder)");
+    }
+    if description.chars().count() > SKILL_DESC_MAX {
+        anyhow::bail!(
+            "skill description too long ({} chars, max {SKILL_DESC_MAX}); keep it to one line",
+            description.chars().count()
+        );
+    }
+    let body_trimmed = body.trim();
+    if body_trimmed.is_empty() || body_trimmed.starts_with("## When to use ...") || body_trimmed.starts_with("## When to use\n...") {
+        anyhow::bail!("invalid skill body (empty or the template placeholder)");
+    }
+    if body.chars().count() > SKILL_BODY_MAX {
+        anyhow::bail!(
+            "skill body too long ({} chars, max {SKILL_BODY_MAX}); a skill is a concise recipe, not an essay",
+            body.chars().count()
+        );
+    }
+    Ok((slug, description))
+}
+
 pub async fn skill_write(args: &Value, manifest: Option<&str>) -> Result<String> {
     let name = args.get("name").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("skill_write requires 'name'"))?;
     let category = args.get("category").and_then(|v| v.as_str()).unwrap_or("general");
     let description = args.get("description").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("skill_write requires 'description'"))?;
     let body = args.get("body").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("skill_write requires 'body'"))?;
+    let (name, description) = validate_skill_fields(name, description, body)?;
+    let category = {
+        let slug = slugify(category);
+        if slug.is_empty() { "general".to_string() } else { slug }
+    };
     let base = resolve_scope_dir(&scope_of(args), manifest)?;
-    let dir = write_skill_at(&base, category, name, description, body)?;
+    let dir = write_skill_at(&base, &category, &name, &description, body)?;
     Ok(format!("Saved skill '{name}' at {} and updated SKILLS.md", dir.display()))
 }
 

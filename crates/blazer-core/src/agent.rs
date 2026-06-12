@@ -2915,7 +2915,36 @@ Do not duplicate an existing skill from this list:\n{}",
 
         let pick = |tag: &str| extract_xml_tag(&out, tag);
         if let (Some(name), Some(desc), Some(body)) = (pick("NAME"), pick("DESC"), pick("BODY")) {
+            // Guard against weaker models echoing the template placeholders
+            // verbatim instead of producing real values (observed saving a skill
+            // literally named "kebab-case-name"). Treat that as NONE.
+            let name = name.trim().to_string();
+            let is_placeholder = name.is_empty()
+                || name.eq_ignore_ascii_case("kebab-case-name")
+                || desc.trim().eq_ignore_ascii_case("one line: when to use it")
+                || body.trim_start().starts_with("## When to use\n...");
+            if is_placeholder {
+                return;
+            }
             let category = pick("CATEGORY").unwrap_or_else(|| "general".into());
+            let desc = desc.trim().to_string();
+
+            // Self-improvement should be deliberate, not a flood of auto-created
+            // skills. Only persist autonomously when the user has handed over
+            // control (auto / bypass mode); otherwise surface a proposal so the
+            // user decides. Either way, announce WHAT was learned and how to
+            // drop it, so a useless skill is easy to spot and remove.
+            let autonomous = matches!(self.permission_mode, PermissionMode::BypassPermissions);
+            if !autonomous {
+                let _ = self
+                    .event_tx
+                    .send(AgentMessage::ResponseChunk(format!(
+                        "\n\n_💡 Aprendí algo reutilizable que podría guardar como skill: **{name}** — {desc}. ¿La guardo? Dímelo y la añado._\n"
+                    )))
+                    .await;
+                return;
+            }
+
             let args = serde_json::json!({
                 "name": name,
                 "category": category,
@@ -2930,7 +2959,7 @@ Do not duplicate an existing skill from this list:\n{}",
                 let _ = self
                     .event_tx
                     .send(AgentMessage::ResponseChunk(format!(
-                        "\n\n_📎 Saved a new skill: {name}_\n"
+                        "\n\n_📎 Skill guardada (modo auto): **{name}** — {desc}. Si no te sirve, dime «quita la skill {name}» y la borro._\n"
                     )))
                     .await;
             }
