@@ -55,6 +55,15 @@ pub struct ToolsConfig {
     pub exa_api_key_env: Option<String>,
 }
 
+/// Resolve the Exa key with precedence: a runtime-stored key (from `AuthStore`)
+/// wins, then the `ToolsConfig` inline/env value, then `None`. Blank values are
+/// treated as unset at every layer. Pure — unit-tested.
+pub fn pick_exa_key(stored: Option<String>, tools: &ToolsConfig) -> Option<String> {
+    stored
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| tools.resolved_exa_api_key())
+}
+
 impl ToolsConfig {
     pub fn resolved_exa_api_key(&self) -> Option<String> {
         self.exa_api_key
@@ -856,6 +865,48 @@ impl Default for Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pick_exa_key_prefers_stored_over_config() {
+        let tools = ToolsConfig {
+            exa_api_key: Some("inline-key".into()),
+            exa_api_key_env: None,
+        };
+        assert_eq!(
+            pick_exa_key(Some("stored-key".into()), &tools),
+            Some("stored-key".into())
+        );
+    }
+
+    #[test]
+    fn pick_exa_key_falls_back_to_inline_when_no_stored() {
+        let tools = ToolsConfig {
+            exa_api_key: Some("inline-key".into()),
+            exa_api_key_env: None,
+        };
+        assert_eq!(pick_exa_key(None, &tools), Some("inline-key".into()));
+    }
+
+    #[test]
+    fn pick_exa_key_ignores_blank_stored() {
+        let tools = ToolsConfig {
+            exa_api_key: Some("inline-key".into()),
+            exa_api_key_env: None,
+        };
+        assert_eq!(
+            pick_exa_key(Some("   ".into()), &tools),
+            Some("inline-key".into())
+        );
+    }
+
+    #[test]
+    fn pick_exa_key_returns_none_when_nothing_set() {
+        let tools = ToolsConfig {
+            exa_api_key: None,
+            exa_api_key_env: None,
+        };
+        assert_eq!(pick_exa_key(None, &tools), None);
+    }
 
     #[test]
     fn agent_config_parses_generation_defaults() {

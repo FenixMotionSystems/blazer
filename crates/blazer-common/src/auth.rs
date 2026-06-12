@@ -5,6 +5,10 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+/// Reserved `AuthStore` provider id under which the Exa web-search API key is stored.
+/// Not an inference provider — a tool credential that happens to reuse the same store.
+pub const EXA_PROVIDER_ID: &str = "exa";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StoredCredential {
