@@ -7,7 +7,10 @@ use std::path::Path;
 
 #[derive(Debug, Deserialize)]
 pub struct McpConfig {
-    #[serde(default)]
+    // On-disk key is the standard MCP `mcpServers` (camelCase) — the same key
+    // blazer-server's McpConfig::save_default writes. Without this rename the
+    // TUI's init_mcp loaded zero servers from every real config (silent bug).
+    #[serde(rename = "mcpServers", default)]
     pub mcp_servers: HashMap<String, McpServerConfig>,
 }
 
@@ -63,7 +66,9 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("mcp.json");
 
-        let content = r#"{"myserver":{"name":"myserver","serverType":"stdio","command":"echo","args":[],"env":{},"url":null}}"#;
+        // Canonical on-disk shape: `mcpServers` wrapper (camelCase) with
+        // snake_case inner fields, exactly what blazer-server save_default writes.
+        let content = r#"{"mcpServers":{"myserver":{"name":"myserver","server_type":"stdio","command":"echo","args":[],"env":{},"url":null}}}"#;
         let mut f = std::fs::File::create(&path).unwrap();
         f.write_all(content.as_bytes()).unwrap();
         drop(f);
