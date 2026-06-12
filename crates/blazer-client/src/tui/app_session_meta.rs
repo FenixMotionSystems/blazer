@@ -79,7 +79,16 @@ impl App {
             .filter(|value| !value.is_empty())
             .map(str::to_string);
 
+        tracing::warn!(
+            target: "blazer::naming",
+            session_id = %session_id,
+            title = title.as_deref().unwrap_or("<none>"),
+            map_keys = ?self.sessions.keys().collect::<Vec<_>>(),
+            "apply_session_metadata: enter"
+        );
+
         if let Some(s) = self.sessions.get_mut(session_id) {
+            tracing::warn!(target: "blazer::naming", session_id = %session_id, has_index = s.session.is_some(), "apply: in-memory HIT");
             if let Some(session) = s.session.as_mut() {
                 if let Some(title) = title.clone() {
                     session.title = Some(title);
@@ -89,13 +98,21 @@ impl App {
                 }
                 session.last_updated = chrono::Utc::now().to_rfc3339();
             }
+        } else {
+            tracing::warn!(target: "blazer::naming", session_id = %session_id, "apply: in-memory MISS (key not in self.sessions)");
         }
 
-        if let Ok(mut store) = SessionStore::new_for_project(
+        match SessionStore::new_for_project(
             &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
             session_id,
         ) {
-            let _ = store.append_metadata(title.as_deref(), preview.as_deref(), None);
+            Ok(mut store) => {
+                let result = store.append_metadata(title.as_deref(), preview.as_deref(), None);
+                tracing::warn!(target: "blazer::naming", session_id = %session_id, ok = result.is_ok(), "apply: append_metadata to disk");
+            }
+            Err(error) => {
+                tracing::warn!(target: "blazer::naming", session_id = %session_id, %error, "apply: SessionStore::new_for_project FAILED");
+            }
         }
 
         title.is_some() || preview.is_some()
@@ -106,14 +123,19 @@ impl App {
         // "server" mode only changes the LLM endpoint, not session ownership.
         let s = match self.active_session() {
             Some(s) => s,
-            None => return,
+            None => {
+                tracing::warn!(target: "blazer::naming", "skip: no active session");
+                return;
+            }
         };
 
         let Some(session) = s.session.as_ref() else {
+            tracing::warn!(target: "blazer::naming", "skip: active session has no SessionIndexEntry");
             return;
         };
         let session_id = session.id.clone();
         if self.session_metadata_inflight.contains(&session_id) {
+            tracing::warn!(target: "blazer::naming", session_id = %session_id, "skip: already inflight");
             return;
         }
 
@@ -147,9 +169,16 @@ impl App {
         let (Some(first_user), Some(representative_user), Some(last_assistant)) =
             (first_user, last_user, last_assistant)
         else {
+            tracing::warn!(
+                target: "blazer::naming",
+                session_id = %session_id,
+                message_count,
+                "skip: missing first_user/last_user/last_assistant (empty content?)"
+            );
             return;
         };
         if message_count < 2 {
+            tracing::warn!(target: "blazer::naming", session_id = %session_id, message_count, "skip: message_count < 2");
             return;
         }
 
@@ -157,13 +186,18 @@ impl App {
             .ok()
             .map(|cwd| blazer_core::blazer_sessions_dir_for_project(&cwd))
             .is_some_and(|dir| blazer_core::session_metadata_refresh_due(&dir, &session_id));
-        if !refresh_due_by_count
-            && !metadata_needs_refresh(
-                &session.title.as_deref().unwrap_or(""),
-                session.preview.as_deref(),
-                &first_user,
-            )
-        {
+        let needs_refresh = metadata_needs_refresh(
+            &session.title.as_deref().unwrap_or(""),
+            session.preview.as_deref(),
+            &first_user,
+        );
+        if !refresh_due_by_count && !needs_refresh {
+            tracing::warn!(
+                target: "blazer::naming",
+                session_id = %session_id,
+                title = session.title.as_deref().unwrap_or(""),
+                "skip: not due by count and metadata_needs_refresh=false"
+            );
             return;
         }
 
@@ -183,9 +217,15 @@ impl App {
         );
         let tx = self.session_events_tx.clone();
         self.session_metadata_inflight.insert(session_id.clone());
+        tracing::warn!(target: "blazer::naming", session_id = %session_id, "spawning metadata task");
 
         tokio::spawn(async move {
-            let metadata_xml = Self::backend_complete(system, prompt, 512).await.ok();
+            let backend_result = Self::backend_complete(system, prompt, 512).await;
+            match &backend_result {
+                Ok(value) => tracing::warn!(target: "blazer::naming", session_id = %session_id, len = value.len(), "backend_complete OK"),
+                Err(error) => tracing::warn!(target: "blazer::naming", session_id = %session_id, %error, "backend_complete ERR (will use fallback title)"),
+            }
+            let metadata_xml = backend_result.ok();
             let title = metadata_xml
                 .as_deref()
                 .and_then(|value| extract_meta_tag(value, "TITLE"))
