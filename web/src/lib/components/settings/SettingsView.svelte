@@ -858,7 +858,7 @@
               class="btn-danger"
               type="button"
               onclick={() => confirmRemove(backendProviderDraft)}
-              disabled={backendBusy || !backendProviderDraft || (conn.backend?.providers.length ?? 0) <= 1}
+              disabled={backendBusy || !backendProviderDraft || configuredBackendProviders.length <= 1}
             >
               {copy.disconnect}
             </button>

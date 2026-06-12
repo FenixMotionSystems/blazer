@@ -53,6 +53,7 @@ export interface BackendState {
   configuredFimProviderId?:  string;
   configuredVisionProviderId?: string;
   configuredOracleProviderId?: string;
+  configuredOcrProviderId?:  string;
   providers:                 BackendProvider[];
 }
 

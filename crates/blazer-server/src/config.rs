@@ -683,6 +683,9 @@ impl Config {
                     LlmConfig::from_catalog_entry(&self.llm, entry),
                 );
             }
+            for disconnected in blazer_common::providers_store::disconnected_at(&path) {
+                providers.remove(&disconnected);
+            }
         }
 
         if providers.is_empty() {

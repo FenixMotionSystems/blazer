@@ -23,9 +23,16 @@
       : null
   );
   const selectableProviders = $derived(
-    conn.backend?.providers.filter((provider) =>
-      provider.configured !== false || provider.id === conn.backend?.activeProviderId
-    ) ?? []
+    conn.backend?.providers.filter((provider) => {
+      // The dedicated OCR provider (e.g. glm-ocr) is a text-extraction
+      // endpoint, not a chat model — never offer it in the chat picker,
+      // unless it also happens to be the active agent provider.
+      const isOcrOnly =
+        provider.id === conn.backend?.configuredOcrProviderId &&
+        provider.id !== conn.backend?.activeProviderId;
+      if (isOcrOnly) return false;
+      return provider.configured !== false || provider.id === conn.backend?.activeProviderId;
+    }) ?? []
   );
 
   function providerKindLabel(value?: string): string {
@@ -254,7 +261,18 @@
 
         <div class="selector-meta">
           {#if isServerMode && selectableProviders.length > 1}
-            <div class="meta-chip is-clickable" onclick={() => providerMenuOpen = !providerMenuOpen}>
+            <div
+              class="meta-chip is-clickable"
+              role="button"
+              tabindex="0"
+              onclick={() => providerMenuOpen = !providerMenuOpen}
+              onkeydown={(event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  providerMenuOpen = !providerMenuOpen;
+                }
+              }}
+            >
               <span class="meta-k">Provider</span>
               <div class="meta-v-wrap">
                 <span class="meta-v" title={activeProvider?.baseUrl}>
@@ -574,8 +592,12 @@
 }
 
 .meta-chip.is-clickable {
+  width: 100%;
   cursor: pointer;
   position: relative;
+  color: inherit;
+  font: inherit;
+  text-align: left;
   transition: all 0.2s ease;
 }
 
@@ -650,16 +672,6 @@
   font-size: 11px;
   color: var(--text-3);
   word-break: break-all;
-}
-
-.prov-name {
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.prov-endpoint {
-  font-size: 10.5px;
-  color: var(--text-3);
 }
 
 @keyframes slide-up {

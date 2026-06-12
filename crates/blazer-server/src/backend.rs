@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use blazer_common::llm::{
-    create_provider, fetch_openai_compat_models, LlmProvider, DIRECT_PROVIDER_PRESETS,
+    create_provider, fetch_openai_compat_models, load_direct_provider_catalog, LlmProvider,
+    DIRECT_PROVIDER_PRESETS,
 };
 use blazer_common::{remove_provider_credential, resolve_provider_api_key, store_provider_api_key};
 
@@ -87,6 +88,7 @@ pub struct BackendStateView {
     pub configured_fim_provider_id: Option<String>,
     pub configured_vision_provider_id: Option<String>,
     pub configured_oracle_provider_id: Option<String>,
+    pub configured_ocr_provider_id: Option<String>,
     pub routes: BackendRoutesView,
     pub providers: Vec<BackendProviderView>,
 }
@@ -179,6 +181,9 @@ impl BackendManager {
                     .into_iter()
                     .map(|entry| entry.id),
             );
+            for disconnected in blazer_common::providers_store::disconnected_at(&path) {
+                configured_provider_ids.remove(&disconnected);
+            }
         }
         configured_provider_ids.insert(config.active_provider_id());
         configured_provider_ids.extend(config.fim_provider_id());
@@ -221,6 +226,26 @@ impl BackendManager {
         mut config: LlmConfig,
         auth_namespaces: &[String],
     ) -> Result<RuntimeProvider> {
+        // Enrich per-model metadata from the models.dev catalog when missing.
+        // Configuring a catalog provider via the web persists only base_url +
+        // chosen model, dropping the per-model context window and vision flags,
+        // so providers.json ends up with an empty `model_context_sizes`. Without
+        // this, mimo-v2.5 (real context = 1M) fell back to the generic 16k
+        // default. We only fill gaps — never override values the user set.
+        if config.model_context_sizes.is_empty() || config.model_vision_support.is_empty() {
+            let anchor = std::env::current_dir().ok();
+            if let Some(entry) = load_direct_provider_catalog(anchor.as_deref())
+                .into_iter()
+                .find(|entry| entry.id == provider_id)
+            {
+                if config.model_context_sizes.is_empty() {
+                    config.model_context_sizes = entry.model_context_sizes;
+                }
+                if config.model_vision_support.is_empty() {
+                    config.model_vision_support = entry.model_vision_support;
+                }
+            }
+        }
         if config.resolved_api_key().is_none() {
             if let Some(key) = resolve_provider_api_key(auth_namespaces, provider_id) {
                 config.api_key = Some(key);
@@ -329,6 +354,7 @@ impl BackendManager {
         let providers = self.providers.read().await;
 
         let configured_ids = self.configured_provider_ids.read().await;
+        let configured_ocr_provider_id = self.ocr_provider_id.read().await.clone();
 
         let views = providers
             .iter()
@@ -358,6 +384,7 @@ impl BackendManager {
             configured_fim_provider_id: routes.configured_fim_provider_id.clone(),
             configured_vision_provider_id: routes.configured_vision_provider_id.clone(),
             configured_oracle_provider_id: routes.configured_oracle_provider_id.clone(),
+            configured_ocr_provider_id,
             routes: BackendRoutesView {
                 agent: Self::route_view("agent", None, &routes.agent),
                 fim: Self::route_view(
@@ -782,7 +809,10 @@ impl BackendManager {
         }
 
         persist_provider_config(&id, &config)?;
-        self.configured_provider_ids.write().await.insert(id.clone());
+        self.configured_provider_ids
+            .write()
+            .await
+            .insert(id.clone());
 
         // Activar el nuevo provider
         *self.active_provider_id.write().await = id;
@@ -801,14 +831,18 @@ impl BackendManager {
             if !providers.contains_key(&id) {
                 return Err(anyhow!("provider '{}' is not configured", id));
             }
-            if providers.len() <= 1 {
+            let configured_ids = self.configured_provider_ids.read().await;
+            if !configured_ids.contains(&id) {
+                return Err(anyhow!("provider '{}' is not configured", id));
+            }
+            if configured_ids.len() <= 1 {
                 return Err(anyhow!("cannot disconnect the last backend provider"));
             }
         }
 
         // Drop from the configured file (de-configure → back to catalog-only).
         if let Some(path) = blazer_common::llm::writable_providers_path() {
-            blazer_common::providers_store::remove_at(&path, &id)?;
+            blazer_common::providers_store::disconnect_at(&path, &id)?;
         }
         let _ = remove_provider_credential(&self.auth_primary_namespace, &id);
         self.configured_provider_ids.write().await.remove(&id);
@@ -837,7 +871,11 @@ impl BackendManager {
             if *active == id {
                 *active = fallback.clone();
             }
-            for role in [&self.fim_provider_id, &self.vision_provider_id, &self.oracle_provider_id] {
+            for role in [
+                &self.fim_provider_id,
+                &self.vision_provider_id,
+                &self.oracle_provider_id,
+            ] {
                 let mut r = role.write().await;
                 if r.as_deref() == Some(id.as_str()) {
                     *r = None; // role falls back to active
@@ -889,4 +927,152 @@ fn dedupe_models(models: Vec<String>) -> Vec<String> {
         unique.push(key);
     }
     unique
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    struct EnvOverride {
+        name: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl EnvOverride {
+        fn set(name: &'static str, value: &std::path::Path) -> Self {
+            let previous = std::env::var_os(name);
+            // SAFETY: backend tests serialize access to process environment.
+            unsafe {
+                std::env::set_var(name, value);
+            }
+            Self { name, previous }
+        }
+    }
+
+    impl Drop for EnvOverride {
+        fn drop(&mut self) {
+            // SAFETY: backend tests serialize access to process environment.
+            unsafe {
+                if let Some(previous) = self.previous.take() {
+                    std::env::set_var(self.name, previous);
+                } else {
+                    std::env::remove_var(self.name);
+                }
+            }
+        }
+    }
+
+    fn unique_temp_path(name: &str) -> PathBuf {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "blazer-backend-test-{}-{}-{}",
+            std::process::id(),
+            now,
+            name
+        ))
+    }
+
+    fn local_provider(label: &str, model: &str) -> LlmConfig {
+        LlmConfig {
+            label: Some(label.into()),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            model_name: Some(model.into()),
+            models: vec![model.into()],
+            ..LlmConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_management_persists_edits_and_protects_last_provider() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers.json");
+        let auth_path = unique_temp_path("auth.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _codex_providers_env = EnvOverride::set("CODEX_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _codex_auth_env = EnvOverride::set("CODEX_AUTH_FILE", &auth_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("alpha".into());
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        config
+            .providers
+            .insert("beta".into(), local_provider("Beta", "beta-model"));
+
+        let manager = BackendManager::new(&config).unwrap();
+        let initial = manager.snapshot().await.unwrap();
+        let configured = initial
+            .providers
+            .iter()
+            .filter(|provider| provider.configured)
+            .map(|provider| provider.id.as_str())
+            .collect::<HashSet<_>>();
+        assert_eq!(configured, HashSet::from(["alpha", "beta"]));
+
+        manager
+            .update_backend(UpdateBackendRequest {
+                provider_id: "beta".into(),
+                provider: None,
+                base_url: Some("http://127.0.0.1:10/v1".into()),
+                model_name: Some("beta-model-2".into()),
+                api_key: Some("new-secret".into()),
+                api_key_env: None,
+                reasoning_effort: None,
+            })
+            .await
+            .unwrap();
+
+        let persisted = blazer_common::providers_store::load_at(&providers_path);
+        let beta = persisted.iter().find(|entry| entry.id == "beta").unwrap();
+        assert_eq!(beta.base_url, "http://127.0.0.1:10/v1");
+        assert_eq!(beta.default_model.as_deref(), Some("beta-model-2"));
+        let auth = blazer_common::AuthStore::load_from_path(&auth_path).unwrap();
+        assert_eq!(
+            auth.get_api_key("server", "beta").as_deref(),
+            Some("new-secret")
+        );
+
+        let after_remove = manager.remove_provider("beta").await.unwrap();
+        assert_eq!(after_remove.active_provider_id, "alpha");
+        assert!(!blazer_common::providers_store::is_configured_at(
+            &providers_path,
+            "beta"
+        ));
+        assert!(blazer_common::providers_store::disconnected_at(&providers_path).contains("beta"));
+        let auth = blazer_common::AuthStore::load_from_path(&auth_path).unwrap();
+        assert!(auth.get_api_key("server", "beta").is_none());
+
+        let restarted = BackendManager::new(&config)
+            .unwrap()
+            .snapshot()
+            .await
+            .unwrap();
+        assert_eq!(restarted.active_provider_id, "alpha");
+        assert!(!restarted
+            .providers
+            .iter()
+            .any(|provider| provider.id == "beta"));
+
+        let error = manager.remove_provider("alpha").await.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("cannot disconnect the last backend provider"));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+    }
 }
