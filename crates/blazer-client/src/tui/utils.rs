@@ -74,6 +74,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "br",
         "Toggle browser tools (headed Chromium automation)",
     ),
+    ("exa", "exa", "Configurar la API key de Exa (web search)"),
     ("help", "h", "Mostrar comandos disponibles"),
 ];
 
@@ -278,6 +279,35 @@ pub fn extract_meta_tag(raw: &str, tag: &str) -> Option<String> {
     }
 }
 
+/// Parsed form of the `/exa` slash command.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExaCommand {
+    Set(String),
+    Clear,
+    Status,
+}
+
+/// Parse `/exa [<key> | clear]`. No argument → `Status`.
+pub fn parse_exa_command(cmd: &str) -> ExaCommand {
+    let parts: Vec<&str> = cmd.split_whitespace().collect();
+    match parts.get(1).copied() {
+        None => ExaCommand::Status,
+        Some("clear") | Some("--clear") => ExaCommand::Clear,
+        Some(key) => ExaCommand::Set(key.to_string()),
+    }
+}
+
+/// Mask a secret for display: only the last 4 characters survive.
+pub fn mask_secret(key: &str) -> String {
+    let key = key.trim();
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() <= 4 {
+        return "…".repeat(chars.len().max(1));
+    }
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("…{}", tail)
+}
+
 #[cfg(test)]
 mod ask_command_tests {
     use super::{build_ask_message, parse_ask_command};
@@ -322,5 +352,35 @@ mod ask_command_tests {
         assert!(msg.contains("profile: oracle_deepseek"));
         assert!(msg.contains("task: Why is the sky blue?"));
         assert!(msg.contains("summarize"));
+    }
+}
+
+#[cfg(test)]
+mod exa_command_tests {
+    use super::*;
+
+    #[test]
+    fn parse_exa_set() {
+        assert!(matches!(parse_exa_command("/exa exa-abc123"), ExaCommand::Set(k) if k == "exa-abc123"));
+    }
+
+    #[test]
+    fn parse_exa_status_when_no_arg() {
+        assert!(matches!(parse_exa_command("/exa"), ExaCommand::Status));
+    }
+
+    #[test]
+    fn parse_exa_clear() {
+        assert!(matches!(parse_exa_command("/exa clear"), ExaCommand::Clear));
+    }
+
+    #[test]
+    fn mask_secret_shows_last_four() {
+        assert_eq!(mask_secret("exa-abcd1234"), "…1234");
+    }
+
+    #[test]
+    fn mask_secret_short_key_fully_masked() {
+        assert_eq!(mask_secret("ab"), "……");
     }
 }
