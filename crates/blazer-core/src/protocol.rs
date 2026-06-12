@@ -102,6 +102,12 @@ pub enum AgentMessage {
     /// Error occurred
     Error { message: String },
 
+    /// A non-blocking, out-of-band notice from the post-turn skill reflection
+    /// (skill proposal, auto-saved announcement, or workspace-keep offer).
+    /// Delivered AFTER ResponseComplete; renderers show it as a system/info line,
+    /// not appended to the finalized assistant message.
+    SkillNotice { text: String },
+
     /// Session metadata was updated by the server (server mode only).
     /// The TUI should update its local session name/preview accordingly.
     SessionMetadataUpdated {
@@ -159,5 +165,20 @@ impl Default for AgentConfig {
             max_tokens: 4096,
             system_prompt: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_notice_serializes_with_snake_case_tag() {
+        let msg = AgentMessage::SkillNotice {
+            text: "💡 learned X".to_string(),
+        };
+        let value = serde_json::to_value(&msg).expect("serialize");
+        assert_eq!(value["type"], "skill_notice");
+        assert_eq!(value["text"], "💡 learned X");
     }
 }
