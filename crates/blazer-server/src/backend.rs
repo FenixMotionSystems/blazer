@@ -701,6 +701,30 @@ impl BackendManager {
         self.allow_outbound_api
     }
 
+    /// Resolve the active Exa key: a runtime-stored credential wins, else the
+    /// configured `[tools]` inline/env value.
+    pub fn resolve_exa_api_key(&self, tools: &crate::config::ToolsConfig) -> Option<String> {
+        let stored = resolve_provider_api_key(&self.auth_namespaces, blazer_common::EXA_PROVIDER_ID);
+        crate::config::pick_exa_key(stored, tools)
+    }
+
+    /// True when web search has a usable Exa key for this server.
+    pub fn exa_api_key_configured(&self, tools: &crate::config::ToolsConfig) -> bool {
+        self.resolve_exa_api_key(tools).is_some()
+    }
+
+    /// Persist a runtime Exa key into the primary auth namespace.
+    pub fn set_exa_api_key(&self, key: &str) -> anyhow::Result<()> {
+        store_provider_api_key(&self.auth_primary_namespace, blazer_common::EXA_PROVIDER_ID, key)?;
+        Ok(())
+    }
+
+    /// Remove the runtime Exa key from the primary auth namespace.
+    pub fn clear_exa_api_key(&self) -> anyhow::Result<()> {
+        remove_provider_credential(&self.auth_primary_namespace, blazer_common::EXA_PROVIDER_ID)?;
+        Ok(())
+    }
+
     /// Añade un preset conocido (de `DIRECT_PROVIDER_PRESETS`) al runtime del server,
     /// o crea un provider custom/local/LAN con endpoint configurable.
     pub async fn add_provider(&self, request: AddProviderRequest) -> Result<BackendStateView> {
@@ -969,6 +993,10 @@ fn dedupe_models(models: Vec<String>) -> Vec<String> {
     unique
 }
 
+// Serializes the env-var mutation below so parallel tests don't race on the
+// shared AuthStore path.
+static EXA_AUTH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1209,5 +1237,28 @@ mod tests {
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);
+    }
+
+    #[test]
+    fn exa_pseudo_provider_round_trips_in_authstore() {
+        let _guard = EXA_AUTH_TEST_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!("blazer-exa-auth-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        std::env::set_var("BLAZER_AUTH_FILE", &tmp);
+
+        let ns = "server";
+        assert!(blazer_common::resolve_provider_api_key(&[ns.into()], blazer_common::EXA_PROVIDER_ID).is_none());
+
+        blazer_common::store_provider_api_key(ns, blazer_common::EXA_PROVIDER_ID, "exa-secret").unwrap();
+        assert_eq!(
+            blazer_common::resolve_provider_api_key(&[ns.into()], blazer_common::EXA_PROVIDER_ID),
+            Some("exa-secret".into())
+        );
+
+        blazer_common::remove_provider_credential(ns, blazer_common::EXA_PROVIDER_ID).unwrap();
+        assert!(blazer_common::resolve_provider_api_key(&[ns.into()], blazer_common::EXA_PROVIDER_ID).is_none());
+
+        std::env::remove_var("BLAZER_AUTH_FILE");
+        let _ = std::fs::remove_file(&tmp);
     }
 }
