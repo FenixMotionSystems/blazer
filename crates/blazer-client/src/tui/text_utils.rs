@@ -23,6 +23,7 @@ pub fn agent_message_kind(msg: &AgentMessage) -> &'static str {
         AgentMessage::SwarmModeActivated { .. } => "SwarmModeActivated",
         AgentMessage::SwarmMemberAdded { .. } => "SwarmMemberAdded",
         AgentMessage::SwarmModeDeactivated => "SwarmModeDeactivated",
+        AgentMessage::SkillNotice { .. } => "SkillNotice",
     }
 }
 

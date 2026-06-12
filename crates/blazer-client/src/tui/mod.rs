@@ -1495,6 +1495,9 @@ impl App {
                     self.save_history();
                 }
             }
+            AgentMessage::SkillNotice { text } => {
+                self.push_system_message(text);
+            }
             AgentMessage::SwarmModeActivated { coordinator_session_id } => {
                 self.swarm_mode = true;
                 self.swarm_coordinator_id = Some(coordinator_session_id);
