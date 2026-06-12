@@ -1487,6 +1487,29 @@ pub fn sanitize_user_content(content: &str) -> String {
     visible
 }
 
+/// Reduce a candidate title to plain text: drop bracketed groups (which usually
+/// wrap model self-commentary like "(5 words)") and any character that is not a
+/// Unicode letter, a digit, or whitespace. Accents and ñ are preserved; dashes,
+/// underscores, asterisks, colons, punctuation and symbols become spaces. The
+/// rule is universal — every agent's session title is plain text only.
+fn to_plain_title(value: &str) -> String {
+    let mut without_brackets = String::with_capacity(value.len());
+    let mut depth: i32 = 0;
+    for c in value.chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => without_brackets.push(c),
+            _ => {}
+        }
+    }
+    let cleaned: String = without_brackets
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn sanitize_session_title(value: &str) -> Option<String> {
     let trimmed = value.split_whitespace().collect::<Vec<_>>().join(" ");
     if trimmed.is_empty() {
@@ -1511,9 +1534,16 @@ pub fn sanitize_session_title(value: &str) -> Option<String> {
         || trimmed.len() > 90;
 
     if looks_like_placeholder {
+        return None;
+    }
+
+    // Titles are always plain text (letters/digits/spaces). Strip special
+    // characters and bracketed meta; reject if nothing legible remains.
+    let plain = to_plain_title(&trimmed);
+    if plain.is_empty() {
         None
     } else {
-        Some(trimmed)
+        Some(plain)
     }
 }
 
@@ -1607,5 +1637,43 @@ mod asset_dir_tests {
             session_asset_dir(base, id, AssetKind::System),
             base.join("sess-123/assets/system")
         );
+    }
+}
+
+#[cfg(test)]
+mod title_sanitizer_tests {
+    use super::*;
+
+    #[test]
+    fn strips_special_chars_and_bracketed_meta_to_plain_text() {
+        // Observed in the field: the naming model leaked its own self-commentary
+        // ("(5 words) - Good.") into the TITLE. Titles must be plain text only.
+        assert_eq!(
+            sanitize_session_title("Download Error Explanation (5 words) - Good.").as_deref(),
+            Some("Download Error Explanation Good")
+        );
+        // dashes, underscores, asterisks, colons → gone (replaced by spaces)
+        assert_eq!(
+            sanitize_session_title("Fix bug_in *core* module: done").as_deref(),
+            Some("Fix bug in core module done")
+        );
+    }
+
+    #[test]
+    fn preserves_unicode_letters_digits_and_spaces() {
+        assert_eq!(
+            sanitize_session_title("Configuración del Módulo 3").as_deref(),
+            Some("Configuración del Módulo 3")
+        );
+    }
+
+    #[test]
+    fn rejects_when_nothing_plain_remains() {
+        assert_eq!(sanitize_session_title("*** --- ___"), None);
+    }
+
+    #[test]
+    fn still_rejects_template_placeholders() {
+        assert!(sanitize_session_title("<TITLE>2-6 word title</TITLE>").is_none());
     }
 }
