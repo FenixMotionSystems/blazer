@@ -949,7 +949,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
         f.render_stateful_widget(List::new(items), chunks[2], &mut state);
 
         f.render_widget(
-            Paragraph::new("[Enter] Activar  [K] Cambiar API key  [Del] Desconectar  [Esc] Cerrar")
+            Paragraph::new("[Enter] Activar  [Ctrl+K] Cambiar API key  [Del] Desconectar  [Esc] Cerrar")
                 .style(Style::default().fg(theme.fg_dim)),
             chunks[3],
         );

@@ -153,15 +153,7 @@ fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::s
                 .and_then(|s| s.streaming_response.as_ref())
             {
                 if let Some(last_tool) = stream.tool_results.last() {
-                    match last_tool.tool_name.as_str() {
-                        "read_file" => "Leyendo archivo...",
-                        "write_file" => "Escribiendo archivo...",
-                        "edit_file" => "Editando archivo...",
-                        "grep" | "glob" | "search" => "Buscando en el proyecto...",
-                        "bash" => "Ejecutando comando...",
-                        "git" => "Consultando git...",
-                        _ => "Procesando...",
-                    }
+                    tool_status_label(&last_tool.tool_name)
                 } else if !stream.thinking.is_empty() {
                     "Razonando..."
                 } else {
@@ -175,6 +167,66 @@ fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::s
         AppStatus::WaitingApproval => ("⚠", "Pendiente".to_string(), theme.warning),
         AppStatus::WaitingUserInput => ("✋", "Pregunta".to_string(), theme.warning),
         AppStatus::Error(m) => ("✗", m.clone(), theme.error),
+    }
+}
+
+/// Maps a tool name to a short, human-readable status shown in the footer
+/// while it runs. Filtering by tool name lets the user see roughly what the
+/// agent is doing at each step. Falls back to a generic label for unknown tools.
+fn tool_status_label(tool_name: &str) -> &'static str {
+    match tool_name {
+        // Filesystem
+        "read_file" => "Leyendo archivo...",
+        "write_file" => "Escribiendo archivo...",
+        "edit_file" => "Editando archivo...",
+        "list_dir" => "Listando directorio...",
+        "copy_file" | "move_file" => "Moviendo archivos...",
+        // Search
+        "grep" | "glob" | "search" | "tool_search" => "Buscando en el proyecto...",
+        // Shell / exec
+        "bash" | "workspace_exec" => "Ejecutando comando...",
+        "super_shell_spawn" => "Lanzando comando...",
+        "super_shell_write" | "super_shell_read" | "super_shell_list_executions"
+        | "super_shell_kill" => "Gestionando terminal...",
+        "git" => "Consultando git...",
+        // Memory
+        "memory_save" => "Escribiendo memoria...",
+        "memory_read" | "memory_index" => "Consultando memoria...",
+        // Skills
+        "skill_write" => "Preparando skill...",
+        "skill_refine" => "Refinando skill...",
+        "skill_read" | "skill_index" => "Consultando skills...",
+        // Web
+        "web_search" => "Buscando en la web...",
+        "web_fetch" | "fetch" => "Descargando página...",
+        // Browser
+        "browser_open" | "browser_navigate" => "Navegando...",
+        "browser_screenshot" | "screenshot" => "Capturando pantalla...",
+        "browser_type" | "type_text" | "key_press" => "Escribiendo en la página...",
+        "browser_click" | "mouse_click" | "mouse_move" => "Interactuando con la página...",
+        "browser_content" | "browser_console" | "browser_evaluate" => "Inspeccionando la página...",
+        "browser_resize" | "browser_close" => "Controlando el navegador...",
+        // Vision
+        "image_analysis" | "vision" => "Analizando imagen...",
+        // Oracle / escalation
+        "oracle_call" => "Consultando al oráculo...",
+        // Planning / todos
+        "plan_write" | "plan_read" | "plan_list" => "Planificando...",
+        "todo" | "todo_create" | "todo_edit" | "todo_complete" | "todo_delete" | "todo_read"
+        | "todo_reorder" => "Actualizando tareas...",
+        // Canvas / artifacts
+        "canvas" | "canvas_edit" => "Editando canvas...",
+        "artifact_publish" | "artifact_read" | "artifact_list" => "Gestionando artefactos...",
+        // Sub-agents / swarm
+        "sub_agent" | "sub_agent_inject" | "swarm_spawn" | "swarm_message" => {
+            "Coordinando subagentes..."
+        }
+        // Misc
+        "ask_user" => "Preguntando...",
+        "mcp_call" => "Llamando a herramienta MCP...",
+        "switch_mode" => "Cambiando de modo...",
+        "host_capabilities" => "Inspeccionando el entorno...",
+        _ => "Procesando...",
     }
 }
 

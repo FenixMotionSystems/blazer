@@ -54,10 +54,9 @@ use crate::tui::tools_ui::{DiffLine, DiffType, ToolModal};
 use anyhow::Result;
 use clipboard::{clipboard_has_image, try_copy_to_clipboard, try_paste_from_clipboard};
 use blazer_common::llm::{
-    create_provider, fetch_openai_compat_models, load_direct_provider_catalog,
-    resolve_direct_provider, server_relay_base_url, server_relay_provider_config,
-    valid_efforts_for_provider, ChatInput, ChatMessage as LlmChatMessage, ProviderConfig,
-    ProviderKind, StreamEvent, DIRECT_PROVIDER_PRESETS,
+    create_provider, fetch_openai_compat_models, resolve_direct_provider, server_relay_base_url,
+    server_relay_provider_config, valid_efforts_for_provider, ChatInput,
+    ChatMessage as LlmChatMessage, ProviderConfig, ProviderKind, StreamEvent,
 };
 use blazer_common::ClientSurface;
 use blazer_common::{
@@ -3420,6 +3419,14 @@ pub async fn run_app<B: Backend>(
                                 continue;
                             }
                         }
+                        (KeyCode::Char('k' | 'K'), KeyModifiers::CONTROL) => {
+                            // Ctrl+K edits the API key of the selected provider.
+                            // Uses a modifier so bare letters stay free for the
+                            // filter field (every keystroke types into the filter).
+                            if app.begin_provider_picker_api_key_edit() {
+                                continue;
+                            }
+                        }
                         (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                             if app.startup_complete {
                                 if let Some(AppModal::ImagePreview(ref path)) = app.modal.clone() {
@@ -3439,9 +3446,6 @@ pub async fn run_app<B: Backend>(
                                     if c == 'y' || c == 'Y' {
                                         app.confirm_revert_picker();
                                     }
-                                    continue;
-                                }
-                                if c == 'K' && app.begin_provider_picker_api_key_edit() {
                                     continue;
                                 }
                                 if app.update_model_picker_filter(Some(c), false) {

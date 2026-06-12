@@ -1,7 +1,7 @@
 use super::*;
 
 use super::text_utils::prev_char_boundary;
-use blazer_common::llm::{load_direct_provider_catalog, DIRECT_PROVIDER_PRESETS};
+use blazer_common::llm::load_direct_provider_catalog;
 use blazer_common::{auth_lookup_namespaces, resolve_provider_api_key, store_provider_api_key};
 use regex::RegexBuilder;
 
@@ -459,18 +459,31 @@ impl App {
                 match self.refresh_server_backend_state() {
                     Ok(state) => {
                         let active = state.active_provider_id.clone();
+                        // El provider dedicado de OCR (p.ej. glm-ocr) es un
+                        // endpoint de extracción de texto, no un modelo de chat:
+                        // nunca ofrecerlo en el selector salvo que sea el activo.
+                        let ocr_id = state.configured_ocr_provider_id.clone();
+                        let is_hidden_ocr = |id: &str| {
+                            ocr_id.as_deref() == Some(id) && id != active.as_str()
+                        };
                         // IDs ya configurados en el server
                         let configured_ids: std::collections::HashSet<String> = state
                             .providers
                             .iter()
-                            .filter(|provider| provider.configured || provider.id == active)
+                            .filter(|provider| {
+                                (provider.configured || provider.id == active)
+                                    && !is_hidden_ocr(&provider.id)
+                            })
                             .map(|provider| provider.id.clone())
                             .collect();
 
                         let mut entries: Vec<ProviderPickerEntry> = state
                             .providers
                             .iter()
-                            .filter(|provider| provider.configured || provider.id == active)
+                            .filter(|provider| {
+                                (provider.configured || provider.id == active)
+                                    && !is_hidden_ocr(&provider.id)
+                            })
                             .map(|provider| ProviderPickerEntry {
                                 label: provider.label.clone(),
                                 detail: format!(
@@ -490,20 +503,24 @@ impl App {
                             })
                             .collect();
 
-                        // Añadir presets conocidos que no están configurados en el server
-                        for preset in DIRECT_PROVIDER_PRESETS {
-                            if !configured_ids.contains(preset.id) {
-                                entries.push(ProviderPickerEntry {
-                                    label: preset.label.to_string(),
-                                    detail: preset.base_url.to_string(),
-                                    provider_id: preset.id.to_string(),
-                                    current: false,
-                                    source: ProviderPickerSource::ServerAddable,
-                                    api_key_configured: false,
-                                    api_key_env: preset.api_key_env.map(|s| s.to_string()),
-                                    configured: false,
-                                });
+                        // El server ya devuelve el catálogo completo de models.dev
+                        // (~130 providers). Ofrecer como "añadibles" todos los que
+                        // no estén configurados, igual que el catálogo de la web,
+                        // en vez de una lista corta hardcodeada.
+                        for provider in &state.providers {
+                            if configured_ids.contains(&provider.id) || is_hidden_ocr(&provider.id) {
+                                continue;
                             }
+                            entries.push(ProviderPickerEntry {
+                                label: provider.label.clone(),
+                                detail: provider.base_url.clone(),
+                                provider_id: provider.id.clone(),
+                                current: false,
+                                source: ProviderPickerSource::ServerAddable,
+                                api_key_configured: provider.api_key_configured,
+                                api_key_env: provider.api_key_env.clone(),
+                                configured: false,
+                            });
                         }
 
                         self.open_provider_picker_modal(
