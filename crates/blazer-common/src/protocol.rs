@@ -212,6 +212,12 @@ pub enum ServerMessage {
     SessionUpdated {
         session: Session,
     },
+    // Out-of-band skill reflection notice — { "type": "skill_notice", "text": "...", "session_id": "..." }
+    // Sent AFTER `done`; the client renders it as a separate system/info bubble.
+    SkillNotice {
+        text: String,
+        session_id: String,
+    },
     SessionDeleted {
         id: String,
     },
@@ -489,5 +495,22 @@ impl ChatMessage {
             attachments: Vec::new(),
             timestamp: chrono::Utc::now(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_skill_notice_serializes_with_snake_case_tag() {
+        let msg = ServerMessage::SkillNotice {
+            text: "💡 learned X".to_string(),
+            session_id: "s1".to_string(),
+        };
+        let value = serde_json::to_value(&msg).expect("serialize");
+        assert_eq!(value["type"], "skill_notice");
+        assert_eq!(value["text"], "💡 learned X");
+        assert_eq!(value["session_id"], "s1");
     }
 }
