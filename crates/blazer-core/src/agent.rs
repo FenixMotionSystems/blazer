@@ -1359,8 +1359,40 @@ impl Agent {
                 let visible_response = strip_model_internal_blocks(&full_response);
 
                 // Auto-author a skill if the turn was non-trivial (gated by skills_enabled).
-                if self.config.skills_enabled {
-                    self.reflect_and_maybe_save_skill(user_input, &visible_response).await;
+                // Runs OFF the critical path: spawn it so the turn closes immediately and
+                // the proposal arrives out-of-band as a SkillNotice (web + TUI).
+                if self.config.skills_enabled
+                    && skill_reflection_should_run(
+                        !self.skills_used_this_turn.is_empty(),
+                        self.oracle_used_this_turn,
+                        self.recent_toolcall_signatures.len(),
+                        &self.permission_mode,
+                    )
+                {
+                    let propose_keep = self.workspace_exec_used_this_turn
+                        && !self.workspace_keep_proposed
+                        && runner_backed(self.host_capabilities_manifest.as_deref());
+                    if propose_keep {
+                        // Set the once-per-session guard NOW (synchronously); the actual
+                        // offer is delivered later by the spawned task.
+                        self.workspace_keep_proposed = true;
+                    }
+                    let input = SkillReflectionInput {
+                        user_input: user_input.to_string(),
+                        final_answer: visible_response.clone(),
+                        used_now: self.skills_used_this_turn.clone(),
+                        oracle_used: self.oracle_used_this_turn,
+                        propose_keep,
+                        autonomous: matches!(
+                            self.permission_mode,
+                            PermissionMode::BypassPermissions
+                        ),
+                        manifest: self.host_capabilities_manifest.clone(),
+                        provider: std::sync::Arc::clone(&self.main_provider),
+                        event_tx: self.event_tx.clone(),
+                        cancel: self.cancel.clone(),
+                    };
+                    tokio::spawn(run_skill_reflection(input));
                 }
                 self.skills_used_this_turn.clear();
 
@@ -2808,164 +2840,6 @@ impl Agent {
         )
     }
 
-    /// One-shot reflection: ask the main model whether this turn produced a
-    /// reusable, generalizable procedure. If yes, save it as a new skill.
-    /// Gated to non-trivial turns (tool use, oracle consultation, or ≥2 tool
-    /// call batches) and only when not in Plan mode.
-    async fn reflect_and_maybe_save_skill(&mut self, user_input: &str, final_answer: &str) {
-        let did_work = !self.skills_used_this_turn.is_empty()
-            || self.oracle_used_this_turn
-            || self.recent_toolcall_signatures.len() >= 2;
-        if !did_work || self.permission_mode == PermissionMode::Plan {
-            return;
-        }
-
-        // Also offer to KEEP the workspace when this runner-backed turn built up
-        // reusable sandbox state (cloned repo, installed toolchain, configured env).
-        // At most once per session, and the model judges whether it's worth it.
-        let propose_keep = self.workspace_exec_used_this_turn
-            && !self.workspace_keep_proposed
-            && runner_backed(self.host_capabilities_manifest.as_deref());
-
-        let existing = crate::tools::skills::build_skills_prompt(
-            self.host_capabilities_manifest.as_deref(),
-        )
-        .unwrap_or_default();
-
-        let oracle_hint = if self.oracle_used_this_turn {
-            " If the oracle was consulted, capture its fix as the skill body."
-        } else {
-            ""
-        };
-
-        let used_now = self.skills_used_this_turn.clone();
-        let mut system = format!(
-            "/no_think You decide if the just-finished task produced a REUSABLE, generalizable procedure worth saving as a skill (not a one-off answer).\n\
-If NOT worth saving, reply exactly: NONE\n\
-If worth saving, reply ONLY with this XML and nothing else:\n\
-<SKILL><NAME>kebab-case-name</NAME><CATEGORY>one-word</CATEGORY><DESC>one line: when to use it</DESC><BODY>## When to use\n...\n## Steps\n1. ...</BODY></SKILL>\n\
-Do not duplicate an existing skill from this list:\n{}",
-            existing
-        );
-        if !used_now.is_empty() {
-            system.push_str(&format!(
-                "\nYou loaded these skills this turn: {}. ALSO append exactly one block telling which actually helped:\n<USED><HELPFUL>comma,separated</HELPFUL><UNHELPFUL>comma,separated</UNHELPFUL></USED>\nOmit any you are unsure about.",
-                used_now.join(", ")
-            ));
-        }
-        if propose_keep {
-            system.push_str(
-                "\nThis turn ran commands inside an EPHEMERAL runner workspace. If it built up state that's worth keeping beyond this session (a cloned repo, an installed toolchain, a configured environment), ALSO append exactly one block:\n<KEEPWS><REASON>one short line: what's worth keeping</REASON></KEEPWS>\nOmit it entirely if the work was one-off or trivial.",
-            );
-        }
-
-        let prompt = format!(
-            "User asked:\n{}\n\nFinal answer/outcome:\n{}\n\nWas a reusable skill demonstrated?{}",
-            skill_truncate(user_input, 1500),
-            skill_truncate(final_answer, 2500),
-            oracle_hint,
-        );
-
-        let mut rx = self.main_provider.stream_completion(
-            blazer_common::llm::ChatInput {
-                system,
-                messages: vec![blazer_common::llm::ChatMessage::text("user", &prompt)],
-                temperature: Some(0.2),
-                ..Default::default()
-            },
-            self.cancel.clone(),
-        );
-
-        let mut out = String::new();
-        while let Some(ev) = rx.recv().await {
-            match ev {
-                blazer_common::llm::StreamEvent::Token { content } => out.push_str(&content),
-                _ => break,
-            }
-        }
-        let out = out.trim().to_string();
-
-        if !used_now.is_empty() {
-            for (name, ok) in skill_used_verdict(&out, &used_now) {
-                let _ = crate::tools::skills::bump_skill_stats(
-                    self.host_capabilities_manifest.as_deref(), &name, ok);
-            }
-        }
-
-        // Offer to keep the workspace if the model flagged durable, reusable state.
-        if propose_keep {
-            if let Some(reason) = extract_xml_tag(&out, "REASON")
-                .map(|r| r.trim().to_string())
-                .filter(|r| !r.is_empty())
-                .filter(|_| out.contains("<KEEPWS>"))
-            {
-                self.workspace_keep_proposed = true;
-                let _ = self
-                    .event_tx
-                    .send(AgentMessage::ResponseChunk(format!(
-                        "\n\n_💾 This workspace is ephemeral and will be cleaned up when idle, but it now holds something worth keeping: {reason}. Want me to keep it? Say the word and I'll persist it so it survives — and save it as a reusable workspace recipe._\n"
-                    )))
-                    .await;
-            }
-        }
-
-        if out.is_empty() || out.starts_with("NONE") {
-            return;
-        }
-
-        let pick = |tag: &str| extract_xml_tag(&out, tag);
-        if let (Some(name), Some(desc), Some(body)) = (pick("NAME"), pick("DESC"), pick("BODY")) {
-            // Guard against weaker models echoing the template placeholders
-            // verbatim instead of producing real values (observed saving a skill
-            // literally named "kebab-case-name"). Treat that as NONE.
-            let name = name.trim().to_string();
-            let is_placeholder = name.is_empty()
-                || name.eq_ignore_ascii_case("kebab-case-name")
-                || desc.trim().eq_ignore_ascii_case("one line: when to use it")
-                || body.trim_start().starts_with("## When to use\n...");
-            if is_placeholder {
-                return;
-            }
-            let category = pick("CATEGORY").unwrap_or_else(|| "general".into());
-            let desc = desc.trim().to_string();
-
-            // Self-improvement should be deliberate, not a flood of auto-created
-            // skills. Only persist autonomously when the user has handed over
-            // control (auto / bypass mode); otherwise surface a proposal so the
-            // user decides. Either way, announce WHAT was learned and how to
-            // drop it, so a useless skill is easy to spot and remove.
-            let autonomous = matches!(self.permission_mode, PermissionMode::BypassPermissions);
-            if !autonomous {
-                let _ = self
-                    .event_tx
-                    .send(AgentMessage::ResponseChunk(format!(
-                        "\n\n_💡 Aprendí algo reutilizable que podría guardar como skill: **{name}** — {desc}. ¿La guardo? Dímelo y la añado._\n"
-                    )))
-                    .await;
-                return;
-            }
-
-            let args = serde_json::json!({
-                "name": name,
-                "category": category,
-                "description": desc,
-                "body": body,
-                "scope": "global"
-            });
-            if crate::tools::skills::skill_write(&args, self.host_capabilities_manifest.as_deref())
-                .await
-                .is_ok()
-            {
-                let _ = self
-                    .event_tx
-                    .send(AgentMessage::ResponseChunk(format!(
-                        "\n\n_📎 Skill guardada (modo auto): **{name}** — {desc}. Si no te sirve, dime «quita la skill {name}» y la borro._\n"
-                    )))
-                    .await;
-            }
-        }
-    }
-
     pub async fn handle_todo_update(&mut self, args: serde_json::Value) -> anyhow::Result<String> {
         let tool_type = match args.get("action").and_then(|value| value.as_str()) {
             Some("add") => ToolType::TodoCreate,
@@ -4190,6 +4064,18 @@ Do not duplicate an existing skill from this list:\n{}",
     system
 }
 
+/// Whether the post-turn reflection should run at all. Mirrors the old inline
+/// gate: needs some signal of real work, and never runs in Plan mode.
+fn skill_reflection_should_run(
+    used_skills: bool,
+    oracle_used: bool,
+    toolcall_signature_count: usize,
+    mode: &PermissionMode,
+) -> bool {
+    let did_work = used_skills || oracle_used || toolcall_signature_count >= 2;
+    did_work && *mode != PermissionMode::Plan
+}
+
 fn skill_proposal_notice(name: &str, desc: &str) -> String {
     format!("💡 Aprendí algo reutilizable que podría guardar como skill: **{name}** — {desc}. ¿La guardo? Dímelo y la añado.")
 }
@@ -4572,7 +4458,7 @@ mod doom_loop_tests {
 
 #[cfg(test)]
 mod skill_verdict_tests {
-    use super::{runner_backed, skill_used_verdict, build_reflection_system, skill_proposal_notice, skill_saved_notice};
+    use super::{runner_backed, skill_used_verdict, build_reflection_system, skill_proposal_notice, skill_saved_notice, skill_reflection_should_run, PermissionMode};
 
     #[test]
     fn runner_backed_detects_runner_block() {
@@ -4633,6 +4519,18 @@ mod skill_verdict_tests {
         let text = skill_saved_notice("deploy-server", "push the server image to aura");
         assert!(text.contains("deploy-server"));
         assert!(text.to_lowercase().contains("quita la skill"), "must tell the user how to remove it");
+    }
+
+    #[test]
+    fn skill_gate_skips_trivial_and_plan_mode() {
+        // not enough work (default, non-plan mode)
+        assert!(!skill_reflection_should_run(false, false, 1, &PermissionMode::default()));
+        // plan mode never reflects
+        assert!(!skill_reflection_should_run(true, false, 5, &PermissionMode::Plan));
+        // oracle used → reflect
+        assert!(skill_reflection_should_run(false, true, 0, &PermissionMode::default()));
+        // >=2 tool signatures → reflect
+        assert!(skill_reflection_should_run(false, false, 2, &PermissionMode::default()));
     }
 }
 
