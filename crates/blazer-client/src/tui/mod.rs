@@ -802,12 +802,23 @@ impl App {
         // (CompactionConfig at 90%) fires near the actual limit — not at 70% of the
         // tiny 8192 default, which made it compact (and error) at ~12k tokens.
         let agent_context_window = self.resolved_max_context_tokens();
+        let exa_api_key = {
+            let namespace = Self::current_client_connection()
+                .ok()
+                .and_then(|connection| connection.auth_namespace)
+                .unwrap_or_else(|| "tui".to_string());
+            let namespaces = blazer_common::auth_lookup_namespaces(Some(namespace.as_str()));
+            blazer_common::resolve_provider_api_key(&namespaces, blazer_common::EXA_PROVIDER_ID)
+                .or_else(|| std::env::var("EXA_API_KEY").ok())
+                .filter(|v| !v.trim().is_empty())
+        };
         let mut builder = AgentBuilder::new()
             .main_provider(provider)
             .context_window_tokens(agent_context_window)
             .system_prompt(system_prompt)
             .host_capabilities_manifest(local_host_manifest)
             .session_id(session_id.clone())
+            .exa_api_key(exa_api_key)
             .model_name(llm.model.clone())
             .native_vision_supported(native_vision_supported)
             .session_store_dir(session_store_dir.clone())

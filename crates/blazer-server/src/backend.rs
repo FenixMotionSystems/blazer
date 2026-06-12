@@ -1244,21 +1244,26 @@ mod tests {
         let _guard = EXA_AUTH_TEST_LOCK.lock().unwrap();
         let tmp = std::env::temp_dir().join(format!("blazer-exa-auth-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
-        std::env::set_var("BLAZER_AUTH_FILE", &tmp);
 
         let ns = "server";
-        assert!(blazer_common::resolve_provider_api_key(&[ns.into()], blazer_common::EXA_PROVIDER_ID).is_none());
+        let mut store = blazer_common::AuthStore::load_from_path(&tmp).unwrap();
+        assert!(store.get_api_key(ns, blazer_common::EXA_PROVIDER_ID).is_none());
 
-        blazer_common::store_provider_api_key(ns, blazer_common::EXA_PROVIDER_ID, "exa-secret").unwrap();
+        store.set_api_key(ns, blazer_common::EXA_PROVIDER_ID, "exa-secret");
+        store.save_to_path(&tmp).unwrap();
+
+        let loaded = blazer_common::AuthStore::load_from_path(&tmp).unwrap();
         assert_eq!(
-            blazer_common::resolve_provider_api_key(&[ns.into()], blazer_common::EXA_PROVIDER_ID),
-            Some("exa-secret".into())
+            loaded.get_api_key(ns, blazer_common::EXA_PROVIDER_ID).as_deref(),
+            Some("exa-secret")
         );
 
-        blazer_common::remove_provider_credential(ns, blazer_common::EXA_PROVIDER_ID).unwrap();
-        assert!(blazer_common::resolve_provider_api_key(&[ns.into()], blazer_common::EXA_PROVIDER_ID).is_none());
+        store.remove(ns, blazer_common::EXA_PROVIDER_ID);
+        store.save_to_path(&tmp).unwrap();
 
-        std::env::remove_var("BLAZER_AUTH_FILE");
+        let loaded = blazer_common::AuthStore::load_from_path(&tmp).unwrap();
+        assert!(loaded.get_api_key(ns, blazer_common::EXA_PROVIDER_ID).is_none());
+
         let _ = std::fs::remove_file(&tmp);
     }
 }
