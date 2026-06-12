@@ -992,6 +992,20 @@ function handleMessage(msg: Record<string, unknown>): void {
       const last = app.messages.at(-1);
       if (last?.role === 'assistant') last.done = true;
       app.isGenerating = false;
+      // Auto-render: switch a non-code canvas to its rendered preview as soon as
+      // generation finishes, rather than waiting for the session-naming reload
+      // (SessionUpdated -> requestLoadSession), which can lag several seconds
+      // while the server generates the title. Read app.canvas directly (do not
+      // call ensureCanvasState) so we never create an empty canvas here.
+      {
+        const canvas = app.canvas;
+        if (canvas?.active && canvas.activeCanvasId) {
+          const active = canvas.canvases.find((c) => c.id === canvas.activeCanvasId);
+          if (active && active.content && normalizeCanvasType(active.type) !== 'code') {
+            canvas.viewMode = 'preview';
+          }
+        }
+      }
       updateActiveChatSession();
       void maybeGenerateSessionMetadata(app.activeChatId);
       break;
