@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { CanvasType } from '$lib/types';
+  import { renderMarkdown } from '$lib/markdown';
 
   let {
     content,
@@ -53,18 +54,37 @@
   }
 
   function buildMarkdownHtml(md: string): string {
-    const escaped = escapeHtml(md);
-    const html = escaped
-      .replace(/^### (.+)$/gm, '<h3>$1</h3>')
-      .replace(/^## (.+)$/gm, '<h2>$1</h2>')
-      .replace(/^# (.+)$/gm, '<h1>$1</h1>')
-      .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-      .replace(/\*(.+?)\*/g, '<em>$1</em>')
-      .replace(/`([^`]+)`/g, '<code>$1</code>')
-      .replace(/^- (.+)$/gm, '<li>$1</li>')
-      .replace(/\n{2,}/g, '</p><p>')
-      .replace(/\n/g, '<br>');
-    return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0;background:#e7e5e4;color:#292524;font-family:Inter,ui-sans-serif,system-ui,sans-serif}.page{box-sizing:border-box;width:min(820px,calc(100vw - 32px));min-height:calc(100vh - 32px);margin:16px auto;padding:48px 56px;background:#fff;border:1px solid #d6d3d1;box-shadow:0 18px 45px rgba(41,37,36,.16);line-height:1.68}h1,h2,h3{color:#111827;margin:1.3em 0 .45em;line-height:1.15}h1{font-size:34px}h2{font-size:24px}h3{font-size:18px}code{background:#f1f5f9;color:#0f172a;padding:2px 5px;border-radius:4px;font-size:.92em}pre{background:#0f172a;color:#e2e8f0;padding:16px;border-radius:6px;overflow:auto}li{margin:4px 0}a{color:#2563eb}@media(max-width:640px){.page{width:100%;min-height:100vh;margin:0;border:0;padding:28px}}</style></head><body><main class="page"><p>${html}</p></main></body></html>`;
+    const body = renderMarkdown(md);
+    return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
+body{margin:0;background:#e7e5e4;color:#292524;font-family:Inter,ui-sans-serif,system-ui,sans-serif}
+.page{box-sizing:border-box;width:min(820px,calc(100vw - 32px));min-height:calc(100vh - 32px);margin:16px auto;padding:48px 56px;background:#fff;border:1px solid #d6d3d1;box-shadow:0 18px 45px rgba(41,37,36,.16);line-height:1.68}
+h1,h2,h3{color:#111827;margin:1.3em 0 .45em;line-height:1.15}
+h1{font-size:34px}h2{font-size:24px}h3{font-size:18px}
+/* inline code */
+code{background:#f1f5f9;color:#0f172a;padding:2px 5px;border-radius:4px;font-size:.92em;font-family:ui-monospace,monospace}
+pre code{background:transparent;color:#e2e8f0;padding:0;border-radius:0;font-size:1em}
+/* fenced code blocks */
+.pre-lang{background:#1e293b;color:#94a3b8;padding:4px 12px;border-radius:6px 6px 0 0;font-size:11px;font-family:ui-monospace,monospace;text-transform:uppercase;font-weight:600;letter-spacing:.05em;display:flex;align-items:center;justify-content:space-between;border:1px solid #334155;border-bottom:none}
+.code-copy{display:inline-flex;align-items:center;gap:5px;background:transparent;border:1px solid #334155;border-radius:4px;padding:2px 8px;color:#94a3b8;font-family:ui-monospace,monospace;font-size:10px;cursor:pointer}
+pre{background:#0f172a;color:#e2e8f0;padding:16px;border-radius:0 0 6px 6px;overflow:auto;margin:0 0 8px;border:1px solid #334155;border-top:none;font-family:ui-monospace,monospace;font-size:13px;line-height:1.6}
+/* tables */
+.table-wrap{overflow-x:auto;margin:8px 0;border-radius:6px;border:1px solid #d6d3d1}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:8px 12px;border:1px solid #d6d3d1;text-align:left}
+th{background:#f5f5f4;font-weight:600;color:#44403c}
+tr:nth-child(even){background:#fafaf9}
+/* blockquotes */
+blockquote{border-left:3px solid #a78bfa;padding-left:12px;margin:6px 0;color:#78716c;font-style:italic}
+/* hr */
+.md-hr{border:none;border-top:1px solid #d6d3d1;margin:16px 0}
+/* links */
+a{color:#2563eb;text-decoration:none}
+a:hover{text-decoration:underline}
+/* lists */
+ul,ol{padding-left:24px;margin:4px 0}
+li{margin:4px 0;line-height:1.6}
+@media(max-width:640px){.page{width:100%;min-height:100vh;margin:0;border:0;padding:28px}}
+</style></head><body><main class="page">${body}</main></body></html>`;
   }
 
   function buildCodeHtml(code: string, lang?: string): string {
