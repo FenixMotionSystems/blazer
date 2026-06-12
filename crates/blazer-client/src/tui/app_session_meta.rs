@@ -87,19 +87,11 @@ impl App {
             "apply_session_metadata: enter"
         );
 
-        if let Some(s) = self.sessions.get_mut(session_id) {
-            tracing::warn!(target: "blazer::naming", session_id = %session_id, has_index = s.session.is_some(), "apply: in-memory HIT");
-            if let Some(session) = s.session.as_mut() {
-                if let Some(title) = title.clone() {
-                    session.title = Some(title);
-                }
-                if preview.is_some() {
-                    session.preview = preview.clone();
-                }
-                session.last_updated = chrono::Utc::now().to_rfc3339();
-            }
+        let found = self.update_session_metadata_in_memory(session_id, &title, &preview);
+        if found {
+            tracing::warn!(target: "blazer::naming", session_id = %session_id, "apply: in-memory HIT (by inner id)");
         } else {
-            tracing::warn!(target: "blazer::naming", session_id = %session_id, "apply: in-memory MISS (key not in self.sessions)");
+            tracing::warn!(target: "blazer::naming", session_id = %session_id, "apply: in-memory MISS (no session with this inner id)");
         }
 
         match SessionStore::new_for_project(
@@ -116,6 +108,39 @@ impl App {
         }
 
         title.is_some() || preview.is_some()
+    }
+
+    /// Updates the in-memory `SessionIndexEntry` for the session identified by its
+    /// **inner** id (`s.session.id`). Returns whether a matching session was found
+    /// and updated. Pure (no filesystem) so the lookup is unit-testable.
+    pub(super) fn update_session_metadata_in_memory(
+        &mut self,
+        session_id: &str,
+        title: &Option<String>,
+        preview: &Option<String>,
+    ) -> bool {
+        // Look up by the inner SessionIndexEntry.id, NOT the `self.sessions` map
+        // key. For main sessions the map is keyed by `TuiSessionState.id` while
+        // `ensure_session` mints an independent uuid for the `SessionIndexEntry`,
+        // so `get_mut(session_id)` (the inner id) always missed and the generated
+        // title never reached the live session (T4 root cause).
+        let Some(s) = self
+            .sessions
+            .values_mut()
+            .find(|s| s.session.as_ref().is_some_and(|e| e.id == session_id))
+        else {
+            return false;
+        };
+        if let Some(session) = s.session.as_mut() {
+            if let Some(title) = title.clone() {
+                session.title = Some(title);
+            }
+            if preview.is_some() {
+                session.preview = preview.clone();
+            }
+            session.last_updated = chrono::Utc::now().to_rfc3339();
+        }
+        true
     }
 
     pub(super) fn maybe_generate_local_session_metadata(&mut self) {
@@ -267,5 +292,53 @@ impl App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blazer_core::SessionIndexEntry;
+
+    /// Reproduces T4: a session's `self.sessions` map key (TuiSessionState.id)
+    /// differs from its inner `SessionIndexEntry.id` (ensure_session mints a fresh
+    /// uuid). The metadata event carries the inner id, so the in-memory update
+    /// must find the session by inner id — keying by the map id misses and the
+    /// generated title never reaches the live session.
+    #[test]
+    fn applies_metadata_when_map_key_differs_from_inner_session_id() {
+        let mut app = App::default();
+        let inner_id = "inner-session-id-distinct".to_string();
+        {
+            let now = chrono::Utc::now().to_rfc3339();
+            let s = app.active_session_mut().expect("active session exists");
+            s.session = Some(SessionIndexEntry {
+                id: inner_id.clone(),
+                title: Some("Blazer Session".into()),
+                preview: None,
+                project_dir: Some(".".into()),
+                created_at: now.clone(),
+                last_updated: now,
+            });
+        }
+        // Precondition that triggers the bug: the map key is NOT the inner id.
+        assert!(
+            !app.sessions.contains_key(&inner_id),
+            "test setup: map must be keyed by a different id than the inner one"
+        );
+
+        let updated = app.update_session_metadata_in_memory(
+            &inner_id,
+            &Some("Generated Title".to_string()),
+            &Some("a preview".to_string()),
+        );
+
+        assert!(updated, "must locate the session by its inner SessionIndexEntry.id");
+        let entry = app
+            .active_session()
+            .and_then(|s| s.session.as_ref())
+            .expect("session entry");
+        assert_eq!(entry.title.as_deref(), Some("Generated Title"));
+        assert_eq!(entry.preview.as_deref(), Some("a preview"));
     }
 }
