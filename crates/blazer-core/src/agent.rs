@@ -4190,6 +4190,141 @@ Do not duplicate an existing skill from this list:\n{}",
     system
 }
 
+fn skill_proposal_notice(name: &str, desc: &str) -> String {
+    format!("💡 Aprendí algo reutilizable que podría guardar como skill: **{name}** — {desc}. ¿La guardo? Dímelo y la añado.")
+}
+
+fn skill_saved_notice(name: &str, desc: &str) -> String {
+    format!("📎 Skill guardada (modo auto): **{name}** — {desc}. Si no te sirve, dime «quita la skill {name}» y la borro.")
+}
+
+fn workspace_keep_notice(reason: &str) -> String {
+    format!("💾 Este workspace es efímero y se limpiará cuando esté inactivo, pero ahora contiene algo que vale la pena conservar: {reason}. ¿Quieres que lo mantenga? Dilo y lo persisto — y lo guardo como receta de workspace reutilizable.")
+}
+
+pub(crate) struct SkillReflectionInput {
+    pub user_input: String,
+    pub final_answer: String,
+    pub used_now: Vec<String>,
+    pub oracle_used: bool,
+    pub propose_keep: bool,
+    /// permission_mode == BypassPermissions: the only mode that writes the skill.
+    pub autonomous: bool,
+    pub manifest: Option<String>,
+    pub provider: std::sync::Arc<dyn blazer_common::llm::LlmProvider>,
+    pub event_tx: tokio::sync::mpsc::Sender<AgentMessage>,
+    pub cancel: tokio_util::sync::CancellationToken,
+}
+
+/// Runs the post-turn skill reflection off the critical path. Safe to `tokio::spawn`:
+/// it owns all its inputs and a clone of `event_tx`, which it drops on return
+/// (closing the per-turn channel once the turn's agent is also gone).
+pub(crate) async fn run_skill_reflection(input: SkillReflectionInput) {
+    let existing =
+        crate::tools::skills::build_skills_prompt(input.manifest.as_deref()).unwrap_or_default();
+    let system = build_reflection_system(
+        &existing,
+        &input.used_now,
+        input.propose_keep,
+        input.oracle_used,
+        input.autonomous,
+    );
+    let oracle_hint = if input.oracle_used {
+        " If the oracle was consulted, capture its fix as the skill body."
+    } else {
+        ""
+    };
+    let prompt = format!(
+        "User asked:\n{}\n\nFinal answer/outcome:\n{}\n\nWas a reusable skill demonstrated?{}",
+        skill_truncate(&input.user_input, 1500),
+        skill_truncate(&input.final_answer, 2500),
+        oracle_hint,
+    );
+
+    let mut rx = input.provider.stream_completion(
+        blazer_common::llm::ChatInput {
+            system,
+            messages: vec![blazer_common::llm::ChatMessage::text("user", &prompt)],
+            temperature: Some(0.2),
+            ..Default::default()
+        },
+        input.cancel.clone(),
+    );
+    let mut out = String::new();
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            blazer_common::llm::StreamEvent::Token { content } => out.push_str(&content),
+            _ => break,
+        }
+    }
+    let out = out.trim().to_string();
+
+    if !input.used_now.is_empty() {
+        for (name, ok) in skill_used_verdict(&out, &input.used_now) {
+            let _ = crate::tools::skills::bump_skill_stats(input.manifest.as_deref(), &name, ok);
+        }
+    }
+
+    if input.propose_keep {
+        if let Some(reason) = extract_xml_tag(&out, "REASON")
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .filter(|_| out.contains("<KEEPWS>"))
+        {
+            let _ = input
+                .event_tx
+                .send(AgentMessage::SkillNotice { text: workspace_keep_notice(&reason) })
+                .await;
+        }
+    }
+
+    if out.is_empty() || out.starts_with("NONE") {
+        return;
+    }
+
+    let name = match extract_xml_tag(&out, "NAME") {
+        Some(n) => n.trim().to_string(),
+        None => return,
+    };
+    let desc = match extract_xml_tag(&out, "DESC") {
+        Some(d) => d.trim().to_string(),
+        None => return,
+    };
+    let is_placeholder = name.is_empty()
+        || name.eq_ignore_ascii_case("kebab-case-name")
+        || desc.eq_ignore_ascii_case("one line: when to use it");
+    if is_placeholder {
+        return;
+    }
+    let category = extract_xml_tag(&out, "CATEGORY").unwrap_or_else(|| "general".into());
+
+    if !input.autonomous {
+        let _ = input
+            .event_tx
+            .send(AgentMessage::SkillNotice { text: skill_proposal_notice(&name, &desc) })
+            .await;
+        return;
+    }
+
+    // Autonomous (bypass): the BODY was requested, so it must be present to write.
+    let body = match extract_xml_tag(&out, "BODY") {
+        Some(b) if !b.trim_start().starts_with("## When to use\n...") => b,
+        _ => return,
+    };
+    let args = serde_json::json!({
+        "name": name, "category": category, "description": desc, "body": body, "scope": "global"
+    });
+    if crate::tools::skills::skill_write(&args, input.manifest.as_deref())
+        .await
+        .is_ok()
+    {
+        let _ = input
+            .event_tx
+            .send(AgentMessage::SkillNotice { text: skill_saved_notice(&name, &desc) })
+            .await;
+    }
+}
+
 
 fn strip_named_tag_blocks(content: &str, tag: &str) -> String {
     let open = format!("<{}>", tag);
@@ -4437,7 +4572,7 @@ mod doom_loop_tests {
 
 #[cfg(test)]
 mod skill_verdict_tests {
-    use super::{runner_backed, skill_used_verdict, build_reflection_system};
+    use super::{runner_backed, skill_used_verdict, build_reflection_system, skill_proposal_notice, skill_saved_notice};
 
     #[test]
     fn runner_backed_detects_runner_block() {
@@ -4483,6 +4618,21 @@ mod skill_verdict_tests {
         let s = build_reflection_system("", &used, /*propose_keep=*/ true, /*oracle=*/ false, false);
         assert!(s.contains("<USED>"), "must ask which loaded skills helped");
         assert!(s.contains("<KEEPWS>"), "must offer the workspace-keep block");
+    }
+
+    #[test]
+    fn proposal_notice_text_names_the_skill_and_asks_permission() {
+        let text = skill_proposal_notice("deploy-server", "push the server image to aura");
+        assert!(text.contains("deploy-server"));
+        assert!(text.contains("push the server image to aura"));
+        assert!(text.contains("¿La guardo?"), "must ask the user to authorize");
+    }
+
+    #[test]
+    fn saved_notice_text_announces_and_offers_removal() {
+        let text = skill_saved_notice("deploy-server", "push the server image to aura");
+        assert!(text.contains("deploy-server"));
+        assert!(text.to_lowercase().contains("quita la skill"), "must tell the user how to remove it");
     }
 }
 
