@@ -363,46 +363,43 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                         }
                     }
                 } else if let Some(result) = &tool.result {
-                    // Screenshot tool: show a clickable image indicator line
-                    if tool.tool_name == "screenshot" {
-                        // Parse "path: /tmp/screenshot-xxx.png" from the first line of output
-                        let screenshot_path = result.output.lines().find_map(|line| {
-                            line.strip_prefix("path: ").map(|p| p.trim().to_string())
-                        });
-                        if let Some(img_path) = screenshot_path {
-                            let file_name = std::path::Path::new(&img_path)
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| img_path.clone());
-                            let indicator_line = Line::from(vec![
-                                Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
-                                Span::styled(
-                                    format!("📸 {}  ", file_name),
-                                    Style::default().fg(theme.accent),
+                    // Any tool whose result references an image (screenshot,
+                    // computer_use, browser capture, …): show a clickable image chip.
+                    if let Some(img_path) =
+                        crate::tui::text_utils::detect_result_image_path(&result.output)
+                    {
+                        let file_name = std::path::Path::new(&img_path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| img_path.clone());
+                        let indicator_line = Line::from(vec![
+                            Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
+                            Span::styled(
+                                format!("🖼 {}  ", file_name),
+                                Style::default().fg(theme.accent),
+                            ),
+                            Span::styled(
+                                "[click para previsualizar]",
+                                Style::default()
+                                    .fg(theme.primary)
+                                    .add_modifier(Modifier::ITALIC),
+                            ),
+                        ]);
+                        let screen_y = current_y as i32
+                            - app.active_session().map_or(0, |s| s.scroll_offset) as i32;
+                        if screen_y >= 0 && (screen_y as u16) < inner.height {
+                            app.clickable_regions.push(ClickableRegion {
+                                rect: Rect::new(
+                                    inner.x,
+                                    inner.y + screen_y as u16,
+                                    inner.width,
+                                    1,
                                 ),
-                                Span::styled(
-                                    "[click para previsualizar]",
-                                    Style::default()
-                                        .fg(theme.primary)
-                                        .add_modifier(Modifier::ITALIC),
-                                ),
-                            ]);
-                            let screen_y = current_y as i32
-                                - app.active_session().map_or(0, |s| s.scroll_offset) as i32;
-                            if screen_y >= 0 && (screen_y as u16) < inner.height {
-                                app.clickable_regions.push(ClickableRegion {
-                                    rect: Rect::new(
-                                        inner.x,
-                                        inner.y + screen_y as u16,
-                                        inner.width,
-                                        1,
-                                    ),
-                                    action: ClickAction::OpenImagePreview(img_path),
-                                });
-                            }
-                            current_y += visual_height_of(&indicator_line, inner.width as usize);
-                            lines.push(indicator_line);
+                                action: ClickAction::OpenImagePreview(img_path),
+                            });
                         }
+                        current_y += visual_height_of(&indicator_line, inner.width as usize);
+                        lines.push(indicator_line);
                     } else {
                     // Other tools: generic output preview (Bash, Search, etc.)
                     let preview = preview_text_block(&result.output, GENERIC_TOOL_PREVIEW_LINES);
@@ -433,7 +430,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                         current_y += visual_height_of(&l, inner.width as usize);
                         lines.push(l);
                     }
-                    } // end else (non-screenshot tools)
+                    } // end else (non-image tool results)
                 }
             }
         }
@@ -471,19 +468,36 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             lines.push(rendered_line);
         }
 
-        // Render image attachments on user messages as chips
+        // Render image attachments on user messages as chips. Each chip that
+        // carries a local path is clickable → opens the image preview modal,
+        // mirroring the input-area chips and the tool-result image chip.
         if is_user && !msg.attachments.is_empty() {
-            let chip_line = Line::from(
-                std::iter::once(Span::styled("  ", Style::default()))
-                    .chain(msg.attachments.iter().flat_map(|att| {
-                        let label = format!(" 🖼 {} ", att.name);
-                        [
-                            Span::styled(label, Style::default().fg(theme.bg).bg(theme.accent)),
-                            Span::raw(" "),
-                        ]
-                    }))
-                    .collect::<Vec<_>>(),
-            );
+            let screen_y = current_y as i32
+                - app.active_session().map_or(0, |s| s.scroll_offset) as i32;
+            let on_screen = screen_y >= 0 && (screen_y as u16) < inner.height;
+            let lead = "  ";
+            let mut x_offset = inner.x + display_width(lead) as u16;
+            let mut spans = vec![Span::styled(lead, Style::default())];
+            for att in &msg.attachments {
+                let label = format!(" 🖼 {} ", att.name);
+                let label_width = display_width(&label) as u16;
+                spans.push(Span::styled(
+                    label.clone(),
+                    Style::default().fg(theme.bg).bg(theme.accent),
+                ));
+                if on_screen {
+                    if let Some(path) = att.relative_path.clone() {
+                        app.clickable_regions.push(ClickableRegion {
+                            rect: Rect::new(x_offset, inner.y + screen_y as u16, label_width, 1),
+                            action: ClickAction::OpenImagePreview(path),
+                        });
+                    }
+                }
+                x_offset += label_width;
+                spans.push(Span::raw(" "));
+                x_offset += 1;
+            }
+            let chip_line = Line::from(spans);
             current_y += visual_height_of(&chip_line, inner.width as usize);
             lines.push(chip_line);
         }
