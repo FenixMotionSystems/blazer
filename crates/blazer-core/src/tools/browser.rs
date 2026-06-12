@@ -131,6 +131,10 @@ pub fn find_chromium_binary() -> Option<std::path::PathBuf> {
         "google-chrome-stable",
         "brave-browser",
         "microsoft-edge",
+        "opera",
+        "opera-stable",
+        "vivaldi",
+        "vivaldi-stable",
     ];
     for name in &names {
         if let Ok(p) = which::which(name) {
@@ -148,6 +152,9 @@ pub fn find_chromium_binary() -> Option<std::path::PathBuf> {
             "/usr/bin/google-chrome-stable",
             "/usr/local/bin/chromium",
             "/snap/bin/chromium",
+            "/usr/bin/opera",
+            "/usr/bin/vivaldi",
+            "/usr/bin/vivaldi-stable",
         ];
         for c in &candidates {
             let p = std::path::PathBuf::from(c);
@@ -180,6 +187,8 @@ pub fn find_chromium_binary() -> Option<std::path::PathBuf> {
             format!(r"{}\Google\Chrome\Application\chrome.exe", local),
             format!(r"{}\Google\Chrome\Application\chrome.exe", pf),
             format!(r"{}\Microsoft\Edge\Application\msedge.exe", pf86),
+            format!(r"{}\Programs\Opera\opera.exe", local),
+            format!(r"{}\Vivaldi\Application\vivaldi.exe", local),
         ];
         for c in &candidates {
             let p = std::path::PathBuf::from(c);
