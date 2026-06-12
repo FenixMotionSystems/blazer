@@ -1064,6 +1064,21 @@ function handleMessage(msg: Record<string, unknown>): void {
       break;
     }
 
+    case 'skill_notice': {
+      const sid = msgSessionId;
+      if (!sid) break;
+      const buf = (app.chatMessages[sid] ??= []);
+      buf.push({
+        id: crypto.randomUUID(),
+        role: 'assistant',
+        content: msg.text as string,
+        timestamp: new Date().toISOString(),
+        done: true,
+        kind: 'skill_notice',
+      } as any);
+      break;
+    }
+
     case 'session_deleted': {
       if (typeof msg.id === 'string') {
         removeChatSession(msg.id);
