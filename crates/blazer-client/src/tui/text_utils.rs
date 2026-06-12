@@ -112,9 +112,61 @@ pub fn delete_range(text: &mut String, start: usize, end: usize) {
     text.replace_range(start..end.min(text.len()), "");
 }
 
+/// Detects an image file referenced by a tool result, following the
+/// `path: <file>` convention emitted by the screenshot / computer_use /
+/// browser-capture tools. Returns the path only when it has a known image
+/// extension, so text-returning tools (e.g. image_analysis) don't surface a
+/// spurious image chip. Pure — unit-tested.
+pub fn detect_result_image_path(output: &str) -> Option<String> {
+    const IMAGE_EXTS: [&str; 7] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"];
+    output.lines().find_map(|line| {
+        let path = line.strip_prefix("path: ")?.trim();
+        let ext = std::path::Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())?
+            .to_ascii_lowercase();
+        IMAGE_EXTS.contains(&ext.as_str()).then(|| path.to_string())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── detect_result_image_path ─────────────────────────────────────
+
+    #[test]
+    fn detects_image_path_line_in_tool_output() {
+        // screenshot / computer_use / browser convention: a `path: <file>` line.
+        let out = "path: /tmp/screenshot-abc.png\nmime_type: image/png\nsize_bytes: 1234";
+        assert_eq!(
+            detect_result_image_path(out),
+            Some("/tmp/screenshot-abc.png".to_string())
+        );
+    }
+
+    #[test]
+    fn detects_image_path_case_insensitive_extension() {
+        let out = "path: /home/u/Photo.JPG";
+        assert_eq!(
+            detect_result_image_path(out),
+            Some("/home/u/Photo.JPG".to_string())
+        );
+    }
+
+    #[test]
+    fn ignores_path_line_when_not_an_image() {
+        // e.g. a tool that writes a text file and reports its path.
+        let out = "path: /tmp/report.txt\nwrote 40 lines";
+        assert_eq!(detect_result_image_path(out), None);
+    }
+
+    #[test]
+    fn ignores_output_without_a_path_line() {
+        // e.g. image_analysis returns prose, not a `path:` line.
+        let out = "The image shows a red car parked next to a wall.";
+        assert_eq!(detect_result_image_path(out), None);
+    }
 
     // ── compact_token_count ─────────────────────────────────────────
 
