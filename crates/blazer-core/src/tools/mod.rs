@@ -674,7 +674,9 @@ impl ToolExecutor {
             ToolType::MemoryIndex => {
                 memory::memory_index(&args, self.host_capabilities_manifest.as_deref()).await
             }
-            ToolType::MemoryRead => memory::memory_read(&args).await,
+            ToolType::MemoryRead => {
+                memory::memory_read(&args, self.host_capabilities_manifest.as_deref()).await
+            }
             ToolType::MemorySave => {
                 memory::memory_save(&args, self.host_capabilities_manifest.as_deref()).await
             }

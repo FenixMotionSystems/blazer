@@ -1,7 +1,70 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Result};
 use serde_json::Value;
+
+/// Resolve a caller-supplied relative memory path under `base_dir`, rejecting any
+/// attempt to escape it. The `path` argument of `memory_save` comes from the model
+/// (LLM tool call), which can be steered via prompt injection; without this guard
+/// a `path` like `../../../.bashrc` or `../../sessions/x/conversation.jsonl` would
+/// write outside the memory scope and clobber arbitrary files — and these tools
+/// ARE exposed on the unauthenticated web/coder surface. Allows nested subdirs but
+/// no `..`, no absolute paths, no root/prefix components. Pure — unit-tested.
+fn resolve_memory_rel_path(base_dir: &Path, rel: &str) -> Result<PathBuf> {
+    let rel_path = Path::new(rel);
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(_) => {}
+            Component::CurDir => {}
+            Component::ParentDir => bail!("memory path must not contain '..': {rel}"),
+            Component::RootDir | Component::Prefix(_) => {
+                bail!("memory path must be relative: {rel}")
+            }
+        }
+    }
+    Ok(base_dir.join(rel_path))
+}
+
+/// Reject a `memory_read` path that resolves outside every known memory directory
+/// (and the project-config allowlist). Uses lexical normalisation so it doesn't
+/// depend on the file existing. Only enforced when a host manifest is present.
+fn ensure_memory_path_allowed(path: &str, manifest: Option<&str>) -> Result<()> {
+    fn norm(p: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for c in p.components() {
+            match c {
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::CurDir => {}
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+
+    let (ws, plat, global, project_root) = memory_dirs_from_manifest(manifest);
+    let target = norm(Path::new(path));
+
+    // Allowed: anything under a memory scope dir.
+    let mut roots: Vec<PathBuf> = [ws, plat, global].into_iter().flatten().collect();
+    // Allowed: the project-config files the indexer surfaces (AGENTS/CLAUDE .md).
+    if let Some(root) = project_root.as_ref() {
+        for name in ["AGENTS.md", "CLAUDE.md", ".blazer/AGENTS.md", ".blazer/CLAUDE.md"] {
+            if target == norm(&root.join(name)) {
+                return Ok(());
+            }
+        }
+        // Also allow the project's own .blazer memory dir.
+        roots.push(root.join(".blazer"));
+    }
+
+    if roots.iter().any(|r| target.starts_with(&norm(r))) {
+        Ok(())
+    } else {
+        bail!("memory_read path is outside the allowed memory directories: {path}")
+    }
+}
 
 // =============================================================================
 // Helpers — extract memory dir paths from host manifest
@@ -308,7 +371,7 @@ pub async fn memory_index(args: &Value, manifest: Option<&str>) -> Result<String
 // memory_read — read a memory file, optionally just one section
 // =============================================================================
 
-pub async fn memory_read(args: &Value) -> Result<String> {
+pub async fn memory_read(args: &Value, manifest: Option<&str>) -> Result<String> {
     let path = args
         .get("path")
         .and_then(|p| p.as_str())
@@ -319,6 +382,15 @@ pub async fn memory_read(args: &Value) -> Result<String> {
         .and_then(|s| s.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+
+    // When a host manifest is present (web/coder/server surfaces), confine reads to
+    // the known memory directories + project config files. Without this, the model
+    // could read any file on the server (e.g. /etc/passwd) via an absolute path —
+    // and memory_read is exposed on the unauthenticated web surface. On local
+    // surfaces with no manifest the agent already has free fs access by design.
+    if manifest.is_some() {
+        ensure_memory_path_allowed(path, manifest)?;
+    }
 
     let content = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("cannot read '{}': {}", path, e))?;
@@ -451,7 +523,7 @@ pub async fn memory_save(args: &Value, manifest: Option<&str>) -> Result<String>
         .ok_or_else(|| anyhow::anyhow!("missing 'content' argument"))?;
 
     let base_dir = resolve_scope_dir(scope, manifest)?;
-    let target = base_dir.join(rel_path);
+    let target = resolve_memory_rel_path(&base_dir, rel_path)?;
 
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
@@ -487,6 +559,38 @@ mod tests {
         assert_eq!(
             extract_h1_title(content),
             Some("My Great Feature".to_string())
+        );
+    }
+
+    #[test]
+    fn memory_save_rel_path_rejects_traversal() {
+        let base = Path::new("/var/lib/blazer/memory");
+        // Nested subdirs are fine.
+        assert!(resolve_memory_rel_path(base, "notes/frontend.md").is_ok());
+        assert!(resolve_memory_rel_path(base, "feature.md").is_ok());
+        // Escapes are rejected.
+        assert!(resolve_memory_rel_path(base, "../../../.bashrc").is_err());
+        assert!(resolve_memory_rel_path(base, "../sessions/x/conversation.jsonl").is_err());
+        assert!(resolve_memory_rel_path(base, "/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn memory_read_confined_to_memory_dirs_when_manifest_present() {
+        let manifest = serde_json::json!({
+            "memory": {
+                "workspace": "/data/ws/.blazer",
+                "platform": "/data/platform",
+                "global": "/data/global"
+            }
+        })
+        .to_string();
+        // Inside a scope dir → allowed.
+        assert!(ensure_memory_path_allowed("/data/ws/.blazer/MEMORY.md", Some(&manifest)).is_ok());
+        assert!(ensure_memory_path_allowed("/data/global/notes/x.md", Some(&manifest)).is_ok());
+        // Outside every scope, or climbing out via `..` → rejected.
+        assert!(ensure_memory_path_allowed("/etc/passwd", Some(&manifest)).is_err());
+        assert!(
+            ensure_memory_path_allowed("/data/ws/.blazer/../../secret", Some(&manifest)).is_err()
         );
     }
 
