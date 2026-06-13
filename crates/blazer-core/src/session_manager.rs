@@ -15,6 +15,15 @@ pub struct AgentHandle {
     /// Channel to send a forwarded ToolRequest JSON string to the WS writer task.
     /// Set when client_executes_tools is true; None otherwise.
     pub forward_tool_tx: Option<mpsc::UnboundedSender<String>>,
+    /// (provider_id, model) this agent was built with — to detect when a new
+    /// request needs a rebuild.
+    pub built_with: (String, String),
+}
+
+/// Decide whether a live session agent must be rebuilt because the requested
+/// (provider, model) differs from the one it was built with. Pure — unit-tested.
+pub fn should_rebuild_agent(current: (&str, &str), requested: (&str, &str)) -> bool {
+    current != requested
 }
 
 pub struct SessionManager {
@@ -58,5 +67,25 @@ impl SessionManager {
 impl Default for SessionManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_rebuild_agent;
+
+    #[test]
+    fn rebuild_when_provider_changes() {
+        assert!(should_rebuild_agent(("local", "qwen3.6-35b"), ("xiaomi-token-plan-ams", "qwen3.6-35b")));
+    }
+
+    #[test]
+    fn rebuild_when_model_changes() {
+        assert!(should_rebuild_agent(("xiaomi", "mimo-v2.5"), ("xiaomi", "mimo-v2.5-pro")));
+    }
+
+    #[test]
+    fn no_rebuild_when_same() {
+        assert!(!should_rebuild_agent(("xiaomi", "mimo-v2.5"), ("xiaomi", "mimo-v2.5")));
     }
 }
