@@ -2024,15 +2024,16 @@ impl Agent {
             let _force = self.capture_post_model_turn_reminders().await;
         }
 
-        // Max iterations reached
+        // Max iterations reached — phrase as a continuable pause, not a hard error
+        let notice = max_iterations_notice(max_iter);
         let _ = self
             .event_tx
             .send(AgentMessage::Error {
-                message: "Max iterations reached".into(),
+                message: notice.clone(),
             })
             .await;
         self.set_state(AgentState::Error {
-            message: "Max iterations reached".into(),
+            message: notice,
         })
         .await?;
         Ok(())
@@ -4476,6 +4477,13 @@ mod doom_loop_tests {
     }
 }
 
+/// Human-friendly notice when a turn hits its iteration cap. Phrased as a
+/// continuable pause (the user just sends another message to resume), not a
+/// failure. Pure — unit-tested.
+pub(crate) fn max_iterations_notice(max_iter: usize) -> String {
+    format!("Reached the {max_iter}-step limit for this turn. Send a message to continue.")
+}
+
 #[cfg(test)]
 mod skill_verdict_tests {
     use super::{runner_backed, skill_used_verdict, build_reflection_system, skill_proposal_notice, skill_saved_notice, skill_reflection_should_run, PermissionMode};
@@ -4551,6 +4559,14 @@ mod skill_verdict_tests {
         assert!(skill_reflection_should_run(false, true, 0, &PermissionMode::default()));
         // >=2 tool signatures → reflect
         assert!(skill_reflection_should_run(false, false, 2, &PermissionMode::default()));
+    }
+
+    #[test]
+    fn max_iterations_message_is_continuable() {
+        assert_eq!(
+            super::max_iterations_notice(150),
+            "Reached the 150-step limit for this turn. Send a message to continue."
+        );
     }
 }
 
