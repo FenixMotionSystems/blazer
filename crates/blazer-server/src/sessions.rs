@@ -23,6 +23,24 @@ use tracing::warn;
 
 use crate::{legacy_sessions_dir, sessions_dir};
 
+/// Reject session ids that aren't a single safe path segment. The id arrives as a
+/// URL path parameter and is later joined onto the sessions dir and fed to
+/// `remove_dir_all` / archive extraction, so a value containing a path separator
+/// or `..` could escape the sessions root (path traversal on a destructive
+/// endpoint). Legitimate ids are UUIDs, so we allow only `[A-Za-z0-9._-]` and
+/// forbid `..`. Pure — unit-tested.
+fn is_safe_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.contains("..")
+        && !id.contains('/')
+        && !id.contains('\\')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 // ---------------------------------------------------------------------------
 // GET /api/sessions
 // ---------------------------------------------------------------------------
@@ -62,6 +80,13 @@ pub async fn delete_session_handler(
     State(state): State<Arc<crate::AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if !is_safe_session_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid session id" })),
+        )
+            .into_response();
+    }
     let dir = sessions_dir(&state.config);
 
     // Delete session directory (conversation.jsonl + assets/ + memory/)
@@ -127,6 +152,13 @@ pub async fn export_session_handler(
     State(state): State<Arc<crate::AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if !is_safe_session_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid session id" })),
+        )
+            .into_response();
+    }
     let dir = sessions_dir(&state.config);
     let sdir = session_dir(&dir, &id);
 
@@ -293,4 +325,47 @@ async fn extract_session_archive(
     }
 
     session_id.ok_or_else(|| anyhow::anyhow!("Archive is empty or malformed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blazer_core::session_dir;
+
+    #[test]
+    fn accepts_legitimate_uuid_session_ids() {
+        assert!(is_safe_session_id("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(is_safe_session_id("sess_abc-123.v2"));
+    }
+
+    #[test]
+    fn rejects_path_traversal_session_ids() {
+        // The exact shapes an attacker would send to a destructive endpoint.
+        assert!(!is_safe_session_id("../../etc"));
+        assert!(!is_safe_session_id(".."));
+        assert!(!is_safe_session_id("a/../../b"));
+        assert!(!is_safe_session_id("foo/bar"));
+        assert!(!is_safe_session_id("foo\\bar"));
+        assert!(!is_safe_session_id(""));
+        assert!(!is_safe_session_id("."));
+    }
+
+    #[test]
+    fn rejected_ids_would_otherwise_escape_the_sessions_root() {
+        // Demonstrates WHY the guard matters: session_dir does a bare join, so a
+        // traversal id produces a path containing `..` components. When the OS
+        // resolves that path (e.g. remove_dir_all), it climbs out of the sessions
+        // root. `starts_with` is purely lexical and does NOT catch this — only the
+        // id guard does, by refusing the `..` components before they ever reach
+        // session_dir.
+        use std::path::Component;
+        let base = std::path::Path::new("/var/lib/blazer/sessions");
+        let joined = session_dir(base, "../../../tmp/evil");
+        // The joined path carries ParentDir components — the traversal vector.
+        assert!(joined
+            .components()
+            .any(|c| matches!(c, Component::ParentDir)));
+        // ...and our guard rejects exactly that id, so it never reaches the join.
+        assert!(!is_safe_session_id("../../../tmp/evil"));
+    }
 }
