@@ -445,7 +445,8 @@ fn build_diff_hint(
     }
 
     let mut lines = Vec::new();
-    for hunk in diff.hunks.iter().take(1) {
+    // Only the first hunk is surfaced as a hint (the rest is summarised by stats).
+    if let Some(hunk) = diff.hunks.first() {
         lines.push(format!("@@ -{} +{} @@", hunk.old_start, hunk.new_start));
         let mut emitted = 0usize;
         for change in &hunk.changes {
@@ -476,7 +477,6 @@ fn build_diff_hint(
                 }
             }
         }
-        break;
     }
 
     if lines.is_empty() {
