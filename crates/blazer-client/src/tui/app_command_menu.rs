@@ -18,14 +18,24 @@ impl App {
             .collect()
     }
 
-    /// Build file index by walking CWD (cached after first call)
+    /// Build file index by walking the session's project dir (cached after first call).
+    /// Falls back to "." when no project dir is known.
     pub(super) fn build_file_index(&mut self) {
         if !self.file_index.is_empty() {
             return;
         }
         use walkdir::WalkDir;
+        // Walk the active session's project dir, NOT the process CWD: launching
+        // the TUI from a parent folder (e.g. ~/proyectos) would otherwise index
+        // every repo under it. Fall back to "." only when no project dir is known.
+        let root = self
+            .active_session()
+            .and_then(|s| s.session.as_ref())
+            .and_then(|entry| entry.project_dir.clone())
+            .filter(|p| !p.trim().is_empty() && p != ".")
+            .unwrap_or_else(|| ".".to_string());
         let mut files: Vec<String> = Vec::new();
-        for entry in WalkDir::new(".")
+        for entry in WalkDir::new(&root)
             .follow_links(false)
             .into_iter()
             .filter_entry(|e| {
@@ -40,6 +50,7 @@ impl App {
                 if entry.file_type().is_file() {
                     let path = entry.path().display().to_string();
                     let path = path
+                        .trim_start_matches(&format!("{root}/"))
                         .trim_start_matches(".\\")
                         .trim_start_matches("./")
                         .to_string();
