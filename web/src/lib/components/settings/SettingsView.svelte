@@ -78,6 +78,7 @@
   let newProviderSource = $state<'local' | 'lan' | 'cloud'>('local');
   let newProviderApiKey = $state('');
   let newProviderApiKeyEnv = $state('');
+  let modelContextDraft = $state('');
   let newProviderSecretMode = $state<'none' | 'inline' | 'env'>('none');
   let oracleProviderDraft = $state('');
   let oracleRouteBusy = $state(false);
@@ -126,6 +127,9 @@
     backendApiKeyDraft = '';
     backendApiKeyEnvDraft = activeProvider?.apiKeyEnv ?? '';
     backendSecretMode = activeProvider?.apiKeyEnv ? 'env' : 'keep';
+    const activeModel = conn.backend?.activeModel ?? '';
+    const ctxSizes = activeProvider?.modelContextSizes ?? {};
+    modelContextDraft = ctxSizes[activeModel] ? String(ctxSizes[activeModel]) : '';
     backendMsg = '';
     backendMsgKind = 'idle';
     backendSyncedProviderId = activeProviderId;
@@ -313,6 +317,47 @@
       backendMsgKind = 'error';
     } finally {
       backendBusy = false;
+    }
+  }
+
+  async function saveModelContext() {
+    const v = parseInt(modelContextDraft, 10);
+    if (!Number.isFinite(v) || v <= 0) return;
+    if (!backendProviderDraft || !backendModelDraft) return;
+    const baseUrl = conn.config.serverUrl.replace(/\/$/, '');
+    try {
+      const res = await fetch(`${baseUrl}/api/backend/set-model-context`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ providerId: backendProviderDraft, model: backendModelDraft, contextTokens: v }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await refreshBackendModels(backendProviderDraft);
+      backendMsg = `Contexto de '${backendModelDraft}' = ${v} tokens`;
+      backendMsgKind = 'ok';
+    } catch (error) {
+      backendMsg = (error as Error).message;
+      backendMsgKind = 'error';
+    }
+  }
+
+  async function clearModelContext() {
+    if (!backendProviderDraft || !backendModelDraft) return;
+    const baseUrl = conn.config.serverUrl.replace(/\/$/, '');
+    try {
+      const res = await fetch(`${baseUrl}/api/backend/set-model-context`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ providerId: backendProviderDraft, model: backendModelDraft, contextTokens: null }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await refreshBackendModels(backendProviderDraft);
+      modelContextDraft = '';
+      backendMsg = `Contexto de '${backendModelDraft}' borrado (auto)`;
+      backendMsgKind = 'ok';
+    } catch (error) {
+      backendMsg = (error as Error).message;
+      backendMsgKind = 'error';
     }
   }
 
@@ -775,6 +820,39 @@
               bind:value={backendModelDraft}
               placeholder="google/gemma-4-26b-a4b-it:free"
             />
+          </div>
+
+          <div class="field">
+            <label class="flabel" for="backend-context">Contexto (tokens)</label>
+            <div class="preset-row">
+              <input
+                id="backend-context"
+                class="finput"
+                type="number"
+                min="1"
+                bind:value={modelContextDraft}
+                placeholder="auto"
+              />
+              <button
+                class="preset-btn"
+                type="button"
+                onclick={saveModelContext}
+                disabled={!modelContextDraft || parseInt(modelContextDraft, 10) <= 0}
+              >
+                Guardar
+              </button>
+              <button
+                class="preset-btn"
+                type="button"
+                onclick={clearModelContext}
+                disabled={!modelContextDraft}
+              >
+                Limpiar
+              </button>
+            </div>
+            <div class="hint-box">
+              Tamaño de ventana de contexto para el modelo activo. Vacío = auto (models.dev).
+            </div>
           </div>
 
           <div class="field">
