@@ -95,6 +95,10 @@ pub struct CodexClientTomlConnection {
     pub api_format: Option<String>,
     /// OpenAI-compatible reasoning effort ("low", "medium", "high", "max", ...).
     pub reasoning_effort: Option<String>,
+    /// User-declared context window per model id, for direct mode. Wins over
+    /// models.dev. Empty/absent means "fall back to models.dev autodetect".
+    #[serde(default)]
+    pub model_context_sizes: BTreeMap<String, u32>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]

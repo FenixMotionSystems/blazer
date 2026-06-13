@@ -56,6 +56,7 @@ These extras are additive. Prefer local tools for all file and workspace operati
                     reasoning_effort: current
                         .as_ref()
                         .and_then(|cfg| cfg.reasoning_effort.clone()),
+                    model_context_sizes: BTreeMap::new(),
                 }),
                 workspace: None,
             }
