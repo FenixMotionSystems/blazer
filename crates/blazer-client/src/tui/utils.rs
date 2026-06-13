@@ -75,6 +75,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "Toggle browser tools (headed Chromium automation)",
     ),
     ("exa", "exa", "Configurar la API key de Exa (web search)"),
+    ("context", "ctx", "Ver/declarar el contexto (tokens) del modelo activo"),
     ("help", "h", "Mostrar comandos disponibles"),
 ];
 
@@ -308,6 +309,27 @@ pub fn mask_secret(key: &str) -> String {
     format!("…{}", tail)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ContextCommand {
+    Set(u32),
+    Clear,
+    Status,
+    Invalid,
+}
+
+/// Parse `/context [<N> | clear]` (alias `/ctx`). No arg → Status. N must be > 0.
+pub fn parse_context_command(cmd: &str) -> ContextCommand {
+    let parts: Vec<&str> = cmd.split_whitespace().collect();
+    match parts.get(1).copied() {
+        None => ContextCommand::Status,
+        Some("clear") => ContextCommand::Clear,
+        Some(n) => match n.parse::<u32>() {
+            Ok(v) if v > 0 => ContextCommand::Set(v),
+            _ => ContextCommand::Invalid,
+        },
+    }
+}
+
 #[cfg(test)]
 mod ask_command_tests {
     use super::{build_ask_message, parse_ask_command};
@@ -382,5 +404,32 @@ mod exa_command_tests {
     #[test]
     fn mask_secret_short_key_fully_masked() {
         assert_eq!(mask_secret("ab"), "……");
+    }
+}
+
+#[cfg(test)]
+mod context_command_tests {
+    use super::{parse_context_command, ContextCommand};
+
+    #[test]
+    fn parse_context_set() {
+        assert!(matches!(parse_context_command("/context 131072"), ContextCommand::Set(131072)));
+        assert!(matches!(parse_context_command("/ctx 8000"), ContextCommand::Set(8000)));
+    }
+
+    #[test]
+    fn parse_context_clear() {
+        assert!(matches!(parse_context_command("/context clear"), ContextCommand::Clear));
+    }
+
+    #[test]
+    fn parse_context_status_when_no_arg() {
+        assert!(matches!(parse_context_command("/context"), ContextCommand::Status));
+    }
+
+    #[test]
+    fn parse_context_rejects_garbage() {
+        assert!(matches!(parse_context_command("/context abc"), ContextCommand::Invalid));
+        assert!(matches!(parse_context_command("/context 0"), ContextCommand::Invalid));
     }
 }
