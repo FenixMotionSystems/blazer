@@ -93,6 +93,9 @@ pub struct BackendProviderView {
     pub api_key_configured: bool,
     pub api_key_env: Option<String>,
     pub configured: bool,
+    /// True when `context_size` is the generic fallback (no per-model entry).
+    #[serde(default)]
+    pub context_is_default: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -430,6 +433,15 @@ impl BackendManager {
                 api_key_configured: runtime.config.resolved_api_key().is_some(),
                 api_key_env: runtime.config.api_key_env.clone(),
                 configured: configured_ids.contains(id),
+                context_is_default: {
+                    let model = runtime.config.model_name.clone().unwrap_or_default();
+                    runtime.config
+                        .model_context_sizes
+                        .get(&model)
+                        .copied()
+                        .filter(|v| *v > 0)
+                        .is_none()
+                },
             })
             .collect();
 

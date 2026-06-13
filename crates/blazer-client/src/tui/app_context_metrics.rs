@@ -29,6 +29,24 @@ pub(crate) fn declared_context_for(
     server_ctx.filter(|v| *v > 0)
 }
 
+/// Like `declared_context_for`, but the server-provided context only counts when
+/// it is a REAL per-model value, not the generic fallback (`server_is_default`).
+/// User-declared map values always win. Pure — unit-tested.
+pub(crate) fn declared_context_for_with_default(
+    server_ctx: Option<usize>,
+    server_is_default: bool,
+    map: &std::collections::BTreeMap<String, u32>,
+    model: &str,
+) -> Option<usize> {
+    if let Some(v) = resolve_context_from_map(map, model) {
+        return Some(v);
+    }
+    if server_is_default {
+        return None;
+    }
+    server_ctx.filter(|v| *v > 0)
+}
+
 impl App {
     pub(super) fn active_model_provider_label(&self) -> String {
         match Self::resolved_connection_mode().as_str() {
@@ -224,8 +242,9 @@ impl App {
                     .as_deref()
                     .or(state.active_model.as_deref())
                     .unwrap_or_default();
-                return declared_context_for(
+                return declared_context_for_with_default(
                     provider.context_size.map(|v| v as usize),
+                    provider.context_is_default,
                     &provider.model_context_sizes,
                     model,
                 );
@@ -328,7 +347,7 @@ pub(crate) fn resolve_context_from_map(
 #[cfg(test)]
 mod context_resolution_tests {
     use std::collections::BTreeMap;
-    use super::resolve_context_from_map;
+    use super::{resolve_context_from_map, declared_context_for_with_default};
 
     #[test]
     fn user_value_present_wins() {
@@ -364,5 +383,19 @@ mod context_resolution_tests {
         m.insert("any-model".to_string(), 4096u32);
         assert_eq!(super::declared_context_for(None, &m, "any-model"), Some(4096));
         assert_eq!(super::declared_context_for(Some(1_048_576), &Default::default(), "x"), Some(1_048_576));
+    }
+
+    #[test]
+    fn generic_default_context_is_not_declared() {
+        // server reported a context but it is the generic fallback (context_is_default=true)
+        // → must NOT count as declared (gate should fire).
+        let m = std::collections::BTreeMap::new();
+        assert_eq!(declared_context_for_with_default(Some(16384), true, &m, "any"), None);
+        // a real per-model server context (context_is_default=false) DOES count.
+        assert_eq!(declared_context_for_with_default(Some(1_048_576), false, &m, "any"), Some(1_048_576));
+        // user-declared in the map always wins regardless of the default flag.
+        let mut m2 = std::collections::BTreeMap::new();
+        m2.insert("any".to_string(), 262_144u32);
+        assert_eq!(declared_context_for_with_default(Some(16384), true, &m2, "any"), Some(262_144));
     }
 }

@@ -133,6 +133,9 @@ pub struct ServerBackendProviderView {
     pub api_key_env: Option<String>,
     #[serde(default)]
     pub configured: bool,
+    /// True when `context_size` is the generic fallback (no per-model entry).
+    #[serde(default)]
+    pub context_is_default: bool,
 }
 
 pub fn default_true() -> bool {
