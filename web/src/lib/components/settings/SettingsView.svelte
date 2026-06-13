@@ -14,6 +14,7 @@
     updateBackendRoutes,
   } from '$lib/stores/connection.svelte';
   import ConnectionSection from './sections/ConnectionSection.svelte';
+  import CapabilitiesSection from './sections/CapabilitiesSection.svelte';
 
   // Persist config to localStorage whenever any field changes
   $effect(() => {
@@ -32,15 +33,6 @@
   }
 
   const copy = $derived(copyFor(app.locale));
-
-  const CAPS: { key: keyof import('$lib/types').ServerCapabilities; label: string }[] = [
-    { key: 'chat',       label: 'Chat'          },
-    { key: 'coder',      label: 'blazer-remote' },
-    { key: 'fim',        label: 'Autocomplete'  },
-    { key: 'vision',     label: 'Vision'        },
-    { key: 'webSearch',  label: 'Web search'    },
-    { key: 'oracleCall', label: 'OracleCall'    },
-  ];
 
   let backendBusy = $state(false);
   let backendMsg = $state('');
@@ -70,10 +62,6 @@
   let oracleRouteBusy = $state(false);
   let oracleRouteMsg = $state('');
   let oracleRouteMsgKind = $state<'idle' | 'ok' | 'error'>('idle');
-
-  let exaKey = $state('');
-  let exaConfigured = $state(false);
-  let exaSaving = $state(false);
 
   const BACKEND_CUSTOM_MODEL = '__custom__';
 
@@ -386,46 +374,6 @@
     }
   }
 
-  async function loadExaStatus() {
-    const base = (conn.config.serverUrl ?? '').trim().replace(/\/$/, '');
-    if (!base) return;
-    try {
-      const res = await fetch(`${base}/api/tools/exa-key`);
-      if (res.ok) exaConfigured = (await res.json()).configured ?? false;
-    } catch { /* ignore */ }
-  }
-
-  async function saveExaKey() {
-    if (!exaKey.trim()) return;
-    const base = (conn.config.serverUrl ?? '').trim().replace(/\/$/, '');
-    if (!base) return;
-    exaSaving = true;
-    try {
-      const res = await fetch(`${base}/api/tools/exa-key`, {
-        method: 'PUT',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ apiKey: exaKey.trim() }),
-      });
-      const body = await res.json();
-      exaConfigured = body.configured ?? false;
-      exaKey = '';
-    } finally {
-      exaSaving = false;
-    }
-  }
-
-  async function clearExaKey() {
-    const base = (conn.config.serverUrl ?? '').trim().replace(/\/$/, '');
-    if (!base) return;
-    try {
-      const res = await fetch(`${base}/api/tools/exa-key`, { method: 'DELETE' });
-      if (res.ok) exaConfigured = (await res.json()).configured ?? false;
-    } catch { /* ignore */ }
-  }
-
-  $effect(() => {
-    if (isServerMode) loadExaStatus();
-  });
 </script>
 
 <div class="settings-view">
@@ -894,85 +842,7 @@
     {/if}
 
     {#if activeSection === 'capabilities' && isServerMode}
-      <section class="card">
-        <div class="card-label">{copy.serverCaps}</div>
-        <div class="caps-grid">
-          {#each CAPS as c}
-            {@const available = conn.caps[c.key] as boolean}
-            <div class="cap-item" class:cap-on={available} class:cap-off={!available}>
-              <span class="cap-dot"></span>
-              {c.label}
-            </div>
-          {/each}
-        </div>
-        {#if conn.caps.agentModel !== '—'}
-          <div class="model-row">
-            <span class="model-k">Agent</span>
-            <span class="model-v">{conn.caps.agentModel}</span>
-          </div>
-        {/if}
-        {#if conn.caps.fimModel}
-          <div class="model-row">
-            <span class="model-k">FIM</span>
-            <span class="model-v">{conn.caps.fimModel}</span>
-          </div>
-        {/if}
-        {#if conn.caps.visionModel}
-          <div class="model-row">
-            <span class="model-k">Vision</span>
-            <span class="model-v">{conn.caps.visionModel}</span>
-          </div>
-        {/if}
-        {#if conn.caps.oracleCall && conn.caps.oracleModel}
-          <div class="model-row">
-            <span class="model-k">Oracle</span>
-            <span class="model-v">{conn.caps.oracleModel}</span>
-          </div>
-        {/if}
-      </section>
-
-      {#if isServerMode && conn.backend}
-        <section class="card">
-          <div class="card-label">{app.locale === 'en' ? 'Web search (Exa)' : 'Búsqueda web (Exa)'}</div>
-          <p class="hint-box" style="margin:0">
-            {app.locale === 'en'
-              ? 'API key for Exa web search. When configured and outbound API is enabled, the agent can search the web.'
-              : 'API key para la búsqueda web de Exa. Cuando está configurada y la API saliente está habilitada, el agente puede buscar en la web.'}
-          </p>
-          <div class="field">
-            <label class="flabel" for="exa-api-key">{app.locale === 'en' ? 'API Key' : 'Clave API'}</label>
-            <div class="input-row">
-              <input
-                id="exa-api-key"
-                class="finput"
-                type="password"
-                bind:value={exaKey}
-                placeholder="exa-…"
-              />
-              <button
-                class="test-btn"
-                onclick={saveExaKey}
-                disabled={exaSaving || !exaKey.trim()}
-              >
-                {exaSaving ? '…' : (app.locale === 'en' ? 'Save' : 'Guardar')}
-              </button>
-              <button
-                class="btn-danger"
-                type="button"
-                onclick={clearExaKey}
-                disabled={!exaConfigured}
-              >
-                {app.locale === 'en' ? 'Clear' : 'Borrar'}
-              </button>
-            </div>
-          </div>
-          <div class="conn-status" class:s-ok={exaConfigured} class:s-err={!exaConfigured}>
-            {exaConfigured
-              ? (app.locale === 'en' ? 'Configured' : 'Configurada')
-              : (app.locale === 'en' ? 'Not configured' : 'Sin configurar')}
-          </div>
-        </section>
-      {/if}
+      <CapabilitiesSection />
     {/if}
 
     </div>
