@@ -151,6 +151,11 @@ pub fn global_memory_dir(base_dir: &Path) -> PathBuf {
 }
 
 pub async fn ensure_session_workspace(base_dir: &Path, session_id: &str) -> Result<PathBuf> {
+    // session_id reaches here from the upload endpoint's URL path param; reject
+    // traversal before it is joined onto base_dir and used for file writes.
+    if !blazer_core::is_safe_session_id(session_id) {
+        anyhow::bail!("invalid session id: {session_id}");
+    }
     let root = session_workspace_dir(base_dir, session_id);
     fs::create_dir_all(root.join("attachments")).await?;
     fs::create_dir_all(root.join("artifacts")).await?;

@@ -14,32 +14,14 @@ use axum::{
     Json,
 };
 use blazer_core::{
-    cleanup_tool_output_session, load_protocol_sessions, load_session_index_in_dir,
-    remove_from_session_index_in_dir, session_dir,
+    cleanup_tool_output_session, is_safe_session_id, load_protocol_sessions,
+    load_session_index_in_dir, remove_from_session_index_in_dir, session_dir,
 };
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
 use tracing::warn;
 
 use crate::{legacy_sessions_dir, sessions_dir};
-
-/// Reject session ids that aren't a single safe path segment. The id arrives as a
-/// URL path parameter and is later joined onto the sessions dir and fed to
-/// `remove_dir_all` / archive extraction, so a value containing a path separator
-/// or `..` could escape the sessions root (path traversal on a destructive
-/// endpoint). Legitimate ids are UUIDs, so we allow only `[A-Za-z0-9._-]` and
-/// forbid `..`. Pure — unit-tested.
-fn is_safe_session_id(id: &str) -> bool {
-    !id.is_empty()
-        && id != "."
-        && id != ".."
-        && !id.contains("..")
-        && !id.contains('/')
-        && !id.contains('\\')
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-}
 
 /// True when a tar entry path is safe to unpack under the sessions dir: it must be
 /// relative (no root/prefix), free of `..` components, and rooted at a valid

@@ -850,6 +850,24 @@ pub fn now_ts() -> String {
     Utc::now().to_rfc3339()
 }
 
+/// True when `session_id` is a single safe path segment (UUID-shaped). Session ids
+/// flow from untrusted inputs (HTTP path params, uploaded archive names) into
+/// `session_dir` — a bare `base.join(id)` — and then into `remove_dir_all` /
+/// file writes. A value with a path separator or `..` would escape the sessions
+/// root (path traversal). Callers handling external ids MUST gate on this before
+/// building paths. Allows only `[A-Za-z0-9._-]`, forbids `..`. Pure — unit-tested.
+pub fn is_safe_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.contains("..")
+        && !id.contains('/')
+        && !id.contains('\\')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 /// Returns the directory path for a single session.
 /// Layout: `base_dir/<session_id>/`
 pub fn session_dir(base_dir: &Path, session_id: &str) -> PathBuf {
@@ -1648,6 +1666,19 @@ mod asset_dir_tests {
             session_asset_dir(base, id, AssetKind::System),
             base.join("sess-123/assets/system")
         );
+    }
+
+    #[test]
+    fn is_safe_session_id_accepts_uuids_rejects_traversal() {
+        assert!(is_safe_session_id("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(is_safe_session_id("sess_abc-123.v2"));
+        assert!(!is_safe_session_id(""));
+        assert!(!is_safe_session_id("."));
+        assert!(!is_safe_session_id(".."));
+        assert!(!is_safe_session_id("../../etc"));
+        assert!(!is_safe_session_id("a/b"));
+        assert!(!is_safe_session_id("a\\b"));
+        assert!(!is_safe_session_id("bad id"));
     }
 
     #[test]
