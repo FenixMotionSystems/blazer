@@ -3,7 +3,7 @@
   import { slide } from 'svelte/transition';
   import { copyFor } from '$lib/i18n';
   import { app, ensureCanvasState, requestChatSearchFocus } from '$lib/stores/app.svelte';
-  import { ws, connectWs, disconnectWs, approveTool, rejectTool, sendRuntimeContext } from '$lib/stores/ws.svelte';
+  import { ws, connectWs, disconnectWs, approveTool, rejectTool, sendRuntimeContext, stopGeneration } from '$lib/stores/ws.svelte';
   import { conn, isServerMode as isServerConnectionMode, probeServer } from '$lib/stores/connection.svelte';
   import 'katex/dist/katex.min.css';
   import { renderMarkdown as renderContent, escHtml } from '$lib/markdown';
@@ -295,7 +295,15 @@
     c = c.replace(/:::canvas[^\n]*\n[\s\S]*?:::end/g, '');
     return c.trim();
   }
+  function onKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape' && app.isGenerating) {
+      e.preventDefault();
+      stopGeneration();
+    }
+  }
 </script>
+
+<svelte:window on:keydown={onKeydown} />
 
 <div class="chat-view" class:is-incognito={app.incognito}>
   <div class="chat-main" class:with-canvas={app.canvas?.active ?? false}>
