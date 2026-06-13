@@ -41,6 +41,28 @@ fn is_safe_session_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+/// True when a tar entry path is safe to unpack under the sessions dir: it must be
+/// relative (no root/prefix), free of `..` components, and rooted at a valid
+/// session-id segment. Rejecting this prevents Zip-Slip — an uploaded archive
+/// whose entries climb out of the sessions root and overwrite arbitrary files.
+/// Pure — unit-tested. (Note: the `tar` *writer* refuses `..` paths, but the tar
+/// format permits them and other tools/languages emit them, so the *reader* must
+/// validate independently.)
+fn is_safe_archive_entry(entry_path: &std::path::Path) -> bool {
+    use std::path::Component;
+    let mut components = entry_path.components();
+    let Some(Component::Normal(first)) = components.next() else {
+        return false;
+    };
+    if entry_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    {
+        return false;
+    }
+    is_safe_session_id(&first.to_string_lossy())
+}
+
 // ---------------------------------------------------------------------------
 // GET /api/sessions
 // ---------------------------------------------------------------------------
@@ -309,12 +331,21 @@ async fn extract_session_archive(
         let mut entry = entry?;
         let entry_path = entry.path()?.to_path_buf();
 
-        // The first path component is the session UUID
-        if let Some(id_component) = entry_path.components().next() {
-            let id_str = id_component.as_os_str().to_string_lossy().to_string();
-            if session_id.is_none() {
-                session_id = Some(id_str);
-            }
+        // Reject Zip-Slip: an entry path with `..`, a root/prefix component, or an
+        // unsafe first segment could write outside sessions_dir when joined. The
+        // archive is attacker-controlled (uploaded via POST /api/sessions/import,
+        // unauthenticated — see S1-bis), so unpack() of a path like
+        // `../../../etc/cron.d/x` would be arbitrary file write.
+        if !is_safe_archive_entry(&entry_path) {
+            anyhow::bail!("unsafe archive entry: {}", entry_path.display());
+        }
+        let id_str = entry_path
+            .components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .unwrap_or_default();
+        if session_id.is_none() {
+            session_id = Some(id_str);
         }
 
         let dest = sessions_dir.join(&entry_path);
@@ -367,5 +398,28 @@ mod tests {
             .any(|c| matches!(c, Component::ParentDir)));
         // ...and our guard rejects exactly that id, so it never reaches the join.
         assert!(!is_safe_session_id("../../../tmp/evil"));
+    }
+
+    #[test]
+    fn archive_entry_guard_rejects_zip_slip() {
+        use std::path::Path;
+        // Zip-Slip vectors: climb out of the sessions root or use absolute paths.
+        assert!(!is_safe_archive_entry(Path::new("../../../tmp/evil.txt")));
+        assert!(!is_safe_archive_entry(Path::new("uuid/../../../etc/passwd")));
+        assert!(!is_safe_archive_entry(Path::new("/etc/passwd")));
+        assert!(!is_safe_archive_entry(Path::new("..")));
+        // First segment must be a valid session id, not a stray file.
+        assert!(!is_safe_archive_entry(Path::new("bad id/conversation.jsonl")));
+    }
+
+    #[test]
+    fn archive_entry_guard_accepts_well_formed_entries() {
+        use std::path::Path;
+        let id = "550e8400-e29b-41d4-a716-446655440000";
+        assert!(is_safe_archive_entry(Path::new(&format!(
+            "{id}/conversation.jsonl"
+        ))));
+        assert!(is_safe_archive_entry(Path::new(&format!("{id}/assets/x.png"))));
+        assert!(is_safe_archive_entry(Path::new(&format!("{id}/memory/m.md"))));
     }
 }
