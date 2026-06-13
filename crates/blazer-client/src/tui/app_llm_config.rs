@@ -308,12 +308,26 @@ impl App {
             }))
     }
 
-    pub(super) fn current_client_workspace_max_context_tokens() -> Option<usize> {
+    pub(super) fn current_client_model_and_context_map(
+    ) -> (Option<String>, std::collections::BTreeMap<String, u32>) {
+        match Self::load_client_toml_for_write() {
+            Ok((_, config)) => {
+                let conn = config.connection.unwrap_or_default();
+                let model = conn
+                    .model_name
+                    .or(conn.model)
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty());
+                (model, conn.model_context_sizes)
+            }
+            Err(_) => (None, std::collections::BTreeMap::new()),
+        }
+    }
+
+    pub(super) fn current_client_direct_provider_id() -> Option<String> {
         let (_, config) = Self::load_client_toml_for_write().ok()?;
-        config
-            .workspace
-            .and_then(|workspace| workspace.max_context_tokens)
-            .filter(|value| *value > 0)
+        let conn = config.connection?;
+        conn.provider.filter(|p| p != "custom" && !p.is_empty())
     }
 
     pub(super) fn resolved_connection_mode() -> String {

@@ -1,16 +1,33 @@
 use super::*;
 
-use super::config_paths::find_server_config_path;
 use super::text_utils::compact_token_count;
-use blazer_common::{
-    build_system_prompt_with_workspace, expand_env_placeholders, load_dotenv_for_path,
-};
+use blazer_common::build_system_prompt_with_workspace;
 use blazer_common::llm::load_direct_provider_catalog;
 use blazer_core::{
     build_tool_definitions, compute_context_window_metrics, estimate_context_window_tokens,
-    latest_assistant_token_usage, prompt_tools_from_host_manifest, Agent, PermissionMode,
+    prompt_tools_from_host_manifest, Agent, PermissionMode,
     DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
 };
+
+/// Rendering floor used only while the active model's context is undeclared; the
+/// model-select gate forces the user to declare a real value. Not a silent default.
+const DEFAULT_UNDECLARED_CONTEXT_FLOOR: usize = 8192;
+
+/// The declared context for an active model, in precedence order (excluding the
+/// env escape-hatch, which the caller applies first):
+///   1. user/server per-model map value (`map`)
+///   2. server-provided already-resolved context (`server_ctx`, server mode)
+/// Returns None when nothing declares it → the UI must prompt. Pure.
+pub(crate) fn declared_context_for(
+    server_ctx: Option<usize>,
+    map: &std::collections::BTreeMap<String, u32>,
+    model: &str,
+) -> Option<usize> {
+    if let Some(v) = resolve_context_from_map(map, model) {
+        return Some(v);
+    }
+    server_ctx.filter(|v| *v > 0)
+}
 
 impl App {
     pub(super) fn active_model_provider_label(&self) -> String {
@@ -168,6 +185,7 @@ impl App {
     }
 
     fn resolved_max_context_tokens_uncached(&self) -> usize {
+        // 1. Env escape-hatch.
         if let Ok(value) = std::env::var("CODEX_MAX_CONTEXT_TOKENS") {
             if let Ok(parsed) = value.trim().parse::<usize>() {
                 if parsed > 0 {
@@ -175,145 +193,57 @@ impl App {
                 }
             }
         }
-
-        if let Some(configured) = Self::current_client_workspace_max_context_tokens() {
-            return configured;
+        // 2. Per-(provider,model) declared value.
+        if let Some(v) = self.declared_context_for_active_model() {
+            return v;
         }
+        // 3. Undeclared: a safe floor so the UI still renders while it prompts the
+        //    user. NOT a real default — `context_is_declared()` returns false here so
+        //    the model-select gate fires.
+        DEFAULT_UNDECLARED_CONTEXT_FLOOR
+    }
 
+    /// True when the active (provider, model) has a known context (user-declared or
+    /// models.dev/server). When false, the UI must force the user to declare it.
+    pub(super) fn context_is_declared(&self) -> bool {
+        self.declared_context_for_active_model().is_some()
+    }
+
+    /// Resolve the declared context for the active model across modes. None = undeclared.
+    fn declared_context_for_active_model(&self) -> Option<usize> {
+        // Server mode: read the active provider's per-model map AND the server-resolved
+        // context_size (which the server already computed per active model).
         if let Some(state) = &self.server_backend_state {
             if let Some(provider) = state
                 .providers
                 .iter()
-                .find(|provider| provider.id == state.active_provider_id)
+                .find(|p| p.id == state.active_provider_id)
             {
-                // Prefer the enriched per-model catalog context (e.g. mimo's 1M)
-                // over the provider's coarse flat context_size (which can be a
-                // stale/rounded 262k). Env and workspace overrides above still win.
-                let active_model = provider
+                let model = provider
                     .active_model
                     .as_deref()
-                    .or(state.active_model.as_deref());
-                if let Some(size) =
-                    Self::catalog_model_context_tokens(&provider.id, active_model)
-                {
-                    return size;
-                }
-                if let Some(size) = provider.context_size.filter(|value| *value > 0) {
-                    return size as usize;
-                }
+                    .or(state.active_model.as_deref())
+                    .unwrap_or_default();
+                return declared_context_for(
+                    provider.context_size.map(|v| v as usize),
+                    &provider.model_context_sizes,
+                    model,
+                );
             }
         }
-
-        if let Some(path) = find_server_config_path() {
-            load_dotenv_for_path(path.parent());
-            if let Ok(content) = std::fs::read_to_string(path) {
-                if let Ok(config) = toml::from_str::<CodexServerToml>(&content) {
-                    let requested_active = config
-                        .backend
-                        .as_ref()
-                        .and_then(|backend| backend.active_provider.as_deref())
-                        .map(expand_env_placeholders);
-                    if let Some(providers) = config.providers {
-                        if let Some(active_id) = requested_active
-                            .filter(|id| providers.contains_key(id))
-                            .or_else(|| providers.get("default").map(|_| "default".to_string()))
-                            .or_else(|| providers.keys().next().cloned())
-                        {
-                            if let Some(provider) = providers.get(&active_id) {
-                                let active_model = provider
-                                    .model_name
-                                    .as_ref()
-                                    .or(provider.model.as_ref())
-                                    .map(|value| expand_env_placeholders(value))
-                                    .map(|value| value.trim().to_string())
-                                    .filter(|value| !value.is_empty());
-                                if let Some(size) = active_model
-                                    .as_deref()
-                                    .and_then(|model| {
-                                        provider.model_context_sizes.get(model).copied().or_else(
-                                            || {
-                                                provider.model_context_sizes.iter().find_map(
-                                                    |(known_model, size)| {
-                                                        known_model
-                                                            .rsplit_once('/')
-                                                            .map(|(_, suffix)| suffix == model)
-                                                            .or_else(|| {
-                                                                model.rsplit_once('/').map(
-                                                                    |(_, suffix)| {
-                                                                        suffix
-                                                                            == known_model.as_str()
-                                                                    },
-                                                                )
-                                                            })
-                                                            .filter(|matches| *matches)
-                                                            .map(|_| *size)
-                                                    },
-                                                )
-                                            },
-                                        )
-                                    })
-                                    .filter(|value| *value > 0)
-                                {
-                                    return size as usize;
-                                }
-                                if let Some(size) = provider.context_size.filter(|value| *value > 0)
-                                {
-                                    return size as usize;
-                                }
-
-                                let url = provider.base_url.as_deref().unwrap_or("").to_lowercase();
-                                let provider_kind =
-                                    provider.provider.as_deref().unwrap_or("").to_lowercase();
-                                if url.contains("anthropic")
-                                    || url.contains("minimax")
-                                    || provider_kind.contains("anthropic")
-                                    || provider_kind.contains("minimax")
-                                {
-                                    return 200_000;
-                                }
-                            }
-                        }
-                    } else if let Some(llm) = config.llm {
-                        let active_model = llm
-                            .model_name
-                            .as_ref()
-                            .or(llm.model.as_ref())
-                            .map(|value| expand_env_placeholders(value))
-                            .map(|value| value.trim().to_string())
-                            .filter(|value| !value.is_empty());
-                        if let Some(size) = active_model
-                            .as_deref()
-                            .and_then(|model| {
-                                llm.model_context_sizes.get(model).copied().or_else(|| {
-                                    llm.model_context_sizes.iter().find_map(
-                                        |(known_model, size)| {
-                                            known_model
-                                                .rsplit_once('/')
-                                                .map(|(_, suffix)| suffix == model)
-                                                .or_else(|| {
-                                                    model.rsplit_once('/').map(|(_, suffix)| {
-                                                        suffix == known_model.as_str()
-                                                    })
-                                                })
-                                                .filter(|matches| *matches)
-                                                .map(|_| *size)
-                                        },
-                                    )
-                                })
-                            })
-                            .filter(|value| *value > 0)
-                        {
-                            return size as usize;
-                        }
-                        if let Some(size) = llm.context_size.filter(|value| *value > 0) {
-                            return size as usize;
-                        }
-                    }
-                }
+        // Direct mode: client.toml connection.model_context_sizes + models.dev catalog.
+        let (model, map) = Self::current_client_model_and_context_map();
+        let model = model.unwrap_or_default();
+        if let Some(v) = resolve_context_from_map(&map, &model) {
+            return Some(v);
+        }
+        // models.dev catalog by provider id (direct mode provider id from connection).
+        if let Some(pid) = Self::current_client_direct_provider_id() {
+            if let Some(v) = Self::catalog_model_context_tokens(&pid, Some(&model)) {
+                return Some(v);
             }
         }
-
-        DEFAULT_MAX_CONTEXT_TOKENS
+        None
     }
 
     pub(super) fn estimated_context_tokens(&self, next_user_input: Option<&str>) -> usize {
@@ -425,5 +355,14 @@ mod context_resolution_tests {
         let mut m = BTreeMap::new();
         m.insert("x".to_string(), 0u32);
         assert_eq!(resolve_context_from_map(&m, "x"), None);
+    }
+
+    #[test]
+    fn undeclared_when_no_source_has_model() {
+        assert_eq!(super::declared_context_for(None, &Default::default(), "any-model"), None);
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("any-model".to_string(), 4096u32);
+        assert_eq!(super::declared_context_for(None, &m, "any-model"), Some(4096));
+        assert_eq!(super::declared_context_for(Some(1_048_576), &Default::default(), "x"), Some(1_048_576));
     }
 }

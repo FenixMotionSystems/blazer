@@ -125,6 +125,8 @@ pub struct ServerBackendProviderView {
     pub models: Vec<String>,
     pub context_size: Option<u32>,
     #[serde(default)]
+    pub model_context_sizes: BTreeMap<String, u32>,
+    #[serde(default)]
     pub reasoning_effort: Option<String>,
     #[serde(default = "default_true")]
     pub api_key_configured: bool,
