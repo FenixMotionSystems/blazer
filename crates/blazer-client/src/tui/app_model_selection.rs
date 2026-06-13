@@ -226,7 +226,7 @@ impl App {
             return "Usa /model <model-id>".into();
         }
 
-        match Self::resolved_connection_mode().as_str() {
+        let msg = match Self::resolved_connection_mode().as_str() {
             "server" => {
                 let server_url = Self::resolved_server_url();
                 let active_provider_id = self
@@ -275,7 +275,17 @@ impl App {
                 Ok(path) => format!("Modelo activo: {}  —  guardado en {}", trimmed, path),
                 Err(error) => format!("No se pudo guardar el modelo: {}", error),
             },
+        };
+
+        self.invalidate_max_context_cache();
+        if !self.context_is_declared() {
+            let model_name = self.active_model_name().unwrap_or_default();
+            return format!(
+                "{}\n\nEl contexto de '{}' es desconocido. Decláralo con: /context <tokens>",
+                msg, model_name
+            );
         }
+        msg
     }
 
     pub(super) fn apply_mode_selection(&mut self, idx: usize) {
