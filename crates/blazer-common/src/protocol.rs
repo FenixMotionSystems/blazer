@@ -81,6 +81,10 @@ pub enum ClientMessage {
         ephemeral: bool,
         #[serde(default)]
         client_context: Option<ClientContext>,
+        #[serde(default)]
+        provider_id: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
     },
 
     /// Inject a user message into an already-running agent session.
