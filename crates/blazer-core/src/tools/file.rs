@@ -108,6 +108,20 @@ pub async fn write_file(args: &Value) -> anyhow::Result<String> {
 }
 
 /// Edit a file with precise changes
+/// Build the edit_file result: a one-line summary plus a unified diff of the
+/// change. The TUI parses this verbatim to render a real diff (no mock), and the
+/// model sees exactly what changed. Reuses the same diff engine as the
+/// workspace-change hook.
+fn edit_summary_with_diff(path: &str, old: &str, new: &str) -> String {
+    let result = crate::diff::compute_diff(old, new);
+    let stats = crate::diff::diff_stats(&result);
+    let unified = crate::diff::format_unified_diff(&result, path, path);
+    format!(
+        "Edited {} (+{} -{})\n{}",
+        path, stats.insertions, stats.deletions, unified
+    )
+}
+
 pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
     let path = args
         .get("path")
@@ -151,7 +165,7 @@ pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
 
         let new_content = new_lines.join("\n");
         write_atomic(path, &new_content).await?;
-        return Ok(format!("File edited by line ranges: {}", path));
+        return Ok(edit_summary_with_diff(path, &content, &new_content));
     }
 
     let old_string = args
@@ -189,7 +203,7 @@ pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
     };
 
     write_atomic(path, &updated).await?;
-    Ok(format!("File edited by exact replacement: {}", path))
+    Ok(edit_summary_with_diff(path, &content, &updated))
 }
 
 /// List directory contents with metadata.
@@ -330,6 +344,46 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("blazer-tmp"))
             .collect();
         assert!(leftovers.is_empty(), "temp file left behind: {leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn edit_file_output_contains_real_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("code.rs");
+        std::fs::write(&path, "fn main() {\n    old();\n}\n").unwrap();
+        let path_str = path.to_string_lossy().to_string();
+
+        let out = edit_file(&json!({
+            "path": path_str,
+            "old_string": "old()",
+            "new_string": "new()",
+        }))
+        .await
+        .unwrap();
+
+        // The result must carry the actual change as a unified diff, not just a
+        // "File edited" confirmation — the TUI renders this verbatim.
+        assert!(out.contains("-    old();"), "missing removed line in:\n{out}");
+        assert!(out.contains("+    new();"), "missing added line in:\n{out}");
+        assert!(out.contains("@@"), "missing hunk header in:\n{out}");
+    }
+
+    #[tokio::test]
+    async fn edit_file_by_line_ranges_output_contains_real_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("code.rs");
+        std::fs::write(&path, "a\nb\nc\n").unwrap();
+        let path_str = path.to_string_lossy().to_string();
+
+        let out = edit_file(&json!({
+            "path": path_str,
+            "edits": [{ "start_line": 2, "end_line": 2, "new_content": "B" }],
+        }))
+        .await
+        .unwrap();
+
+        assert!(out.contains("-b"), "missing removed line in:\n{out}");
+        assert!(out.contains("+B"), "missing added line in:\n{out}");
     }
 
     #[tokio::test]
