@@ -424,6 +424,18 @@ pub fn update_session_index(session_id: &str, project_dir: Option<&str>) -> anyh
     update_session_index_in_dir(sessions_dir, session_id, project_dir, None, None)
 }
 
+/// Serialize the session index and write it atomically (temp file + rename), so a
+/// crash or a full disk mid-write can never leave a truncated `index.json` — which
+/// would lose the listing of *every* session. The per-session `.jsonl` logs use the
+/// same tmp+rename discipline (see `Session::rewrite_all`).
+fn write_index_atomic(index_path: &Path, entries: &[SessionIndexEntry]) -> anyhow::Result<()> {
+    let json = serde_json::to_string_pretty(entries)?;
+    let tmp = index_path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, index_path)?;
+    Ok(())
+}
+
 pub fn update_session_index_in_dir(
     base_dir: impl AsRef<Path>,
     session_id: &str,
@@ -463,8 +475,7 @@ pub fn update_session_index_in_dir(
         });
     }
 
-    let json = serde_json::to_string_pretty(&entries)?;
-    std::fs::write(&index_path, json)?;
+    write_index_atomic(&index_path, &entries)?;
     Ok(())
 }
 
@@ -482,7 +493,7 @@ pub fn remove_from_session_index_in_dir(
     let before = entries.len();
     entries.retain(|e| e.id != session_id);
     if entries.len() != before {
-        std::fs::write(&index_path, serde_json::to_string_pretty(&entries)?)?;
+        write_index_atomic(&index_path, &entries)?;
     }
     Ok(())
 }
@@ -1636,6 +1647,29 @@ mod asset_dir_tests {
         assert_eq!(
             session_asset_dir(base, id, AssetKind::System),
             base.join("sess-123/assets/system")
+        );
+    }
+
+    #[test]
+    fn session_index_writes_are_atomic_and_parseable() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = dir.path();
+        let index_path = base.join("index.json");
+
+        // Two upserts + one removal exercise both write paths.
+        update_session_index_in_dir(base, "sess-a", Some("/proj"), Some("A"), None).unwrap();
+        update_session_index_in_dir(base, "sess-b", Some("/proj"), Some("B"), None).unwrap();
+        remove_from_session_index_in_dir(base, "sess-a").unwrap();
+
+        // The file is complete, valid JSON — never a truncated half-write.
+        let entries = load_session_index_in_dir(base).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "sess-b");
+
+        // No leftover temp file from the atomic rename.
+        assert!(
+            !index_path.with_extension("json.tmp").exists(),
+            "atomic write must not leave a .tmp file behind"
         );
     }
 }
