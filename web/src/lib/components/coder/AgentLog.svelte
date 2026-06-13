@@ -1,11 +1,15 @@
 <script lang="ts">
   import type { CoderJob } from '$lib/types';
+  import { escHtml } from '$lib/markdown';
 
   interface Props { job: CoderJob }
   let { job }: Props = $props();
 
   function render(text: string): string {
-    return text
+    // Agent messages are untrusted (they can echo command/web output the agent
+    // read). Escape HTML *before* applying inline formatting, so injected
+    // <script>/<img onerror> can't execute when rendered via {@html}.
+    return escHtml(text)
       .replace(/`([^`]+)`/g, '<code>$1</code>')
       .replace(/\n\n/g, '</p><p>')
       .replace(/\n/g, '<br>');

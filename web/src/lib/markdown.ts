@@ -4,6 +4,29 @@ export function escHtml(s: string) {
   return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 }
 
+// Markdown link targets come from untrusted model output. Allow only safe
+// schemes; neutralise javascript:/data:/vbscript: etc. (which would execute on
+// click inside the app's origin). Relative links, anchors, http(s), mailto and
+// tel are permitted. Anything else collapses to '#'.
+export function safeUrl(raw: string): string {
+  const url = raw.trim();
+  // Strip whitespace + ASCII control chars that could smuggle a scheme
+  // (e.g. "java\tscript:" or "java\x00script:"), then test on the cleaned value.
+  const stripped = Array.from(url)
+    .filter((ch) => {
+      const code = ch.charCodeAt(0);
+      return code > 0x20 && code !== 0x7f;
+    })
+    .join('');
+  if (/^(https?:|mailto:|tel:)/i.test(stripped)) return url;
+  // Path/anchor/relative links have no scheme: no ':' before the first '/#?'.
+  const firstColon = stripped.indexOf(':');
+  const firstSep = stripped.search(/[/#?]/);
+  const hasScheme = firstColon !== -1 && (firstSep === -1 || firstColon < firstSep);
+  if (!hasScheme) return url; // relative / anchor / query — safe
+  return '#'; // unknown/dangerous scheme (javascript:, data:, vbscript:, ...)
+}
+
 export function renderMarkdown(rawText: string): string {
   let html = rawText
     .replace(/^\s*\n+/, '')
@@ -72,7 +95,14 @@ export function renderMarkdown(rawText: string): string {
     .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
     .replace(/\*(.*?)\*/g, '<em>$1</em>')
     .replace(/~~(.*?)~~/g, '<del>$1</del>')
-    .replace(/\[(.*?)\]\((.*?)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+    // Links: the URL is untrusted model output — run it through safeUrl so a
+    // javascript:/data: target can't execute when the user clicks. The escHtml
+    // pass above already neutralised quotes/brackets in the captured text.
+    .replace(
+      /\[(.*?)\]\((.*?)\)/g,
+      (_m, text, url) =>
+        `<a href="${escHtml(safeUrl(url))}" target="_blank" rel="noopener noreferrer">${text}</a>`
+    );
 
   // 4.5 Tables (Find contiguous lines starting and ending with |)
   const tableRegex = /(?:^\|.*?\|(?:\n|$))+/gm;
