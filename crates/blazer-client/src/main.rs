@@ -51,6 +51,15 @@ async fn main() -> Result<()> {
             .init();
     }
 
+    // Refresh the models.dev catalog cache in the background if it's stale, so
+    // DIRECT mode (no server) resolves per-model context/vision from a fresh
+    // catalog instead of an empty/old cache. The server already does this; the
+    // client never did, so e.g. mimo-v2.5 fell back to a wrong context locally.
+    // Non-blocking: the TUI starts immediately; the next session picks it up.
+    tokio::spawn(async {
+        let _ = blazer_common::models_dev::refresh_cache_if_stale().await;
+    });
+
     // Parse args
     let args: Vec<String> = std::env::args().collect();
     let demo_mode = args.contains(&"--demo".to_string());
