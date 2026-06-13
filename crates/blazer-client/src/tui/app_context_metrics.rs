@@ -367,3 +367,63 @@ impl App {
         ))
     }
 }
+
+/// Look up a model's context size in a `model_context_sizes` map, with the same
+/// suffix-insensitive matching used elsewhere (`vendor/model` ~ `model`). Zero is
+/// treated as "unset". Pure — unit-tested.
+pub(crate) fn resolve_context_from_map(
+    map: &std::collections::BTreeMap<String, u32>,
+    model: &str,
+) -> Option<usize> {
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    if let Some(size) = map.get(model).copied().filter(|v| *v > 0) {
+        return Some(size as usize);
+    }
+    map.iter().find_map(|(known, size)| {
+        let matches = known
+            .rsplit_once('/')
+            .map(|(_, suffix)| suffix == model)
+            .unwrap_or(false)
+            || model
+                .rsplit_once('/')
+                .map(|(_, suffix)| suffix == known.as_str())
+                .unwrap_or(false);
+        (matches && *size > 0).then_some(*size as usize)
+    })
+}
+
+#[cfg(test)]
+mod context_resolution_tests {
+    use std::collections::BTreeMap;
+    use super::resolve_context_from_map;
+
+    #[test]
+    fn user_value_present_wins() {
+        let mut m = BTreeMap::new();
+        m.insert("mimo-v2.5".to_string(), 262_144u32);
+        assert_eq!(resolve_context_from_map(&m, "mimo-v2.5"), Some(262_144));
+    }
+
+    #[test]
+    fn suffix_insensitive_match() {
+        let mut m = BTreeMap::new();
+        m.insert("vendor/mimo-v2.5".to_string(), 1_048_576u32);
+        assert_eq!(resolve_context_from_map(&m, "mimo-v2.5"), Some(1_048_576));
+    }
+
+    #[test]
+    fn absent_model_is_none() {
+        let m = BTreeMap::new();
+        assert_eq!(resolve_context_from_map(&m, "mimo-v2.5"), None);
+    }
+
+    #[test]
+    fn zero_is_treated_as_absent() {
+        let mut m = BTreeMap::new();
+        m.insert("x".to_string(), 0u32);
+        assert_eq!(resolve_context_from_map(&m, "x"), None);
+    }
+}
