@@ -867,6 +867,7 @@ async fn main() -> Result<()> {
         .route("/api/backend/refresh-models", post(refresh_models_handler))
         .route("/api/backend/add-provider", post(add_provider_handler))
         .route("/api/backend/remove-provider", post(remove_provider_handler))
+        .route("/api/backend/set-model-context", post(set_model_context_handler))
         .route(
             "/api/tools/exa-key",
             get(get_exa_key_handler)
@@ -1233,6 +1234,29 @@ async fn remove_provider_handler(
     Json(request): Json<RemoveProviderRequest>,
 ) -> impl IntoResponse {
     match state.backend.remove_provider(&request.id).await {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetModelContextRequest {
+    provider_id: String,
+    model: String,
+    #[serde(default)]
+    context_tokens: Option<u32>,
+}
+
+async fn set_model_context_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SetModelContextRequest>,
+) -> impl IntoResponse {
+    match state
+        .backend
+        .set_model_context(&req.provider_id, &req.model, req.context_tokens)
+        .await
+    {
         Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
         Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
     }

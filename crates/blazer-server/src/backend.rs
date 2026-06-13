@@ -951,6 +951,52 @@ impl BackendManager {
 
         self.snapshot().await
     }
+
+    /// Set (Some) or clear (None) the context window for one model of a provider,
+    /// persisting to providers.json and refreshing the runtime so resolution picks it up.
+    pub async fn set_model_context(
+        &self,
+        provider_id: &str,
+        model: &str,
+        context_tokens: Option<u32>,
+    ) -> Result<BackendStateView> {
+        let model = model.trim();
+        if model.is_empty() {
+            return Err(anyhow!("model is required"));
+        }
+        if matches!(context_tokens, Some(0)) {
+            return Err(anyhow!("contextTokens must be > 0 (or null to clear)"));
+        }
+
+        // Find the provider in memory.
+        let mut config = {
+            let providers = self.providers.read().await;
+            providers
+                .get(provider_id)
+                .map(|rt| rt.config.clone())
+                .ok_or_else(|| anyhow!("provider '{}' not found", provider_id))?
+        };
+
+        // Update the per-model context map.
+        match context_tokens {
+            Some(v) => {
+                config.model_context_sizes.insert(model.to_string(), v);
+            }
+            None => {
+                config.model_context_sizes.remove(model);
+            }
+        }
+
+        // Persist + rebuild runtime.
+        persist_provider_config(provider_id, &config)?;
+        let runtime = Self::build_runtime_provider(provider_id, config, &self.auth_namespaces)?;
+        {
+            let mut providers = self.providers.write().await;
+            providers.insert(provider_id.to_string(), runtime);
+        }
+
+        self.snapshot().await
+    }
 }
 
 fn persist_provider_config(id: &str, config: &LlmConfig) -> Result<()> {
