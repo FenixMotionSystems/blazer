@@ -93,6 +93,18 @@
 
   const isServerMode = $derived(isServerConnectionMode(conn.config));
 
+  type SettingsSection = 'connection' | 'providers' | 'routing' | 'capabilities';
+  let activeSection = $state<SettingsSection>('connection');
+
+  const NAV_SECTIONS = $derived(
+    [
+      { id: 'connection'   as SettingsSection, label: app.locale === 'en' ? 'Connection'   : 'Conexión'    },
+      { id: 'providers'    as SettingsSection, label: app.locale === 'en' ? 'Providers'     : 'Providers'   },
+      { id: 'routing'      as SettingsSection, label: app.locale === 'en' ? 'Routing'       : 'Routing'     },
+      { id: 'capabilities' as SettingsSection, label: app.locale === 'en' ? 'Capabilities'  : 'Capacidades' },
+    ].filter((s) => s.id === 'connection' || isServerMode)
+  );
+
   $effect(() => {
     if (!SUPPORTS_DIRECT_PROVIDER && conn.config.mode !== 'server') {
       conn.config.mode = 'server';
@@ -435,8 +447,20 @@
     <h1 class="s-title">{copy.settings}</h1>
   </div>
 
-  <div class="s-body">
+  <div class="s-layout">
+    <nav class="s-nav">
+      {#each NAV_SECTIONS as s}
+        <button
+          class="s-nav-item"
+          class:active={activeSection === s.id}
+          type="button"
+          onclick={() => (activeSection = s.id)}
+        >{s.label}</button>
+      {/each}
+    </nav>
+    <div class="s-panel">
 
+    {#if activeSection === 'connection'}
     <!-- ── Connection ── -->
     <section class="card">
       <div class="card-label">{copy.connection}</div>
@@ -598,9 +622,9 @@
         </div>
       {/if}
     </section>
+    {/if}
 
-    <!-- ── Capabilities ── -->
-    {#if isServerMode}
+    {#if activeSection === 'providers' && isServerMode}
       <section class="card">
         <div class="card-label">{copy.myProviders}</div>
         {#if conn.backend}
@@ -778,6 +802,9 @@
           <div class="conn-status">{copy.addProviderFirst}</div>
         {/if}
       </section>
+    {/if}
+
+    {#if activeSection === 'routing' && isServerMode}
 
       <section class="card">
         <div class="card-label">{copy.activeProvider}</div>
@@ -997,6 +1024,44 @@
         {/if}
       </section>
 
+      {#if isServerMode && conn.backend}
+        <section class="card">
+          <div class="card-label">{copy.oracleProvider}</div>
+          <p class="hint-box" style="margin:0">{copy.oracleDesc}</p>
+          <div class="field">
+            <label class="flabel" for="oracle-provider-select">Provider</label>
+            <div class="select-wrap">
+              <select
+                id="oracle-provider-select"
+                class="finput"
+                bind:value={oracleProviderDraft}
+              >
+                <option value="">{copy.disabled}</option>
+                {#each configuredBackendProviders as p}
+                  <option value={p.id}>{p.label} ({p.id})</option>
+                {/each}
+              </select>
+            </div>
+          </div>
+          <div class="input-row">
+            <button
+              class="test-btn"
+              onclick={applyOracleRoute}
+              disabled={oracleRouteBusy}
+            >
+              {oracleRouteBusy ? (app.locale === 'en' ? 'Applying…' : 'Aplicando…') : copy.applyOracleRoute}
+            </button>
+          </div>
+          {#if oracleRouteMsg}
+            <div class="conn-status" class:s-ok={oracleRouteMsgKind === 'ok'} class:s-err={oracleRouteMsgKind === 'error'}>
+              {oracleRouteMsg}
+            </div>
+          {/if}
+        </section>
+      {/if}
+    {/if}
+
+    {#if activeSection === 'capabilities' && isServerMode}
       <section class="card">
         <div class="card-label">{copy.serverCaps}</div>
         <div class="caps-grid">
@@ -1033,42 +1098,6 @@
           </div>
         {/if}
       </section>
-
-      {#if isServerMode && conn.backend}
-        <section class="card">
-          <div class="card-label">{copy.oracleProvider}</div>
-          <p class="hint-box" style="margin:0">{copy.oracleDesc}</p>
-          <div class="field">
-            <label class="flabel" for="oracle-provider-select">Provider</label>
-            <div class="select-wrap">
-              <select
-                id="oracle-provider-select"
-                class="finput"
-                bind:value={oracleProviderDraft}
-              >
-                <option value="">{copy.disabled}</option>
-                {#each configuredBackendProviders as p}
-                  <option value={p.id}>{p.label} ({p.id})</option>
-                {/each}
-              </select>
-            </div>
-          </div>
-          <div class="input-row">
-            <button
-              class="test-btn"
-              onclick={applyOracleRoute}
-              disabled={oracleRouteBusy}
-            >
-              {oracleRouteBusy ? (app.locale === 'en' ? 'Applying…' : 'Aplicando…') : copy.applyOracleRoute}
-            </button>
-          </div>
-          {#if oracleRouteMsg}
-            <div class="conn-status" class:s-ok={oracleRouteMsgKind === 'ok'} class:s-err={oracleRouteMsgKind === 'error'}>
-              {oracleRouteMsg}
-            </div>
-          {/if}
-        </section>
-      {/if}
 
       {#if isServerMode && conn.backend}
         <section class="card">
@@ -1114,6 +1143,7 @@
       {/if}
     {/if}
 
+    </div>
   </div>
 </div>
 
@@ -1141,12 +1171,27 @@
 .back-btn svg { width: 13px; height: 13px; }
 .s-title { font-size: 14px; font-weight: 600; }
 
-/* Scrollable body */
-.s-body {
-  flex: 1; overflow-y: auto;
+/* Layout */
+.s-layout {
+  flex: 1; min-height: 0;
+  display: grid; grid-template-columns: 200px 1fr;
+}
+.s-nav {
+  border-right: 1px solid var(--border);
+  padding: 16px 8px; display: flex; flex-direction: column; gap: 2px;
+  overflow-y: auto;
+}
+.s-nav-item {
+  text-align: left; padding: 8px 12px; border-radius: 8px;
+  background: transparent; border: none; color: var(--text-dim);
+  font-size: 13px; cursor: pointer;
+}
+.s-nav-item:hover { background: var(--bg-hover); color: var(--text); }
+.s-nav-item.active { background: var(--accent-soft, var(--bg-hover)); color: var(--text); font-weight: 600; }
+.s-panel {
+  overflow-y: auto;
   padding: 24px; display: flex; flex-direction: column; gap: 16px;
-  max-width: 640px; width: 100%;
-  margin: 0 auto;
+  max-width: 720px; width: 100%;
 }
 
 /* Cards */
@@ -1375,7 +1420,9 @@
 }
 
 @media (max-width: 720px) {
-  .s-body { padding: 16px; }
+  .s-layout { grid-template-columns: 1fr; }
+  .s-nav { flex-direction: row; overflow-x: auto; border-right: none; border-bottom: 1px solid var(--border); }
+  .s-panel { padding: 16px; }
   .caps-grid { grid-template-columns: 1fr 1fr; }
   .mode-grid { grid-template-columns: 1fr; }
 }
