@@ -560,7 +560,7 @@ impl App {
                                 || resolve_provider_api_key(&auth_namespaces, &entry.id).is_some()
                         } else {
                             // No key info in catalog — assume local provider, no key needed
-                            resolve_provider_api_key(&auth_namespaces, &entry.id).is_some() || true
+                            true
                         };
                         let configured = configured_ids.contains(&entry.id);
                         ProviderPickerEntry {
