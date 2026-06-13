@@ -7,6 +7,7 @@
     conn,
     removeProvider,
   } from '$lib/stores/connection.svelte';
+  import ProviderLogo from '../ProviderLogo.svelte';
 
   const copy = $derived(copyFor(app.locale));
 
@@ -154,9 +155,12 @@
     <div class="provider-list">
       {#each conn.backend.providers.filter((p) => p.configured !== false) as provider (provider.id)}
         <div class="provider-row">
-          <div>
-            <div class="prov-name">{provider.label || provider.id}</div>
-            <div class="prov-endpoint">{provider.baseUrl}</div>
+          <div class="prov-id-cell">
+            <ProviderLogo id={provider.id} />
+            <div>
+              <div class="prov-name">{provider.label || provider.id}</div>
+              <div class="prov-endpoint">{provider.baseUrl}</div>
+            </div>
           </div>
           <button class="btn-danger" type="button" onclick={() => confirmRemove(provider.id)}>
             {copy.disconnect}
@@ -191,7 +195,8 @@
         <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('blank-lan')}>{copy.lanTailscale}</button>
         <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('blank-cloud')}>{copy.blankCloud}</button>
         {#each DIRECT_PROVIDER_PRESETS as preset}
-          <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate(preset.id)}>
+          <button class="preset-btn preset-btn-logo" type="button" onclick={() => applyNewProviderTemplate(preset.id)}>
+            <ProviderLogo id={preset.id} size={16} />
             {preset.label}
           </button>
         {/each}
@@ -330,3 +335,8 @@
     <div class="conn-status">{copy.addProviderFirst}</div>
   {/if}
 </section>
+
+<style>
+  .prov-id-cell { display: flex; align-items: center; gap: 10px; }
+  .preset-btn-logo { display: inline-flex; align-items: center; gap: 6px; }
+</style>
