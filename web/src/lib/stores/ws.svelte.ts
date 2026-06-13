@@ -701,6 +701,8 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
     workload:   app.mode === 'coder' ? 'autonomous' : 'chat',
     ephemeral:  app.incognito,
     client_context: clientContext(),
+    provider_id: conn.config.serverProviderId?.trim() || undefined,
+    model:       conn.config.serverModel?.trim() || undefined,
   }));
   app.isGenerating = true;
 }
