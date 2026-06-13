@@ -18,7 +18,7 @@
   let newProviderLabel = $state('');
   let newProviderBaseUrl = $state('http://localhost:11434/v1');
   let newProviderModel = $state('');
-  let newProviderEngine = $state('openai_compat');
+  let newProviderEngine = $state(''); // empty = auto-detect; templates set it explicitly
   let newProviderSource = $state<'local' | 'lan' | 'cloud'>('local');
   let newProviderApiKey = $state('');
   let newProviderApiKeyEnv = $state('');
@@ -56,7 +56,7 @@
       newProviderLabel = '';
       newProviderBaseUrl = 'http://localhost:11434/v1';
       newProviderModel = '';
-      newProviderEngine = 'openai_compat';
+      newProviderEngine = '';
       newProviderSource = 'local';
       newProviderSecretMode = 'none';
       return;
@@ -66,7 +66,7 @@
       newProviderLabel = '';
       newProviderBaseUrl = 'http://localhost:11434/v1';
       newProviderModel = '';
-      newProviderEngine = 'openai_compat';
+      newProviderEngine = '';
       newProviderSource = 'lan';
       newProviderSecretMode = 'none';
       return;
@@ -76,7 +76,7 @@
       newProviderLabel = '';
       newProviderBaseUrl = 'https://api.example.com/v1';
       newProviderModel = '';
-      newProviderEngine = 'openai_compat';
+      newProviderEngine = '';
       newProviderSource = 'cloud';
       newProviderSecretMode = 'inline';
       return;
@@ -129,7 +129,7 @@
       await addBackendProvider({
         id: providerId,
         label: newProviderLabel.trim() || undefined,
-        provider: newProviderEngine.trim() || undefined,
+        provider: newProviderEngine.trim() || (/anthropic|claude/i.test(baseUrl) ? 'anthropic_compat' : 'openai_compat'),
         source: newProviderSource,
         baseUrl,
         modelName: model,
@@ -234,19 +234,7 @@
       </div>
     </div>
 
-    <div class="field">
-      <label class="flabel" for="new-provider-engine">{copy.providerEngine}</label>
-      <div class="select-wrap">
-        <select id="new-provider-engine" class="finput" bind:value={newProviderEngine}>
-          <option value="openai_compat">OpenAI-compatible</option>
-          <option value="anthropic_compat">Anthropic-compatible</option>
-          <option value="ollama">Ollama</option>
-          <option value="llamacpp">llama.cpp</option>
-          <option value="lmstudio">LM Studio</option>
-          <option value="openrouter">OpenRouter</option>
-        </select>
-      </div>
-    </div>
+
 
     <div class="field">
       <label class="flabel" for="new-provider-base-url">{copy.backendEndpoint}</label>
