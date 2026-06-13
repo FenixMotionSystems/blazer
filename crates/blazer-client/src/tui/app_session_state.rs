@@ -15,6 +15,49 @@ impl App {
                     self.push_system_message(message);
                 }
             }
+            "/context" | "/ctx" => {
+                use crate::tui::utils::{parse_context_command, ContextCommand};
+                let model = self.active_model_name().unwrap_or_default();
+                match parse_context_command(cmd) {
+                    ContextCommand::Status => {
+                        let declared = self.context_is_declared();
+                        let val = self.resolved_max_context_tokens();
+                        self.push_system_message(format!(
+                            "Contexto de '{}': {} ({}). Uso: /context <tokens> | /context clear",
+                            model,
+                            crate::tui::text_utils::compact_token_count(val as u64),
+                            if declared { "declarado" } else { "sin declarar" }
+                        ));
+                    }
+                    ContextCommand::Set(v) => {
+                        let res = if Self::resolved_connection_mode() == "server" {
+                            let pid = self.server_backend_state.as_ref().map(|s| s.active_provider_id.clone()).unwrap_or_default();
+                            self.set_server_model_context(&pid, &model, Some(v)).await
+                        } else {
+                            Self::set_direct_model_context(&model, Some(v))
+                        };
+                        match res {
+                            Ok(_) => { self.invalidate_max_context_cache(); self.push_system_message(format!("Contexto de '{}' = {} tokens.", model, v)); }
+                            Err(e) => self.push_system_message(format!("No se pudo guardar el contexto: {}", e)),
+                        }
+                    }
+                    ContextCommand::Clear => {
+                        let res = if Self::resolved_connection_mode() == "server" {
+                            let pid = self.server_backend_state.as_ref().map(|s| s.active_provider_id.clone()).unwrap_or_default();
+                            self.set_server_model_context(&pid, &model, None).await
+                        } else {
+                            Self::set_direct_model_context(&model, None)
+                        };
+                        match res {
+                            Ok(_) => { self.invalidate_max_context_cache(); self.push_system_message(format!("Contexto de '{}' borrado (vuelve a auto).", model)); }
+                            Err(e) => self.push_system_message(format!("No se pudo borrar el contexto: {}", e)),
+                        }
+                    }
+                    ContextCommand::Invalid => {
+                        self.push_system_message("Uso: /context <tokens>  |  /context clear");
+                    }
+                }
+            }
             _ => self.handle_command(cmd),
         }
     }

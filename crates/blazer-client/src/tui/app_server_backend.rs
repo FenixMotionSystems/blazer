@@ -334,4 +334,29 @@ impl App {
         );
         Ok(state)
     }
+
+    /// POST /api/backend/set-model-context, then refresh cached backend state.
+    pub(super) async fn set_server_model_context(
+        &mut self,
+        provider_id: &str,
+        model: &str,
+        ctx: Option<u32>,
+    ) -> Result<(), String> {
+        let base = Self::resolved_server_url();
+        let body = serde_json::json!({
+            "providerId": provider_id, "model": model, "contextTokens": ctx,
+        });
+        let res = reqwest::Client::new()
+            .post(format!("{}/api/backend/set-model-context", base.trim_end_matches('/')))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            return Err(format!("server returned {}", res.status()));
+        }
+        self.clear_server_backend_cache();
+        let _ = self.refresh_server_backend_state();
+        Ok(())
+    }
 }

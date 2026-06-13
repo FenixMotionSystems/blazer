@@ -1541,6 +1541,32 @@ impl App {
         }
     }
 
+    /// Get the active model name across modes.
+    fn active_model_name(&self) -> Option<String> {
+        match Self::resolved_connection_mode().as_str() {
+            "server" => {
+                if let Some(state) = &self.server_backend_state {
+                    state
+                        .providers
+                        .iter()
+                        .find(|p| p.id == state.active_provider_id)
+                        .and_then(|p| p.active_model.clone())
+                        .or_else(|| state.active_model.clone())
+                } else {
+                    None
+                }
+            }
+            _ => {
+                let (_, config) = Self::load_client_toml_for_write().ok()?;
+                let conn = config.connection?;
+                conn.model_name
+                    .or(conn.model)
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty())
+            }
+        }
+    }
+
     /// Move the current streaming_response into messages list.
     fn handle_command(&mut self, cmd: &str) {
         let parts: Vec<&str> = cmd.split_whitespace().collect();
