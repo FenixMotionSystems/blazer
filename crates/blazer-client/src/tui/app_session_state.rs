@@ -1,5 +1,13 @@
 use super::*;
 
+/// Commands whose handler lives only in `handle_command_async` (it needs `.await`,
+/// e.g. network calls). The router MUST queue these so the async dispatcher runs
+/// them; otherwise they fall through to the sync `handle_command`, which has no arm
+/// for them and silently does nothing. Pure — unit-tested.
+pub(super) fn command_needs_async(command: &str) -> bool {
+    matches!(command, "/compact" | "/cmp" | "/mcp" | "/context" | "/ctx")
+}
+
 impl App {
     pub(super) async fn handle_command_async(&mut self, cmd: &str) {
         match cmd.split_whitespace().next().unwrap_or_default() {
@@ -430,7 +438,7 @@ impl App {
             self.status,
             AppStatus::Generating | AppStatus::WaitingApproval | AppStatus::WaitingUserInput
         ) && !immediate_while_busy
-            || matches!(command, "/compact" | "/cmp" | "/mcp")
+            || command_needs_async(command)
         {
             let priority = if matches!(command, "/compact" | "/cmp") {
                 CommandPriority::High
@@ -495,5 +503,34 @@ impl App {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::command_needs_async;
+
+    #[test]
+    fn context_commands_route_to_async_dispatcher() {
+        // Regression: /context's handler lives only in handle_command_async. If the
+        // router doesn't flag it, it falls through to the sync handler and does
+        // nothing (the "cites the command but does nothing" bug).
+        assert!(command_needs_async("/context"));
+        assert!(command_needs_async("/ctx"));
+    }
+
+    #[test]
+    fn async_only_commands_flagged() {
+        assert!(command_needs_async("/compact"));
+        assert!(command_needs_async("/cmp"));
+        assert!(command_needs_async("/mcp"));
+    }
+
+    #[test]
+    fn sync_commands_not_flagged() {
+        assert!(!command_needs_async("/clear"));
+        assert!(!command_needs_async("/model"));
+        assert!(!command_needs_async("/provider"));
+        assert!(!command_needs_async("/help"));
     }
 }
