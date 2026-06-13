@@ -367,6 +367,22 @@ impl BackendManager {
         Ok(self.route_handles().await?.agent)
     }
 
+    /// Resolve a provider handle by id WITHOUT changing the global active provider.
+    /// Optionally override the model name for this resolution. Returns an error if
+    /// the provider id is unknown (caller should fall back to the active provider).
+    pub async fn provider_handle_for(
+        &self,
+        provider_id: &str,
+        model_override: Option<&str>,
+    ) -> Result<BackendProviderHandle> {
+        let providers = self.providers.read().await;
+        let mut handle = Self::provider_handle_from_map(&providers, provider_id)?;
+        if let Some(model) = model_override.map(str::trim).filter(|m| !m.is_empty()) {
+            handle.config.model_name = Some(model.to_string());
+        }
+        Ok(handle)
+    }
+
     pub async fn fim_provider_handle(&self) -> Result<BackendProviderHandle> {
         Ok(self.route_handles().await?.fim)
     }
