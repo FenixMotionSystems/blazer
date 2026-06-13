@@ -208,10 +208,27 @@ impl App {
             }
         }
 
-        self.reset_runtime_state();
-        if let Some(s) = self.active_session_mut() {
-            s.mode = session.mode.clone();
-            s.session = Some(SessionIndexEntry {
+        // Persist the CURRENT active session before switching away from it — but
+        // only if it's a *different* session (switching to the same one is a no-op).
+        let switching_away = self
+            .active_session()
+            .and_then(|s| s.session.as_ref())
+            .map_or(false, |se| se.id != entry.id);
+        if switching_away {
+            self.inject_away_summary_if_needed();
+            self.save_history();
+        }
+
+        // If the target session is already loaded in self.sessions, just switch to
+        // it — do NOT reload or reset it (it may be generating in background).
+        if self.sessions.contains_key(&entry.id) {
+            self.active_session_id = Some(entry.id.clone());
+        } else {
+            // Create a fresh slot for the loaded session so the previously-active
+            // session stays untouched in its own slot.
+            let mut state = session_state::TuiSessionState::new(entry.id.clone());
+            state.mode = session.mode.clone();
+            state.session = Some(SessionIndexEntry {
                 id: session.id.clone(),
                 title: Some(session.name.clone()),
                 preview: session.preview.clone(),
@@ -219,43 +236,19 @@ impl App {
                 created_at: session.created_at.to_rfc3339(),
                 last_updated: session.updated_at.to_rfc3339(),
             });
-            s.messages = messages;
-            s.scroll_offset = usize::MAX;
+            state.messages = messages;
+            state.scroll_offset = usize::MAX;
+            self.sessions.insert(entry.id.clone(), state);
+            self.active_session_id = Some(entry.id.clone());
         }
-        // Build a temp Session for away_summary/save_history
-        let temp_session = session;
-        if let Some(s) = self.active_session() {
-            let session_entry = s.session.as_ref().unwrap();
-            let updated_at = chrono::DateTime::parse_from_rfc3339(&session_entry.last_updated)
-                .map(|dt| dt.with_timezone(&chrono::Utc))
-                .unwrap_or_else(|_| chrono::Utc::now());
-            let created_at = chrono::DateTime::parse_from_rfc3339(&session_entry.created_at)
-                .map(|dt| dt.with_timezone(&chrono::Utc))
-                .unwrap_or_else(|_| updated_at);
-            let _temp = Session {
-                id: session_entry.id.clone(),
-                name: session_entry
-                    .title
-                    .clone()
-                    .unwrap_or_else(|| "Blazer Session".into()),
-                preview: session_entry.preview.clone(),
-                mode: s.mode.clone(),
-                workspace: session_entry
-                    .project_dir
-                    .clone()
-                    .unwrap_or_else(|| ".".into()),
-                created_at,
-                updated_at,
-                message_count: s
-                    .messages
-                    .iter()
-                    .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
-                    .count(),
-                ephemeral: false,
-            };
-        }
-        self.inject_away_summary_if_needed();
-        self.save_history();
+
+        // Update UI status from the target session.
+        let running = self.active_session().map_or(false, |s| s.is_agent_running);
+        self.status = if running {
+            AppStatus::Generating
+        } else {
+            AppStatus::Ready
+        };
 
         Ok(format!(
             "Sesión cargada: {}",
