@@ -202,8 +202,17 @@ fn cached_fetched_at() -> u64 {
 /// number of providers written. Safe to call from any surface — the shared file +
 /// TTL gate (`refresh_cache_if_stale`) keeps it to one fetch across TUI/FenixPad/server.
 pub async fn refresh_cache() -> Result<usize> {
+    // models.dev returns 403 to requests without a browser-like User-Agent (seen
+    // from the aura server's datacenter IP). Without this header the fetch fails,
+    // the error is swallowed by callers' `let _ =`, and the cache silently keeps a
+    // stale/empty catalog — which is why mimo-v2.5 fell back to the flat 16384
+    // context while baked-snapshot models still worked.
     let body = reqwest::Client::new()
         .get(MODELS_DEV_URL)
+        .header(
+            reqwest::header::USER_AGENT,
+            concat!("blazer/", env!("CARGO_PKG_VERSION"), " (+https://models.dev)"),
+        )
         .timeout(std::time::Duration::from_secs(15))
         .send()
         .await?
@@ -278,6 +287,31 @@ mod tests {
         assert!(
             entries.iter().any(|e| e.id == "deepseek" && e.context_size.is_some()),
             "baked snapshot should contain deepseek with a context size"
+        );
+    }
+
+    #[test]
+    fn ams_provider_keeps_mimo_v25_context() {
+        // Regression: the live models.dev entry for xiaomi-token-plan-ams lists
+        // mimo-v2.5 with context 1048576 (same shape as mimo-v2.5-pro), yet the
+        // runtime ended up with mimo-v2.5 ABSENT from model_context_sizes while
+        // -pro was present → mimo-v2.5 fell back to the flat 16384. Parse the real
+        // captured entry and assert both survive.
+        let json = include_str!("../tests/fixtures/ams_modelsdev.json");
+        let entries = map_models_dev(json).expect("parse ams");
+        let ams = entries
+            .iter()
+            .find(|e| e.id == "xiaomi-token-plan-ams")
+            .expect("ams present");
+        assert_eq!(
+            ams.model_context_sizes.get("mimo-v2.5-pro"),
+            Some(&1_048_576),
+            "mimo-v2.5-pro context must be present"
+        );
+        assert_eq!(
+            ams.model_context_sizes.get("mimo-v2.5"),
+            Some(&1_048_576),
+            "mimo-v2.5 context must ALSO be present (this is the bug)"
         );
     }
 
