@@ -4,6 +4,28 @@ use tokio::fs;
 
 pub const DEFAULT_READ_FILE_LINE_LIMIT: usize = 250;
 
+/// Write a file atomically: write to a sibling temp file, then rename over the
+/// target. A crash or full disk mid-write can never leave the user's file
+/// truncated/corrupted — the rename either fully succeeds or the original
+/// stays intact. The temp file sits in the same dir so the rename is atomic
+/// (same filesystem). Falls back to a direct write only if the path has no
+/// parent (shouldn't happen for real files).
+async fn write_atomic(path: &str, content: &str) -> anyhow::Result<()> {
+    let p = Path::new(path);
+    let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) else {
+        fs::write(path, content).await?;
+        return Ok(());
+    };
+    let file_name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp = parent.join(format!(".{file_name}.blazer-tmp.{}", std::process::id()));
+    fs::write(&tmp, content).await?;
+    fs::rename(&tmp, p).await?;
+    Ok(())
+}
+
 /// Read a file's contents, with optional line offset and limit.
 ///
 /// - `offset`: 1-indexed line to start from (default: 1)
@@ -81,7 +103,7 @@ pub async fn write_file(args: &Value) -> anyhow::Result<String> {
         }
     }
 
-    fs::write(path, content).await?;
+    write_atomic(path, content).await?;
     Ok(format!("File written: {}", path))
 }
 
@@ -128,7 +150,7 @@ pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
         }
 
         let new_content = new_lines.join("\n");
-        fs::write(path, new_content).await?;
+        write_atomic(path, &new_content).await?;
         return Ok(format!("File edited by line ranges: {}", path));
     }
 
@@ -166,7 +188,7 @@ pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
         content.replacen(old_string, new_string, 1)
     };
 
-    fs::write(path, updated).await?;
+    write_atomic(path, &updated).await?;
     Ok(format!("File edited by exact replacement: {}", path))
 }
 
@@ -274,5 +296,51 @@ fn format_size(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     } else {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn edit_file_exact_replacement_is_atomic_and_correct() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("code.rs");
+        std::fs::write(&path, "fn main() {\n    old();\n}\n").unwrap();
+        let path_str = path.to_string_lossy().to_string();
+
+        let res = edit_file(&json!({
+            "path": path_str,
+            "old_string": "old()",
+            "new_string": "new()",
+        }))
+        .await;
+        assert!(res.is_ok(), "{res:?}");
+
+        // Content updated correctly.
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(after, "fn main() {\n    new();\n}\n");
+
+        // Atomic write left no temp file behind in the directory.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("blazer-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp file left behind: {leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn write_file_creates_content_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.txt");
+        let path_str = path.to_string_lossy().to_string();
+
+        write_file(&json!({ "path": path_str, "content": "hello" }))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello");
     }
 }
