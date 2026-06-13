@@ -29,7 +29,7 @@ pub struct DiffLine {
     pub diff_type: DiffType,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum DiffType {
     Context,
     Added,
@@ -56,6 +56,7 @@ pub fn parse_unified_diff(diff: &str) -> ParsedDiff {
     let mut inline = Vec::new();
     let mut old_ln = 0usize;
     let mut new_ln = 0usize;
+    let mut seen_hunk = false;
 
     for line in diff.lines() {
         if line.starts_with("@@") {
@@ -75,6 +76,22 @@ pub fn parse_unified_diff(diff: &str) -> ParsedDiff {
                     .and_then(|n| n.parse().ok())
                     .unwrap_or(new_ln);
             }
+            // Separate non-contiguous hunks (e.g. a multi-edit touching distant
+            // line ranges) with a visual gap row on both columns and inline.
+            if seen_hunk {
+                left.push(DiffLine {
+                    line_number: None,
+                    content: "⋯".to_string(),
+                    diff_type: DiffType::Header,
+                });
+                right.push(DiffLine {
+                    line_number: None,
+                    content: "⋯".to_string(),
+                    diff_type: DiffType::Header,
+                });
+                inline.push(('~', "⋯".to_string()));
+            }
+            seen_hunk = true;
             continue;
         }
         if line.starts_with("---") || line.starts_with("+++") {
@@ -147,6 +164,20 @@ mod diff_parse_tests {
         assert!(parsed.right.iter().any(|d| d.content == "fn main() {"));
         // summary line is not treated as a diff row
         assert!(!parsed.inline.iter().any(|(_, c)| c.starts_with("Edited")));
+    }
+
+    #[test]
+    fn inserts_separator_between_non_contiguous_hunks() {
+        let diff = "@@ -1,2 +1,2 @@\n a\n-b\n+B\n@@ -10,2 +10,2 @@\n j\n-k\n+K\n";
+        let parsed = parse_unified_diff(diff);
+        // One separator row on each side between the two hunks.
+        assert_eq!(
+            parsed.left.iter().filter(|d| d.diff_type == DiffType::Header).count(),
+            1
+        );
+        assert!(parsed.inline.iter().any(|(m, _)| *m == '~'));
+        // No separator before the first hunk.
+        assert_ne!(parsed.left.first().map(|d| &d.diff_type), Some(&DiffType::Header));
     }
 }
 
