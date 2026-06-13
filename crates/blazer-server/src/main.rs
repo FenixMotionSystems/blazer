@@ -3571,6 +3571,8 @@ async fn handle_client_message(
             attachments,
             attachment_ids,
             client_context,
+            provider_id,
+            model,
         } => {
             let resolved_surface = surface.unwrap_or(state.config.agent.default_surface);
             let resolved_workload = workload.unwrap_or(state.config.agent.default_workload);
@@ -3578,7 +3580,18 @@ async fn handle_client_message(
 
             let (agent_tx, mut agent_rx) = mpsc::channel::<AgentMessage>(64);
             let backend_routes = state.backend.route_handles().await?;
-            let active_backend = backend_routes.agent.clone();
+            let active_backend = match provider_id.as_deref() {
+                Some(pid) if !pid.trim().is_empty() => {
+                    match state.backend.provider_handle_for(pid, model.as_deref()).await {
+                        Ok(h) => h,
+                        Err(e) => {
+                            tracing::warn!("requested provider '{}' unresolved ({}); using active", pid, e);
+                            backend_routes.agent.clone()
+                        }
+                    }
+                }
+                _ => backend_routes.agent.clone(),
+            };
             let provider = Arc::clone(&active_backend.client);
             let session_store_dir = sessions_dir_for_surface(&state.config, Some(resolved_surface));
             let worktrees_root = PathBuf::from(&state.config.storage.worktrees_dir);
@@ -3874,6 +3887,20 @@ async fn handle_client_message(
                 builder = builder.with_hook(Arc::new(McpDetectionHook::new(mgr)));
             }
 
+            let requested_key = (
+                active_backend.id.clone(),
+                active_backend.config.model_name.clone().unwrap_or_default(),
+            );
+            if let Some(existing) = state.session_manager.get(&session_id).await {
+                if blazer_core::session_manager::should_rebuild_agent(
+                    (&existing.built_with.0, &existing.built_with.1),
+                    (&requested_key.0, &requested_key.1),
+                ) {
+                    existing.cancel.cancel();
+                    state.session_manager.remove(&session_id).await;
+                }
+            }
+
             let agent_cancel = CancellationToken::new();
             state
                 .session_manager
@@ -3888,6 +3915,7 @@ async fn handle_client_message(
                     } else {
                         None
                     },
+                    built_with: (active_backend.id.clone(), active_backend.config.model_name.clone().unwrap_or_default()),
                 })
                 .await;
             let agent = builder.cancel_token(agent_cancel).build(agent_tx)?;
