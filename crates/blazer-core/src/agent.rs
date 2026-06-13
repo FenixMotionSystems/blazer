@@ -1283,6 +1283,26 @@ impl Agent {
                 }
                 tracing::info!("Agent generation cancelled by user.");
 
+                // Persist the partial turn so the user sees what was generated before cancel.
+                if !full_response.trim().is_empty() || !full_thinking.trim().is_empty() {
+                    let ts = now_ts();
+                    let cancelled_content = format!("{}\n\n_[generación cancelada]_", full_response);
+                    let thinking_opt = if full_thinking.trim().is_empty() {
+                        None
+                    } else {
+                        Some(full_thinking.clone())
+                    };
+                    let _ = self.append_session_entry(&SessionEntry::Assistant {
+                        content: cancelled_content,
+                        thinking: thinking_opt,
+                        ts,
+                        input_tokens: Some(total_input_tokens as u64),
+                        output_tokens: Some(total_output_tokens as u64),
+                        model: self.model_name.clone(),
+                        provider: self.provider_id.clone(),
+                    });
+                }
+
                 let estimated_context_tokens = self.estimated_context_tokens_now(None);
                 let reported_duration_ms = total_duration_ms.max(elapsed_ms_u64(loop_started));
                 let _ = self
