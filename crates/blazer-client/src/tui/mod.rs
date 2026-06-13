@@ -220,6 +220,9 @@ pub struct App {
     /// Wall-clock-driven input cursor blink phase. Toggled by the run loop on a
     /// fixed cadence so the blink is independent of the (event-driven) redraw rate.
     cursor_blink_on: bool,
+    /// Whether the terminal window/pane currently has OS focus.
+    /// Set via crossterm FocusGained/FocusLost events.
+    terminal_focused: bool,
     startup_complete: bool,
     startup_frame: usize,
 
@@ -355,6 +358,7 @@ impl Default for App {
             theme: Theme::default(),
             frame_count: 0,
             cursor_blink_on: true,
+            terminal_focused: true,
             startup_complete: false,
             startup_frame: 0,
             clickable_regions: vec![],
@@ -4331,6 +4335,12 @@ pub async fn run_app<B: Backend>(
                     }
                     _ => {}
                 },
+                Event::FocusGained => {
+                    app.terminal_focused = true;
+                }
+                Event::FocusLost => {
+                    app.terminal_focused = false;
+                }
                 _ => {}
             }
         }
