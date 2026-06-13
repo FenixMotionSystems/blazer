@@ -48,7 +48,6 @@ pub mod theme;
 pub mod tools_ui;
 
 use crate::tui::messages::{truncate_display_text, wrap_char_ranges};
-use crate::tui::render::utils::generate_mock_side_by_side;
 use crate::tui::theme::Theme;
 use crate::tui::tools_ui::{DiffLine, DiffType, ToolModal};
 use anyhow::Result;
@@ -1326,6 +1325,15 @@ impl App {
                 }
             }
             AgentMessage::ToolCompleted { tool_id, result } => {
+                // The agent emits a synthetic "auto-read-<id>" completion when it
+                // grounds an edit_file/write_file by reading the target first.
+                // It has no preceding ToolRequest, so it would render as a generic
+                // unnamed "tool" dumping ~250 raw lines. It's internal context for
+                // the model (fed via the tool-results block, not this UI event) —
+                // suppress it from the timeline.
+                if tool_id.starts_with("auto-read-") {
+                    return;
+                }
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     if s.is_subagent {
                         s.current_tool_activity = None;

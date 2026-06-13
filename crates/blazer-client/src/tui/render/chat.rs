@@ -297,34 +297,56 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             } else if !is_collapsed {
                 if tool.tool_name == "edit_file" {
                     // EditFile: compact inline diff
-                    if tool.result.is_some() {
-                        // Show compact unified diff (affected lines + context)
-                        let diff_data = compact_inline_diff();
-                        for (marker, content) in diff_data.iter().take(8) {
-                            let (color, prefix) = match *marker {
-                                '+' => (theme.diff_added, "+ "),
-                                '-' => (theme.diff_removed, "- "),
-                                _ => (theme.fg_dim, "  "),
-                            };
-                            let dl = Line::from(vec![
-                                Span::styled("  │", Style::default().fg(theme.bg_alt)),
-                                Span::styled(prefix, Style::default().fg(color)),
-                                Span::styled(content.clone(), Style::default().fg(color)),
+                    if let Some(result) = &tool.result {
+                        if result.success {
+                            // Real compact diff parsed from the tool result
+                            // (edit_file returns a unified diff). No more mock.
+                            let parsed = crate::tui::tools_ui::parse_unified_diff(&result.output);
+                            for (marker, content) in parsed.inline.iter().take(8) {
+                                let (color, prefix) = match *marker {
+                                    '+' => (theme.diff_added, "+ "),
+                                    '-' => (theme.diff_removed, "- "),
+                                    _ => (theme.fg_dim, "  "),
+                                };
+                                let dl = Line::from(vec![
+                                    Span::styled("  │", Style::default().fg(theme.bg_alt)),
+                                    Span::styled(prefix, Style::default().fg(color)),
+                                    Span::styled(content.clone(), Style::default().fg(color)),
+                                ]);
+                                current_y += visual_height_of(&dl, inner.width as usize);
+                                lines.push(dl);
+                            }
+                            let hint_line = Line::from(vec![
+                                Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
+                                Span::styled(
+                                    "click [diff] para ver completo →",
+                                    Style::default()
+                                        .fg(theme.fg_dim)
+                                        .add_modifier(Modifier::ITALIC),
+                                ),
                             ]);
-                            current_y += visual_height_of(&dl, inner.width as usize);
-                            lines.push(dl);
+                            current_y += visual_height_of(&hint_line, inner.width as usize);
+                            lines.push(hint_line);
+                        } else {
+                            // Paused/failed edit (e.g. inspection-required retry):
+                            // show the message, not a fabricated diff.
+                            let msg = result
+                                .error
+                                .clone()
+                                .filter(|e| !e.is_empty())
+                                .unwrap_or_else(|| result.output.clone());
+                            for l in msg.lines().take(3) {
+                                let el = Line::from(vec![
+                                    Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
+                                    Span::styled(
+                                        l.to_string(),
+                                        Style::default().fg(theme.warning),
+                                    ),
+                                ]);
+                                current_y += visual_height_of(&el, inner.width as usize);
+                                lines.push(el);
+                            }
                         }
-                        let hint_line = Line::from(vec![
-                            Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
-                            Span::styled(
-                                "click [diff] para ver completo →",
-                                Style::default()
-                                    .fg(theme.fg_dim)
-                                    .add_modifier(Modifier::ITALIC),
-                            ),
-                        ]);
-                        current_y += visual_height_of(&hint_line, inner.width as usize);
-                        lines.push(hint_line);
                     } else if matches!(tool.status, ToolStatus::AwaitingApproval) {
                         // Show summary of proposed edits from args
                         if let Some(edits) = tool.args.get("edits").and_then(|v| v.as_array()) {
@@ -971,19 +993,6 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             }
         }
     }
-}
-
-fn compact_inline_diff() -> Vec<(char, String)> {
-    vec![
-        (' ', "use std::env;".into()),
-        ('+', "use anyhow::Result;".into()),
-        (' ', "".into()),
-        ('-', "fn main() {".into()),
-        ('+', "fn main() -> Result<()> {".into()),
-        (' ', "    println!(\"Hello\");".into()),
-        ('+', "    Ok(())".into()),
-        (' ', "}".into()),
-    ]
 }
 
 pub fn push_wrapped_prefixed_lines(

@@ -38,6 +38,118 @@ pub enum DiffType {
     Header,
 }
 
+/// A unified diff parsed into the shapes the UI needs: side-by-side columns
+/// (`left`/`right`) for the expanded modal, and an ordered `inline` marker list
+/// for the compact in-timeline preview.
+pub struct ParsedDiff {
+    pub left: Vec<DiffLine>,
+    pub right: Vec<DiffLine>,
+    pub inline: Vec<(char, String)>,
+}
+
+/// Parse a unified diff (as produced by `blazer_core::diff::format_unified_diff`,
+/// which `edit_file` now returns) into renderable rows. Skips `---`/`+++`/`@@`
+/// headers and any leading non-diff summary lines (e.g. "Edited path (+1 -1)").
+pub fn parse_unified_diff(diff: &str) -> ParsedDiff {
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    let mut inline = Vec::new();
+    let mut old_ln = 0usize;
+    let mut new_ln = 0usize;
+
+    for line in diff.lines() {
+        if line.starts_with("@@") {
+            // "@@ -old_start,old_count +new_start,new_count @@"
+            let nums: Vec<&str> = line.split_whitespace().collect();
+            if nums.len() >= 3 {
+                old_ln = nums[1]
+                    .trim_start_matches('-')
+                    .split(',')
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(old_ln);
+                new_ln = nums[2]
+                    .trim_start_matches('+')
+                    .split(',')
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(new_ln);
+            }
+            continue;
+        }
+        if line.starts_with("---") || line.starts_with("+++") {
+            continue;
+        }
+        match line.chars().next() {
+            Some('+') => {
+                let content = line[1..].to_string();
+                right.push(DiffLine {
+                    line_number: Some(new_ln),
+                    content: content.clone(),
+                    diff_type: DiffType::Added,
+                });
+                new_ln += 1;
+                inline.push(('+', content));
+            }
+            Some('-') => {
+                let content = line[1..].to_string();
+                left.push(DiffLine {
+                    line_number: Some(old_ln),
+                    content: content.clone(),
+                    diff_type: DiffType::Removed,
+                });
+                old_ln += 1;
+                inline.push(('-', content));
+            }
+            Some(' ') => {
+                let content = line[1..].to_string();
+                left.push(DiffLine {
+                    line_number: Some(old_ln),
+                    content: content.clone(),
+                    diff_type: DiffType::Context,
+                });
+                right.push(DiffLine {
+                    line_number: Some(new_ln),
+                    content: content.clone(),
+                    diff_type: DiffType::Context,
+                });
+                old_ln += 1;
+                new_ln += 1;
+                inline.push((' ', content));
+            }
+            // Summary/blank/other lines are not part of the diff body.
+            _ => {}
+        }
+    }
+
+    ParsedDiff { left, right, inline }
+}
+
+#[cfg(test)]
+mod diff_parse_tests {
+    use super::*;
+
+    #[test]
+    fn parses_sides_and_inline_from_unified_diff() {
+        let diff = "Edited code.rs (+1 -1)\n--- code.rs\n+++ code.rs\n@@ -1,3 +1,3 @@\n fn main() {\n-    old();\n+    new();\n }\n";
+        let parsed = parse_unified_diff(diff);
+
+        // inline preserves order with markers
+        assert_eq!(parsed.inline[0], (' ', "fn main() {".to_string()));
+        assert_eq!(parsed.inline[1], ('-', "    old();".to_string()));
+        assert_eq!(parsed.inline[2], ('+', "    new();".to_string()));
+
+        // removed line only on the left, added only on the right
+        assert!(parsed.left.iter().any(|d| d.content == "    old();" && d.diff_type == DiffType::Removed));
+        assert!(parsed.right.iter().any(|d| d.content == "    new();" && d.diff_type == DiffType::Added));
+        // context appears on both sides
+        assert!(parsed.left.iter().any(|d| d.content == "fn main() {"));
+        assert!(parsed.right.iter().any(|d| d.content == "fn main() {"));
+        // summary line is not treated as a diff row
+        assert!(!parsed.inline.iter().any(|(_, c)| c.starts_with("Edited")));
+    }
+}
+
 /// Render tool modal with diff view.
 pub fn render_tool_modal(f: &mut ratatui::Frame, app: &App, modal: &ToolModal, theme: &Theme) {
     let area = f.size();

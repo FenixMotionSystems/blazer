@@ -93,11 +93,25 @@ impl App {
         if let Some(result) = &tool.result {
             match tool.tool_name.as_str() {
                 "edit_file" => {
-                    is_diff = true;
-                    // Mock side-by-side diff
-                    let (left, right) = generate_mock_side_by_side(&file_path);
-                    left_lines = left;
-                    right_lines = right;
+                    if result.success {
+                        // Real diff parsed from the tool result (edit_file now
+                        // returns a unified diff). No more mock.
+                        let parsed = crate::tui::tools_ui::parse_unified_diff(&result.output);
+                        is_diff = true;
+                        left_lines = parsed.left;
+                        right_lines = parsed.right;
+                    } else {
+                        // Paused/failed edit (e.g. inspection-required retry):
+                        // show the message, not a fabricated diff.
+                        output_lines = result
+                            .error
+                            .clone()
+                            .filter(|e| !e.is_empty())
+                            .unwrap_or_else(|| result.output.clone())
+                            .lines()
+                            .map(|s| s.to_string())
+                            .collect();
+                    }
                 }
                 "write_file" => {
                     is_diff = true;
