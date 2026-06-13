@@ -103,7 +103,6 @@ pub struct CodexClientTomlConnection {
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct CodexClientTomlWorkspace {
-    pub max_context_tokens: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -318,4 +317,19 @@ pub enum ClickAction {
     SelectProviderEntry(usize),
     SelectModelEntry(usize),
     SelectSessionEntry(usize),
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn legacy_workspace_max_context_is_ignored_not_error() {
+        let toml = r#"
+[connection]
+mode = "server"
+[workspace]
+max_context_tokens = 262144
+"#;
+        let parsed: super::CodexClientToml = toml::from_str(toml).expect("legacy config must load");
+        assert!(parsed.connection.is_some());
+    }
 }

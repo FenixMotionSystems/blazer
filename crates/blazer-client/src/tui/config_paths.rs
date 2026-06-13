@@ -32,7 +32,6 @@ default = "chat"
 available = ["chat", "ask", "edit", "auto", "plan"]
 
 [workspace]
-max_context_tokens = 16384
 index_hidden_files = false
 index_node_modules = false
 index_target = false
