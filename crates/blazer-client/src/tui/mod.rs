@@ -455,6 +455,12 @@ impl App {
             .map_or("chat".into(), |s| s.mode.clone());
         self.sessions.insert(id.clone(), state);
         self.active_session_id = Some(id);
+        // Reset global token counters so the header reflects the fresh session
+        // immediately instead of showing the previous session's token counts.
+        self.last_input_tokens = 0;
+        self.last_output_tokens = 0;
+        self.last_response_tokens_used = 0;
+        self.update_context_caches();
         self.status = AppStatus::Ready;
     }
 

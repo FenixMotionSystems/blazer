@@ -114,7 +114,7 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             )
             .into(),
             permission_mode: PermissionMode::BypassPermissions,
-            max_iterations: Some(150),
+            max_iterations: Some(500),
             generation: GenerationConfig {
                 temperature: Some(0.6),
                 presence_penalty: Some(0.0),

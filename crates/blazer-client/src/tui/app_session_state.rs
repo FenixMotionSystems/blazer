@@ -199,6 +199,8 @@ impl App {
         self.server_ws_tx = None;
         self.command_queue.clear();
         self.last_response_tokens_used = 0;
+        self.last_input_tokens = 0;
+        self.last_output_tokens = 0;
         self.modal = None;
         self.modal_scroll = 0;
         self.command_menu_selected = None;

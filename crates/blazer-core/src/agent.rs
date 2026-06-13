@@ -1066,6 +1066,9 @@ impl Agent {
         self.oracle_used_this_turn = false;
         self.workspace_exec_used_this_turn = false;
 
+        // Outer loop lets us auto-continue past the per-batch iteration cap as
+        // long as context budget remains, instead of hard-stopping mid-plan.
+        loop {
         for _iter in 0..max_iter {
             // Drain non-interrupting host messages (Reminder → pending_system_reminders, Steer → steer_pending)
             self.drain_host_reminders();
@@ -2022,10 +2025,20 @@ impl Agent {
 
             // 9. Post model turn hook
             let _force = self.capture_post_model_turn_reminders().await;
+        } // end for _iter
+
+        // Inner loop exhausted the per-batch cap — decide whether to auto-continue.
+        if should_auto_continue_after_cap(
+            total_input_tokens,
+            self.compaction_config.max_context_tokens,
+        ) {
+            // Auto-continue: reset per-batch state and run another batch.
+            thinking_only_retries = 0;
+            continue;
         }
 
-        // Max iterations reached — phrase as a continuable pause, not a hard error
-        let notice = max_iterations_notice(max_iter);
+        // Context nearly full (or unknown) — pause with a friendly notice.
+        let notice = turn_paused_notice();
         let _ = self
             .event_tx
             .send(AgentMessage::Error {
@@ -2036,7 +2049,8 @@ impl Agent {
             message: notice,
         })
         .await?;
-        Ok(())
+        return Ok(());
+        } // end outer loop
     }
 
     // -------------------------------------------------------------------------
@@ -4477,11 +4491,21 @@ mod doom_loop_tests {
     }
 }
 
-/// Human-friendly notice when a turn hits its iteration cap. Phrased as a
-/// continuable pause (the user just sends another message to resume), not a
-/// failure. Pure — unit-tested.
-pub(crate) fn max_iterations_notice(max_iter: usize) -> String {
-    format!("Reached the {max_iter}-step limit for this turn. Send a message to continue.")
+/// After hitting the iteration cap, decide whether to auto-continue the turn:
+/// keep going only while there is meaningful context budget left (< 90% used).
+/// `max_context` of 0 means unknown → don't auto-continue. Pure — unit-tested.
+pub(crate) fn should_auto_continue_after_cap(used_tokens: usize, max_context: usize) -> bool {
+    if max_context == 0 {
+        return false;
+    }
+    (used_tokens as f64) < (max_context as f64) * 0.90
+}
+
+/// Final notice when the turn truly stops (context near full), phrased as a
+/// continuable pause rather than a failure. Pure — unit-tested.
+pub(crate) fn turn_paused_notice() -> String {
+    "Reached this turn's limit (context nearly full). Send a message to continue."
+        .to_string()
 }
 
 #[cfg(test)]
@@ -4562,11 +4586,18 @@ mod skill_verdict_tests {
     }
 
     #[test]
-    fn max_iterations_message_is_continuable() {
-        assert_eq!(
-            super::max_iterations_notice(150),
-            "Reached the 150-step limit for this turn. Send a message to continue."
-        );
+    fn continues_when_context_has_room() {
+        // used 40k of 1M → plenty of room → keep going
+        assert!(super::should_auto_continue_after_cap(40_000, 1_000_000));
+    }
+    #[test]
+    fn stops_when_context_nearly_full() {
+        // used 950k of 1M (>90%) → stop, no room to keep working
+        assert!(!super::should_auto_continue_after_cap(950_000, 1_000_000));
+    }
+    #[test]
+    fn stops_when_context_unknown() {
+        assert!(!super::should_auto_continue_after_cap(40_000, 0));
     }
 }
 
