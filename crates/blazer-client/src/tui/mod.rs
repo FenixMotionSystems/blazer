@@ -3217,6 +3217,20 @@ pub async fn run_app<B: Backend>(
                                 || app.status == AppStatus::WaitingApproval
                                 || app.status == AppStatus::WaitingUserInput;
                             if is_running {
+                                // In server mode, tell the server to stop generating
+                                // (local HostMessage::Cancel only stops a local agent).
+                                if crate::tui::utils::esc_should_send_ws_stop(
+                                    &App::resolved_connection_mode(),
+                                    true,
+                                ) {
+                                    if let Some(ws_tx) = app.server_ws_tx.clone() {
+                                        if let Ok(json) =
+                                            serde_json::to_string(&ClientMessage::StopGeneration)
+                                        {
+                                            let _ = ws_tx.send(WsMessage::Text(json.into()));
+                                        }
+                                    }
+                                }
                                 if let Some(s) = app.active_session_mut() {
                                     if let Some(tx) = &s.agent_host_tx {
                                         let _ = tx.send(HostMessage::Cancel);
