@@ -339,6 +339,8 @@ pub struct App {
     cached_system_prompt_connection_mode: Option<String>,
     /// Session mode when system prompt was last computed (for invalidation).
     cached_system_prompt_session_mode: Option<String>,
+    pub(crate) backend_refresh_tx: Option<tokio::sync::mpsc::UnboundedSender<std::result::Result<ServerBackendStateView, String>>>,
+    pub(crate) refreshing_backend: bool,
 }
 
 impl Default for App {
@@ -412,6 +414,8 @@ impl Default for App {
             cached_system_prompt_for_metrics: None,
             cached_system_prompt_connection_mode: None,
             cached_system_prompt_session_mode: None,
+            backend_refresh_tx: None,
+            refreshing_backend: false,
         }
     }
 }
@@ -2830,8 +2834,22 @@ pub async fn run_app<B: Backend>(
     let mut last_draw_time = Instant::now();
     let mut last_modal_was_image_preview = false;
     // Persists across iterations: set by events/state changes, cleared after draw.
-    // This ensures the draw always follows the event that caused it, not the next heartbeat.
     let mut needs_redraw = true; // draw on first frame
+    let (backend_refresh_tx, mut backend_refresh_rx) = tokio::sync::mpsc::unbounded_channel::<std::result::Result<ServerBackendStateView, String>>();
+    app.backend_refresh_tx = Some(backend_refresh_tx);
+
+    let mut reader = crossterm::event::EventStream::new();
+
+    let mut session_events_rx: tokio::sync::mpsc::UnboundedReceiver<(String, blazer_core::protocol::AgentMessage)> = std::mem::replace(
+        &mut app.session_events_rx,
+        tokio::sync::mpsc::unbounded_channel().1,
+    );
+    let mut supershell_event_rx = std::mem::replace(
+        &mut app.supershell_event_rx,
+        blazer_core::tools::global_shell_registry().subscribe(),
+    );
+
+    let mut last_windows_raw_check = Instant::now();
     let mut last_backend_retry = Instant::now();
 
     loop {
@@ -2844,8 +2862,11 @@ pub async fn run_app<B: Backend>(
         // GetConsoleMode per tick) and a no-op on other platforms.
         #[cfg(windows)]
         {
-            if !crossterm::terminal::is_raw_mode_enabled().unwrap_or(true) {
-                let _ = crossterm::terminal::enable_raw_mode();
+            if last_windows_raw_check.elapsed() >= Duration::from_secs(1) {
+                last_windows_raw_check = Instant::now();
+                if !crossterm::terminal::is_raw_mode_enabled().unwrap_or(true) {
+                    let _ = crossterm::terminal::enable_raw_mode();
+                }
             }
         }
 
@@ -2911,7 +2932,7 @@ pub async fn run_app<B: Backend>(
         // Drain unified session events channel (all running agents)
         {
             let mut tagged: Vec<(String, AgentMessage)> = Vec::new();
-            while let Ok(pair) = app.session_events_rx.try_recv() {
+            while let Ok(pair) = session_events_rx.try_recv() {
                 tagged.push(pair);
             }
             if !tagged.is_empty() {
@@ -3027,7 +3048,7 @@ pub async fn run_app<B: Backend>(
 
         // Poll SuperShell events — auto-wake agent when a shell is blocking and we're idle
         loop {
-            match app.supershell_event_rx.try_recv() {
+            match supershell_event_rx.try_recv() {
                 Ok(blazer_core::tools::SuperShellEvent::StdinBlocking { shell_id, prompt_hint }) => {
                     needs_redraw = true;
                     app.push_system_message(format!(
@@ -3066,9 +3087,97 @@ pub async fn run_app<B: Backend>(
             }
         }
 
-        if event::poll(Duration::from_millis(5))? {
-            needs_redraw = true;
-            match event::read()? {
+        let is_streaming = app
+            .active_session()
+            .and_then(|s| s.streaming_response.as_ref())
+            .is_some();
+
+        let timeout_duration = if !app.startup_complete {
+            Duration::from_millis(100)
+        } else if is_streaming {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(250)
+        };
+
+        tokio::select! {
+            res = backend_refresh_rx.recv() => {
+                if let Some(result) = res {
+                    app.refreshing_backend = false;
+                    match result {
+                        Ok(state) => {
+                            let provider_changed = app.server_backend_state.as_ref()
+                                .map_or(true, |s| s.active_provider_id != state.active_provider_id || s.active_model != state.active_model);
+                            if provider_changed {
+                                app.push_system_message(format!(
+                                    "✓ Conectado al server — provider: {}, modelo: {}",
+                                    state.active_provider_label,
+                                    state.active_model.as_deref().unwrap_or("—"),
+                                ));
+                            }
+                            app.update_server_backend_cache(state.clone());
+                            let _ = app.remember_server_backend_selection(
+                                &state.active_provider_id,
+                                state.active_model.as_deref(),
+                            );
+                            if matches!(app.status, AppStatus::Connecting | AppStatus::Starting | AppStatus::Error(_)) {
+                                app.status = AppStatus::Ready;
+                            }
+                            needs_redraw = true;
+                        }
+                        Err(error) => {
+                            if app.server_backend_state.is_none() {
+                                app.status = AppStatus::Error(format!(
+                                    "No se pudo conectar al server: {}",
+                                    error
+                                ));
+                                needs_redraw = true;
+                            }
+                        }
+                    }
+                }
+            }
+            res = session_events_rx.recv() => {
+                if let Some((session_id, msg)) = res {
+                    app.handle_session_agent_message(&session_id, msg);
+                    needs_redraw = true;
+                }
+            }
+            res = supershell_event_rx.recv() => {
+                if let Ok(evt) = res {
+                    needs_redraw = true;
+                    match evt {
+                        blazer_core::tools::SuperShellEvent::StdinBlocking { shell_id, prompt_hint } => {
+                            app.push_system_message(format!(
+                                "⚡ Shell '{}' waiting for input: {}",
+                                shell_id, prompt_hint
+                            ));
+                            if matches!(app.status, AppStatus::Ready) {
+                                let trigger = format!(
+                                    "[SuperShell '{}' is waiting for input. Prompt: '{}'. Use SuperShellWrite to respond or ask the user.]",
+                                    shell_id, prompt_hint
+                                );
+                                if let Some(s) = app.active_session_mut() {
+                                    if s.input.trim().is_empty() {
+                                        s.input = trigger;
+                                    }
+                                }
+                                app.handle_submit().await;
+                            }
+                        }
+                        blazer_core::tools::SuperShellEvent::Exited { shell_id, exit_code } => {
+                            app.push_system_message(format!(
+                                "Shell '{}' exited (code {}).", shell_id, exit_code
+                            ));
+                        }
+                        blazer_core::tools::SuperShellEvent::Spawned { .. } => {}
+                    }
+                }
+            }
+            maybe_evt = reader.next() => {
+                if let Some(Ok(evt)) = maybe_evt {
+                    needs_redraw = true;
+                    match evt {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     let is_copy_shortcut = key.code == KeyCode::Char('c')
                         && key.modifiers.contains(KeyModifiers::CONTROL);
@@ -4358,6 +4467,9 @@ pub async fn run_app<B: Backend>(
                 _ => {}
             }
         }
+    }
+    _ = tokio::time::sleep(timeout_duration) => {}
+}
     }
 }
 

@@ -26,7 +26,7 @@ futures.workspace = true
 
 # TUI
 ratatui.workspace = true
-crossterm.workspace = true
+crossterm = { workspace = true, features = ["event-stream"] }
 ratatui-image.workspace = true
 image.workspace = true
 

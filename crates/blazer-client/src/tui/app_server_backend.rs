@@ -335,40 +335,60 @@ impl App {
             return Err("modo directo activo".into());
         }
 
-        let server_url = Self::resolved_server_url();
-        let mut state = Self::fetch_server_backend_state(&server_url)?;
-        if let Some(preferred_provider_id) = Self::preferred_server_provider_id() {
-            let preferred_model = Self::preferred_server_model();
-            let provider_exists = state
-                .providers
-                .iter()
-                .any(|provider| provider.id == preferred_provider_id);
-            let current_model = state
-                .providers
-                .iter()
-                .find(|provider| provider.id == state.active_provider_id)
-                .and_then(|provider| provider.active_model.clone())
-                .or_else(|| state.active_model.clone());
-            let provider_differs = state.active_provider_id != preferred_provider_id;
-            let model_differs = preferred_model
-                .as_deref()
-                .is_some_and(|model| current_model.as_deref() != Some(model));
+        if let Some(ref tx) = self.backend_refresh_tx {
+            if !self.refreshing_backend {
+                self.refreshing_backend = true;
+                let tx = tx.clone();
+                let server_url = Self::resolved_server_url();
+                let preferred_provider_id = Self::preferred_server_provider_id();
+                let preferred_model = Self::preferred_server_model();
 
-            if provider_exists && (provider_differs || model_differs) {
-                state = Self::select_server_backend(
-                    &server_url,
-                    &preferred_provider_id,
-                    preferred_model.as_deref(),
-                )?;
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        let mut state = Self::fetch_server_backend_state(&server_url)?;
+                        if let Some(preferred_provider_id) = preferred_provider_id {
+                            let provider_exists = state
+                                .providers
+                                .iter()
+                                .any(|provider| provider.id == preferred_provider_id);
+                            let current_model = state
+                                .providers
+                                .iter()
+                                .find(|provider| provider.id == state.active_provider_id)
+                                .and_then(|provider| provider.active_model.clone())
+                                .or_else(|| state.active_model.clone());
+                            let provider_differs = state.active_provider_id != preferred_provider_id;
+                            let model_differs = preferred_model
+                                .as_deref()
+                                .is_some_and(|model| current_model.as_deref() != Some(model));
+
+                            if provider_exists && (provider_differs || model_differs) {
+                                state = Self::select_server_backend(
+                                    &server_url,
+                                    &preferred_provider_id,
+                                    preferred_model.as_deref(),
+                                )?;
+                            }
+                        }
+                        Ok(state)
+                    })
+                    .await;
+
+                    let send_res = match res {
+                        Ok(inner_res) => inner_res,
+                        Err(e) => Err(format!("Task panicked: {}", e)),
+                    };
+
+                    let _ = tx.send(send_res);
+                });
             }
         }
 
-        self.update_server_backend_cache(state.clone());
-        let _ = self.remember_server_backend_selection(
-            &state.active_provider_id,
-            state.active_model.as_deref(),
-        );
-        Ok(state)
+        if let Some(ref state) = self.server_backend_state {
+            Ok(state.clone())
+        } else {
+            Err("Cargando estado del servidor...".into())
+        }
     }
 
     /// POST /api/backend/set-model-context, then refresh cached backend state.

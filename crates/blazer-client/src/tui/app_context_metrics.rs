@@ -126,21 +126,21 @@ impl App {
 
     /// Pre-compute and cache context metrics. Call once per frame before rendering.
     pub(super) fn update_context_caches(&mut self) {
-        let max_ctx = self.resolved_max_context_tokens_uncached();
+        let max_ctx = self.resolved_max_context_tokens();
         self.cached_max_context_tokens = Some(max_ctx);
 
         // Cache session entries (avoids disk I/O + message conversion per frame).
-        let entries = self.session_entries_for_current_context_uncached();
+        let entries = self.session_entries_for_current_context();
         let msg_count = self.active_session().map_or(0, |s| s.messages.len());
         self.cached_session_entries_msg_count = msg_count;
         self.cached_session_entries = Some(entries);
 
         // Cache system prompt (avoids rebuilding tool defs + permission prompt per frame).
-        let conn_mode = Self::resolved_connection_mode();
-        let session_mode = self
-            .active_session()
-            .map_or("chat".to_string(), |s| s.mode.clone());
-        if let Some(prompt) = self.current_system_prompt_for_metrics_uncached() {
+        if let Some(prompt) = self.current_system_prompt_for_metrics() {
+            let conn_mode = Self::resolved_connection_mode();
+            let session_mode = self
+                .active_session()
+                .map_or("chat".to_string(), |s| s.mode.clone());
             self.cached_system_prompt_connection_mode = Some(conn_mode);
             self.cached_system_prompt_session_mode = Some(session_mode);
             self.cached_system_prompt_for_metrics = Some(prompt);

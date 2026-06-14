@@ -8,7 +8,7 @@ use crate::tui::session_state::TuiSessionState;
 use crate::tui::theme::Theme;
 use crate::tui::utils::*;
 use crate::tui::App;
-use blazer_common::{MessageRole, ToolStatus, ToolType};
+use blazer_common::{ChatMessage, MessageRole, ToolStatus, ToolType};
 use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
@@ -39,19 +39,21 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     let mut lines: Vec<Line> = Vec::new();
     let mut current_y: u16 = 0;
     app.selectable_chat_area = Some(inner);
-    let messages: Vec<_> = session.map(|s| s.messages.clone()).unwrap_or_default();
-    let show_thinking = session.map_or(false, |s| s.show_thinking);
-    let collapsed_thinking: std::collections::HashSet<String> = session
-        .map_or(std::collections::HashSet::new(), |s| {
-            s.collapsed_thinking.clone()
-        });
-    let collapsed_tools: std::collections::HashSet<String> = session
-        .map_or(std::collections::HashSet::new(), |s| {
-            s.collapsed_tools.clone()
-        });
-    drop(session);
 
-    for msg in &messages {
+    let empty_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let collapsed_thinking = session.map(|s| &s.collapsed_thinking).unwrap_or(&empty_set);
+    let collapsed_tools = session.map(|s| &s.collapsed_tools).unwrap_or(&empty_set);
+
+    let empty_messages: Vec<ChatMessage> = Vec::new();
+    let messages = session.map(|s| &s.messages).unwrap_or(&empty_messages);
+
+    let mut clickable_regions = Vec::new();
+    let frame_count = app.frame_count;
+    let approval_selected = app.approval_selected;
+    let deny_input = app.deny_input.clone();
+    let deny_input_cursor = app.deny_input_cursor;
+
+    for msg in messages {
         // Separator between messages
         if !lines.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -117,7 +119,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 let scroll_offset = session.map_or(0, |s| s.scroll_offset);
                 let screen_y = current_y as i32 - scroll_offset as i32;
                 if screen_y >= 0 && (screen_y as u16) < inner.height {
-                    app.clickable_regions.push(ClickableRegion {
+                    clickable_regions.push(ClickableRegion {
                         rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
                         action: ClickAction::ToggleThinking(msg.id.clone()),
                     });
@@ -222,17 +224,17 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
 
             // Clickable regions at actual character positions (not hardcoded to right edge)
             let screen_y =
-                current_y as i32 - app.active_session().map_or(0, |s| s.scroll_offset) as i32;
+                current_y as i32 - session.map_or(0, |s| s.scroll_offset) as i32;
             if screen_y >= 0 && (screen_y as u16) < inner.height {
                 // All tool results are clickable to open the full modal
-                app.clickable_regions.push(ClickableRegion {
+                clickable_regions.push(ClickableRegion {
                     rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
                     action: ClickAction::OpenToolModal(tool.clone()),
                 });
                 // Non-read-only tools also get a toggle region for inline expand
                 if !is_read_only {
                     let toggle_width = diff_x_offset.saturating_sub(2);
-                    app.clickable_regions.push(ClickableRegion {
+                    clickable_regions.push(ClickableRegion {
                         rect: Rect::new(
                             inner.x,
                             inner.y + screen_y as u16,
@@ -408,9 +410,9 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                             ),
                         ]);
                         let screen_y = current_y as i32
-                            - app.active_session().map_or(0, |s| s.scroll_offset) as i32;
+                            - session.map_or(0, |s| s.scroll_offset) as i32;
                         if screen_y >= 0 && (screen_y as u16) < inner.height {
-                            app.clickable_regions.push(ClickableRegion {
+                            clickable_regions.push(ClickableRegion {
                                 rect: Rect::new(
                                     inner.x,
                                     inner.y + screen_y as u16,
@@ -495,7 +497,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         // mirroring the input-area chips and the tool-result image chip.
         if is_user && !msg.attachments.is_empty() {
             let screen_y = current_y as i32
-                - app.active_session().map_or(0, |s| s.scroll_offset) as i32;
+                - session.map_or(0, |s| s.scroll_offset) as i32;
             let on_screen = screen_y >= 0 && (screen_y as u16) < inner.height;
             let lead = "  ";
             let mut x_offset = inner.x + display_width(lead) as u16;
@@ -509,7 +511,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 ));
                 if on_screen {
                     if let Some(path) = att.relative_path.clone() {
-                        app.clickable_regions.push(ClickableRegion {
+                        clickable_regions.push(ClickableRegion {
                             rect: Rect::new(x_offset, inner.y + screen_y as u16, label_width, 1),
                             action: ClickAction::OpenImagePreview(path),
                         });
@@ -526,8 +528,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     }
 
     // Streaming — only show block when there is actually something to display
-    if let Some(stream) = app
-        .active_session()
+    if let Some(stream) = session
         .and_then(|s| s.streaming_response.as_ref())
     {
         let has_content = !stream.thinking.is_empty()
@@ -554,7 +555,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             ]));
             current_y += 1;
 
-            if app.active_session().map_or(false, |s| s.show_thinking)
+            if session.map_or(false, |s| s.show_thinking)
                 && !stream.thinking.is_empty()
             {
                 // First line: "▼ Thinking..." header
@@ -657,7 +658,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 push_stream_lines(&mut lines, &mut current_y, content);
             }
 
-            let (cursor_char, cursor_style) = if app.frame_count % 20 < 10 {
+            let (cursor_char, cursor_style) = if frame_count % 20 < 10 {
                 ("▌", Style::default().fg(theme.accent))
             } else {
                 ("▌", Style::default().fg(theme.bg))
@@ -671,13 +672,12 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     }
 
     // ── Pending approval prompt (estilo Gemini CLI) ──────────────────
-    if app
-        .active_session()
+    if session
         .map_or(true, |s| s.pending_approvals.is_empty())
     {
     } else {
         let (tool_name, tool_icon, path) = {
-            let a = &app.active_session().unwrap().pending_approvals[0];
+            let a = &session.unwrap().pending_approvals[0];
             let icon = ToolType::from_name(&a.tool_name)
                 .map(|t| t.icon().to_string())
                 .unwrap_or_else(|| "⚙".to_string());
@@ -719,7 +719,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             ("3", "No, explain why not"),
         ];
         for (i, (num, label)) in option_labels.iter().enumerate() {
-            let is_sel = app.approval_selected == i;
+            let is_sel = approval_selected == i;
             let line = if is_sel {
                 Line::from(vec![Span::styled(
                     format!("  ● {}  {:<22}", num, label),
@@ -733,9 +733,9 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             };
             // Register click region for this option
             let screen_y =
-                current_y as i32 - app.active_session().map_or(0, |s| s.scroll_offset) as i32;
+                current_y as i32 - session.map_or(0, |s| s.scroll_offset) as i32;
             if screen_y >= 0 && (screen_y as u16) < inner.height {
-                app.clickable_regions.push(ClickableRegion {
+                clickable_regions.push(ClickableRegion {
                     rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
                     action: ClickAction::SelectApproval(i),
                 });
@@ -745,14 +745,14 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         }
 
         // Deny-with-reason input box (shown when option 3 is active)
-        if let Some(ref di) = app.deny_input {
-            let cursor_char = if app.frame_count % 20 < 10 {
+        if let Some(ref di) = deny_input {
+            let cursor_char = if frame_count % 20 < 10 {
                 "█"
             } else {
                 " "
             };
-            let before = &di[..app.deny_input_cursor];
-            let after = &di[app.deny_input_cursor..];
+            let before = &di[..deny_input_cursor];
+            let after = &di[deny_input_cursor..];
             let input_display = format!("{}{}{}", before, cursor_char, after);
             lines.push(Line::from(vec![
                 Span::styled("  ↳ ¿Por qué no? ", Style::default().fg(theme.warning)),
@@ -774,8 +774,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         )]));
         current_y += 1;
     }
-    let question_opt = app
-        .active_session()
+    let question_opt = session
         .and_then(|s| s.pending_user_question.as_ref().cloned());
     if let Some(question) = question_opt {
         lines.push(Line::from(""));
@@ -805,7 +804,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             );
         }
 
-        let scroll_offset = app.active_session().map_or(0, |s| s.scroll_offset);
+        let scroll_offset = session.map_or(0, |s| s.scroll_offset);
 
         // Predefined options
         for (idx, option) in question.options.iter().enumerate() {
@@ -823,7 +822,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             };
             let screen_y = current_y as i32 - scroll_offset as i32;
             if screen_y >= 0 && (screen_y as u16) < inner.height {
-                app.clickable_regions.push(ClickableRegion {
+                clickable_regions.push(ClickableRegion {
                     rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
                     action: ClickAction::SelectUserQuestionOption(idx),
                 });
@@ -855,7 +854,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             };
             let screen_y = current_y as i32 - scroll_offset as i32;
             if screen_y >= 0 && (screen_y as u16) < inner.height {
-                app.clickable_regions.push(ClickableRegion {
+                clickable_regions.push(ClickableRegion {
                     rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
                     action: ClickAction::SelectUserQuestionOption(freeform_idx),
                 });
@@ -865,7 +864,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
 
             // Show text input below when freeform option is selected
             if is_freeform_sel {
-                let cursor_ch = if app.frame_count % 20 < 10 {
+                let cursor_ch = if frame_count % 20 < 10 {
                     "█"
                 } else {
                     " "
@@ -908,44 +907,35 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     let visible_height = inner.height as usize;
     let max_scroll = total_visual_lines.saturating_sub(visible_height);
 
-    // If we were at the bottom before (e.g. after resize), stay at the bottom
+    // Compute scroll position locally using immutable reads
     let prev_max = app.scroll_area.as_ref().map(|s| s.max_scroll);
-    let current_scroll = {
-        let s = app.active_session();
-        s.map_or(0, |sess| sess.scroll_offset)
-    };
+    let current_scroll = session.map_or(0, |sess| sess.scroll_offset);
+    let mut final_scroll = current_scroll;
     if let Some(pm) = prev_max {
         if current_scroll >= pm {
-            if let Some(s) = app.active_session_mut() {
-                s.scroll_offset = max_scroll;
-            }
+            final_scroll = max_scroll;
         }
     }
-
-    let current_scroll = {
-        let s = app.active_session();
-        s.map_or(0, |sess| sess.scroll_offset)
-    };
-    if current_scroll == usize::MAX {
-        if let Some(s) = app.active_session_mut() {
-            s.scroll_offset = max_scroll;
-        }
+    if final_scroll == usize::MAX {
+        final_scroll = max_scroll;
     } else {
-        if let Some(s) = app.active_session_mut() {
-            s.scroll_offset = s.scroll_offset.min(max_scroll);
-        }
+        final_scroll = final_scroll.min(max_scroll);
     }
 
-    let final_scroll = {
-        let s = app.active_session();
-        s.map_or(0, |sess| sess.scroll_offset)
-    };
+    // Drop session borrow so we can mutably borrow app after rendering
+    drop(session);
+
     f.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .scroll((final_scroll.min(u16::MAX as usize) as u16, 0)),
         inner,
     );
+
+    // Now that lines are dropped, we can mutably borrow app to persist the final scroll offset
+    if let Some(s) = app.active_session_mut() {
+        s.scroll_offset = final_scroll;
+    }
 
     // Store scroll info for click handling
     app.scroll_area = Some(ScrollArea {
@@ -954,6 +944,8 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         visible_height,
         max_scroll,
     });
+
+    app.clickable_regions = clickable_regions;
 
     // ── Scrollbar proporcional (custom) ───────────────────────────────
     if total_visual_lines > visible_height {

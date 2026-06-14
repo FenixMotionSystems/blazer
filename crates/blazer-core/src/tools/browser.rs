@@ -298,6 +298,11 @@ pub mod session {
             let _ = std::fs::create_dir_all(&user_data_dir);
             let _ = std::fs::remove_file(user_data_dir.join("SingletonLock"));
 
+            let is_edge = {
+                let path_str = chrome_path.to_string_lossy().to_lowercase();
+                path_str.contains("msedge") || path_str.contains("edge")
+            };
+
             let mut builder = BrowserConfig::builder()
                 .chrome_executable(chrome_path)
                 .user_data_dir(&user_data_dir);
@@ -305,6 +310,18 @@ pub mod session {
             if !headless {
                 builder = builder.with_head().arg("--start-minimized");
             }
+
+            #[cfg(target_os = "windows")]
+            {
+                if is_edge {
+                    builder = builder
+                        .arg("--disable-features=msStartupBoost")
+                        .arg("--no-first-run")
+                        .arg("--disable-background-networking");
+                }
+                builder = builder.arg("--disable-gpu");
+            }
+
             let config = builder
                 .build()
                 .map_err(|e| anyhow::anyhow!("Failed to build browser config: {}", e))?;
