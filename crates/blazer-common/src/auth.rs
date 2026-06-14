@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -58,25 +58,23 @@ fn default_auth_store_path() -> Option<PathBuf> {
         .or_else(|| home_dir().map(|home| home.join(".blazer").join("auth.json")))
 }
 
-fn write_auth_store(path: &PathBuf, store: &AuthStore) -> Result<()> {
+/// Write `contents` to `path` securely: create a sibling temp file with mode
+/// 0600 FROM THE START (so secrets are never momentarily world-readable, as they
+/// would be if we wrote with the umask then chmod'd), then atomically rename over
+/// the target — which also makes the update crash-safe (a partial write can't
+/// corrupt the file). Use for ANY on-disk secret: API keys, OAuth tokens, etc.
+pub fn write_secret_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating auth store dir {}", parent.display()))?;
+        std::fs::create_dir_all(parent)?;
     }
-
-    let payload = serde_json::to_string_pretty(store).context("serializing auth store to json")?;
-
-    // Write to a sibling temp file created with 0600 FROM THE START (so the
-    // secrets are never momentarily world-readable, as they were when we wrote
-    // then chmod'd), then atomically rename over the target. The rename also
-    // makes the update crash-safe — a partial write can't corrupt auth.json.
     let dir = path
         .parent()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    let tmp = dir.join(format!(".auth-{}.tmp", std::process::id()));
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("secret");
+    let tmp = dir.join(format!(".{}.{}.tmp", file_name, std::process::id()));
 
-    let write_result = (|| -> Result<()> {
+    let result = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -85,25 +83,27 @@ fn write_auth_store(path: &PathBuf, store: &AuthStore) -> Result<()> {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = opts
-            .open(&tmp)
-            .with_context(|| format!("creating temp auth store {}", tmp.display()))?;
-        file.write_all(payload.as_bytes())
-            .with_context(|| format!("writing temp auth store {}", tmp.display()))?;
+        let mut file = opts.open(&tmp)?;
+        file.write_all(contents)?;
         file.sync_all().ok();
         Ok(())
     })();
 
-    if let Err(e) = write_result {
+    if let Err(e) = result {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("replacing auth store {}", path.display()));
+        return Err(e);
     }
+    Ok(())
+}
 
+fn write_auth_store(path: &PathBuf, store: &AuthStore) -> Result<()> {
+    let payload = serde_json::to_string_pretty(store).context("serializing auth store to json")?;
+    write_secret_file(path, payload.as_bytes())
+        .with_context(|| format!("writing auth store {}", path.display()))?;
     Ok(())
 }
 
@@ -373,5 +373,24 @@ mod tests {
         unsafe {
             std::env::remove_var("CODEX_AUTH_FILE");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_secret_file_creates_owner_only_and_overwrites() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token.json");
+
+        write_secret_file(&path, b"{\"access_token\":\"s1\"}").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "secret file must be 0600, got {:o}", mode);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"access_token\":\"s1\"}");
+
+        // Atomic overwrite keeps 0600 and replaces contents.
+        write_secret_file(&path, b"{\"access_token\":\"s2\"}").unwrap();
+        let mode2 = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode2, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"access_token\":\"s2\"}");
     }
 }

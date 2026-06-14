@@ -69,11 +69,10 @@ impl GithubState {
     }
 
     pub fn save(&self) -> Result<()> {
-        if let Some(parent) = self.storage_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(&self.accounts)?;
-        std::fs::write(&self.storage_path, json)?;
+        // GitHub access tokens are secrets — write 0600 atomically (was a plain
+        // world-readable fs::write).
+        blazer_common::auth::write_secret_file(&self.storage_path, json.as_bytes())?;
         Ok(())
     }
 
