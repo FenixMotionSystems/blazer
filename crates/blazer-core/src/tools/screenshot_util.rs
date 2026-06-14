@@ -37,9 +37,18 @@ pub fn downscale_to_pixel_budget(
 ) -> anyhow::Result<(Vec<u8>, u32, u32)> {
     use image::ImageReader;
 
-    let img = ImageReader::new(Cursor::new(image_bytes))
-        .with_guessed_format()?
-        .decode()?;
+    // Guard against decompression bombs: a tiny file can declare enormous
+    // dimensions and OOM during decode (this runs server-side on attachment/repo
+    // images too). Cap the decode allocation and the declared dimensions; a
+    // legitimate large photo/screenshot stays well under this and is then
+    // downscaled to the pixel budget below.
+    let mut reader = ImageReader::new(Cursor::new(image_bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    limits.max_image_width = Some(50_000);
+    limits.max_image_height = Some(50_000);
+    reader.limits(limits);
+    let img = reader.decode()?;
 
     let (w, h) = (img.width(), img.height());
     let pixels = w as u64 * h as u64;
