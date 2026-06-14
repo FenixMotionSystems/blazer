@@ -3035,6 +3035,15 @@ async fn handle_client_message(
         }
 
         ClientMessage::LoadSession { id, surface } => {
+            if !blazer_core::is_safe_session_id(&id) {
+                let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                    &ServerMessage::Error {
+                        message: format!("Invalid session id '{}'", id),
+                        session_id: String::new(),
+                    },
+                )?));
+                return Ok(());
+            }
             match load_protocol_session(&sessions_dir_for_surface(&state.config, surface), &id)? {
                 Some((session, messages)) => {
                     let _ = tx.send(WsMessage::Text(serde_json::to_string(
@@ -3080,6 +3089,15 @@ async fn handle_client_message(
             preview,
             surface,
         } => {
+            if !blazer_core::is_safe_session_id(&id) {
+                let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                    &ServerMessage::Error {
+                        message: format!("Invalid session id '{}'", id),
+                        session_id: String::new(),
+                    },
+                )?));
+                return Ok(());
+            }
             let dir = sessions_dir_for_surface(&state.config, surface);
             let path = blazer_core::session_file_path(&dir, &id);
             if !path.exists() {
@@ -3103,6 +3121,15 @@ async fn handle_client_message(
         }
 
         ClientMessage::DeleteSession { id, surface } => {
+            if !blazer_core::is_safe_session_id(&id) {
+                let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                    &ServerMessage::Error {
+                        message: format!("Invalid session id '{}'", id),
+                        session_id: String::new(),
+                    },
+                )?));
+                return Ok(());
+            }
             let dir = sessions_dir_for_surface(&state.config, surface);
             cleanup_autonomous_repo_context(&state.config, &id);
             let sess_dir = blazer_core::session_dir(&dir, &id);
@@ -3192,6 +3219,15 @@ async fn handle_client_message(
             snapshot_id,
             up_to,
         } => {
+            if !blazer_core::is_safe_session_id(&session_id) {
+                let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                    &ServerMessage::Error {
+                        message: format!("Invalid session id '{}'", session_id),
+                        session_id: String::new(),
+                    },
+                )?));
+                return Ok(());
+            }
             // Use the canonical sessions dir for this surface. Workspace for
             // the shadow git repo is the configured worktrees root.
             let dir = sessions_dir_for_surface(&state.config, None);

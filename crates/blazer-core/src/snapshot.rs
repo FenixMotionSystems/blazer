@@ -162,6 +162,7 @@ impl SnapshotManager {
     ///
     /// Compares the snapshot's commit against its parent (`id~1..id`).
     pub fn diff(&self, snapshot_id: &str) -> Result<String, SnapshotError> {
+        ensure_safe_snapshot_id(snapshot_id)?;
         self.git(&["diff", &format!("{}~1..{}", snapshot_id, snapshot_id)])
     }
 
@@ -170,6 +171,7 @@ impl SnapshotManager {
     /// Uses `git revert --no-commit` followed by a commit so the revert
     /// itself is recorded in the shadow history.
     pub fn revert(&self, snapshot_id: &str) -> Result<(), SnapshotError> {
+        ensure_safe_snapshot_id(snapshot_id)?;
         self.git(&["revert", "--no-commit", snapshot_id])?;
         self.git(&["commit", "-m", &format!("revert: {}", snapshot_id)])?;
         Ok(())
@@ -181,6 +183,7 @@ impl SnapshotManager {
     /// to the state they were in at the given snapshot. The rollback is
     /// recorded as a new commit in the shadow repo.
     pub fn rollback_to(&self, snapshot_id: &str) -> Result<(), SnapshotError> {
+        ensure_safe_snapshot_id(snapshot_id)?;
         self.git(&["checkout", snapshot_id, "--", "."])?;
         self.git(&["commit", "-m", &format!("rollback to: {}", snapshot_id)])?;
         Ok(())
@@ -280,6 +283,23 @@ fn parse_snapshot_log(log: &str) -> Result<Vec<Snapshot>, SnapshotError> {
     Ok(snapshots)
 }
 
+/// A snapshot id must be a git object hash (hex). Reject anything else so a
+/// client-supplied id (e.g. the WS `RevertToSnapshot` message) can't smuggle
+/// git options like `--output=…` into `git checkout/diff/revert <id>`.
+fn ensure_safe_snapshot_id(id: &str) -> Result<(), SnapshotError> {
+    let trimmed = id.trim();
+    let ok =
+        (7..=64).contains(&trimmed.len()) && trimmed.chars().all(|c| c.is_ascii_hexdigit());
+    if ok {
+        Ok(())
+    } else {
+        Err(SnapshotError::GitExec(format!(
+            "refusing unsafe snapshot id '{}'",
+            id
+        )))
+    }
+}
+
 /// Errors that can occur during snapshot operations.
 #[derive(Debug)]
 pub enum SnapshotError {
@@ -322,6 +342,19 @@ impl std::error::Error for SnapshotError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_unsafe_snapshot_ids() {
+        // Valid git hashes (short and full) pass.
+        assert!(ensure_safe_snapshot_id("a1b2c3d").is_ok());
+        assert!(ensure_safe_snapshot_id("0123456789abcdef0123456789abcdef01234567").is_ok());
+        // Anything that could be a git option or path is rejected.
+        assert!(ensure_safe_snapshot_id("--output=/etc/passwd").is_err());
+        assert!(ensure_safe_snapshot_id("-x").is_err());
+        assert!(ensure_safe_snapshot_id("../../etc").is_err());
+        assert!(ensure_safe_snapshot_id("").is_err());
+        assert!(ensure_safe_snapshot_id("HEAD").is_err());
+    }
 
     fn tmpdir() -> std::path::PathBuf {
         let id = format!("blazer-snapshot-test-{}", uuid::Uuid::new_v4());
