@@ -291,6 +291,15 @@ pub async fn load_session_file(
     session_id: &str,
     file_id: &str,
 ) -> Result<SessionFileRecord> {
+    // Both reach here from client input (attachment ids in WS messages / the
+    // put-attachment tool). Reject traversal before joining onto the path —
+    // attachments_dir does no sanitization.
+    if !blazer_core::is_safe_session_id(session_id) {
+        anyhow::bail!("invalid session id: {session_id}");
+    }
+    if !blazer_core::is_safe_session_id(file_id) {
+        anyhow::bail!("invalid attachment id: {file_id}");
+    }
     let path = attachments_dir(base_dir, session_id).join(format!("{}.json", file_id));
     let content = fs::read_to_string(&path)
         .await
@@ -302,6 +311,9 @@ pub async fn list_session_files(
     base_dir: &Path,
     session_id: &str,
 ) -> Result<Vec<SessionFileRecord>> {
+    if !blazer_core::is_safe_session_id(session_id) {
+        anyhow::bail!("invalid session id: {session_id}");
+    }
     let dir = attachments_dir(base_dir, session_id);
     if !dir.exists() {
         return Ok(Vec::new());
@@ -397,6 +409,9 @@ pub async fn list_session_artifacts(
     base_dir: &Path,
     session_id: &str,
 ) -> Result<Vec<SessionArtifactRecord>> {
+    if !blazer_core::is_safe_session_id(session_id) {
+        anyhow::bail!("invalid session id: {session_id}");
+    }
     let dir = artifacts_dir(base_dir, session_id);
     if !dir.exists() {
         return Ok(Vec::new());

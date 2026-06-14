@@ -128,6 +128,12 @@ impl SessionStore {
     /// Layout: `base_dir/<session_id>/conversation.jsonl`
     /// NOTE: Does NOT touch the filesystem until the first `append` or `append_metadata`.
     pub fn new_in_dir(base_dir: impl AsRef<Path>, session_id: &str) -> anyhow::Result<Self> {
+        // Root guard: session_dir/session_file_path do no sanitization, and ids
+        // can reach here from client input (WS messages, HTTP path params). A
+        // `../`-laden id would write a transcript outside the sessions dir.
+        if !is_safe_session_id(session_id) {
+            anyhow::bail!("invalid session id: {session_id}");
+        }
         let base_dir = base_dir.as_ref().to_path_buf();
         let path = session_file_path(&base_dir, session_id);
         Ok(Self {
@@ -685,6 +691,11 @@ pub fn load_protocol_session(
     base_dir: &Path,
     session_id: &str,
 ) -> Result<Option<(ProtocolSession, Vec<ProtocolChatMessage>)>> {
+    // Root guard against path traversal from client-supplied ids (WS LoadSession,
+    // HTTP path params). An unsafe id is simply "not found".
+    if !is_safe_session_id(session_id) {
+        return Ok(None);
+    }
     let path = session_file_path(base_dir, session_id);
     if !path.exists() {
         return Ok(None);
