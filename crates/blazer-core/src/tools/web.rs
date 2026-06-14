@@ -317,13 +317,23 @@ pub async fn web_fetch(args: &Value, exa_key: Option<&str>) -> anyhow::Result<St
         }
     }
 
-    let bytes = response.bytes().await?;
-    if bytes.len() > MAX_RESPONSE_BYTES {
-        return Err(anyhow::anyhow!(
-            "web_fetch response too large ({} bytes, limit {} bytes)",
-            bytes.len(),
-            MAX_RESPONSE_BYTES
-        ));
+    // Stream the body with a hard cap so a server that omits/lies about
+    // Content-Length (or uses chunked encoding) can't force us to buffer an
+    // arbitrarily large response into memory before the size check — that would
+    // be an OOM DoS, and web_fetch also runs server-side. Caps RAM at
+    // MAX_RESPONSE_BYTES + one chunk.
+    use futures::StreamExt;
+    let mut stream = response.bytes_stream();
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err(anyhow::anyhow!(
+                "web_fetch response too large (limit {} bytes)",
+                MAX_RESPONSE_BYTES
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
     }
 
     let text = String::from_utf8_lossy(&bytes).to_string();
