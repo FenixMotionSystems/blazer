@@ -10,6 +10,7 @@ use axum::{
         DefaultBodyLimit, Json, Multipart, Path, Query, State,
     },
     http::StatusCode,
+    middleware,
     response::IntoResponse,
     routing::{delete, get, post, put},
     Router,
@@ -42,6 +43,7 @@ use tower_http::{
 };
 use tracing::{debug, error, info, warn};
 
+mod api_auth;
 mod backend;
 mod coder;
 mod config;
@@ -95,6 +97,7 @@ pub struct AppState {
     pub github: Arc<RwLock<github::GithubState>>,
     pub coder_manager: Arc<coder::CoderManager>,
     pub session_manager: Arc<SessionManager>,
+    pub api_token: api_auth::ApiToken,
 }
 
 #[derive(Clone, Debug)]
@@ -777,6 +780,11 @@ async fn main() -> Result<()> {
         });
     }
 
+    let api_token = api_auth::from_env();
+    if api_token.is_none() {
+        warn!("BLAZER_API_TOKEN unset; HTTP API and WebSocket accept unauthenticated requests");
+    }
+
     let state = AppState {
         config: config.clone(),
         backend,
@@ -788,6 +796,7 @@ async fn main() -> Result<()> {
         ))),
         coder_manager: Arc::new(coder::CoderManager::new()),
         session_manager: Arc::new(SessionManager::new()),
+        api_token: api_token.clone(),
     };
 
     // Background: migrate sessions from old workspace-scoped paths + prune on startup.
@@ -857,8 +866,9 @@ async fn main() -> Result<()> {
     let serve_dir = ServeDir::new(&web_dir)
         .not_found_service(ServeFile::new(format!("{}/index.html", web_dir)));
 
-    let app = Router::new()
-        .route("/health", get(health_handler))
+    let state = Arc::new(state);
+
+    let protected = Router::new()
         .route("/api/capabilities", get(capabilities_handler))
         .route("/api/backend", get(backend_handler))
         .route("/api/backend/select", post(select_backend_handler))
@@ -931,11 +941,18 @@ async fn main() -> Result<()> {
         .route("/api/coder/jobs", get(list_coder_jobs_handler))
         .route("/api/coder/jobs/:id", get(get_coder_job_handler))
         .route("/api/coder/jobs/:id/cancel", post(cancel_coder_job_handler))
+        .layer(middleware::from_fn(move |req, next| {
+            api_auth::require_token(api_token.clone(), req, next)
+        }));
+
+    let app = Router::new()
+        .route("/health", get(health_handler))
         .route("/ws/chat", get(ws_chat_handler))
-        .with_state(Arc::new(state))
-        .layer(cors)
+        .merge(protected)
         // Fallback: anything not matched above → static files
-        .fallback_service(serve_dir);
+        .fallback_service(serve_dir)
+        .with_state(state)
+        .layer(cors);
 
     let addr = format!("{}:{}", config.server.host, config.server.port);
     info!("Codex server listening on {}", addr);
@@ -2772,9 +2789,19 @@ async fn download_artifact_handler(
 
 async fn ws_chat_handler(
     ws: WebSocketUpgrade,
+    Query(auth): Query<WebSocketAuthQuery>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
+    if !api_auth::query_token_is_valid(&state.api_token, auth.token.as_deref()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     ws.on_upgrade(move |socket| handle_socket(socket, state))
+        .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct WebSocketAuthQuery {
+    token: Option<String>,
 }
 
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {

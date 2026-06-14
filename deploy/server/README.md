@@ -67,9 +67,15 @@ Create `.env.local` next to the compose file (not committed to git):
 ANTHROPIC_API_KEY=sk-ant-...
 OPENAI_API_KEY=sk-...
 EXA_API_KEY=...
+BLAZER_API_TOKEN=<output of openssl rand -hex 32>
 ```
 
 The compose file loads it automatically via `env_file`.
+
+`BLAZER_API_TOKEN` protects every HTTP API route and `/ws/chat`; `/health` and the
+static web app remain public. Configure the same token in the web/desktop
+connection settings before enabling it on the server. The TUI reads it from the
+environment or from `AuthStore` under provider id `blazer-server`.
 
 ## Ports
 

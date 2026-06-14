@@ -8,6 +8,8 @@ use tracing::warn;
 /// Reserved `AuthStore` provider id under which the Exa web-search API key is stored.
 /// Not an inference provider — a tool credential that happens to reuse the same store.
 pub const EXA_PROVIDER_ID: &str = "exa";
+/// Reserved `AuthStore` provider id for the bearer token used by blazer-server.
+pub const BLAZER_SERVER_PROVIDER_ID: &str = "blazer-server";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

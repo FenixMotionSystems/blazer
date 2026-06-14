@@ -1,6 +1,37 @@
 use super::*;
 
 impl App {
+    pub(super) fn server_api_token() -> Option<String> {
+        std::env::var("BLAZER_API_TOKEN")
+            .ok()
+            .map(|token| token.trim().to_string())
+            .filter(|token| !token.is_empty())
+            .or_else(|| {
+                let namespace = Self::current_client_connection()
+                    .ok()
+                    .and_then(|connection| connection.auth_namespace)
+                    .unwrap_or_else(|| "tui".into());
+                let namespaces = blazer_common::auth_lookup_namespaces(Some(&namespace));
+                blazer_common::resolve_provider_api_key(
+                    &namespaces,
+                    blazer_common::BLAZER_SERVER_PROVIDER_ID,
+                )
+            })
+    }
+
+    pub(super) fn server_http_client() -> reqwest::Client {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(token) = Self::server_api_token() {
+            if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token)) {
+                headers.insert(reqwest::header::AUTHORIZATION, value);
+            }
+        }
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .expect("valid blazer-server HTTP client configuration")
+    }
+
     pub(super) fn resolved_server_url() -> String {
         Self::current_client_connection()
             .ok()
@@ -69,16 +100,21 @@ impl App {
             format!("http://{}", normalized)
         };
 
-        if with_scheme.ends_with("/ws/chat") {
-            return with_scheme
+        let ws_url = if with_scheme.ends_with("/ws/chat") {
+            with_scheme
+                .replacen("https://", "wss://", 1)
+                .replacen("http://", "ws://", 1)
+        } else {
+            let ws_base = with_scheme
                 .replacen("https://", "wss://", 1)
                 .replacen("http://", "ws://", 1);
-        }
+            format!("{}/ws/chat", ws_base)
+        };
 
-        let ws_base = with_scheme
-            .replacen("https://", "wss://", 1)
-            .replacen("http://", "ws://", 1);
-        format!("{}/ws/chat", ws_base)
+        match Self::server_api_token() {
+            Some(token) => format!("{}?token={}", ws_url, urlencoding::encode(&token)),
+            None => ws_url,
+        }
     }
 
     pub(super) fn active_provider_config() -> std::result::Result<ProviderConfig, String> {
@@ -112,7 +148,7 @@ impl App {
         let base = Self::server_http_base_url(server_url);
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async move {
-                let res = reqwest::Client::new()
+                let res = Self::server_http_client()
                     .get(format!("{}/api/backend", base))
                     .send()
                     .await
@@ -149,7 +185,7 @@ impl App {
                     "providerId": provider_id,
                     "modelName": model_name,
                 });
-                let res = reqwest::Client::new()
+                let res = Self::server_http_client()
                     .post(format!("{}/api/backend/select", base))
                     .json(&payload)
                     .send()
@@ -181,7 +217,7 @@ impl App {
                 let payload = serde_json::json!({
                     "providerId": provider_id,
                 });
-                let res = reqwest::Client::new()
+                let res = Self::server_http_client()
                     .post(format!("{}/api/backend/refresh-models", base))
                     .json(&payload)
                     .send()
@@ -222,7 +258,7 @@ impl App {
                         serde_json::Value::String(String::new()),
                     );
                 }
-                let res = reqwest::Client::new()
+                let res = Self::server_http_client()
                     .post(format!("{}/api/backend/routes", base))
                     .json(&serde_json::Value::Object(payload))
                     .send()
@@ -261,7 +297,7 @@ impl App {
                     "providerId": provider_id,
                     "reasoningEffort": reasoning_effort,
                 });
-                let res = reqwest::Client::new()
+                let res = Self::server_http_client()
                     .post(format!("{}/api/backend/update", base))
                     .json(&payload)
                     .send()
@@ -346,7 +382,7 @@ impl App {
         let body = serde_json::json!({
             "providerId": provider_id, "model": model, "contextTokens": ctx,
         });
-        let res = reqwest::Client::new()
+        let res = Self::server_http_client()
             .post(format!("{}/api/backend/set-model-context", base.trim_end_matches('/')))
             .json(&body)
             .send()

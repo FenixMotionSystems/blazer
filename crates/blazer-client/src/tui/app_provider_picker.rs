@@ -363,7 +363,7 @@ impl App {
                     "apiKey": api_key,
                     "apiKeyEnv": if api_key.is_empty() { Some("") } else { None },
                 });
-                let res = reqwest::Client::new()
+                let res = Self::server_http_client()
                     .post(format!("{}/api/backend/update", base))
                     .json(&payload)
                     .send()
@@ -395,7 +395,7 @@ impl App {
                 let payload = serde_json::json!({
                     "id": provider_id,
                 });
-                let res = reqwest::Client::new()
+                let res = Self::server_http_client()
                     .post(format!("{}/api/backend/remove-provider", base))
                     .json(&payload)
                     .send()
@@ -431,7 +431,7 @@ impl App {
                     "id": provider_id,
                     "apiKey": api_key,
                 });
-                let res = reqwest::Client::new()
+                let res = Self::server_http_client()
                     .post(format!("{}/api/backend/add-provider", base))
                     .json(&payload)
                     .send()

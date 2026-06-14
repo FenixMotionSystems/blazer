@@ -4,7 +4,7 @@
   import AttachPopover      from '$lib/components/ui/AttachPopover.svelte';
   import { sendChatMessage, stopGeneration } from '$lib/stores/ws.svelte';
   import { app, requestChatSearchFocus, ensureActiveChatSessionId, updateActiveChatSession } from '$lib/stores/app.svelte';
-  import { conn } from '$lib/stores/connection.svelte';
+  import { conn, serverAssetUrl, serverFetch } from '$lib/stores/connection.svelte';
   import type { AttachType, Attachment } from '$lib/types';
 
   let text = $state('');
@@ -53,10 +53,10 @@
     pending = pending.filter((_, idx) => idx !== i);
   }
   function attachmentPreviewUrl(att: Attachment): string | undefined {
-    if (att.previewUrl) return att.previewUrl;
+    if (att.previewUrl) return serverAssetUrl(att.previewUrl);
     if (!att.id || !app.activeChatId) return undefined;
     const base = conn.config.serverUrl.replace(/\/$/, '');
-    return `${base}/api/files/download/${app.activeChatId}/${att.id}`;
+    return serverAssetUrl(`${base}/api/files/download/${app.activeChatId}/${att.id}`);
   }
   function previewAtt(att: Attachment) {
     if (att.type !== 'img' && att.type !== 'pdf' && att.type !== 'aud') return;
@@ -96,7 +96,7 @@
     }
 
     try {
-      const res = await fetch(`${conn.config.serverUrl.replace(/\/$/, '')}/api/files/upload/${sessionId}`, {
+      const res = await serverFetch(`${conn.config.serverUrl.replace(/\/$/, '')}/api/files/upload/${sessionId}`, {
         method: 'POST',
         body: formData
       });

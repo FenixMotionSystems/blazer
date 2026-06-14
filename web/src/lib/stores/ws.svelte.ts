@@ -10,7 +10,7 @@ import {
   setChatSessionMetadata,
   updateActiveChatSession,
 } from './app.svelte';
-import { conn, directBaseUrl, isServerMode as isServerConnectionMode, openAiCompatUrl } from './connection.svelte';
+import { conn, directBaseUrl, isServerMode as isServerConnectionMode, openAiCompatUrl, serverFetch, serverWebSocketUrl } from './connection.svelte';
 import { buildPromptProfile } from '$lib/promptProfiles';
 
 export type WsStatus = 'idle' | 'connecting' | 'connected' | 'error' | 'closed';
@@ -513,7 +513,7 @@ async function runMetadataCompletion(system: string, prompt: string): Promise<st
     return body.choices?.[0]?.message?.content?.trim() ?? '';
   }
 
-  const response = await fetch(`${conn.config.serverUrl.replace(/\/$/, '')}/api/backend/complete`, {
+  const response = await serverFetch(`${conn.config.serverUrl.replace(/\/$/, '')}/api/backend/complete`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -597,9 +597,7 @@ export function connectWs(): void {
   }
   if (_socket?.readyState === WebSocket.OPEN || _socket?.readyState === WebSocket.CONNECTING) return;
 
-  const url = conn.config.serverUrl
-    .replace(/^http/, 'ws')
-    .replace(/\/$/, '') + '/ws/chat';
+  const url = serverWebSocketUrl(conn.config.serverUrl);
 
   ws.status = 'connecting';
   _socket = new WebSocket(url);

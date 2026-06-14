@@ -7,6 +7,7 @@
     removeProvider,
     updateBackendConfig,
     updateBackendRoutes,
+    serverFetch,
   } from '$lib/stores/connection.svelte';
 
   const copy = $derived(copyFor(app.locale));
@@ -140,7 +141,7 @@
     if (!backendProviderDraft || !backendModelDraft) return;
     const baseUrl = conn.config.serverUrl.replace(/\/$/, '');
     try {
-      const res = await fetch(`${baseUrl}/api/backend/set-model-context`, {
+      const res = await serverFetch(`${baseUrl}/api/backend/set-model-context`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ providerId: backendProviderDraft, model: backendModelDraft, contextTokens: v }),
@@ -159,7 +160,7 @@
     if (!backendProviderDraft || !backendModelDraft) return;
     const baseUrl = conn.config.serverUrl.replace(/\/$/, '');
     try {
-      const res = await fetch(`${baseUrl}/api/backend/set-model-context`, {
+      const res = await serverFetch(`${baseUrl}/api/backend/set-model-context`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ providerId: backendProviderDraft, model: backendModelDraft, contextTokens: null }),

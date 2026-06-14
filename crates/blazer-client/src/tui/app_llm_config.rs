@@ -289,7 +289,7 @@ impl App {
         Ok(ResolvedLlmConfig {
             endpoint,
             model,
-            api_key: None,
+            api_key: Self::server_api_token(),
             reasoning_effort: None,
         })
     }

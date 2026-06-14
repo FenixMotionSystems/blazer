@@ -1,6 +1,7 @@
 import type { Mode, ChatSession, CoderJob, ChatMessage, GitHubAccount, AgentSession, CanvasSnapshot, CanvasState, CanvasType } from '$lib/types';
 import { createEmptyCanvas } from '$lib/types';
 import { APP_HOST } from '$lib/runtime';
+import { serverFetch } from '$lib/stores/connection.svelte';
 
 export type Locale = 'es' | 'en';
 
@@ -512,13 +513,13 @@ export function toggleLocale(): void {
 }
 
 export function fetchGithubAccounts(): void {
-  fetch('/api/github/accounts')
+  serverFetch('/api/github/accounts')
     .then(r => r.json())
     .then(data => { if (data.accounts) app.githubAccounts = data.accounts; });
 }
 
 export function fetchGithubRepos(login: string): void {
-  fetch(`/api/github/repos/${login}`)
+  serverFetch(`/api/github/repos/${login}`)
     .then(r => r.json())
     .then(data => { if (data.repos) app.githubRepos = data.repos; });
 }
@@ -526,7 +527,7 @@ export function fetchGithubRepos(login: string): void {
 export function fetchGithubBranches(login: string, fullName: string): void {
   if (!fullName.includes('/')) return;
   app.githubBranches = [];
-  fetch(`/api/github/branches/${login}/${fullName}`)
+  serverFetch(`/api/github/branches/${login}/${fullName}`)
     .then(r => {
       if (!r.ok || !r.headers.get('content-type')?.includes('json')) {
         return { branches: [] }; // Server returned HTML or non-OK
@@ -538,7 +539,7 @@ export function fetchGithubBranches(login: string, fullName: string): void {
 }
 
 export function fetchCoderJobs(): void {
-  fetch('/api/coder/jobs')
+  serverFetch('/api/coder/jobs')
     .then(r => r.json())
     .then(data => { if (data.jobs) app.coderJobs = data.jobs; });
 }

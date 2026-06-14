@@ -3,7 +3,7 @@
   import type { AttachType, Attachment } from '$lib/types';
   import { copyFor } from '$lib/i18n';
   import { app, ensureActiveChatSessionId, updateActiveChatSession } from '$lib/stores/app.svelte';
-  import { conn } from '$lib/stores/connection.svelte';
+  import { conn, serverFetch } from '$lib/stores/connection.svelte';
 
   interface Props {
     onAttach: (att: Attachment) => void;
@@ -86,7 +86,7 @@
       }
 
       try {
-        const res = await fetch(`${conn.config.serverUrl.replace(/\/$/, '')}/api/files/upload/${sessionId}`, {
+        const res = await serverFetch(`${conn.config.serverUrl.replace(/\/$/, '')}/api/files/upload/${sessionId}`, {
           method: 'POST',
           body: formData
         });

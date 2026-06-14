@@ -153,6 +153,32 @@ export function persistConfig(): void {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(conn.config));
 }
 
+export function serverAuthHeaders(headers?: HeadersInit): Headers {
+  const authenticated = new Headers(headers);
+  const token = conn.config.apiToken?.trim();
+  if (token) authenticated.set('authorization', `Bearer ${token}`);
+  return authenticated;
+}
+
+export function serverFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+  return fetch(input, { ...init, headers: serverAuthHeaders(init.headers) });
+}
+
+export function serverWebSocketUrl(baseUrl: string): string {
+  const url = new URL(`${normalizeUrl(baseUrl).replace(/^http/, 'ws')}/ws/chat`);
+  const token = conn.config.apiToken?.trim();
+  if (token) url.searchParams.set('token', token);
+  return url.toString();
+}
+
+export function serverAssetUrl(url: string): string {
+  const token = conn.config.apiToken?.trim();
+  if (!token) return url;
+  const authenticated = new URL(url, typeof window === 'undefined' ? 'http://localhost' : window.location.href);
+  authenticated.searchParams.set('token', token);
+  return authenticated.toString();
+}
+
 function normalizeUrl(value: string): string {
   return value.trim().replace(/\/$/, '');
 }
@@ -187,7 +213,7 @@ function normalizeCatalogPreset(input: Partial<DirectProviderPreset> & { default
 export async function refreshProviderCatalog(baseUrl = serverBaseUrl()): Promise<void> {
   if (!baseUrl) return;
 
-  const res = await fetch(`${baseUrl}/api/provider-catalog`, {
+  const res = await serverFetch(`${baseUrl}/api/provider-catalog`, {
     signal: AbortSignal.timeout(5000),
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -288,7 +314,7 @@ export async function fetchBackendState(): Promise<void> {
   }
 
   try {
-    const res = await fetch(`${baseUrl}/api/backend`, { signal: AbortSignal.timeout(5000) });
+    const res = await serverFetch(`${baseUrl}/api/backend`, { signal: AbortSignal.timeout(5000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json() as BackendState & { error?: string };
     if (data.error) throw new Error(data.error);
@@ -304,7 +330,7 @@ export async function selectBackend(providerId: string, modelName?: string): Pro
   const baseUrl = serverBaseUrl();
   if (!baseUrl) return;
 
-  const res = await fetch(`${baseUrl}/api/backend/select`, {
+  const res = await serverFetch(`${baseUrl}/api/backend/select`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -326,7 +352,7 @@ export async function refreshBackendModels(providerId: string): Promise<void> {
   const baseUrl = serverBaseUrl();
   if (!baseUrl) return;
 
-  const res = await fetch(`${baseUrl}/api/backend/refresh-models`, {
+  const res = await serverFetch(`${baseUrl}/api/backend/refresh-models`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ providerId }),
@@ -362,7 +388,7 @@ export async function updateBackendConfig(
   if (patch.apiKey !== undefined) payload.apiKey = patch.apiKey;
   if (patch.apiKeyEnv !== undefined) payload.apiKeyEnv = patch.apiKeyEnv;
 
-  const res = await fetch(`${baseUrl}/api/backend/update`, {
+  const res = await serverFetch(`${baseUrl}/api/backend/update`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -400,7 +426,7 @@ export async function addBackendProvider(input: {
   if (input.apiKey !== undefined) payload.apiKey = input.apiKey;
   if (input.apiKeyEnv !== undefined) payload.apiKeyEnv = input.apiKeyEnv;
 
-  const res = await fetch(`${baseUrl}/api/backend/add-provider`, {
+  const res = await serverFetch(`${baseUrl}/api/backend/add-provider`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
@@ -419,7 +445,7 @@ export async function removeProvider(id: string): Promise<void> {
   const baseUrl = serverBaseUrl();
   if (!baseUrl) return;
 
-  const res = await fetch(`${baseUrl}/api/backend/remove-provider`, {
+  const res = await serverFetch(`${baseUrl}/api/backend/remove-provider`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ id }),
@@ -443,7 +469,7 @@ export async function updateBackendRoutes(patch: {
   const baseUrl = serverBaseUrl();
   if (!baseUrl) return;
 
-  const res = await fetch(`${baseUrl}/api/backend/routes`, {
+  const res = await serverFetch(`${baseUrl}/api/backend/routes`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(patch),
@@ -520,7 +546,7 @@ export async function probeServer(): Promise<void> {
   }
 
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+    const res = await serverFetch(url, { signal: AbortSignal.timeout(5000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json() as ServerCapabilities;
     conn.caps   = data;

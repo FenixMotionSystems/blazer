@@ -1,7 +1,7 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
-  import { conn, isServerMode as isServerConnectionMode } from '$lib/stores/connection.svelte';
+  import { conn, isServerMode as isServerConnectionMode, serverFetch } from '$lib/stores/connection.svelte';
   import type { ServerCapabilities } from '$lib/types';
 
   const copy = $derived(copyFor(app.locale));
@@ -24,7 +24,7 @@
     const base = (conn.config.serverUrl ?? '').trim().replace(/\/$/, '');
     if (!base) return;
     try {
-      const res = await fetch(`${base}/api/tools/exa-key`);
+      const res = await serverFetch(`${base}/api/tools/exa-key`);
       if (res.ok) exaConfigured = (await res.json()).configured ?? false;
     } catch { /* ignore */ }
   }
@@ -35,7 +35,7 @@
     if (!base) return;
     exaSaving = true;
     try {
-      const res = await fetch(`${base}/api/tools/exa-key`, {
+      const res = await serverFetch(`${base}/api/tools/exa-key`, {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ apiKey: exaKey.trim() }),
@@ -52,7 +52,7 @@
     const base = (conn.config.serverUrl ?? '').trim().replace(/\/$/, '');
     if (!base) return;
     try {
-      const res = await fetch(`${base}/api/tools/exa-key`, { method: 'DELETE' });
+      const res = await serverFetch(`${base}/api/tools/exa-key`, { method: 'DELETE' });
       if (res.ok) exaConfigured = (await res.json()).configured ?? false;
     } catch { /* ignore */ }
   }

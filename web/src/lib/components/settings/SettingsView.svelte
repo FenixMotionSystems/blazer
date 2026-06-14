@@ -17,6 +17,7 @@
     // Read all fields so Svelte tracks them as dependencies
     void conn.config.mode;
     void conn.config.serverUrl;
+    void conn.config.apiToken;
     void conn.config.providerKind;
     void conn.config.directBaseUrl;
     void conn.config.apiKey;

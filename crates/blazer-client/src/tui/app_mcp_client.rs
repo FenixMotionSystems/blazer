@@ -5,7 +5,7 @@ impl App {
         server_url: &str,
     ) -> std::result::Result<ServerMcpOverviewView, String> {
         let base = Self::server_http_base_url(server_url);
-        let res = reqwest::Client::new()
+        let res = Self::server_http_client()
             .get(format!("{}/api/mcp", base))
             .send()
             .await
@@ -29,7 +29,7 @@ impl App {
         server_name: &str,
     ) -> std::result::Result<ServerMcpActionView, String> {
         let base = Self::server_http_base_url(server_url);
-        let res = reqwest::Client::new()
+        let res = Self::server_http_client()
             .post(format!(
                 "{}/api/mcp/{}/{}",
                 base,
@@ -57,7 +57,7 @@ impl App {
         server_url: &str,
     ) -> std::result::Result<ServerMcpOverviewView, String> {
         let base = Self::server_http_base_url(server_url);
-        let res = reqwest::Client::new()
+        let res = Self::server_http_client()
             .post(format!("{}/api/mcp/reload", base))
             .send()
             .await
@@ -85,7 +85,7 @@ impl App {
             Some(server_name) => format!("{}/api/mcp/resources?server={}", base, server_name),
             None => format!("{}/api/mcp/resources", base),
         };
-        let res = reqwest::Client::new()
+        let res = Self::server_http_client()
             .get(url)
             .send()
             .await
@@ -113,7 +113,7 @@ impl App {
             Some(server_name) => format!("{}/api/mcp/prompts?server={}", base, server_name),
             None => format!("{}/api/mcp/prompts", base),
         };
-        let res = reqwest::Client::new()
+        let res = Self::server_http_client()
             .get(url)
             .send()
             .await
@@ -136,7 +136,7 @@ impl App {
         server_url: &str,
     ) -> std::result::Result<ServerMcpConfigPathView, String> {
         let base = Self::server_http_base_url(server_url);
-        let res = reqwest::Client::new()
+        let res = Self::server_http_client()
             .get(format!("{}/api/mcp/config", base))
             .send()
             .await
@@ -159,7 +159,7 @@ impl App {
         server_url: &str,
     ) -> std::result::Result<ServerMcpRegistryView, String> {
         let base = Self::server_http_base_url(server_url);
-        let res = reqwest::Client::new()
+        let res = Self::server_http_client()
             .get(format!("{}/api/mcp/registry", base))
             .send()
             .await
@@ -183,7 +183,7 @@ impl App {
         payload: serde_json::Value,
     ) -> std::result::Result<ServerMcpActionView, String> {
         let base = Self::server_http_base_url(server_url);
-        let res = reqwest::Client::new()
+        let res = Self::server_http_client()
             .post(format!("{}/api/mcp/config/upsert", base))
             .json(&payload)
             .send()
@@ -209,7 +209,7 @@ impl App {
     ) -> std::result::Result<ServerMcpRemoveView, String> {
         let base = Self::server_http_base_url(server_url);
         let payload = serde_json::json!({ "name": name.trim() });
-        let res = reqwest::Client::new()
+        let res = Self::server_http_client()
             .post(format!("{}/api/mcp/config/remove", base))
             .json(&payload)
             .send()

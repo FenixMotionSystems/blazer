@@ -21,6 +21,7 @@
     // Read all fields so Svelte tracks them as dependencies
     void conn.config.mode;
     void conn.config.serverUrl;
+    void conn.config.apiToken;
     void conn.config.providerKind;
     void conn.config.directBaseUrl;
     void conn.config.apiKey;
@@ -55,6 +56,7 @@
   ];
 
   let showKey = $state(false);
+  let showApiToken = $state(false);
   let backendBusy = $state(false);
   let backendMsg = $state('');
   let backendMsgKind = $state<'idle' | 'ok' | 'error'>('idle');
@@ -388,6 +390,21 @@
             {app.locale === 'en'
               ? 'Use the same mode for localhost, LAN, Tailscale, VPN, or any remote server URL.'
               : 'Usa el mismo modo tanto para localhost como para LAN, Tailscale, VPN o cualquier URL remota del server.'}
+          </div>
+        </div>
+        <div class="field">
+          <label class="flabel" for="api-token">API token</label>
+          <div class="input-row">
+            <input
+              id="api-token"
+              class="finput"
+              type={showApiToken ? 'text' : 'password'}
+              bind:value={conn.config.apiToken}
+              placeholder="BLAZER_API_TOKEN"
+            />
+            <button class="icon-btn" onclick={() => showApiToken = !showApiToken}>
+              {showApiToken ? 'Hide' : 'Show'}
+            </button>
           </div>
         </div>
       {/if}

@@ -23,6 +23,8 @@ services:
         required: false
     environment:
       RUST_LOG: blazer_server=info,tower_http=warn
+      # Protect every API route and /ws/chat. Generate with: openssl rand -hex 32
+      BLAZER_API_TOKEN: ${BLAZER_API_TOKEN:-}
       # Web-chat workspaces: route workspace_exec into the blazer-runner sidecar's
       # bubblewrap jail. Unset BLAZER_RUNNER_URL to fall back to local execution.
       # The token (if any) is read here and forwarded by blazer-core, never placed

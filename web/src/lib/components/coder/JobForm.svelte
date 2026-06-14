@@ -1,6 +1,6 @@
 <script lang="ts">
   import { app, fetchGithubAccounts, fetchGithubBranches, fetchGithubRepos } from '$lib/stores/app.svelte';
-  import { conn } from '$lib/stores/connection.svelte';
+  import { conn, serverFetch } from '$lib/stores/connection.svelte';
   import { sendSocketMessage } from '$lib/stores/ws.svelte';
   import { onMount } from 'svelte';
   import { copyFor } from '$lib/i18n';
@@ -106,7 +106,7 @@
     if (_githubPollTimer) clearInterval(_githubPollTimer);
     _githubPollTimer = setInterval(async () => {
       try {
-        const res = await fetch(`${baseUrl}/api/github/accounts`);
+        const res = await serverFetch(`${baseUrl}/api/github/accounts`);
         const data = await res.json();
         if (data.accounts?.length > 0) {
           console.log('[blazer:github] accounts found via poll:', data.accounts);
@@ -120,7 +120,7 @@
     }, 3000);
 
     try {
-      const res = await fetch(`${baseUrl}/api/github/connect`, {
+      const res = await serverFetch(`${baseUrl}/api/github/connect`, {
         method: 'POST',
         signal: pollController.signal,
       });
@@ -176,7 +176,7 @@
       const uploadSessionId = app.activeChatId ?? crypto.randomUUID();
 
       try {
-        const res = await fetch(`${conn.config.serverUrl.replace(/\/$/, '')}/api/files/upload/${uploadSessionId}`, {
+        const res = await serverFetch(`${conn.config.serverUrl.replace(/\/$/, '')}/api/files/upload/${uploadSessionId}`, {
           method: 'POST',
           body: formData
         });

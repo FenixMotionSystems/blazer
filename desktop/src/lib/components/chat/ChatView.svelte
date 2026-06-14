@@ -4,7 +4,7 @@
   import { copyFor } from '$lib/i18n';
   import { app, requestChatSearchFocus }            from '$lib/stores/app.svelte';
   import { ws, connectWs, disconnectWs, approveTool, rejectTool } from '$lib/stores/ws.svelte';
-  import { conn, isServerMode as isServerConnectionMode, probeServer } from '$lib/stores/connection.svelte';
+  import { conn, isServerMode as isServerConnectionMode, probeServer, serverAssetUrl } from '$lib/stores/connection.svelte';
   import katex from 'katex';
   import 'katex/dist/katex.min.css';
   import ChatInput           from './ChatInput.svelte';
@@ -80,14 +80,14 @@
   }
 
   function getAttachmentUrl(att: Attachment) {
-    if (att.previewUrl) return att.previewUrl;
+    if (att.previewUrl) return serverAssetUrl(att.previewUrl);
     if (isServerConnectionMode(conn.config)) {
       if (!app.activeChatId || !att.id) return '#';
       const isArtifact = !att.relativePath || att.relativePath.includes('/artifacts/');
       if (isArtifact) {
-        return `${serverBaseUrl()}/api/artifacts/download/${app.activeChatId}/${att.id}`;
+        return serverAssetUrl(`${serverBaseUrl()}/api/artifacts/download/${app.activeChatId}/${att.id}`);
       } else {
-        return `${serverBaseUrl()}/api/files/download/${app.activeChatId}/${att.id}`;
+        return serverAssetUrl(`${serverBaseUrl()}/api/files/download/${app.activeChatId}/${att.id}`);
       }
     }
     // Local mode or fallback
