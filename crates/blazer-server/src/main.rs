@@ -1552,6 +1552,11 @@ async fn ocr_handler(
         for inp in &images {
             if is_pdf_data_url(inp) {
                 let Some(bytes) = decode_data_url(inp) else {
+                    // Clean up any PDFs already staged this request before bailing,
+                    // or they leak in the shared OCR bind dir.
+                    for path in &staged_paths {
+                        let _ = tokio::fs::remove_file(path).await;
+                    }
                     return (
                         StatusCode::BAD_REQUEST,
                         axum::Json(serde_json::json!({ "error": "invalid PDF data URL" })),
