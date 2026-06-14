@@ -65,14 +65,43 @@ fn write_auth_store(path: &PathBuf, store: &AuthStore) -> Result<()> {
     }
 
     let payload = serde_json::to_string_pretty(store).context("serializing auth store to json")?;
-    std::fs::write(path, payload)
-        .with_context(|| format!("writing auth store {}", path.display()))?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let permissions = std::fs::Permissions::from_mode(0o600);
-        let _ = std::fs::set_permissions(path, permissions);
+    // Write to a sibling temp file created with 0600 FROM THE START (so the
+    // secrets are never momentarily world-readable, as they were when we wrote
+    // then chmod'd), then atomically rename over the target. The rename also
+    // makes the update crash-safe — a partial write can't corrupt auth.json.
+    let dir = path
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let tmp = dir.join(format!(".auth-{}.tmp", std::process::id()));
+
+    let write_result = (|| -> Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp)
+            .with_context(|| format!("creating temp auth store {}", tmp.display()))?;
+        file.write_all(payload.as_bytes())
+            .with_context(|| format!("writing temp auth store {}", tmp.display()))?;
+        file.sync_all().ok();
+        Ok(())
+    })();
+
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("replacing auth store {}", path.display()));
     }
 
     Ok(())
@@ -311,6 +340,33 @@ mod tests {
         assert!(
             resolve_provider_api_key(&auth_lookup_namespaces(Some("tui")), "openrouter").is_none()
         );
+
+        let _ = std::fs::remove_file(&path);
+        // SAFETY: tests serialize access to process env with a global mutex.
+        unsafe {
+            std::env::remove_var("CODEX_AUTH_FILE");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_auth_file_is_owner_read_write_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = env_lock().lock().unwrap();
+        let path = unique_temp_path("perms");
+        let _ = std::fs::remove_file(&path);
+
+        // SAFETY: tests serialize access to process env with a global mutex.
+        unsafe {
+            std::env::set_var("CODEX_AUTH_FILE", &path);
+        }
+
+        let mut store = AuthStore::default();
+        store.set_api_key("server", "exa", "exa-secret");
+        store.save().unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "auth file must be owner rw only, got {:o}", mode);
 
         let _ = std::fs::remove_file(&path);
         // SAFETY: tests serialize access to process env with a global mutex.
