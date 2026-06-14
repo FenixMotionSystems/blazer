@@ -298,6 +298,9 @@ pub mod session {
             let _ = std::fs::create_dir_all(&user_data_dir);
             let _ = std::fs::remove_file(user_data_dir.join("SingletonLock"));
 
+            // Computed before chrome_path is moved into the builder below. Only
+            // consumed under #[cfg(windows)], so allow it unused elsewhere.
+            #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
             let is_edge = {
                 let path_str = chrome_path.to_string_lossy().to_lowercase();
                 path_str.contains("msedge") || path_str.contains("edge")
