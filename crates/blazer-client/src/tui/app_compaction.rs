@@ -16,14 +16,22 @@ impl App {
                     .timeout(std::time::Duration::from_secs(45))
                     .build()
                     .map_err(|error| error.to_string())?;
-                let response = client
+                let mut request = client
                     .post(format!("{}/api/backend/complete", base))
                     .json(&serde_json::json!({
                         "system": system,
                         "prompt": prompt,
                         "maxTokens": max_tokens,
                         "temperature": 0.2,
-                    }))
+                    }));
+                // /api/backend/complete is behind the API-token middleware; this
+                // path builds its own client (for the 45s timeout) so it must add
+                // the bearer token itself or it 401s once BLAZER_API_TOKEN is set
+                // (silently breaking session-title generation).
+                if let Some(token) = Self::server_api_token() {
+                    request = request.bearer_auth(token);
+                }
+                let response = request
                     .send()
                     .await
                     .map_err(|error| error.to_string())?;
