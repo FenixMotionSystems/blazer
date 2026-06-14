@@ -1790,7 +1790,7 @@ async fn remote_tool_execute_handler(
     }
 
     let executor = blazer_core::ToolExecutor::new(state.config.agent.tool_timeout_seconds);
-    executor.set_exa_api_key(state.config.tools.resolved_exa_api_key());
+    executor.set_exa_api_key(state.backend.resolve_exa_api_key(&state.config.tools));
 
     match executor.execute(tool_type, request.args).await {
         Ok(result) => (
@@ -3803,7 +3803,7 @@ async fn handle_client_message(
                 .system_prompt(system_prompt)
                 .session_id(session_id.clone())
                 .with_ask_user_tool_enabled(true)
-                .exa_api_key(state.config.tools.resolved_exa_api_key())
+                .exa_api_key(state.backend.resolve_exa_api_key(&state.config.tools))
                 .injection_receiver(injection_rx)
                 .injection_sender(injection_tx.clone())
                 .host_message_receiver(host_rx)
