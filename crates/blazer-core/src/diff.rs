@@ -23,78 +23,41 @@ pub enum DiffChange {
     Delete(String),
 }
 
-/// Compute a unified diff between old and new text
+/// Number of unchanged context lines kept around each change in a hunk.
+const DIFF_CONTEXT_RADIUS: usize = 3;
+
+/// Compute a unified diff between old and new text.
+///
+/// Uses `similar`'s grouped ops so each hunk carries proper context BOTH above
+/// and below the change, and non-contiguous changes (e.g. a multi-edit touching
+/// lines 10-20 and 100-102) land in separate hunks instead of being merged.
 pub fn compute_diff(old: &str, new: &str) -> DiffResult {
     let diff = TextDiff::from_lines(old, new);
     let mut hunks = Vec::new();
 
-    let mut current_hunk: Option<DiffHunk> = None;
-    let mut old_line = 1usize;
-    let mut new_line = 1usize;
+    for group in diff.grouped_ops(DIFF_CONTEXT_RADIUS) {
+        let Some(first) = group.first() else { continue };
+        // similar ranges are 0-based; unified diffs are 1-based.
+        let old_start = first.old_range().start + 1;
+        let new_start = first.new_range().start + 1;
 
-    for change in diff.iter_all_changes() {
-        match change.tag() {
-            ChangeTag::Equal => {
+        let mut changes = Vec::new();
+        for op in &group {
+            for change in diff.iter_changes(op) {
                 let line = change.value().to_string();
-
-                // If we have a current hunk and this is the end of changes, finalize it
-                if let Some(ref mut hunk) = current_hunk {
-                    // Add context lines after changes
-                    if hunk.changes.len() < 6 || hunk.changes.len() > 3 {
-                        hunk.changes.push(DiffChange::Equal(line.clone()));
-                    }
-
-                    // Check if we should finalize this hunk (context limit reached)
-                    if hunk.changes.len() >= 6 {
-                        if let Some(h) = current_hunk.take() {
-                            hunks.push(h);
-                        }
-                    }
+                match change.tag() {
+                    ChangeTag::Equal => changes.push(DiffChange::Equal(line)),
+                    ChangeTag::Delete => changes.push(DiffChange::Delete(line)),
+                    ChangeTag::Insert => changes.push(DiffChange::Insert(line)),
                 }
-
-                old_line += 1;
-                new_line += 1;
-            }
-            ChangeTag::Delete => {
-                let line = change.value().to_string();
-
-                if current_hunk.is_none() {
-                    current_hunk = Some(DiffHunk {
-                        old_start: old_line.saturating_sub(3),
-                        new_start: new_line.saturating_sub(3),
-                        changes: Vec::new(),
-                    });
-                }
-
-                if let Some(ref mut hunk) = current_hunk {
-                    hunk.changes.push(DiffChange::Delete(line));
-                }
-
-                old_line += 1;
-            }
-            ChangeTag::Insert => {
-                let line = change.value().to_string();
-
-                if current_hunk.is_none() {
-                    current_hunk = Some(DiffHunk {
-                        old_start: old_line.saturating_sub(3),
-                        new_start: new_line.saturating_sub(3),
-                        changes: Vec::new(),
-                    });
-                }
-
-                if let Some(ref mut hunk) = current_hunk {
-                    hunk.changes.push(DiffChange::Insert(line));
-                }
-
-                new_line += 1;
             }
         }
-    }
 
-    // Don't forget the last hunk
-    if let Some(hunk) = current_hunk {
-        hunks.push(hunk);
+        hunks.push(DiffHunk {
+            old_start,
+            new_start,
+            changes,
+        });
     }
 
     DiffResult { hunks }
@@ -195,6 +158,37 @@ mod tests {
 
         let stats = diff_stats(&result);
         assert!(stats.deletions > 0 || stats.insertions > 0);
+    }
+
+    #[test]
+    fn test_leading_context_is_included() {
+        // A change in the middle should carry context lines ABOVE it, not just below.
+        let old = "a\nb\nc\nTARGET\ne\nf\ng\n";
+        let new = "a\nb\nc\nCHANGED\ne\nf\ng\n";
+        let result = compute_diff(old, new);
+        assert_eq!(result.hunks.len(), 1);
+        let changes = &result.hunks[0].changes;
+        // The line immediately before the change must appear as context.
+        let has_leading = changes
+            .iter()
+            .position(|c| matches!(c, DiffChange::Equal(l) if l.trim() == "c"))
+            .zip(
+                changes
+                    .iter()
+                    .position(|c| matches!(c, DiffChange::Delete(_))),
+            )
+            .map(|(ctx, del)| ctx < del)
+            .unwrap_or(false);
+        assert!(has_leading, "leading context missing: {changes:?}");
+    }
+
+    #[test]
+    fn test_non_contiguous_changes_produce_separate_hunks() {
+        // Changes far apart (more than 2*context lines) must split into 2 hunks.
+        let old = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\nl15\n";
+        let new = "L1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\nL15\n";
+        let result = compute_diff(old, new);
+        assert_eq!(result.hunks.len(), 2, "expected 2 hunks: {result:?}");
     }
 
     #[test]
