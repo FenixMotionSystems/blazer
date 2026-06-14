@@ -376,8 +376,9 @@ fn build_artifact_filename_unique(
     if !artifacts_dir.join(&name).exists() {
         return name;
     }
-    // Collision: insert short UUID prefix before the extension
-    let short_id = &artifact_id[..8];
+    // Collision: insert short UUID prefix before the extension (char-safe: a
+    // short or non-ASCII id must not panic).
+    let short_id = crate::char_safe_prefix(artifact_id, 8);
     let path = Path::new(&name);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(&name);
     let ext = path.extension().and_then(|e| e.to_str());

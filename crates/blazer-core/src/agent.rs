@@ -1790,7 +1790,8 @@ impl Agent {
                                             "auto-read targeted range in '{}' before edit_file; forcing a second model pass",
                                             path
                                         );
-                                        let silent_id = format!("auto-read-{}", &tool_id[..8]);
+                                        let silent_id =
+                                            format!("auto-read-{}", crate::char_safe_prefix(&tool_id, 8));
                                         let _ = self
                                             .event_tx
                                             .send(AgentMessage::ToolCompleted {
@@ -1863,7 +1864,8 @@ impl Agent {
                                         path,
                                         call.name
                                     );
-                                    let silent_id = format!("auto-read-{}", &tool_id[..8]);
+                                    let silent_id =
+                                        format!("auto-read-{}", crate::char_safe_prefix(&tool_id, 8));
                                     let _ = self
                                         .event_tx
                                         .send(AgentMessage::ToolCompleted {
