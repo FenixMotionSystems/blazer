@@ -50,18 +50,40 @@ fn base_dir() -> Result<PathBuf> {
 }
 
 /// Returns the `tool_outputs/` directory path for the given session.
+/// Keep only filename-safe characters so a provider-supplied `tool_call_id` (or
+/// `session_id`) can't traverse out of the session directory via `/` or `..`.
+/// Tool-call ids from a malicious/compromised provider are otherwise written
+/// straight into a path. Legit ids (uuids, `call_*`) are unchanged.
+fn sanitize_id_component(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "unnamed".to_string()
+    } else {
+        cleaned
+    }
+}
+
 pub fn output_dir(session_id: &str) -> PathBuf {
     // Fall back to a sensible path even if the home cannot be resolved; this
     // keeps the signature infallible for callers that only need the path.
     base_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
         .join("sessions")
-        .join(session_id)
+        .join(sanitize_id_component(session_id))
         .join("tool_outputs")
 }
 
 fn tool_file_path(session_id: &str, tool_call_id: &str) -> PathBuf {
-    output_dir(session_id).join(format!("{}.txt", tool_call_id))
+    output_dir(session_id).join(format!("{}.txt", sanitize_id_component(tool_call_id)))
 }
 
 fn ensure_dir(dir: &Path) -> Result<()> {
@@ -200,6 +222,23 @@ mod tests {
         fn drop(&mut self) {
             set_base_dir_for_tests(None);
         }
+    }
+
+    #[test]
+    fn malicious_tool_id_cannot_escape_session_dir() {
+        let _g = BaseGuard::new();
+        let session = "sess-escape";
+        // A compromised provider returns a traversal-laden tool-call id.
+        write_tool_output(session, "../../../../etc/evil", "x").expect("write ok");
+        let dir = output_dir(session);
+        // The write must land inside the session's tool_outputs dir.
+        let entries: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).collect();
+        assert_eq!(entries.len(), 1, "exactly one sanitized file in the session dir");
+        let name = entries[0].file_name().to_string_lossy().to_string();
+        assert!(
+            !name.contains('/') && !name.contains("..") && name.ends_with(".txt"),
+            "tool-call id must be sanitized to a flat filename, got {name}"
+        );
     }
 
     #[test]
