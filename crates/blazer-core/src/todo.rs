@@ -298,7 +298,11 @@ impl TodoList {
             std::fs::create_dir_all(parent)?;
         }
         let serialized = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, serialized)?;
+        // Atomic write (tmp + rename): a crash or full disk mid-write must not
+        // leave a truncated todos.json — this is work state, not regenerable.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serialized)?;
+        std::fs::rename(&tmp, path)?;
         Ok(())
     }
 
