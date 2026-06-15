@@ -5,7 +5,7 @@
 //! to freely edit, create, and delete files without risk.
 //!
 //! Workflow:
-//! 1. User dispatches task from chat-server: "fix the auth bug in repo X"
+//! 1. User dispatches task from blazer-server: "fix the auth bug in repo X"
 //! 2. WorktreeManager creates a worktree: `blazer/<task-slug>`
 //! 3. Agent works in the worktree directory (all tools scoped here)
 //! 4. Agent commits + optionally creates a PR
