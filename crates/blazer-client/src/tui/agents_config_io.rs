@@ -272,8 +272,16 @@ pub fn append_profile_to_path(
             std::fs::create_dir_all(parent)?;
         }
     }
-    std::fs::write(path, doc.to_string())?;
+    write_atomic(path, &doc.to_string())?;
     Ok(())
+}
+
+/// Atomic write (tmp + rename): a crash mid-write must not truncate the agents
+/// config and lose the user's profiles.
+fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, contents)?;
+    std::fs::rename(&tmp, path)
 }
 
 pub fn remove_profile_from_config(name: &str) -> Result<PathBuf, AgentsConfigError> {
@@ -303,7 +311,7 @@ pub fn remove_profile_from_path(path: &Path, name: &str) -> Result<(), AgentsCon
             name
         )));
     }
-    std::fs::write(path, doc.to_string())?;
+    write_atomic(path, &doc.to_string())?;
     Ok(())
 }
 

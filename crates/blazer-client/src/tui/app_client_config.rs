@@ -72,7 +72,11 @@ These extras are additive. Prefer local tools for all file and workspace operati
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let rendered = toml::to_string_pretty(config).map_err(|e| e.to_string())?;
-        std::fs::write(path, rendered).map_err(|e| e.to_string())
+        // Atomic write: a crash mid-write must not truncate the client config
+        // (server URL / providers / token) and leave the user unable to connect.
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, rendered).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
     }
 
     /// Set (Some) or clear (None) the per-model context in client.toml (direct mode).
