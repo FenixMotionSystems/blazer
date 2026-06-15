@@ -187,6 +187,35 @@ pub async fn put_attachment(
     Ok(file_name.to_string())
 }
 
+/// Pull a file out of the runner workspace by its workspace-relative `path`
+/// (e.g. `artifacts/report.pdf`). The runner validates the path stays inside the
+/// jail; here we just relay the request (with the bearer token if configured) and
+/// return the raw bytes. This is the counterpart to [`put_attachment`] and backs
+/// the runner branch of `artifact_publish`: the file the agent produced lives in
+/// the runner, so the server fetches it before registering it in the session's
+/// download catalog.
+pub async fn get_file(ws: &RunnerWorkspace, path: &str) -> Result<Vec<u8>> {
+    let client = reqwest::Client::new();
+    let mut req = client
+        .get(format!("{}/workspace/{}/file", ws.base_url, ws.workspace_id))
+        .query(&[("path", path)])
+        .timeout(std::time::Duration::from_secs(120));
+    if let Some(token) = runner_token() {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().await.context("runner get-file request failed")?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let err = resp.text().await.unwrap_or_default();
+        anyhow::bail!("runner get-file {status}: {err}");
+    }
+    Ok(resp
+        .bytes()
+        .await
+        .context("reading runner file bytes")?
+        .to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

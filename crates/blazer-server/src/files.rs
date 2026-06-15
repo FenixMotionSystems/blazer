@@ -405,6 +405,96 @@ pub async fn publish_artifact(
     Ok(record)
 }
 
+/// Promote bytes produced inside a runner workspace into the session's artifact
+/// catalog. The logical name comes from `file_name` (basename only — never a
+/// path). We stage the bytes inside the session's scratch dir and run them
+/// through the normal [`publish_artifact`] path so the catalog record, sidecar,
+/// and dedup logic are identical to a local publish. This backs the runner branch
+/// of `artifact_publish`, where the file lives in the runner rather than on the
+/// server's session volume.
+pub async fn publish_artifact_from_bytes(
+    base_dir: &Path,
+    session_id: &str,
+    file_name: &str,
+    bytes: &[u8],
+    label: Option<&str>,
+) -> Result<SessionArtifactRecord> {
+    if !blazer_core::is_safe_session_id(session_id) {
+        anyhow::bail!("invalid session id: {session_id}");
+    }
+    ensure_session_workspace(base_dir, session_id).await?;
+
+    // Basename only — the runner-supplied name must never carry a directory part.
+    let base = Path::new(file_name)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty() && n != "." && n != "..")
+        .unwrap_or_else(|| "artifact.bin".to_string());
+
+    let staging = scratch_dir(base_dir, session_id)
+        .join(".artifact_staging")
+        .join(Uuid::new_v4().to_string());
+    fs::create_dir_all(&staging).await?;
+    let staged = staging.join(&base);
+    fs::write(&staged, bytes).await?;
+
+    // move_source=true consumes the staged copy rather than leaving it behind.
+    let result =
+        publish_artifact(base_dir, session_id, &staged.to_string_lossy(), label, true).await;
+    // Best-effort cleanup of the staging dir regardless of the outcome.
+    let _ = fs::remove_dir_all(&staging).await;
+    result
+}
+
+/// Read a published artifact's text content, returning the same line-sliced
+/// payload shape as the core `artifact_read` tool. Backs the runner branch of
+/// `artifact_read`, where the model can only reach the server's published catalog
+/// (working files still live in the runner and are read via `workspace_exec`).
+pub async fn read_artifact_text(
+    base_dir: &Path,
+    session_id: &str,
+    path_arg: &str,
+    offset: usize,
+    limit: Option<usize>,
+) -> Result<String> {
+    if !blazer_core::is_safe_session_id(session_id) {
+        anyhow::bail!("invalid session id: {session_id}");
+    }
+    let artifacts_root = artifacts_dir(base_dir, session_id);
+    let trimmed = path_arg.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Missing 'path' argument (filename or relative path within artifacts dir)");
+    }
+    let candidate = PathBuf::from(trimmed);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        artifacts_root.join(candidate)
+    };
+    if !path_is_within(&resolved, &artifacts_root) {
+        anyhow::bail!("artifact_read path must stay within the artifacts directory");
+    }
+    if !resolved.exists() {
+        anyhow::bail!("Artifact not found: {trimmed}. Use artifact_list to see available artifacts.");
+    }
+    let content = fs::read_to_string(&resolved)
+        .await
+        .with_context(|| format!("Cannot read artifact '{trimmed}'"))?;
+    let lines: Vec<&str> = content.lines().collect();
+    let total = lines.len();
+    let start = offset.min(total);
+    let end = limit.map(|l| (start + l).min(total)).unwrap_or(total);
+    let slice = lines[start..end].join("\n");
+    Ok(format!(
+        "artifact: {}\nlines: {}-{} of {}\n\n{}",
+        resolved.display(),
+        start + 1,
+        end,
+        total,
+        slice
+    ))
+}
+
 pub async fn list_session_artifacts(
     base_dir: &Path,
     session_id: &str,

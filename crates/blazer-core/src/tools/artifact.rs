@@ -1,6 +1,7 @@
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -67,6 +68,116 @@ fn path_is_within(path: &Path, root: &Path) -> bool {
     canon_path.starts_with(&canon_root)
 }
 
+/// A runner-backed workspace reference, mirrored from `workspace.rs`. When the
+/// host manifest carries `workspace.runner = { baseUrl, workspaceId }` (web chat
+/// with the blazer-runner sidecar) the artifact tools have no local `workspace.root`
+/// to operate on — the real filesystem lives in the runner. In that case they
+/// forward to the server, which fetches the file from the runner and registers it
+/// in the session's download catalog.
+struct RunnerRef {
+    base_url: String,
+    workspace_id: String,
+}
+
+fn parse_runner(manifest: Option<&str>) -> Option<RunnerRef> {
+    let value: Value = serde_json::from_str(manifest?).ok()?;
+    let runner = value.get("workspace")?.get("runner")?;
+    let base_url = runner
+        .get("baseUrl")?
+        .as_str()?
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    let workspace_id = runner.get("workspaceId")?.as_str()?.trim().to_string();
+    if base_url.is_empty() || workspace_id.is_empty() {
+        return None;
+    }
+    Some(RunnerRef {
+        base_url,
+        workspace_id,
+    })
+}
+
+fn session_id_from_manifest(manifest: Option<&str>) -> Option<String> {
+    let value: Value = serde_json::from_str(manifest?).ok()?;
+    value
+        .get("workspace")?
+        .get("sessionId")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Forward an artifact tool to the server's `/api/tools/execute` (which holds the
+/// session volume and can reach the runner). Mirrors `workspace.rs::put_attachment`:
+/// the server URL comes from `BLAZER_SERVER_URL`; the bearer token is never read
+/// from the manifest. `extra` carries the tool-specific args; session and runner
+/// coordinates are injected here so the server can locate the file and the catalog.
+async fn forward_to_server(
+    tool_name: &str,
+    runner: &RunnerRef,
+    session_id: &str,
+    extra: Vec<(&str, Value)>,
+) -> Result<String> {
+    let server_base = std::env::var("BLAZER_SERVER_URL")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("BLAZER_SERVER_URL not set — cannot reach server to run {tool_name}")
+        })?;
+
+    let mut args = serde_json::Map::new();
+    args.insert("session_id".into(), Value::String(session_id.to_string()));
+    args.insert(
+        "runner_base_url".into(),
+        Value::String(runner.base_url.clone()),
+    );
+    args.insert(
+        "runner_workspace_id".into(),
+        Value::String(runner.workspace_id.clone()),
+    );
+    for (key, value) in extra {
+        args.insert(key.to_string(), value);
+    }
+
+    let body = serde_json::json!({
+        "tool_name": tool_name,
+        "args": Value::Object(args),
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("{server_base}/api/tools/execute"))
+        .timeout(Duration::from_secs(120))
+        .json(&body)
+        .send()
+        .await
+        .with_context(|| format!("failed to reach server for {tool_name}"))?;
+
+    let status = resp.status();
+    let payload: Value = resp.json().await.context("server returned non-JSON")?;
+    if !status.is_success() || !payload.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let err = payload
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or("unknown server error");
+        bail!("{tool_name} failed: {err}");
+    }
+    Ok(payload
+        .get("output")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string())
+}
+
+/// Extract the session id for a runner-backed manifest, erroring with a clear
+/// message when it is somehow absent (it should always be present in runner mode).
+fn runner_session_id(manifest: Option<&str>) -> Result<String> {
+    session_id_from_manifest(manifest)
+        .ok_or_else(|| anyhow::anyhow!("artifact tools (runner): sessionId not found in manifest"))
+}
+
 fn parse_workspace_manifest(manifest: Option<&str>) -> Result<WorkspaceManifest> {
     let manifest = manifest
         .ok_or_else(|| anyhow::anyhow!("artifact tools require a host capabilities manifest"))?;
@@ -95,6 +206,21 @@ fn parse_workspace_manifest(manifest: Option<&str>) -> Result<WorkspaceManifest>
 }
 
 pub async fn list(args: &Value, manifest: Option<&str>) -> Result<String> {
+    if let Some(runner) = parse_runner(manifest) {
+        let session_id = runner_session_id(manifest)?;
+        let mut extra = Vec::new();
+        if let Some(v) = args.get("path_prefix").cloned() {
+            extra.push(("path_prefix", v));
+        }
+        if let Some(v) = args.get("kind").cloned() {
+            extra.push(("kind", v));
+        }
+        if let Some(v) = args.get("limit").cloned() {
+            extra.push(("limit", v));
+        }
+        return forward_to_server("artifact_list", &runner, &session_id, extra).await;
+    }
+
     let manifest = parse_workspace_manifest(manifest)?;
     fs::create_dir_all(&manifest.artifacts_dir).await?;
 
@@ -167,6 +293,21 @@ pub async fn list(args: &Value, manifest: Option<&str>) -> Result<String> {
 }
 
 pub async fn read(args: &Value, manifest: Option<&str>) -> Result<String> {
+    if let Some(runner) = parse_runner(manifest) {
+        let session_id = runner_session_id(manifest)?;
+        let mut extra = Vec::new();
+        if let Some(v) = args.get("path").cloned() {
+            extra.push(("path", v));
+        }
+        if let Some(v) = args.get("offset").cloned() {
+            extra.push(("offset", v));
+        }
+        if let Some(v) = args.get("limit").cloned() {
+            extra.push(("limit", v));
+        }
+        return forward_to_server("artifact_read", &runner, &session_id, extra).await;
+    }
+
     let manifest = parse_workspace_manifest(manifest)?;
 
     let path_arg = args
@@ -227,6 +368,21 @@ pub async fn read(args: &Value, manifest: Option<&str>) -> Result<String> {
 }
 
 pub async fn publish(args: &Value, manifest: Option<&str>) -> Result<String> {
+    if let Some(runner) = parse_runner(manifest) {
+        let session_id = runner_session_id(manifest)?;
+        let mut extra = Vec::new();
+        if let Some(v) = args.get("source_path").cloned() {
+            extra.push(("source_path", v));
+        }
+        if let Some(v) = args.get("label").cloned() {
+            extra.push(("label", v));
+        }
+        if let Some(v) = args.get("move_source").cloned() {
+            extra.push(("move_source", v));
+        }
+        return forward_to_server("artifact_publish", &runner, &session_id, extra).await;
+    }
+
     let manifest = parse_workspace_manifest(manifest)?;
     fs::create_dir_all(&manifest.artifacts_dir).await?;
 
@@ -622,5 +778,29 @@ mod tests {
             &PathBuf::from("/tmp/root/../etc/passwd"),
             &root
         ));
+    }
+
+    #[test]
+    fn parse_runner_detects_block_and_ignores_local() {
+        // Runner-backed manifest (web chat with the sidecar): root is dropped, a
+        // runner block is present → the artifact tools take the forwarding path.
+        let runner_manifest = r#"{"workspace":{"sessionId":"sess-1","runner":{"baseUrl":"http://blazer-runner:5100/","workspaceId":"abc-123"}}}"#;
+        let r = parse_runner(Some(runner_manifest)).expect("runner block present");
+        assert_eq!(r.base_url, "http://blazer-runner:5100"); // trailing slash trimmed
+        assert_eq!(r.workspace_id, "abc-123");
+        assert_eq!(
+            session_id_from_manifest(Some(runner_manifest)).as_deref(),
+            Some("sess-1")
+        );
+
+        // A local (non-runner) manifest with a real root → no runner branch.
+        let local = r#"{"workspace":{"root":"/srv/sessions/x","artifactsDir":"/srv/sessions/x/artifacts"}}"#;
+        assert!(parse_runner(Some(local)).is_none());
+        // Empty fields and a missing manifest also fall back to the local path.
+        assert!(parse_runner(Some(
+            r#"{"workspace":{"runner":{"baseUrl":"","workspaceId":""}}}"#
+        ))
+        .is_none());
+        assert!(parse_runner(None).is_none());
     }
 }

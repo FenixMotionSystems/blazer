@@ -1,5 +1,10 @@
 use crate::{clone, exec, workspace::{Kind, Store}};
-use axum::{extract::{Path, State}, http::StatusCode, Json};
+use axum::{
+    extract::{Path, Query, State},
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
 use blazer_common::sandbox::{path_is_within, WorkspaceManifest};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -200,9 +205,100 @@ pub async fn put_file(
     }
 }
 
+#[derive(Deserialize)]
+pub struct GetFileQuery {
+    /// Workspace-relative path of the file to read (e.g. `artifacts/report.pdf`).
+    pub path: String,
+}
+
+/// Resolve a caller-supplied, workspace-relative `path` to an absolute path that
+/// is guaranteed to stay INSIDE `workspace_root`. Returns `None` for an empty
+/// path, an absolute path, or any `..` traversal that would escape the jail —
+/// the same within-workspace guard `exec`'s cwd and `write_attachment` rely on.
+pub fn resolve_within_workspace(
+    workspace_root: &std::path::Path,
+    rel: &str,
+) -> Option<std::path::PathBuf> {
+    let rel = rel.trim();
+    if rel.is_empty() {
+        return None;
+    }
+    let candidate = workspace_root.join(rel);
+    if path_is_within(&candidate, workspace_root) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Read a file out of the workspace and return its raw bytes.
+///
+/// The `path` query is caller input, so it MUST resolve INSIDE the workspace root
+/// — same within-workspace guard the `exec` cwd and `write_attachment` use. An
+/// absolute path or any `..` that would escape the jail is rejected. This is the
+/// counterpart to `put-file`: it lets the server pull a file the agent produced in
+/// the runner (e.g. `artifacts/foo.pdf`) so `artifact_publish` can promote it into
+/// the session's download catalog on the server.
+pub async fn get_file(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Query(q): Query<GetFileQuery>,
+) -> Response {
+    let manifest = match store.manifest(&id) {
+        Ok(m) => m,
+        Err(e) => {
+            return (StatusCode::NOT_FOUND, Json(json!({"error": e.to_string()}))).into_response()
+        }
+    };
+    let Some(candidate) = resolve_within_workspace(&manifest.workspace_root, &q.path) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "path escapes workspace"})))
+            .into_response();
+    };
+    if candidate.is_dir() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "path is a directory, not a file"})))
+            .into_response();
+    }
+    match std::fs::read(&candidate) {
+        Ok(bytes) => {
+            let _ = store.touch(&id);
+            ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            (StatusCode::NOT_FOUND, Json(json!({"error": "file not found"}))).into_response()
+        }
+        Err(e) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()
+        }
+    }
+}
+
 fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD
         .decode(s.trim())
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_within_workspace;
+    use tempfile::tempdir;
+
+    #[test]
+    fn get_file_path_guard_allows_within_rejects_escape() {
+        let root_dir = tempdir().unwrap();
+        let root = root_dir.path();
+        std::fs::create_dir_all(root.join("artifacts")).unwrap();
+        std::fs::write(root.join("artifacts/report.pdf"), b"%PDF").unwrap();
+
+        // A legit workspace-relative path resolves inside the workspace.
+        let ok = resolve_within_workspace(root, "artifacts/report.pdf").unwrap();
+        assert_eq!(ok, root.join("artifacts/report.pdf"));
+
+        // Traversal, absolute escape, and empty paths are all rejected.
+        assert!(resolve_within_workspace(root, "../../etc/passwd").is_none());
+        assert!(resolve_within_workspace(root, "artifacts/../../escape").is_none());
+        assert!(resolve_within_workspace(root, "/etc/passwd").is_none());
+        assert!(resolve_within_workspace(root, "   ").is_none());
+    }
 }

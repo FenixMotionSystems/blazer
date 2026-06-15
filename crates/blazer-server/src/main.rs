@@ -1789,6 +1789,126 @@ async fn handle_put_attachment_tool(
     }
 }
 
+/// Runner branch of the artifact tools. The agent runs inside the server process
+/// (web-with-runner) and forwards `artifact_{publish,list,read}` here because in
+/// runner mode the host manifest carries no `workspace.root` and the file lives in
+/// the runner, not on the server's session volume.
+///
+/// - `publish`: GET the file from the runner, stage it in the session workspace,
+///   and register it in the download catalog (same record as a local publish).
+/// - `list`/`read`: operate on the session's published catalog on the server.
+///
+/// session_id is validated (`is_safe_session_id`) inside every files:: helper
+/// before any path is built.
+async fn handle_runner_artifact_tool(
+    state: &AppState,
+    tool_type: ToolType,
+    request: &RemoteToolExecuteRequest,
+) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+    fn fail(status: StatusCode, msg: impl Into<String>) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+        (
+            status,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(msg.into()),
+            }),
+        )
+    }
+
+    let args = &request.args;
+    let session_id = args.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+    if session_id.is_empty() {
+        return fail(StatusCode::BAD_REQUEST, "artifact runner tool needs session_id");
+    }
+    let runner_base_url = args.get("runner_base_url").and_then(|v| v.as_str()).unwrap_or("");
+    let runner_workspace_id = args.get("runner_workspace_id").and_then(|v| v.as_str()).unwrap_or("");
+    let base = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+
+    let result: anyhow::Result<String> = match tool_type {
+        ToolType::ArtifactPublish => {
+            if runner_base_url.is_empty() || runner_workspace_id.is_empty() {
+                Err(anyhow::anyhow!(
+                    "artifact_publish (runner) needs runner_base_url and runner_workspace_id"
+                ))
+            } else {
+                let source_path = args
+                    .get("source_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let label = args
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                match source_path {
+                    None => Err(anyhow::anyhow!("Missing 'source_path' argument")),
+                    Some(source_path) => {
+                        let ws = crate::runner::RunnerWorkspace {
+                            base_url: runner_base_url.to_string(),
+                            workspace_id: runner_workspace_id.to_string(),
+                        };
+                        match crate::runner::get_file(&ws, &source_path).await {
+                            Ok(bytes) => {
+                                match crate::files::publish_artifact_from_bytes(
+                                    &base,
+                                    session_id,
+                                    &source_path,
+                                    &bytes,
+                                    label.as_deref(),
+                                )
+                                .await
+                                {
+                                    Ok(record) => serde_json::to_string_pretty(&record)
+                                        .map_err(anyhow::Error::from),
+                                    Err(e) => Err(e),
+                                }
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+            }
+        }
+        ToolType::ArtifactList => {
+            match crate::files::list_session_artifacts(&base, session_id).await {
+                Ok(artifacts) => {
+                    let dir = crate::files::artifacts_dir(&base, session_id);
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "count": artifacts.len(),
+                        "artifactsDir": dir.display().to_string(),
+                        "artifacts": artifacts,
+                    }))
+                    .map_err(anyhow::Error::from)
+                }
+                Err(e) => Err(e),
+            }
+        }
+        ToolType::ArtifactRead => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).map(|v| v as usize);
+            crate::files::read_artifact_text(&base, session_id, path, offset, limit).await
+        }
+        _ => Err(anyhow::anyhow!("unsupported artifact tool")),
+    };
+
+    match result {
+        Ok(output) => (
+            StatusCode::OK,
+            axum::Json(RemoteToolExecuteResponse {
+                success: true,
+                output,
+                error: None,
+            }),
+        ),
+        Err(e) => fail(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
 async fn remote_tool_execute_handler(
     State(state): State<Arc<AppState>>,
     Json(request): Json<RemoteToolExecuteRequest>,
@@ -1808,6 +1928,18 @@ async fn remote_tool_execute_handler(
     // and pushes it to the runner. It does not go through the generic executor.
     if tool_type == ToolType::WorkspacePutAttachment {
         return handle_put_attachment_tool(&state, &request).await;
+    }
+
+    // Artifact tools reach this endpoint ONLY from the runner branch in
+    // blazer-core (the local path never forwards). The file the agent produced
+    // lives in the runner, so the server fetches it, writes it into the session's
+    // real artifacts dir, and registers it in the download catalog. list/read
+    // reflect that server-side catalog.
+    if matches!(
+        tool_type,
+        ToolType::ArtifactPublish | ToolType::ArtifactList | ToolType::ArtifactRead
+    ) {
+        return handle_runner_artifact_tool(&state, tool_type, &request).await;
     }
 
     if !tool_type.is_server_side() {
