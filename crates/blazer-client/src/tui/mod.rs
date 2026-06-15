@@ -226,6 +226,11 @@ pub struct App {
     startup_complete: bool,
     startup_frame: usize,
 
+    /// Tilde-abbreviated project root where the TUI was launched, shown in the
+    /// top bar so the user can tell which repo this agent is operating on.
+    /// Computed once at startup; subagent-specific paths are future work.
+    project_label: String,
+
     // Clickable regions for mouse interaction
     clickable_regions: Vec<ClickableRegion>,
 
@@ -344,6 +349,31 @@ pub struct App {
     pub(crate) refreshing_backend: bool,
 }
 
+/// Resolve the project root for the current working directory and render it as
+/// a compact, tilde-abbreviated label for the top bar. Falls back to the raw
+/// cwd when no project root is found, and to an empty string when the cwd is
+/// unavailable (the top bar then simply omits the path).
+fn compute_project_label() -> String {
+    let cwd = std::env::current_dir().ok();
+    let root = cwd
+        .as_deref()
+        .and_then(|p| blazer_core::find_project_root(Some(p)))
+        .or(cwd);
+    let Some(root) = root else {
+        return String::new();
+    };
+    let display = root.display().to_string();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = home.to_string_lossy();
+        if !home.is_empty() {
+            if let Some(rest) = display.strip_prefix(home.as_ref()) {
+                return format!("~{}", rest);
+            }
+        }
+    }
+    display
+}
+
 impl Default for App {
     fn default() -> Self {
         let (session_events_tx, session_events_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -363,6 +393,7 @@ impl Default for App {
             terminal_focused: true,
             startup_complete: false,
             startup_frame: 0,
+            project_label: compute_project_label(),
             clickable_regions: vec![],
             chat_area: None,
             selectable_chat_area: None,

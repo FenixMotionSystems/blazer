@@ -8,7 +8,37 @@ use ratatui::{
 };
 
 use super::{truncate_inline, App, AppStatus};
+use crate::tui::messages::display_width;
 use crate::tui::theme::Theme;
+
+/// Fit a filesystem path into `max` display columns by trimming from the
+/// **head** (so the meaningful leaf directory stays visible), prefixing an
+/// ellipsis when truncated. Returns empty when there is no room.
+fn fit_path_tail(path: &str, max: usize) -> String {
+    if max == 0 || path.is_empty() {
+        return String::new();
+    }
+    if display_width(path) <= max {
+        return path.to_string();
+    }
+    if max <= 1 {
+        return "…".to_string();
+    }
+    let budget = max - 1; // reserve one column for the ellipsis
+    let mut acc: Vec<char> = Vec::new();
+    let mut width = 0usize;
+    for ch in path.chars().rev() {
+        let cw = display_width(&ch.to_string());
+        if width + cw > budget {
+            break;
+        }
+        acc.push(ch);
+        width += cw;
+    }
+    acc.reverse();
+    let tail: String = acc.into_iter().collect();
+    format!("…{tail}")
+}
 
 pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Theme) {
     let session_name = app
@@ -37,7 +67,17 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &App, them
         _ => theme.warning,
     };
 
-    let title = Line::from(vec![
+    let right_text = if area.width >= 110 {
+        app.context_meter_text()
+    } else {
+        app.context_usage_text()
+    };
+    let sections = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .split(area);
+
+    let mut spans = vec![
         Span::styled(
             " BLAZER ",
             Style::default()
@@ -50,18 +90,32 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &App, them
         Span::raw("  "),
         Span::styled(mode_label, Style::default().fg(mode_color)),
         Span::raw("  "),
-        Span::styled(&time_str, Style::default().fg(theme.fg_dim)),
-    ]);
+        Span::styled(time_str.clone(), Style::default().fg(theme.fg_dim)),
+    ];
 
-    let right_text = if area.width >= 110 {
-        app.context_meter_text()
-    } else {
-        app.context_usage_text()
-    };
-    let sections = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-        .split(area);
+    // Repo path next to the clock, so the user can tell which project this
+    // agent is operating on. Trimmed to the space left in the left section.
+    if !app.project_label.is_empty() {
+        let sep = " · ";
+        let used = display_width(" BLAZER ")
+            + 2
+            + display_width(session_name)
+            + 2
+            + display_width(mode_label)
+            + 2
+            + display_width(&time_str)
+            + display_width(sep);
+        let avail = (sections[0].width as usize)
+            .saturating_sub(used)
+            .saturating_sub(1);
+        let path = fit_path_tail(&app.project_label, avail);
+        if !path.is_empty() {
+            spans.push(Span::styled(sep, Style::default().fg(theme.fg_dim)));
+            spans.push(Span::styled(path, Style::default().fg(theme.fg_dim)));
+        }
+    }
+
+    let title = Line::from(spans);
 
     f.render_widget(
         Block::default()
@@ -246,5 +300,27 @@ fn shortcut_text(app: &App, _width: u16) -> String {
         )
     } else {
         "/help".to_string()
+    }
+}
+
+#[cfg(test)]
+mod path_fit_tests {
+    use super::fit_path_tail;
+
+    #[test]
+    fn keeps_full_path_when_it_fits() {
+        assert_eq!(fit_path_tail("~/proyectos/blazer", 40), "~/proyectos/blazer");
+    }
+
+    #[test]
+    fn trims_head_and_keeps_leaf_when_too_long() {
+        // 6 columns: one for the ellipsis + the 5-char tail "lazer"
+        assert_eq!(fit_path_tail("~/proyectos/blazer", 6), "…lazer");
+    }
+
+    #[test]
+    fn empty_when_no_room() {
+        assert_eq!(fit_path_tail("~/proyectos/blazer", 0), "");
+        assert_eq!(fit_path_tail("", 10), "");
     }
 }
