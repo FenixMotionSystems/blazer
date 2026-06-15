@@ -269,14 +269,49 @@ pub fn metadata_needs_refresh(
         || !preview_is_valid
 }
 
+/// Extract `<TAG>…</TAG>` content, tolerant of the sloppiness a local model
+/// (e.g. qwen) emits: any case (`<title>`, `<Title>`), inner whitespace
+/// (`< TITLE >`), and leaked reasoning before the real tag. Matches on a
+/// lowercased view but returns the slice from the original. Mirrors the
+/// server-side parser in blazer-server (kept in sync).
 pub fn extract_meta_tag(raw: &str, tag: &str) -> Option<String> {
-    let open = format!("<{}>", tag);
-    let close = format!("</{}>", tag);
-    let start = raw.find(&open)?;
-    let content_start = start + open.len();
-    let end_rel = raw[content_start..].find(&close)?;
-    let end = content_start + end_rel;
-    let content = normalize_inline_text(&raw[content_start..end]);
+    let tag_lower = tag.to_lowercase();
+    let lower = raw.to_lowercase();
+    let bytes = lower.as_bytes();
+
+    let find_tag = |from: usize, closing: bool| -> Option<(usize, usize)> {
+        let mut i = from;
+        while let Some(rel) = lower[i..].find('<') {
+            let lt = i + rel;
+            let mut j = lt + 1;
+            let mut saw_slash = false;
+            while j < bytes.len() && (bytes[j] as char).is_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'/' {
+                saw_slash = true;
+                j += 1;
+                while j < bytes.len() && (bytes[j] as char).is_whitespace() {
+                    j += 1;
+                }
+            }
+            if saw_slash == closing && lower[j..].starts_with(&tag_lower) {
+                let mut k = j + tag_lower.len();
+                while k < bytes.len() && (bytes[k] as char).is_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'>' {
+                    return Some((lt, k + 1));
+                }
+            }
+            i = lt + 1;
+        }
+        None
+    };
+
+    let (_open_lt, open_end) = find_tag(0, false)?;
+    let (close_lt, _close_end) = find_tag(open_end, true)?;
+    let content = normalize_inline_text(&raw[open_end..close_lt]);
     if content.is_empty() {
         None
     } else {
@@ -512,5 +547,23 @@ mod esc_ws_stop_tests {
         assert!(!esc_should_send_ws_stop("server", false));
         assert!(!esc_should_send_ws_stop("direct", true));
         assert!(!esc_should_send_ws_stop("offline", true));
+    }
+}
+
+#[cfg(test)]
+mod meta_tag_tests {
+    use super::extract_meta_tag;
+
+    #[test]
+    fn tolerant_to_case_whitespace_and_reasoning() {
+        assert_eq!(extract_meta_tag("<META><TITLE>Fix it</TITLE></META>", "TITLE").as_deref(), Some("Fix it"));
+        assert_eq!(extract_meta_tag("<title>Fix it</title>", "TITLE").as_deref(), Some("Fix it"));
+        assert_eq!(extract_meta_tag("<Title>Fix it</Title>", "TITLE").as_deref(), Some("Fix it"));
+        assert_eq!(extract_meta_tag("< TITLE >Fix it</ TITLE >", "TITLE").as_deref(), Some("Fix it"));
+        assert_eq!(
+            extract_meta_tag("Let me think… <META><TITLE>Real</TITLE></META>", "TITLE").as_deref(),
+            Some("Real")
+        );
+        assert_eq!(extract_meta_tag("no tags here", "TITLE"), None);
     }
 }
