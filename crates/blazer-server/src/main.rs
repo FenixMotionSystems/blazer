@@ -3694,7 +3694,12 @@ async fn handle_client_message(
                 agent_session_id = Some(generated);
             }
 
-            let session_id = agent_session_id.unwrap();
+            // Always Some by construction (initialized from session_id, else filled
+            // with `generated` just above), but avoid a panic if a future refactor
+            // changes that — fail the request instead.
+            let Some(session_id) = agent_session_id else {
+                return Err(anyhow::anyhow!("internal: agent session id was not resolved").into());
+            };
             let mut store = SessionStore::new_in_dir(&session_store_dir, &session_id)?;
             if ephemeral {
                 let _ = store.append_ephemeral_metadata(true);
