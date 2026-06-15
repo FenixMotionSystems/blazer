@@ -160,8 +160,20 @@ export function serverAuthHeaders(headers?: HeadersInit): Headers {
   return authenticated;
 }
 
-export function serverFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
-  return fetch(input, { ...init, headers: serverAuthHeaders(init.headers) });
+/** Registered by the auth store: invoked whenever the server answers a protected
+ *  request with 401, so the UI can drop back to the login screen on token
+ *  expiry/revocation. Kept here (not imported from auth) to avoid a store cycle. */
+let _onUnauthorized: (() => void) | null = null;
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  _onUnauthorized = fn;
+}
+
+export async function serverFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+  const res = await fetch(input, { ...init, headers: serverAuthHeaders(init.headers) });
+  if (res.status === 401) {
+    try { _onUnauthorized?.(); } catch { /* never let the hook break the caller */ }
+  }
+  return res;
 }
 
 export function serverWebSocketUrl(baseUrl: string): string {

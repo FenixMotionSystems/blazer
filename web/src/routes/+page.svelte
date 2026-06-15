@@ -5,10 +5,18 @@
   import SettingsView from '$lib/components/settings/SettingsView.svelte';
   import AgentView    from '$lib/components/agent/AgentView.svelte';
   import Modal        from '$lib/components/ui/Modal.svelte';
+  import AuthGate     from '$lib/components/auth/AuthGate.svelte';
   import { app } from '$lib/stores/app.svelte';
+  import { auth, refreshAuthGate } from '$lib/stores/auth.svelte';
 
   let viewportWidth = $state(typeof window === 'undefined' ? 1600 : window.innerWidth);
   let sidebarAutoCollapsed = false;
+
+  // Decide setup/login/authed before showing the app. Fails open (see auth store)
+  // so legacy/unreachable servers and manually-pasted tokens still work.
+  $effect(() => {
+    void refreshAuthGate();
+  });
 
   $effect(() => {
     if (typeof window === 'undefined') return;
@@ -31,6 +39,10 @@
     }
   });
 </script>
+
+{#if auth.gate === 'setup' || auth.gate === 'login'}
+  <AuthGate />
+{/if}
 
 <div class="app" class:canvas-active={app.mode === 'chat' && Boolean(app.canvas?.active)}>
   <Sidebar />

@@ -46,6 +46,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "Cambiar formato de API (openai / anthropic)",
     ),
     ("server", "srv", "Guardar URL del server para apps remotas"),
+    ("login", "login", "Iniciar sesión en el blazer-server y guardar el token"),
     ("thinking", "t", "Toggle bloque de pensamiento"),
     ("attach", "att", "Adjuntar imagen del portapapeles o ruta"),
     ("paste", "clip", "Adjuntar imagen del portapapeles"),
@@ -298,6 +299,35 @@ pub fn parse_exa_command(cmd: &str) -> ExaCommand {
     }
 }
 
+/// Parsed form of the `/login` slash command.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoginCommand {
+    /// `(username, password)` — both present.
+    Credentials(String, String),
+    /// Missing username or password → show usage.
+    Usage,
+}
+
+/// Parse `/login <username> <password...>`. The password is the remainder of the
+/// line (after the first space following the username) so it may contain spaces.
+/// No username or no password → `Usage`.
+pub fn parse_login_command(cmd: &str) -> LoginCommand {
+    let rest = cmd.trim();
+    // Strip the `/login` token plus the following whitespace.
+    let rest = rest
+        .strip_prefix("/login")
+        .map(str::trim_start)
+        .unwrap_or(rest);
+    let mut it = rest.splitn(2, char::is_whitespace);
+    let user = it.next().unwrap_or("").trim();
+    let pass = it.next().unwrap_or("").trim();
+    if user.is_empty() || pass.is_empty() {
+        LoginCommand::Usage
+    } else {
+        LoginCommand::Credentials(user.to_string(), pass.to_string())
+    }
+}
+
 /// Mask a secret for display: only the last 4 characters survive.
 pub fn mask_secret(key: &str) -> String {
     let key = key.trim();
@@ -411,6 +441,34 @@ mod exa_command_tests {
     #[test]
     fn mask_secret_short_key_fully_masked() {
         assert_eq!(mask_secret("ab"), "……");
+    }
+}
+
+#[cfg(test)]
+mod login_command_tests {
+    use super::{parse_login_command, LoginCommand};
+
+    #[test]
+    fn parses_username_and_password() {
+        assert_eq!(
+            parse_login_command("/login admin hunter2"),
+            LoginCommand::Credentials("admin".into(), "hunter2".into())
+        );
+    }
+
+    #[test]
+    fn password_may_contain_spaces() {
+        assert_eq!(
+            parse_login_command("/login admin correct horse battery"),
+            LoginCommand::Credentials("admin".into(), "correct horse battery".into())
+        );
+    }
+
+    #[test]
+    fn missing_password_is_usage() {
+        assert_eq!(parse_login_command("/login admin"), LoginCommand::Usage);
+        assert_eq!(parse_login_command("/login"), LoginCommand::Usage);
+        assert_eq!(parse_login_command("/login   "), LoginCommand::Usage);
     }
 }
 

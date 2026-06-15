@@ -5,7 +5,7 @@ use super::*;
 /// them; otherwise they fall through to the sync `handle_command`, which has no arm
 /// for them and silently does nothing. Pure — unit-tested.
 pub(super) fn command_needs_async(command: &str) -> bool {
-    matches!(command, "/compact" | "/cmp" | "/mcp" | "/context" | "/ctx")
+    matches!(command, "/compact" | "/cmp" | "/mcp" | "/context" | "/ctx" | "/login")
 }
 
 impl App {
@@ -63,6 +63,39 @@ impl App {
                     }
                     ContextCommand::Invalid => {
                         self.push_system_message("Uso: /context <tokens>  |  /context clear");
+                    }
+                }
+            }
+            "/login" => {
+                use crate::tui::utils::{mask_secret, parse_login_command, LoginCommand};
+                match parse_login_command(cmd) {
+                    LoginCommand::Usage => self.push_system_message(
+                        "Uso: /login <usuario> <contraseña>. Inicia sesión en el blazer-server y guarda el token (JWT) para los siguientes turnos.".to_string(),
+                    ),
+                    LoginCommand::Credentials(user, pass) => {
+                        let url = Self::resolved_server_url();
+                        let namespace = Self::current_client_connection()
+                            .ok()
+                            .and_then(|connection| connection.auth_namespace)
+                            .unwrap_or_else(|| "tui".to_string());
+                        match Self::server_login_request(&url, &user, &pass).await {
+                            Ok(token) => match blazer_common::store_provider_api_key(
+                                &namespace,
+                                blazer_common::BLAZER_SERVER_PROVIDER_ID,
+                                &token,
+                            ) {
+                                Ok(_) => self.push_system_message(format!(
+                                    "Sesión iniciada como '{}'. Token guardado ({}). Aplica desde el próximo turno.",
+                                    user,
+                                    mask_secret(&token)
+                                )),
+                                Err(e) => self.push_system_message(format!(
+                                    "Login OK pero no se pudo guardar el token: {}",
+                                    e
+                                )),
+                            },
+                            Err(e) => self.push_system_message(format!("Login falló: {}", e)),
+                        }
                     }
                 }
             }

@@ -11,6 +11,7 @@
   import ProvidersSection from './sections/ProvidersSection.svelte';
   import CapabilitiesSection from './sections/CapabilitiesSection.svelte';
   import RoutingSection from './sections/RoutingSection.svelte';
+  import ApiKeysSection from './sections/ApiKeysSection.svelte';
 
   // Persist config to localStorage whenever any field changes
   $effect(() => {
@@ -33,12 +34,13 @@
 
   const isServerMode = $derived(isServerConnectionMode(conn.config));
 
-  type SettingsSection = 'connection' | 'providers' | 'routing' | 'capabilities';
+  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'capabilities';
   let activeSection = $state<SettingsSection>('connection');
 
   const NAV_SECTIONS = $derived(
     [
       { id: 'connection'   as SettingsSection, label: app.locale === 'en' ? 'Connection'   : 'Conexión'    },
+      { id: 'account'      as SettingsSection, label: app.locale === 'en' ? 'Account'       : 'Cuenta'      },
       { id: 'providers'    as SettingsSection, label: app.locale === 'en' ? 'Providers'     : 'Providers'   },
       { id: 'routing'      as SettingsSection, label: app.locale === 'en' ? 'Routing'       : 'Routing'     },
       { id: 'capabilities' as SettingsSection, label: app.locale === 'en' ? 'Capabilities'  : 'Capacidades' },
@@ -79,6 +81,10 @@
 
     {#if activeSection === 'connection'}
       <ConnectionSection />
+    {/if}
+
+    {#if activeSection === 'account' && isServerMode}
+      <ApiKeysSection />
     {/if}
 
     {#if activeSection === 'providers' && isServerMode}

@@ -2496,6 +2496,7 @@ impl App {
                          /provider disconnect [id] — Desconectar un provider del server\n\
                          /provider oracle [id|clear] — Ver/cambiar oracle provider (server mode)\n\
                          /server <url>  — Guardar URL del blazer-server\n\
+                         /login <user> <pass> — Iniciar sesión en el blazer-server (guarda el JWT)\n\
                          /thinking /t   — Toggle pensamiento\n\
                          /attach /att   — Adjuntar imagen del portapapeles\n\
                          /attach <ruta> — Adjuntar imagen desde ruta de archivo\n\

@@ -32,6 +32,41 @@ impl App {
             .expect("valid blazer-server HTTP client configuration")
     }
 
+    /// Log in to the blazer-server's local-accounts endpoint and return the JWT.
+    /// The login route is public (no bearer), so this uses a bare client rather
+    /// than `server_http_client` (which would attach any stale token). The caller
+    /// persists the token via `store_provider_api_key` for the next turn.
+    pub(super) async fn server_login_request(
+        base_url: &str,
+        username: &str,
+        password: &str,
+    ) -> std::result::Result<String, String> {
+        let url = format!("{}/api/auth/login", base_url.trim_end_matches('/'));
+        let resp = reqwest::Client::new()
+            .post(&url)
+            .json(&serde_json::json!({ "username": username, "password": password }))
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| format!("no se pudo conectar a {url}: {e}"))?;
+        let status = resp.status();
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("respuesta no-JSON del server: {e}"))?;
+        if !status.is_success() {
+            let err = body
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("credenciales inválidas");
+            return Err(err.to_string());
+        }
+        body.get("token")
+            .and_then(|t| t.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| "el server no devolvió un token".to_string())
+    }
+
     pub(super) fn resolved_server_url() -> String {
         Self::current_client_connection()
             .ok()
