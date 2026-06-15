@@ -97,7 +97,8 @@ pub struct AppState {
     pub github: Arc<RwLock<github::GithubState>>,
     pub coder_manager: Arc<coder::CoderManager>,
     pub session_manager: Arc<SessionManager>,
-    pub api_token: api_auth::ApiToken,
+    pub accounts: api_auth::Accounts,
+    pub accounts_path: Arc<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -780,10 +781,22 @@ async fn main() -> Result<()> {
         });
     }
 
-    let api_token = api_auth::from_env();
-    if api_token.is_none() {
-        warn!("BLAZER_API_TOKEN unset; HTTP API and WebSocket accept unauthenticated requests");
+    // Local accounts: load (or default to empty → setup mode). Replaces the old
+    // global BLAZER_API_TOKEN bearer.
+    let accounts_path = blazer_common::accounts::default_accounts_path()
+        .unwrap_or_else(|| std::path::PathBuf::from(".blazer/accounts.json"));
+    let account_store = match blazer_common::accounts::AccountStore::load_from_path(&accounts_path) {
+        Ok(s) => s,
+        Err(e) => {
+            // Do NOT overwrite a possibly-corrupt store; start empty (setup) and warn.
+            warn!("failed to load accounts store ({e}); starting in setup mode");
+            blazer_common::accounts::AccountStore::default()
+        }
+    };
+    if account_store.setup_required() {
+        warn!("no admin account yet — server is in SETUP MODE; create the admin via the web/API");
     }
+    let accounts: api_auth::Accounts = Arc::new(RwLock::new(account_store));
 
     let state = AppState {
         config: config.clone(),
@@ -796,7 +809,8 @@ async fn main() -> Result<()> {
         ))),
         coder_manager: Arc::new(coder::CoderManager::new()),
         session_manager: Arc::new(SessionManager::new()),
-        api_token: api_token.clone(),
+        accounts: accounts.clone(),
+        accounts_path: Arc::new(accounts_path),
     };
 
     // Background: migrate sessions from old workspace-scoped paths + prune on startup.
@@ -941,12 +955,25 @@ async fn main() -> Result<()> {
         .route("/api/coder/jobs", get(list_coder_jobs_handler))
         .route("/api/coder/jobs/:id", get(get_coder_job_handler))
         .route("/api/coder/jobs/:id/cancel", post(cancel_coder_job_handler))
-        .layer(middleware::from_fn(move |req, next| {
-            api_auth::require_token(api_token.clone(), req, next)
-        }));
+        // Account management (protected: only an authenticated admin can manage keys).
+        .route("/api/auth/me", get(auth_me_handler))
+        .route(
+            "/api/auth/api-keys",
+            get(list_api_keys_handler).post(create_api_key_handler),
+        )
+        .route("/api/auth/api-keys/:id", delete(delete_api_key_handler))
+        .layer(middleware::from_fn_with_state(
+            accounts.clone(),
+            api_auth::require_token,
+        ));
 
     let app = Router::new()
         .route("/health", get(health_handler))
+        // Auth bootstrap — always reachable (outside the protected layer): the web
+        // needs status to know which screen to show, and setup/login to get in.
+        .route("/api/auth/status", get(auth_status_handler))
+        .route("/api/auth/setup", post(auth_setup_handler))
+        .route("/api/auth/login", post(auth_login_handler))
         .route("/ws/chat", get(ws_chat_handler))
         .merge(protected)
         // Fallback: anything not matched above → static files
@@ -2784,6 +2811,188 @@ async fn download_artifact_handler(
 }
 
 // =============================================================================
+// Auth handlers — /api/auth/*
+// =============================================================================
+
+#[derive(serde::Deserialize)]
+struct CredentialsBody {
+    username: String,
+    password: String,
+}
+
+/// Persist the accounts store to disk; logs on failure (caller already mutated
+/// the in-memory store under the write lock).
+fn persist_accounts(state: &AppState, store: &blazer_common::accounts::AccountStore) {
+    if let Err(e) = store.save_to_path(&state.accounts_path) {
+        warn!("failed to persist accounts store: {e}");
+    }
+}
+
+/// Resolve the authenticated username from the request's bearer token.
+async fn authed_username(state: &AppState, headers: &axum::http::HeaderMap) -> Option<String> {
+    let token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .map(|t| t.trim().to_string())?;
+    state.accounts.read().await.authenticate(&token).map(|a| a.username)
+}
+
+async fn auth_status_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let setup_required = state.accounts.read().await.setup_required();
+    axum::Json(serde_json::json!({ "setupRequired": setup_required }))
+}
+
+async fn auth_setup_handler(
+    State(state): State<Arc<AppState>>,
+    axum::Json(body): axum::Json<CredentialsBody>,
+) -> impl IntoResponse {
+    let mut store = state.accounts.write().await;
+    if !store.setup_required() {
+        return (
+            StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({ "error": "setup already completed" })),
+        );
+    }
+    match store.create_admin(&body.username, &body.password) {
+        Ok(()) => {
+            persist_accounts(&state, &store);
+            (
+                StatusCode::OK,
+                axum::Json(serde_json::json!({ "ok": true })),
+            )
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn auth_login_handler(
+    State(state): State<Arc<AppState>>,
+    axum::Json(body): axum::Json<CredentialsBody>,
+) -> impl IntoResponse {
+    let store = state.accounts.read().await;
+    match store.login(&body.username, &body.password) {
+        Some((token, exp)) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({ "token": token, "expiresAt": exp })),
+        ),
+        // Generic message: don't reveal whether the username exists.
+        None => (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({ "error": "invalid username or password" })),
+        ),
+    }
+}
+
+async fn auth_me_handler(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    match authed_username(&state, &headers).await {
+        Some(username) => {
+            let store = state.accounts.read().await;
+            let role = store.find(&username).map(|a| a.role.clone()).unwrap_or_default();
+            (
+                StatusCode::OK,
+                axum::Json(serde_json::json!({ "username": username, "role": role })),
+            )
+        }
+        None => (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({ "error": "unauthenticated" })),
+        ),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CreateApiKeyBody {
+    label: Option<String>,
+}
+
+async fn create_api_key_handler(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    axum::Json(body): axum::Json<CreateApiKeyBody>,
+) -> impl IntoResponse {
+    let Some(username) = authed_username(&state, &headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({ "error": "unauthenticated" })),
+        );
+    };
+    let label = body.label.unwrap_or_else(|| "api key".to_string());
+    let mut store = state.accounts.write().await;
+    match store.add_api_key(&username, &label) {
+        Ok(raw) => {
+            persist_accounts(&state, &store);
+            // The raw key is returned ONCE — it's only stored hashed.
+            (
+                StatusCode::OK,
+                axum::Json(serde_json::json!({ "key": raw, "label": label })),
+            )
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn list_api_keys_handler(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    let Some(username) = authed_username(&state, &headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({ "error": "unauthenticated" })),
+        );
+    };
+    let store = state.accounts.read().await;
+    let keys: Vec<serde_json::Value> = store
+        .find(&username)
+        .map(|a| {
+            a.api_keys
+                .iter()
+                .map(|k| serde_json::json!({ "id": k.id, "label": k.label, "createdAt": k.created_at }))
+                .collect()
+        })
+        .unwrap_or_default();
+    (StatusCode::OK, axum::Json(serde_json::json!({ "keys": keys })))
+}
+
+async fn delete_api_key_handler(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let Some(username) = authed_username(&state, &headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({ "error": "unauthenticated" })),
+        );
+    };
+    let mut store = state.accounts.write().await;
+    match store.remove_api_key(&username, &id) {
+        Ok(true) => {
+            persist_accounts(&state, &store);
+            (StatusCode::OK, axum::Json(serde_json::json!({ "deleted": id })))
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": "key not found" })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+// =============================================================================
 // WebSocket handler — /ws/chat
 // =============================================================================
 
@@ -2792,7 +3001,7 @@ async fn ws_chat_handler(
     Query(auth): Query<WebSocketAuthQuery>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    if !api_auth::query_token_is_valid(&state.api_token, auth.token.as_deref()) {
+    if !api_auth::ws_token_is_valid(&state.accounts, auth.token.as_deref()).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     ws.on_upgrade(move |socket| handle_socket(socket, state))

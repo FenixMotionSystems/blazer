@@ -1,150 +1,128 @@
+//! API auth middleware backed by local accounts.
+//!
+//! A request is authenticated when its bearer token (or, for asset downloads /
+//! the WebSocket, its `?token=` query) resolves to a JWT or an API key in the
+//! [`AccountStore`]. While the server is in setup mode (no admin yet), all
+//! protected endpoints return 403 until the admin account is created — except
+//! the always-open auth bootstrap routes, which are mounted outside this layer.
+
+use std::sync::Arc;
+
 use axum::{
-    extract::Request,
+    extract::{Request, State},
     http::{header::AUTHORIZATION, StatusCode},
     middleware::Next,
     response::Response,
 };
-use std::sync::Arc;
+use blazer_common::accounts::AccountStore;
+use tokio::sync::RwLock;
 
-pub type ApiToken = Option<Arc<str>>;
+/// Shared accounts store handle used by the middleware and the auth handlers.
+pub type Accounts = Arc<RwLock<AccountStore>>;
 
-pub fn from_env() -> ApiToken {
-    std::env::var("BLAZER_API_TOKEN")
-        .ok()
-        .map(|token| token.trim().to_string())
-        .filter(|token| !token.is_empty())
-        .map(Arc::<str>::from)
-}
-
-fn token_matches(expected: &str, supplied: &str) -> bool {
-    if expected.len() != supplied.len() {
-        return false;
-    }
-
-    expected
-        .as_bytes()
-        .iter()
-        .zip(supplied.as_bytes())
-        .fold(0_u8, |diff, (left, right)| diff | (left ^ right))
-        == 0
-}
-
-pub fn query_token_is_valid(expected: &ApiToken, supplied: Option<&str>) -> bool {
-    expected
-        .as_deref()
-        .map(|expected| supplied.is_some_and(|supplied| token_matches(expected, supplied)))
-        .unwrap_or(true)
-}
-
-fn bearer_token(req: &Request) -> Option<&str> {
+fn bearer_token(req: &Request) -> Option<String> {
     req.headers()
         .get(AUTHORIZATION)
         .and_then(|header| header.to_str().ok())
         .and_then(|header| header.strip_prefix("Bearer "))
-        .filter(|token| !token.is_empty())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
 }
 
-fn asset_query_token_is_valid(expected: &ApiToken, req: &Request) -> bool {
+/// `?token=` from an asset-download GET (browser previews can't send headers).
+/// Restricted to the download routes so it can't be used to bypass auth elsewhere.
+fn asset_query_token(req: &Request) -> Option<String> {
     if req.method() != axum::http::Method::GET {
-        return false;
+        return None;
     }
     let path = req.uri().path();
     if !path.starts_with("/api/files/download/") && !path.starts_with("/api/artifacts/download/") {
-        return false;
+        return None;
     }
-
-    let supplied = req.uri().query().and_then(|query| {
+    req.uri().query().and_then(|query| {
         query.split('&').find_map(|pair| {
             let (key, value) = pair.split_once('=')?;
-            (key == "token").then_some(value)
-        })
-    });
-    expected.as_deref().is_some_and(|expected| {
-        supplied.is_some_and(|supplied| {
-            let normalized = supplied.replace('+', " ");
-            urlencoding::decode(&normalized)
-                .ok()
-                .is_some_and(|supplied| token_matches(expected, supplied.as_ref()))
+            if key != "token" {
+                return None;
+            }
+            let normalized = value.replace('+', " ");
+            urlencoding::decode(&normalized).ok().map(|s| s.into_owned())
         })
     })
 }
 
+/// Middleware over the `protected` router. In setup mode -> 403. Otherwise the
+/// bearer (or asset query token) must authenticate against the accounts store.
 pub async fn require_token(
-    expected: ApiToken,
+    State(accounts): State<Accounts>,
     req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let bearer_valid = expected
-        .as_deref()
-        .is_some_and(|expected| bearer_token(&req).is_some_and(|token| token_matches(expected, token)));
-    if expected.is_some() && !bearer_valid && !asset_query_token_is_valid(&expected, &req) {
-        return Err(StatusCode::UNAUTHORIZED);
+    let store = accounts.read().await;
+
+    // Setup not done -> the server has no accounts; refuse protected access until
+    // the admin is created (the setup/status routes are outside this layer).
+    if store.setup_required() {
+        return Err(StatusCode::FORBIDDEN);
     }
 
-    Ok(next.run(req).await)
+    let token = bearer_token(&req).or_else(|| asset_query_token(&req));
+    let Some(token) = token else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    if store.authenticate(&token).is_some() {
+        drop(store);
+        Ok(next.run(req).await)
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+/// Validate a WebSocket `?token=` (no header available on the WS handshake).
+/// In setup mode the WS is refused (returns false).
+pub async fn ws_token_is_valid(accounts: &Accounts, supplied: Option<&str>) -> bool {
+    let store = accounts.read().await;
+    if store.setup_required() {
+        return false;
+    }
+    match supplied {
+        Some(t) => store.authenticate(t.trim()).is_some(),
+        None => false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blazer_common::accounts::AccountStore;
 
-    #[test]
-    fn query_auth_is_noop_when_unconfigured() {
-        assert!(query_token_is_valid(&None, None));
-        assert!(query_token_is_valid(&None, Some("anything")));
+    fn store_with_admin() -> AccountStore {
+        let mut s = AccountStore::default();
+        s.create_admin("admin", "longenoughpw").unwrap();
+        s
     }
 
-    #[test]
-    fn query_auth_requires_exact_token_when_configured() {
-        let expected = Some(Arc::<str>::from("secret"));
-        assert!(query_token_is_valid(&expected, Some("secret")));
-        assert!(!query_token_is_valid(&expected, None));
-        assert!(!query_token_is_valid(&expected, Some("wrong")));
-        assert!(!query_token_is_valid(&expected, Some("secret ")));
+    #[tokio::test]
+    async fn ws_token_setup_mode_refuses() {
+        let accounts: Accounts = Arc::new(RwLock::new(AccountStore::default()));
+        assert!(!ws_token_is_valid(&accounts, Some("anything")).await);
     }
 
-    #[test]
-    fn bearer_auth_requires_exact_scheme_and_token() {
-        let request = |value: Option<&str>| {
-            let mut builder = Request::builder();
-            if let Some(value) = value {
-                builder = builder.header(AUTHORIZATION, value);
-            }
-            builder.body(axum::body::Body::empty()).unwrap()
-        };
-
-        assert_eq!(bearer_token(&request(Some("Bearer secret"))), Some("secret"));
-        assert_eq!(bearer_token(&request(Some("bearer secret"))), None);
-        assert_eq!(bearer_token(&request(Some("Bearer "))), None);
-        assert_eq!(bearer_token(&request(None)), None);
+    #[tokio::test]
+    async fn ws_token_accepts_valid_jwt_rejects_garbage() {
+        let mut s = store_with_admin();
+        let (jwt, _) = s.login("admin", "longenoughpw").unwrap();
+        let accounts: Accounts = Arc::new(RwLock::new(s));
+        assert!(ws_token_is_valid(&accounts, Some(&jwt)).await);
+        assert!(!ws_token_is_valid(&accounts, Some("garbage")).await);
+        assert!(!ws_token_is_valid(&accounts, None).await);
     }
 
-    #[test]
-    fn query_token_is_limited_to_download_gets() {
-        let expected = Some(Arc::<str>::from("secret value"));
-        let request = |method, uri| {
-            Request::builder()
-                .method(method)
-                .uri(uri)
-                .body(axum::body::Body::empty())
-                .unwrap()
-        };
-
-        assert!(asset_query_token_is_valid(
-            &expected,
-            &request("GET", "/api/files/download/session/file?token=secret%20value"),
-        ));
-        assert!(asset_query_token_is_valid(
-            &expected,
-            &request("GET", "/api/artifacts/download/session/file?token=secret+value"),
-        ));
-        assert!(!asset_query_token_is_valid(
-            &expected,
-            &request("POST", "/api/files/download/session/file?token=secret%20value"),
-        ));
-        assert!(!asset_query_token_is_valid(
-            &expected,
-            &request("GET", "/api/mcp?token=secret%20value"),
-        ));
+    #[tokio::test]
+    async fn ws_token_accepts_api_key() {
+        let mut s = store_with_admin();
+        let raw = s.add_api_key("admin", "k").unwrap();
+        let accounts: Accounts = Arc::new(RwLock::new(s));
+        assert!(ws_token_is_valid(&accounts, Some(&raw)).await);
     }
 }
