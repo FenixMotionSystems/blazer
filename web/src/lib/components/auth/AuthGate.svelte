@@ -9,6 +9,7 @@
   let username = $state('');
   let password = $state('');
   let confirm = $state('');
+  let showPassword = $state(false);
 
   const t = $derived({
     title: isSetup
@@ -73,13 +74,22 @@
 
     <label class="field">
       <span class="flabel">{t.password}</span>
-      <input
-        class="finput"
-        type="password"
-        autocomplete={isSetup ? 'new-password' : 'current-password'}
-        bind:value={password}
-        disabled={auth.busy}
-      />
+      <div class="pw-wrap">
+        <input
+          class="finput"
+          type={showPassword ? 'text' : 'password'}
+          autocomplete={isSetup ? 'new-password' : 'current-password'}
+          bind:value={password}
+          disabled={auth.busy}
+        />
+        <button
+          type="button"
+          class="pw-toggle"
+          onclick={() => (showPassword = !showPassword)}
+          aria-label={showPassword ? (es ? 'Ocultar' : 'Hide') : (es ? 'Mostrar' : 'Show')}
+          tabindex="-1"
+        >{showPassword ? '🙈' : '👁'}</button>
+      </div>
     </label>
 
     {#if isSetup}
@@ -87,7 +97,7 @@
         <span class="flabel">{t.confirm}</span>
         <input
           class="finput"
-          type="password"
+          type={showPassword ? 'text' : 'password'}
           autocomplete="new-password"
           bind:value={confirm}
           disabled={auth.busy}
@@ -146,6 +156,14 @@
     box-shadow: 0 0 0 2px rgba(155, 135, 255, 0.06);
   }
   .finput:disabled { opacity: 0.6; }
+  .pw-wrap { position: relative; display: flex; }
+  .pw-wrap .finput { flex: 1; padding-right: 38px; }
+  .pw-toggle {
+    position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+    background: transparent; border: none; cursor: pointer; padding: 4px;
+    font-size: 14px; line-height: 1; opacity: 0.7;
+  }
+  .pw-toggle:hover { opacity: 1; }
   .hint { font-size: 11px; color: var(--text-3); }
   .hint.bad { color: var(--red); }
   .error {

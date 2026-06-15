@@ -139,6 +139,13 @@ export async function login(username: string, password: string): Promise<void> {
     storeToken(body.token);
     auth.username = username.trim();
     auth.gate = 'authed';
+    // Reload so the WebSocket and backend-state fetches start fresh WITH the
+    // token (they ran once at load, before auth, and don't re-init on gate
+    // change). persistConfig has already written the token to localStorage, so
+    // the reloaded app comes up authenticated. Avoids the manual-refresh step.
+    if (typeof window !== 'undefined') {
+      setTimeout(() => window.location.reload(), 50);
+    }
   } catch (e) {
     auth.error = (e as Error).message;
     throw e;
