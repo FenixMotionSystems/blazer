@@ -446,14 +446,38 @@ impl McpToolExecutor for McpConnectionManager {
         tool_name: &str,
         arguments: serde_json::Value,
     ) -> anyhow::Result<String> {
-        let client = self
-            .client(server_name)
-            .ok_or_else(|| anyhow::anyhow!("Server {} not connected", server_name))?;
-        let res = client.call_tool(tool_name, Some(arguments)).await?;
-        if res.is_error {
-            return Err(anyhow::anyhow!("Tool returned an error."));
+        // No live client → the server died (or never connected). Kick off a
+        // background reconnect loop so its tools come back without a manual
+        // restart, then report the failure for this call.
+        let Some(client) = self.client(server_name) else {
+            self.start_reconnect_loop(server_name).await;
+            return Err(anyhow::anyhow!(
+                "Server {} not connected (reconnecting)",
+                server_name
+            ));
+        };
+        match client.call_tool(tool_name, Some(arguments)).await {
+            Ok(res) => {
+                if res.is_error {
+                    Err(anyhow::anyhow!("Tool returned an error."))
+                } else {
+                    Ok(mcp_result_to_string(&res))
+                }
+            }
+            Err(e) => {
+                // Transport-level failure (e.g. the subprocess exited): mark the
+                // server disconnected and start the reconnect loop.
+                if let Some(entry) = self.state.get(server_name) {
+                    if let Ok(mut st) = entry.value().try_lock() {
+                        st.client = None;
+                        st.status = McpServerStatus::Disconnected {
+                            last_error: Some(e.to_string()),
+                        };
+                    }
+                }
+                self.start_reconnect_loop(server_name).await;
+                Err(e)
+            }
         }
-
-        Ok(mcp_result_to_string(&res))
     }
 }
