@@ -808,12 +808,24 @@ pub struct OpenAiCompatClient {
     vision_supported: Arc<AtomicBool>,
 }
 
+/// HTTP client for LLM providers. Sets a connect_timeout so a dead/unreachable
+/// provider (down host, bad DNS, dropped by a firewall) fails fast instead of
+/// hanging the session for the OS-default TCP timeout (can be minutes). NO total
+/// request timeout: a streaming completion may legitimately run for a long time
+/// (slow local models on the MI50), and connect is instant for those.
+fn build_llm_http_client() -> Client {
+    Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
 impl OpenAiCompatClient {
     pub fn new(config: ProviderConfig) -> Self {
         let vision = Arc::new(AtomicBool::new(config.vision_supported));
         Self {
             config,
-            http: Client::new(),
+            http: build_llm_http_client(),
             vision_supported: vision,
         }
     }
@@ -1497,7 +1509,7 @@ impl AnthropicCompatClient {
     pub fn new(config: ProviderConfig) -> Self {
         Self {
             config,
-            http: Client::new(),
+            http: build_llm_http_client(),
         }
     }
 
