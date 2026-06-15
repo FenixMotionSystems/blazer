@@ -319,34 +319,87 @@ fn truncate_inline(value: &str, max_chars: usize) -> String {
 
 /// Try to extract a value from a line like "Title: some text" or "TITLE: some text".
 fn extract_labeled_line(raw: &str, label: &str) -> Option<String> {
+    // Accept the English label and common Spanish equivalents (the model often
+    // replies in the user's language), each optionally wrapped in markdown bold
+    // (`**Title:**`) or other leading punctuation/emphasis. Match on the part
+    // before the first colon, after stripping `*`, `#`, `-` and whitespace.
     let label_lower = label.to_lowercase();
+    let labels: Vec<&str> = match label_lower.as_str() {
+        "title" => vec!["title", "título", "titulo"],
+        "summary" => vec!["summary", "resumen", "sumario"],
+        other => vec![other],
+    };
     for line in raw.lines() {
-        let lower = line.to_lowercase();
-        let has_label = lower
-            .strip_prefix(&label_lower)
-            .or_else(|| lower.strip_prefix(&format!("**{}**", label_lower)))
-            .and_then(|s| s.strip_prefix(':'))
-            .is_some();
-        if has_label {
-            if let Some(colon_pos) = line.find(':') {
-                let content = normalize_inline_text(line[colon_pos + 1..].trim());
-                if !content.is_empty() {
-                    return Some(content);
-                }
+        let Some(colon_pos) = line.find(':') else {
+            continue;
+        };
+        let head = line[..colon_pos]
+            .trim()
+            .trim_matches(|c: char| c == '*' || c == '#' || c == '-' || c == '_' || c.is_whitespace())
+            .to_lowercase();
+        if labels.iter().any(|l| head == *l) {
+            // Strip trailing markdown emphasis the colon may sit inside
+            // (`**Title:** value` → the `**` after the colon).
+            let after = line[colon_pos + 1..]
+                .trim()
+                .trim_start_matches(|c: char| c == '*' || c == '_' || c.is_whitespace());
+            let content = normalize_inline_text(after);
+            if !content.is_empty() {
+                return Some(content);
             }
         }
     }
     None
 }
 
+/// Extract `<TAG>…</TAG>` content, tolerant of the sloppiness a local model
+/// (e.g. qwen) emits: any case (`<title>`, `<Title>`), inner whitespace
+/// (`< TITLE >`), and leaked reasoning before the real tag. Matches on a
+/// lowercased, whitespace-stripped view but returns the slice from the original.
 fn extract_meta_tag(raw: &str, tag: &str) -> Option<String> {
-    let open = format!("<{}>", tag);
-    let close = format!("</{}>", tag);
-    let start = raw.find(&open)?;
-    let content_start = start + open.len();
-    let end_rel = raw[content_start..].find(&close)?;
-    let end = content_start + end_rel;
-    let content = normalize_inline_text(&raw[content_start..end]);
+    let tag_lower = tag.to_lowercase();
+    // Build a char-index map: for each byte offset in `raw`, the lowercase char.
+    // Simpler: scan the lowercased string for `<...tag...>` allowing spaces.
+    let lower = raw.to_lowercase();
+    let bytes = lower.as_bytes();
+
+    // Find an opening tag `<` [ws] tag [ws] `>` starting at or after `from`.
+    let find_tag = |from: usize, closing: bool| -> Option<(usize, usize)> {
+        let mut i = from;
+        while let Some(rel) = lower[i..].find('<') {
+            let lt = i + rel;
+            let mut j = lt + 1;
+            // optional slash for closing tag
+            let want_slash = closing;
+            let mut saw_slash = false;
+            while j < bytes.len() && (bytes[j] as char).is_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'/' {
+                saw_slash = true;
+                j += 1;
+                while j < bytes.len() && (bytes[j] as char).is_whitespace() {
+                    j += 1;
+                }
+            }
+            if saw_slash == want_slash && lower[j..].starts_with(&tag_lower) {
+                let mut k = j + tag_lower.len();
+                while k < bytes.len() && (bytes[k] as char).is_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'>' {
+                    // (lt, end-after-`>`)
+                    return Some((lt, k + 1));
+                }
+            }
+            i = lt + 1;
+        }
+        None
+    };
+
+    let (_open_lt, open_end) = find_tag(0, false)?;
+    let (close_lt, _close_end) = find_tag(open_end, true)?;
+    let content = normalize_inline_text(&raw[open_end..close_lt]);
     if content.is_empty() {
         None
     } else {
@@ -4873,5 +4926,57 @@ async fn cancel_coder_job_handler(
         StatusCode::OK.into_response()
     } else {
         StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+#[cfg(test)]
+mod meta_parser_tests {
+    use super::{extract_labeled_line, extract_meta_tag};
+
+    // What a well-behaved model returns.
+    #[test]
+    fn extracts_exact_uppercase_tag() {
+        let raw = "<META><TITLE>Fix the parser</TITLE><SUMMARY>Done.</SUMMARY></META>";
+        assert_eq!(extract_meta_tag(raw, "TITLE").as_deref(), Some("Fix the parser"));
+        assert_eq!(extract_meta_tag(raw, "SUMMARY").as_deref(), Some("Done."));
+    }
+
+    // What "patán" qwen actually emits — these MUST be parsed once the fix lands.
+    #[test]
+    fn extracts_lowercase_tag() {
+        let raw = "<title>Fix the parser</title>";
+        assert_eq!(extract_meta_tag(raw, "TITLE").as_deref(), Some("Fix the parser"));
+    }
+
+    #[test]
+    fn extracts_mixed_case_tag() {
+        let raw = "<Title>Fix the parser</Title>";
+        assert_eq!(extract_meta_tag(raw, "TITLE").as_deref(), Some("Fix the parser"));
+    }
+
+    #[test]
+    fn extracts_tag_with_inner_whitespace() {
+        let raw = "< TITLE >Fix the parser</ TITLE >";
+        assert_eq!(extract_meta_tag(raw, "TITLE").as_deref(), Some("Fix the parser"));
+    }
+
+    #[test]
+    fn extracts_tag_after_leaked_reasoning() {
+        // qwen ignores /no_think and rambles before the real XML.
+        let raw = "Okay, the user wants a title. Let me write <META><TITLE>Real Title</TITLE></META>";
+        assert_eq!(extract_meta_tag(raw, "TITLE").as_deref(), Some("Real Title"));
+    }
+
+    #[test]
+    fn labeled_line_accepts_spanish_and_bold() {
+        // qwen replies in Spanish or markdown-bolds the label.
+        assert_eq!(
+            extract_labeled_line("Título: Arreglar el parser", "title").as_deref(),
+            Some("Arreglar el parser")
+        );
+        assert_eq!(
+            extract_labeled_line("**Title:** Fix the parser", "title").as_deref(),
+            Some("Fix the parser")
+        );
     }
 }
