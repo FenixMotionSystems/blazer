@@ -101,7 +101,10 @@ pub async fn clone_repo(State(store): State<Store>, Json(req): Json<CloneReq>) -
         Ok(m) => m, Err(e) => return (StatusCode::NOT_FOUND, Json(json!({"error": e.to_string()}))),
     };
     let store2 = store.clone(); let id = req.workspace_id.clone();
-    let res = tokio::task::spawn_blocking(move || clone::clone(&manifest, &req.repo_url)).await.unwrap();
+    let res = match tokio::task::spawn_blocking(move || clone::clone(&manifest, &req.repo_url)).await {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("clone task failed: {e}")}))),
+    };
     let _ = store2.touch(&id);
     match res {
         Ok(name) => (StatusCode::OK, Json(json!({"cloned": name}))),
@@ -134,7 +137,10 @@ pub async fn exec(State(store): State<Store>, Json(req): Json<ExecReq>) -> impl 
         None => manifest.scratch_dir.clone(),
     };
     let store2 = store.clone(); let id = req.workspace_id.clone();
-    let res = tokio::task::spawn_blocking(move || exec::run(&manifest, &req.profile, &req.command, &cwd)).await.unwrap();
+    let res = match tokio::task::spawn_blocking(move || exec::run(&manifest, &req.profile, &req.command, &cwd)).await {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("exec task failed: {e}")}))),
+    };
     let _ = store2.touch(&id);
     match res {
         Ok(o) => (StatusCode::OK, Json(json!({
