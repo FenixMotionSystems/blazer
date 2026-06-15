@@ -106,6 +106,89 @@ impl App {
             .unwrap_or_default())
     }
 
+    /// List the sync slugs available on the server (for `/link` discovery).
+    pub(super) async fn sync_list_slugs(
+        base_url: &str,
+    ) -> std::result::Result<Vec<serde_json::Value>, String> {
+        let url = format!("{}/api/sync", base_url.trim_end_matches('/'));
+        let resp = Self::server_http_client()
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| format!("no se pudo conectar a {url}: {e}"))?;
+        let status = resp.status();
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("respuesta no-JSON del server: {e}"))?;
+        if !status.is_success() {
+            let err = body.get("error").and_then(|e| e.as_str()).unwrap_or("error desconocido");
+            return Err(err.to_string());
+        }
+        Ok(body.get("slugs").and_then(|s| s.as_array()).cloned().unwrap_or_default())
+    }
+
+    /// Download a `.tar.zst` bundle of the slug's sessions (all, or the given ids).
+    pub(super) async fn sync_pull(
+        base_url: &str,
+        slug: &str,
+        ids: Option<&[String]>,
+    ) -> std::result::Result<Vec<u8>, String> {
+        let mut url = format!("{}/api/sync/{}/pull", base_url.trim_end_matches('/'), slug);
+        if let Some(ids) = ids.filter(|v| !v.is_empty()) {
+            url.push_str("?ids=");
+            url.push_str(&ids.join(","));
+        }
+        let resp = Self::server_http_client()
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(120))
+            .send()
+            .await
+            .map_err(|e| format!("no se pudo conectar a {url}: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let err = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            return Err(err);
+        }
+        resp.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| format!("error leyendo el bundle: {e}"))
+    }
+
+    /// Upload a `.tar.zst` bundle (one or more sessions) to the slug. Returns the
+    /// server's per-session outcomes (written / skipped_older / unchanged).
+    pub(super) async fn sync_push(
+        base_url: &str,
+        slug: &str,
+        bundle: Vec<u8>,
+    ) -> std::result::Result<Vec<serde_json::Value>, String> {
+        let url = format!("{}/api/sync/{}/push", base_url.trim_end_matches('/'), slug);
+        let resp = Self::server_http_client()
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/zstd")
+            .timeout(std::time::Duration::from_secs(120))
+            .body(bundle)
+            .send()
+            .await
+            .map_err(|e| format!("no se pudo conectar a {url}: {e}"))?;
+        let status = resp.status();
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("respuesta no-JSON del server: {e}"))?;
+        if !status.is_success() {
+            let err = body.get("error").and_then(|e| e.as_str()).unwrap_or("error desconocido");
+            return Err(err.to_string());
+        }
+        Ok(body.get("pushed").and_then(|p| p.as_array()).cloned().unwrap_or_default())
+    }
+
     pub(super) fn resolved_server_url() -> String {
         Self::current_client_connection()
             .ok()

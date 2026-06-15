@@ -47,6 +47,10 @@ toml_edit = "0.22"
 reqwest.workspace = true
 tokio-util.workspace = true
 
+# Session sync bundles (.tar.zst) — pull/push of sessions to/from the server remote
+tar = "0.4"
+zstd = "0.13.3"
+
 # Base64 encoding for image attachments
 base64.workspace = true
 

@@ -701,6 +701,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "tar",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -715,6 +716,7 @@ dependencies = [
  "urlencoding",
  "uuid",
  "walkdir",
+ "zstd",
 ]
 
 [[package]]

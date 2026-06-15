@@ -5,7 +5,7 @@ use super::*;
 /// them; otherwise they fall through to the sync `handle_command`, which has no arm
 /// for them and silently does nothing. Pure — unit-tested.
 pub(super) fn command_needs_async(command: &str) -> bool {
-    matches!(command, "/compact" | "/cmp" | "/mcp" | "/context" | "/ctx" | "/login" | "/sync")
+    matches!(command, "/compact" | "/cmp" | "/mcp" | "/context" | "/ctx" | "/login" | "/sync" | "/link")
 }
 
 impl App {
@@ -67,55 +67,10 @@ impl App {
                 }
             }
             "/sync" => {
-                let slug = Self::current_client_connection()
-                    .ok()
-                    .and_then(|connection| connection.sync_slug);
-                match slug {
-                    None => self.push_system_message(
-                        "No hay slug vinculado. Usa /link <slug> para enlazar este proyecto a un grupo de sesiones del server.".to_string(),
-                    ),
-                    Some(slug) => {
-                        let url = Self::resolved_server_url();
-                        match Self::sync_list_request(&url, &slug).await {
-                            Ok(sessions) if sessions.is_empty() => self.push_system_message(format!(
-                                "El slug remoto '{}' no tiene sesiones todavía.",
-                                slug
-                            )),
-                            Ok(sessions) => {
-                                let mut lines = vec![format!(
-                                    "Sesiones remotas en '{}' ({}):",
-                                    slug,
-                                    sessions.len()
-                                )];
-                                for s in sessions.iter().take(50) {
-                                    let id = s.get("id").and_then(|v| v.as_str()).unwrap_or("?");
-                                    let title = s
-                                        .get("title")
-                                        .and_then(|v| v.as_str())
-                                        .filter(|t| !t.is_empty())
-                                        .unwrap_or("(sin título)");
-                                    let updated = s
-                                        .get("updatedAt")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("");
-                                    let size = s.get("sizeBytes").and_then(|v| v.as_u64()).unwrap_or(0);
-                                    lines.push(format!(
-                                        "  • {}  {}  ({} KB)  {}",
-                                        id,
-                                        title,
-                                        (size / 1024).max(1),
-                                        updated
-                                    ));
-                                }
-                                lines.push(
-                                    "Pull/push selectivo desde la web/endpoints: GET /api/sync/<slug>/pull?ids=… · POST /api/sync/<slug>/push.".to_string(),
-                                );
-                                self.push_system_message(lines.join("\n"));
-                            }
-                            Err(e) => self.push_system_message(format!("No se pudo listar el sync: {}", e)),
-                        }
-                    }
-                }
+                self.handle_sync_command(cmd).await;
+            }
+            "/link" => {
+                self.handle_link_command(cmd).await;
             }
             "/login" => {
                 use crate::tui::utils::{mask_secret, parse_login_command, LoginCommand};
@@ -151,6 +106,189 @@ impl App {
                 }
             }
             _ => self.handle_command(cmd),
+        }
+    }
+
+    /// `/link [<slug> | clear]` — bind this project to a remote session slug.
+    /// With no argument it shows the current binding and lists the slugs available
+    /// on the server (discovery).
+    pub(super) async fn handle_link_command(&mut self, cmd: &str) {
+        let parts: Vec<&str> = cmd.split_whitespace().collect();
+        match parts.get(1).copied() {
+            None => {
+                let current = Self::current_client_connection().ok().and_then(|c| c.sync_slug);
+                let mut lines = match &current {
+                    Some(slug) => vec![format!("Vinculado al slug remoto '{}'.", slug)],
+                    None => vec!["Sin vincular.".to_string()],
+                };
+                match Self::sync_list_slugs(&Self::resolved_server_url()).await {
+                    Ok(slugs) if slugs.is_empty() => {
+                        lines.push("No hay slugs en el server todavía. Crea uno con /link <slug> y luego /sync push all.".to_string());
+                    }
+                    Ok(slugs) => {
+                        lines.push("Slugs disponibles en el server:".to_string());
+                        for s in slugs.iter().take(50) {
+                            let slug = s.get("slug").and_then(|v| v.as_str()).unwrap_or("?");
+                            let count = s.get("sessions").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let mark = if Some(slug) == current.as_deref() { "  ← actual" } else { "" };
+                            lines.push(format!("  • {}  ({} sesiones){}", slug, count, mark));
+                        }
+                    }
+                    Err(e) => lines.push(format!("(no se pudieron listar los slugs: {})", e)),
+                }
+                lines.push("Uso: /link <slug> para vincular · /link clear para desvincular.".to_string());
+                self.push_system_message(lines.join("\n"));
+            }
+            Some("clear") | Some("off") => {
+                let msg = match self.update_client_connection(|connection| connection.sync_slug = None) {
+                    Ok(path) => format!("Vínculo de sync borrado — guardado en {}", path),
+                    Err(error) => format!("No se pudo borrar el vínculo: {}", error),
+                };
+                self.push_system_message(msg);
+            }
+            Some(raw) => {
+                let slug = raw.trim().to_string();
+                let msg = if !blazer_core::is_safe_session_id(&slug) {
+                    "Slug inválido: usa solo letras, números, '-', '_' o '.' (sin '/' ni '..').".to_string()
+                } else {
+                    match self.update_client_connection(|connection| {
+                        connection.sync_slug = Some(slug.clone());
+                    }) {
+                        Ok(path) => format!(
+                            "Proyecto vinculado al slug remoto '{}' — guardado en {}.  Usa /sync para ver/traer sesiones.",
+                            slug, path
+                        ),
+                        Err(error) => format!("No se pudo vincular: {}", error),
+                    }
+                };
+                self.push_system_message(msg);
+            }
+        }
+    }
+
+    /// `/sync [list | pull <ids|all> | push <ids|all>]` — the "git for sessions"
+    /// client. Sessions live locally in the TUI; this pushes them to the linked
+    /// slug on the server (the remote) and pulls them back on another machine.
+    pub(super) async fn handle_sync_command(&mut self, cmd: &str) {
+        let Some(slug) = Self::current_client_connection()
+            .ok()
+            .and_then(|connection| connection.sync_slug)
+        else {
+            self.push_system_message(
+                "No hay slug vinculado. Usa /link <slug> para enlazar este proyecto a un grupo de sesiones del server.".to_string(),
+            );
+            return;
+        };
+        let url = Self::resolved_server_url();
+        let parts: Vec<&str> = cmd.split_whitespace().collect();
+        let sub = parts.get(1).copied().unwrap_or("list");
+        // Selection: ids after the subcommand, comma/space separated. Empty or
+        // "all" → None, meaning "everything".
+        let selection: Option<Vec<String>> = {
+            let ids: Vec<String> = parts
+                .iter()
+                .skip(2)
+                .flat_map(|chunk| chunk.split(','))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if ids.is_empty() || ids == ["all"] {
+                None
+            } else {
+                Some(ids)
+            }
+        };
+
+        match sub {
+            "list" => {
+                match Self::sync_list_request(&url, &slug).await {
+                    Ok(sessions) if sessions.is_empty() => self.push_system_message(format!(
+                        "El slug remoto '{}' no tiene sesiones todavía. Usa /sync push all para subir las locales.",
+                        slug
+                    )),
+                    Ok(sessions) => {
+                        let mut lines =
+                            vec![format!("Sesiones remotas en '{}' ({}):", slug, sessions.len())];
+                        for s in sessions.iter().take(50) {
+                            let id = s.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                            let title = s
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .filter(|t| !t.is_empty())
+                                .unwrap_or("(sin título)");
+                            let size = s.get("sizeBytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                            lines.push(format!("  • {}  {}  ({} KB)", id, title, (size / 1024).max(1)));
+                        }
+                        lines.push("Uso: /sync pull <ids|all> · /sync push <ids|all>".to_string());
+                        self.push_system_message(lines.join("\n"));
+                    }
+                    Err(e) => self.push_system_message(format!("No se pudo listar el sync: {}", e)),
+                }
+            }
+            "pull" => {
+                let dir = Self::local_sessions_dir();
+                match Self::sync_pull(&url, &slug, selection.as_deref()).await {
+                    Ok(bytes) => match crate::tui::session_sync::extract_bundle(&dir, &bytes) {
+                        Ok(ids) if ids.is_empty() => {
+                            self.push_system_message("No llegó ninguna sesión.".to_string())
+                        }
+                        Ok(ids) => {
+                            for id in &ids {
+                                let _ = blazer_core::update_session_index_in_dir(
+                                    &dir, id, None, None, None,
+                                );
+                            }
+                            self.push_system_message(format!(
+                                "Pull OK: {} sesión(es) traídas a local ({}). Ábrelas con /sessions.",
+                                ids.len(),
+                                ids.join(", ")
+                            ));
+                        }
+                        Err(e) => self.push_system_message(format!("Pull falló al desempacar: {}", e)),
+                    },
+                    Err(e) => self.push_system_message(format!("Pull falló: {}", e)),
+                }
+            }
+            "push" => {
+                let dir = Self::local_sessions_dir();
+                let ids: Vec<String> = match selection {
+                    Some(ids) => ids,
+                    None => blazer_core::load_session_index_in_dir(&dir)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|entry| entry.id)
+                        .collect(),
+                };
+                if ids.is_empty() {
+                    self.push_system_message("No hay sesiones locales que enviar.".to_string());
+                    return;
+                }
+                match crate::tui::session_sync::build_bundle(&dir, &ids) {
+                    Ok(bundle) => match Self::sync_push(&url, &slug, bundle).await {
+                        Ok(outcomes) => {
+                            let written = outcomes
+                                .iter()
+                                .filter(|o| o.get("result").and_then(|r| r.as_str()) == Some("written"))
+                                .count();
+                            let skipped = outcomes.len().saturating_sub(written);
+                            self.push_system_message(format!(
+                                "Push OK a '{}': {} escritas, {} sin cambios/más antiguas (de {} enviadas).",
+                                slug,
+                                written,
+                                skipped,
+                                outcomes.len()
+                            ));
+                        }
+                        Err(e) => self.push_system_message(format!("Push falló: {}", e)),
+                    },
+                    Err(e) => self.push_system_message(format!("Push falló al empaquetar: {}", e)),
+                }
+            }
+            other => self.push_system_message(format!(
+                "Subcomando '{}' desconocido. Uso: /sync [list | pull <ids|all> | push <ids|all>]",
+                other
+            )),
         }
     }
 

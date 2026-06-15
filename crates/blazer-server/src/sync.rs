@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::{
-    body::Body,
-    extract::{Multipart, Path as AxumPath, Query, State},
+    body::{Body, Bytes},
+    extract::{Path as AxumPath, Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -51,6 +51,36 @@ fn slug_dir(state: &crate::AppState, slug: &str) -> PathBuf {
 
 /// Same decompressed-size cap as the single-session import (zstd-bomb guard).
 const MAX_BUNDLE_UNPACKED_BYTES: u64 = 1024 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// GET /api/sync   — list the available slugs
+// ---------------------------------------------------------------------------
+
+pub async fn list_slugs_handler(State(state): State<Arc<crate::AppState>>) -> impl IntoResponse {
+    let root = sync_root(&state);
+    let mut slugs: Vec<serde_json::Value> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(slug) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !is_safe_slug(slug) {
+                continue;
+            }
+            let count = list_slug_sessions(&path).map(|v| v.len()).unwrap_or(0);
+            slugs.push(json!({ "slug": slug, "sessions": count }));
+        }
+    }
+    slugs.sort_by(|a, b| {
+        a.get("slug").and_then(|v| v.as_str()).unwrap_or("")
+            .cmp(b.get("slug").and_then(|v| v.as_str()).unwrap_or(""))
+    });
+    Json(json!({ "slugs": slugs })).into_response()
+}
 
 // ---------------------------------------------------------------------------
 // GET /api/sync/:slug/sessions
@@ -171,7 +201,7 @@ struct PushOutcome {
 pub async fn push_sync_handler(
     State(state): State<Arc<crate::AppState>>,
     AxumPath(slug): AxumPath<String>,
-    mut multipart: Multipart,
+    body: Bytes,
 ) -> impl IntoResponse {
     if !is_safe_slug(&slug) {
         return bad_request("invalid slug");
@@ -180,29 +210,11 @@ pub async fn push_sync_handler(
     if let Err(e) = std::fs::create_dir_all(&dest) {
         return internal_error(format!("creating slug dir: {e}"));
     }
-
-    let mut outcomes: Vec<PushOutcome> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-
-    while let Ok(Some(field)) = multipart.next_field().await {
-        let name = field.name().unwrap_or("").to_string();
-        let data = match field.bytes().await {
-            Ok(b) => b,
-            Err(e) => {
-                errors.push(format!("reading field '{name}': {e}"));
-                continue;
-            }
-        };
-        match ingest_bundle(&data, &dest).await {
-            Ok(mut o) => outcomes.append(&mut o),
-            Err(e) => errors.push(format!("{name}: {e}")),
-        }
+    // One request body is one .tar.zst bundle carrying one or more sessions.
+    match ingest_bundle(&body, &dest).await {
+        Ok(outcomes) => Json(json!({ "slug": slug, "pushed": outcomes })).into_response(),
+        Err(e) => bad_request(&e.to_string()),
     }
-
-    if outcomes.is_empty() && !errors.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "errors": errors }))).into_response();
-    }
-    Json(json!({ "slug": slug, "pushed": outcomes, "errors": errors })).into_response()
 }
 
 /// Decompress a bundle into a temp dir, then merge each session into `dest` with

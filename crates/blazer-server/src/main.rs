@@ -924,6 +924,7 @@ async fn main() -> Result<()> {
         .route("/api/sessions/:id/export", get(export_session_handler))
         .route("/api/sessions/import", post(import_session_handler))
         // Session sync ("git remote for sessions"): per-slug push/pull.
+        .route("/api/sync", get(sync::list_slugs_handler))
         .route("/api/sync/:slug/sessions", get(sync::list_sync_sessions_handler))
         .route(
             "/api/sync/:slug/push",
