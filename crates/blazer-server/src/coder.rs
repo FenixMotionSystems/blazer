@@ -141,17 +141,30 @@ async fn run_coder_job_pipeline(
     let storage_root = PathBuf::from(&state.config.storage.worktrees_dir);
     let repo_dir = storage_root.join("coder").join(&job_id);
 
-    // 1. Clone repository
-    let auth_url = format!("https://{}@github.com/{}.git", token, repo);
+    // 1. Clone repository.
+    //
+    // Inject the GitHub token via GIT_CONFIG_* env (an http.extraHeader auth
+    // header) with a TOKEN-FREE URL, instead of embedding it in the clone URL.
+    // Embedding it (https://<token>@github.com/…) leaks the token via
+    // `ps`/`/proc/<pid>/cmdline` to other host users and persists it in the
+    // worktree's .git/config. /proc/<pid>/environ is owner-readable only.
+    let clean_url = format!("https://github.com/{}.git", repo);
+    let Some(repo_dir_str) = repo_dir.to_str() else {
+        anyhow::bail!("worktree path is not valid UTF-8: {}", repo_dir.display());
+    };
+    let (git_cfg_key, git_cfg_val) = git_auth_config(&token);
     let clone_status = Command::new("git")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", &git_cfg_key)
+        .env("GIT_CONFIG_VALUE_0", &git_cfg_val)
         .args([
             "clone",
             "--depth",
             "1",
             "-b",
             &base_branch,
-            &auth_url,
-            repo_dir.to_str().unwrap(),
+            &clean_url,
+            repo_dir_str,
         ])
         .status()?;
 
@@ -303,8 +316,14 @@ async fn run_coder_job_pipeline(
         .args(["commit", "-m", &format!("blazer: completed job {}", job_id)])
         .status()?;
 
+    // Push with the same env-injected auth (origin is the token-free URL, so the
+    // header must be supplied again here).
+    let (git_cfg_key, git_cfg_val) = git_auth_config(&token);
     let push_status = Command::new("git")
         .current_dir(&repo_dir)
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", &git_cfg_key)
+        .env("GIT_CONFIG_VALUE_0", &git_cfg_val)
         .args(["push", "-u", "origin", &agent_branch])
         .status()?;
 
@@ -348,4 +367,29 @@ async fn run_coder_job_pipeline(
         }
     }
     Ok(())
+}
+
+/// Build the `(key, value)` for a single `GIT_CONFIG_*` entry that injects a
+/// GitHub token as an `http.extraHeader` Authorization header, scoped to
+/// github.com. Passed via env (GIT_CONFIG_COUNT/KEY_0/VALUE_0) so the token
+/// never appears in argv or in the worktree's persisted .git/config.
+fn git_auth_config(token: &str) -> (String, String) {
+    (
+        "http.https://github.com/.extraHeader".to_string(),
+        format!("Authorization: Bearer {}", token),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_auth_config_scopes_header_to_github_and_carries_token() {
+        let (key, value) = git_auth_config("ghp_secret123");
+        assert_eq!(key, "http.https://github.com/.extraHeader");
+        assert_eq!(value, "Authorization: Bearer ghp_secret123");
+        // The token must NOT be a URL-embedded credential form.
+        assert!(!value.contains("@github.com"));
+    }
 }
