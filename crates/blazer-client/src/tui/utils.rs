@@ -49,6 +49,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("login", "login", "Iniciar sesión en el blazer-server y guardar el token"),
     ("link", "link", "Vincular este proyecto a un slug remoto (sin arg: lista slugs)"),
     ("sync", "sync", "Sincronizar sesiones: list | pull <ids|all> | push <ids|all>"),
+    ("workspace", "ws", "Listar workspaces del runner + estado, o attach: /workspace [attach <id>]"),
     ("thinking", "t", "Toggle bloque de pensamiento"),
     ("attach", "att", "Adjuntar imagen del portapapeles o ruta"),
     ("paste", "clip", "Adjuntar imagen del portapapeles"),

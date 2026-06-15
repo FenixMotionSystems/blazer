@@ -189,6 +189,69 @@ impl App {
         Ok(body.get("pushed").and_then(|p| p.as_array()).cloned().unwrap_or_default())
     }
 
+    /// List runner workspaces via the server's workspace_manage tool endpoint.
+    pub(super) async fn workspace_list(
+        base_url: &str,
+    ) -> std::result::Result<(Vec<serde_json::Value>, Vec<String>), String> {
+        let url = format!("{}/api/tools/execute", base_url.trim_end_matches('/'));
+        let body = serde_json::json!({
+            "tool_name": "workspace_manage",
+            "args": { "action": "list" }
+        });
+        let resp = Self::server_http_client()
+            .post(&url)
+            .json(&body)
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| format!("no se pudo conectar a {url}: {e}"))?;
+        let status = resp.status();
+        let payload: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("respuesta no-JSON del server: {e}"))?;
+        if !status.is_success() {
+            let err = payload.get("error").and_then(|e| e.as_str()).unwrap_or("error desconocido");
+            return Err(err.to_string());
+        }
+        let output = payload.get("output").and_then(|o| o.as_str()).unwrap_or("");
+        let parsed: serde_json::Value = serde_json::from_str(output).unwrap_or(serde_json::json!({}));
+        let workspaces = parsed.get("workspaces").and_then(|w| w.as_array()).cloned().unwrap_or_default();
+        let busy = parsed.get("busy").and_then(|b| b.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        Ok((workspaces, busy))
+    }
+
+    /// Attach the current session to a runner workspace by id.
+    pub(super) async fn workspace_attach(
+        base_url: &str,
+        workspace_id: &str,
+    ) -> std::result::Result<String, String> {
+        let url = format!("{}/api/tools/execute", base_url.trim_end_matches('/'));
+        let body = serde_json::json!({
+            "tool_name": "workspace_manage",
+            "args": { "action": "attach", "workspace_id": workspace_id }
+        });
+        let resp = Self::server_http_client()
+            .post(&url)
+            .json(&body)
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| format!("no se pudo conectar a {url}: {e}"))?;
+        let status = resp.status();
+        let payload: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("respuesta no-JSON del server: {e}"))?;
+        if !status.is_success() {
+            let err = payload.get("error").and_then(|e| e.as_str()).unwrap_or("error desconocido");
+            return Err(err.to_string());
+        }
+        Ok(payload.get("output").and_then(|o| o.as_str()).unwrap_or("attached").to_string())
+    }
+
     pub(super) fn resolved_server_url() -> String {
         Self::current_client_connection()
             .ok()

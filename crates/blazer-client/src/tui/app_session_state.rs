@@ -5,7 +5,7 @@ use super::*;
 /// them; otherwise they fall through to the sync `handle_command`, which has no arm
 /// for them and silently does nothing. Pure — unit-tested.
 pub(super) fn command_needs_async(command: &str) -> bool {
-    matches!(command, "/compact" | "/cmp" | "/mcp" | "/context" | "/ctx" | "/login" | "/sync" | "/link")
+    matches!(command, "/compact" | "/cmp" | "/mcp" | "/context" | "/ctx" | "/login" | "/sync" | "/link" | "/workspace" | "/ws")
 }
 
 impl App {
@@ -71,6 +71,9 @@ impl App {
             }
             "/link" => {
                 self.handle_link_command(cmd).await;
+            }
+            "/workspace" | "/ws" => {
+                self.handle_workspace_command(cmd).await;
             }
             "/login" => {
                 use crate::tui::utils::{mask_secret, parse_login_command, LoginCommand};
@@ -313,6 +316,62 @@ impl App {
             }
             other => self.push_system_message(format!(
                 "Subcomando '{}' desconocido. Uso: /sync [list | pull <ids|all> | push <ids|all>]",
+                other
+            )),
+        }
+    }
+
+    /// `/workspace [list]` — show runner workspaces + live status.
+    /// `/workspace attach <id>` — attach this session to a workspace.
+    pub(super) async fn handle_workspace_command(&mut self, cmd: &str) {
+        let url = Self::resolved_server_url();
+        let parts: Vec<&str> = cmd.split_whitespace().collect();
+        let sub = parts.get(1).copied().unwrap_or("list");
+
+        match sub {
+            "list" | "ls" => {
+                match Self::workspace_list(&url).await {
+                    Ok((workspaces, busy)) => {
+                        if workspaces.is_empty() {
+                            self.push_system_message(
+                                "No hay workspaces en el runner. Se crean automáticamente al ejecutar comandos.".to_string(),
+                            );
+                            return;
+                        }
+                        let mut lines = vec![format!("Workspaces ({}):", workspaces.len())];
+                        for ws in workspaces.iter().take(30) {
+                            let id = ws.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                            let name = ws.get("name").and_then(|v| v.as_str()).unwrap_or("(sin nombre)");
+                            let kind = ws.get("kind").and_then(|v| v.as_str()).unwrap_or("ephemeral");
+                            let status = if busy.contains(&id.to_string()) {
+                                "ejecutando"
+                            } else {
+                                "idle"
+                            };
+                            lines.push(format!("  • {}  {}  [{}]  ({})", id, name, kind, status));
+                        }
+                        lines.push("Uso: /workspace attach <id>".to_string());
+                        self.push_system_message(lines.join("\n"));
+                    }
+                    Err(e) => self.push_system_message(format!("No se pudo listar workspaces: {}", e)),
+                }
+            }
+            "attach" => {
+                let ws_id = parts.get(2).copied().unwrap_or("");
+                if ws_id.is_empty() {
+                    self.push_system_message("Uso: /workspace attach <id>".to_string());
+                    return;
+                }
+                match Self::workspace_attach(&url, ws_id).await {
+                    Ok(output) => self.push_system_message(format!(
+                        "Workspace adjunto: {}. Se aplicará en la próxima llamada a herramientas.",
+                        output
+                    )),
+                    Err(e) => self.push_system_message(format!("No se pudo adjuntar workspace: {}", e)),
+                }
+            }
+            other => self.push_system_message(format!(
+                "Subcomando '{}' desconocido. Uso: /workspace [list | attach <id>]",
                 other
             )),
         }
