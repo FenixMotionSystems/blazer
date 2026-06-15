@@ -199,6 +199,8 @@ pub struct UpdateBackendRoutesRequest {
     pub vision_provider_id: Option<String>,
     #[serde(default)]
     pub oracle_provider_id: Option<String>,
+    #[serde(default)]
+    pub ocr_provider_id: Option<String>,
 }
 
 pub struct BackendManager {
@@ -654,6 +656,7 @@ impl BackendManager {
         let current_fim_provider_id = self.fim_provider_id.read().await.clone();
         let current_vision_provider_id = self.vision_provider_id.read().await.clone();
         let current_oracle_provider_id = self.oracle_provider_id.read().await.clone();
+        let current_ocr_provider_id = self.ocr_provider_id.read().await.clone();
         let providers = self.providers.read().await;
 
         let next_active_provider_id = match request.active_provider_id {
@@ -715,6 +718,21 @@ impl BackendManager {
             None => current_oracle_provider_id,
         };
 
+        let next_ocr_provider_id = match request.ocr_provider_id {
+            Some(value) => {
+                let trimmed = value.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    if !providers.contains_key(&trimmed) {
+                        return Err(anyhow!("provider '{}' is not configured", trimmed));
+                    }
+                    Some(trimmed)
+                }
+            }
+            None => current_ocr_provider_id,
+        };
+
         drop(providers);
 
         if let Some(active_provider_id) = next_active_provider_id {
@@ -723,6 +741,7 @@ impl BackendManager {
         *self.fim_provider_id.write().await = next_fim_provider_id;
         *self.vision_provider_id.write().await = next_vision_provider_id;
         *self.oracle_provider_id.write().await = next_oracle_provider_id;
+        *self.ocr_provider_id.write().await = next_ocr_provider_id;
 
         self.snapshot().await
     }
@@ -1310,6 +1329,66 @@ mod tests {
         assert!(error
             .to_string()
             .contains("cannot disconnect the last backend provider"));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+    }
+
+    #[tokio::test]
+    async fn update_routes_sets_and_clears_ocr_provider() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-ocr.json");
+        let auth_path = unique_temp_path("auth-ocr.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _codex_providers_env = EnvOverride::set("CODEX_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _codex_auth_env = EnvOverride::set("CODEX_AUTH_FILE", &auth_path);
+
+        let mut config = Config::default();
+        config.providers.insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        config.providers.insert("beta".into(), local_provider("Beta", "beta-model"));
+
+        let manager = BackendManager::new(&config).unwrap();
+
+        // set ocr → beta
+        manager
+            .update_routes(UpdateBackendRoutesRequest {
+                active_provider_id: None,
+                fim_provider_id: None,
+                vision_provider_id: None,
+                oracle_provider_id: None,
+                ocr_provider_id: Some("beta".to_string()),
+            })
+            .await
+            .unwrap();
+        let view = manager.snapshot().await.unwrap();
+        assert_eq!(view.configured_ocr_provider_id.as_deref(), Some("beta"));
+
+        // clear ocr → empty string means None
+        manager
+            .update_routes(UpdateBackendRoutesRequest {
+                active_provider_id: None,
+                fim_provider_id: None,
+                vision_provider_id: None,
+                oracle_provider_id: None,
+                ocr_provider_id: Some("".to_string()),
+            })
+            .await
+            .unwrap();
+        let view = manager.snapshot().await.unwrap();
+        assert_eq!(view.configured_ocr_provider_id, None);
+
+        // unknown provider → error
+        assert!(manager
+            .update_routes(UpdateBackendRoutesRequest {
+                active_provider_id: None,
+                fim_provider_id: None,
+                vision_provider_id: None,
+                oracle_provider_id: None,
+                ocr_provider_id: Some("ghost".to_string()),
+            })
+            .await
+            .is_err());
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);
