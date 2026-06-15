@@ -44,6 +44,9 @@ glob.workspace = true
 # HTTP client (for LLM requests)
 reqwest.workspace = true
 
+# URL encoding (for runner file delete queries)
+urlencoding = "2"
+
 # Tree-sitter (for AST parsing)
 tree-sitter.workspace = true
 

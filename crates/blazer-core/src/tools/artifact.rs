@@ -182,6 +182,40 @@ fn runner_session_id(manifest: Option<&str>) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("artifact tools (runner): sessionId not found in manifest"))
 }
 
+/// Best-effort DELETE to the runner's `/workspace/:id/file` endpoint.
+/// Used after a successful `move_source` publish to clean up the source file
+/// inside the runner workspace. Failures are logged but do not fail the publish
+/// (the artifact already landed on the server).
+async fn runner_delete_file(runner: &RunnerRef, rel_path: &str) {
+    let token = std::env::var("BLAZER_RUNNER_TOKEN")
+        .ok()
+        .filter(|t| !t.trim().is_empty());
+    let url = format!(
+        "{}/workspace/{}/file?path={}",
+        runner.base_url,
+        runner.workspace_id,
+        urlencoding::encode(rel_path)
+    );
+    let client = reqwest::Client::new();
+    let mut req = client.delete(&url).timeout(Duration::from_secs(10));
+    if let Some(token) = token {
+        req = req.bearer_auth(token);
+    }
+    match req.send().await {
+        Ok(resp) if !resp.status().is_success() => {
+            tracing::warn!(
+                status = %resp.status(),
+                path = rel_path,
+                "runner delete_file failed (best-effort)"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, path = rel_path, "runner delete_file request failed (best-effort)");
+        }
+        _ => {}
+    }
+}
+
 fn parse_workspace_manifest(manifest: Option<&str>) -> Result<WorkspaceManifest> {
     let manifest = manifest
         .ok_or_else(|| anyhow::anyhow!("artifact tools require a host capabilities manifest"))?;
@@ -374,6 +408,15 @@ pub async fn read(args: &Value, manifest: Option<&str>) -> Result<String> {
 pub async fn publish(args: &Value, manifest: Option<&str>) -> Result<String> {
     if let Some(runner) = parse_runner(manifest) {
         let session_id = runner_session_id(manifest)?;
+        let move_source = args
+            .get("move_source")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let source_path = args
+            .get("source_path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
         let mut extra = Vec::new();
         if let Some(v) = args.get("source_path").cloned() {
             extra.push(("source_path", v));
@@ -384,7 +427,14 @@ pub async fn publish(args: &Value, manifest: Option<&str>) -> Result<String> {
         if let Some(v) = args.get("move_source").cloned() {
             extra.push(("move_source", v));
         }
-        return forward_to_server("artifact_publish", &runner, &session_id, extra).await;
+        let result = forward_to_server("artifact_publish", &runner, &session_id, extra).await;
+        // Best-effort: delete the source file in the runner after a successful move.
+        if result.is_ok() && move_source {
+            if let Some(src) = source_path {
+                runner_delete_file(&runner, src).await;
+            }
+        }
+        return result;
     }
 
     let manifest = parse_workspace_manifest(manifest)?;

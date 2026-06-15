@@ -449,4 +449,20 @@ mod tests {
         assert_eq!(m.scratch_dir, dir.path().join(&ws.id).join("scratch"));
         assert!(m.is_web_surface());
     }
+
+    #[test]
+    fn delete_file_refuses_traversal_and_deletes_within() {
+        let dir = tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let ws = store.create(None, Kind::Ephemeral, None).unwrap();
+        let manifest = store.manifest(&ws.id).unwrap();
+        let inside = manifest.workspace_root.join("artifacts/x.txt");
+        std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        std::fs::write(&inside, b"x").unwrap();
+        // traversal rejected
+        assert!(crate::api::delete_workspace_file(&manifest, "../../etc/passwd").is_err());
+        // within deleted
+        assert!(crate::api::delete_workspace_file(&manifest, "artifacts/x.txt").is_ok());
+        assert!(!inside.exists());
+    }
 }

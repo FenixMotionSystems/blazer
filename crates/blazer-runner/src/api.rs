@@ -283,6 +283,40 @@ pub async fn get_file(
     }
 }
 
+pub fn delete_workspace_file(manifest: &WorkspaceManifest, rel: &str) -> std::io::Result<()> {
+    let candidate = manifest.workspace_root.join(rel);
+    if !path_is_within(&candidate, &manifest.workspace_root) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "path escapes workspace"));
+    }
+    if candidate.is_file() {
+        std::fs::remove_file(&candidate)?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct DeleteFileQuery {
+    pub path: String,
+}
+
+pub async fn delete_file(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Query(q): Query<DeleteFileQuery>,
+) -> impl axum::response::IntoResponse {
+    let manifest = match store.manifest(&id) {
+        Ok(m) => m,
+        Err(e) => return (StatusCode::NOT_FOUND, Json(json!({"error": e.to_string()}))),
+    };
+    match delete_workspace_file(&manifest, &q.path) {
+        Ok(()) => {
+            let _ = store.touch(&id);
+            (StatusCode::OK, Json(json!({"deleted": q.path})))
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))),
+    }
+}
+
 fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD
