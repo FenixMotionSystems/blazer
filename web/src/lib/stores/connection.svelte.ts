@@ -42,6 +42,15 @@ export const DIRECT_PROVIDER_PRESETS = $state<DirectProviderPreset[]>([
     apiKeyEnv: 'OPENAI_API_KEY',
   },
   {
+    id: 'anthropic',
+    label: 'Anthropic',
+    baseUrl: 'https://api.anthropic.com/v1',
+    defaultModel: 'claude-sonnet-4-5',
+    source: 'cloud',
+    provider: 'anthropic_compat',
+    apiKeyEnv: 'ANTHROPIC_API_KEY',
+  },
+  {
     id: 'ollama',
     label: 'Ollama',
     baseUrl: 'http://localhost:11434',

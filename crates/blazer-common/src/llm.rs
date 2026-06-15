@@ -249,6 +249,7 @@ pub struct DirectProviderPreset {
     pub default_model: &'static str,
     pub context_size: Option<u32>,
     pub api_key_env: Option<&'static str>,
+    pub provider: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -307,6 +308,7 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
         default_model: "anthropic/claude-sonnet-4",
         context_size: None,
         api_key_env: Some("OPENROUTER_API_KEY"),
+        provider: None,
     },
     DirectProviderPreset {
         id: "openai",
@@ -315,6 +317,7 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
         default_model: "gpt-4o-mini",
         context_size: None,
         api_key_env: Some("OPENAI_API_KEY"),
+        provider: None,
     },
     DirectProviderPreset {
         id: "ollama",
@@ -323,6 +326,7 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
         default_model: "qwen2.5-coder",
         context_size: None,
         api_key_env: None,
+        provider: None,
     },
     DirectProviderPreset {
         id: "lmstudio",
@@ -331,6 +335,7 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
         default_model: "local-model",
         context_size: None,
         api_key_env: None,
+        provider: None,
     },
     DirectProviderPreset {
         id: "llamacpp",
@@ -339,6 +344,7 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
         default_model: "local-model",
         context_size: None,
         api_key_env: None,
+        provider: None,
     },
     DirectProviderPreset {
         id: "opencode-go",
@@ -347,6 +353,7 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
         default_model: "opencode-go/kimi-k2.6",
         context_size: Some(1_000_000),
         api_key_env: Some("OPENCODE_API_KEY"),
+        provider: None,
     },
     DirectProviderPreset {
         id: "deepseek",
@@ -355,6 +362,7 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
         default_model: "deepseek-chat",
         context_size: None,
         api_key_env: Some("DEEPSEEK_API_KEY"),
+        provider: None,
     },
     DirectProviderPreset {
         id: "anthropic",
@@ -363,6 +371,7 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
         default_model: "claude-sonnet-4-5",
         context_size: None,
         api_key_env: Some("ANTHROPIC_API_KEY"),
+        provider: Some("anthropic_compat"),
     },
     DirectProviderPreset {
         id: "groq",
@@ -371,6 +380,7 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
         default_model: "llama-3.3-70b-versatile",
         context_size: None,
         api_key_env: Some("GROQ_API_KEY"),
+        provider: None,
     },
 ];
 
