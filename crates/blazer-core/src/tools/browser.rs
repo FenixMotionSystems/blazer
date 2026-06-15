@@ -396,6 +396,15 @@ pub mod session {
     impl Drop for BrowserSession {
         fn drop(&mut self) {
             self.closing.store(true, Ordering::Relaxed);
+            // Best-effort kill of the Chromium child process. chromiumoxide's
+            // own Drop does NOT terminate the spawned browser, so a session
+            // dropped without an explicit browser_close (e.g. the session ends
+            // with the browser still open) would otherwise leak a chromium
+            // process — these accumulate server-side. Drop is sync, so we kill
+            // the child directly instead of awaiting browser.close().
+            if let Some(child) = self.browser.get_mut_child() {
+                let _ = child.kill();
+            }
         }
     }
 }
