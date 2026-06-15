@@ -51,6 +51,16 @@ pub use system_prompt::*;
 pub use task_registry::*;
 pub use web::*;
 
+/// The internal server-to-server token, if the server exported it into our env.
+/// Server-side tools that call back into `/api/tools/execute` (which is behind
+/// the auth middleware) attach this so the self-call passes without a user token.
+pub fn internal_server_token() -> Option<String> {
+    std::env::var("BLAZER_INTERNAL_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+}
+
 // =============================================================================
 // Tool Executor — Routes tool calls to implementations
 // =============================================================================
@@ -418,12 +428,16 @@ impl ToolExecutor {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("No remote blazer-server URL configured for server-side tool execution"))?;
         let url = format!("{}/api/tools/execute", base_url);
-        let response = reqwest::Client::new()
+        let mut request = reqwest::Client::new()
             .post(url)
             .json(&RemoteToolExecuteRequest {
                 tool_name: tool.name(),
                 args,
-            })
+            });
+        if let Some(token) = internal_server_token() {
+            request = request.bearer_auth(token);
+        }
+        let response = request
             .send()
             .await
             .map_err(|e| anyhow::anyhow!("Failed to reach remote blazer-server tool runtime: {}", e))?;

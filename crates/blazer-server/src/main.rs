@@ -689,6 +689,20 @@ async fn main() -> Result<()> {
         .with_env_filter("blazer_server=debug,tower_http=debug")
         .init();
 
+    // Internal server-to-server token: generated once at startup and exported
+    // into our own process env so the agents we spawn inherit it. Tools that call
+    // back into /api/tools/execute (artifact runner, workspace_manage, …) send it
+    // as the bearer to pass the auth middleware without a user account. Generated
+    // here (not read from deploy env) so it rotates per process and is never on disk.
+    if std::env::var("BLAZER_INTERNAL_TOKEN").ok().filter(|t| !t.trim().is_empty()).is_none() {
+        use rand::RngCore;
+        let mut bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        use base64::Engine as _;
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        std::env::set_var("BLAZER_INTERNAL_TOKEN", token);
+    }
+
     // Config resolution: explicit arg → CWD + ancestors → ~/.blazer/config.toml → defaults.
     //
     // Footgun guard: a config file that EXISTS but fails to parse used to fall back

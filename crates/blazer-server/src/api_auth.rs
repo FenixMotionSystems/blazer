@@ -51,13 +51,52 @@ fn asset_query_token(req: &Request) -> Option<String> {
     })
 }
 
-/// Middleware over the `protected` router. In setup mode -> 403. Otherwise the
-/// bearer (or asset query token) must authenticate against the accounts store.
+/// Internal server-to-server token. The server generates this at startup and
+/// exports it into its own process env (`BLAZER_INTERNAL_TOKEN`); the agents it
+/// spawns inherit it, and the tools that call back into `/api/tools/execute`
+/// (artifact runner, workspace_manage, workspace_put_attachment) send it as the
+/// bearer. It bypasses the account check (the caller is the server itself) and
+/// works even during setup mode (those tools can run before an admin exists).
+fn internal_token() -> Option<String> {
+    std::env::var("BLAZER_INTERNAL_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+}
+
+fn is_internal(token: &str) -> bool {
+    match internal_token() {
+        Some(expected) => {
+            // length-checked constant-time-ish compare
+            expected.len() == token.len()
+                && expected
+                    .as_bytes()
+                    .iter()
+                    .zip(token.as_bytes())
+                    .fold(0u8, |d, (a, b)| d | (a ^ b))
+                    == 0
+        }
+        None => false,
+    }
+}
+
+/// Middleware over the `protected` router. The internal s2s token always passes.
+/// In setup mode -> 403 for everyone else. Otherwise the bearer (or asset query
+/// token) must authenticate against the accounts store.
 pub async fn require_token(
     State(accounts): State<Accounts>,
     req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
+    let token = bearer_token(&req).or_else(|| asset_query_token(&req));
+
+    // Server-to-server internal token bypasses the account check (and setup mode).
+    if let Some(t) = token.as_deref() {
+        if is_internal(t) {
+            return Ok(next.run(req).await);
+        }
+    }
+
     let store = accounts.read().await;
 
     // Setup not done -> the server has no accounts; refuse protected access until
@@ -66,7 +105,6 @@ pub async fn require_token(
         return Err(StatusCode::FORBIDDEN);
     }
 
-    let token = bearer_token(&req).or_else(|| asset_query_token(&req));
     let Some(token) = token else {
         return Err(StatusCode::UNAUTHORIZED);
     };
@@ -100,6 +138,19 @@ mod tests {
         let mut s = AccountStore::default();
         s.create_admin("admin", "longenoughpw").unwrap();
         s
+    }
+
+    #[test]
+    fn internal_token_match() {
+        // No env → never internal.
+        std::env::remove_var("BLAZER_INTERNAL_TOKEN");
+        assert!(!is_internal("anything"));
+        // Set → exact match only.
+        std::env::set_var("BLAZER_INTERNAL_TOKEN", "s3cret-internal");
+        assert!(is_internal("s3cret-internal"));
+        assert!(!is_internal("s3cret-interna")); // length differs
+        assert!(!is_internal("wrong-internal!")); // same len, diff bytes
+        std::env::remove_var("BLAZER_INTERNAL_TOKEN");
     }
 
     #[tokio::test]

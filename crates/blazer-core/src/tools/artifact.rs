@@ -147,10 +147,14 @@ async fn forward_to_server(
         "args": Value::Object(args),
     });
 
-    let resp = reqwest::Client::new()
+    let mut request = reqwest::Client::new()
         .post(format!("{server_base}/api/tools/execute"))
         .timeout(Duration::from_secs(120))
-        .json(&body)
+        .json(&body);
+    if let Some(token) = crate::tools::internal_server_token() {
+        request = request.bearer_auth(token);
+    }
+    let resp = request
         .send()
         .await
         .with_context(|| format!("failed to reach server for {tool_name}"))?;

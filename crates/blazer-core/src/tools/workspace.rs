@@ -317,10 +317,14 @@ pub async fn put_attachment(args: &Value, manifest: Option<&str>) -> Result<Stri
             "runner_workspace_id": runner.workspace_id,
         }
     });
-    let resp = client
+    let mut request = client
         .post(format!("{server_base}/api/tools/execute"))
         .timeout(Duration::from_secs(60))
-        .json(&body)
+        .json(&body);
+    if let Some(token) = crate::tools::internal_server_token() {
+        request = request.bearer_auth(token);
+    }
+    let resp = request
         .send()
         .await
         .context("failed to reach server for workspace_put_attachment")?;
@@ -377,10 +381,14 @@ pub async fn manage(args: &Value, manifest: Option<&str>) -> Result<String> {
     }
 
     let client = reqwest::Client::new();
-    let resp = client
+    let mut request = client
         .post(format!("{server_base}/api/tools/execute"))
         .timeout(Duration::from_secs(60))
-        .json(&serde_json::json!({ "tool_name": "workspace_manage", "args": fwd }))
+        .json(&serde_json::json!({ "tool_name": "workspace_manage", "args": fwd }));
+    if let Some(token) = crate::tools::internal_server_token() {
+        request = request.bearer_auth(token);
+    }
+    let resp = request
         .send()
         .await
         .context("failed to reach server for workspace_manage")?;
