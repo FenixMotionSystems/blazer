@@ -67,6 +67,45 @@ impl App {
             .ok_or_else(|| "el server no devolvió un token".to_string())
     }
 
+    /// List the sessions stored under a sync slug on the server (the "git remote"
+    /// for sessions). Authenticated GET; returns the raw session objects so the
+    /// caller can render id/title/date/size.
+    pub(super) async fn sync_list_request(
+        base_url: &str,
+        slug: &str,
+    ) -> std::result::Result<Vec<serde_json::Value>, String> {
+        // The slug is validated (`is_safe_session_id`) before we ever get here, so
+        // it contains no characters that need percent-encoding.
+        let url = format!(
+            "{}/api/sync/{}/sessions",
+            base_url.trim_end_matches('/'),
+            slug
+        );
+        let resp = Self::server_http_client()
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| format!("no se pudo conectar a {url}: {e}"))?;
+        let status = resp.status();
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("respuesta no-JSON del server: {e}"))?;
+        if !status.is_success() {
+            let err = body
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("error desconocido");
+            return Err(err.to_string());
+        }
+        Ok(body
+            .get("sessions")
+            .and_then(|s| s.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
     pub(super) fn resolved_server_url() -> String {
         Self::current_client_connection()
             .ok()

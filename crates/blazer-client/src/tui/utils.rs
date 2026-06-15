@@ -47,6 +47,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     ("server", "srv", "Guardar URL del server para apps remotas"),
     ("login", "login", "Iniciar sesión en el blazer-server y guardar el token"),
+    ("link", "link", "Vincular este proyecto a un slug remoto de sesiones"),
+    ("sync", "sync", "Listar las sesiones remotas del slug vinculado"),
     ("thinking", "t", "Toggle bloque de pensamiento"),
     ("attach", "att", "Adjuntar imagen del portapapeles o ruta"),
     ("paste", "clip", "Adjuntar imagen del portapapeles"),

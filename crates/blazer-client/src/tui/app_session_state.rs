@@ -5,7 +5,7 @@ use super::*;
 /// them; otherwise they fall through to the sync `handle_command`, which has no arm
 /// for them and silently does nothing. Pure — unit-tested.
 pub(super) fn command_needs_async(command: &str) -> bool {
-    matches!(command, "/compact" | "/cmp" | "/mcp" | "/context" | "/ctx" | "/login")
+    matches!(command, "/compact" | "/cmp" | "/mcp" | "/context" | "/ctx" | "/login" | "/sync")
 }
 
 impl App {
@@ -63,6 +63,57 @@ impl App {
                     }
                     ContextCommand::Invalid => {
                         self.push_system_message("Uso: /context <tokens>  |  /context clear");
+                    }
+                }
+            }
+            "/sync" => {
+                let slug = Self::current_client_connection()
+                    .ok()
+                    .and_then(|connection| connection.sync_slug);
+                match slug {
+                    None => self.push_system_message(
+                        "No hay slug vinculado. Usa /link <slug> para enlazar este proyecto a un grupo de sesiones del server.".to_string(),
+                    ),
+                    Some(slug) => {
+                        let url = Self::resolved_server_url();
+                        match Self::sync_list_request(&url, &slug).await {
+                            Ok(sessions) if sessions.is_empty() => self.push_system_message(format!(
+                                "El slug remoto '{}' no tiene sesiones todavía.",
+                                slug
+                            )),
+                            Ok(sessions) => {
+                                let mut lines = vec![format!(
+                                    "Sesiones remotas en '{}' ({}):",
+                                    slug,
+                                    sessions.len()
+                                )];
+                                for s in sessions.iter().take(50) {
+                                    let id = s.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                                    let title = s
+                                        .get("title")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|t| !t.is_empty())
+                                        .unwrap_or("(sin título)");
+                                    let updated = s
+                                        .get("updatedAt")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    let size = s.get("sizeBytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                                    lines.push(format!(
+                                        "  • {}  {}  ({} KB)  {}",
+                                        id,
+                                        title,
+                                        (size / 1024).max(1),
+                                        updated
+                                    ));
+                                }
+                                lines.push(
+                                    "Pull/push selectivo desde la web/endpoints: GET /api/sync/<slug>/pull?ids=… · POST /api/sync/<slug>/push.".to_string(),
+                                );
+                                self.push_system_message(lines.join("\n"));
+                            }
+                            Err(e) => self.push_system_message(format!("No se pudo listar el sync: {}", e)),
+                        }
                     }
                 }
             }

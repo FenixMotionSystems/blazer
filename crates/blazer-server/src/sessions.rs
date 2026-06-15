@@ -30,7 +30,7 @@ use crate::{legacy_sessions_dir, sessions_dir};
 /// Pure — unit-tested. (Note: the `tar` *writer* refuses `..` paths, but the tar
 /// format permits them and other tools/languages emit them, so the *reader* must
 /// validate independently.)
-fn is_safe_archive_entry(entry_path: &std::path::Path) -> bool {
+pub(crate) fn is_safe_archive_entry(entry_path: &std::path::Path) -> bool {
     use std::path::Component;
     let mut components = entry_path.components();
     let Some(Component::Normal(first)) = components.next() else {

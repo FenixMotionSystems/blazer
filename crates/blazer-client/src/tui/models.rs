@@ -95,6 +95,9 @@ pub struct CodexClientTomlConnection {
     pub api_format: Option<String>,
     /// OpenAI-compatible reasoning effort ("low", "medium", "high", "max", ...).
     pub reasoning_effort: Option<String>,
+    /// Remote session-sync slug this project is linked to (the "git remote" for
+    /// sessions). Set with `/link <slug>`; used by `/sync` to push/pull.
+    pub sync_slug: Option<String>,
     /// User-declared context window per model id, for direct mode. Wins over
     /// models.dev. Empty/absent means "fall back to models.dev autodetect".
     #[serde(default)]

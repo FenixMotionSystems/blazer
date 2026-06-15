@@ -2241,6 +2241,40 @@ impl App {
                 };
                 self.push_system_message(msg);
             }
+            "/link" => {
+                let msg = match parts.get(1).copied() {
+                    None => match Self::current_client_connection().ok().and_then(|c| c.sync_slug) {
+                        Some(slug) => format!(
+                            "Vinculado al slug remoto '{}'.  /sync para ver las sesiones remotas  ·  /link <slug> para cambiar  ·  /link clear para desvincular.",
+                            slug
+                        ),
+                        None => "Sin vincular. Uso: /link <slug-remoto> — enlaza este proyecto a un grupo de sesiones del server (el \"remoto git\" de sesiones).".to_string(),
+                    },
+                    Some("clear") | Some("off") => {
+                        match self.update_client_connection(|connection| connection.sync_slug = None) {
+                            Ok(path) => format!("Vínculo de sync borrado — guardado en {}", path),
+                            Err(error) => format!("No se pudo borrar el vínculo: {}", error),
+                        }
+                    }
+                    Some(raw) => {
+                        let slug = raw.trim().to_string();
+                        if !blazer_core::is_safe_session_id(&slug) {
+                            "Slug inválido: usa solo letras, números, '-', '_' o '.' (sin '/' ni '..').".to_string()
+                        } else {
+                            match self.update_client_connection(|connection| {
+                                connection.sync_slug = Some(slug.clone());
+                            }) {
+                                Ok(path) => format!(
+                                    "Proyecto vinculado al slug remoto '{}' — guardado en {}.  Usa /sync para ver las sesiones remotas.",
+                                    slug, path
+                                ),
+                                Err(error) => format!("No se pudo vincular: {}", error),
+                            }
+                        }
+                    }
+                };
+                self.push_system_message(msg);
+            }
             "/server" | "/srv" => {
                 let msg = match parts.get(1).copied() {
                     Some("direct") | Some("off") | Some("disable") => {
@@ -2497,6 +2531,8 @@ impl App {
                          /provider oracle [id|clear] — Ver/cambiar oracle provider (server mode)\n\
                          /server <url>  — Guardar URL del blazer-server\n\
                          /login <user> <pass> — Iniciar sesión en el blazer-server (guarda el JWT)\n\
+                         /link <slug>   — Vincular el proyecto a un slug remoto de sesiones (/link clear para desvincular)\n\
+                         /sync          — Listar las sesiones remotas del slug vinculado\n\
                          /thinking /t   — Toggle pensamiento\n\
                          /attach /att   — Adjuntar imagen del portapapeles\n\
                          /attach <ruta> — Adjuntar imagen desde ruta de archivo\n\

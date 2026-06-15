@@ -55,6 +55,7 @@ mod relay;
 mod runner;
 mod session_manager;
 mod sessions;
+mod sync;
 
 use backend::{
     AddProviderRequest, BackendManager, RefreshModelsRequest, SelectBackendRequest,
@@ -922,6 +923,13 @@ async fn main() -> Result<()> {
         .route("/api/sessions/:id", delete(delete_session_handler))
         .route("/api/sessions/:id/export", get(export_session_handler))
         .route("/api/sessions/import", post(import_session_handler))
+        // Session sync ("git remote for sessions"): per-slug push/pull.
+        .route("/api/sync/:slug/sessions", get(sync::list_sync_sessions_handler))
+        .route(
+            "/api/sync/:slug/push",
+            post(sync::push_sync_handler).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
+        )
+        .route("/api/sync/:slug/pull", get(sync::pull_sync_handler))
         // Files
         .route(
             "/api/files/upload/:session_id",
