@@ -296,10 +296,25 @@ fn append_dir_recursive<W: std::io::Write>(
 
 /// Extract a .tar.zstd session archive into `sessions_dir`.
 /// Returns the session_id extracted from the archive root directory.
+/// Cap on total bytes written when unpacking an imported session archive. A
+/// small .tar.zst can decompress to gigabytes (zstd ratio ~1000:1); without this
+/// a single authenticated upload could fill aura's disk (DoS). Sessions are
+/// jsonl + assets — 512MB is generous.
+const MAX_IMPORT_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
+
 async fn extract_session_archive(
     data: &[u8],
     sessions_dir: &std::path::Path,
 ) -> anyhow::Result<String> {
+    extract_session_archive_capped(data, sessions_dir, MAX_IMPORT_UNPACKED_BYTES).await
+}
+
+async fn extract_session_archive_capped(
+    data: &[u8],
+    sessions_dir: &std::path::Path,
+    max_unpacked_bytes: u64,
+) -> anyhow::Result<String> {
+    use std::io::Write;
     use tar::Archive;
     use zstd::stream::read::Decoder;
 
@@ -308,6 +323,7 @@ async fn extract_session_archive(
     let mut archive = Archive::new(decoder);
 
     let mut session_id: Option<String> = None;
+    let mut total_written: u64 = 0;
 
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -315,9 +331,9 @@ async fn extract_session_archive(
 
         // Reject Zip-Slip: an entry path with `..`, a root/prefix component, or an
         // unsafe first segment could write outside sessions_dir when joined. The
-        // archive is attacker-controlled (uploaded via POST /api/sessions/import,
-        // unauthenticated — see S1-bis), so unpack() of a path like
-        // `../../../etc/cron.d/x` would be arbitrary file write.
+        // archive is attacker-controlled (uploaded via POST /api/sessions/import),
+        // so unpack() of a path like `../../../etc/cron.d/x` would be arbitrary
+        // file write.
         if !is_safe_archive_entry(&entry_path) {
             anyhow::bail!("unsafe archive entry: {}", entry_path.display());
         }
@@ -334,7 +350,25 @@ async fn extract_session_archive(
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        entry.unpack(&dest)?;
+        // Copy with a hard cap on total decompressed bytes (zstd-bomb guard),
+        // instead of entry.unpack() which writes unbounded.
+        if entry.header().entry_type().is_dir() {
+            std::fs::create_dir_all(&dest)?;
+            continue;
+        }
+        let remaining = max_unpacked_bytes.saturating_sub(total_written);
+        let mut limited = std::io::Read::take(&mut entry, remaining + 1);
+        let mut out = std::fs::File::create(&dest)?;
+        let written = std::io::copy(&mut limited, &mut out)?;
+        out.flush()?;
+        total_written = total_written.saturating_add(written);
+        if total_written > max_unpacked_bytes {
+            let _ = std::fs::remove_file(&dest);
+            anyhow::bail!(
+                "archive exceeds the {}MB decompressed limit",
+                max_unpacked_bytes / (1024 * 1024)
+            );
+        }
     }
 
     session_id.ok_or_else(|| anyhow::anyhow!("Archive is empty or malformed"))
@@ -349,6 +383,66 @@ mod tests {
     fn accepts_legitimate_uuid_session_ids() {
         assert!(is_safe_session_id("550e8400-e29b-41d4-a716-446655440000"));
         assert!(is_safe_session_id("sess_abc-123.v2"));
+    }
+
+    #[tokio::test]
+    async fn extract_rejects_archive_over_unpacked_cap() {
+        use tar::{Builder, Header};
+        use zstd::stream::write::Encoder;
+        // A 1MB entry of highly-compressible zeros → tiny archive, but decompresses
+        // to 1MB. With a 64KB test cap the guard must fire (triggers on the
+        // DECOMPRESSED size, not the archive size = the zstd-bomb property).
+        let body = vec![0u8; 1024 * 1024];
+        let buf = Vec::new();
+        let mut enc = Encoder::new(buf, 1).unwrap();
+        {
+            let mut tar = Builder::new(&mut enc);
+            let mut header = Header::new_gnu();
+            header.set_path("sess-bomb/big.bin").unwrap();
+            header.set_size(body.len() as u64);
+            header.set_cksum();
+            tar.append(&header, &body[..]).unwrap();
+            tar.finish().unwrap();
+        }
+        let archive = enc.finish().unwrap();
+        assert!(archive.len() < 64 * 1024, "archive should be tiny: {}", archive.len());
+
+        let tmp = std::env::temp_dir().join(format!("blazer-import-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let res = extract_session_archive_capped(&archive, &tmp, 64 * 1024).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(res.is_err(), "should reject: decompresses past the cap");
+        assert!(res.unwrap_err().to_string().contains("decompressed limit"));
+    }
+
+    #[tokio::test]
+    async fn extract_accepts_archive_within_cap() {
+        use tar::{Builder, Header};
+        use zstd::stream::write::Encoder;
+        let body = b"hello session";
+        let buf = Vec::new();
+        let mut enc = Encoder::new(buf, 1).unwrap();
+        {
+            let mut tar = Builder::new(&mut enc);
+            let mut header = Header::new_gnu();
+            header.set_path("sess-ok/conversation.jsonl").unwrap();
+            header.set_size(body.len() as u64);
+            header.set_cksum();
+            tar.append(&header, &body[..]).unwrap();
+            tar.finish().unwrap();
+        }
+        let archive = enc.finish().unwrap();
+        let tmp = std::env::temp_dir().join(format!("blazer-import-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let id = extract_session_archive_capped(&archive, &tmp, 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(id, "sess-ok");
+        assert_eq!(
+            std::fs::read(tmp.join("sess-ok/conversation.jsonl")).unwrap(),
+            body
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
