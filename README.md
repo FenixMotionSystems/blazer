@@ -96,7 +96,7 @@ Blazer is used daily; it's also moving fast. Honest state:
 | `blazer-server` + `/ws/chat`, direct & server modes | ✅ working |
 | Self-improving skills (auto-author, outcome scoring, prune) | ✅ working |
 | Terminal UI | ⚙️ working, rougher edges |
-| Sandboxed web "workspaces" (clone & investigate repos in a bwrap jail) | ✅ wired: web-chat `workspace_exec` routes to the runner jail (clone + isolated exec + templates + idle GC), surfaced in capabilities/prompt; opt-in toggle + persistent-workspace UI still pending — see [audit](docs/remote-mode-audit-2026-06-10.md) |
+| Sandboxed web "workspaces" (clone & investigate repos in a bwrap jail) | ✅ wired: web-chat `workspace_exec` routes to the runner jail (clone + isolated exec + templates + idle GC), surfaced in capabilities/prompt; opt-in toggle + persistent-workspace UI still pending |
 | Browser tools (drive a headless Chromium) | 🧪 experimental, off by default — works for simple flows (open → navigate → screenshot), heavy on vision tokens |
 | Computer-use tools | 🧪 experimental, off by default — rough |
 | Hosted/auto-deploy, OCR endpoint | 🚧 infra, optional |
