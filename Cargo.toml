@@ -75,6 +75,12 @@ async-openai = { version = "0.33", features = ["chat-completion"] }
 # Base64 encoding for image attachments
 base64 = "0.22"
 
+# Local accounts auth: password hashing (argon2), JWT sessions, API-key hashing
+argon2 = "0.5"
+jsonwebtoken = "9"
+sha2 = "0.10"
+rand = "0.8"
+
 # Tree-sitter (for AST parsing)
 tree-sitter = "0.20"
 
