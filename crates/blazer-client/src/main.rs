@@ -14,7 +14,6 @@ use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io::{self, BufWriter};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
-mod session;
 mod tui;
 mod workspace;
 
