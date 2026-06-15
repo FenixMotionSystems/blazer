@@ -28,6 +28,11 @@
   let oracleRouteBusy = $state(false);
   let oracleRouteMsg = $state('');
   let oracleRouteMsgKind = $state<'idle' | 'ok' | 'error'>('idle');
+  let visionProviderDraft = $state('');
+  let ocrProviderDraft = $state('');
+  let routeBusy = $state(false);
+  let routeMsg = $state('');
+  let routeMsgKind = $state<'idle' | 'ok' | 'error'>('idle');
 
   const BACKEND_CUSTOM_MODEL = '__custom__';
 
@@ -84,6 +89,8 @@
   $effect(() => {
     const configured = conn.backend?.configuredOracleProviderId;
     oracleProviderDraft = configured ?? '';
+    visionProviderDraft = conn.backend?.configuredVisionProviderId ?? '';
+    ocrProviderDraft = conn.backend?.configuredOcrProviderId ?? '';
   });
 
   function onBackendModelPresetChange(event: Event) {
@@ -206,6 +213,38 @@
       oracleRouteMsgKind = 'error';
     } finally {
       oracleRouteBusy = false;
+    }
+  }
+
+  async function applyVisionRoute() {
+    routeBusy = true;
+    routeMsg = '';
+    routeMsgKind = 'idle';
+    try {
+      await updateBackendRoutes({ visionProviderId: visionProviderDraft });
+      routeMsg = app.locale === 'en' ? 'Vision provider updated' : 'Provider de visión actualizado';
+      routeMsgKind = 'ok';
+    } catch (error) {
+      routeMsg = (error as Error).message;
+      routeMsgKind = 'error';
+    } finally {
+      routeBusy = false;
+    }
+  }
+
+  async function applyOcrRoute() {
+    routeBusy = true;
+    routeMsg = '';
+    routeMsgKind = 'idle';
+    try {
+      await updateBackendRoutes({ ocrProviderId: ocrProviderDraft });
+      routeMsg = app.locale === 'en' ? 'OCR provider updated' : 'Provider de OCR actualizado';
+      routeMsgKind = 'ok';
+    } catch (error) {
+      routeMsg = (error as Error).message;
+      routeMsgKind = 'error';
+    } finally {
+      routeBusy = false;
     }
   }
 </script>
@@ -459,6 +498,48 @@
     {#if oracleRouteMsg}
       <div class="conn-status" class:s-ok={oracleRouteMsgKind === 'ok'} class:s-err={oracleRouteMsgKind === 'error'}>
         {oracleRouteMsg}
+      </div>
+    {/if}
+  </section>
+{/if}
+
+{#if conn.backend}
+  <section class="card">
+    <div class="card-label">{app.locale === 'en' ? 'Vision & OCR routing' : 'Routing de Visión y OCR'}</div>
+    <p class="hint-box" style="margin:0">{app.locale === 'en' ? 'Route vision and OCR workloads to specific providers. Empty = use the active agent provider.' : 'Enruta visión y OCR a providers específicos. Vacío = usar el provider del agente activo.'}</p>
+    <div class="field">
+      <label class="flabel" for="vision-provider-select">{app.locale === 'en' ? 'Vision provider' : 'Provider de visión'}</label>
+      <div class="select-wrap">
+        <select id="vision-provider-select" class="finput" bind:value={visionProviderDraft}>
+          <option value="">{app.locale === 'en' ? '(auto: use agent)' : '(auto: usa el agente)'}</option>
+          {#each configuredBackendProviders as p}
+            <option value={p.id}>{p.label} ({p.id})</option>
+          {/each}
+        </select>
+      </div>
+    </div>
+    <div class="field">
+      <label class="flabel" for="ocr-provider-select">{app.locale === 'en' ? 'OCR provider' : 'Provider de OCR'}</label>
+      <div class="select-wrap">
+        <select id="ocr-provider-select" class="finput" bind:value={ocrProviderDraft}>
+          <option value="">{app.locale === 'en' ? '(auto: use agent)' : '(auto: usa el agente)'}</option>
+          {#each configuredBackendProviders as p}
+            <option value={p.id}>{p.label} ({p.id})</option>
+          {/each}
+        </select>
+      </div>
+    </div>
+    <div class="input-row">
+      <button class="test-btn" onclick={applyVisionRoute} disabled={routeBusy}>
+        {routeBusy ? (app.locale === 'en' ? 'Saving…' : 'Guardando…') : (app.locale === 'en' ? 'Save vision' : 'Guardar visión')}
+      </button>
+      <button class="test-btn" onclick={applyOcrRoute} disabled={routeBusy}>
+        {routeBusy ? (app.locale === 'en' ? 'Saving…' : 'Guardando…') : (app.locale === 'en' ? 'Save OCR' : 'Guardar OCR')}
+      </button>
+    </div>
+    {#if routeMsg}
+      <div class="conn-status" class:s-ok={routeMsgKind === 'ok'} class:s-err={routeMsgKind === 'error'}>
+        {routeMsg}
       </div>
     {/if}
   </section>
