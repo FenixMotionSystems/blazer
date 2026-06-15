@@ -234,15 +234,18 @@ impl App {
                             self.push_system_message("No llegó ninguna sesión.".to_string())
                         }
                         Ok(ids) => {
+                            let mut pulled = Vec::new();
                             for id in &ids {
                                 let _ = blazer_core::update_session_index_in_dir(
                                     &dir, id, None, None, None,
                                 );
+                                pulled.push(id.as_str());
                             }
                             self.push_system_message(format!(
-                                "Pull OK: {} sesión(es) traídas a local ({}). Ábrelas con /sessions.",
-                                ids.len(),
-                                ids.join(", ")
+                                "Pull OK de '{}': {} sesión(es) traida(s) a local ({}). Ábrelas con /sessions.",
+                                slug,
+                                pulled.len(),
+                                pulled.join(", ")
                             ));
                         }
                         Err(e) => self.push_system_message(format!("Pull falló al desempacar: {}", e)),
@@ -267,18 +270,41 @@ impl App {
                 match crate::tui::session_sync::build_bundle(&dir, &ids) {
                     Ok(bundle) => match Self::sync_push(&url, &slug, bundle).await {
                         Ok(outcomes) => {
-                            let written = outcomes
+                            let written: Vec<&str> = outcomes
                                 .iter()
-                                .filter(|o| o.get("result").and_then(|r| r.as_str()) == Some("written"))
+                                .filter_map(|o| {
+                                    if o.get("result").and_then(|r| r.as_str()) == Some("written") {
+                                        o.get("id").and_then(|v| v.as_str())
+                                    } else { None }
+                                })
+                                .collect();
+                            let skipped_older: Vec<&str> = outcomes
+                                .iter()
+                                .filter_map(|o| {
+                                    if o.get("result").and_then(|r| r.as_str()) == Some("skipped_older") {
+                                        o.get("id").and_then(|v| v.as_str())
+                                    } else { None }
+                                })
+                                .collect();
+                            let unchanged: usize = outcomes
+                                .iter()
+                                .filter(|o| o.get("result").and_then(|r| r.as_str()) == Some("unchanged"))
                                 .count();
-                            let skipped = outcomes.len().saturating_sub(written);
-                            self.push_system_message(format!(
-                                "Push OK a '{}': {} escritas, {} sin cambios/más antiguas (de {} enviadas).",
+                            let mut msg = format!(
+                                "Push OK a '{}': {} escritas, {} sin cambios, {} más antiguas (de {} enviadas).",
                                 slug,
-                                written,
-                                skipped,
+                                written.len(),
+                                unchanged,
+                                skipped_older.len(),
                                 outcomes.len()
-                            ));
+                            );
+                            if !skipped_older.is_empty() {
+                                msg.push_str(&format!(
+                                    "\nConflictos (servidor más reciente): {}",
+                                    skipped_older.join(", ")
+                                ));
+                            }
+                            self.push_system_message(msg);
                         }
                         Err(e) => self.push_system_message(format!("Push falló: {}", e)),
                     },
