@@ -9,7 +9,6 @@
 
   const CAPS: { key: keyof ServerCapabilities; label: string }[] = [
     { key: 'chat',       label: 'Chat'          },
-    { key: 'coder',      label: 'blazer-remote' },
     { key: 'fim',        label: 'Autocomplete'  },
     { key: 'vision',     label: 'Vision'        },
     { key: 'webSearch',  label: 'Web search'    },

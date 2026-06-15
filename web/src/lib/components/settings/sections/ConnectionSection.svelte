@@ -51,11 +51,6 @@
       {/each}
     </div>
   {:else}
-    <div class="hint-box">
-      {app.locale === 'en'
-        ? 'This browser build always talks to a server. Use Tauri later if you want direct provider mode on the local machine.'
-        : 'Esta build de navegador siempre habla con un server. Cuando llegue Tauri, ahí sí tendrá sentido el modo directo contra providers locales o remotos.'}
-    </div>
   {/if}
 
   {#if isServerMode}
