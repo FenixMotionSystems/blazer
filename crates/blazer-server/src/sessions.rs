@@ -139,6 +139,12 @@ pub async fn delete_session_handler(
     // Drop the persistent tool-output log for this session.
     let _ = cleanup_tool_output_session(&id);
 
+    // Forget the durable runner-workspace binding so the map doesn't keep stale ids.
+    crate::runner::forget_session_binding(
+        &PathBuf::from(&state.config.storage.worktrees_dir),
+        &id,
+    );
+
     (StatusCode::OK, Json(json!({ "deleted": id }))).into_response()
 }
 

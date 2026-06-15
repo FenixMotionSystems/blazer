@@ -4155,7 +4155,8 @@ async fn handle_client_message(
             // Web chat: ensure an isolated runner workspace for this session (if a
             // runner is configured) so workspace_exec runs in the sidecar's jail.
             let runner_workspace = if restrict_web_chat {
-                runner::ensure_workspace_for_session(&session_id).await
+                let bindings_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+                runner::ensure_workspace_for_session(&session_id, &bindings_dir).await
             } else {
                 None
             };
