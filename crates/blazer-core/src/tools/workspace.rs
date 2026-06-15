@@ -335,6 +335,67 @@ pub async fn put_attachment(args: &Value, manifest: Option<&str>) -> Result<Stri
     Ok(output.to_string())
 }
 
+/// Manage the session's runner workspace (list / attach / reset). Like
+/// `put_attachment`, this is server-coordinated: the active-workspace binding and
+/// the cross-session status live on the server, so the tool forwards to it. Only
+/// meaningful for a runner-backed workspace.
+pub async fn manage(args: &Value, manifest: Option<&str>) -> Result<String> {
+    let Some(runner) = parse_runner(manifest) else {
+        bail!("workspace_manage is only available for a runner-backed workspace");
+    };
+    let value: Value = serde_json::from_str(manifest.unwrap_or("{}"))?;
+    let session_id = value
+        .get("workspace")
+        .and_then(|w| w.get("sessionId"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("workspace_manage: sessionId not found in manifest"))?;
+
+    let server_base = std::env::var("BLAZER_SERVER_URL")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("BLAZER_SERVER_URL not set — cannot reach server for workspace_manage"))?;
+
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("list");
+
+    let mut fwd = serde_json::json!({
+        "session_id": session_id,
+        "runner_base_url": runner.base_url,
+        "runner_workspace_id": runner.workspace_id,
+        "action": action,
+    });
+    for key in ["template", "workspace_id", "name"] {
+        if let Some(v) = args.get(key) {
+            fwd[key] = v.clone();
+        }
+    }
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{server_base}/api/tools/execute"))
+        .timeout(Duration::from_secs(60))
+        .json(&serde_json::json!({ "tool_name": "workspace_manage", "args": fwd }))
+        .send()
+        .await
+        .context("failed to reach server for workspace_manage")?;
+    let status = resp.status();
+    let payload: Value = resp.json().await.context("server returned non-JSON")?;
+    if !status.is_success() || !payload.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let err = payload
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or("unknown server error");
+        bail!("workspace_manage failed: {err}");
+    }
+    Ok(payload.get("output").and_then(|v| v.as_str()).unwrap_or("done").to_string())
+}
+
 fn blocked_workspace_command(command: &str) -> Option<&'static str> {
     let lowered = command.trim_start().to_lowercase();
     [

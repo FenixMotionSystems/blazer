@@ -1917,6 +1917,139 @@ async fn handle_runner_artifact_tool(
     }
 }
 
+/// `workspace_manage` (list / attach / reset). Runs server-side because the
+/// active-workspace binding and the cross-session status (who is using what,
+/// what is executing) live on the server, not in the runner.
+async fn handle_workspace_manage_tool(
+    state: &AppState,
+    request: &RemoteToolExecuteRequest,
+) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+    fn ok(output: String) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+        (StatusCode::OK, axum::Json(RemoteToolExecuteResponse { success: true, output, error: None }))
+    }
+    fn fail(status: StatusCode, msg: impl Into<String>) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+        (status, axum::Json(RemoteToolExecuteResponse { success: false, output: String::new(), error: Some(msg.into()) }))
+    }
+
+    let args = &request.args;
+    let session_id = args.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+    let base_url = args.get("runner_base_url").and_then(|v| v.as_str()).unwrap_or("");
+    let my_active = args.get("runner_workspace_id").and_then(|v| v.as_str()).unwrap_or("");
+    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+    if session_id.is_empty() || base_url.is_empty() {
+        return fail(StatusCode::BAD_REQUEST, "workspace_manage needs session_id and runner_base_url");
+    }
+    let dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+
+    match action {
+        "list" => {
+            let (workspaces, busy) = match crate::runner::list_runner_workspaces(base_url).await {
+                Ok(pair) => pair,
+                Err(e) => return fail(StatusCode::BAD_GATEWAY, e.to_string()),
+            };
+            let (profiles, recipes) = crate::runner::list_runner_templates(base_url).await;
+            let users = crate::runner::active_users(&dir);
+
+            // Promoted (persistent) workspaces are the shareable ones other sessions
+            // can attach to. Annotate each with a live status.
+            let attachable: Vec<serde_json::Value> = workspaces
+                .iter()
+                .filter(|ws| ws.get("kind").and_then(|k| k.as_str()) == Some("persistent"))
+                .map(|ws| {
+                    let id = ws.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let others: Vec<String> = users
+                        .get(id)
+                        .map(|sessions| sessions.iter().filter(|s| s.as_str() != session_id).cloned().collect())
+                        .unwrap_or_default();
+                    let status = if busy.iter().any(|b| b == id) {
+                        "executing"
+                    } else if !others.is_empty() {
+                        "in_use"
+                    } else {
+                        "idle"
+                    };
+                    serde_json::json!({
+                        "id": id,
+                        "name": ws.get("name"),
+                        "profile": ws.get("profile"),
+                        "status": status,
+                        "inUseByOthers": others.len(),
+                        "current": id == my_active,
+                    })
+                })
+                .collect();
+
+            let output = serde_json::json!({
+                "current": my_active,
+                "attachable": attachable,
+                "templates": {
+                    "profiles": profiles,
+                    "recipes": recipes,
+                },
+                "hint": "attach with action=attach + template=<profile id> (new cooked workspace) or workspace_id=<id> (existing). action=reset returns to the session's basic workspace. Changes take effect next turn. Promote the current one with workspace_persist so others can see/attach it.",
+            });
+            ok(serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".into()))
+        }
+        "attach" => {
+            let template = args.get("template").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let workspace_id = args.get("workspace_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            if let Some(template) = template {
+                let name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(session_id);
+                match crate::runner::create_workspace_with_profile(base_url, name, template).await {
+                    Ok(new_id) => {
+                        crate::runner::attach_session(&dir, session_id, &new_id);
+                        ok(format!(
+                            "Created a '{template}' workspace ({new_id}) and attached the session to it. It becomes active on your next turn. Promote it with workspace_persist if you want to keep/share it."
+                        ))
+                    }
+                    Err(e) => fail(StatusCode::BAD_GATEWAY, format!("could not create '{template}' workspace: {e}")),
+                }
+            } else if let Some(workspace_id) = workspace_id {
+                if !crate::runner::workspace_is_live(base_url, workspace_id).await {
+                    return fail(StatusCode::NOT_FOUND, format!("workspace '{workspace_id}' was not found on the runner"));
+                }
+                let others: usize = crate::runner::active_users(&dir)
+                    .get(workspace_id)
+                    .map(|s| s.iter().filter(|x| x.as_str() != session_id).count())
+                    .unwrap_or(0);
+                crate::runner::attach_session(&dir, session_id, workspace_id);
+                let note = if others > 0 {
+                    format!("  Heads up: {others} other session(s) are also using this workspace right now.")
+                } else {
+                    String::new()
+                };
+                ok(format!("Attached the session to workspace {workspace_id} (active next turn).{note}"))
+            } else {
+                fail(StatusCode::BAD_REQUEST, "attach needs either 'template' or 'workspace_id'")
+            }
+        }
+        "reset" => {
+            let home = crate::runner::get_binding(&dir, session_id)
+                .map(|b| b.home)
+                .filter(|h| !h.is_empty());
+            match home {
+                Some(home) if crate::runner::workspace_is_live(base_url, &home).await => {
+                    crate::runner::attach_session(&dir, session_id, &home);
+                    ok(format!("Reset to the session's basic workspace ({home}); active next turn."))
+                }
+                _ => match crate::runner::create_workspace_with_profile(base_url, session_id, "repo_analysis").await {
+                    Ok(new_id) => {
+                        crate::runner::rebind_home(&dir, session_id, &new_id);
+                        ok(format!("The basic workspace was gone; created a fresh one ({new_id}); active next turn."))
+                    }
+                    Err(e) => fail(StatusCode::BAD_GATEWAY, format!("could not recreate the basic workspace: {e}")),
+                },
+            }
+        }
+        other => fail(StatusCode::BAD_REQUEST, format!("unknown workspace_manage action '{other}'")),
+    }
+}
+
 async fn remote_tool_execute_handler(
     State(state): State<Arc<AppState>>,
     Json(request): Json<RemoteToolExecuteRequest>,
@@ -1948,6 +2081,12 @@ async fn remote_tool_execute_handler(
         ToolType::ArtifactPublish | ToolType::ArtifactList | ToolType::ArtifactRead
     ) {
         return handle_runner_artifact_tool(&state, tool_type, &request).await;
+    }
+
+    // workspace_manage (list/attach/reset) is server-coordinated: the active
+    // binding and cross-session status live here.
+    if tool_type == ToolType::WorkspaceManage {
+        return handle_workspace_manage_tool(&state, &request).await;
     }
 
     if !tool_type.is_server_side() {

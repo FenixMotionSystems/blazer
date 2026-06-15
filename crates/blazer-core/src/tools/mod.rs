@@ -547,6 +547,9 @@ impl ToolExecutor {
             ToolType::WorkspacePutAttachment => {
                 workspace::put_attachment(&args, self.host_capabilities_manifest.as_deref()).await
             }
+            ToolType::WorkspaceManage => {
+                workspace::manage(&args, self.host_capabilities_manifest.as_deref()).await
+            }
             ToolType::ArtifactList => {
                 artifact::list(&args, self.host_capabilities_manifest.as_deref()).await
             }

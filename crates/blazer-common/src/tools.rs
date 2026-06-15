@@ -63,6 +63,12 @@ pub enum ToolType {
     /// can read/process it with workspace_exec.
     WorkspacePutAttachment,
 
+    /// Manage which runner workspace the session is attached to: list attachable
+    /// workspaces (templates + promoted ones, with status), attach to a new
+    /// template-based workspace or an existing promoted one, or reset back to the
+    /// session's basic workspace. Only meaningful for a runner-backed (web) surface.
+    WorkspaceManage,
+
     /// List published artifacts available in the current session workspace.
     ArtifactList,
 
@@ -286,6 +292,7 @@ impl ToolType {
             Self::WorkspaceExec => "workspace_exec",
             Self::WorkspacePersist => "workspace_persist",
             Self::WorkspacePutAttachment => "workspace_put_attachment",
+            Self::WorkspaceManage => "workspace_manage",
             Self::ArtifactList => "artifact_list",
             Self::ArtifactRead => "artifact_read",
             Self::ArtifactPublish => "artifact_publish",
@@ -370,6 +377,9 @@ impl ToolType {
             }
             "workspace_exec" | "WorkspaceExec" | "workspace" | "sandbox_exec" => {
                 Some(Self::WorkspaceExec)
+            }
+            "workspace_manage" | "WorkspaceManage" | "workspace_attach" => {
+                Some(Self::WorkspaceManage)
             }
             "artifact_list" | "ArtifactList" | "artifacts" => Some(Self::ArtifactList),
             "artifact_read" | "ArtifactRead" | "read_artifact" => Some(Self::ArtifactRead),
@@ -459,6 +469,9 @@ impl ToolType {
             }
             Self::WorkspacePutAttachment => {
                 "Copy one of the session's uploaded files into the active workspace so you can read/process it with workspace_exec. Args: { \"attachment_id\": \"<id from the attachments catalog>\" }. The file lands in attachments/ inside the workspace (a relative path). Only pull files you actually need."
+            }
+            Self::WorkspaceManage => {
+                "Manage the session's runner workspace. action=\"list\": show attachable workspaces (cooked templates + promoted ones, with status: idle / in use by another session / executing). action=\"attach\" with template=\"<id>\" creates a fresh workspace from that template and switches to it (for something more involved); with workspace_id=\"<id>\" attaches to an existing promoted one. action=\"reset\" goes back to the session's basic workspace. Takes effect from the next turn. Use workspace_persist to promote the current one so other sessions can see/attach it."
             }
             Self::WorkspaceExec => {
                 "Execute a command inside the current session workspace with profile-aware directories and persisted logs"
@@ -554,6 +567,7 @@ impl ToolType {
             Self::WorkspaceExec => "🧪",
             Self::WorkspacePersist => "📌",
             Self::WorkspacePutAttachment => "📎",
+            Self::WorkspaceManage => "🗃",
             Self::ArtifactList => "🗂",
             Self::ArtifactRead => "📖",
             Self::ArtifactPublish => "📤",
@@ -738,6 +752,7 @@ impl ToolType {
             Self::WorkspaceExec,
             Self::WorkspacePersist,
             Self::WorkspacePutAttachment,
+            Self::WorkspaceManage,
             Self::ArtifactList,
             Self::ArtifactRead,
             Self::ArtifactPublish,
@@ -994,6 +1009,30 @@ impl ToolType {
                     }
                 },
                 "required": ["attachment_id"]
+            }),
+
+            Self::WorkspaceManage => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "attach", "reset"],
+                        "description": "list: show attachable workspaces + templates with status. attach: switch the session's active workspace (provide template OR workspace_id). reset: go back to the session's basic workspace."
+                    },
+                    "template": {
+                        "type": "string",
+                        "description": "For action=attach: a cooked template/profile id (from action=list) to create a fresh workspace from and attach to."
+                    },
+                    "workspace_id": {
+                        "type": "string",
+                        "description": "For action=attach: an existing (promoted) workspace id to attach to."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Optional friendly name when attaching to a freshly created template workspace."
+                    }
+                },
+                "required": ["action"]
             }),
 
             Self::WorkspaceExec => serde_json::json!({
@@ -2327,6 +2366,7 @@ impl ToolType {
             Self::WorkspaceExec => "command: str, profile?: str, cwd?: str",
             Self::WorkspacePersist => "name?: str",
             Self::WorkspacePutAttachment => "attachment_id: str",
+            Self::WorkspaceManage => "action: list|attach|reset, template?: str, workspace_id?: str, name?: str",
             Self::ArtifactList => "path_prefix?: str, kind?: str",
             Self::ArtifactRead => "path: str, offset?: int, limit?: int",
             Self::ArtifactPublish => "source_path: str, label?: str",
@@ -2407,6 +2447,7 @@ impl ToolType {
             Self::WorkspaceExec => "command: str, profile?: str, cwd?: str, timeout_ms?: int",
             Self::WorkspacePersist => "name?: str",
             Self::WorkspacePutAttachment => "attachment_id: str",
+            Self::WorkspaceManage => "action: list|attach|reset, template?: str, workspace_id?: str, name?: str",
             Self::ArtifactList => "path_prefix?: str, kind?: str, limit?: int",
             Self::ArtifactRead => "path: str, offset?: int, limit?: int",
             Self::ArtifactPublish => "source_path: str, label?: str, move_source?: bool",

@@ -19,7 +19,11 @@ pub struct CreateReq {
 fn ephemeral() -> Kind { Kind::Ephemeral }
 
 pub async fn list_workspaces(State(store): State<Store>) -> Json<serde_json::Value> {
-    Json(json!({ "workspaces": store.list().unwrap_or_default() }))
+    Json(json!({
+        "workspaces": store.list().unwrap_or_default(),
+        // Ids currently running a command, so callers can show an "executing" status.
+        "busy": store.busy_ids(),
+    }))
 }
 
 /// The catalog of workspace templates the runner ships.
@@ -142,10 +146,17 @@ pub async fn exec(State(store): State<Store>, Json(req): Json<ExecReq>) -> impl 
         None => manifest.scratch_dir.clone(),
     };
     let store2 = store.clone(); let id = req.workspace_id.clone();
+    // Flag the workspace as executing for the duration of the command so other
+    // sessions see a live "executing" status; cleared even if the task fails.
+    store.mark_busy(&id);
     let res = match tokio::task::spawn_blocking(move || exec::run(&manifest, &req.profile, &req.command, &cwd)).await {
         Ok(r) => r,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("exec task failed: {e}")}))),
+        Err(e) => {
+            store.mark_idle(&id);
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("exec task failed: {e}")})));
+        }
     };
+    store.mark_idle(&id);
     let _ = store2.touch(&id);
     match res {
         Ok(o) => (StatusCode::OK, Json(json!({

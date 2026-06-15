@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use blazer_common::sandbox::WorkspaceManifest;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -55,11 +56,40 @@ pub fn dir_size_bytes(path: &std::path::Path) -> u64 {
 pub struct Store {
     root: PathBuf,
     index_lock: Arc<Mutex<()>>,
+    /// In-flight exec count per workspace id, so callers (the server) can show a
+    /// live "executing command" status. Lives in memory: a restart clears it,
+    /// which is correct (nothing is executing right after a restart).
+    busy: Arc<Mutex<HashMap<String, u32>>>,
 }
 
 impl Store {
     pub fn new(root: PathBuf) -> Self {
-        Self { root, index_lock: Arc::new(Mutex::new(())) }
+        Self {
+            root,
+            index_lock: Arc::new(Mutex::new(())),
+            busy: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Mark a workspace as running a command (increments its in-flight counter).
+    pub fn mark_busy(&self, id: &str) {
+        *self.busy.lock().unwrap().entry(id.to_string()).or_insert(0) += 1;
+    }
+
+    /// Mark one command as finished (decrements; removes at zero).
+    pub fn mark_idle(&self, id: &str) {
+        let mut guard = self.busy.lock().unwrap();
+        if let Some(count) = guard.get_mut(id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.remove(id);
+            }
+        }
+    }
+
+    /// Ids of workspaces currently running at least one command.
+    pub fn busy_ids(&self) -> Vec<String> {
+        self.busy.lock().unwrap().keys().cloned().collect()
     }
 
     fn index_path(&self) -> PathBuf { self.root.join("index.json") }
@@ -382,6 +412,32 @@ mod tests {
         let written = manifest.attachments_dir.join("tmc9660.pdf");
         assert!(written.exists());
         assert_eq!(std::fs::read(&written).unwrap(), b"%PDF-1.4 test");
+    }
+
+    #[test]
+    fn busy_counter_tracks_in_flight_execs() {
+        let dir = tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        assert!(store.busy_ids().is_empty());
+
+        // Two overlapping execs on the same workspace, one on another.
+        store.mark_busy("ws-a");
+        store.mark_busy("ws-a");
+        store.mark_busy("ws-b");
+        let mut ids = store.busy_ids();
+        ids.sort();
+        assert_eq!(ids, vec!["ws-a".to_string(), "ws-b".to_string()]);
+
+        // One of ws-a's two finishes → still busy; the other clears it.
+        store.mark_idle("ws-a");
+        assert!(store.busy_ids().contains(&"ws-a".to_string()));
+        store.mark_idle("ws-a");
+        store.mark_idle("ws-b");
+        assert!(store.busy_ids().is_empty());
+
+        // Decrement past zero is safe (no underflow).
+        store.mark_idle("ws-a");
+        assert!(store.busy_ids().is_empty());
     }
 
     #[test]

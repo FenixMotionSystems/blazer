@@ -159,6 +159,7 @@ fn available_host_tools_json(
             ToolType::ListDir,
             ToolType::WorkspaceExec,
             ToolType::WorkspacePersist,
+            ToolType::WorkspaceManage,
             ToolType::ArtifactList,
             ToolType::ArtifactRead,
             ToolType::ArtifactPublish,
@@ -795,6 +796,7 @@ pub fn build_host_capabilities_manifest(
                     {"id": "compile", "for": "C/C++/Rust (ephemeral)", "tools": "gcc, g++, make, cargo, rustc"}
                 ],
                 "lifecycle": "This workspace is EPHEMERAL — it is garbage-collected when idle. If it turns out reusable (configured repo, installed toolchain, useful state), propose keeping it to the user, then call workspace_persist(name?) — the approval prompt is their accept. When you persist, first bring WORKSPACE.md (the workspace's skill doc) up to date so it reflects the kept state, and also save a short reusable recipe with skill_write(category='workspace') describing what it's for and its setup steps.",
+                "switching": "This is the session's BASIC workspace, for simple stuff. For something more involved, switch with workspace_manage: action='list' shows the cooked templates and any promoted workspaces (with status: idle / in_use / executing); action='attach' template=<id> spins up a fresh cooked workspace and switches to it; action='attach' workspace_id=<id> joins an existing promoted one; action='reset' returns here. Switches take effect on your NEXT turn. Promote a workspace with workspace_persist so other sessions can see and attach it.",
                 "heavyToolsNote": "Heavy/specialised tools (LaTeX, KiCad/EDA, FreeCAD/OpenSCAD CAD) are not preinstalled; they are separate ephemeral recipes — mention them to the user rather than trying to apt-install inside the jail (the system is read-only there).",
                 "readTools": "read_file/list_dir/grep target uploaded attachments on the server, NOT this workspace. To read or search the cloned code, always use workspace_exec (cat/ls/rg/bat/tree).",
                 // The workspace's own skill document — treat it like a SKILL.md.

@@ -54,6 +54,16 @@ fn cache() -> &'static Mutex<HashMap<String, String>> {
 // storage makes the binding survive restarts: on re-entry the session reattaches
 // to the SAME workspace — as long as it still exists on the runner.
 
+/// A session's workspace binding. `home` is the basic ("simple stuff") workspace
+/// the session falls back to with `reset`; `active` is the one currently wired
+/// into the manifest. `workspace_attach` changes `active`; `reset` sets it back
+/// to `home`.
+#[derive(Clone, serde::Serialize, serde::Deserialize, Default)]
+pub struct SessionBinding {
+    pub home: String,
+    pub active: String,
+}
+
 fn bindings_file(dir: &Path) -> PathBuf {
     dir.join("runner-session-bindings.json")
 }
@@ -64,26 +74,94 @@ fn bindings_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-fn load_bindings(path: &Path) -> HashMap<String, String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+/// Load the bindings map, accepting BOTH the current `{home,active}` shape and
+/// the legacy flat `{session: "id"}` shape (migrated on read to home==active).
+fn load_bindings(path: &Path) -> HashMap<String, SessionBinding> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let raw: HashMap<String, Value> = serde_json::from_str(&text).unwrap_or_default();
+    let mut out = HashMap::new();
+    for (key, value) in raw {
+        if let Some(id) = value.as_str() {
+            if !id.is_empty() {
+                out.insert(key, SessionBinding { home: id.to_string(), active: id.to_string() });
+            }
+        } else if let Ok(binding) = serde_json::from_value::<SessionBinding>(value) {
+            if !binding.active.is_empty() {
+                out.insert(key, binding);
+            }
+        }
+    }
+    out
 }
 
-fn read_binding(path: &Path, session_id: &str) -> Option<String> {
+fn read_binding(path: &Path, session_id: &str) -> Option<SessionBinding> {
     let _guard = bindings_lock().lock().unwrap();
-    load_bindings(path)
-        .get(session_id)
-        .cloned()
-        .filter(|value| !value.is_empty())
+    load_bindings(path).get(session_id).cloned()
 }
 
-fn write_binding(path: &Path, session_id: &str, workspace_id: &str) {
+/// Public accessor for the handler (which session has which home/active).
+pub fn get_binding(dir: &Path, session_id: &str) -> Option<SessionBinding> {
+    read_binding(&bindings_file(dir), session_id)
+}
+
+fn write_binding(path: &Path, session_id: &str, binding: SessionBinding) {
     let _guard = bindings_lock().lock().unwrap();
     let mut map = load_bindings(path);
-    map.insert(session_id.to_string(), workspace_id.to_string());
+    map.insert(session_id.to_string(), binding);
     persist_bindings(path, &map);
+}
+
+/// Switch the session's ACTIVE workspace (creating the entry with home==active if
+/// the session had no binding yet). Also refreshes the in-memory cache so the same
+/// process picks up the change on the next turn.
+pub fn attach_session(dir: &Path, session_id: &str, active: &str) {
+    let path = bindings_file(dir);
+    {
+        let _guard = bindings_lock().lock().unwrap();
+        let mut map = load_bindings(&path);
+        let entry = map.entry(session_id.to_string()).or_insert_with(|| SessionBinding {
+            home: active.to_string(),
+            active: active.to_string(),
+        });
+        entry.active = active.to_string();
+        persist_bindings(&path, &map);
+    }
+    cache()
+        .lock()
+        .unwrap()
+        .insert(session_id.to_string(), active.to_string());
+}
+
+/// Set BOTH home and active to `workspace_id` (used when the session's home was
+/// reaped and we recreate a fresh basic one). Refreshes the in-memory cache.
+pub fn rebind_home(dir: &Path, session_id: &str, workspace_id: &str) {
+    write_binding(
+        &bindings_file(dir),
+        session_id,
+        SessionBinding { home: workspace_id.to_string(), active: workspace_id.to_string() },
+    );
+    cache()
+        .lock()
+        .unwrap()
+        .insert(session_id.to_string(), workspace_id.to_string());
+}
+
+/// Reverse map workspace_id -> [session_ids that have it as ACTIVE], so the
+/// handler can flag a workspace as "in use by another session".
+pub fn active_users(dir: &Path) -> HashMap<String, Vec<String>> {
+    let map = {
+        let _guard = bindings_lock().lock().unwrap();
+        load_bindings(&bindings_file(dir))
+    };
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for (session_id, binding) in map {
+        if !binding.active.is_empty() {
+            out.entry(binding.active).or_default().push(session_id);
+        }
+    }
+    out
 }
 
 /// Drop a session's binding (called when the session is deleted) so the map does
@@ -98,7 +176,7 @@ pub fn forget_session_binding(dir: &Path, session_id: &str) {
 }
 
 /// Atomic write (tmp + rename) so a crash mid-write can't truncate the map.
-fn persist_bindings(path: &Path, map: &HashMap<String, String>) {
+fn persist_bindings(path: &Path, map: &HashMap<String, SessionBinding>) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -146,33 +224,44 @@ pub async fn ensure_workspace_for_session(
     let base_url = runner_base_url()?;
     let path = bindings_file(bindings_dir);
 
-    // 1. Fast in-memory cache (same process lifetime).
+    // 1. Fast in-memory cache (the ACTIVE workspace, same process lifetime).
     if let Some(id) = cache().lock().unwrap().get(session_id).cloned() {
         return Some(RunnerWorkspace { base_url, workspace_id: id });
     }
 
-    // 2. Durable binding from disk — survives restarts. Only reuse it if the
-    //    workspace still exists on the runner (it may have been reaped).
-    if let Some(id) = read_binding(&path, session_id) {
-        if workspace_exists(&base_url, &id).await {
+    // 2. Durable binding from disk — survives restarts. Prefer the ACTIVE
+    //    workspace; if it was reaped, fall back to HOME; only reuse what still
+    //    exists on the runner.
+    if let Some(binding) = read_binding(&path, session_id) {
+        if !binding.active.is_empty() && workspace_exists(&base_url, &binding.active).await {
             cache()
                 .lock()
                 .unwrap()
-                .insert(session_id.to_string(), id.clone());
-            tracing::info!(session_id, workspace_id = %id, "reattached session to its runner workspace");
-            return Some(RunnerWorkspace { base_url, workspace_id: id });
+                .insert(session_id.to_string(), binding.active.clone());
+            tracing::info!(session_id, workspace_id = %binding.active, "reattached session to its active workspace");
+            return Some(RunnerWorkspace { base_url, workspace_id: binding.active });
         }
-        tracing::info!(session_id, stale = %id, "bound runner workspace was reaped; creating a fresh one");
+        if !binding.home.is_empty() && workspace_exists(&base_url, &binding.home).await {
+            // Active was reaped → fall back to the basic home workspace.
+            attach_session(bindings_dir, session_id, &binding.home);
+            tracing::info!(session_id, workspace_id = %binding.home, "active workspace was reaped; fell back to home");
+            return Some(RunnerWorkspace { base_url, workspace_id: binding.home });
+        }
+        tracing::info!(session_id, "bound workspaces were reaped; creating a fresh home");
     }
 
-    // 3. No usable binding → create one and persist the binding.
+    // 3. No usable binding → create the session's home workspace and bind it.
     match create_workspace(&base_url, session_id).await {
         Ok(workspace_id) => {
             cache()
                 .lock()
                 .unwrap()
                 .insert(session_id.to_string(), workspace_id.clone());
-            write_binding(&path, session_id, &workspace_id);
+            write_binding(
+                &path,
+                session_id,
+                SessionBinding { home: workspace_id.clone(), active: workspace_id.clone() },
+            );
             tracing::info!(session_id, workspace_id, "created runner workspace for session");
             Some(RunnerWorkspace { base_url, workspace_id })
         }
@@ -181,6 +270,96 @@ pub async fn ensure_workspace_for_session(
             None
         }
     }
+}
+
+// --- Runner client helpers for workspace_manage ------------------------------
+
+/// Create a workspace from a named template/profile and return its id.
+pub async fn create_workspace_with_profile(
+    base_url: &str,
+    name: &str,
+    profile: &str,
+) -> Result<String> {
+    let body = json!({ "kind": "ephemeral", "name": name, "profile": profile });
+    let client = reqwest::Client::new();
+    let mut req = client
+        .post(format!("{base_url}/workspaces"))
+        .timeout(Duration::from_secs(20))
+        .json(&body);
+    if let Some(token) = runner_token() {
+        req = req.bearer_auth(token);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("reaching blazer-runner at {base_url}"))?;
+    let status = resp.status();
+    let value: Value = resp.json().await.context("runner returned non-JSON")?;
+    if !status.is_success() {
+        let err = value.get("error").and_then(|e| e.as_str()).unwrap_or("unknown");
+        anyhow::bail!("runner create workspace failed: {err}");
+    }
+    value
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .context("runner create workspace response missing 'id'")
+}
+
+/// `(workspaces, busy_ids)` from the runner: the full meta list plus the ids of
+/// workspaces currently executing a command.
+pub async fn list_runner_workspaces(base_url: &str) -> Result<(Vec<Value>, Vec<String>)> {
+    let client = reqwest::Client::new();
+    let mut req = client
+        .get(format!("{base_url}/workspaces"))
+        .timeout(Duration::from_secs(15));
+    if let Some(token) = runner_token() {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().await.context("reaching blazer-runner")?;
+    if !resp.status().is_success() {
+        anyhow::bail!("runner /workspaces returned {}", resp.status());
+    }
+    let value: Value = resp.json().await.context("runner returned non-JSON")?;
+    let workspaces = value
+        .get("workspaces")
+        .and_then(|w| w.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let busy = value
+        .get("busy")
+        .and_then(|b| b.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    Ok((workspaces, busy))
+}
+
+/// The cooked templates the runner offers (`profiles` + `recipes`), for the
+/// `workspace_manage action=list` response.
+pub async fn list_runner_templates(base_url: &str) -> (Vec<Value>, Vec<Value>) {
+    async fn fetch_array(base_url: &str, path: &str, key: &str) -> Vec<Value> {
+        let client = reqwest::Client::new();
+        let mut req = client
+            .get(format!("{base_url}{path}"))
+            .timeout(Duration::from_secs(10));
+        if let Some(token) = runner_token() {
+            req = req.bearer_auth(token);
+        }
+        let Ok(resp) = req.send().await else { return Vec::new() };
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+        let Ok(value) = resp.json::<Value>().await else { return Vec::new() };
+        value.get(key).and_then(|v| v.as_array()).cloned().unwrap_or_default()
+    }
+    let profiles = fetch_array(base_url, "/profiles", "profiles").await;
+    let recipes = fetch_array(base_url, "/recipes", "recipes").await;
+    (profiles, recipes)
+}
+
+/// Does this workspace still exist on the runner? Public wrapper for the handler.
+pub async fn workspace_is_live(base_url: &str, workspace_id: &str) -> bool {
+    workspace_exists(base_url, workspace_id).await
 }
 
 /// Fetch the workspace's living skill doc (`WORKSPACE.md`) so it can be injected
@@ -343,7 +522,7 @@ mod tests {
     }
 
     #[test]
-    fn durable_binding_roundtrips_and_forgets() {
+    fn durable_binding_home_active_attach_reset_and_forget() {
         let dir = std::env::temp_dir().join(format!("blazer-bind-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = bindings_file(&dir);
@@ -351,21 +530,47 @@ mod tests {
         // Unknown session → no binding.
         assert!(read_binding(&path, "sess-1").is_none());
 
-        // Write + read back; survives a fresh load (i.e. a "restart").
-        write_binding(&path, "sess-1", "ws-aaa");
-        write_binding(&path, "sess-2", "ws-bbb");
-        assert_eq!(read_binding(&path, "sess-1").as_deref(), Some("ws-aaa"));
-        assert_eq!(read_binding(&path, "sess-2").as_deref(), Some("ws-bbb"));
+        // Initial home binding (home == active), survives a fresh load ("restart").
+        write_binding(
+            &path,
+            "sess-1",
+            SessionBinding { home: "ws-home".into(), active: "ws-home".into() },
+        );
+        let b = read_binding(&path, "sess-1").unwrap();
+        assert_eq!(b.home, "ws-home");
+        assert_eq!(b.active, "ws-home");
 
-        // Re-binding overwrites.
-        write_binding(&path, "sess-1", "ws-ccc");
-        assert_eq!(read_binding(&path, "sess-1").as_deref(), Some("ws-ccc"));
+        // Attach to a template-created workspace: active changes, home is preserved.
+        attach_session(&dir, "sess-1", "ws-docs");
+        let b = read_binding(&path, "sess-1").unwrap();
+        assert_eq!(b.active, "ws-docs");
+        assert_eq!(b.home, "ws-home", "home must be preserved across attach");
 
-        // Forget drops only the target.
+        // active_users reverse map flags ws-docs as in use by sess-1.
+        let users = active_users(&dir);
+        assert_eq!(users.get("ws-docs").map(|v| v.as_slice()), Some(&["sess-1".to_string()][..]));
+
+        // Reset = attach back to home.
+        attach_session(&dir, "sess-1", &b.home);
+        assert_eq!(read_binding(&path, "sess-1").unwrap().active, "ws-home");
+
+        // Forget drops the session entirely.
         forget_session_binding(&dir, "sess-1");
         assert!(read_binding(&path, "sess-1").is_none());
-        assert_eq!(read_binding(&path, "sess-2").as_deref(), Some("ws-bbb"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_bindings_migrates_legacy_flat_shape() {
+        // A pre-existing flat {session: "id"} file must still load (home==active).
+        let dir = std::env::temp_dir().join(format!("blazer-bind-legacy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = bindings_file(&dir);
+        std::fs::write(&path, r#"{"old-sess":"ws-legacy"}"#).unwrap();
+        let b = read_binding(&path, "old-sess").unwrap();
+        assert_eq!(b.home, "ws-legacy");
+        assert_eq!(b.active, "ws-legacy");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
