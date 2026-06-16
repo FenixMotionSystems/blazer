@@ -247,8 +247,12 @@ impl App {
         tokio::spawn(async move {
             let backend_result = Self::backend_complete(system, prompt, 512).await;
             match &backend_result {
-                Ok(value) => tracing::warn!(target: "blazer::naming", session_id = %session_id, len = value.len(), "backend_complete OK"),
-                Err(error) => tracing::warn!(target: "blazer::naming", session_id = %session_id, %error, "backend_complete ERR (will use fallback title)"),
+                Ok(value) => {
+                    tracing::warn!(target: "blazer::naming", session_id = %session_id, len = value.len(), "backend_complete OK")
+                }
+                Err(error) => {
+                    tracing::warn!(target: "blazer::naming", session_id = %session_id, %error, "backend_complete ERR (will use fallback title)")
+                }
             }
             let metadata_xml = backend_result.ok();
             let title = metadata_xml
@@ -333,7 +337,10 @@ mod tests {
             &Some("a preview".to_string()),
         );
 
-        assert!(updated, "must locate the session by its inner SessionIndexEntry.id");
+        assert!(
+            updated,
+            "must locate the session by its inner SessionIndexEntry.id"
+        );
         let entry = app
             .active_session()
             .and_then(|s| s.session.as_ref())

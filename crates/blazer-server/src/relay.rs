@@ -70,7 +70,11 @@ pub async fn relay_chat_completions(
         }
     };
 
-    let input = ChatInput { system, messages, ..Default::default() };
+    let input = ChatInput {
+        system,
+        messages,
+        ..Default::default()
+    };
     let rx = stream_with_retry(provider, input).await;
 
     let sse = stream::unfold((rx, false), |(mut rx, mut finished)| async move {
@@ -289,7 +293,9 @@ fn split_messages(messages: Vec<OpenAiChatMessage>) -> (String, Vec<ChatMessage>
                         }
                     }
                     if let Some(img) = part.image_url {
-                        let mime_type = if img.url.starts_with("data:image/jpeg") || img.url.starts_with("data:image/jpg") {
+                        let mime_type = if img.url.starts_with("data:image/jpeg")
+                            || img.url.starts_with("data:image/jpg")
+                        {
                             "image/jpeg"
                         } else if img.url.starts_with("data:image/webp") {
                             "image/webp"
@@ -298,7 +304,10 @@ fn split_messages(messages: Vec<OpenAiChatMessage>) -> (String, Vec<ChatMessage>
                         } else {
                             "image/png"
                         };
-                        images.push(ImageAttachment { path: img.url, mime_type: mime_type.to_string() });
+                        images.push(ImageAttachment {
+                            path: img.url,
+                            mime_type: mime_type.to_string(),
+                        });
                     }
                 }
                 let content = text_parts.join("\n");

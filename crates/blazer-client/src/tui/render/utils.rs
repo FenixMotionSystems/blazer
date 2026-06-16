@@ -283,4 +283,3 @@ pub fn format_tool_args_summary(args: &serde_json::Value) -> String {
         String::new()
     }
 }
-

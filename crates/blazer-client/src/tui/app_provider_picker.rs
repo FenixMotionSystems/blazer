@@ -241,9 +241,7 @@ impl App {
                     "No se pudo determinar la ruta de providers.json".into()
                 }
             }
-            ProviderPickerSource::ServerAddable => {
-                "Este provider no está configurado aún.".into()
-            }
+            ProviderPickerSource::ServerAddable => "Este provider no está configurado aún.".into(),
         };
 
         self.push_system_message(msg);
@@ -463,9 +461,8 @@ impl App {
                         // endpoint de extracción de texto, no un modelo de chat:
                         // nunca ofrecerlo en el selector salvo que sea el activo.
                         let ocr_id = state.configured_ocr_provider_id.clone();
-                        let is_hidden_ocr = |id: &str| {
-                            ocr_id.as_deref() == Some(id) && id != active.as_str()
-                        };
+                        let is_hidden_ocr =
+                            |id: &str| ocr_id.as_deref() == Some(id) && id != active.as_str();
                         // IDs ya configurados en el server
                         let configured_ids: std::collections::HashSet<String> = state
                             .providers
@@ -508,7 +505,8 @@ impl App {
                         // no estén configurados, igual que el catálogo de la web,
                         // en vez de una lista corta hardcodeada.
                         for provider in &state.providers {
-                            if configured_ids.contains(&provider.id) || is_hidden_ocr(&provider.id) {
+                            if configured_ids.contains(&provider.id) || is_hidden_ocr(&provider.id)
+                            {
                                 continue;
                             }
                             entries.push(ProviderPickerEntry {

@@ -241,7 +241,9 @@ fn tool_status_label(tool_name: &str) -> &'static str {
         // Shell / exec
         "bash" | "workspace_exec" => "Ejecutando comando...",
         "super_shell_spawn" => "Lanzando comando...",
-        "super_shell_write" | "super_shell_read" | "super_shell_list_executions"
+        "super_shell_write"
+        | "super_shell_read"
+        | "super_shell_list_executions"
         | "super_shell_kill" => "Gestionando terminal...",
         "git" => "Consultando git...",
         // Memory
@@ -310,7 +312,10 @@ mod path_fit_tests {
 
     #[test]
     fn keeps_full_path_when_it_fits() {
-        assert_eq!(fit_path_tail("~/proyectos/blazer", 40), "~/proyectos/blazer");
+        assert_eq!(
+            fit_path_tail("~/proyectos/blazer", 40),
+            "~/proyectos/blazer"
+        );
     }
 
     #[test]

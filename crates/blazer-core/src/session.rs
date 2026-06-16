@@ -3,11 +3,11 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
 use blazer_common::{
     ChatAttachment as ProtocolChatAttachment, ChatMessage as ProtocolChatMessage, MessageRole,
     Session as ProtocolSession, ToolExecution, ToolExecutionResult, ToolMetadata, ToolStatus,
 };
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -746,10 +746,7 @@ pub fn session_metadata_refresh_due_for_entries(entries: &[SessionEntry]) -> boo
                 message_count += 1;
             }
             SessionEntry::SessionMeta { title, preview, .. } => {
-                let valid_title = title
-                    .as_deref()
-                    .and_then(sanitize_session_title)
-                    .is_some();
+                let valid_title = title.as_deref().and_then(sanitize_session_title).is_some();
                 let valid_preview = preview
                     .as_deref()
                     .and_then(sanitize_session_preview)
@@ -1181,8 +1178,7 @@ mod truncate_tests {
 
     #[test]
     fn truncate_user_assistant_keeps_first_n_user_assistant_pairs() {
-        let dir = std::env::temp_dir()
-            .join(format!("blazer-truncate-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("blazer-truncate-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let session_id = "sess-truncate";
 
@@ -1238,7 +1234,12 @@ mod truncate_tests {
         // nothing else (no u2 / a2 / u3).
         let user_assistant: Vec<_> = after
             .iter()
-            .filter(|e| matches!(e, SessionEntry::User { .. } | SessionEntry::Assistant { .. }))
+            .filter(|e| {
+                matches!(
+                    e,
+                    SessionEntry::User { .. } | SessionEntry::Assistant { .. }
+                )
+            })
             .collect();
         assert_eq!(user_assistant.len(), 2);
         match user_assistant[0] {
@@ -1255,8 +1256,7 @@ mod truncate_tests {
 
     #[test]
     fn truncate_user_assistant_with_keep_zero_drops_all_chat_messages() {
-        let dir = std::env::temp_dir()
-            .join(format!("blazer-truncate2-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("blazer-truncate2-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let session_id = "sess-truncate2";
         let mut store = SessionStore::new_in_dir(&dir, session_id).unwrap();
@@ -1270,7 +1270,12 @@ mod truncate_tests {
         let after = store.load().unwrap();
         let user_assistant: Vec<_> = after
             .iter()
-            .filter(|e| matches!(e, SessionEntry::User { .. } | SessionEntry::Assistant { .. }))
+            .filter(|e| {
+                matches!(
+                    e,
+                    SessionEntry::User { .. } | SessionEntry::Assistant { .. }
+                )
+            })
             .collect();
         assert_eq!(user_assistant.len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1313,15 +1318,11 @@ fn protocol_session_from_entries(
                 if let Some(value) = meta_ephemeral {
                     ephemeral = value;
                 }
-                if let Some(clean_title) = meta_title
-                    .as_deref()
-                    .and_then(sanitize_session_title)
-                {
+                if let Some(clean_title) = meta_title.as_deref().and_then(sanitize_session_title) {
                     title = Some(clean_title);
                 }
-                if let Some(clean_preview) = meta_preview
-                    .as_deref()
-                    .and_then(sanitize_session_preview)
+                if let Some(clean_preview) =
+                    meta_preview.as_deref().and_then(sanitize_session_preview)
                 {
                     preview = Some(clean_preview);
                 }
@@ -1545,7 +1546,13 @@ fn to_plain_title(value: &str) -> String {
     }
     let cleaned: String = without_brackets
         .chars()
-        .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .map(|c| {
+            if c.is_alphanumeric() || c.is_whitespace() {
+                c
+            } else {
+                ' '
+            }
+        })
         .collect();
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }

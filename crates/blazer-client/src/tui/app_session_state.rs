@@ -5,7 +5,19 @@ use super::*;
 /// them; otherwise they fall through to the sync `handle_command`, which has no arm
 /// for them and silently does nothing. Pure — unit-tested.
 pub(super) fn command_needs_async(command: &str) -> bool {
-    matches!(command, "/compact" | "/cmp" | "/mcp" | "/context" | "/ctx" | "/login" | "/sync" | "/link" | "/workspace" | "/ws")
+    matches!(
+        command,
+        "/compact"
+            | "/cmp"
+            | "/mcp"
+            | "/context"
+            | "/ctx"
+            | "/login"
+            | "/sync"
+            | "/link"
+            | "/workspace"
+            | "/ws"
+    )
 }
 
 impl App {
@@ -34,31 +46,61 @@ impl App {
                             "Contexto de '{}': {} ({}). Uso: /context <tokens> | /context clear",
                             model,
                             crate::tui::text_utils::compact_token_count(val as u64),
-                            if declared { "declarado" } else { "sin declarar" }
+                            if declared {
+                                "declarado"
+                            } else {
+                                "sin declarar"
+                            }
                         ));
                     }
                     ContextCommand::Set(v) => {
                         let res = if Self::resolved_connection_mode() == "server" {
-                            let pid = self.server_backend_state.as_ref().map(|s| s.active_provider_id.clone()).unwrap_or_default();
+                            let pid = self
+                                .server_backend_state
+                                .as_ref()
+                                .map(|s| s.active_provider_id.clone())
+                                .unwrap_or_default();
                             self.set_server_model_context(&pid, &model, Some(v)).await
                         } else {
                             Self::set_direct_model_context(&model, Some(v))
                         };
                         match res {
-                            Ok(_) => { self.invalidate_max_context_cache(); self.push_system_message(format!("Contexto de '{}' = {} tokens.", model, v)); }
-                            Err(e) => self.push_system_message(format!("No se pudo guardar el contexto: {}", e)),
+                            Ok(_) => {
+                                self.invalidate_max_context_cache();
+                                self.push_system_message(format!(
+                                    "Contexto de '{}' = {} tokens.",
+                                    model, v
+                                ));
+                            }
+                            Err(e) => self.push_system_message(format!(
+                                "No se pudo guardar el contexto: {}",
+                                e
+                            )),
                         }
                     }
                     ContextCommand::Clear => {
                         let res = if Self::resolved_connection_mode() == "server" {
-                            let pid = self.server_backend_state.as_ref().map(|s| s.active_provider_id.clone()).unwrap_or_default();
+                            let pid = self
+                                .server_backend_state
+                                .as_ref()
+                                .map(|s| s.active_provider_id.clone())
+                                .unwrap_or_default();
                             self.set_server_model_context(&pid, &model, None).await
                         } else {
                             Self::set_direct_model_context(&model, None)
                         };
                         match res {
-                            Ok(_) => { self.invalidate_max_context_cache(); self.push_system_message(format!("Contexto de '{}' borrado (vuelve a auto).", model)); }
-                            Err(e) => self.push_system_message(format!("No se pudo borrar el contexto: {}", e)),
+                            Ok(_) => {
+                                self.invalidate_max_context_cache();
+                                self.push_system_message(format!(
+                                    "Contexto de '{}' borrado (vuelve a auto).",
+                                    model
+                                ));
+                            }
+                            Err(e) => self.push_system_message(format!(
+                                "No se pudo borrar el contexto: {}",
+                                e
+                            )),
                         }
                     }
                     ContextCommand::Invalid => {
@@ -119,7 +161,9 @@ impl App {
         let parts: Vec<&str> = cmd.split_whitespace().collect();
         match parts.get(1).copied() {
             None => {
-                let current = Self::current_client_connection().ok().and_then(|c| c.sync_slug);
+                let current = Self::current_client_connection()
+                    .ok()
+                    .and_then(|c| c.sync_slug);
                 let mut lines = match &current {
                     Some(slug) => vec![format!("Vinculado al slug remoto '{}'.", slug)],
                     None => vec!["Sin vincular.".to_string()],
@@ -133,26 +177,34 @@ impl App {
                         for s in slugs.iter().take(50) {
                             let slug = s.get("slug").and_then(|v| v.as_str()).unwrap_or("?");
                             let count = s.get("sessions").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let mark = if Some(slug) == current.as_deref() { "  ← actual" } else { "" };
+                            let mark = if Some(slug) == current.as_deref() {
+                                "  ← actual"
+                            } else {
+                                ""
+                            };
                             lines.push(format!("  • {}  ({} sesiones){}", slug, count, mark));
                         }
                     }
                     Err(e) => lines.push(format!("(no se pudieron listar los slugs: {})", e)),
                 }
-                lines.push("Uso: /link <slug> para vincular · /link clear para desvincular.".to_string());
+                lines.push(
+                    "Uso: /link <slug> para vincular · /link clear para desvincular.".to_string(),
+                );
                 self.push_system_message(lines.join("\n"));
             }
             Some("clear") | Some("off") => {
-                let msg = match self.update_client_connection(|connection| connection.sync_slug = None) {
-                    Ok(path) => format!("Vínculo de sync borrado — guardado en {}", path),
-                    Err(error) => format!("No se pudo borrar el vínculo: {}", error),
-                };
+                let msg =
+                    match self.update_client_connection(|connection| connection.sync_slug = None) {
+                        Ok(path) => format!("Vínculo de sync borrado — guardado en {}", path),
+                        Err(error) => format!("No se pudo borrar el vínculo: {}", error),
+                    };
                 self.push_system_message(msg);
             }
             Some(raw) => {
                 let slug = raw.trim().to_string();
                 let msg = if !blazer_core::is_safe_session_id(&slug) {
-                    "Slug inválido: usa solo letras, números, '-', '_' o '.' (sin '/' ni '..').".to_string()
+                    "Slug inválido: usa solo letras, números, '-', '_' o '.' (sin '/' ni '..')."
+                        .to_string()
                 } else {
                     match self.update_client_connection(|connection| {
                         connection.sync_slug = Some(slug.clone());
@@ -329,33 +381,37 @@ impl App {
         let sub = parts.get(1).copied().unwrap_or("list");
 
         match sub {
-            "list" | "ls" => {
-                match Self::workspace_list(&url).await {
-                    Ok((workspaces, busy)) => {
-                        if workspaces.is_empty() {
-                            self.push_system_message(
+            "list" | "ls" => match Self::workspace_list(&url).await {
+                Ok((workspaces, busy)) => {
+                    if workspaces.is_empty() {
+                        self.push_system_message(
                                 "No hay workspaces en el runner. Se crean automáticamente al ejecutar comandos.".to_string(),
                             );
-                            return;
-                        }
-                        let mut lines = vec![format!("Workspaces ({}):", workspaces.len())];
-                        for ws in workspaces.iter().take(30) {
-                            let id = ws.get("id").and_then(|v| v.as_str()).unwrap_or("?");
-                            let name = ws.get("name").and_then(|v| v.as_str()).unwrap_or("(sin nombre)");
-                            let kind = ws.get("kind").and_then(|v| v.as_str()).unwrap_or("ephemeral");
-                            let status = if busy.contains(&id.to_string()) {
-                                "ejecutando"
-                            } else {
-                                "idle"
-                            };
-                            lines.push(format!("  • {}  {}  [{}]  ({})", id, name, kind, status));
-                        }
-                        lines.push("Uso: /workspace attach <id>".to_string());
-                        self.push_system_message(lines.join("\n"));
+                        return;
                     }
-                    Err(e) => self.push_system_message(format!("No se pudo listar workspaces: {}", e)),
+                    let mut lines = vec![format!("Workspaces ({}):", workspaces.len())];
+                    for ws in workspaces.iter().take(30) {
+                        let id = ws.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                        let name = ws
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("(sin nombre)");
+                        let kind = ws
+                            .get("kind")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("ephemeral");
+                        let status = if busy.contains(&id.to_string()) {
+                            "ejecutando"
+                        } else {
+                            "idle"
+                        };
+                        lines.push(format!("  • {}  {}  [{}]  ({})", id, name, kind, status));
+                    }
+                    lines.push("Uso: /workspace attach <id>".to_string());
+                    self.push_system_message(lines.join("\n"));
                 }
-            }
+                Err(e) => self.push_system_message(format!("No se pudo listar workspaces: {}", e)),
+            },
             "attach" => {
                 let ws_id = parts.get(2).copied().unwrap_or("");
                 if ws_id.is_empty() {
@@ -367,7 +423,9 @@ impl App {
                         "Workspace adjunto: {}. Se aplicará en la próxima llamada a herramientas.",
                         output
                     )),
-                    Err(e) => self.push_system_message(format!("No se pudo adjuntar workspace: {}", e)),
+                    Err(e) => {
+                        self.push_system_message(format!("No se pudo adjuntar workspace: {}", e))
+                    }
                 }
             }
             other => self.push_system_message(format!(

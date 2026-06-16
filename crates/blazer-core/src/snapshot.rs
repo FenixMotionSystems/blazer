@@ -288,8 +288,7 @@ fn parse_snapshot_log(log: &str) -> Result<Vec<Snapshot>, SnapshotError> {
 /// git options like `--output=…` into `git checkout/diff/revert <id>`.
 fn ensure_safe_snapshot_id(id: &str) -> Result<(), SnapshotError> {
     let trimmed = id.trim();
-    let ok =
-        (7..=64).contains(&trimmed.len()) && trimmed.chars().all(|c| c.is_ascii_hexdigit());
+    let ok = (7..=64).contains(&trimmed.len()) && trimmed.chars().all(|c| c.is_ascii_hexdigit());
     if ok {
         Ok(())
     } else {
@@ -397,10 +396,7 @@ mod tests {
         let listed = mgr.list(10).expect("list");
         // Filter to the two snapshots we created (the initial commit is also
         // present but it has no `session:` metadata so session_id is empty).
-        let ours: Vec<_> = listed
-            .iter()
-            .filter(|s| s.session_id == "sess-1")
-            .collect();
+        let ours: Vec<_> = listed.iter().filter(|s| s.session_id == "sess-1").collect();
         assert_eq!(ours.len(), 2);
         // Newest first
         assert_eq!(ours[0].id, s2.id);

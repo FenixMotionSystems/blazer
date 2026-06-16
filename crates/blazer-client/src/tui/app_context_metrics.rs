@@ -5,8 +5,7 @@ use blazer_common::build_system_prompt_with_workspace;
 use blazer_common::llm::load_direct_provider_catalog;
 use blazer_core::{
     build_tool_definitions, compute_context_window_metrics, estimate_context_window_tokens,
-    prompt_tools_from_host_manifest, Agent, PermissionMode,
-    DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+    prompt_tools_from_host_manifest, Agent, PermissionMode, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
 };
 
 /// Rendering floor used only while the active model's context is undeclared; the
@@ -66,7 +65,8 @@ impl App {
 
     pub(super) fn context_usage_text(&self) -> String {
         // Invalidate cache when token counts change (new LLM response arrived).
-        let hash = self.last_input_tokens
+        let hash = self
+            .last_input_tokens
             .wrapping_mul(31)
             .wrapping_add(self.last_output_tokens)
             .wrapping_add(self.last_response_tokens_used as u64);
@@ -147,7 +147,8 @@ impl App {
         }
 
         // Cache context usage text.
-        let hash = self.last_input_tokens
+        let hash = self
+            .last_input_tokens
             .wrapping_mul(31)
             .wrapping_add(self.last_output_tokens)
             .wrapping_add(self.last_response_tokens_used as u64);
@@ -346,8 +347,8 @@ pub(crate) fn resolve_context_from_map(
 
 #[cfg(test)]
 mod context_resolution_tests {
+    use super::{declared_context_for_with_default, resolve_context_from_map};
     use std::collections::BTreeMap;
-    use super::{resolve_context_from_map, declared_context_for_with_default};
 
     #[test]
     fn user_value_present_wins() {
@@ -378,11 +379,20 @@ mod context_resolution_tests {
 
     #[test]
     fn undeclared_when_no_source_has_model() {
-        assert_eq!(super::declared_context_for(None, &Default::default(), "any-model"), None);
+        assert_eq!(
+            super::declared_context_for(None, &Default::default(), "any-model"),
+            None
+        );
         let mut m = std::collections::BTreeMap::new();
         m.insert("any-model".to_string(), 4096u32);
-        assert_eq!(super::declared_context_for(None, &m, "any-model"), Some(4096));
-        assert_eq!(super::declared_context_for(Some(1_048_576), &Default::default(), "x"), Some(1_048_576));
+        assert_eq!(
+            super::declared_context_for(None, &m, "any-model"),
+            Some(4096)
+        );
+        assert_eq!(
+            super::declared_context_for(Some(1_048_576), &Default::default(), "x"),
+            Some(1_048_576)
+        );
     }
 
     #[test]
@@ -390,12 +400,21 @@ mod context_resolution_tests {
         // server reported a context but it is the generic fallback (context_is_default=true)
         // → must NOT count as declared (gate should fire).
         let m = std::collections::BTreeMap::new();
-        assert_eq!(declared_context_for_with_default(Some(16384), true, &m, "any"), None);
+        assert_eq!(
+            declared_context_for_with_default(Some(16384), true, &m, "any"),
+            None
+        );
         // a real per-model server context (context_is_default=false) DOES count.
-        assert_eq!(declared_context_for_with_default(Some(1_048_576), false, &m, "any"), Some(1_048_576));
+        assert_eq!(
+            declared_context_for_with_default(Some(1_048_576), false, &m, "any"),
+            Some(1_048_576)
+        );
         // user-declared in the map always wins regardless of the default flag.
         let mut m2 = std::collections::BTreeMap::new();
         m2.insert("any".to_string(), 262_144u32);
-        assert_eq!(declared_context_for_with_default(Some(16384), true, &m2, "any"), Some(262_144));
+        assert_eq!(
+            declared_context_for_with_default(Some(16384), true, &m2, "any"),
+            Some(262_144)
+        );
     }
 }

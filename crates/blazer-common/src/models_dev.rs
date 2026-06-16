@@ -32,15 +32,31 @@ struct MdProvider {
 fn resolve_from_npm(npm: &str, id: &str) -> Option<(String, String)> {
     // (base_url, provider_kind)
     let known: &[(&str, &str, &str)] = &[
-        ("@ai-sdk/anthropic", "https://api.anthropic.com/v1", "anthropic"),
+        (
+            "@ai-sdk/anthropic",
+            "https://api.anthropic.com/v1",
+            "anthropic",
+        ),
         ("@ai-sdk/openai", "https://api.openai.com/v1", "openai"),
-        ("@ai-sdk/google", "https://generativelanguage.googleapis.com/v1beta", "openai"),
+        (
+            "@ai-sdk/google",
+            "https://generativelanguage.googleapis.com/v1beta",
+            "openai",
+        ),
         ("@ai-sdk/groq", "https://api.groq.com/openai/v1", "openai"),
         ("@ai-sdk/mistral", "https://api.mistral.ai/v1", "openai"),
         ("@ai-sdk/xai", "https://api.x.ai/v1", "openai"),
         ("@ai-sdk/cohere", "https://api.cohere.com/v2", "openai"),
-        ("@ai-sdk/deepinfra", "https://api.deepinfra.com/v1/openai", "openai"),
-        ("@ai-sdk/togetherai", "https://api.together.xyz/v1", "openai"),
+        (
+            "@ai-sdk/deepinfra",
+            "https://api.deepinfra.com/v1/openai",
+            "openai",
+        ),
+        (
+            "@ai-sdk/togetherai",
+            "https://api.together.xyz/v1",
+            "openai",
+        ),
         ("@ai-sdk/perplexity", "https://api.perplexity.ai", "openai"),
         ("@ai-sdk/cerebras", "https://api.cerebras.ai/v1", "openai"),
     ];
@@ -185,8 +201,12 @@ struct CacheFile {
 
 /// Load the cached models.dev entries (empty if absent/unreadable).
 pub fn cached_entries() -> Vec<DirectProviderCatalogEntry> {
-    let Some(path) = cache_path() else { return Vec::new() };
-    let Ok(text) = std::fs::read_to_string(&path) else { return Vec::new() };
+    let Some(path) = cache_path() else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
     serde_json::from_str::<CacheFile>(&text)
         .map(|c| c.providers)
         .unwrap_or_default()
@@ -194,8 +214,12 @@ pub fn cached_entries() -> Vec<DirectProviderCatalogEntry> {
 
 fn cached_fetched_at() -> u64 {
     let Some(path) = cache_path() else { return 0 };
-    let Ok(text) = std::fs::read_to_string(&path) else { return 0 };
-    serde_json::from_str::<CacheFile>(&text).map(|c| c.fetched_at).unwrap_or(0)
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return 0;
+    };
+    serde_json::from_str::<CacheFile>(&text)
+        .map(|c| c.fetched_at)
+        .unwrap_or(0)
 }
 
 /// Fetch models.dev, map it, and write the shared cache. Best-effort; returns the
@@ -211,7 +235,11 @@ pub async fn refresh_cache() -> Result<usize> {
         .get(MODELS_DEV_URL)
         .header(
             reqwest::header::USER_AGENT,
-            concat!("blazer/", env!("CARGO_PKG_VERSION"), " (+https://models.dev)"),
+            concat!(
+                "blazer/",
+                env!("CARGO_PKG_VERSION"),
+                " (+https://models.dev)"
+            ),
         )
         .timeout(std::time::Duration::from_secs(15))
         .send()
@@ -225,7 +253,10 @@ pub async fn refresh_cache() -> Result<usize> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let file = CacheFile { fetched_at: now_secs(), providers };
+        let file = CacheFile {
+            fetched_at: now_secs(),
+            providers,
+        };
         std::fs::write(&path, serde_json::to_vec_pretty(&file)?)?;
     }
     Ok(count)
@@ -239,8 +270,6 @@ pub async fn refresh_cache_if_stale() -> Result<()> {
     Ok(())
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,7 +281,10 @@ mod tests {
     #[test]
     fn maps_provider_and_models() {
         let entries = map_models_dev(sample()).expect("parse");
-        let anthropic = entries.iter().find(|e| e.id == "anthropic").expect("anthropic present");
+        let anthropic = entries
+            .iter()
+            .find(|e| e.id == "anthropic")
+            .expect("anthropic present");
 
         assert_eq!(anthropic.base_url, "https://api.anthropic.com/v1");
         assert_eq!(anthropic.api_key_env.as_deref(), Some("ANTHROPIC_API_KEY"));
@@ -263,18 +295,30 @@ mod tests {
         assert!(anthropic.models.contains(&"claude-haiku-4".to_string()));
 
         // context windows captured per model
-        assert_eq!(anthropic.model_context_sizes.get("claude-sonnet-4"), Some(&200_000));
+        assert_eq!(
+            anthropic.model_context_sizes.get("claude-sonnet-4"),
+            Some(&200_000)
+        );
 
         // vision: sonnet yes (image input), haiku no
-        assert_eq!(anthropic.model_vision_support.get("claude-sonnet-4"), Some(&true));
-        assert_eq!(anthropic.model_vision_support.get("claude-haiku-4"), Some(&false));
+        assert_eq!(
+            anthropic.model_vision_support.get("claude-sonnet-4"),
+            Some(&true)
+        );
+        assert_eq!(
+            anthropic.model_vision_support.get("claude-haiku-4"),
+            Some(&false)
+        );
     }
 
     #[test]
     fn resolves_provider_from_npm_when_api_absent() {
         let entries = map_models_dev(sample()).expect("parse");
         // groq-npm-only has no `api` field, only `npm: @ai-sdk/groq`
-        let groq = entries.iter().find(|e| e.id == "groq").expect("groq present via npm");
+        let groq = entries
+            .iter()
+            .find(|e| e.id == "groq")
+            .expect("groq present via npm");
         assert_eq!(groq.base_url, "https://api.groq.com/openai/v1");
         assert_eq!(groq.provider.as_deref(), Some("openai"));
         assert_eq!(groq.api_key_env.as_deref(), Some("GROQ_API_KEY"));
@@ -285,7 +329,9 @@ mod tests {
     fn baked_snapshot_parses_and_has_known_provider() {
         let entries = baked_snapshot();
         assert!(
-            entries.iter().any(|e| e.id == "deepseek" && e.context_size.is_some()),
+            entries
+                .iter()
+                .any(|e| e.id == "deepseek" && e.context_size.is_some()),
             "baked snapshot should contain deepseek with a context size"
         );
     }

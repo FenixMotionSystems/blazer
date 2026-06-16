@@ -160,7 +160,10 @@ pub async fn fetch_repo_branches(token: &str, full_name: &str) -> Result<Vec<Str
         name: String,
     }
     let client = Client::new();
-    let url = format!("https://api.github.com/repos/{}/branches?per_page=100", full_name);
+    let url = format!(
+        "https://api.github.com/repos/{}/branches?per_page=100",
+        full_name
+    );
     let res = client
         .get(&url)
         .header("Authorization", format!("Bearer {}", token))

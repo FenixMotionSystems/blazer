@@ -403,9 +403,7 @@ impl BackendManager {
         let active_id = self.active_provider_id.read().await.clone();
         let configured_ocr = self.ocr_provider_id.read().await.clone();
         let configured_vision = self.vision_provider_id.read().await.clone();
-        let resolved = configured_ocr
-            .or(configured_vision)
-            .unwrap_or(active_id);
+        let resolved = configured_ocr.or(configured_vision).unwrap_or(active_id);
         let providers = self.providers.read().await;
         Self::provider_handle_from_map(&providers, &resolved)
     }
@@ -437,7 +435,8 @@ impl BackendManager {
                 configured: configured_ids.contains(id),
                 context_is_default: {
                     let model = runtime.config.model_name.clone().unwrap_or_default();
-                    runtime.config
+                    runtime
+                        .config
                         .model_context_sizes
                         .get(&model)
                         .copied()
@@ -753,7 +752,8 @@ impl BackendManager {
     /// Resolve the active Exa key: a runtime-stored credential wins, else the
     /// configured `[tools]` inline/env value.
     pub fn resolve_exa_api_key(&self, tools: &crate::config::ToolsConfig) -> Option<String> {
-        let stored = resolve_provider_api_key(&self.auth_namespaces, blazer_common::EXA_PROVIDER_ID);
+        let stored =
+            resolve_provider_api_key(&self.auth_namespaces, blazer_common::EXA_PROVIDER_ID);
         crate::config::pick_exa_key(stored, tools)
     }
 
@@ -764,7 +764,11 @@ impl BackendManager {
 
     /// Persist a runtime Exa key into the primary auth namespace.
     pub fn set_exa_api_key(&self, key: &str) -> anyhow::Result<()> {
-        store_provider_api_key(&self.auth_primary_namespace, blazer_common::EXA_PROVIDER_ID, key)?;
+        store_provider_api_key(
+            &self.auth_primary_namespace,
+            blazer_common::EXA_PROVIDER_ID,
+            key,
+        )?;
         Ok(())
     }
 
@@ -1157,7 +1161,12 @@ mod tests {
         }
     }
 
-    fn catalog_entry(id: &str, base_url: &str, model: &str, vision: bool) -> DirectProviderCatalogEntry {
+    fn catalog_entry(
+        id: &str,
+        base_url: &str,
+        model: &str,
+        vision: bool,
+    ) -> DirectProviderCatalogEntry {
         DirectProviderCatalogEntry {
             id: id.into(),
             base_url: base_url.into(),
@@ -1173,7 +1182,12 @@ mod tests {
     fn select_enrichment_prefers_id_match() {
         let candidates = vec![
             catalog_entry("other", "https://example.test/v1", "mimo-v2.5", false),
-            catalog_entry("xiaomi-token-plan-ams", "https://api.xiaomi.test/v1", "mimo-v2.5", true),
+            catalog_entry(
+                "xiaomi-token-plan-ams",
+                "https://api.xiaomi.test/v1",
+                "mimo-v2.5",
+                true,
+            ),
         ];
         let chosen = select_catalog_enrichment(
             "xiaomi-token-plan-ams",
@@ -1206,7 +1220,9 @@ mod tests {
             "mimo-v2.5",
             true,
         )];
-        assert!(select_catalog_enrichment("nope", "https://unknown.test/v1", &candidates).is_none());
+        assert!(
+            select_catalog_enrichment("nope", "https://unknown.test/v1", &candidates).is_none()
+        );
     }
 
     // ── enrich_provider_metadata: gap-fill only, never override ─────────────
@@ -1345,8 +1361,12 @@ mod tests {
         let _codex_auth_env = EnvOverride::set("CODEX_AUTH_FILE", &auth_path);
 
         let mut config = Config::default();
-        config.providers.insert("alpha".into(), local_provider("Alpha", "alpha-model"));
-        config.providers.insert("beta".into(), local_provider("Beta", "beta-model"));
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        config
+            .providers
+            .insert("beta".into(), local_provider("Beta", "beta-model"));
 
         let manager = BackendManager::new(&config).unwrap();
 
@@ -1402,14 +1422,18 @@ mod tests {
 
         let ns = "server";
         let mut store = blazer_common::AuthStore::load_from_path(&tmp).unwrap();
-        assert!(store.get_api_key(ns, blazer_common::EXA_PROVIDER_ID).is_none());
+        assert!(store
+            .get_api_key(ns, blazer_common::EXA_PROVIDER_ID)
+            .is_none());
 
         store.set_api_key(ns, blazer_common::EXA_PROVIDER_ID, "exa-secret");
         store.save_to_path(&tmp).unwrap();
 
         let loaded = blazer_common::AuthStore::load_from_path(&tmp).unwrap();
         assert_eq!(
-            loaded.get_api_key(ns, blazer_common::EXA_PROVIDER_ID).as_deref(),
+            loaded
+                .get_api_key(ns, blazer_common::EXA_PROVIDER_ID)
+                .as_deref(),
             Some("exa-secret")
         );
 
@@ -1417,7 +1441,9 @@ mod tests {
         store.save_to_path(&tmp).unwrap();
 
         let loaded = blazer_common::AuthStore::load_from_path(&tmp).unwrap();
-        assert!(loaded.get_api_key(ns, blazer_common::EXA_PROVIDER_ID).is_none());
+        assert!(loaded
+            .get_api_key(ns, blazer_common::EXA_PROVIDER_ID)
+            .is_none());
 
         let _ = std::fs::remove_file(&tmp);
     }

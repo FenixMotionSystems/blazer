@@ -363,7 +363,10 @@ mod tests {
 
         // The result must carry the actual change as a unified diff, not just a
         // "File edited" confirmation — the TUI renders this verbatim.
-        assert!(out.contains("-    old();"), "missing removed line in:\n{out}");
+        assert!(
+            out.contains("-    old();"),
+            "missing removed line in:\n{out}"
+        );
         assert!(out.contains("+    new();"), "missing added line in:\n{out}");
         assert!(out.contains("@@"), "missing hunk header in:\n{out}");
     }

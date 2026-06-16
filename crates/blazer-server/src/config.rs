@@ -971,9 +971,15 @@ base = "execute"
         let mut config = config;
         config.resolve_env_placeholders();
         let profiles = &config.agent.generation.profiles;
-        assert!(profiles.contains_key("fast-explore"), "fast-explore profile must exist");
+        assert!(
+            profiles.contains_key("fast-explore"),
+            "fast-explore profile must exist"
+        );
         assert_eq!(profiles["fast-explore"].base, "explore");
-        assert_eq!(profiles["fast-explore"].provider.as_deref(), Some("deepseek"));
+        assert_eq!(
+            profiles["fast-explore"].provider.as_deref(),
+            Some("deepseek")
+        );
         assert_eq!(profiles["fast-explore"].generation.temperature, Some(0.9));
         assert!(profiles.contains_key("local-execute"));
         assert_eq!(profiles["local-execute"].provider, None);

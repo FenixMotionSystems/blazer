@@ -36,10 +36,12 @@ pub(crate) fn is_safe_archive_entry(entry_path: &std::path::Path) -> bool {
     let Some(Component::Normal(first)) = components.next() else {
         return false;
     };
-    if entry_path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
-    {
+    if entry_path.components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
         return false;
     }
     is_safe_session_id(&first.to_string_lossy())
@@ -140,10 +142,7 @@ pub async fn delete_session_handler(
     let _ = cleanup_tool_output_session(&id);
 
     // Forget the durable runner-workspace binding so the map doesn't keep stale ids.
-    crate::runner::forget_session_binding(
-        &PathBuf::from(&state.config.storage.worktrees_dir),
-        &id,
-    );
+    crate::runner::forget_session_binding(&PathBuf::from(&state.config.storage.worktrees_dir), &id);
 
     (StatusCode::OK, Json(json!({ "deleted": id }))).into_response()
 }
@@ -411,7 +410,11 @@ mod tests {
             tar.finish().unwrap();
         }
         let archive = enc.finish().unwrap();
-        assert!(archive.len() < 64 * 1024, "archive should be tiny: {}", archive.len());
+        assert!(
+            archive.len() < 64 * 1024,
+            "archive should be tiny: {}",
+            archive.len()
+        );
 
         let tmp = std::env::temp_dir().join(format!("blazer-import-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
@@ -487,11 +490,15 @@ mod tests {
         use std::path::Path;
         // Zip-Slip vectors: climb out of the sessions root or use absolute paths.
         assert!(!is_safe_archive_entry(Path::new("../../../tmp/evil.txt")));
-        assert!(!is_safe_archive_entry(Path::new("uuid/../../../etc/passwd")));
+        assert!(!is_safe_archive_entry(Path::new(
+            "uuid/../../../etc/passwd"
+        )));
         assert!(!is_safe_archive_entry(Path::new("/etc/passwd")));
         assert!(!is_safe_archive_entry(Path::new("..")));
         // First segment must be a valid session id, not a stray file.
-        assert!(!is_safe_archive_entry(Path::new("bad id/conversation.jsonl")));
+        assert!(!is_safe_archive_entry(Path::new(
+            "bad id/conversation.jsonl"
+        )));
     }
 
     #[test]
@@ -501,7 +508,11 @@ mod tests {
         assert!(is_safe_archive_entry(Path::new(&format!(
             "{id}/conversation.jsonl"
         ))));
-        assert!(is_safe_archive_entry(Path::new(&format!("{id}/assets/x.png"))));
-        assert!(is_safe_archive_entry(Path::new(&format!("{id}/memory/m.md"))));
+        assert!(is_safe_archive_entry(Path::new(&format!(
+            "{id}/assets/x.png"
+        ))));
+        assert!(is_safe_archive_entry(Path::new(&format!(
+            "{id}/memory/m.md"
+        ))));
     }
 }

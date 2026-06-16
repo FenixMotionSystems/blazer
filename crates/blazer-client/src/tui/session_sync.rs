@@ -21,10 +21,12 @@ fn is_safe_entry(entry_path: &Path) -> bool {
     let Some(Component::Normal(first)) = components.next() else {
         return false;
     };
-    if entry_path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
-    {
+    if entry_path.components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
         return false;
     }
     blazer_core::is_safe_session_id(&first.to_string_lossy())
@@ -137,8 +139,14 @@ mod tests {
         let dst = tempdir().unwrap();
         let ids = extract_bundle(dst.path(), &bundle).unwrap();
         assert_eq!(ids, vec!["sess-a".to_string()]);
-        assert_eq!(std::fs::read(dst.path().join("sess-a/conversation.jsonl")).unwrap(), b"a\n");
-        assert_eq!(std::fs::read(dst.path().join("sess-a/assets/x.png")).unwrap(), b"img");
+        assert_eq!(
+            std::fs::read(dst.path().join("sess-a/conversation.jsonl")).unwrap(),
+            b"a\n"
+        );
+        assert_eq!(
+            std::fs::read(dst.path().join("sess-a/assets/x.png")).unwrap(),
+            b"img"
+        );
         assert!(!dst.path().join("sess-b").exists());
     }
 

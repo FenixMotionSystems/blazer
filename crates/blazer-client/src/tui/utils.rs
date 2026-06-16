@@ -46,10 +46,26 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "Cambiar formato de API (openai / anthropic)",
     ),
     ("server", "srv", "Guardar URL del server para apps remotas"),
-    ("login", "login", "Iniciar sesión en el blazer-server y guardar el token"),
-    ("link", "link", "Vincular este proyecto a un slug remoto (sin arg: lista slugs)"),
-    ("sync", "sync", "Sincronizar sesiones: list | pull <ids|all> | push <ids|all>"),
-    ("workspace", "ws", "Listar workspaces del runner + estado, o attach: /workspace [attach <id>]"),
+    (
+        "login",
+        "login",
+        "Iniciar sesión en el blazer-server y guardar el token",
+    ),
+    (
+        "link",
+        "link",
+        "Vincular este proyecto a un slug remoto (sin arg: lista slugs)",
+    ),
+    (
+        "sync",
+        "sync",
+        "Sincronizar sesiones: list | pull <ids|all> | push <ids|all>",
+    ),
+    (
+        "workspace",
+        "ws",
+        "Listar workspaces del runner + estado, o attach: /workspace [attach <id>]",
+    ),
     ("thinking", "t", "Toggle bloque de pensamiento"),
     ("attach", "att", "Adjuntar imagen del portapapeles o ruta"),
     ("paste", "clip", "Adjuntar imagen del portapapeles"),
@@ -79,7 +95,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "Toggle browser tools (headed Chromium automation)",
     ),
     ("exa", "exa", "Configurar la API key de Exa (web search)"),
-    ("context", "ctx", "Ver/declarar el contexto (tokens) del modelo activo"),
+    (
+        "context",
+        "ctx",
+        "Ver/declarar el contexto (tokens) del modelo activo",
+    ),
     ("help", "h", "Mostrar comandos disponibles"),
 ];
 
@@ -257,7 +277,9 @@ pub fn metadata_needs_refresh(
     let normalized_name = normalize_inline_text(session_name).to_lowercase();
     let raw_title = normalize_inline_text(&truncate_inline(first_user, 60)).to_lowercase();
     let title_is_valid = blazer_core::sanitize_session_title(session_name).is_some();
-    let preview_is_valid = session_preview.and_then(blazer_core::sanitize_session_preview).is_some();
+    let preview_is_valid = session_preview
+        .and_then(blazer_core::sanitize_session_preview)
+        .is_some();
     normalized_name.is_empty()
         || !title_is_valid
         || normalized_name == "new conversation"
@@ -411,23 +433,18 @@ mod ask_command_tests {
 
     #[test]
     fn parses_profile_and_multiword_question() {
-        let (profile, question) =
-            parse_ask_command("/ask foo bar baz").expect("should parse");
+        let (profile, question) = parse_ask_command("/ask foo bar baz").expect("should parse");
         assert_eq!(profile, "foo");
         assert_eq!(question, "bar baz");
     }
 
     #[test]
     fn parses_with_short_alias_and_real_world_question() {
-        let (profile, question) = parse_ask_command(
-            "/a oracle_deepseek What's the best way to detect concurrency bugs?",
-        )
-        .expect("should parse");
+        let (profile, question) =
+            parse_ask_command("/a oracle_deepseek What's the best way to detect concurrency bugs?")
+                .expect("should parse");
         assert_eq!(profile, "oracle_deepseek");
-        assert_eq!(
-            question,
-            "What's the best way to detect concurrency bugs?"
-        );
+        assert_eq!(question, "What's the best way to detect concurrency bugs?");
     }
 
     #[test]
@@ -458,7 +475,9 @@ mod exa_command_tests {
 
     #[test]
     fn parse_exa_set() {
-        assert!(matches!(parse_exa_command("/exa exa-abc123"), ExaCommand::Set(k) if k == "exa-abc123"));
+        assert!(
+            matches!(parse_exa_command("/exa exa-abc123"), ExaCommand::Set(k) if k == "exa-abc123")
+        );
     }
 
     #[test]
@@ -516,24 +535,42 @@ mod context_command_tests {
 
     #[test]
     fn parse_context_set() {
-        assert!(matches!(parse_context_command("/context 131072"), ContextCommand::Set(131072)));
-        assert!(matches!(parse_context_command("/ctx 8000"), ContextCommand::Set(8000)));
+        assert!(matches!(
+            parse_context_command("/context 131072"),
+            ContextCommand::Set(131072)
+        ));
+        assert!(matches!(
+            parse_context_command("/ctx 8000"),
+            ContextCommand::Set(8000)
+        ));
     }
 
     #[test]
     fn parse_context_clear() {
-        assert!(matches!(parse_context_command("/context clear"), ContextCommand::Clear));
+        assert!(matches!(
+            parse_context_command("/context clear"),
+            ContextCommand::Clear
+        ));
     }
 
     #[test]
     fn parse_context_status_when_no_arg() {
-        assert!(matches!(parse_context_command("/context"), ContextCommand::Status));
+        assert!(matches!(
+            parse_context_command("/context"),
+            ContextCommand::Status
+        ));
     }
 
     #[test]
     fn parse_context_rejects_garbage() {
-        assert!(matches!(parse_context_command("/context abc"), ContextCommand::Invalid));
-        assert!(matches!(parse_context_command("/context 0"), ContextCommand::Invalid));
+        assert!(matches!(
+            parse_context_command("/context abc"),
+            ContextCommand::Invalid
+        ));
+        assert!(matches!(
+            parse_context_command("/context 0"),
+            ContextCommand::Invalid
+        ));
     }
 }
 
@@ -556,10 +593,22 @@ mod meta_tag_tests {
 
     #[test]
     fn tolerant_to_case_whitespace_and_reasoning() {
-        assert_eq!(extract_meta_tag("<META><TITLE>Fix it</TITLE></META>", "TITLE").as_deref(), Some("Fix it"));
-        assert_eq!(extract_meta_tag("<title>Fix it</title>", "TITLE").as_deref(), Some("Fix it"));
-        assert_eq!(extract_meta_tag("<Title>Fix it</Title>", "TITLE").as_deref(), Some("Fix it"));
-        assert_eq!(extract_meta_tag("< TITLE >Fix it</ TITLE >", "TITLE").as_deref(), Some("Fix it"));
+        assert_eq!(
+            extract_meta_tag("<META><TITLE>Fix it</TITLE></META>", "TITLE").as_deref(),
+            Some("Fix it")
+        );
+        assert_eq!(
+            extract_meta_tag("<title>Fix it</title>", "TITLE").as_deref(),
+            Some("Fix it")
+        );
+        assert_eq!(
+            extract_meta_tag("<Title>Fix it</Title>", "TITLE").as_deref(),
+            Some("Fix it")
+        );
+        assert_eq!(
+            extract_meta_tag("< TITLE >Fix it</ TITLE >", "TITLE").as_deref(),
+            Some("Fix it")
+        );
         assert_eq!(
             extract_meta_tag("Let me think… <META><TITLE>Real</TITLE></META>", "TITLE").as_deref(),
             Some("Real")

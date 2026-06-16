@@ -6,9 +6,9 @@ impl App {
         ws_tx: &tokio::sync::mpsc::UnboundedSender<WsMessage>,
         tool_id: String,
     ) {
-        if let Ok(json) = serde_json::to_string(&ClientMessage::ApproveToolExecution {
-            id: tool_id,
-        }) {
+        if let Ok(json) =
+            serde_json::to_string(&ClientMessage::ApproveToolExecution { id: tool_id })
+        {
             let _ = ws_tx.send(WsMessage::Text(json.into()));
         }
     }

@@ -46,7 +46,9 @@ fn asset_query_token(req: &Request) -> Option<String> {
                 return None;
             }
             let normalized = value.replace('+', " ");
-            urlencoding::decode(&normalized).ok().map(|s| s.into_owned())
+            urlencoding::decode(&normalized)
+                .ok()
+                .map(|s| s.into_owned())
         })
     })
 }

@@ -306,15 +306,25 @@ mod tests {
         let root = PathBuf::from("/workspaces/abc");
         let m = manifest(&root);
         let cmd = build_bwrap_command(
-            "echo hi", &root.join("scratch"), &m,
-            &root.join("scratch"), &root.join("scratch/tmp"), "general",
+            "echo hi",
+            &root.join("scratch"),
+            &m,
+            &root.join("scratch"),
+            &root.join("scratch/tmp"),
+            "general",
         );
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into()).collect();
         // System is read-only; workspace dirs are read-write.
-        assert!(args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/usr"));
-        assert!(args.windows(3).any(|w| w[0] == "--bind" && w[1] == root.join("scratch").to_string_lossy()));
+        assert!(args
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1] == "/usr"));
+        assert!(args
+            .windows(3)
+            .any(|w| w[0] == "--bind" && w[1] == root.join("scratch").to_string_lossy()));
         // Never a parent bind that would expose the whole volume.
-        assert!(!args.windows(2).any(|w| w[0] == "--bind" && w[1] == "/workspaces"));
+        assert!(!args
+            .windows(2)
+            .any(|w| w[0] == "--bind" && w[1] == "/workspaces"));
     }
 
     #[test]
@@ -329,12 +339,17 @@ mod tests {
         std::fs::create_dir_all(&repo).unwrap();
         let m = manifest(&root);
         let cmd = build_bwrap_command(
-            "git clone x", &repo, &m,
-            &root.join("scratch"), &root.join("scratch/tmp"), "git_lab",
+            "git clone x",
+            &repo,
+            &m,
+            &root.join("scratch"),
+            &root.join("scratch/tmp"),
+            "git_lab",
         );
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into()).collect();
         assert!(
-            args.windows(3).any(|w| w[0] == "--bind" && w[1] == repo.to_string_lossy()),
+            args.windows(3)
+                .any(|w| w[0] == "--bind" && w[1] == repo.to_string_lossy()),
             "repo/ should be bound rw into the jail; args were: {args:?}"
         );
     }

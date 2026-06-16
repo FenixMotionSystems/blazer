@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug)]
 pub struct ExecEntry {
     pub number: usize,
-    pub line: usize,   // 0-indexed line in log where this execution starts
+    pub line: usize, // 0-indexed line in log where this execution starts
     pub command: String,
     pub timestamp: DateTime<Utc>,
 }
@@ -156,8 +156,8 @@ pub fn global_shell_registry() -> &'static SuperShellRegistry {
 
 /// Generate log path for a new shell: ~/.blazer/supershell/{id}.log
 fn supershell_log_path(id: &str) -> anyhow::Result<PathBuf> {
-    let home = dirs::home_dir()
-        .ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?;
+    let home =
+        dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?;
     let dir = home.join(".blazer").join("supershell");
     std::fs::create_dir_all(&dir)?;
     Ok(dir.join(format!("{}.log", id)))
@@ -317,7 +317,10 @@ pub async fn supershell_write(shell_id: &str, text: &str) -> anyhow::Result<Stri
             writer.flush()?;
         }
 
-        Ok(format!("Written to shell {} (exec #{}).", shell_id, exec_number))
+        Ok(format!(
+            "Written to shell {} (exec #{}).",
+            shell_id, exec_number
+        ))
     } else {
         // Raw write — e.g., answering a prompt without newline
         {
@@ -325,22 +328,16 @@ pub async fn supershell_write(shell_id: &str, text: &str) -> anyhow::Result<Stri
             writer.write_all(text.as_bytes())?;
             writer.flush()?;
         }
-        Ok(format!("Written {} bytes to shell {}.", text.len(), shell_id))
+        Ok(format!(
+            "Written {} bytes to shell {}.",
+            text.len(),
+            shell_id
+        ))
     }
 }
 
 const PROMPT_PATTERNS: &[&str] = &[
-    ": ",
-    "? ",
-    "> ",
-    "[y/n]",
-    "[y/n] ",
-    "[Y/n]",
-    "[Y/n] ",
-    "[n/Y]",
-    "[yes/no]",
-    "(y/n)",
-    "(Y/N)",
+    ": ", "? ", "> ", "[y/n]", "[y/n] ", "[Y/n]", "[Y/n] ", "[n/Y]", "[yes/no]", "(y/n)", "(Y/N)",
 ];
 
 /// Strip ANSI/VT100 escape sequences from a string.
@@ -352,7 +349,7 @@ fn strip_ansi(s: &str) -> String {
         if c == '\x1b' {
             if chars.peek() == Some(&'[') {
                 chars.next(); // consume '['
-                // consume until a letter (final byte of the escape sequence)
+                              // consume until a letter (final byte of the escape sequence)
                 for c2 in chars.by_ref() {
                     if c2.is_ascii_alphabetic() {
                         break;
@@ -378,9 +375,7 @@ pub fn looks_like_prompt(line: &str) -> bool {
     if lower.contains("password") || lower.contains("passphrase") || lower.contains("pin:") {
         return true;
     }
-    PROMPT_PATTERNS
-        .iter()
-        .any(|p| lower.ends_with(*p))
+    PROMPT_PATTERNS.iter().any(|p| lower.ends_with(*p))
 }
 
 pub(crate) fn start_blocking_watcher(
@@ -428,7 +423,9 @@ pub(crate) fn start_blocking_watcher(
             }
 
             // Read last non-empty line
-            let content = tokio::fs::read_to_string(&log_path).await.unwrap_or_default();
+            let content = tokio::fs::read_to_string(&log_path)
+                .await
+                .unwrap_or_default();
             let last_line = content
                 .lines()
                 .rev()
@@ -536,11 +533,7 @@ pub async fn supershell_read(
     let lines = all_lines[start_line.min(total)..end].join("\n");
     Ok(format!(
         "[Shell {} — lines {}-{} of {}]\n{}",
-        shell_id,
-        start_line,
-        end,
-        total,
-        lines
+        shell_id, start_line, end, total, lines
     ))
 }
 
@@ -592,7 +585,10 @@ pub async fn supershell_kill(shell_id: &str) -> anyhow::Result<String> {
 
     // Write 'exit\n' to the shell for a clean exit
     {
-        let mut writer = handle.stdin_writer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut writer = handle
+            .stdin_writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _ = writer.write_all(b"exit\n");
         let _ = writer.flush();
     }
@@ -709,7 +705,9 @@ mod tests {
         let handle = spawn_supershell(None, None).await.unwrap();
         tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
 
-        supershell_write(&handle.id, "echo test_marker_xyz\n").await.unwrap();
+        supershell_write(&handle.id, "echo test_marker_xyz\n")
+            .await
+            .unwrap();
         tokio::time::sleep(tokio::time::Duration::from_millis(400)).await;
 
         let result = supershell_read(&handle.id, None, 0, 100).await.unwrap();
@@ -746,7 +744,9 @@ mod tests {
         assert!(result.is_ok(), "kill failed: {:?}", result.err());
 
         // Registry entry removed
-        assert!(global_shell_registry().get(&id).is_none(),
-            "shell still in registry after kill");
+        assert!(
+            global_shell_registry().get(&id).is_none(),
+            "shell still in registry after kill"
+        );
     }
 }

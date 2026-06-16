@@ -85,8 +85,12 @@ These extras are additive. Prefer local tools for all file and workspace operati
         let (path, mut config) = Self::load_client_toml_for_write()?;
         let mut conn = config.connection.take().unwrap_or_default();
         match ctx {
-            Some(v) => { conn.model_context_sizes.insert(model.to_string(), v); }
-            None => { conn.model_context_sizes.remove(model); }
+            Some(v) => {
+                conn.model_context_sizes.insert(model.to_string(), v);
+            }
+            None => {
+                conn.model_context_sizes.remove(model);
+            }
         }
         config.connection = Some(conn);
         Self::save_client_toml(&path, &config)

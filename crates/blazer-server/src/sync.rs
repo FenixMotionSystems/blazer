@@ -76,7 +76,9 @@ pub async fn list_slugs_handler(State(state): State<Arc<crate::AppState>>) -> im
         }
     }
     slugs.sort_by(|a, b| {
-        a.get("slug").and_then(|v| v.as_str()).unwrap_or("")
+        a.get("slug")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
             .cmp(b.get("slug").and_then(|v| v.as_str()).unwrap_or(""))
     });
     Json(json!({ "slugs": slugs })).into_response()
@@ -119,7 +121,11 @@ fn list_slug_sessions(dir: &Path) -> anyhow::Result<Vec<SyncSessionInfo>> {
         if !path.is_dir() {
             continue;
         }
-        let Some(id) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+        let Some(id) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+        else {
             continue;
         };
         if !is_safe_session_id(&id) {
@@ -287,7 +293,11 @@ fn merge_sessions(staging: &Path, dest: &Path) -> anyhow::Result<Vec<PushOutcome
         if !incoming.is_dir() {
             continue;
         }
-        let Some(id) = incoming.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+        let Some(id) = incoming
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+        else {
             continue;
         };
         if !is_safe_session_id(&id) {
@@ -307,7 +317,10 @@ fn merge_sessions(staging: &Path, dest: &Path) -> anyhow::Result<Vec<PushOutcome
                 SessionRelation::IncomingOlderOrSame => "skipped_older",
             }
         };
-        outcomes.push(PushOutcome { id, result: result.to_string() });
+        outcomes.push(PushOutcome {
+            id,
+            result: result.to_string(),
+        });
     }
     Ok(outcomes)
 }
@@ -396,7 +409,11 @@ pub async fn pull_sync_handler(
     }
     let dir = slug_dir(&state, &slug);
     if !dir.exists() {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "slug not found" }))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "slug not found" })),
+        )
+            .into_response();
     }
 
     // Resolve the requested ids (validated) or fall back to every session.
@@ -492,7 +509,11 @@ fn bad_request(msg: &str) -> Response {
 }
 
 fn internal_error(msg: String) -> Response {
-    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": msg }))).into_response()
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": msg })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -541,17 +562,25 @@ mod tests {
             (
                 "sess-a",
                 &[
-                    ("conversation.jsonl", b"{\"role\":\"user\",\"content\":\"hi a\"}\n"),
+                    (
+                        "conversation.jsonl",
+                        b"{\"role\":\"user\",\"content\":\"hi a\"}\n",
+                    ),
                     ("assets/a.txt", b"asset-a"),
                 ],
             ),
             (
                 "sess-b",
-                &[("conversation.jsonl", b"{\"role\":\"user\",\"content\":\"hi b\"}\n")],
+                &[(
+                    "conversation.jsonl",
+                    b"{\"role\":\"user\",\"content\":\"hi b\"}\n",
+                )],
             ),
         ]);
-        let outcomes =
-            tokio::runtime::Runtime::new().unwrap().block_on(ingest_bundle(&bundle, &dest)).unwrap();
+        let outcomes = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(ingest_bundle(&bundle, &dest))
+            .unwrap();
         assert_eq!(outcomes.len(), 2);
         assert!(outcomes.iter().all(|o| o.result == "written"));
         assert!(dest.join("sess-a/assets/a.txt").exists());
@@ -559,7 +588,9 @@ mod tests {
         // List sees both, with a derived title.
         let listed = list_slug_sessions(&dest).unwrap();
         assert_eq!(listed.len(), 2);
-        assert!(listed.iter().any(|s| s.id == "sess-a" && s.title.as_deref() == Some("hi a")));
+        assert!(listed
+            .iter()
+            .any(|s| s.id == "sess-a" && s.title.as_deref() == Some("hi a")));
 
         // Selective pull of just sess-a → bundle contains only sess-a (+ asset).
         let bytes = build_bundle(&dest, &["sess-a".to_string()]).unwrap();
@@ -596,7 +627,10 @@ mod tests {
         let bundle = make_bundle(&[("sess-x", &[("conversation.jsonl", b"new and longer\n")])]);
         let outcomes = rt.block_on(ingest_bundle(&bundle, &dest)).unwrap();
         assert_eq!(outcomes[0].result, "written");
-        assert_eq!(std::fs::read(existing.join("conversation.jsonl")).unwrap(), b"new and longer\n");
+        assert_eq!(
+            std::fs::read(existing.join("conversation.jsonl")).unwrap(),
+            b"new and longer\n"
+        );
 
         // Pushing the very same bytes again → unchanged (no-op).
         let same = make_bundle(&[("sess-x", &[("conversation.jsonl", b"new and longer\n")])]);

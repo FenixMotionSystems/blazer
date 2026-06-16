@@ -124,7 +124,10 @@ mod tests {
     #[test]
     fn detects_openai_overflow() {
         assert_eq!(
-            classify(Some(400), "This model's maximum context length is 128000 tokens"),
+            classify(
+                Some(400),
+                "This model's maximum context length is 128000 tokens"
+            ),
             ProviderErrorKind::ContextOverflow
         );
     }
@@ -132,7 +135,10 @@ mod tests {
     #[test]
     fn detects_anthropic_overflow() {
         assert_eq!(
-            classify(Some(400), "prompt is too long: 250000 tokens > 200000 maximum"),
+            classify(
+                Some(400),
+                "prompt is too long: 250000 tokens > 200000 maximum"
+            ),
             ProviderErrorKind::ContextOverflow
         );
     }
@@ -140,14 +146,20 @@ mod tests {
     #[test]
     fn detects_llamacpp_overflow() {
         assert_eq!(
-            classify(Some(500), "input is too large to process. increase the physical batch size or n_ctx"),
+            classify(
+                Some(500),
+                "input is too large to process. increase the physical batch size or n_ctx"
+            ),
             ProviderErrorKind::ContextOverflow
         );
     }
 
     #[test]
     fn rate_limit_by_status_only() {
-        assert_eq!(classify(Some(429), "too busy"), ProviderErrorKind::RateLimit);
+        assert_eq!(
+            classify(Some(429), "too busy"),
+            ProviderErrorKind::RateLimit
+        );
     }
 
     #[test]

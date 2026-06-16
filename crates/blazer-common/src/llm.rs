@@ -1433,8 +1433,12 @@ mod openai_compat_tests {
     #[test]
     fn local_providers_present_in_catalog() {
         let cat = load_direct_provider_catalog(None);
-        assert!(cat.iter().any(|e| e.id == "ollama" && e.base_url == "http://localhost:11434/v1"));
-        assert!(cat.iter().any(|e| e.id == "lmstudio" && e.base_url.contains("1234")));
+        assert!(cat
+            .iter()
+            .any(|e| e.id == "ollama" && e.base_url == "http://localhost:11434/v1"));
+        assert!(cat
+            .iter()
+            .any(|e| e.id == "lmstudio" && e.base_url.contains("1234")));
     }
 }
 

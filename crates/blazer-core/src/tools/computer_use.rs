@@ -166,14 +166,15 @@ pub async fn take_screenshot(args: serde_json::Value) -> anyhow::Result<String> 
             .map_err(|e| anyhow::anyhow!("Screenshot failed: {}", e))?;
 
         // xcap writes a full-resolution PNG (with its own bundled image version).
-        image
-            .save(&capture_path)
-            .map_err(|e| anyhow::anyhow!("Failed to save screenshot to {:?}: {}", capture_path, e))?;
+        image.save(&capture_path).map_err(|e| {
+            anyhow::anyhow!("Failed to save screenshot to {:?}: {}", capture_path, e)
+        })?;
 
         // Cap to the vision pixel budget so we don't ship megapixels the model just
         // downsamples away. Decode with our `image` crate, downscale, overwrite.
-        let raw = std::fs::read(&capture_path)
-            .map_err(|e| anyhow::anyhow!("Failed to read screenshot from {:?}: {}", capture_path, e))?;
+        let raw = std::fs::read(&capture_path).map_err(|e| {
+            anyhow::anyhow!("Failed to read screenshot from {:?}: {}", capture_path, e)
+        })?;
         if let Ok((bytes, _, _)) = crate::tools::screenshot_util::downscale_to_pixel_budget(
             &raw,
             crate::tools::screenshot_util::MAX_SCREENSHOT_PIXELS,

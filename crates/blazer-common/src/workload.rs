@@ -136,7 +136,10 @@ mod tests {
             auth: Some("sk-local".into()),
             model: "mistral-ocr".into(),
         };
-        assert_eq!(b.resolve_endpoint(Workload::Ocr), "https://api.mistral.ai/v1/ocr");
+        assert_eq!(
+            b.resolve_endpoint(Workload::Ocr),
+            "https://api.mistral.ai/v1/ocr"
+        );
         assert_eq!(b.auth(), Some("sk-local"));
         assert_eq!(b.model(), "mistral-ocr");
     }
@@ -152,7 +155,10 @@ mod tests {
             b.resolve_endpoint(Workload::Llm),
             "http://server:8181/v1/chat/completions"
         );
-        assert_eq!(b.resolve_endpoint(Workload::Fim), "http://server:8181/api/fim");
+        assert_eq!(
+            b.resolve_endpoint(Workload::Fim),
+            "http://server:8181/api/fim"
+        );
     }
 
     #[test]
@@ -162,6 +168,9 @@ mod tests {
             auth: None,
             model: "m".into(),
         };
-        assert_eq!(b.resolve_endpoint(Workload::Ocr), "http://server:8181/api/ocr");
+        assert_eq!(
+            b.resolve_endpoint(Workload::Ocr),
+            "http://server:8181/api/ocr"
+        );
     }
 }

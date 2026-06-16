@@ -22,7 +22,8 @@ impl App {
     pub(super) fn server_http_client() -> reqwest::Client {
         let mut headers = reqwest::header::HeaderMap::new();
         if let Some(token) = Self::server_api_token() {
-            if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token)) {
+            if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token))
+            {
                 headers.insert(reqwest::header::AUTHORIZATION, value);
             }
         }
@@ -123,10 +124,17 @@ impl App {
             .await
             .map_err(|e| format!("respuesta no-JSON del server: {e}"))?;
         if !status.is_success() {
-            let err = body.get("error").and_then(|e| e.as_str()).unwrap_or("error desconocido");
+            let err = body
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("error desconocido");
             return Err(err.to_string());
         }
-        Ok(body.get("slugs").and_then(|s| s.as_array()).cloned().unwrap_or_default())
+        Ok(body
+            .get("slugs")
+            .and_then(|s| s.as_array())
+            .cloned()
+            .unwrap_or_default())
     }
 
     /// Download a `.tar.zst` bundle of the slug's sessions (all, or the given ids).
@@ -183,10 +191,17 @@ impl App {
             .await
             .map_err(|e| format!("respuesta no-JSON del server: {e}"))?;
         if !status.is_success() {
-            let err = body.get("error").and_then(|e| e.as_str()).unwrap_or("error desconocido");
+            let err = body
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("error desconocido");
             return Err(err.to_string());
         }
-        Ok(body.get("pushed").and_then(|p| p.as_array()).cloned().unwrap_or_default())
+        Ok(body
+            .get("pushed")
+            .and_then(|p| p.as_array())
+            .cloned()
+            .unwrap_or_default())
     }
 
     /// List runner workspaces via the server's workspace_manage tool endpoint.
@@ -211,14 +226,28 @@ impl App {
             .await
             .map_err(|e| format!("respuesta no-JSON del server: {e}"))?;
         if !status.is_success() {
-            let err = payload.get("error").and_then(|e| e.as_str()).unwrap_or("error desconocido");
+            let err = payload
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("error desconocido");
             return Err(err.to_string());
         }
         let output = payload.get("output").and_then(|o| o.as_str()).unwrap_or("");
-        let parsed: serde_json::Value = serde_json::from_str(output).unwrap_or(serde_json::json!({}));
-        let workspaces = parsed.get("workspaces").and_then(|w| w.as_array()).cloned().unwrap_or_default();
-        let busy = parsed.get("busy").and_then(|b| b.as_array())
-            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        let parsed: serde_json::Value =
+            serde_json::from_str(output).unwrap_or(serde_json::json!({}));
+        let workspaces = parsed
+            .get("workspaces")
+            .and_then(|w| w.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let busy = parsed
+            .get("busy")
+            .and_then(|b| b.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default();
         Ok((workspaces, busy))
     }
@@ -246,10 +275,17 @@ impl App {
             .await
             .map_err(|e| format!("respuesta no-JSON del server: {e}"))?;
         if !status.is_success() {
-            let err = payload.get("error").and_then(|e| e.as_str()).unwrap_or("error desconocido");
+            let err = payload
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("error desconocido");
             return Err(err.to_string());
         }
-        Ok(payload.get("output").and_then(|o| o.as_str()).unwrap_or("attached").to_string())
+        Ok(payload
+            .get("output")
+            .and_then(|o| o.as_str())
+            .unwrap_or("attached")
+            .to_string())
     }
 
     pub(super) fn resolved_server_url() -> String {
@@ -577,7 +613,8 @@ impl App {
                                 .find(|provider| provider.id == state.active_provider_id)
                                 .and_then(|provider| provider.active_model.clone())
                                 .or_else(|| state.active_model.clone());
-                            let provider_differs = state.active_provider_id != preferred_provider_id;
+                            let provider_differs =
+                                state.active_provider_id != preferred_provider_id;
                             let model_differs = preferred_model
                                 .as_deref()
                                 .is_some_and(|model| current_model.as_deref() != Some(model));
@@ -623,7 +660,10 @@ impl App {
             "providerId": provider_id, "model": model, "contextTokens": ctx,
         });
         let res = Self::server_http_client()
-            .post(format!("{}/api/backend/set-model-context", base.trim_end_matches('/')))
+            .post(format!(
+                "{}/api/backend/set-model-context",
+                base.trim_end_matches('/')
+            ))
             .json(&body)
             .send()
             .await

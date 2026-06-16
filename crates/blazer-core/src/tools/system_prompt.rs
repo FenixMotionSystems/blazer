@@ -58,7 +58,7 @@ fn should_expose_in_prompt(
         );
     }
 
- matches!(
+    matches!(
         tool,
         ToolType::ReadFile
             | ToolType::WriteFile

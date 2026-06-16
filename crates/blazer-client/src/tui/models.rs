@@ -105,8 +105,7 @@ pub struct CodexClientTomlConnection {
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
-pub struct CodexClientTomlWorkspace {
-}
+pub struct CodexClientTomlWorkspace {}
 
 #[derive(Clone, Debug)]
 pub struct ResolvedLlmConfig {

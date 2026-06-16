@@ -753,14 +753,28 @@ pub fn build_host_capabilities_manifest(
             runtime.insert("isolationMode".into(), json!("bubblewrap_runner_sidecar"));
             runtime.insert("bubblewrapAvailable".into(), json!(true));
         }
-        if let Some(workspace) = manifest.get_mut("workspace").and_then(|v| v.as_object_mut()) {
+        if let Some(workspace) = manifest
+            .get_mut("workspace")
+            .and_then(|v| v.as_object_mut())
+        {
             // Drop host-absolute paths from the model-visible manifest — the model
             // only needs the jail-relative layout. The core uses parse_runner() for
             // runner-backed workspaces and never reads these absolute paths.
-            for key in ["root", "repoDir", "attachmentsDir", "artifactsDir", "scratchDir", "logsDir", "workspaceRoot"] {
+            for key in [
+                "root",
+                "repoDir",
+                "attachmentsDir",
+                "artifactsDir",
+                "scratchDir",
+                "logsDir",
+                "workspaceRoot",
+            ] {
                 workspace.remove(key);
             }
-            workspace.insert("attachmentsLayout".into(), json!("attachments/ (files you pull with workspace_put_attachment land here)"));
+            workspace.insert(
+                "attachmentsLayout".into(),
+                json!("attachments/ (files you pull with workspace_put_attachment land here)"),
+            );
 
             // Inject the attachments catalog so the model knows what files it can pull.
             if let Some(catalog) = available_attachments {

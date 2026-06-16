@@ -1,6 +1,6 @@
-use std::path::Path;
-use anyhow::Result;
 use crate::tools::skills::{regenerate_index, SkillStats};
+use anyhow::Result;
+use std::path::Path;
 
 /// Audit the skill library rooted at `base` (i.e. `~/.blazer` or a workspace base dir).
 ///
@@ -43,8 +43,7 @@ pub async fn audit_skills(base: &Path) -> Result<usize> {
                 .unwrap_or_default();
 
             // Prune rule: used ≥ 5 times and success rate < 25%
-            let failing = stats.uses >= 5
-                && (stats.successes as f64) / (stats.uses as f64) < 0.25;
+            let failing = stats.uses >= 5 && (stats.successes as f64) / (stats.uses as f64) < 0.25;
 
             if failing {
                 let archive = skills_root.join(".archive");
@@ -79,7 +78,7 @@ pub async fn audit_skills(base: &Path) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::skills::{write_skill_at, bump_stats_at};
+    use crate::tools::skills::{bump_stats_at, write_skill_at};
 
     #[tokio::test]
     async fn prunes_a_consistently_failing_skill() {

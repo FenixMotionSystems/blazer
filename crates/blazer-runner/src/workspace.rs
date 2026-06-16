@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
-pub enum Kind { Ephemeral, Persistent }
+pub enum Kind {
+    Ephemeral,
+    Persistent,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkspaceMeta {
@@ -24,7 +27,11 @@ pub struct WorkspaceMeta {
 /// Has an ephemeral workspace been idle past its TTL? Persistent workspaces never
 /// expire by time. Returns false for persistent kinds or unparseable timestamps
 /// (fail-safe: never reap on a parse error).
-pub fn is_idle_expired(meta: &WorkspaceMeta, now: chrono::DateTime<chrono::Utc>, ttl_secs: i64) -> bool {
+pub fn is_idle_expired(
+    meta: &WorkspaceMeta,
+    now: chrono::DateTime<chrono::Utc>,
+    ttl_secs: i64,
+) -> bool {
     if meta.kind != Kind::Ephemeral {
         return false;
     }
@@ -38,7 +45,9 @@ pub fn is_idle_expired(meta: &WorkspaceMeta, now: chrono::DateTime<chrono::Utc>,
 /// unreadable entries are skipped rather than aborting the whole walk.
 pub fn dir_size_bytes(path: &std::path::Path) -> u64 {
     let mut total = 0u64;
-    let Ok(entries) = std::fs::read_dir(path) else { return 0 };
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_dir() {
@@ -92,8 +101,12 @@ impl Store {
         self.busy.lock().unwrap().keys().cloned().collect()
     }
 
-    fn index_path(&self) -> PathBuf { self.root.join("index.json") }
-    fn ws_dir(&self, id: &str) -> PathBuf { self.root.join(id) }
+    fn index_path(&self) -> PathBuf {
+        self.root.join("index.json")
+    }
+    fn ws_dir(&self, id: &str) -> PathBuf {
+        self.root.join(id)
+    }
 
     /// Workspace ids are server-generated UUIDs. Reject anything else so a crafted
     /// id (e.g. "../../etc") can never escape the workspaces root into an arbitrary
@@ -106,10 +119,22 @@ impl Store {
         }
     }
 
-    pub fn create(&self, name: Option<String>, kind: Kind, profile: Option<String>) -> Result<WorkspaceMeta> {
+    pub fn create(
+        &self,
+        name: Option<String>,
+        kind: Kind,
+        profile: Option<String>,
+    ) -> Result<WorkspaceMeta> {
         let id = uuid::Uuid::new_v4().to_string();
         let base = self.ws_dir(&id);
-        for sub in ["repo", "scratch", "scratch/tmp", "artifacts", "logs", "attachments"] {
+        for sub in [
+            "repo",
+            "scratch",
+            "scratch/tmp",
+            "artifacts",
+            "logs",
+            "attachments",
+        ] {
             std::fs::create_dir_all(base.join(sub)).with_context(|| format!("mkdir {sub}"))?;
         }
         // Seed the workspace with its template's guidance so an agent (or a human
@@ -120,7 +145,14 @@ impl Store {
             }
         }
         let now = chrono::Utc::now().to_rfc3339();
-        let meta = WorkspaceMeta { id, name, kind, profile, created_at: now.clone(), last_used_at: now };
+        let meta = WorkspaceMeta {
+            id,
+            name,
+            kind,
+            profile,
+            created_at: now.clone(),
+            last_used_at: now,
+        };
         self.upsert_index(&meta)?;
         Ok(meta)
     }
@@ -137,7 +169,9 @@ impl Store {
             }
             let expired = is_idle_expired(&meta, now, ttl_secs);
             let oversized = match max_mb {
-                Some(cap) => dir_size_bytes(&self.ws_dir(&meta.id)) > cap.saturating_mul(1024 * 1024),
+                Some(cap) => {
+                    dir_size_bytes(&self.ws_dir(&meta.id)) > cap.saturating_mul(1024 * 1024)
+                }
                 None => false,
             };
             if expired || oversized {
@@ -152,7 +186,9 @@ impl Store {
     pub fn list(&self) -> Result<Vec<WorkspaceMeta>> {
         let _g = self.index_lock.lock().unwrap();
         let p = self.index_path();
-        if !p.exists() { return Ok(vec![]); }
+        if !p.exists() {
+            return Ok(vec![]);
+        }
         Ok(serde_json::from_str(&std::fs::read_to_string(p)?).unwrap_or_default())
     }
 
@@ -160,10 +196,13 @@ impl Store {
         Self::ensure_valid_id(id)?;
         let _g = self.index_lock.lock().unwrap();
         let dir = self.ws_dir(id);
-        if dir.exists() { std::fs::remove_dir_all(&dir)?; }
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
         let p = self.index_path();
         if p.exists() {
-            let mut all: Vec<WorkspaceMeta> = serde_json::from_str(&std::fs::read_to_string(&p)?).unwrap_or_default();
+            let mut all: Vec<WorkspaceMeta> =
+                serde_json::from_str(&std::fs::read_to_string(&p)?).unwrap_or_default();
             all.retain(|m| m.id != id);
             std::fs::write(&p, serde_json::to_string_pretty(&all)?)?;
         }
@@ -184,7 +223,10 @@ impl Store {
     /// can suggest consolidating them into one kept workspace instead of letting
     /// near-duplicates pile up and get reaped over and over. Returns clusters of at
     /// least `min_cluster` members, each as `(profile, [ids])`, largest first.
-    pub fn consolidation_suggestions(&self, min_cluster: usize) -> Result<Vec<(String, Vec<String>)>> {
+    pub fn consolidation_suggestions(
+        &self,
+        min_cluster: usize,
+    ) -> Result<Vec<(String, Vec<String>)>> {
         let min = min_cluster.max(2);
         let mut by_profile: std::collections::BTreeMap<String, Vec<String>> = Default::default();
         for meta in self.list()? {
@@ -240,7 +282,9 @@ impl Store {
         let p = self.index_path();
         let mut all: Vec<WorkspaceMeta> = if p.exists() {
             serde_json::from_str(&std::fs::read_to_string(&p)?).unwrap_or_default()
-        } else { vec![] };
+        } else {
+            vec![]
+        };
         match all.iter_mut().find(|m| m.id == meta.id) {
             Some(existing) => *existing = meta.clone(),
             None => all.push(meta.clone()),
@@ -253,7 +297,9 @@ impl Store {
     pub fn manifest(&self, id: &str) -> Result<WorkspaceManifest> {
         Self::ensure_valid_id(id)?;
         let base = self.ws_dir(id);
-        if !base.is_dir() { anyhow::bail!("workspace {id} not found"); }
+        if !base.is_dir() {
+            anyhow::bail!("workspace {id} not found");
+        }
         Ok(WorkspaceManifest {
             surface: Some("web".into()),
             workspace_root: base.clone(),
@@ -275,7 +321,9 @@ mod tests {
     fn create_makes_dirs_and_index_entry() {
         let dir = tempdir().unwrap();
         let store = Store::new(dir.path().to_path_buf());
-        let ws = store.create(Some("demo".into()), Kind::Persistent, None).unwrap();
+        let ws = store
+            .create(Some("demo".into()), Kind::Persistent, None)
+            .unwrap();
         assert!(dir.path().join(&ws.id).join("repo").is_dir());
         assert!(dir.path().join(&ws.id).join("scratch").is_dir());
         let listed = store.list().unwrap();
@@ -287,7 +335,9 @@ mod tests {
     fn create_with_profile_seeds_guidance_file() {
         let dir = tempdir().unwrap();
         let store = Store::new(dir.path().to_path_buf());
-        let ws = store.create(None, Kind::Ephemeral, Some("docs".into())).unwrap();
+        let ws = store
+            .create(None, Kind::Ephemeral, Some("docs".into()))
+            .unwrap();
         assert_eq!(ws.profile.as_deref(), Some("docs"));
         assert!(dir.path().join(&ws.id).join("WORKSPACE.md").is_file());
     }
@@ -326,14 +376,24 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = Store::new(dir.path().to_path_buf());
         for _ in 0..3 {
-            store.create(None, Kind::Ephemeral, Some("python".into())).unwrap();
+            store
+                .create(None, Kind::Ephemeral, Some("python".into()))
+                .unwrap();
         }
-        store.create(None, Kind::Ephemeral, Some("docs".into())).unwrap();
+        store
+            .create(None, Kind::Ephemeral, Some("docs".into()))
+            .unwrap();
         // Persistent ones must never be suggested for consolidation.
-        store.create(None, Kind::Persistent, Some("python".into())).unwrap();
+        store
+            .create(None, Kind::Persistent, Some("python".into()))
+            .unwrap();
 
         let clusters = store.consolidation_suggestions(2).unwrap();
-        assert_eq!(clusters.len(), 1, "only the 3 ephemeral python ones cluster");
+        assert_eq!(
+            clusters.len(),
+            1,
+            "only the 3 ephemeral python ones cluster"
+        );
         assert_eq!(clusters[0].0, "python");
         assert_eq!(clusters[0].1.len(), 3);
         // With a higher threshold nothing qualifies.
@@ -344,7 +404,9 @@ mod tests {
     fn read_doc_returns_seeded_skill_then_none_without_profile() {
         let dir = tempdir().unwrap();
         let store = Store::new(dir.path().to_path_buf());
-        let with = store.create(None, Kind::Ephemeral, Some("docs".into())).unwrap();
+        let with = store
+            .create(None, Kind::Ephemeral, Some("docs".into()))
+            .unwrap();
         let doc = store.read_doc(&with.id).unwrap().expect("seeded doc");
         assert!(doc.contains("Self-improvement log"));
         let without = store.create(None, Kind::Ephemeral, None).unwrap();
@@ -378,10 +440,17 @@ mod tests {
         let now = chrono::Utc::now();
         let old = (now - chrono::Duration::hours(48)).to_rfc3339();
         let ephemeral = WorkspaceMeta {
-            id: "a".into(), name: None, kind: Kind::Ephemeral, profile: None,
-            created_at: old.clone(), last_used_at: old.clone(),
+            id: "a".into(),
+            name: None,
+            kind: Kind::Ephemeral,
+            profile: None,
+            created_at: old.clone(),
+            last_used_at: old.clone(),
         };
-        let persistent = WorkspaceMeta { kind: Kind::Persistent, ..ephemeral.clone() };
+        let persistent = WorkspaceMeta {
+            kind: Kind::Persistent,
+            ..ephemeral.clone()
+        };
         assert!(is_idle_expired(&ephemeral, now, 24 * 3600));
         assert!(!is_idle_expired(&persistent, now, 24 * 3600));
     }

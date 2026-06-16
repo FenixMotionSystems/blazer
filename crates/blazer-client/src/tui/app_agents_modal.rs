@@ -94,10 +94,8 @@ impl App {
             }
             Some(ListAction::EditNotImplemented) => {
                 if let Some(AppModal::AgentsList(modal)) = self.modal.as_mut() {
-                    modal.status = Some(
-                        "edit not implemented yet — use external editor for now"
-                            .into(),
-                    );
+                    modal.status =
+                        Some("edit not implemented yet — use external editor for now".into());
                 }
                 true
             }
@@ -179,8 +177,7 @@ impl App {
             match modal.max_iterations.parse::<usize>() {
                 Ok(n) if n > 0 => Some(n),
                 Ok(_) => {
-                    modal.error =
-                        Some("Max iterations must be a positive integer".into());
+                    modal.error = Some("Max iterations must be a positive integer".into());
                     return true;
                 }
                 Err(_) => {
@@ -228,17 +225,10 @@ impl App {
             Ok(()) => {
                 // Build the post-save list modal and message.
                 let profiles = load_profiles_from_path(&path).unwrap_or_default();
-                let selected = profiles
-                    .iter()
-                    .position(|p| p.name == name)
-                    .unwrap_or(0);
+                let selected = profiles.iter().position(|p| p.name == name).unwrap_or(0);
                 let mut list = AgentsListModal::new(profiles);
                 list.selected = selected;
-                list.status = Some(format!(
-                    "Profile '{}' created at {}",
-                    name,
-                    path.display()
-                ));
+                list.status = Some(format!("Profile '{}' created at {}", name, path.display()));
                 self.modal = Some(AppModal::AgentsList(list));
                 true
             }
@@ -297,7 +287,6 @@ impl App {
         modal.error = None;
         true
     }
-
 }
 
 enum ListAction {

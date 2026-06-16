@@ -22,18 +22,18 @@ pub mod bash;
 pub mod supershell;
 pub use supershell::{global_shell_registry, SuperShellEvent};
 pub mod bash_classifier;
-pub mod computer_use;
 pub mod browser;
-#[cfg(any(feature = "browser", feature = "computer-use"))]
-pub mod screenshot_util;
+pub mod computer_use;
 pub mod file;
 pub mod image;
 pub mod memory;
-pub mod skills;
-pub mod skills_audit;
 pub mod parser;
 pub mod rewind;
+#[cfg(any(feature = "browser", feature = "computer-use"))]
+pub mod screenshot_util;
 pub mod search;
+pub mod skills;
+pub mod skills_audit;
 pub mod system_prompt;
 pub mod task_registry;
 pub mod web;
@@ -71,7 +71,7 @@ type BrowserSlot = std::sync::Arc<tokio::sync::Mutex<Option<browser::session::Br
 type BrowserSlot = std::sync::Arc<tokio::sync::Mutex<Option<()>>>;
 
 /// Manages tool execution lifecycle
-  pub struct ToolExecutor {
+pub struct ToolExecutor {
     timeout_seconds: u64,
     host_capabilities_manifest: Option<String>,
     image_analysis_runtime: Option<image::ImageAnalysisRuntime>,
@@ -426,7 +426,11 @@ impl ToolExecutor {
             .lock()
             .unwrap()
             .clone()
-            .ok_or_else(|| anyhow::anyhow!("No remote blazer-server URL configured for server-side tool execution"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "No remote blazer-server URL configured for server-side tool execution"
+                )
+            })?;
         let url = format!("{}/api/tools/execute", base_url);
         let mut request = reqwest::Client::new()
             .post(url)
@@ -437,23 +441,28 @@ impl ToolExecutor {
         if let Some(token) = internal_server_token() {
             request = request.bearer_auth(token);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to reach remote blazer-server tool runtime: {}", e))?;
+        let response = request.send().await.map_err(|e| {
+            anyhow::anyhow!("Failed to reach remote blazer-server tool runtime: {}", e)
+        })?;
 
         let status = response.status();
         let payload = response
             .json::<RemoteToolExecuteResponse>()
             .await
-            .map_err(|e| anyhow::anyhow!("Remote blazer-server returned an invalid tool response: {}", e))?;
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Remote blazer-server returned an invalid tool response: {}",
+                    e
+                )
+            })?;
 
         if !status.is_success() || !payload.success {
             return Err(anyhow::anyhow!(
                 "{}",
-                payload
-                    .error
-                    .unwrap_or_else(|| format!("Remote tool execution failed with HTTP {}", status))
+                payload.error.unwrap_or_else(|| format!(
+                    "Remote tool execution failed with HTTP {}",
+                    status
+                ))
             ));
         }
 
@@ -575,7 +584,7 @@ impl ToolExecutor {
             }
 
             // Network tools — executed locally when the runtime allows outbound access
-           ToolType::WebFetch => {
+            ToolType::WebFetch => {
                 let remote_url = self.server_tool_base_url.lock().unwrap().clone();
                 if remote_url.is_some() {
                     self.execute_server_side_via_remote(&tool, &args).await
@@ -681,9 +690,7 @@ impl ToolExecutor {
             )),
 
             // Plan tools — handled by agent orchestrator (workspace .md files)
-            ToolType::PlanList
-            | ToolType::PlanRead
-            | ToolType::PlanWrite => Err(anyhow::anyhow!(
+            ToolType::PlanList | ToolType::PlanRead | ToolType::PlanWrite => Err(anyhow::anyhow!(
                 "Plan tools must be handled by the agent orchestrator"
             )),
 
@@ -783,10 +790,7 @@ impl ToolExecutor {
                     {
                         return Ok(ToolExecutionResult {
                             success: false,
-                            output: format!(
-                                "Kill not supported on this platform (PID {}).",
-                                pid
-                            ),
+                            output: format!("Kill not supported on this platform (PID {}).", pid),
                             error: None,
                             metadata: ToolMetadata::default(),
                         });
@@ -804,7 +808,10 @@ impl ToolExecutor {
 
             // SuperShell — interactive PTY-backed shells
             ToolType::SuperShellSpawn => {
-                let name = args.get("name").and_then(|v| v.as_str()).map(str::to_string);
+                let name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
                 supershell::spawn_supershell(name, self.injection_tx.clone())
                     .await
                     .map(|handle| format!(
@@ -814,27 +821,38 @@ impl ToolExecutor {
                     ))
             }
             ToolType::SuperShellWrite => {
-                let shell_id = args.get("shell_id").and_then(|v| v.as_str())
+                let shell_id = args
+                    .get("shell_id")
+                    .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("Missing shell_id"))?;
-                let text = args.get("text").and_then(|v| v.as_str())
+                let text = args
+                    .get("text")
+                    .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("Missing text"))?;
                 supershell::supershell_write(shell_id, text).await
             }
             ToolType::SuperShellRead => {
-                let shell_id = args.get("shell_id").and_then(|v| v.as_str())
+                let shell_id = args
+                    .get("shell_id")
+                    .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("Missing shell_id"))?;
                 let execution = args.get("execution").and_then(|v| v.as_i64());
                 let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                let max_lines = args.get("max_lines").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+                let max_lines =
+                    args.get("max_lines").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
                 supershell::supershell_read(shell_id, execution, offset, max_lines).await
             }
             ToolType::SuperShellListExecutions => {
-                let shell_id = args.get("shell_id").and_then(|v| v.as_str())
+                let shell_id = args
+                    .get("shell_id")
+                    .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("Missing shell_id"))?;
                 supershell::supershell_list_executions(shell_id).await
             }
             ToolType::SuperShellKill => {
-                let shell_id = args.get("shell_id").and_then(|v| v.as_str())
+                let shell_id = args
+                    .get("shell_id")
+                    .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("Missing shell_id"))?;
                 supershell::supershell_kill(shell_id).await
             }
@@ -877,7 +895,8 @@ impl ToolExecutor {
                 if !browser::is_browser_enabled() {
                     return Ok(ToolExecutionResult {
                         success: false,
-                        output: "Browser tools are disabled. Run /browser in the TUI to enable.".to_string(),
+                        output: "Browser tools are disabled. Run /browser in the TUI to enable."
+                            .to_string(),
                         error: None,
                         metadata: ToolMetadata::default(),
                     });
@@ -889,7 +908,9 @@ impl ToolExecutor {
                     match tool {
                         ToolType::BrowserOpen => browser::browser_open(args, session, tx).await,
                         ToolType::BrowserNavigate => browser::browser_navigate(args, session).await,
-                        ToolType::BrowserScreenshot => browser::browser_screenshot(args, session).await,
+                        ToolType::BrowserScreenshot => {
+                            browser::browser_screenshot(args, session).await
+                        }
                         ToolType::BrowserClick => browser::browser_click(args, session).await,
                         ToolType::BrowserType => browser::browser_type(args, session).await,
                         ToolType::BrowserEvaluate => browser::browser_evaluate(args, session).await,
@@ -908,7 +929,9 @@ impl ToolExecutor {
                     match tool {
                         ToolType::BrowserOpen => browser::browser_open(args, session, tx).await,
                         ToolType::BrowserNavigate => browser::browser_navigate(args, session).await,
-                        ToolType::BrowserScreenshot => browser::browser_screenshot(args, session).await,
+                        ToolType::BrowserScreenshot => {
+                            browser::browser_screenshot(args, session).await
+                        }
                         ToolType::BrowserClick => browser::browser_click(args, session).await,
                         ToolType::BrowserType => browser::browser_type(args, session).await,
                         ToolType::BrowserEvaluate => browser::browser_evaluate(args, session).await,
@@ -1022,10 +1045,16 @@ mod browser_dispatch_tests {
     async fn browser_open_returns_error_when_disabled() {
         let executor = ToolExecutor::new(30);
         // browser is disabled by default
-        let result = executor.execute(ToolType::BrowserOpen, serde_json::json!({})).await;
+        let result = executor
+            .execute(ToolType::BrowserOpen, serde_json::json!({}))
+            .await;
         // Should succeed at dispatch level but return a ToolExecutionResult with success=false
         let r = result.unwrap();
         assert!(!r.success);
-        assert!(r.output.contains("disabled") || r.output.contains("browser_open") || r.output.contains("Browser tools are disabled"));
+        assert!(
+            r.output.contains("disabled")
+                || r.output.contains("browser_open")
+                || r.output.contains("Browser tools are disabled")
+        );
     }
 }

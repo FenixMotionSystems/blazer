@@ -1,16 +1,16 @@
 pub mod chat;
 pub mod input;
 pub mod splash;
-pub mod utils;
 pub mod subagents;
 pub mod swarm;
+pub mod utils;
 
 pub use self::chat::*;
 pub use self::input::*;
 pub use self::splash::*;
-pub use self::utils::*;
 pub use self::subagents::*;
 pub use self::swarm::*;
+pub use self::utils::*;
 
 use crate::tui::chrome::{render_status_bar, render_top_bar};
 use crate::tui::messages::wrap_char_ranges;
@@ -169,9 +169,7 @@ fn render_swarm_spawn_approval_modal(f: &mut Frame, app: &App, theme: &crate::tu
     f.render_widget(Clear, area);
     f.render_widget(block, area);
 
-    let inner = Block::default()
-        .borders(Borders::NONE)
-        .inner(area);
+    let inner = Block::default().borders(Borders::NONE).inner(area);
 
     let lines = vec![
         Line::from(Span::styled(
@@ -197,7 +195,11 @@ fn render_swarm_spawn_approval_modal(f: &mut Frame, app: &App, theme: &crate::tu
     f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
 }
 
-fn centered_rect(percent_x: u16, percent_y: u16, r: ratatui::layout::Rect) -> ratatui::layout::Rect {
+fn centered_rect(
+    percent_x: u16,
+    percent_y: u16,
+    r: ratatui::layout::Rect,
+) -> ratatui::layout::Rect {
     let popup_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([

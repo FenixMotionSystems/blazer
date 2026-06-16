@@ -1,6 +1,6 @@
 use crate::hooks::{AgentHook, HookPostModelTurnResult, HookPreToolUseResult, HookToolContext};
-use blazer_common::sandbox::ShellKind;
 use anyhow::Result;
+use blazer_common::sandbox::ShellKind;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 

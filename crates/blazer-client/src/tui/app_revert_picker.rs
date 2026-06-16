@@ -19,9 +19,14 @@ impl App {
         let manager = SnapshotManager::new(&workspace).map_err(|e| e.to_string())?;
 
         let (session_id, message_count) = {
-            let s = self.active_session().ok_or("Sin sesión activa".to_string())?;
+            let s = self
+                .active_session()
+                .ok_or("Sin sesión activa".to_string())?;
             (
-                s.session.as_ref().map(|x| x.id.clone()).unwrap_or_else(|| s.id.clone()),
+                s.session
+                    .as_ref()
+                    .map(|x| x.id.clone())
+                    .unwrap_or_else(|| s.id.clone()),
                 s.messages.len(),
             )
         };

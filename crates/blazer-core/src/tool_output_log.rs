@@ -87,8 +87,7 @@ fn tool_file_path(session_id: &str, tool_call_id: &str) -> PathBuf {
 }
 
 fn ensure_dir(dir: &Path) -> Result<()> {
-    fs::create_dir_all(dir)
-        .with_context(|| format!("creating tool output dir {}", dir.display()))
+    fs::create_dir_all(dir).with_context(|| format!("creating tool output dir {}", dir.display()))
 }
 
 /// Write the full output of a synchronous tool. Overwrites any previous file
@@ -138,8 +137,8 @@ pub fn enforce_session_cap(session_id: &str, max_bytes: u64) -> Result<()> {
     }
 
     let mut files: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
-    for entry in fs::read_dir(&dir)
-        .with_context(|| format!("reading tool output dir {}", dir.display()))?
+    for entry in
+        fs::read_dir(&dir).with_context(|| format!("reading tool output dir {}", dir.display()))?
     {
         let entry = match entry {
             Ok(e) => e,
@@ -184,8 +183,7 @@ pub fn cleanup_session(session_id: &str) -> Result<()> {
     if !dir.exists() {
         return Ok(());
     }
-    fs::remove_dir_all(&dir)
-        .with_context(|| format!("removing tool output dir {}", dir.display()))
+    fs::remove_dir_all(&dir).with_context(|| format!("removing tool output dir {}", dir.display()))
 }
 
 #[cfg(test)]
@@ -233,7 +231,11 @@ mod tests {
         let dir = output_dir(session);
         // The write must land inside the session's tool_outputs dir.
         let entries: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).collect();
-        assert_eq!(entries.len(), 1, "exactly one sanitized file in the session dir");
+        assert_eq!(
+            entries.len(),
+            1,
+            "exactly one sanitized file in the session dir"
+        );
         let name = entries[0].file_name().to_string_lossy().to_string();
         assert!(
             !name.contains('/') && !name.contains("..") && name.ends_with(".txt"),

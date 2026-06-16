@@ -1,5 +1,5 @@
-use chrono::{DateTime, Duration, Utc};
 use blazer_common::{ChatMessage, MessageRole, Session};
+use chrono::{DateTime, Duration, Utc};
 
 pub const AWAY_SUMMARY_PREFIX: &str = "Resumen al volver:";
 const DEFAULT_IDLE_THRESHOLD_MINUTES: i64 = 10;
@@ -276,8 +276,8 @@ fn truncate_text(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
     use blazer_common::{ToolExecution, ToolExecutionResult, ToolMetadata, ToolStatus};
+    use chrono::TimeZone;
 
     fn sample_session(updated_at: DateTime<Utc>) -> Session {
         Session {

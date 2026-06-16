@@ -16,21 +16,26 @@ fn render_mini_topbar(
     theme: &crate::tui::theme::Theme,
 ) {
     use ratatui::widgets::Paragraph;
-    let Some(s) = app.sessions.get(session_id) else { return };
+    let Some(s) = app.sessions.get(session_id) else {
+        return;
+    };
 
     let name = s.sub_agent_name.as_deref().unwrap_or("agent");
     let agent_type = s.agent_type_name.as_deref().unwrap_or("sub");
-    let elapsed = s.spawned_at.map(|t| {
-        let secs = t.elapsed().as_secs();
-        format!("{}m{}s", secs / 60, secs % 60)
-    }).unwrap_or_default();
+    let elapsed = s
+        .spawned_at
+        .map(|t| {
+            let secs = t.elapsed().as_secs();
+            format!("{}m{}s", secs / 60, secs % 60)
+        })
+        .unwrap_or_default();
 
     let (icon, icon_color) = if s.agent_errored {
-        ("\u{2717}", theme.error)   // ✗ crashed
+        ("\u{2717}", theme.error) // ✗ crashed
     } else if s.is_agent_running && !s.pending_approvals.is_empty() {
         ("\u{26a0}", theme.warning) // ⚠ blocked
     } else if s.is_agent_running || s.streaming_response.is_some() {
-        ("\u{27f3}", theme.accent)  // ⟳ running
+        ("\u{27f3}", theme.accent) // ⟳ running
     } else {
         ("\u{2713}", ratatui::style::Color::Green) // ✓ done
     };
@@ -56,7 +61,11 @@ pub fn render_subagent_panel(
     is_focused: bool,
     theme: &crate::tui::theme::Theme,
 ) {
-    let border_color = if is_focused { theme.accent } else { theme.bg_alt };
+    let border_color = if is_focused {
+        theme.accent
+    } else {
+        theme.bg_alt
+    };
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -108,7 +117,7 @@ pub fn render_subagents_grid(
     }
 
     let n = ids.len();
-    let left_count = n / 2;       // floor
+    let left_count = n / 2; // floor
     let right_count = n - left_count; // ceil
 
     let columns = Layout::default()

@@ -161,7 +161,12 @@ async fn forward_to_server(
 
     let status = resp.status();
     let payload: Value = resp.json().await.context("server returned non-JSON")?;
-    if !status.is_success() || !payload.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if !status.is_success()
+        || !payload
+            .get("success")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    {
         let err = payload
             .get("error")
             .and_then(|e| e.as_str())

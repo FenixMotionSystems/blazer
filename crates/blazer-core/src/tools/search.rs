@@ -273,7 +273,7 @@ const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
         tool: ToolType::CanvasEdit,
         keywords: &["canvas", "edit", "patch", "replace", "preview", "html"],
     },
-   ToolSearchEntry {
+    ToolSearchEntry {
         tool: ToolType::SubAgent,
         keywords: &["agent", "delegate", "parallel", "worker"],
     },
@@ -572,5 +572,9 @@ pub async fn tool_search_filtered(
             "No tools matched '{query}'. Try broader keywords or call tool_search() with no args."
         ));
     }
-    Ok(all_results.into_iter().map(|(_, line)| line).collect::<Vec<_>>().join("\n"))
+    Ok(all_results
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
