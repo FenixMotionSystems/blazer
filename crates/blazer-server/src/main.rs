@@ -691,6 +691,33 @@ fn looks_like_title(value: &str) -> bool {
     words <= 10 && chars <= 70
 }
 
+/// Generate a session title for `user_message` using the dedicated title
+/// provider (OpenCode prompt + guard). Returns `None` when no title provider is
+/// configured or the result doesn't look like a title — callers then fall back
+/// to the qwen `<META>` flow. The title provider is a separate, configurable
+/// endpoint, so this call runs in parallel with the main agent turn.
+async fn generate_title(state: Arc<AppState>, user_message: &str) -> Option<String> {
+    if !state.backend.has_title_provider().await {
+        return None;
+    }
+    let handle = state.backend.title_provider_handle().await.ok()?;
+    let raw = complete_with_handle(
+        handle,
+        OPENCODE_TITLE_PROMPT.to_string(),
+        truncate_inline(user_message, 500),
+        32,
+        0.2,
+    )
+    .await
+    .ok()?;
+    let candidate = raw.lines().next().unwrap_or("").trim().to_string();
+    if looks_like_title(&candidate) {
+        sanitize_session_title(&candidate)
+    } else {
+        None
+    }
+}
+
 async fn ensure_session_metadata(
     state: Arc<AppState>,
     session_id: String,
@@ -741,23 +768,37 @@ async fn ensure_session_metadata(
         return Ok(());
     }
 
-    let system = "/no_think Write a 2-6 word title and a one-sentence summary (max 90 chars) for this conversation. Output ONLY this XML, nothing else:\n<META><TITLE>title goes here</TITLE><SUMMARY>summary goes here</SUMMARY></META>".to_string();
-    let prompt = format!(
-        "Last user message:\n{}\n\nLast assistant reply:\n{}",
-        truncate_inline(representative_user, 500),
-        truncate_inline(last_assistant, 700),
-    );
+    // Preferred path: the dedicated title route (separate, parallel endpoint).
+    let mut title = generate_title(state.clone(), representative_user).await;
+    // The title model emits no summary; use a heuristic preview on the happy path.
+    let mut preview = title.as_ref().map(|_| truncate_inline(last_assistant, 90));
 
-    let raw = complete_with_backend(state.clone(), system, prompt, 512, 0.2).await?;
-    // Try XML tags first; also accept "Title: ..." / "Summary: ..." lines as fallback.
-    let title = extract_meta_tag(&raw, "TITLE")
-        .or_else(|| extract_labeled_line(&raw, "title"))
-        .and_then(|value| sanitize_session_title(&value))
-        .unwrap_or_else(|| fallback_session_title(first_user_for_fallback));
-    let preview = extract_meta_tag(&raw, "SUMMARY")
-        .or_else(|| extract_labeled_line(&raw, "summary"))
-        .and_then(|value| sanitize_session_preview(&value))
-        .unwrap_or_else(|| truncate_inline(last_assistant, 90));
+    // Fallback: the qwen `<META>` flow (title + summary in one call) when no
+    // title provider is configured or it returned something unusable.
+    if title.is_none() {
+        let system = "/no_think Write a 2-6 word title and a one-sentence summary (max 90 chars) for this conversation. Output ONLY this XML, nothing else:\n<META><TITLE>title goes here</TITLE><SUMMARY>summary goes here</SUMMARY></META>".to_string();
+        let prompt = format!(
+            "Last user message:\n{}\n\nLast assistant reply:\n{}",
+            truncate_inline(representative_user, 500),
+            truncate_inline(last_assistant, 700),
+        );
+        let raw = complete_with_backend(state.clone(), system, prompt, 512, 0.2).await?;
+        title = Some(
+            extract_meta_tag(&raw, "TITLE")
+                .or_else(|| extract_labeled_line(&raw, "title"))
+                .and_then(|value| sanitize_session_title(&value))
+                .unwrap_or_else(|| fallback_session_title(first_user_for_fallback)),
+        );
+        preview = Some(
+            extract_meta_tag(&raw, "SUMMARY")
+                .or_else(|| extract_labeled_line(&raw, "summary"))
+                .and_then(|value| sanitize_session_preview(&value))
+                .unwrap_or_else(|| truncate_inline(last_assistant, 90)),
+        );
+    }
+
+    let title = title.unwrap_or_else(|| fallback_session_title(first_user_for_fallback));
+    let preview = preview.unwrap_or_else(|| truncate_inline(last_assistant, 90));
 
     let mut store = SessionStore::new_in_dir(dir, &session_id)?;
     store.append_metadata(Some(&title), Some(&preview), None)?;
