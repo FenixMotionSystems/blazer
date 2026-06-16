@@ -132,6 +132,7 @@ pub struct BackendStateView {
     pub configured_vision_provider_id: Option<String>,
     pub configured_oracle_provider_id: Option<String>,
     pub configured_ocr_provider_id: Option<String>,
+    pub configured_title_provider_id: Option<String>,
     pub routes: BackendRoutesView,
     pub providers: Vec<BackendProviderView>,
 }
@@ -210,6 +211,7 @@ pub struct BackendManager {
     vision_provider_id: RwLock<Option<String>>,
     oracle_provider_id: RwLock<Option<String>>,
     ocr_provider_id: RwLock<Option<String>>,
+    title_provider_id: RwLock<Option<String>>,
     configured_provider_ids: RwLock<HashSet<String>>,
     allow_outbound_api: bool,
     auth_namespaces: Vec<String>,
@@ -235,6 +237,7 @@ impl BackendManager {
         configured_provider_ids.extend(config.vision_provider_id());
         configured_provider_ids.extend(config.oracle_provider_id());
         configured_provider_ids.extend(config.ocr_provider_id());
+        configured_provider_ids.extend(config.title_provider_id());
         let auth_namespaces = config.auth_namespaces();
         let auth_primary_namespace = config
             .backend
@@ -259,6 +262,7 @@ impl BackendManager {
             vision_provider_id: RwLock::new(config.vision_provider_id()),
             oracle_provider_id: RwLock::new(config.oracle_provider_id()),
             ocr_provider_id: RwLock::new(config.ocr_provider_id()),
+            title_provider_id: RwLock::new(config.title_provider_id()),
             configured_provider_ids: RwLock::new(configured_provider_ids),
             allow_outbound_api: config.backend.allow_outbound_api,
             auth_namespaces,
@@ -410,6 +414,22 @@ impl BackendManager {
         Self::provider_handle_from_map(&providers, &resolved)
     }
 
+    /// Resolve the provider used for session-title generation: the dedicated
+    /// `title_provider` if set, otherwise the active provider.
+    pub async fn title_provider_handle(&self) -> Result<BackendProviderHandle> {
+        let active_id = self.active_provider_id.read().await.clone();
+        let configured_title = self.title_provider_id.read().await.clone();
+        let resolved = configured_title.unwrap_or(active_id);
+        let providers = self.providers.read().await;
+        Self::provider_handle_from_map(&providers, &resolved)
+    }
+
+    /// True when a dedicated title provider is configured (so the caller knows
+    /// whether to prefer the title route over the qwen `<META>` fallback).
+    pub async fn has_title_provider(&self) -> bool {
+        self.title_provider_id.read().await.is_some()
+    }
+
     pub async fn snapshot(&self) -> Result<BackendStateView> {
         let routes = self.route_handles().await?;
         let active_id = routes.agent.id.clone();
@@ -417,6 +437,7 @@ impl BackendManager {
 
         let configured_ids = self.configured_provider_ids.read().await;
         let configured_ocr_provider_id = self.ocr_provider_id.read().await.clone();
+        let configured_title_provider_id = self.title_provider_id.read().await.clone();
 
         let views = providers
             .iter()
@@ -457,6 +478,7 @@ impl BackendManager {
             configured_vision_provider_id: routes.configured_vision_provider_id.clone(),
             configured_oracle_provider_id: routes.configured_oracle_provider_id.clone(),
             configured_ocr_provider_id,
+            configured_title_provider_id,
             routes: BackendRoutesView {
                 agent: Self::route_view("agent", None, &routes.agent),
                 fim: Self::route_view(
