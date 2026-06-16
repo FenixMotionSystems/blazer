@@ -516,12 +516,6 @@ impl App {
         }
     }
 
-    pub(crate) fn session_list(&self) -> Vec<&session_state::TuiSessionState> {
-        let mut v: Vec<_> = self.sessions.values().collect();
-        v.sort_by_key(|s| &s.id);
-        v
-    }
-
     /// Returns sub-agent session IDs sorted by spawn time (earliest first).
     pub(crate) fn sub_agents_ordered(&self) -> Vec<String> {
         let mut pairs: Vec<(String, std::time::Instant)> = self

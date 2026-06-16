@@ -25,9 +25,6 @@ use crate::tui::tools_ui::render_tool_modal;
 use crate::tui::{App, SubAgentView};
 use ratatui::{
     layout::{Constraint, Direction, Layout},
-    style::{Color, Style},
-    text::Line,
-    widgets::Paragraph,
     Frame,
 };
 
@@ -58,9 +55,11 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     let queue_extra: u16 = if app.command_queue.is_empty() { 0 } else { 1 };
     let input_height = text_lines + 2 + queue_extra; // +2 for top/bottom border; images shown as floating modal
 
-    let tab_height: u16 = if app.sessions.len() > 1 { 1 } else { 0 };
-    // Layout slots are always: [0]=topbar [1]=tabs [2]=chat [3]=input [4]=status
-    // tab slot is 0-height when not needed — indices never change.
+    // Session tabs strip removed (cluttered the header). Switch sessions via the
+    // /sessions picker, which shows an animated spinner for in-progress ones.
+    let tab_height: u16 = 0;
+    // Layout slots are always: [0]=topbar [1]=tabs(0h) [2]=chat [3]=input [4]=status
+    // tab slot is 0-height — indices never change.
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -80,9 +79,7 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     render_top_bar(f, layout[0], app, &theme);
     app.active_session_id = original_active;
 
-    if tab_height > 0 {
-        render_session_tabs(f, app, layout[1]);
-    }
+    let _ = tab_height; // strip removed; slot kept 0-height to preserve indices
 
     // Swarm mode: use multi-panel layout instead of the normal single-chat view
     if app.swarm_mode {
@@ -209,36 +206,6 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: ratatui::layout::Rect) -> ra
             Constraint::Percentage((100 - percent_y) / 2),
         ])
 // Removed from this history: it came from another project and was rewritten later.
-}
-
-fn render_session_tabs(f: &mut Frame, app: &App, area: ratatui::layout::Rect) {
-    use ratatui::text::Span;
-    let active_id = app.active_session_id.as_deref().unwrap_or("");
-    let sessions = app.session_list();
-    let mut all_spans: Vec<Span> = Vec::new();
-    for (i, s) in sessions.iter().enumerate() {
-        let label = s
-            .session
-            .as_ref()
-            .and_then(|se| se.title.as_deref())
-            .unwrap_or("nueva sesión");
-        let num = i + 1;
-        let text = format!(" [{num}] {label} ");
-        if s.id == active_id {
-            all_spans.push(Span::styled(
-                text,
-                Style::default().fg(Color::Black).bg(Color::White),
-            ));
-        } else {
-            let running_marker = if s.is_agent_running { "⬤ " } else { "" };
-            all_spans.push(Span::styled(
-                format!(" [{num}] {running_marker}{label} "),
-                Style::default().fg(Color::DarkGray),
-            ));
-        }
-    }
-    let tabs = Paragraph::new(Line::from(all_spans)).style(Style::default().bg(Color::Reset));
-    f.render_widget(tabs, area);
 }
 
 fn render_modals(f: &mut Frame, app: &mut App, theme: &crate::tui::theme::Theme) {

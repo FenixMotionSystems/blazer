@@ -45,6 +45,7 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &App, them
         .active_session()
         .and_then(|s| s.session.as_ref())
         .and_then(|s| s.title.as_deref())
+        .filter(|t| !t.trim().is_empty())
         .unwrap_or("Sin sesion");
     let time_str = chrono::Local::now().format("%H:%M").to_string();
 

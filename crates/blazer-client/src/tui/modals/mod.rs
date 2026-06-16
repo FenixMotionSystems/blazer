@@ -956,9 +956,28 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
     }
 }
 
+/// A rotating half-filled circle. Marks in-progress sessions in the picker —
+/// a big, clearly-animated glyph (our own look, not opencode's tiny dots).
+/// Finished sessions get a static green ✓ instead, so done vs running reads at
+/// a glance rather than relying on a subtle grey→white shade.
+const SESSION_SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
+
 pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = centered_rect(80, 80, f.size());
     app.modal_rendered_area = Some(area);
+
+    // Which on-disk entries map to a currently-running in-memory session.
+    // Computed before the mutable modal borrow below.
+    let running_ids: std::collections::HashSet<String> = app
+        .sessions
+        .values()
+        .filter(|s| s.is_agent_running)
+        .filter_map(|s| s.session.as_ref().map(|e| e.id.clone()))
+        .collect();
+    // Wall-clock-driven frame so the dot advances even across irregular redraws.
+    let spinner = SESSION_SPINNER[((chrono::Local::now().timestamp_millis() / 150)
+        .rem_euclid(SESSION_SPINNER.len() as i64))
+        as usize];
 
     let modal = match app.modal.as_mut() {
         Some(AppModal::SessionPicker(m)) => m,
@@ -1043,13 +1062,35 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
             let title = entry
                 .title
                 .as_deref()
-                .or(entry.preview.as_deref())
+                .filter(|t| !t.trim().is_empty())
+                .or(entry.preview.as_deref().filter(|p| !p.trim().is_empty()))
                 .unwrap_or("Sin título");
             let age = humanize_age(&entry.last_updated);
 
+            // In-progress → animated rotating circle (accent); finished → a
+            // clear static green ✓ so the two states are unmistakable.
+            let is_running = running_ids.contains(&entry.id);
+            let marker = if is_running {
+                format!("{} ", spinner)
+            } else {
+                "✓ ".to_string()
+            };
+            let marker_style = if is_selected {
+                Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+            } else if is_running {
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(theme.success)
+                    .add_modifier(Modifier::BOLD)
+            };
+
             ListItem::new(vec![
                 Line::from(vec![
-                    Span::styled(format!("{:<30}", title), title_style),
+                    Span::styled(marker, marker_style),
+                    Span::styled(format!("{:<28}", title), title_style),
                     Span::styled(format!(" [{}] ", age), date_style),
                     Span::styled(entry.last_updated.clone(), date_style),
                 ]),
