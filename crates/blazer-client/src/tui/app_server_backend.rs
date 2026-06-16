@@ -68,6 +68,36 @@ impl App {
             .ok_or_else(|| "el server no devolvió un token".to_string())
     }
 
+    /// Mint a long-lived, revocable API key on the server using a freshly
+    /// obtained JWT. Returns the raw key (shown once by the server).
+    pub(super) async fn server_create_api_key(
+        base_url: &str,
+        jwt: &str,
+        label: &str,
+    ) -> std::result::Result<String, String> {
+        let base = Self::server_http_base_url(base_url);
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let resp = client
+            .post(format!("{}/api/auth/api-keys", base))
+            .bearer_auth(jwt)
+            .json(&serde_json::json!({ "label": label }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status()));
+        }
+        let payload: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        payload
+            .get("key")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| "missing key in response".to_string())
+    }
+
     /// List the sessions stored under a sync slug on the server (the "git remote"
     /// for sessions). Authenticated GET; returns the raw session objects so the
     /// caller can render id/title/date/size.
