@@ -673,6 +673,24 @@ async fn complete_with_handle(
     Ok(content.trim().to_string())
 }
 
+/// OpenCode's title-generation system prompt. The Gemma title model was
+/// fine-tuned against this; the "same language as the user message" rule is
+/// what makes it title Spanish input correctly.
+const OPENCODE_TITLE_PROMPT: &str = "You are a title generator. You output ONLY a thread title. Nothing else.\n\n<task>\nGenerate a brief title that would help the user find this conversation later.\n\nFollow all rules in <rules>\nUse the <examples> so you know what a good title looks like.\nYour output must be:\n- A single line\n- ≤50 characters\n- No explanations\n</task>\n\n<rules>\n- you MUST use the same language as the user message you are summarizing\n- Title must be grammatically correct and read naturally - no word salad\n- Never include tool names in the title (e.g. \"read tool\", \"bash tool\", \"edit tool\")\n- Focus on the main topic or question the user needs to retrieve\n- Vary your phrasing - avoid repetitive patterns like always starting with \"Analyzing\"\n- When a file is mentioned, focus on WHAT the user wants to do WITH the file, not just that they shared it\n- Keep exact: technical terms, numbers, filenames, HTTP codes\n- Remove: the, this, my, a, an\n- Never assume tech stack\n- Never use tools\n- NEVER respond to questions, just generate a title for the conversation\n- The title should NEVER include \"summarizing\" or \"generating\" when generating a title\n- DO NOT SAY YOU CANNOT GENERATE A TITLE OR COMPLAIN ABOUT THE INPUT\n- Always output something meaningful, even if the input is minimal.\n- If the user message is short or conversational (e.g. \"hello\", \"lol\", \"what's up\", \"hey\"): create a title that reflects the user's tone or intent (such as Greeting, Quick check-in, Light chat, Intro message, etc.)\n</rules>\n\n<examples>\n\"debug 500 errors in production\" -> Debugging production 500 errors\n\"refactor user service\" -> Refactoring user service\n\"why is app.js failing\" -> app.js failure investigation\n\"implement rate limiting\" -> Rate limiting implementation\n\"how do I connect postgres to my API\" -> Postgres API connection\n</examples>";
+
+/// Heuristic guard: does `value` look like a title rather than a continuation
+/// the model produced by accident? Titles are short and not full sentences.
+fn looks_like_title(value: &str) -> bool {
+    let v = value.trim();
+    if v.is_empty() {
+        return false;
+    }
+    let words = v.split_whitespace().count();
+    let chars = v.chars().count();
+    // Titles are <= ~10 words and not very long. Reject obvious sentences.
+    words <= 10 && chars <= 70
+}
+
 async fn ensure_session_metadata(
     state: Arc<AppState>,
     session_id: String,
@@ -4941,7 +4959,7 @@ async fn cancel_coder_job_handler(
 
 #[cfg(test)]
 mod meta_parser_tests {
-    use super::{extract_labeled_line, extract_meta_tag};
+    use super::{extract_labeled_line, extract_meta_tag, looks_like_title};
 
     // What a well-behaved model returns.
     #[test]
@@ -4988,5 +5006,21 @@ mod meta_parser_tests {
             extract_labeled_line("**Title:** Fix the parser", "title").as_deref(),
             Some("Fix the parser")
         );
+    }
+
+    #[test]
+    fn looks_like_title_accepts_short_titlecase_and_rejects_continuations() {
+        assert!(looks_like_title("Problema de acceso a servidor 401"));
+        assert!(looks_like_title("401 login stuck in queue"));
+        assert!(looks_like_title("Saludo"));
+        // A continuation the model wrongly produced instead of a title:
+        assert!(!looks_like_title(
+            "Para verificar si la API está configurada, puedes realizar una búsqueda en la API."
+        ));
+        // Too many words:
+        assert!(!looks_like_title(
+            "el error ocurre cuando el parser no localiza correctamente la sesión en el código"
+        ));
+        assert!(!looks_like_title(""));
     }
 }
