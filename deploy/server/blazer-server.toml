@@ -12,6 +12,9 @@ allow_outbound_api = true
 # Dedicated provider for the /api/ocr endpoint (image/PDF text extraction).
 # Falls back to vision_provider, then active_provider, when unset.
 # ocr_provider = "glm-ocr"
+# Dedicated provider for session-title generation (tiny title model).
+# Falls back to the active provider when unset.
+title_provider = "gemma-title"
 
 # ---- GLM-OCR via llama.cpp (OCR endpoint backend) ----
 # Run on the GPU box, e.g.:
@@ -51,6 +54,21 @@ max_tokens = 8192
 top_p = 0.95
 stop_sequences = []
 reasoning_effort = "none"
+
+# ---- Gemma title model (session naming, dedicated endpoint) ----
+[providers.gemma-title]
+label = "Gemma Title"
+provider = "openai_compat"
+source = "local"
+base_url = "http://host.docker.internal:11436/v1"
+api_key_env = ""
+model_name = "gemma-title"
+models = ["gemma-title"]
+context_size = 8192
+temperature = 0.2
+max_tokens = 32
+top_p = 0.95
+stop_sequences = []
 
 # ---- Anthropic cloud (optional) ----
 # [providers.anthropic]
