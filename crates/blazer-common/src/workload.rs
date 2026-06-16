@@ -58,6 +58,55 @@ impl Workload {
     }
 }
 
+/// How a surface reaches a model for one workload. From the client both shapes
+/// behave identically ("call an endpoint with auth + model"); `Server` is sugar
+/// that expands the canonical route path from a base IP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum WorkloadBinding {
+    /// Call the exact endpoint with the surface's own local key.
+    Direct {
+        endpoint: String,
+        #[serde(default)]
+        auth: Option<String>,
+        model: String,
+    },
+    /// Only the server base IP; the workload path is expanded from the route map.
+    /// The upstream key lives in the server pool; `auth` is the server credential.
+    Server {
+        ip: String,
+        #[serde(default)]
+        auth: Option<String>,
+        model: String,
+    },
+}
+
+impl WorkloadBinding {
+    /// The concrete endpoint URL to call for `workload`.
+    pub fn resolve_endpoint(&self, workload: Workload) -> String {
+        match self {
+            WorkloadBinding::Direct { endpoint, .. } => endpoint.clone(),
+            WorkloadBinding::Server { ip, .. } => {
+                format!("{}{}", ip.trim_end_matches('/'), workload.server_path())
+            }
+        }
+    }
+
+    pub fn auth(&self) -> Option<&str> {
+        match self {
+            WorkloadBinding::Direct { auth, .. } | WorkloadBinding::Server { auth, .. } => {
+                auth.as_deref()
+            }
+        }
+    }
+
+    pub fn model(&self) -> &str {
+        match self {
+            WorkloadBinding::Direct { model, .. } | WorkloadBinding::Server { model, .. } => model,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,5 +127,41 @@ mod tests {
             assert_eq!(Workload::from_str(w.as_str()), Some(w));
         }
         assert_eq!(Workload::from_str("nope"), None);
+    }
+
+    #[test]
+    fn direct_binding_uses_its_endpoint_verbatim() {
+        let b = WorkloadBinding::Direct {
+            endpoint: "https://api.mistral.ai/v1/ocr".into(),
+            auth: Some("sk-local".into()),
+            model: "mistral-ocr".into(),
+        };
+        assert_eq!(b.resolve_endpoint(Workload::Ocr), "https://api.mistral.ai/v1/ocr");
+        assert_eq!(b.auth(), Some("sk-local"));
+        assert_eq!(b.model(), "mistral-ocr");
+    }
+
+    #[test]
+    fn server_binding_appends_the_workload_path_to_the_ip() {
+        let b = WorkloadBinding::Server {
+            ip: "http://server:8181".into(),
+            auth: Some("blazer-key".into()),
+            model: "mimo-v2.5".into(),
+        };
+        assert_eq!(
+            b.resolve_endpoint(Workload::Llm),
+            "http://server:8181/v1/chat/completions"
+        );
+        assert_eq!(b.resolve_endpoint(Workload::Fim), "http://server:8181/api/fim");
+    }
+
+    #[test]
+    fn server_binding_trims_trailing_slash_on_ip() {
+        let b = WorkloadBinding::Server {
+            ip: "http://server:8181/".into(),
+            auth: None,
+            model: "m".into(),
+        };
+        assert_eq!(b.resolve_endpoint(Workload::Ocr), "http://server:8181/api/ocr");
     }
 }
