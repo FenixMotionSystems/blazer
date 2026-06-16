@@ -130,21 +130,35 @@ impl App {
                             .and_then(|connection| connection.auth_namespace)
                             .unwrap_or_else(|| "tui".to_string());
                         match Self::server_login_request(&url, &user, &pass).await {
-                            Ok(token) => match blazer_common::store_provider_api_key(
-                                &namespace,
-                                blazer_common::BLAZER_SERVER_PROVIDER_ID,
-                                &token,
-                            ) {
-                                Ok(_) => self.push_system_message(format!(
-                                    "Sesión iniciada como '{}'. Token guardado ({}). Aplica desde el próximo turno.",
-                                    user,
-                                    mask_secret(&token)
-                                )),
-                                Err(e) => self.push_system_message(format!(
-                                    "Login OK pero no se pudo guardar el token: {}",
-                                    e
-                                )),
-                            },
+                            Ok(jwt) => {
+                                // Persistent surface: prefer a long-lived, revocable
+                                // API key over the 7-day JWT. Fall back to the JWT if
+                                // minting fails so login never regresses.
+                                let (credential, kind) = match Self::server_create_api_key(
+                                    &url, &jwt, "tui",
+                                )
+                                .await
+                                {
+                                    Ok(key) => (key, "API key"),
+                                    Err(_) => (jwt, "token de sesión"),
+                                };
+                                match blazer_common::store_provider_api_key(
+                                    &namespace,
+                                    blazer_common::BLAZER_SERVER_PROVIDER_ID,
+                                    &credential,
+                                ) {
+                                    Ok(_) => self.push_system_message(format!(
+                                        "Sesión iniciada como '{}'. {} guardada ({}). Aplica desde el próximo turno.",
+                                        user,
+                                        kind,
+                                        mask_secret(&credential)
+                                    )),
+                                    Err(e) => self.push_system_message(format!(
+                                        "Login OK pero no se pudo guardar la credencial: {}",
+                                        e
+                                    )),
+                                }
+                            }
                             Err(e) => self.push_system_message(format!("Login falló: {}", e)),
                         }
                     }
