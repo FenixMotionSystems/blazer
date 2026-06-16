@@ -131,6 +131,18 @@ struct BackendCompleteResponse {
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct FimInfillRequest {
+    input_prefix: String,
+    #[serde(default)]
+    input_suffix: String,
+    #[serde(default)]
+    n_predict: Option<u32>,
+    #[serde(default)]
+    temperature: Option<f32>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RemoteToolExecuteRequest {
     tool_name: String,
     args: serde_json::Value,
@@ -298,6 +310,28 @@ struct PublishArtifactRequest {
     move_source: Option<bool>,
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkloadCapability {
+    provider_id: String,
+    active_model: Option<String>,
+    models: Vec<String>,
+    vision_supported: bool,
+    context_size: u32,
+}
+
+impl WorkloadCapability {
+    fn from_handle(handle: &backend::BackendProviderHandle) -> Self {
+        WorkloadCapability {
+            provider_id: handle.id.clone(),
+            active_model: handle.config.model_name.clone(),
+            models: handle.config.advertised_models(),
+            vision_supported: handle.config.vision_supported_for_active_model(),
+            context_size: handle.config.context_size_for_active_model(),
+        }
+    }
+}
+
 fn normalize_inline_text(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -440,6 +474,15 @@ fn fallback_session_title(first_user: &str) -> String {
         return "Inspección del system prompt".to_string();
     }
     truncate_inline(first_user, 48)
+}
+
+/// llama.cpp serves `/infill` at the root, while a provider base URL is often
+/// `…/v1` (the OpenAI-compatible base). Strip a trailing `/v1` and append
+/// `/infill`.
+fn infill_url_from_base(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    format!("{}/infill", root)
 }
 
 fn metadata_needs_refresh(
@@ -1146,6 +1189,14 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
         .unwrap_or_else(|| vision.config.provider.clone());
     let oracle_model = oracle.config.model_name.clone();
 
+    let mut workloads = serde_json::Map::new();
+    workloads.insert("llm".into(), serde_json::to_value(WorkloadCapability::from_handle(&active)).unwrap());
+    workloads.insert("fim".into(), serde_json::to_value(WorkloadCapability::from_handle(&fim)).unwrap());
+    workloads.insert("vision".into(), serde_json::to_value(WorkloadCapability::from_handle(&vision)).unwrap());
+    if let Ok(ocr) = state.backend.ocr_provider_handle().await {
+        workloads.insert("ocr".into(), serde_json::to_value(WorkloadCapability::from_handle(&ocr)).unwrap());
+    }
+
     axum::Json(serde_json::json!({
         "chat":        true,
         "coder":       true,
@@ -1183,6 +1234,7 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
             "publish": true,
             "download": true,
         },
+        "workloads": workloads,
         "version":     env!("CARGO_PKG_VERSION"),
     }))
 }
@@ -2866,102 +2918,57 @@ async fn mcp_prompts_handler(
 
 async fn fim_handler(
     State(state): State<Arc<AppState>>,
-    Json(request): Json<FimRequest>,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
-
-    if request.prefix.trim().is_empty() {
-        return (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({ "error": "prefix cannot be empty" }))).into_response();
+    Json(request): Json<FimInfillRequest>,
+) -> impl IntoResponse {
+    if request.input_prefix.trim().is_empty() && request.input_suffix.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "input_prefix or input_suffix required" })),
+        );
+    }
+    let handle = match state.backend.fim_provider_handle().await {
+        Ok(h) => h,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": e.to_string() })),
+            );
+        }
+    };
+    let url = infill_url_from_base(&handle.config.base_url);
+    let mut body = serde_json::json!({
+        "input_prefix": request.input_prefix,
+        "input_suffix": request.input_suffix,
+        "n_predict": request.n_predict.unwrap_or(64),
+        "temperature": request.temperature.unwrap_or(0.1),
+    });
+    if let Some(model) = handle.config.model_name.clone() {
+        body["model"] = serde_json::Value::String(model);
     }
 
-    let fim_backend = match state.backend.fim_provider_handle().await {
-        Ok(b) => b,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
-    };
-
-    let mut cfg = fim_backend.config.clone();
-    if let Some(model) = request.model.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
-        cfg.model_name = Some(model.to_string());
-        if !cfg.models.iter().any(|c| c == model) {
-            cfg.models.insert(0, model.to_string());
-        }
+    let client = reqwest::Client::new();
+    let mut req = client.post(&url).json(&body);
+    if let Some(key) = handle.config.resolved_api_key() {
+        req = req.bearer_auth(key);
     }
-    if let Some(max_tokens) = request.max_tokens.filter(|v| *v > 0) { cfg.max_tokens = max_tokens; }
-    if let Some(temperature) = request.temperature { cfg.temperature = temperature; }
-    if !request.stop.is_empty() { cfg.stop_sequences = request.stop.clone(); }
-
-    let provider = create_provider(cfg.to_provider_config_for(&fim_backend.id));
-    let suffix = request.suffix.unwrap_or_default();
-    let prompt = if let Some(fim_sp) = state.config.agent.fim_system_prompt.as_deref().filter(|s| !s.trim().is_empty()) {
-        fim_sp.to_string()
-    } else {
-        prompt_for(&state.config, request.surface.unwrap_or(state.config.agent.default_surface), PromptWorkload::Fim, PromptExecutionMode::Server, None, true)
-    };
-    let input = ChatInput {
-        system: prompt,
-        messages: vec![LlmChatMessage::text(
-            "user",
-            format!("<PREFIX>\n{}\n</PREFIX>\n<SUFFIX>\n{}\n</SUFFIX>\nReturn only the missing continuation.", request.prefix, suffix),
-        )],
-        chat_template_kwargs: Some(serde_json::json!({ "enable_thinking": false })),
-        ..Default::default()
-    };
-
-    let model_name = cfg.model_name.clone().unwrap_or_else(|| cfg.provider.clone());
-    let provider_id = fim_backend.id.clone();
-    let mut rx = provider.stream_completion(input, CancellationToken::new());
-
-    if request.stream {
-        // SSE streaming — emit data: {"delta":"..."} per token, then data: [DONE]
-        let (tx, rx_body) = tokio::sync::mpsc::unbounded_channel::<String>();
-        tokio::spawn(async move {
-            while let Some(event) = rx.recv().await {
-                match event {
-                    StreamEvent::Token { content } => {
-                        let line = format!("data: {}\n\n", serde_json::json!({ "delta": content }));
-                        if tx.send(line).is_err() { break; }
-                    }
-                    StreamEvent::Done { .. } => {
-                        let _ = tx.send("data: [DONE]\n\n".to_string());
-                        break;
-                    }
-                    StreamEvent::Error { message } => {
-                        let line = format!("data: {}\n\n", serde_json::json!({ "error": message }));
-                        let _ = tx.send(line);
-                        break;
-                    }
-                }
-            }
-        });
-        let stream = futures::stream::unfold(rx_body, |mut rx_body| async move {
-            rx_body.recv().await.map(|s| (Ok::<_, std::convert::Infallible>(s), rx_body))
-        });
-        axum::response::Response::builder()
-            .status(200)
-            .header("Content-Type", "text/event-stream")
-            .header("Cache-Control", "no-cache")
-            .body(axum::body::Body::from_stream(stream))
-            .unwrap()
-    } else {
-        let mut completion = String::new();
-        let mut duration_ms = 0u64;
-        let mut tokens_used = 0usize;
-        while let Some(event) = rx.recv().await {
-            match event {
-                StreamEvent::Token { content } => completion.push_str(&content),
-                StreamEvent::Done { tokens_predicted, duration_ms: dur, .. } => {
-                    tokens_used = tokens_predicted;
-                    duration_ms = dur;
-                    break;
-                }
-                StreamEvent::Error { message } => {
-                    return (StatusCode::BAD_GATEWAY, axum::Json(serde_json::json!({ "error": message }))).into_response();
-                }
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            match resp.json::<serde_json::Value>().await {
+                Ok(json) => (
+                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK),
+                    axum::Json(json),
+                ),
+                Err(e) => (
+                    StatusCode::BAD_GATEWAY,
+                    axum::Json(serde_json::json!({ "error": format!("fim upstream decode: {e}") })),
+                ),
             }
         }
-        (StatusCode::OK, axum::Json(serde_json::json!(FimResponse {
-            completion, provider_id, model: model_name, duration_ms, tokens_used,
-        }))).into_response()
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({ "error": format!("fim upstream: {e}") })),
+        ),
     }
 }
 
@@ -4931,7 +4938,7 @@ async fn cancel_coder_job_handler(
 
 #[cfg(test)]
 mod meta_parser_tests {
-    use super::{extract_labeled_line, extract_meta_tag};
+    use super::{extract_labeled_line, extract_meta_tag, infill_url_from_base, WorkloadCapability};
 
     // What a well-behaved model returns.
     #[test]
@@ -4978,5 +4985,29 @@ mod meta_parser_tests {
             extract_labeled_line("**Title:** Fix the parser", "title").as_deref(),
             Some("Fix the parser")
         );
+    }
+
+    #[test]
+    fn workload_capability_serializes_camelcase() {
+        let cap = WorkloadCapability {
+            provider_id: "granite-fim".into(),
+            active_model: Some("granite-fim".into()),
+            models: vec!["granite-fim".into()],
+            vision_supported: false,
+            context_size: 4096,
+        };
+        let v = serde_json::to_value(&cap).unwrap();
+        assert_eq!(v["providerId"], "granite-fim");
+        assert_eq!(v["activeModel"], "granite-fim");
+        assert_eq!(v["visionSupported"], false);
+        assert_eq!(v["contextSize"], 4096);
+    }
+
+    #[test]
+    fn infill_url_strips_v1_and_appends_infill() {
+        assert_eq!(infill_url_from_base("http://host:11437/v1"), "http://host:11437/infill");
+        assert_eq!(infill_url_from_base("http://host:11437/v1/"), "http://host:11437/infill");
+        assert_eq!(infill_url_from_base("http://host:11437"), "http://host:11437/infill");
+        assert_eq!(infill_url_from_base("http://host:11437/"), "http://host:11437/infill");
     }
 }
