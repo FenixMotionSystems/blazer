@@ -638,7 +638,17 @@ async fn complete_with_backend(
     temperature: f32,
 ) -> Result<String> {
     let active = state.backend.active_provider_handle().await?;
-    let mut config = active.config.to_provider_config_for(&active.id);
+    complete_with_handle(active, system, prompt, max_tokens, temperature).await
+}
+
+async fn complete_with_handle(
+    handle: backend::BackendProviderHandle,
+    system: String,
+    prompt: String,
+    max_tokens: u32,
+    temperature: f32,
+) -> Result<String> {
+    let mut config = handle.config.to_provider_config_for(&handle.id);
     config.max_tokens = max_tokens;
     config.temperature = temperature;
     let provider = create_provider(config);
