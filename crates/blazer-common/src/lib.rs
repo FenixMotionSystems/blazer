@@ -12,6 +12,7 @@ pub mod retry;
 pub mod sandbox;
 pub mod tools;
 pub mod types;
+pub mod workload;
 
 pub use agentsmd::*;
 pub use auth::*;
