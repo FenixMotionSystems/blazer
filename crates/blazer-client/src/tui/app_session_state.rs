@@ -762,7 +762,21 @@ impl App {
     }
 
     pub(super) async fn process_next_queued_command(&mut self) {
-        if !matches!(self.status, AppStatus::Ready) || self.modal.is_some() {
+        if self.modal.is_some() {
+            return;
+        }
+        // `/login` is async (so it is always queued) but it performs a
+        // standalone HTTP request and does not need an established connection.
+        // It must be allowed to drain even when the app is not `Ready` —
+        // otherwise a 401 leaves the app stuck in a non-Ready state, the queue
+        // never drains, and `/login` (the very command that clears the 401)
+        // can never run. Chicken-and-egg.
+        let next_runs_offline = matches!(
+            self.command_queue.peek(),
+            Some(QueuedCommand::SlashCommand(cmd))
+                if cmd.split_whitespace().next() == Some("/login")
+        );
+        if !matches!(self.status, AppStatus::Ready) && !next_runs_offline {
             return;
         }
 
