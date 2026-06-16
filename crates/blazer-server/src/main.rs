@@ -131,6 +131,12 @@ struct BackendCompleteResponse {
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct BackendTitleRequest {
+    message: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RemoteToolExecuteRequest {
     tool_name: String,
     args: serde_json::Value,
@@ -1036,6 +1042,7 @@ async fn main() -> Result<()> {
                 .delete(delete_exa_key_handler),
         )
         .route("/api/backend/complete", post(backend_complete_handler))
+        .route("/api/backend/title", post(backend_title_handler))
         // OCR payloads carry base64 images or complete PDFs; lift the default 2MB body cap.
         .route("/api/ocr", post(ocr_handler).layer(DefaultBodyLimit::max(128 * 1024 * 1024)))
         .route("/api/tools/execute", post(remote_tool_execute_handler))
@@ -1571,6 +1578,24 @@ async fn backend_complete_handler(
     )
 }
 
+async fn backend_title_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<BackendTitleRequest>,
+) -> impl IntoResponse {
+    let message = request.message.trim();
+    if message.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "message cannot be empty" })),
+        );
+    }
+    let title = match generate_title(state.clone(), message).await {
+        Some(t) => t,
+        None => fallback_session_title(message),
+    };
+    (StatusCode::OK, axum::Json(serde_json::json!({ "title": title })))
+}
+
 // ── OCR endpoint ────────────────────────────────────────────────────────────
 // Dedicated text-extraction endpoint for images and (client-rasterised) PDF
 // pages. Distinct from the agent's image_analysis tool: this is product OCR, not
@@ -1793,8 +1818,9 @@ async fn ocr_handler(
                         provider_id: "glmocr".to_string(),
                         model: r.model,
                     })),
-                )
-            }
+    )
+}
+
             Err(e) => (
                 StatusCode::BAD_GATEWAY,
                 axum::Json(serde_json::json!({ "error": format!("glmocr failed: {e}") })),
