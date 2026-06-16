@@ -208,14 +208,14 @@ impl App {
             }
         }
 
-        // Persist the CURRENT active session before switching away from it — but
-        // only if it's a *different* session (switching to the same one is a no-op).
+        // Persist the CURRENT active session before leaving it — but only if it's
+        // a *different* session (re-selecting the same one is a no-op). The away
+        // summary is injected into the session we LOAD (below), not this one.
         let switching_away = self
             .active_session()
             .and_then(|s| s.session.as_ref())
             .map_or(false, |se| se.id != entry.id);
         if switching_away {
-            self.inject_away_summary_if_needed();
             self.save_history();
         }
 
@@ -240,6 +240,10 @@ impl App {
             state.scroll_offset = usize::MAX;
             self.sessions.insert(entry.id.clone(), state);
             self.active_session_id = Some(entry.id.clone());
+            // Option A: resuming a session from disk after being away past the
+            // idle threshold appends a "where you left off" recap to THIS loaded
+            // session. build_away_summary() gates on the hours-idle threshold.
+            self.inject_away_summary_if_needed();
         }
 
         // Update UI status from the target session.
