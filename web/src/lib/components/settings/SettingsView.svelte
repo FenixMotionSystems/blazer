@@ -382,7 +382,24 @@
 
 @media (max-width: 720px) {
   .s-layout { grid-template-columns: 1fr; }
-  .s-nav { flex-direction: row; overflow-x: auto; border-right: none; border-bottom: 1px solid var(--border); }
+  .s-nav {
+    flex-direction: row;
+    overflow-x: auto;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    padding: 8px 12px;
+    gap: 6px;
+    align-items: center;
+    scrollbar-width: none;
+  }
+  .s-nav::-webkit-scrollbar {
+    display: none;
+  }
+  .s-nav-item {
+    text-align: center;
+    white-space: nowrap;
+    padding: 6px 12px;
+  }
   .s-panel { padding: 16px; }
   .s-panel :global(.caps-grid) { grid-template-columns: 1fr 1fr; }
   .s-panel :global(.mode-grid) { grid-template-columns: 1fr; }
