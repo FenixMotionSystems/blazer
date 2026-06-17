@@ -961,6 +961,7 @@ function handleMessage(msg: Record<string, unknown>): void {
         args:              JSON.stringify(msg.args),
         status:            'running',
         requires_approval: isCanvasTool ? false : ((msg.requires_approval as boolean) ?? false),
+        risk_warning:      (msg.riskWarning as string) ?? undefined,
       });
       if (isCanvasTool && msg.requires_approval) {
         approveTool(msg.id as string);

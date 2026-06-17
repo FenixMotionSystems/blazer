@@ -555,6 +555,9 @@
                 <span class="tool-args">{tc.args}</span>
                 {#if tc.requires_approval && tc.status === 'running'}
                   <div class="tool-approval">
+                    {#if tc.risk_warning}
+                      <div class="risk-warning">{tc.risk_warning}</div>
+                    {/if}
                     <button class="btn-allow" onclick={() => approveTool(tc.id ?? '')}>✓ Allow</button>
                     <button class="btn-deny"  onclick={() => rejectTool(tc.id ?? '')}>✕ Deny</button>
                   </div>
@@ -1323,7 +1326,8 @@
   animation: glow-pulse 2s ease-in-out infinite;
 }
 
-.tool-approval { display: flex; gap: 5px; margin-left: auto; flex-shrink: 0; }
+.tool-approval { display: flex; gap: 5px; margin-left: auto; flex-shrink: 0; flex-wrap: wrap; }
+.risk-warning { width: 100%; color: #ef4444; font-weight: bold; font-size: 0.85em; padding: 2px 0; }
 .btn-allow, .btn-deny {
   padding: 4px 12px; border-radius: 6px;
   font-size: 11px; font-weight: 600; cursor: pointer;
