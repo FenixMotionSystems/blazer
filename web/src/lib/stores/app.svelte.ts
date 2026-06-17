@@ -414,8 +414,16 @@ export function removeChatSession(id: string): void {
 
 export function hydrateServerChatSession(session: ChatSession, messages: ChatMessage[]): void {
   if (SERVER_BACKED_CHAT_STATE) {
+    // Preserve messages of ephemeral (temp/incognito) sessions that are still
+    // listed in the sidebar — they aren't persisted server-side, so their only
+    // copy lives in app.chatMessages.
+    const ephemeralIds = new Set(
+      app.chatSessions.filter((s) => s.ephemeral).map((s) => s.id),
+    );
     for (const id of Object.keys(app.chatMessages)) {
-      if (id !== session.id) delete app.chatMessages[id];
+      if (id !== session.id && !ephemeralIds.has(id)) {
+        delete app.chatMessages[id];
+      }
     }
   }
 
@@ -425,7 +433,12 @@ export function hydrateServerChatSession(session: ChatSession, messages: ChatMes
   app.activeChatId = session.id;
   app.incognito = Boolean(session.ephemeral);
   if (session.ephemeral) {
-    app.chatSessions = app.chatSessions.filter((entry) => entry.id !== session.id);
+    // Ephemeral sessions are kept in the sidebar (in-memory only) so the
+    // user can navigate in and out of them. They vanish on F5 because
+    // persistChatSessions() filters them out.
+    if (!app.chatSessions.some((entry) => entry.id === session.id)) {
+      app.chatSessions = [session, ...app.chatSessions];
+    }
     app.isGenerating = false;
     app.mode = 'chat';
     persistActiveChatId();
@@ -452,7 +465,21 @@ export function loadChatSession(id: string): void {
   }
 
   const messages = app.chatMessages[id];
-  if (!messages) return;
+  if (!messages) {
+    // Messages may be missing for ephemeral (temp/incognito) sessions whose
+    // data was never persisted. Rather than leaving the UI in a "nothing
+    // selected" limbo, activate the session id and clear the message list so
+    // the sidebar shows it as selected and the user can start a fresh turn.
+    const sessionEntry = app.chatSessions.find((s) => s.id === id);
+    app.activeChatId = id;
+    app.incognito = Boolean(sessionEntry?.ephemeral);
+    app.messages = [];
+    app.canvas = createEmptyCanvas() as CanvasState;
+    app.isGenerating = false;
+    app.mode = 'chat';
+    persistActiveChatId();
+    return;
+  }
 
   app.activeChatId = id;
   app.incognito = Boolean(app.chatSessions.find((session) => session.id === id)?.ephemeral);
