@@ -27,6 +27,10 @@ fn is_browser_tool(tool: &ToolType) -> bool {
             | ToolType::BrowserResize
             | ToolType::BrowserConsole
             | ToolType::BrowserClose
+            | ToolType::BrowserSnapshot
+            | ToolType::BrowserClickAx
+            | ToolType::BrowserWaitFor
+            | ToolType::BrowserNetwork
     )
 }
 

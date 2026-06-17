@@ -26,7 +26,7 @@ xcap = { version = "0.9.4", optional = true }
 enigo = { version = "0.6.1", optional = true }
 
 # Browser automation optional deps
-chromiumoxide = { version = "0.7", optional = true, default-features = false, features = ["tokio-runtime"] }
+chromiumoxide = { version = "0.9", optional = true }
 image = { workspace = true, optional = true }
 which = "6"
 futures = { workspace = true }

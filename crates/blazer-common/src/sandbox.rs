@@ -113,10 +113,45 @@ pub fn normalize_path(path: &Path) -> anyhow::Result<PathBuf> {
 }
 
 pub fn path_is_within(path: &Path, root: &Path) -> bool {
-    match (normalize_path(path), normalize_path(root)) {
-        (Ok(normalized_path), Ok(normalized_root)) => normalized_path.starts_with(&normalized_root),
-        _ => false,
+    // First gate: lexical traversal check (rejects ../../etc/passwd etc.)
+    let (Ok(normalized_path), Ok(normalized_root)) = (normalize_path(path), normalize_path(root))
+    else {
+        return false;
+    };
+    // If the path exists on disk, resolve symlinks for the real check.
+    if let Ok(canonical_root) = root.canonicalize() {
+        let resolved = if let Ok(canonical_path) = path.canonicalize() {
+            canonical_path
+        } else {
+            // path doesn't exist yet — walk up to the longest existing ancestor
+            let mut ancestor = path.to_path_buf();
+            let mut result = None;
+            loop {
+                if ancestor.exists() {
+                    if let Ok(canonical_ancestor) = ancestor.canonicalize() {
+                        let mut rebuilt = canonical_ancestor;
+                        let relative = path.strip_prefix(&ancestor).unwrap_or(path);
+                        for comp in relative.components() {
+                            rebuilt.push(comp.as_os_str());
+                        }
+                        result = Some(rebuilt);
+                    }
+                    break;
+                }
+                match ancestor.parent() {
+                    Some(parent) if parent != ancestor => ancestor = parent.to_path_buf(),
+                    _ => break,
+                }
+            }
+            match result {
+                Some(r) => r,
+                None => return normalized_path.starts_with(&normalized_root),
+            }
+        };
+        return resolved.starts_with(&canonical_root);
     }
+    // Canonicalization failed — rely on lexical check
+    normalized_path.starts_with(&normalized_root)
 }
 
 pub fn bubblewrap_supported() -> bool {
@@ -257,6 +292,14 @@ pub fn build_bwrap_command(
         .arg("BLAZER_WORKSPACE_EXEC_PROFILE")
         .arg(profile);
 
+    // seccomp filter: best-effort, only when BLAZER_RUNNER_SECCOMP=1
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(fd) = create_seccomp_fd() {
+            cmd.arg("--seccomp").arg(fd.to_string());
+        }
+    }
+
     match shell {
         ShellKind::Pwsh => {
             cmd.arg("pwsh")
@@ -288,6 +331,110 @@ pub fn sanitized_path_value() -> String {
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into())
+}
+
+/// Build a seccomp BPF filter that denies dangerous syscalls while allowing
+/// everything else. Returns the compiled BPF program bytes, or an error if
+/// compilation fails.
+#[cfg(target_os = "linux")]
+pub fn build_seccomp_filter() -> anyhow::Result<Vec<u8>> {
+    // JSON format: top-level map of filter_name -> filter_def.
+    // default_action = Allow (permit everything by default)
+    // match_action = KillThread (deny the listed syscalls)
+    let deny_syscalls = [
+        "mount",
+        "umount2",
+        "ptrace",
+        "kexec_load",
+        "init_module",
+        "finit_module",
+        "delete_module",
+        "reboot",
+        "swapon",
+        "swapoff",
+        "pivot_root",
+        "setns",
+        "unshare",
+        "bpf",
+        "perf_event_open",
+    ];
+
+    let rules: Vec<serde_json::Value> = deny_syscalls
+        .iter()
+        .map(|name| {
+            serde_json::json!({
+                "syscall": name,
+            })
+        })
+        .collect();
+
+    let json_filter = serde_json::json!({
+        "default": {
+            "default_action": "allow",
+            "match_action": "kill_thread",
+            "filter": rules
+        }
+    });
+
+    let reader = std::io::Cursor::new(serde_json::to_vec(&json_filter)?);
+    let bpf_map = seccompiler::compile_from_json(reader, seccompiler::TargetArch::x86_64)?;
+
+    // We only defined one filter under the "default" key; extract it.
+    let bpf = bpf_map
+        .get("default")
+        .ok_or_else(|| anyhow::anyhow!("seccomp: 'default' filter key not found"))?;
+
+    // Serialize the BPF program to raw bytes (sock_ins).
+    // The BpfProgram is a Vec<sock_filter>, and bwrap expects raw bytes.
+    Ok(unsafe {
+        std::slice::from_raw_parts(
+            bpf.as_ptr() as *const u8,
+            bpf.len() * std::mem::size_of::<seccompiler::sock_filter>(),
+        )
+        .to_vec()
+    })
+}
+
+/// Attempt to create a memfd containing the seccomp BPF program and return
+/// its file descriptor. Returns None if seccomp setup fails (best-effort).
+#[cfg(target_os = "linux")]
+pub fn create_seccomp_fd() -> Option<i32> {
+    if !std::env::var("BLAZER_RUNNER_SECCOMP")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+
+    let bpf_bytes = match build_seccomp_filter() {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::warn!(
+                "seccomp filter compilation failed, continuing without: {}",
+                e
+            );
+            return None;
+        }
+    };
+
+    // Create a memfd and write the BPF program
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::FromRawFd;
+        let fd = unsafe { libc::memfd_create(b"blazer-seccomp\0".as_ptr() as *const _, 0) };
+        if fd < 0 {
+            tracing::warn!("memfd_create failed, continuing without seccomp");
+            return None;
+        }
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        if let Err(e) = std::io::Write::write_all(&mut file, &bpf_bytes) {
+            tracing::warn!("Failed to write seccomp BPF to memfd: {}", e);
+            return None;
+        }
+        // Leak the fd so it survives; bwrap will read it via --seccomp
+        let raw_fd = std::os::unix::io::IntoRawFd::into_raw_fd(file);
+        Some(raw_fd)
+    }
 }
 
 #[cfg(test)]
@@ -364,5 +511,48 @@ mod tests {
         let root = Path::new("/workspaces/abc");
         assert!(path_is_within(&root.join("repo/x"), root));
         assert!(!path_is_within(Path::new("/workspaces/abc/../def"), root));
+    }
+
+    #[test]
+    fn within_check_resolves_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // Create a symlink inside root that points to /etc
+        let link = root.join("escape");
+        std::os::unix::fs::symlink("/etc", &link).unwrap();
+        // Lexically the link is inside root, but after resolution it escapes
+        assert!(
+            !path_is_within(&link, root),
+            "symlink pointing outside root must be rejected"
+        );
+    }
+
+    #[test]
+    fn within_check_allows_symlinks_staying_inside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let subdir = root.join("sub");
+        std::fs::create_dir(&subdir).unwrap();
+        let target = subdir.join("target.txt");
+        std::fs::write(&target, "hello").unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            path_is_within(&link, root),
+            "symlink staying inside root should be allowed"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn seccomp_filter_compiles() {
+        let result = build_seccomp_filter();
+        assert!(
+            result.is_ok(),
+            "seccomp filter should compile successfully: {:?}",
+            result.err()
+        );
+        let bpf = result.unwrap();
+        assert!(!bpf.is_empty(), "BPF program should not be empty");
     }
 }

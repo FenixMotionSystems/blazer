@@ -67,6 +67,8 @@ pub enum AgentMessage {
         tool_name: String,
         args: serde_json::Value,
         requires_approval: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        risk_warning: Option<String>,
     },
 
     /// Tool execution progress update

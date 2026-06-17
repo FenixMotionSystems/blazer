@@ -75,6 +75,9 @@ services:
       # Unset = open (back-compat until blazer-server is wired to send it).
       BLAZER_RUNNER_TOKEN: ${BLAZER_RUNNER_TOKEN:-}
       BLAZER_RUNNER_EXEC_TIMEOUT_SECS: "300"
+      # Block web_fetch to private/loopback/link-local IPs (SSRF protection).
+      # Only needed in server/runner deployments; local/TUI mode leaves it unset.
+      BLAZER_BLOCK_PRIVATE_FETCH: "1"
       # Idle-TTL garbage collection for *ephemeral* workspaces (compile/throwaway).
       # Persistent workspaces are never reaped. Optional size cap evicts ephemeral
       # workspaces over N MB on disk (unset = no size cap).

@@ -1,6 +1,7 @@
 <script lang="ts">
   import SwarmAgentPanel from './SwarmAgentPanel.svelte';
   import ComputerAgentPanel from './ComputerAgentPanel.svelte';
+  import { app } from '$lib/stores/app.svelte';
 
   let activeTab = $state<'swarm' | 'computer'>('swarm');
 </script>
@@ -9,7 +10,16 @@
   <!-- Top Navigation -->
   <header class="agent-header">
     <div class="header-left">
-      <h2 class="agent-title">Agent Control</h2>
+      <div style="display: flex; align-items: center; gap: 8px;">
+        {#if !app.sidebarOpen}
+          <button class="icon-btn sidebar-toggle" aria-label="Toggle Sidebar" title="Toggle Sidebar" onclick={() => app.sidebarOpen = true}>
+            <svg viewBox="0 0 16 16" fill="currentColor">
+              <path fill-rule="evenodd" d="M2 3.5a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5z"/>
+            </svg>
+          </button>
+        {/if}
+        <h2 class="agent-title">Agent Control</h2>
+      </div>
       <span class="agent-kicker">MISSION CONTROL</span>
     </div>
 
@@ -62,12 +72,31 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0 24px;
+    padding: 0 calc(24px + env(safe-area-inset-right, 0px)) 0 calc(24px + env(safe-area-inset-left, 0px));
     border-bottom: 1px solid var(--border);
     background: color-mix(in srgb, var(--bg) 60%, transparent);
     backdrop-filter: blur(12px);
     z-index: 10;
   }
+
+  .sidebar-toggle {
+    margin-right: 4px;
+  }
+
+  .icon-btn {
+    width: 32px; height: 32px; background: transparent;
+    border: 1px solid var(--border); color: var(--text-3);
+    border-radius: var(--r-sm); cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+    transition: all 0.18s ease;
+    flex-shrink: 0;
+  }
+  .icon-btn:hover {
+    background: var(--surface-2); color: var(--text);
+    border-color: rgba(155,135,255,0.3);
+    transform: translateY(-1px);
+  }
+  .icon-btn svg { width: 14px; height: 14px; }
 
   .header-left {
     display: flex;

@@ -83,6 +83,7 @@ export const app = $state({
   // UI
   sidebarWidth: 260,
   sidebarOpen: true,
+  mobileCanvasView: 'canvas' as 'chat' | 'canvas',
 
   // Chat
   activeChatId:  initialActiveChatId,

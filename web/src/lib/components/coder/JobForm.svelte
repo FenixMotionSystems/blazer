@@ -497,4 +497,26 @@
   0% { transform: scale(0.9); opacity: 0; }
   100% { transform: scale(1); opacity: 1; }
 }
+
+@media (max-width: 580px) {
+  .row-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 480px) {
+  .gh-banner {
+    flex-direction: column;
+    align-items: stretch;
+    text-align: center;
+    gap: 8px;
+    padding: 12px;
+  }
+  .gh-icon {
+    align-self: center;
+  }
+  .gh-badge {
+    align-self: center;
+  }
+}
 </style>

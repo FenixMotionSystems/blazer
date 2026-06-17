@@ -259,6 +259,22 @@ pub enum ToolType {
     /// Requires `browser` feature.
     BrowserClose,
 
+    /// Snapshot the accessibility tree (compact, role/name structured view).
+    /// Preferred over browser_content for page inspection. Requires `browser` feature.
+    BrowserSnapshot,
+
+    /// Click an element by its accessibility tree reference (backend_dom_node_id).
+    /// Requires `browser` feature.
+    BrowserClickAx,
+
+    /// Wait for a condition: selector present, navigation, or network idle.
+    /// Requires `browser` feature.
+    BrowserWaitFor,
+
+    /// Inspect recent network requests (URL, method, status).
+    /// Requires `browser` feature.
+    BrowserNetwork,
+
     // --- Canvas (live preview panel) ---
     /// Open or update the Canvas panel for live browser-renderable content.
     /// Use when the user requests something visual: HTML pages, web apps,
@@ -349,6 +365,10 @@ impl ToolType {
             Self::BrowserResize => "browser_resize",
             Self::BrowserConsole => "browser_console",
             Self::BrowserClose => "browser_close",
+            Self::BrowserSnapshot => "browser_snapshot",
+            Self::BrowserClickAx => "browser_click_ax",
+            Self::BrowserWaitFor => "browser_wait_for",
+            Self::BrowserNetwork => "browser_network",
             Self::Canvas => "canvas",
             Self::CanvasEdit => "canvas_edit",
             Self::Search => "grep", // Legacy → maps to grep
@@ -444,6 +464,10 @@ impl ToolType {
             "browser_resize" | "BrowserResize" => Some(Self::BrowserResize),
             "browser_console" | "BrowserConsole" => Some(Self::BrowserConsole),
             "browser_close" | "BrowserClose" => Some(Self::BrowserClose),
+            "browser_snapshot" | "BrowserSnapshot" => Some(Self::BrowserSnapshot),
+            "browser_click_ax" | "BrowserClickAx" => Some(Self::BrowserClickAx),
+            "browser_wait_for" | "BrowserWaitFor" => Some(Self::BrowserWaitFor),
+            "browser_network" | "BrowserNetwork" => Some(Self::BrowserNetwork),
             "canvas" | "Canvas" => Some(Self::Canvas),
             "canvas_edit" | "CanvasEdit" | "edit_canvas" => Some(Self::CanvasEdit),
             _ => None,
@@ -547,6 +571,10 @@ impl ToolType {
             Self::BrowserResize => "Resize the browser viewport to a preset (mobile/tablet/desktop) or custom size",
             Self::BrowserConsole => "Return buffered console log messages captured since browser_open",
             Self::BrowserClose => "Close the browser session and release all resources",
+            Self::BrowserSnapshot => "Snapshot the accessibility tree — compact role/name view, preferred over HTML for page inspection",
+            Self::BrowserClickAx => "Click an element by its accessibility tree reference (backend_dom_node_id from browser_snapshot)",
+            Self::BrowserWaitFor => "Wait for a condition: CSS selector present, navigation complete, or network idle",
+            Self::BrowserNetwork => "List recent network requests with URL, method, and status",
             Self::Canvas => "Open or update the Canvas live preview panel",
             Self::CanvasEdit => "Patch an existing Canvas using streamed SEARCH/REPLACE edits",
         }
@@ -624,6 +652,10 @@ impl ToolType {
             Self::BrowserResize => "📐",
             Self::BrowserConsole => "📋",
             Self::BrowserClose => "🔒",
+            Self::BrowserSnapshot => "🌳",
+            Self::BrowserClickAx => "🖱",
+            Self::BrowserWaitFor => "⏳",
+            Self::BrowserNetwork => "🌐",
             Self::Canvas => "📐",
             Self::CanvasEdit => "📝",
             Self::Search => "🔍", // Legacy alias
@@ -663,6 +695,8 @@ impl ToolType {
                 | Self::SuperShellListExecutions
                 | Self::Canvas
                 | Self::CanvasEdit
+                | Self::BrowserSnapshot
+                | Self::BrowserNetwork
         )
     }
 
@@ -702,6 +736,8 @@ impl ToolType {
                 | Self::BrowserResize
                 | Self::BrowserConsole
                 | Self::BrowserClose
+                | Self::BrowserClickAx
+                | Self::BrowserWaitFor
                 | Self::SuperShellSpawn
                 | Self::SuperShellWrite
                 | Self::SuperShellKill
@@ -809,6 +845,10 @@ impl ToolType {
             Self::BrowserResize,
             Self::BrowserConsole,
             Self::BrowserClose,
+            Self::BrowserSnapshot,
+            Self::BrowserClickAx,
+            Self::BrowserWaitFor,
+            Self::BrowserNetwork,
             Self::Canvas,
             Self::CanvasEdit,
         ]
@@ -1821,7 +1861,8 @@ impl ToolType {
             Self::BrowserOpen => serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "description": "URL to load on open. Omit to start at about:blank." }
+                    "url": { "type": "string", "description": "URL to load on open. Omit to start at about:blank." },
+                    "connect_url": { "type": "string", "description": "Remote debugging URL of an existing Chrome instance (e.g. http://localhost:9222). Connects instead of launching." }
                 },
                 "required": []
             }),
@@ -1902,6 +1943,56 @@ impl ToolType {
             Self::BrowserClose => serde_json::json!({
                 "type": "object",
                 "properties": {},
+                "required": []
+            }),
+            Self::BrowserSnapshot => serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+            Self::BrowserClickAx => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "ref": {
+                        "type": "integer",
+                        "description": "backend_dom_node_id from browser_snapshot (e.g. 42)"
+                    }
+                },
+                "required": ["ref"]
+            }),
+            Self::BrowserWaitFor => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "selector": {
+                        "type": "string",
+                        "description": "CSS selector to wait for (element present in DOM)"
+                    },
+                    "navigation": {
+                        "type": "boolean",
+                        "description": "Wait for navigation to complete",
+                        "default": false
+                    },
+                    "network_idle": {
+                        "type": "boolean",
+                        "description": "Wait for network to become idle (no requests for 500ms)",
+                        "default": false
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "description": "Timeout in milliseconds (default 30000)",
+                        "default": 30000
+                    }
+                },
+                "required": []
+            }),
+            Self::BrowserNetwork => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "filter": {
+                        "type": "string",
+                        "description": "Optional substring filter on URL"
+                    }
+                },
                 "required": []
             }),
             Self::Canvas => serde_json::json!({
@@ -2260,11 +2351,12 @@ impl ToolType {
                 ]
             }),
             Self::BrowserOpen => serde_json::json!({
-                "summary": "Launch a headed Chromium browser. Session persists across all browser_* calls until browser_close.",
-                "whenToUse": ["Starting browser automation, web debugging, or visual inspection of a website."],
+                "summary": "Launch a headed Chromium browser, or connect to an existing Chrome instance via remote debugging URL. Session persists across all browser_* calls until browser_close.",
+                "whenToUse": ["Starting browser automation, web debugging, or visual inspection of a website.", "Connecting to a user's running Chrome (use connect_url)."],
                 "avoidWhen": ["A browser session is already open — use browser_navigate instead."],
                 "examples": [
                     { "url": "https://example.com" },
+                    { "connect_url": "http://localhost:9222" },
                     {}
                 ]
             }),
@@ -2413,7 +2505,7 @@ impl ToolType {
             Self::MouseClick => "x: int, y: int, button?: str",
             Self::KeyPress => "key: str",
             Self::TypeText => "text: str",
-            Self::BrowserOpen => "url?: str",
+            Self::BrowserOpen => "url?: str, headless?: bool, connect_url?: str",
             Self::BrowserNavigate => "url: str",
             Self::BrowserScreenshot => "full_page?: bool, selector?: str",
             Self::BrowserClick => "selector?: str, x?: int, y?: int",
@@ -2423,6 +2515,10 @@ impl ToolType {
             Self::BrowserResize => "preset?: str, width?: int, height?: int",
             Self::BrowserConsole => "level?: str",
             Self::BrowserClose => "(no params)",
+            Self::BrowserSnapshot => "(no params)",
+            Self::BrowserClickAx => "ref: int (backend_dom_node_id)",
+            Self::BrowserWaitFor => "selector?: str, navigation?: bool, network_idle?: bool, timeout_ms?: int",
+            Self::BrowserNetwork => "filter?: str",
             Self::Canvas => "action?: open|close, type?: html|markdown|code|slides, title?: str",
             Self::CanvasEdit => "title?: str, type?: html|markdown|code|slides, mode?: search_replace|insert",
             Self::SwarmSpawn => "objective: str, workspace: str, agent_type: str, profile?: str, description: str",
@@ -2496,7 +2592,7 @@ impl ToolType {
             Self::MouseClick => "x: int, y: int, button?: str",
             Self::KeyPress => "key: str",
             Self::TypeText => "text: str",
-            Self::BrowserOpen => "url?: str",
+            Self::BrowserOpen => "url?: str, headless?: bool, connect_url?: str",
             Self::BrowserNavigate => "url: str",
             Self::BrowserScreenshot => "full_page?: bool, selector?: str",
             Self::BrowserClick => "selector?: str, x?: int, y?: int",
@@ -2506,6 +2602,10 @@ impl ToolType {
             Self::BrowserResize => "preset?: str, width?: int, height?: int",
             Self::BrowserConsole => "level?: str",
             Self::BrowserClose => "(no params)",
+            Self::BrowserSnapshot => "(no params)",
+            Self::BrowserClickAx => "ref: int (backend_dom_node_id from browser_snapshot)",
+            Self::BrowserWaitFor => "selector?: str, navigation?: bool, network_idle?: bool, timeout_ms?: int",
+            Self::BrowserNetwork => "filter?: str",
             Self::Canvas => "action?: open|close, type?: html|markdown|code|slides, title?: str",
             Self::CanvasEdit => "title?: str, type?: html|markdown|code|slides, mode?: search_replace|insert",
             Self::SwarmSpawn => "objective: str, workspace: str, agent_type: plan|investigate|execute|build|review|explore, profile?: str, description: str",

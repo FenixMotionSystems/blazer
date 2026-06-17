@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::net::IpAddr;
 
 const MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -6,6 +7,25 @@ const MAX_TIMEOUT_MS: u64 = 120_000;
 const BROWSER_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 const HONEST_UA: &str = "Blazer/0.1";
+
+/// Returns `true` for IPs that must be blocked in SSRF-protected mode:
+/// loopback, private (RFC 1918 + ULA), link-local, and unspecified.
+fn is_blocked_host_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()           // 127.0.0.0/8
+                || v4.is_private()     // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+                || v4.is_link_local()  // 169.254.0.0/16
+                || v4.is_unspecified() // 0.0.0.0
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()           // ::1
+                || v6.is_unicast_link_local()  // fe80::/10
+                || v6.is_unspecified() // ::
+                || v6.is_unique_local() // fc00::/7 (ULA)
+        }
+    }
+}
 
 fn outbound_url(args: &Value) -> anyhow::Result<reqwest::Url> {
     let url = args
@@ -26,6 +46,40 @@ fn outbound_url(args: &Value) -> anyhow::Result<reqwest::Url> {
         ));
     }
     Ok(parsed)
+}
+
+/// Check whether a URL targets a blocked host (SSRF guard).
+/// Only active when `BLAZER_BLOCK_PRIVATE_FETCH=1`.
+fn check_ssrf(url: &reqwest::Url) -> anyhow::Result<()> {
+    if std::env::var("BLAZER_BLOCK_PRIVATE_FETCH")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        let host = url
+            .host_str()
+            .ok_or_else(|| anyhow::anyhow!("URL has no host"))?;
+        // Fast-path: reject obvious loopback hostnames
+        if host == "localhost" || host == "0.0.0.0" || host == "[::1]" || host == "::1" {
+            return Err(anyhow::anyhow!(
+                "SSRF blocked: '{}' resolves to a private/loopback address",
+                host
+            ));
+        }
+        use std::net::ToSocketAddrs;
+        let addrs = format!("{}:0", host)
+            .to_socket_addrs()
+            .map_err(|e| anyhow::anyhow!("DNS resolution failed for '{}': {}", host, e))?;
+        for addr in addrs {
+            if is_blocked_host_ip(addr.ip()) {
+                return Err(anyhow::anyhow!(
+                    "SSRF blocked: '{}' resolves to {} which is a private/loopback/link-local address",
+                    host,
+                    addr.ip()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 // Removed from this history: it came from another project and was rewritten later.
@@ -240,6 +294,7 @@ async fn fetch_exa_contents(url: &str, api_key: &str) -> anyhow::Result<String> 
 
 pub async fn web_fetch(args: &Value, exa_key: Option<&str>) -> anyhow::Result<String> {
     let url = outbound_url(args)?;
+    check_ssrf(&url)?;
     let max_chars = args
         .get("max_chars")
         .and_then(|value| value.as_u64())
@@ -396,4 +451,55 @@ pub async fn web_search(args: &Value, exa_key: Option<&str>) -> anyhow::Result<S
     }
 
     search_exa_rest(query, max_results, exa_key.unwrap()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocked_ip_loopback_v4() {
+        assert!(is_blocked_host_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_blocked_host_ip("127.0.0.2".parse().unwrap()));
+    }
+
+    #[test]
+    fn blocked_ip_private_v4() {
+        assert!(is_blocked_host_ip("10.0.0.1".parse().unwrap()));
+        assert!(is_blocked_host_ip("172.16.0.1".parse().unwrap()));
+        assert!(is_blocked_host_ip("192.168.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn blocked_ip_link_local_v4() {
+        assert!(is_blocked_host_ip("169.254.169.254".parse().unwrap()));
+        assert!(is_blocked_host_ip("169.254.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn blocked_ip_unspecified_v4() {
+        assert!(is_blocked_host_ip("0.0.0.0".parse().unwrap()));
+    }
+
+    #[test]
+    fn blocked_ip_loopback_v6() {
+        assert!(is_blocked_host_ip("::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn blocked_ip_ula_v6() {
+        assert!(is_blocked_host_ip("fd00::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn allowed_ip_public() {
+        assert!(!is_blocked_host_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_blocked_host_ip("1.1.1.1".parse().unwrap()));
+        assert!(!is_blocked_host_ip("93.184.216.34".parse().unwrap()));
+    }
+
+    #[test]
+    fn allowed_ip_public_v6() {
+        assert!(!is_blocked_host_ip("2606:4700:4700::1111".parse().unwrap()));
+    }
 }

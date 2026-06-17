@@ -30,6 +30,13 @@
   <div class="accent-line" aria-hidden="true"></div>
 
   <div class="coder-topbar">
+    {#if !app.sidebarOpen}
+      <button class="icon-btn sidebar-toggle" aria-label="Toggle Sidebar" title="Toggle Sidebar" onclick={() => app.sidebarOpen = true}>
+        <svg viewBox="0 0 16 16" fill="currentColor">
+          <path fill-rule="evenodd" d="M2 3.5a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5z"/>
+        </svg>
+      </button>
+    {/if}
     <div class="coder-copy">
       <div class="coder-kicker">blazer-remote</div>
       <div class="coder-title">Autonomous coding lane</div>
@@ -67,8 +74,27 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 16px 24px 0;
+  padding: 16px calc(24px + env(safe-area-inset-right, 0px)) 0 calc(24px + env(safe-area-inset-left, 0px));
 }
+
+.sidebar-toggle {
+  margin-right: 4px;
+}
+
+.icon-btn {
+  width: 32px; height: 32px; background: transparent;
+  border: 1px solid var(--border); color: var(--text-3);
+  border-radius: var(--r-sm); cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
+  transition: all 0.18s ease;
+  flex-shrink: 0;
+}
+.icon-btn:hover {
+  background: var(--surface-2); color: var(--text);
+  border-color: rgba(155,135,255,0.3);
+  transform: translateY(-1px);
+}
+.icon-btn svg { width: 14px; height: 14px; }
 
 .coder-copy {
   min-width: 0;

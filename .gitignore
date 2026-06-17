@@ -69,3 +69,14 @@ crates/blazer-mcp-server/
 docs/superpowers/
 docs/porting/
 docs/research/
+
+# Stray agent/test directories (keep out)
+testdir/
+test-playground/
+playgrounds/
+model-benchmark/
+test/
+
+# Local dev config (use deploy/server/blazer-server.toml as template)
+blazer-server.toml
+tool_permissions.json

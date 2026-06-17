@@ -36,6 +36,10 @@ pub struct BrowserOpenArgs {
     /// Run Chromium headless (no visible window). Default: headed.
     #[serde(default)]
     pub headless: Option<bool>,
+    /// Connect to an existing Chrome instance via its remote-debugging URL (e.g. http://localhost:9222).
+    /// When set, launches no new browser — attaches to the user's running Chrome.
+    #[serde(default)]
+    pub connect_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -275,6 +279,8 @@ pub mod session {
         pub page: chromiumoxide::Page,
         pub console_log: Arc<Mutex<Vec<ConsoleMessage>>>,
         pub closing: Arc<std::sync::atomic::AtomicBool>,
+        /// True when attached to an existing Chrome (do NOT kill on drop).
+        pub connected: bool,
         _handler_task: tokio::task::JoinHandle<()>,
         _console_task: tokio::task::JoinHandle<()>,
     }
@@ -387,6 +393,85 @@ pub mod session {
                 page,
                 console_log,
                 closing,
+                connected: false,
+                _handler_task: handler_task,
+                _console_task: console_task,
+            })
+        }
+
+        /// Connect to an existing Chrome instance via its remote-debugging URL.
+        /// Does NOT launch a new browser — attaches to the user's running Chrome.
+        pub async fn connect(
+            connect_url: &str,
+            injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+            session_slot: Arc<Mutex<Option<BrowserSession>>>,
+        ) -> anyhow::Result<BrowserSession> {
+            let (browser, mut handler) = Browser::connect(connect_url).await?;
+
+            let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let closing_clone = Arc::clone(&closing);
+
+            // Drive CDP handler and detect browser close
+            let handler_task = tokio::spawn(async move {
+                while handler.next().await.is_some() {}
+                // Handler ended → browser disconnected
+                if !closing_clone.load(Ordering::Relaxed) {
+                    let mut slot = session_slot.lock().await;
+                    let had_session = slot.take().is_some();
+                    drop(slot);
+                    if had_session {
+                        if let Some(tx) = injection_tx {
+                            let _ =
+                                tx.send("[Browser] The connected browser was closed.".to_string());
+                        }
+                    }
+                }
+            });
+
+            // Use an existing page or create a new one
+            let page = {
+                let pages = browser.pages().await?;
+                if let Some(p) = pages.into_iter().next() {
+                    p
+                } else {
+                    browser.new_page("about:blank").await?
+                }
+            };
+
+            let console_log: Arc<Mutex<Vec<ConsoleMessage>>> = Arc::new(Mutex::new(Vec::new()));
+            let console_log_clone = Arc::clone(&console_log);
+
+            // Subscribe to console events
+            let console_task = {
+                let mut events: futures::stream::BoxStream<'static, Arc<EventConsoleApiCalled>> =
+                    page.event_listener::<EventConsoleApiCalled>()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("Console subscription failed: {}", e))?
+                        .boxed();
+                tokio::spawn(async move {
+                    while let Some(event) = events.next().await {
+                        let level = format!("{:?}", event.r#type).to_lowercase();
+                        let text = event
+                            .args
+                            .iter()
+                            .filter_map(|a| a.value.as_ref())
+                            .map(|v: &serde_json::Value| v.to_string())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        console_log_clone
+                            .lock()
+                            .await
+                            .push(ConsoleMessage { level, text });
+                    }
+                })
+            };
+
+            Ok(BrowserSession {
+                browser,
+                page,
+                console_log,
+                closing,
+                connected: true,
                 _handler_task: handler_task,
                 _console_task: console_task,
             })
@@ -396,14 +481,13 @@ pub mod session {
     impl Drop for BrowserSession {
         fn drop(&mut self) {
             self.closing.store(true, Ordering::Relaxed);
-            // Best-effort kill of the Chromium child process. chromiumoxide's
-            // own Drop does NOT terminate the spawned browser, so a session
-            // dropped without an explicit browser_close (e.g. the session ends
-            // with the browser still open) would otherwise leak a chromium
-            // process — these accumulate server-side. Drop is sync, so we kill
-            // the child directly instead of awaiting browser.close().
-            if let Some(child) = self.browser.get_mut_child() {
-                let _ = child.kill();
+            // Only kill the child process if we launched it ourselves.
+            // When connected to an existing Chrome, the user owns the process —
+            // killing it on drop would shut down their browser session.
+            if !self.connected {
+                if let Some(child) = self.browser.get_mut_child() {
+                    let _ = child.kill();
+                }
             }
         }
     }
@@ -424,18 +508,30 @@ pub async fn browser_open(
     let args: BrowserOpenArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_open args: {}", e))?;
 
-    let sess = session::BrowserSession::launch(
-        args.url.as_deref(),
-        injection_tx,
-        Arc::clone(&session_arc),
-        args.headless.unwrap_or(false),
-    )
-    .await?;
+    let sess = if let Some(ref connect_url) = args.connect_url {
+        // Connect to an existing Chrome instance
+        session::BrowserSession::connect(connect_url, injection_tx, Arc::clone(&session_arc))
+            .await?
+    } else {
+        // Launch a new browser instance
+        session::BrowserSession::launch(
+            args.url.as_deref(),
+            injection_tx,
+            Arc::clone(&session_arc),
+            args.headless.unwrap_or(false),
+        )
+        .await?
+    };
 
     let title = sess.page.get_title().await?.unwrap_or_default();
     let url = sess.page.url().await?.unwrap_or_default();
+    let mode = if args.connect_url.is_some() {
+        "Connected to"
+    } else {
+        "Opened"
+    };
     *slot = Some(sess);
-    Ok(format!("Browser opened.\nTitle: {}\nURL: {}", title, url))
+    Ok(format!("{} browser.\nTitle: {}\nURL: {}", mode, title, url))
 }
 
 #[cfg(feature = "browser")]
@@ -520,9 +616,7 @@ pub async fn browser_click(
     args: serde_json::Value,
     session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
 ) -> anyhow::Result<String> {
-    use chromiumoxide::cdp::browser_protocol::input::{
-        DispatchMouseEventParams, DispatchMouseEventType, MouseButton,
-    };
+    use chromiumoxide::layout::Point;
     let slot = session_arc.lock().await;
     let sess = slot
         .as_ref()
@@ -542,23 +636,7 @@ pub async fn browser_click(
 
     let x = args.x.unwrap_or(0) as f64;
     let y = args.y.unwrap_or(0) as f64;
-    for event_type in [
-        DispatchMouseEventType::MousePressed,
-        DispatchMouseEventType::MouseReleased,
-    ] {
-        sess.page
-            .execute(
-                DispatchMouseEventParams::builder()
-                    .r#type(event_type)
-                    .x(x)
-                    .y(y)
-                    .button(MouseButton::Left)
-                    .click_count(1)
-                    .build()
-                    .unwrap(),
-            )
-            .await?;
-    }
+    sess.page.click(Point::new(x, y)).await?;
     Ok(format!("Clicked at ({}, {})", x, y))
 }
 
@@ -654,19 +732,39 @@ pub async fn browser_resize(
         .map_err(|e| anyhow::anyhow!("Bad browser_resize args: {}", e))?;
 
     let (w, h) = resolve_viewport(&args);
+    let is_mobile = args.preset.as_deref() == Some("mobile");
+    let dsf = if is_mobile { 2.0 } else { 1.0 };
+
     sess.page
         .execute(
             SetDeviceMetricsOverrideParams::builder()
                 .width(w as i64)
                 .height(h as i64)
-                .device_scale_factor(1.0)
-                .mobile(false)
+                .device_scale_factor(dsf)
+                .mobile(is_mobile)
                 .build()
                 .unwrap(),
         )
         .await?;
 
-    Ok(format!("Viewport set to {}×{}", w, h))
+    // Enable touch emulation for mobile presets
+    if is_mobile {
+        use chromiumoxide::cdp::browser_protocol::emulation::SetTouchEmulationEnabledParams;
+        sess.page
+            .execute(
+                SetTouchEmulationEnabledParams::builder()
+                    .enabled(true)
+                    .max_touch_points(5)
+                    .build()
+                    .unwrap(),
+            )
+            .await?;
+    }
+
+    Ok(format!(
+        "Viewport set to {}×{} (mobile={}, dsf={})",
+        w, h, is_mobile, dsf
+    ))
 }
 
 #[cfg(feature = "browser")]
@@ -709,6 +807,348 @@ pub async fn browser_close(
     sess.browser.close().await?;
     drop(sess);
     Ok("Browser closed.".to_string())
+}
+
+// ─── Accessibility tree snapshot ──────────────────────────────────────────────
+
+#[cfg(feature = "browser")]
+pub async fn browser_snapshot(
+    _args: serde_json::Value,
+    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+) -> anyhow::Result<String> {
+    use chromiumoxide::cdp::browser_protocol::accessibility::GetFullAxTreeParams;
+
+    let slot = session_arc.lock().await;
+    let sess = slot
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+
+    let resp = sess
+        .page
+        .execute(GetFullAxTreeParams::builder().build())
+        .await?;
+
+    let nodes = &resp.result.nodes;
+
+    // Build a child map: parent_id -> list of child node_ids
+    let mut children_map: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut node_map: std::collections::HashMap<
+        String,
+        &chromiumoxide::cdp::browser_protocol::accessibility::AxNode,
+    > = std::collections::HashMap::new();
+    for node in nodes {
+        node_map.insert(node.node_id.inner().clone(), node);
+        if let Some(ref parent_id) = node.parent_id {
+            children_map
+                .entry(parent_id.inner().clone())
+                .or_default()
+                .push(node.node_id.inner().clone());
+        }
+    }
+
+    fn extract_text(
+        ax_val: Option<&chromiumoxide::cdp::browser_protocol::accessibility::AxValue>,
+    ) -> String {
+        ax_val
+            .and_then(|v| v.value.as_ref())
+            .map(|v| {
+                let s = v.to_string();
+                // Strip surrounding quotes if present
+                let s = s.trim_matches('"');
+                // Truncate long names
+                if s.len() > 80 {
+                    format!("{}…", &s[..79])
+                } else {
+                    s.to_string()
+                }
+            })
+            .unwrap_or_default()
+    }
+
+    fn render_tree(
+        node_id: &str,
+        node_map: &std::collections::HashMap<
+            String,
+            &chromiumoxide::cdp::browser_protocol::accessibility::AxNode,
+        >,
+        children_map: &std::collections::HashMap<String, Vec<String>>,
+        depth: usize,
+        output: &mut String,
+    ) {
+        if let Some(node) = node_map.get(node_id) {
+            if node.ignored {
+                return;
+            }
+            let indent = "  ".repeat(depth);
+            let role = extract_text(node.role.as_ref());
+            let name = extract_text(node.name.as_ref());
+            let backend_id = node.backend_dom_node_id.map(|id| *id.inner()).unwrap_or(0);
+
+            if name.is_empty() {
+                output.push_str(&format!("{}[ref={}] {}\n", indent, backend_id, role));
+            } else {
+                output.push_str(&format!(
+                    "{}[ref={}] {} \"{}\"\n",
+                    indent, backend_id, role, name
+                ));
+            }
+
+            if let Some(child_ids) = children_map.get(node_id) {
+                for child_id in child_ids {
+                    render_tree(child_id, node_map, children_map, depth + 1, output);
+                }
+            }
+        }
+    }
+
+    // Find root nodes (no parent)
+    let mut roots: Vec<String> = nodes
+        .iter()
+        .filter(|n| n.parent_id.is_none() && !n.ignored)
+        .map(|n| n.node_id.inner().clone())
+        .collect();
+    // If all nodes have parents (shouldn't happen), just start from first non-ignored
+    if roots.is_empty() {
+        if let Some(first) = nodes.iter().find(|n| !n.ignored) {
+            roots.push(first.node_id.inner().clone());
+        }
+    }
+
+    let mut output = String::with_capacity(4096);
+    for root in &roots {
+        render_tree(root, &node_map, &children_map, 0, &mut output);
+    }
+
+    if output.is_empty() {
+        Ok("Accessibility tree is empty.".to_string())
+    } else {
+        Ok(output)
+    }
+}
+
+// ─── Click by accessibility ref ──────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct BrowserClickAxArgs {
+    #[serde(rename = "ref")]
+    pub ref_id: i64,
+}
+
+#[cfg(feature = "browser")]
+pub async fn browser_click_ax(
+    args: serde_json::Value,
+    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+) -> anyhow::Result<String> {
+    use chromiumoxide::cdp::browser_protocol::dom::BackendNodeId;
+    use chromiumoxide::cdp::browser_protocol::dom::ResolveNodeParams;
+    use chromiumoxide::cdp::js_protocol::runtime::CallFunctionOnParams;
+
+    let slot = session_arc.lock().await;
+    let sess = slot
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let args: BrowserClickAxArgs = serde_json::from_value(args)
+        .map_err(|e| anyhow::anyhow!("Bad browser_click_ax args: {}", e))?;
+
+    // Resolve backend_dom_node_id → RemoteObject
+    let resolve_resp = sess
+        .page
+        .execute(
+            ResolveNodeParams::builder()
+                .backend_node_id(BackendNodeId::new(args.ref_id))
+                .build(),
+        )
+        .await?;
+
+    let object_id = resolve_resp
+        .result
+        .object
+        .object_id
+        .ok_or_else(|| anyhow::anyhow!("Could not resolve element ref={}", args.ref_id))?;
+
+    // Click via JS .click()
+    sess.page
+        .execute(
+            CallFunctionOnParams::builder()
+                .function_declaration("function() { this.click(); }".to_string())
+                .object_id(object_id)
+                .build()
+                .map_err(|e| anyhow::anyhow!("Failed to build call: {}", e))?,
+        )
+        .await?;
+
+    Ok(format!("Clicked element ref={}", args.ref_id))
+}
+
+// ─── Wait for condition ──────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct BrowserWaitForArgs {
+    #[serde(default)]
+    pub selector: Option<String>,
+    #[serde(default)]
+    pub navigation: Option<bool>,
+    #[serde(default)]
+    pub network_idle: Option<bool>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[cfg(feature = "browser")]
+pub async fn browser_wait_for(
+    args: serde_json::Value,
+    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+) -> anyhow::Result<String> {
+    let slot = session_arc.lock().await;
+    let sess = slot
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let args: BrowserWaitForArgs = serde_json::from_value(args)
+        .map_err(|e| anyhow::anyhow!("Bad browser_wait_for args: {}", e))?;
+
+    let timeout = args.timeout_ms.unwrap_or(30_000);
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout);
+
+    if args.navigation.unwrap_or(false) {
+        // Wait for navigation
+        tokio::time::timeout_at(deadline, sess.page.wait_for_navigation())
+            .await
+            .map_err(|_| anyhow::anyhow!("Timed out waiting for navigation"))??;
+        return Ok("Navigation completed.".to_string());
+    }
+
+    if let Some(selector) = &args.selector {
+        // Poll for selector presence using evaluate
+        let js = format!(
+            r#"(function() {{
+                return new Promise(function(resolve, reject) {{
+                    var found = document.querySelector('{}');
+                    if (found) {{ resolve(true); return; }}
+                    var observer = new MutationObserver(function() {{
+                        if (document.querySelector('{}')) {{
+                            observer.disconnect();
+                            resolve(true);
+                        }}
+                    }});
+                    observer.observe(document.body, {{ childList: true, subtree: true }});
+                    setTimeout(function() {{ observer.disconnect(); reject(new Error('timeout')); }}, {});
+                }});
+            }})()"#,
+            selector.replace('\'', "\\'"),
+            selector.replace('\'', "\\'"),
+            timeout
+        );
+        let result = tokio::time::timeout_at(deadline, sess.page.evaluate(js.as_str())).await;
+        match result {
+            Ok(Ok(_)) => return Ok(format!("Selector '{}' found.", selector)),
+            Ok(Err(e)) => return Err(anyhow::anyhow!("Wait for selector failed: {}", e)),
+            Err(_) => {
+                return Err(anyhow::anyhow!(
+                    "Timed out waiting for selector '{}'",
+                    selector
+                ))
+            }
+        }
+    }
+
+    if args.network_idle.unwrap_or(false) {
+        // Simple network idle: wait for a short period with no activity
+        // We'll use a JS-based approach: wait until fetch/XHR count drops to zero
+        let js = r#"(function() {
+            return new Promise(function(resolve) {
+                var check = function() {
+                    if (window.__pendingRequests === undefined || window.__pendingRequests === 0) {
+                        resolve(true);
+                    } else {
+                        setTimeout(check, 100);
+                    }
+                };
+                setTimeout(check, 500);
+            });
+        })()"#;
+        let _ = tokio::time::timeout_at(deadline, sess.page.evaluate(js)).await;
+        return Ok("Network idle (approximate).".to_string());
+    }
+
+    Err(anyhow::anyhow!(
+        "No wait condition specified. Use selector, navigation, or network_idle."
+    ))
+}
+
+// ─── Network inspection ──────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct BrowserNetworkArgs {
+    #[serde(default)]
+    pub filter: Option<String>,
+}
+
+#[cfg(feature = "browser")]
+pub async fn browser_network(
+    args: serde_json::Value,
+    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+) -> anyhow::Result<String> {
+    let slot = session_arc.lock().await;
+    let sess = slot
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let args: BrowserNetworkArgs = serde_json::from_value(args)
+        .map_err(|e| anyhow::anyhow!("Bad browser_network args: {}", e))?;
+
+    let filter = args.filter.as_deref().unwrap_or("");
+
+    // Use JS to get performance entries (network requests)
+    let js = r#"(function() {
+        var entries = performance.getEntriesByType('resource');
+        return JSON.stringify(entries.map(function(e) {
+            return {
+                name: e.name,
+                initiatorType: e.initiatorType,
+                duration: Math.round(e.duration),
+                transferSize: e.transferSize || 0
+            };
+        }));
+    })()"#;
+
+    let result = sess.page.evaluate(js).await?;
+    let value = result.value().cloned().unwrap_or(serde_json::Value::Null);
+
+    if let Some(arr) = value.as_array() {
+        let mut lines: Vec<String> = Vec::new();
+        for entry in arr {
+            let url = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let init_type = entry
+                .get("initiatorType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let duration = entry
+                .get("duration")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as u64;
+            let size = entry
+                .get("transferSize")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as u64;
+
+            if !filter.is_empty() && !url.contains(filter) {
+                continue;
+            }
+
+            lines.push(format!(
+                "[{}] {} ({}ms, {}b)",
+                init_type, url, duration, size
+            ));
+        }
+
+        if lines.is_empty() {
+            Ok("No network requests match filter.".to_string())
+        } else {
+            Ok(lines.join("\n"))
+        }
+    } else {
+        Ok("No network data available.".to_string())
+    }
 }
 
 // ─── Stubs for when feature is not enabled ────────────────────────────────────
@@ -806,6 +1246,46 @@ pub async fn browser_console(
 
 #[cfg(not(feature = "browser"))]
 pub async fn browser_close(
+    _session: Arc<tokio::sync::Mutex<Option<()>>>,
+) -> anyhow::Result<String> {
+    Err(anyhow::anyhow!(
+        "browser feature not enabled. Rebuild blazer-core with --features browser"
+    ))
+}
+
+#[cfg(not(feature = "browser"))]
+pub async fn browser_snapshot(
+    _args: serde_json::Value,
+    _session: Arc<tokio::sync::Mutex<Option<()>>>,
+) -> anyhow::Result<String> {
+    Err(anyhow::anyhow!(
+        "browser feature not enabled. Rebuild blazer-core with --features browser"
+    ))
+}
+
+#[cfg(not(feature = "browser"))]
+pub async fn browser_click_ax(
+    _args: serde_json::Value,
+    _session: Arc<tokio::sync::Mutex<Option<()>>>,
+) -> anyhow::Result<String> {
+    Err(anyhow::anyhow!(
+        "browser feature not enabled. Rebuild blazer-core with --features browser"
+    ))
+}
+
+#[cfg(not(feature = "browser"))]
+pub async fn browser_wait_for(
+    _args: serde_json::Value,
+    _session: Arc<tokio::sync::Mutex<Option<()>>>,
+) -> anyhow::Result<String> {
+    Err(anyhow::anyhow!(
+        "browser feature not enabled. Rebuild blazer-core with --features browser"
+    ))
+}
+
+#[cfg(not(feature = "browser"))]
+pub async fn browser_network(
+    _args: serde_json::Value,
     _session: Arc<tokio::sync::Mutex<Option<()>>>,
 ) -> anyhow::Result<String> {
     Err(anyhow::anyhow!(

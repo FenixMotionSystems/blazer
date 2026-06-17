@@ -244,6 +244,8 @@ pub enum ServerMessage {
         name: String,
         args: serde_json::Value,
         requires_approval: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        risk_warning: Option<String>,
         session_id: String,
     },
 
