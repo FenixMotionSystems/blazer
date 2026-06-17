@@ -1,23 +1,29 @@
 # Docs
 
-This directory keeps the internal docs that were starting to crowd the repo root.
+Internal documentation index for Blazer.
 
-## Layout
+## Architecture
 
-- `architecture/` — deeper design notes that describe how major subsystems fit together.
-- `ops/` — operational docs for auth, MCP setup, runtime behavior and other host-facing flows.
-- `roadmaps/` — product backlog, tool roadmap and other living planning docs.
+- `architecture/ARCHITECTURE.md` — high-level system overview, crates, surfaces
+- `architecture/ARCHITECTURE_VISION.md` — platform-wide design vision and goals
+- `architecture/SESSION_MEMORY_ARCHITECTURE.md` — session memory subsystem design
 
-The top-level repo still keeps the docs that act as primary entry points:
+## Operations
 
-- `README.md`
-- `QUICKSTART.md`
-- `WINDOWS.md`
-- `PROMPTING.md`
-- `ARCHITECTURE.md`
+- `ops/AUTH.md` — accounts auth setup
+- `ops/` — operational docs for MCP, runtime behavior, host-facing flows
 
-Other reference docs now live here too:
+## Features & Design
 
-- `ops/AUTH.md`
-- `roadmaps/TASKS.md`
-- `roadmaps/TODO.md`
+- `ocr-architecture.md` — OCR subsystem design
+- `ocr-endpoint.md` — OCR endpoint docs
+- `mcp-server.md` — MCP server integration
+- `how-it-learns.md` — learning/context system
+
+## Reference
+
+- `audit-2026-06-17.md` — security audit record
+
+## Top-level entry points (repo root)
+
+- `README.md`, `QUICKSTART.md`, `WINDOWS.md`, `PROMPTING.md`

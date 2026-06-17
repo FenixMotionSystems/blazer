@@ -1,8 +1,0 @@
-{
-  "name": "mini-kanban-lab",
-  "private": true,
-  "type": "module",
-  "scripts": {
-    "test": "bun test"
-  }
-}
