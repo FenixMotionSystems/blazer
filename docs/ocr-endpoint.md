@@ -1,9 +1,8 @@
 # OCR endpoint (`POST /api/ocr`)
 
-Dedicated text-extraction endpoint for **images and PDFs**. Built for **FenixPad**
-(its Suite/PDF/photo OCR), but it is a plain HTTP endpoint with no FenixPad
-coupling — **any blazer client can reuse it**, including the upcoming Fenix AI
-Nexus desktop app and any future tool that needs "image → text".
+Dedicated text-extraction endpoint for **images and PDFs**. A plain HTTP
+endpoint with no client coupling — **any blazer client can reuse it** (document
+editors, desktop apps, or any tool that needs "image → text").
 
 > Not to be confused with the agent's `image_analysis` **tool**. That one lets a
 > text-only agent model delegate a visual question to a vision LLM. `/api/ocr` is
