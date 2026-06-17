@@ -1177,6 +1177,10 @@ async fn main() -> Result<()> {
             post(set_model_context_handler),
         )
         .route(
+            "/api/providers/:id/models",
+            get(provider_models_handler),
+        )
+        .route(
             "/api/tools/exa-key",
             get(get_exa_key_handler)
                 .put(set_exa_key_handler)
@@ -1475,6 +1479,74 @@ async fn provider_catalog_handler() -> impl IntoResponse {
     let anchor = std::env::current_dir().ok();
     let providers = load_direct_provider_catalog(anchor.as_deref());
     axum::Json(serde_json::json!({ "providers": providers }))
+}
+
+async fn provider_models_handler(
+    State(state): State<Arc<AppState>>,
+    Path(provider_id): Path<String>,
+) -> impl IntoResponse {
+    let handle = match state.backend.provider_handle_for(&provider_id, None).await {
+        Ok(h) => h,
+        Err(e) => {
+            return axum::Json(serde_json::json!({
+                "models": [],
+                "error": e.to_string(),
+            }));
+        }
+    };
+
+    let url = match blazer_common::llm::openai_compat_models_url(&handle.config.base_url) {
+        Ok(u) => u,
+        Err(e) => {
+            return axum::Json(serde_json::json!({
+                "models": [],
+                "error": e.to_string(),
+            }));
+        }
+    };
+
+    let http = reqwest::Client::new();
+    let mut req = http.get(&url);
+    if let Some(key) = handle
+        .config
+        .api_key
+        .as_ref()
+        .filter(|k| !k.trim().is_empty())
+    {
+        req = req.bearer_auth(key);
+    }
+
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return axum::Json(serde_json::json!({
+                    "models": [],
+                    "error": format!("HTTP {}", status.as_u16()),
+                }));
+            }
+            match serde_json::from_str::<blazer_common::llm::OpenAiCompatModelsResponse>(&body) {
+                Ok(parsed) => {
+                    let models: Vec<String> = parsed
+                        .data
+                        .into_iter()
+                        .map(|e| e.id)
+                        .filter(|id| !id.is_empty())
+                        .collect();
+                    axum::Json(serde_json::json!({ "models": models }))
+                }
+                Err(e) => axum::Json(serde_json::json!({
+                    "models": [],
+                    "error": e.to_string(),
+                })),
+            }
+        }
+        Err(e) => axum::Json(serde_json::json!({
+            "models": [],
+            "error": e.to_string(),
+        })),
+    }
 }
 
 async fn available_server_tools(state: &AppState) -> Vec<ToolType> {

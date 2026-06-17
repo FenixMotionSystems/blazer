@@ -704,7 +704,7 @@ pub fn direct_provider_preset(provider: &str) -> Option<&'static DirectProviderP
         .find(|preset| preset.id == alias)
 }
 
-fn openai_compat_models_url(base_url: &str) -> Result<String> {
+pub fn openai_compat_models_url(base_url: &str) -> Result<String> {
     let base = base_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return Err(anyhow!("provider base_url cannot be empty"));
@@ -718,14 +718,14 @@ fn openai_compat_models_url(base_url: &str) -> Result<String> {
 }
 
 #[derive(Debug, serde::Deserialize)]
-struct OpenAiCompatModelsResponse {
+pub struct OpenAiCompatModelsResponse {
     #[serde(default)]
-    data: Vec<OpenAiCompatModelEntry>,
+    pub data: Vec<OpenAiCompatModelEntry>,
 }
 
 #[derive(Debug, serde::Deserialize)]
-struct OpenAiCompatModelEntry {
-    id: String,
+pub struct OpenAiCompatModelEntry {
+    pub id: String,
 }
 
 pub async fn fetch_openai_compat_models(config: &ProviderConfig) -> Result<Vec<String>> {
