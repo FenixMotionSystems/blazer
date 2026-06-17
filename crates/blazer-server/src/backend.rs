@@ -20,7 +20,7 @@ use crate::config::{Config, LlmConfig, ProviderSource};
 /// Callers pass the models.dev catalog *layer* (cached + baked), never the
 /// merged catalog: a cloud/user provider of the same id shadows the models.dev
 /// entry there, so a merged lookup would return the empty config's own gap.
-fn select_catalog_enrichment<'a>(
+pub(crate) fn select_catalog_enrichment<'a>(
     provider_id: &str,
     base_url: &str,
     candidates: &'a [DirectProviderCatalogEntry],

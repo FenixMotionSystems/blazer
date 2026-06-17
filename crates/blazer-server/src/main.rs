@@ -324,6 +324,17 @@ struct WorkloadCapability {
     models: Vec<String>,
     vision_supported: bool,
     context_size: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_models: Option<Vec<CandidateModel>>,
+}
+
+#[derive(serde::Serialize)]
+struct CandidateModel {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vision: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<u32>,
 }
 
 impl WorkloadCapability {
@@ -334,8 +345,47 @@ impl WorkloadCapability {
             models: handle.config.advertised_models(),
             vision_supported: handle.config.vision_supported_for_active_model(),
             context_size: handle.config.context_size_for_active_model(),
+            candidate_models: None,
         }
     }
+
+    fn with_candidate_models(mut self, models: Vec<CandidateModel>) -> Self {
+        if !models.is_empty() {
+            self.candidate_models = Some(models);
+        }
+        self
+    }
+}
+
+fn build_candidate_models(
+    provider_id: &str,
+    base_url: &str,
+    vision_only: bool,
+) -> Vec<CandidateModel> {
+    let candidates: Vec<blazer_common::llm::DirectProviderCatalogEntry> =
+        blazer_common::models_dev::cached_entries()
+            .into_iter()
+            .chain(blazer_common::models_dev::baked_snapshot())
+            .collect();
+    let Some(entry) = backend::select_catalog_enrichment(provider_id, base_url, &candidates) else {
+        return Vec::new();
+    };
+    entry
+        .models
+        .iter()
+        .filter(|model| {
+            if vision_only {
+                *entry.model_vision_support.get(*model).unwrap_or(&false)
+            } else {
+                true
+            }
+        })
+        .map(|model| CandidateModel {
+            id: model.clone(),
+            vision: entry.model_vision_support.get(model).copied(),
+            context: entry.model_context_sizes.get(model).copied(),
+        })
+        .collect()
 }
 
 fn normalize_inline_text(value: &str) -> String {
@@ -1326,20 +1376,56 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
     let mut workloads = serde_json::Map::new();
     workloads.insert(
         "llm".into(),
-        serde_json::to_value(WorkloadCapability::from_handle(&active)).unwrap(),
+        serde_json::to_value(
+            WorkloadCapability::from_handle(&active)
+                .with_candidate_models(build_candidate_models(
+                    &active.id, &active.config.base_url, false,
+                )),
+        )
+        .unwrap(),
     );
     workloads.insert(
         "fim".into(),
-        serde_json::to_value(WorkloadCapability::from_handle(&fim)).unwrap(),
+        serde_json::to_value(
+            WorkloadCapability::from_handle(&fim)
+                .with_candidate_models(build_candidate_models(
+                    &fim.id, &fim.config.base_url, false,
+                )),
+        )
+        .unwrap(),
     );
     workloads.insert(
         "vision".into(),
-        serde_json::to_value(WorkloadCapability::from_handle(&vision)).unwrap(),
+        serde_json::to_value(
+            WorkloadCapability::from_handle(&vision)
+                .with_candidate_models(build_candidate_models(
+                    &vision.id, &vision.config.base_url, true,
+                )),
+        )
+        .unwrap(),
     );
     if let Ok(ocr) = state.backend.ocr_provider_handle().await {
         workloads.insert(
             "ocr".into(),
-            serde_json::to_value(WorkloadCapability::from_handle(&ocr)).unwrap(),
+            serde_json::to_value(
+                WorkloadCapability::from_handle(&ocr)
+                    .with_candidate_models(build_candidate_models(
+                        &ocr.id, &ocr.config.base_url, false,
+                    )),
+            )
+            .unwrap(),
+        );
+    }
+    if let Ok(title) = state.backend.title_provider_handle().await {
+        workloads.insert(
+            "title".into(),
+            serde_json::to_value(
+                WorkloadCapability::from_handle(&title)
+                    .with_candidate_models(build_candidate_models(
+                        &title.id, &title.config.base_url, false,
+                    )),
+            )
+            .unwrap(),
         );
     }
 
