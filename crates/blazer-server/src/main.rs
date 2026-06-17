@@ -4635,6 +4635,7 @@ async fn handle_client_message(
                             tool_name,
                             args,
                             requires_approval,
+                            risk_warning,
                         } => {
                             let handle = state_c.session_manager.get(&sid).await;
                             let client_runs =
@@ -4645,6 +4646,7 @@ async fn handle_client_message(
                                 name: tool_name.clone(),
                                 args,
                                 requires_approval,
+                                risk_warning,
                                 session_id: sid,
                             };
 

@@ -70,6 +70,7 @@ impl MockAgent {
                         tool_name: tool_call.tool.name().to_string(),
                         args: tool_call.args.clone(),
                         requires_approval: tool_call.requires_approval,
+                        risk_warning: None,
                     })
                     .await;
 

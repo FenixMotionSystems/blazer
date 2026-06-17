@@ -1093,6 +1093,7 @@ impl App {
                 tool_name,
                 args,
                 requires_approval,
+                risk_warning,
             } => {
                 // Update sub-agent activity display
                 if let Some(s) = self.sessions.get_mut(session_id) {

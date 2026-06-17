@@ -1520,6 +1520,7 @@ impl Agent {
                         tool_name: call.name.clone(),
                         args: tool_request_args,
                         requires_approval,
+                        risk_warning: None,
                     })
                     .await;
 
