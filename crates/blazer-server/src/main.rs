@@ -1264,6 +1264,7 @@ async fn main() -> Result<()> {
         .route("/api/coder/jobs/:id/cancel", post(cancel_coder_job_handler))
         // Account management (protected: only an authenticated admin can manage keys).
         .route("/api/auth/me", get(auth_me_handler))
+        .route("/api/auth/refresh", post(auth_refresh_handler))
         .route(
             "/api/auth/api-keys",
             get(list_api_keys_handler).post(create_api_key_handler),
@@ -3703,6 +3704,28 @@ async fn auth_me_handler(
             StatusCode::UNAUTHORIZED,
             axum::Json(serde_json::json!({ "error": "unauthenticated" })),
         ),
+    }
+}
+
+async fn auth_refresh_handler(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    let token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("")
+        .to_string();
+    let store = state.accounts.read().await;
+    match store.refresh_session(&token) {
+        Some((jwt, exp)) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({ "token": jwt, "expiresAt": exp, "exp": exp })),
+        )
+            .into_response(),
+        // An API-key caller (no JWT) just keeps its key; nothing to refresh.
+        None => (StatusCode::NO_CONTENT, ()).into_response(),
     }
 }
 

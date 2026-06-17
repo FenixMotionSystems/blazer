@@ -1,7 +1,7 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
-  import { conn, directBaseUrl, isServerMode as isServerConnectionMode, persistConfig, probeServer, refreshBackendModels, refreshDirectModels, selectBackend } from '$lib/stores/connection.svelte';
+  import { conn, directBaseUrl, isServerMode as isServerConnectionMode, persistConfig, probeServer, refreshBackendModels, refreshDirectModels, selectBackend, effectiveServerUrl } from '$lib/stores/connection.svelte';
 
   let { tone = 'chat' }: { tone?: 'chat' | 'coder' } = $props();
 
@@ -102,7 +102,7 @@
 
   const endpointLabel = $derived.by(() => {
     if (isServerMode) {
-      return activeProvider?.baseUrl ?? conn.config.serverUrl;
+      return activeProvider?.baseUrl ?? effectiveServerUrl();
     }
     return directBaseUrl() || (app.locale === 'en' ? 'No endpoint' : 'Sin endpoint');
   });

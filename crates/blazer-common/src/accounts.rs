@@ -252,6 +252,16 @@ impl AccountStore {
         issue_jwt(&self.jwt_secret, &account.username, &account.role).ok()
     }
 
+    /// Re-issue a JWT for the holder of an already-valid JWT (sliding session).
+    /// Returns None if the token is invalid/expired or no secret is set.
+    pub fn refresh_session(&self, token: &str) -> Option<(String, i64)> {
+        if self.jwt_secret.is_empty() {
+            return None;
+        }
+        let claims = validate_jwt(&self.jwt_secret, token)?;
+        issue_jwt(&self.jwt_secret, &claims.sub, &claims.role).ok()
+    }
+
     /// Resolve a bearer token: a valid JWT, or a matching API key hash.
     pub fn authenticate(&self, token: &str) -> Option<Authenticated> {
         // 1. JWT
@@ -392,5 +402,19 @@ mod tests {
         assert_eq!(loaded.accounts.len(), 1);
         assert!(loaded.login("admin", "longenoughpw").is_some());
         assert!(!loaded.jwt_secret.is_empty());
+    }
+
+    #[test]
+    fn refresh_session_issues_a_new_valid_token() {
+        let mut store = AccountStore::default();
+        store.create_admin("admin", "password1").unwrap();
+        let (jwt, _exp) = store.login("admin", "password1").unwrap();
+        // A valid token can be refreshed into another valid token for the same user.
+        let (fresh, _fresh_exp) = store.refresh_session(&jwt).expect("refresh ok");
+        let claims = validate_jwt(&store.jwt_secret, &fresh).expect("fresh is valid");
+        assert_eq!(claims.sub, "admin");
+        assert_eq!(claims.role, "admin");
+        // A garbage token cannot be refreshed.
+        assert!(store.refresh_session("not-a-jwt").is_none());
     }
 }

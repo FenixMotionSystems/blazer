@@ -8,6 +8,7 @@
     conn,
     isServerMode as isServerConnectionMode,
     probeServer,
+    effectiveServerUrl,
   } from '$lib/stores/connection.svelte';
   import type { ConnectionMode } from '$lib/types';
 
@@ -54,41 +55,28 @@
   {/if}
 
   {#if isServerMode}
+    {@const es = app.locale !== 'en'}
     <div class="field">
-      <label class="flabel" for="srv-url">{copy.serverUrl}</label>
-      <div class="input-row">
-        <input
-          id="srv-url"
-          class="finput"
-          bind:value={conn.config.serverUrl}
-          placeholder="http://localhost:8080"
-        />
-        <button
-          class="test-btn"
-          onclick={probeServer}
-          disabled={conn.status === 'connecting'}
-        >
-          {conn.status === 'connecting' ? '…' : copy.test}
-        </button>
-      </div>
-      <div
-        class="conn-status"
-        class:s-ok={conn.status === 'connected'}
-        class:s-err={conn.status === 'error'}
-        class:s-busy={conn.status === 'connecting'}
-      >
-        {#if conn.status === 'idle'}        —
-        {:else if conn.status === 'connecting'} {copy.connecting}
-        {:else if conn.status === 'connected'} {copy.connected}
-        {:else if conn.status === 'error'}     {conn.statusMsg}
+      <label class="flabel">{es ? 'Estado de conexión' : 'Connection status'}</label>
+      <div class="status-badge-container">
+        <span class="status-badge" class:status-connected={conn.status === 'connected'} class:status-error={conn.status === 'error'} class:status-connecting={conn.status === 'connecting'}>
+          <span class="status-dot"></span>
+          {#if conn.status === 'idle'}
+            {es ? 'Desconectado' : 'Disconnected'}
+          {:else if conn.status === 'connecting'}
+            {copy.connecting}
+          {:else if conn.status === 'connected'}
+            {es ? 'Conectado a' : 'Connected to'} <code class="url-text">{effectiveServerUrl()}</code>
+          {:else if conn.status === 'error'}
+            {es ? 'Error de conexión a' : 'Connection error to'} <code class="url-text">{effectiveServerUrl()}</code>
+          {/if}
+        </span>
+        {#if conn.status === 'error'}
+          <div class="conn-status s-err" style="font-size: 11px;">{conn.statusMsg}</div>
         {/if}
       </div>
-      <div class="hint-box">
-        {app.locale === 'en'
-          ? 'Use the same mode for localhost, LAN, Tailscale, VPN, or any remote server URL.'
-          : 'Usa el mismo modo tanto para localhost como para LAN, Tailscale, VPN o cualquier URL remota del server.'}
-      </div>
     </div>
+
     <div class="field">
       <label class="flabel" for="api-token">API token</label>
       <div class="input-row">
@@ -104,6 +92,40 @@
         </button>
       </div>
     </div>
+
+    <details class="adv-details">
+      <summary class="adv-summary">
+        <svg class="summary-arrow" viewBox="0 0 16 16" fill="currentColor">
+          <path fill-rule="evenodd" d="M4.646 1.646a.5.5 0 0 1 .708 0l6 6a.5.5 0 0 1 0 .708l-6 6a.5.5 0 0 1-.708-.708L10.293 8 4.646 2.354a.5.5 0 0 1 0-.708z"/>
+        </svg>
+        {es ? 'Configuración avanzada' : 'Advanced settings'}
+      </summary>
+      <div class="adv-content">
+        <div class="field">
+          <label class="flabel" for="srv-url">{copy.serverUrl}</label>
+          <div class="input-row">
+            <input
+              id="srv-url"
+              class="finput"
+              bind:value={conn.config.serverUrl}
+              placeholder="http://localhost:8080"
+            />
+            <button
+              class="test-btn"
+              onclick={probeServer}
+              disabled={conn.status === 'connecting'}
+            >
+              {conn.status === 'connecting' ? '…' : copy.test}
+            </button>
+          </div>
+          <div class="hint-box">
+            {es
+              ? 'Usa el mismo modo tanto para localhost como para LAN, Tailscale, VPN o cualquier URL remota del server.'
+              : 'Use the same mode for localhost, LAN, Tailscale, VPN, or any remote server URL.'}
+          </div>
+        </div>
+      </div>
+    </details>
   {/if}
 
   {#if SUPPORTS_DIRECT_PROVIDER && conn.config.mode === 'direct'}
@@ -199,3 +221,93 @@
     </div>
   {/if}
 </section>
+
+<style>
+  .status-badge-container {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+  .status-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border-radius: 20px;
+    background: var(--bg);
+    border: 1px solid var(--border-2);
+    font-size: 12.5px;
+    color: var(--text-2);
+    word-break: break-all;
+  }
+  .status-dot {
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    background: var(--text-3);
+    flex-shrink: 0;
+    transition: all 0.2s;
+  }
+  .status-connected .status-dot {
+    background: var(--green);
+    box-shadow: 0 0 6px rgba(74,222,128,0.5);
+  }
+  .status-error .status-dot {
+    background: var(--red);
+    box-shadow: 0 0 6px rgba(248,113,113,0.5);
+  }
+  .status-connecting .status-dot {
+    background: var(--yellow);
+    box-shadow: 0 0 6px rgba(234,179,8,0.5);
+  }
+  .url-text {
+    font-family: var(--font-mono, monospace);
+    font-size: 11.5px;
+    color: var(--text);
+    background: var(--surface-2);
+    padding: 2px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+  }
+  
+  /* Advanced details collapsible */
+  .adv-details {
+    margin-top: 16px;
+    border-top: 1px dashed var(--border);
+    padding-top: 12px;
+  }
+  .adv-summary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-3);
+    cursor: pointer;
+    user-select: none;
+    list-style: none;
+    outline: none;
+    transition: color 0.15s;
+  }
+  .adv-summary::-webkit-details-marker {
+    display: none;
+  }
+  .adv-summary:hover {
+    color: var(--text-2);
+  }
+  .summary-arrow {
+    width: 10px;
+    height: 10px;
+    color: var(--text-3);
+    transition: transform 0.2s;
+    flex-shrink: 0;
+  }
+  .adv-details[open] .summary-arrow {
+    transform: rotate(90deg);
+  }
+  .adv-content {
+    margin-top: 12px;
+  }
+</style>

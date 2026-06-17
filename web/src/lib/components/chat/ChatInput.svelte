@@ -4,7 +4,7 @@
   import AttachPopover      from '$lib/components/ui/AttachPopover.svelte';
   import { sendChatMessage, stopGeneration } from '$lib/stores/ws.svelte';
   import { app, ensureCanvasState, requestChatSearchFocus, ensureActiveChatSessionId, updateActiveChatSession } from '$lib/stores/app.svelte';
-  import { conn, serverAssetUrl, serverFetch } from '$lib/stores/connection.svelte';
+  import { conn, serverAssetUrl, serverFetch, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import type { AttachType, Attachment } from '$lib/types';
 
   let text = $state('');
@@ -55,7 +55,7 @@
   function attachmentPreviewUrl(att: Attachment): string | undefined {
     if (att.previewUrl) return serverAssetUrl(att.previewUrl);
     if (!att.id || !app.activeChatId) return undefined;
-    const base = conn.config.serverUrl.replace(/\/$/, '');
+    const base = effectiveServerUrl();
     return serverAssetUrl(`${base}/api/files/download/${app.activeChatId}/${att.id}`);
   }
   function previewAtt(att: Attachment) {
@@ -81,7 +81,7 @@
     }
 
     try {
-      const res = await serverFetch(`${conn.config.serverUrl.replace(/\/$/, '')}/api/files/upload/${sessionId}`, {
+      const res = await serverFetch(`${effectiveServerUrl()}/api/files/upload/${sessionId}`, {
         method: 'POST',
         body: formData
       });
@@ -97,7 +97,7 @@
           mimeType: f.mimeType ?? f.mime_type,
           kind: f.kind,
           relativePath: f.relativePath ?? f.relative_path,
-          previewUrl: id ? `${conn.config.serverUrl.replace(/\/$/, '')}/api/files/download/${sessionId}/${id}` : undefined,
+          previewUrl: id ? `${effectiveServerUrl()}/api/files/download/${sessionId}/${id}` : undefined,
         });
       }
     } catch (err) {

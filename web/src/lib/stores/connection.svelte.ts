@@ -304,9 +304,20 @@ export function applyDirectPreset(presetId: string): void {
   }
 }
 
+/** Effective server base URL: an explicit override wins, else the page origin
+ *  (the web is served by the server, so same-origin is the default). */
+export function effectiveServerUrl(): string {
+  const override = conn.config.serverUrl?.trim();
+  if (override) return override.replace(/\/$/, '');
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return window.location.origin;
+  }
+  return '';
+}
+
 function serverBaseUrl(): string | null {
   if (!isServerMode()) return null;
-  return normalizeUrl(conn.config.serverUrl);
+  return effectiveServerUrl();
 }
 
 /** Extract the most informative error string from a failed Response.
@@ -558,7 +569,7 @@ export async function probeServer(): Promise<void> {
 
   const url = conn.config.mode === 'direct'
     ? null
-    : `${conn.config.serverUrl}/api/capabilities`;
+    : `${effectiveServerUrl()}/api/capabilities`;
 
   if (!url) {
     // direct provider — assume full chat capability, no server features
@@ -580,7 +591,7 @@ export async function probeServer(): Promise<void> {
     conn.status = 'connected';
     conn.directModels = [];
     try {
-      await refreshProviderCatalog(normalizeUrl(conn.config.serverUrl));
+      await refreshProviderCatalog(effectiveServerUrl());
     } catch {
       // Keep built-in web presets if the server does not expose the catalog.
     }

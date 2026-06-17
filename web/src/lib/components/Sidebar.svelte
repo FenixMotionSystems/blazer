@@ -2,7 +2,7 @@
   import { copyFor } from '$lib/i18n';
   import { APP_HOST } from '$lib/runtime';
   import { app, loadChatSession, startNewChat, toggleLocale, removeChatSession }  from '$lib/stores/app.svelte';
-  import { conn, isServerMode as isServerConnectionMode } from '$lib/stores/connection.svelte';
+  import { conn, isServerMode as isServerConnectionMode, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte';
 
   let searchInput = $state<HTMLInputElement | null>(null);
@@ -33,7 +33,7 @@
     if (conn.status === 'connected')    return conn.caps.agentModel !== '—' ? conn.caps.agentModel : 'Connected';
     if (conn.status === 'error')        return 'Connection error';
     if (conn.status === 'connecting')   return 'Connecting…';
-    return conn.config.serverUrl.replace('http://', '').replace('https://', '');
+    return effectiveServerUrl().replace('http://', '').replace('https://', '');
   });
 
   const filteredChatSessions = $derived.by(() => {

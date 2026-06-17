@@ -8,6 +8,7 @@
     updateBackendConfig,
     updateBackendRoutes,
     serverFetch,
+    effectiveServerUrl,
   } from '$lib/stores/connection.svelte';
   import ModelPicker from './ModelPicker.svelte';
 
@@ -157,7 +158,7 @@
     const v = parseInt(modelContextDraft, 10);
     if (!Number.isFinite(v) || v <= 0) return;
     if (!backendProviderDraft || !backendModelDraft) return;
-    const baseUrl = conn.config.serverUrl.replace(/\/$/, '');
+    const baseUrl = effectiveServerUrl();
     try {
       const res = await serverFetch(`${baseUrl}/api/backend/set-model-context`, {
         method: 'POST',
@@ -176,7 +177,7 @@
 
   async function clearModelContext() {
     if (!backendProviderDraft || !backendModelDraft) return;
-    const baseUrl = conn.config.serverUrl.replace(/\/$/, '');
+    const baseUrl = effectiveServerUrl();
     try {
       const res = await serverFetch(`${baseUrl}/api/backend/set-model-context`, {
         method: 'POST',

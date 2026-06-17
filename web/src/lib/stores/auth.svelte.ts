@@ -13,6 +13,7 @@ import {
   persistConfig,
   serverFetch,
   setUnauthorizedHandler,
+  effectiveServerUrl,
 } from './connection.svelte';
 
 export type AuthGate = 'unknown' | 'setup' | 'login' | 'authed';
@@ -28,7 +29,7 @@ export const auth = $state({
 });
 
 function serverBase(): string {
-  return (conn.config.serverUrl ?? '').trim().replace(/\/+$/, '');
+  return effectiveServerUrl();
 }
 
 /** Persist a freshly obtained token where every server call already looks for it. */
@@ -79,6 +80,20 @@ export async function refreshAuthGate(): Promise<void> {
         auth.username = body.username ?? '';
       } catch { /* username is cosmetic */ }
       auth.gate = 'authed';
+
+      // Best-effort session sliding refresh
+      try {
+        const r = await fetch(`${base}/api/auth/refresh`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}` },
+        });
+        if (r.ok) {
+          const body = (await r.json()) as { token?: string };
+          if (body.token) storeToken(body.token);
+        }
+      } catch {
+        /* keep existing token; refresh is best-effort */
+      }
     } else {
       auth.gate = 'login';
     }
