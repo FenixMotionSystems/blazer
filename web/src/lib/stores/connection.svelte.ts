@@ -487,6 +487,11 @@ export async function updateBackendRoutes(patch: {
   visionProviderId?: string;
   oracleProviderId?: string;
   ocrProviderId?: string;
+  fimModel?: string;
+  visionModel?: string;
+  oracleModel?: string;
+  ocrModel?: string;
+  titleModel?: string;
 }): Promise<void> {
   const baseUrl = serverBaseUrl();
   if (!baseUrl) return;

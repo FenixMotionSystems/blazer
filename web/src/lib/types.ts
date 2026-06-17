@@ -15,6 +15,16 @@ export interface ServerCapabilities {
   fimModel?:   string;
   visionModel?: string;
   oracleModel?: string;
+  workloads?:  Record<string, WorkloadCapability>;
+}
+
+export interface WorkloadCapability {
+  providerId:      string;
+  activeModel?:    string;
+  models:          string[];
+  visionSupported: boolean;
+  contextSize:     number;
+  candidateModels?: Array<{ id: string; vision?: boolean; context?: number }>;
 }
 
 export interface ConnectionConfig {
@@ -55,6 +65,12 @@ export interface BackendState {
   configuredVisionProviderId?: string;
   configuredOracleProviderId?: string;
   configuredOcrProviderId?:  string;
+  configuredTitleProviderId?: string;
+  configuredFimModel?:       string;
+  configuredVisionModel?:    string;
+  configuredOracleModel?:    string;
+  configuredOcrModel?:       string;
+  configuredTitleModel?:     string;
   providers:                 BackendProvider[];
 }
 
