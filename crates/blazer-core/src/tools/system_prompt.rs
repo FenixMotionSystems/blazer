@@ -192,6 +192,22 @@ pub fn prompt_tools_from_host_manifest(manifest: Option<&str>) -> Vec<ToolType> 
     tools
 }
 
+/// Filters `ImageAnalysis` from the prompt tool list based on vision gating.
+///
+/// The tool is listed **only when** a vision binding is configured (runtime present)
+/// **and** the active model lacks native vision (delegation scenario). When the model
+/// can see images natively, images go straight to the model as content blocks — no
+/// separate tool needed.
+pub fn filter_image_analysis_tool(
+    tools: &mut Vec<ToolType>,
+    vision_configured: bool,
+    model_has_vision: bool,
+) {
+    if !vision_configured || model_has_vision {
+        tools.retain(|t| !matches!(t, ToolType::ImageAnalysis));
+    }
+}
+
 /// Returns the full tool + environment block to prepend to every system prompt.
 ///
 /// Teaches the model the <tool_call> format, lists all available tools,
@@ -359,5 +375,34 @@ mod tests {
         assert!(tools.contains(&ToolType::BrowserOpen));
         assert!(tools.contains(&ToolType::BrowserScreenshot));
         crate::tools::browser::disable_browser();
+    }
+
+    #[test]
+    fn image_analysis_hidden_when_model_has_vision() {
+        let mut tools = vec![ToolType::Bash, ToolType::ImageAnalysis, ToolType::Grep];
+        filter_image_analysis_tool(&mut tools, true, true);
+        assert!(!tools.contains(&ToolType::ImageAnalysis));
+        assert!(tools.contains(&ToolType::Bash));
+    }
+
+    #[test]
+    fn image_analysis_shown_when_vision_configured_and_model_lacks_vision() {
+        let mut tools = vec![ToolType::Bash, ToolType::ImageAnalysis, ToolType::Grep];
+        filter_image_analysis_tool(&mut tools, true, false);
+        assert!(tools.contains(&ToolType::ImageAnalysis));
+    }
+
+    #[test]
+    fn image_analysis_hidden_when_no_vision_binding_configured() {
+        let mut tools = vec![ToolType::Bash, ToolType::ImageAnalysis, ToolType::Grep];
+        filter_image_analysis_tool(&mut tools, false, false);
+        assert!(!tools.contains(&ToolType::ImageAnalysis));
+    }
+
+    #[test]
+    fn image_analysis_hidden_when_no_vision_binding_even_if_model_lacks_vision() {
+        let mut tools = vec![ToolType::Bash, ToolType::ImageAnalysis, ToolType::Grep];
+        filter_image_analysis_tool(&mut tools, false, true);
+        assert!(!tools.contains(&ToolType::ImageAnalysis));
     }
 }

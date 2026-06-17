@@ -254,6 +254,57 @@ pub async fn import_session_handler(
 }
 
 // ---------------------------------------------------------------------------
+// POST /api/sessions/:id/rename
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Deserialize)]
+pub struct RenameRequest {
+    pub title: String,
+}
+
+/// Rename a session and lock the title so auto-naming never overrides it.
+pub async fn rename_session_handler(
+    State(state): State<Arc<crate::AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<RenameRequest>,
+) -> impl IntoResponse {
+    if !is_safe_session_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid session id" })),
+        )
+            .into_response();
+    }
+    let title = body.title.trim().to_string();
+    if title.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "title must not be empty" })),
+        )
+            .into_response();
+    }
+    let dir = sessions_dir(&state.config);
+    let mut store = match blazer_core::SessionStore::new_in_dir(&dir, &id) {
+        Ok(store) => store,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+    if let Err(e) = store.append_locked_title(&title) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    (StatusCode::OK, Json(json!({ "title": title }))).into_response()
+}
+
+// ---------------------------------------------------------------------------
 // Archive helpers
 // ---------------------------------------------------------------------------
 

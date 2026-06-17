@@ -27,7 +27,7 @@ use blazer_common::{
 use blazer_core::lsp::hook::LspDiagnosticsHook;
 use blazer_core::{
     find_project_root, load_protocol_session, load_protocol_sessions, run_git,
-    sanitize_session_preview, sanitize_session_title, session_metadata_refresh_due, AgentBuilder,
+    sanitize_session_preview, sanitize_session_title, session_has_locked_title, AgentBuilder,
     AgentMessage, PermissionMode, SessionStore, WorkspaceChangeHook, Worktree, WorktreeManager,
     WorktreeStatus,
 };
@@ -73,6 +73,7 @@ use host_capabilities::{build_host_capabilities_manifest, build_host_capabilitie
 use session_manager::{AgentHandle, SessionManager};
 use sessions::{
     delete_session_handler, export_session_handler, import_session_handler, list_sessions_handler,
+    rename_session_handler,
 };
 
 /// Returns the sessions base directory from config.
@@ -774,11 +775,15 @@ async fn ensure_session_metadata(
     surface: ClientSurface,
 ) -> Result<()> {
     let dir = sessions_dir_for_surface(&state.config, Some(surface));
-    let refresh_due_by_count = session_metadata_refresh_due(&dir, &session_id);
     let Some((session, messages)) = load_protocol_session(&dir, &session_id)? else {
         return Ok(());
     };
     if session.ephemeral {
+        return Ok(());
+    }
+
+    // Name-once: if the title is user-locked, never auto-regenerate.
+    if session_has_locked_title(&dir, &session_id) {
         return Ok(());
     }
 
@@ -808,13 +813,13 @@ async fn ensure_session_metadata(
     };
     let first_user_for_fallback = first_user.unwrap_or(representative_user);
 
-    if !refresh_due_by_count
-        && !metadata_needs_refresh(
-            &session.name,
-            session.preview.as_deref(),
-            first_user_for_fallback,
-        )
-    {
+    // Name-once: only generate metadata when the session has no usable title yet.
+    // Once a real title exists (LLM-generated or user-set), return early.
+    if !metadata_needs_refresh(
+        &session.name,
+        session.preview.as_deref(),
+        first_user_for_fallback,
+    ) {
         return Ok(());
     }
 
@@ -1131,6 +1136,7 @@ async fn main() -> Result<()> {
         .route("/api/sessions", get(list_sessions_handler))
         .route("/api/sessions/:id", delete(delete_session_handler))
         .route("/api/sessions/:id/export", get(export_session_handler))
+        .route("/api/sessions/:id/rename", post(rename_session_handler))
         .route("/api/sessions/import", post(import_session_handler))
         // Session sync ("git remote for sessions"): per-slug push/pull.
         .route("/api/sync", get(sync::list_slugs_handler))

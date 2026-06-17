@@ -87,6 +87,8 @@ pub enum SessionEntry {
         mode: Option<String>,
         #[serde(default)]
         ephemeral: Option<bool>,
+        #[serde(default)]
+        title_locked: Option<bool>,
         ts: String,
     },
     Compaction {
@@ -390,6 +392,7 @@ impl SessionStore {
             preview,
             mode,
             ephemeral: None,
+            title_locked: None,
             ts: now_ts(),
         })
     }
@@ -400,6 +403,46 @@ impl SessionStore {
             preview: None,
             mode: None,
             ephemeral: Some(ephemeral),
+            title_locked: None,
+            ts: now_ts(),
+        })
+    }
+
+    /// Append a locked title set by the user. Once set, `ensure_session_metadata`
+    /// will never auto-regenerate the title for this session.
+    pub fn append_locked_title(&mut self, title: &str) -> anyhow::Result<()> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let title = Some(trimmed.to_owned());
+
+        // Keep index in sync.
+        let session_id = self
+            .path
+            .parent()
+            .and_then(|dir| dir.file_name())
+            .and_then(|value| value.to_str())
+            .unwrap_or("");
+        let base_dir = self
+            .path
+            .parent()
+            .and_then(|dir| dir.parent())
+            .unwrap_or_else(|| Path::new("."));
+        let _ = update_session_index_in_dir(
+            base_dir,
+            session_id,
+            None,
+            title.as_deref(),
+            None,
+        );
+
+        self.append(&SessionEntry::SessionMeta {
+            title,
+            preview: None,
+            mode: None,
+            ephemeral: None,
+            title_locked: Some(true),
             ts: now_ts(),
         })
     }
@@ -719,6 +762,26 @@ pub fn session_has_generated_meta(base_dir: &Path, session_id: &str) -> bool {
                 entry,
                 SessionEntry::SessionMeta { title: Some(t), .. }
                     if sanitize_session_title(t).is_some()
+            )
+        })
+    })
+}
+
+/// Returns true if the JSONL contains a `SessionMeta` entry with `title_locked: true`.
+/// Locked titles (set by the user via /rename) are never auto-regenerated.
+pub fn session_has_locked_title(base_dir: &Path, session_id: &str) -> bool {
+    let path = session_file_path(base_dir, session_id);
+    if !path.exists() {
+        return false;
+    }
+    load_entries_from_path(&path).ok().is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            matches!(
+                entry,
+                SessionEntry::SessionMeta {
+                    title_locked: Some(true),
+                    ..
+                }
             )
         })
     })
@@ -1313,6 +1376,7 @@ fn protocol_session_from_entries(
                 preview: meta_preview,
                 mode: meta_mode,
                 ephemeral: meta_ephemeral,
+                title_locked: _,
                 ts,
             } => {
                 if let Some(value) = meta_ephemeral {
@@ -1758,5 +1822,74 @@ mod title_sanitizer_tests {
     #[test]
     fn still_rejects_template_placeholders() {
         assert!(sanitize_session_title("<TITLE>2-6 word title</TITLE>").is_none());
+    }
+}
+
+#[cfg(test)]
+mod locked_title_tests {
+    use super::*;
+
+    #[test]
+    fn append_locked_title_persists_lock() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let session_id = "550e8400-e29b-41d4-a716-446655440000";
+        let mut store = SessionStore::new_in_dir(dir.path(), session_id).unwrap();
+
+        // First, create a session start entry
+        store
+            .append(&SessionEntry::SessionStart {
+                session_id: session_id.to_string(),
+                project_dir: None,
+                ts: now_ts(),
+            })
+            .unwrap();
+
+        // Now append a locked title
+        store.append_locked_title("My Custom Title").unwrap();
+
+        // Verify the locked title is detected
+        assert!(session_has_locked_title(dir.path(), session_id));
+    }
+
+    #[test]
+    fn session_without_lock_is_not_locked() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let session_id = "550e8400-e29b-41d4-a716-446655440001";
+        let mut store = SessionStore::new_in_dir(dir.path(), session_id).unwrap();
+
+        store
+            .append(&SessionEntry::SessionStart {
+                session_id: session_id.to_string(),
+                project_dir: None,
+                ts: now_ts(),
+            })
+            .unwrap();
+
+        // Append a regular (non-locked) title
+        store
+            .append_metadata(Some("Regular Title"), Some("preview"), None)
+            .unwrap();
+
+        // Should NOT be locked
+        assert!(!session_has_locked_title(dir.path(), session_id));
+    }
+
+    #[test]
+    fn append_locked_title_rejects_empty() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let session_id = "550e8400-e29b-41d4-a716-446655440002";
+        let mut store = SessionStore::new_in_dir(dir.path(), session_id).unwrap();
+
+        store
+            .append(&SessionEntry::SessionStart {
+                session_id: session_id.to_string(),
+                project_dir: None,
+                ts: now_ts(),
+            })
+            .unwrap();
+
+        // Empty title should be a no-op
+        store.append_locked_title("  ").unwrap();
+        assert!(!session_has_locked_title(dir.path(), session_id));
     }
 }

@@ -2596,7 +2596,8 @@ impl App {
                          /ask /a <profile> <pregunta> — Consultar a un oráculo (subagente) sin escribir la tool call\n\
                          /computer-use /cu — Toggle computer-use tools (screenshot, mouse, keyboard); también --computer-use al lanzar\n\
                          /browser /br      — Toggle browser tools (headed Chromium automation); también --browser al lanzar\n\
-                         /help /h /?    — Este mensaje\n\n\
+                         /help /h /?    — Este mensaje\n\
+                         /rename <title> — Renombrar la sesión actual (fijo, no se sobreescribe)\n\n\
                          Modos:\n\
                          chat           — Según tool_permissions.json\n\
                          ask            — Pide confirmación UI para cada herramienta\n\
@@ -2611,6 +2612,47 @@ impl App {
                          mode_name
                       );
                 self.push_system_message(content);
+            }
+            "/rename" | "/rn" => {
+                let new_title = if parts.len() > 1 {
+                    parts[1..].join(" ")
+                } else {
+                    String::new()
+                };
+                let new_title = new_title.trim().to_string();
+                if new_title.is_empty() {
+                    self.push_system_message("Uso: /rename <nuevo título>".to_string());
+                } else if let Some(s) = self.active_session_mut() {
+                    let session_id = s.id.clone();
+                    let store_dir = std::env::current_dir()
+                        .ok()
+                        .map(|cwd| blazer_core::blazer_sessions_dir_for_project(&cwd))
+                        .unwrap_or_else(|| blazer_core::blazer_sessions_dir_for_project(std::path::Path::new(".")));
+                    match blazer_core::SessionStore::new_in_dir(&store_dir, &session_id) {
+                        Ok(mut store) => {
+                            if let Err(e) = store.append_locked_title(&new_title) {
+                                self.push_system_message(format!(
+                                    "No se pudo guardar el título: {}",
+                                    e
+                                ));
+                            } else {
+                                if let Some(ref mut session) = s.session {
+                                    session.title = Some(new_title.clone());
+                                }
+                                self.push_system_message(format!(
+                                    "Título fijado: {}",
+                                    new_title
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            self.push_system_message(format!(
+                                "No se pudo abrir la sesión: {}",
+                                e
+                            ));
+                        }
+                    }
+                }
             }
             _ => {}
         }

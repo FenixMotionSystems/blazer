@@ -3600,9 +3600,10 @@ impl AgentBuilder {
                 )
             });
         }
-        // If the current model already supports vision natively, hide image_analysis:
-        // the model can see images as content blocks directly and doesn't need to
-        // call a separate tool to describe them.
+        // Gate image_analysis: only expose when a vision binding is configured
+        // AND the model lacks native vision (delegation scenario). When the model
+        // can see images natively, images go straight to the model as content
+        // blocks — no need for a separate tool.
         let model_has_vision = native_vision_supported.unwrap_or_else(|| {
             provider_id
                 .as_deref()
@@ -3610,9 +3611,12 @@ impl AgentBuilder {
                 .map(|cfg| cfg.vision_supported)
                 .unwrap_or(false)
         });
-        if model_has_vision {
-            prompt_tools.retain(|t| !matches!(t, ToolType::ImageAnalysis));
-        }
+        let vision_configured = image_analysis_runtime.is_some();
+        crate::tools::system_prompt::filter_image_analysis_tool(
+            &mut prompt_tools,
+            vision_configured,
+            model_has_vision,
+        );
 
         let system_prompt = if config.skills_enabled {
             if let Some(skills_prompt) =
