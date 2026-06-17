@@ -35,6 +35,11 @@ blazer-providers.json
 qa_blazer_*.md
 qa_blazer_*.json
 
+# Integration handoff docs for downstream/closed consumers — kept locally,
+# never in this (public) repo.
+docs/architecture/fenixpad-provider-config-contract.md
+docs/architecture/fim-server-contract.md
+
 # Web build output and dev cache
 /web/build/
 /web/.svelte-kit/
