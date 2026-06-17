@@ -11,7 +11,7 @@ use crate::tui::App;
 use blazer_common::{ChatMessage, MessageRole, ToolStatus, ToolType};
 use ratatui::{
     layout::Rect,
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph, Wrap},
     Frame,
@@ -712,6 +712,19 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         ]));
         current_y += 1;
 
+        // Show risk warning if present
+        let risk_warning = session.and_then(|s| s.pending_approvals.first())
+            .and_then(|a| a.risk_warning.clone());
+        if let Some(ref warning) = risk_warning {
+            lines.push(Line::from(vec![Span::styled(
+                format!("  {}", warning),
+                Style::default()
+                    .fg(Color::Red)
+                    .add_modifier(Modifier::BOLD),
+            )]));
+            current_y += 1;
+        }
+
         // The 3 options — highlighted by approval_selected
         let option_labels: &[(&str, &str)] = &[
             ("1", "Allow once"),
@@ -1018,7 +1031,7 @@ pub fn render_subagent_cards(
 ) {
     use ratatui::{
         layout::{Constraint, Direction, Layout},
-        style::{Modifier, Style},
+    style::{Color, Modifier, Style},
         text::{Line, Span},
         widgets::{Block, Borders, Paragraph},
     };

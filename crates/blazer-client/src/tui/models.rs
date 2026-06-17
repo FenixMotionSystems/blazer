@@ -20,6 +20,7 @@ pub struct PendingApproval {
     pub id: String,
     pub tool_name: String,
     pub args: serde_json::Value,
+    pub risk_warning: Option<String>,
 }
 
 #[derive(Clone, Debug)]

@@ -1140,6 +1140,9 @@ impl App {
                 // is_chat_mode is based on the target session's mode, not the active one
                 let is_chat_mode = matches!(mode.as_str(), "chat" | "question");
                 let needs_approval = match mode.as_str() {
+                    // Risk-graded approval for bash: defer to the agent-provided
+                    // requires_approval (now risk-aware via classify_bash_command).
+                    _ if matches!(tt, ToolType::Bash) => requires_approval,
                     // Ask mode means every normal tool asks every time. ask_user itself
                     // must remain executable or the model cannot ask the user anything.
                     "ask" => !matches!(tt, ToolType::AskUser),
@@ -1317,6 +1320,7 @@ impl App {
                             id: tool_id,
                             tool_name,
                             args,
+                            risk_warning,
                         });
                     } else {
                         let tool_id2 = tool_id.clone();
