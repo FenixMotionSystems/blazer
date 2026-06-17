@@ -33,70 +33,9 @@ impl App {
             .expect("valid blazer-server HTTP client configuration")
     }
 
-    /// Log in to the blazer-server's local-accounts endpoint and return the JWT.
-    /// The login route is public (no bearer), so this uses a bare client rather
-    /// than `server_http_client` (which would attach any stale token). The caller
-    /// persists the token via `store_provider_api_key` for the next turn.
-    pub(super) async fn server_login_request(
-        base_url: &str,
-        username: &str,
-        password: &str,
-    ) -> std::result::Result<String, String> {
-        let url = format!("{}/api/auth/login", base_url.trim_end_matches('/'));
-        let resp = reqwest::Client::new()
-            .post(&url)
-            .json(&serde_json::json!({ "username": username, "password": password }))
-            .timeout(std::time::Duration::from_secs(15))
-            .send()
-            .await
-            .map_err(|e| format!("no se pudo conectar a {url}: {e}"))?;
-        let status = resp.status();
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("respuesta no-JSON del server: {e}"))?;
-        if !status.is_success() {
-            let err = body
-                .get("error")
-                .and_then(|e| e.as_str())
-                .unwrap_or("credenciales inválidas");
-            return Err(err.to_string());
-        }
-        body.get("token")
-            .and_then(|t| t.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| "el server no devolvió un token".to_string())
-    }
-
-    /// Mint a long-lived, revocable API key on the server using a freshly
-    /// obtained JWT. Returns the raw key (shown once by the server).
-    pub(super) async fn server_create_api_key(
-        base_url: &str,
-        jwt: &str,
-        label: &str,
-    ) -> std::result::Result<String, String> {
-        let base = Self::server_http_base_url(base_url);
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
-            .map_err(|e| e.to_string())?;
-        let resp = client
-            .post(format!("{}/api/auth/api-keys", base))
-            .bearer_auth(jwt)
-            .json(&serde_json::json!({ "label": label }))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !resp.status().is_success() {
-            return Err(format!("HTTP {}", resp.status()));
-        }
-        let payload: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-        payload
-            .get("key")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .ok_or_else(|| "missing key in response".to_string())
-    }
+    // The login → mint → store bootstrap now lives in
+    // `blazer_common::login_and_mint_key` (shared by TUI/FenixPad/Nexus). The
+    // `/login` command handler calls it directly; see `app_session_state.rs`.
 
     /// List the sessions stored under a sync slug on the server (the "git remote"
     /// for sessions). Authenticated GET; returns the raw session objects so the
@@ -416,16 +355,7 @@ impl App {
     }
 
     pub(super) fn server_http_base_url(server_url: &str) -> String {
-        let trimmed = server_url.trim().trim_end_matches('/');
-        if trimmed.ends_with("/ws/chat") {
-            return trimmed
-                .trim_end_matches("/ws/chat")
-                .replacen("ws://", "http://", 1)
-                .replacen("wss://", "https://", 1);
-        }
-        trimmed
-            .replacen("ws://", "http://", 1)
-            .replacen("wss://", "https://", 1)
+        blazer_common::normalize_http_base_url(server_url)
     }
 
     pub(super) fn fetch_server_backend_state(
