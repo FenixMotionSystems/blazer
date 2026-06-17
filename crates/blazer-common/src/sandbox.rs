@@ -113,10 +113,45 @@ pub fn normalize_path(path: &Path) -> anyhow::Result<PathBuf> {
 }
 
 pub fn path_is_within(path: &Path, root: &Path) -> bool {
-    match (normalize_path(path), normalize_path(root)) {
-        (Ok(normalized_path), Ok(normalized_root)) => normalized_path.starts_with(&normalized_root),
-        _ => false,
+    // First gate: lexical traversal check (rejects ../../etc/passwd etc.)
+    let (Ok(normalized_path), Ok(normalized_root)) =
+        (normalize_path(path), normalize_path(root)) else {
+        return false;
+    };
+    // If the path exists on disk, resolve symlinks for the real check.
+    if let Ok(canonical_root) = root.canonicalize() {
+        let resolved = if let Ok(canonical_path) = path.canonicalize() {
+            canonical_path
+        } else {
+            // path doesn't exist yet — walk up to the longest existing ancestor
+            let mut ancestor = path.to_path_buf();
+            let mut result = None;
+            loop {
+                if ancestor.exists() {
+                    if let Ok(canonical_ancestor) = ancestor.canonicalize() {
+                        let mut rebuilt = canonical_ancestor;
+                        let relative = path.strip_prefix(&ancestor).unwrap_or(path);
+                        for comp in relative.components() {
+                            rebuilt.push(comp.as_os_str());
+                        }
+                        result = Some(rebuilt);
+                    }
+                    break;
+                }
+                match ancestor.parent() {
+                    Some(parent) if parent != ancestor => ancestor = parent.to_path_buf(),
+                    _ => break,
+                }
+            }
+            match result {
+                Some(r) => r,
+                None => return normalized_path.starts_with(&normalized_root),
+            }
+        };
+        return resolved.starts_with(&canonical_root);
     }
+    // Canonicalization failed — rely on lexical check
+    normalized_path.starts_with(&normalized_root)
 }
 
 pub fn bubblewrap_supported() -> bool {
@@ -344,5 +379,35 @@ mod tests {
         let root = Path::new("/workspaces/abc");
         assert!(path_is_within(&root.join("repo/x"), root));
         assert!(!path_is_within(Path::new("/workspaces/abc/../def"), root));
+    }
+
+    #[test]
+    fn within_check_resolves_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // Create a symlink inside root that points to /etc
+        let link = root.join("escape");
+        std::os::unix::fs::symlink("/etc", &link).unwrap();
+        // Lexically the link is inside root, but after resolution it escapes
+        assert!(
+            !path_is_within(&link, root),
+            "symlink pointing outside root must be rejected"
+        );
+    }
+
+    #[test]
+    fn within_check_allows_symlinks_staying_inside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let subdir = root.join("sub");
+        std::fs::create_dir(&subdir).unwrap();
+        let target = subdir.join("target.txt");
+        std::fs::write(&target, "hello").unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            path_is_within(&link, root),
+            "symlink staying inside root should be allowed"
+        );
     }
 }
