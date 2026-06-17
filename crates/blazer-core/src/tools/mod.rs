@@ -852,7 +852,11 @@ impl ToolExecutor {
             | ToolType::BrowserContent
             | ToolType::BrowserResize
             | ToolType::BrowserConsole
-            | ToolType::BrowserClose => {
+            | ToolType::BrowserClose
+            | ToolType::BrowserSnapshot
+            | ToolType::BrowserClickAx
+            | ToolType::BrowserWaitFor
+            | ToolType::BrowserNetwork => {
                 if !browser::is_browser_enabled() {
                     return Ok(ToolExecutionResult {
                         success: false,
@@ -876,6 +880,10 @@ impl ToolExecutor {
                         ToolType::BrowserResize => browser::browser_resize(args, session).await,
                         ToolType::BrowserConsole => browser::browser_console(args, session).await,
                         ToolType::BrowserClose => browser::browser_close(session).await,
+                        ToolType::BrowserSnapshot => browser::browser_snapshot(args, session).await,
+                        ToolType::BrowserClickAx => browser::browser_click_ax(args, session).await,
+                        ToolType::BrowserWaitFor => browser::browser_wait_for(args, session).await,
+                        ToolType::BrowserNetwork => browser::browser_network(args, session).await,
                         _ => unreachable!(),
                     }
                 }
@@ -895,6 +903,10 @@ impl ToolExecutor {
                         ToolType::BrowserResize => browser::browser_resize(args, session).await,
                         ToolType::BrowserConsole => browser::browser_console(args, session).await,
                         ToolType::BrowserClose => browser::browser_close(session).await,
+                        ToolType::BrowserSnapshot => browser::browser_snapshot(args, session).await,
+                        ToolType::BrowserClickAx => browser::browser_click_ax(args, session).await,
+                        ToolType::BrowserWaitFor => browser::browser_wait_for(args, session).await,
+                        ToolType::BrowserNetwork => browser::browser_network(args, session).await,
                         _ => unreachable!(),
                     }
                 }
