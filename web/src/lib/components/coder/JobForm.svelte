@@ -1,6 +1,6 @@
 <script lang="ts">
   import { app, fetchGithubAccounts, fetchGithubBranches, fetchGithubRepos } from '$lib/stores/app.svelte';
-  import { conn, serverFetch } from '$lib/stores/connection.svelte';
+  import { conn, serverFetch, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import { sendSocketMessage } from '$lib/stores/ws.svelte';
   import { onMount } from 'svelte';
   import { copyFor } from '$lib/i18n';
@@ -93,7 +93,7 @@
   let _githubPollTimer: ReturnType<typeof setInterval> | null = null;
 
   async function connectGitHub() {
-    const baseUrl = conn.config.serverUrl.replace(/\/$/, '');
+    const baseUrl = effectiveServerUrl();
     console.log('[blazer:github] connectGitHub via REST', baseUrl);
 
     // Show device code immediately if we already have one from a previous attempt
@@ -176,7 +176,7 @@
       const uploadSessionId = app.activeChatId ?? crypto.randomUUID();
 
       try {
-        const res = await serverFetch(`${conn.config.serverUrl.replace(/\/$/, '')}/api/files/upload/${uploadSessionId}`, {
+        const res = await serverFetch(`${effectiveServerUrl()}/api/files/upload/${uploadSessionId}`, {
           method: 'POST',
           body: formData
         });

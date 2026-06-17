@@ -13,6 +13,7 @@ import {
   persistConfig,
   serverFetch,
   setUnauthorizedHandler,
+  effectiveServerUrl,
 } from './connection.svelte';
 
 export type AuthGate = 'unknown' | 'setup' | 'login' | 'authed';
@@ -28,7 +29,7 @@ export const auth = $state({
 });
 
 function serverBase(): string {
-  return (conn.config.serverUrl ?? '').trim().replace(/\/+$/, '');
+  return effectiveServerUrl();
 }
 
 /** Persist a freshly obtained token where every server call already looks for it. */

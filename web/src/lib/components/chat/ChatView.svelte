@@ -4,7 +4,7 @@
   import { copyFor } from '$lib/i18n';
   import { app, ensureCanvasState, requestChatSearchFocus } from '$lib/stores/app.svelte';
   import { ws, connectWs, disconnectWs, approveTool, rejectTool, sendRuntimeContext, stopGeneration } from '$lib/stores/ws.svelte';
-  import { conn, isServerMode as isServerConnectionMode, probeServer, serverAssetUrl } from '$lib/stores/connection.svelte';
+  import { conn, isServerMode as isServerConnectionMode, probeServer, serverAssetUrl, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import 'katex/dist/katex.min.css';
   import { renderMarkdown as renderContent, escHtml } from '$lib/markdown';
   import ChatInput           from './ChatInput.svelte';
@@ -77,7 +77,7 @@
   }
 
   function serverBaseUrl() {
-    return conn.config.serverUrl.replace(/\/$/, '');
+    return effectiveServerUrl();
   }
 
   function getAttachmentUrl(att: Attachment) {

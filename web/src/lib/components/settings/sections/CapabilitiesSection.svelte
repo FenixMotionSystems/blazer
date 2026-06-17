@@ -1,7 +1,7 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
-  import { conn, isServerMode as isServerConnectionMode, serverFetch } from '$lib/stores/connection.svelte';
+  import { conn, isServerMode as isServerConnectionMode, serverFetch, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import type { ServerCapabilities } from '$lib/types';
 
   const copy = $derived(copyFor(app.locale));
@@ -20,7 +20,7 @@
   let exaSaving = $state(false);
 
   async function loadExaStatus() {
-    const base = (conn.config.serverUrl ?? '').trim().replace(/\/$/, '');
+    const base = effectiveServerUrl();
     if (!base) return;
     try {
       const res = await serverFetch(`${base}/api/tools/exa-key`);
@@ -30,7 +30,7 @@
 
   async function saveExaKey() {
     if (!exaKey.trim()) return;
-    const base = (conn.config.serverUrl ?? '').trim().replace(/\/$/, '');
+    const base = effectiveServerUrl();
     if (!base) return;
     exaSaving = true;
     try {
@@ -48,7 +48,7 @@
   }
 
   async function clearExaKey() {
-    const base = (conn.config.serverUrl ?? '').trim().replace(/\/$/, '');
+    const base = effectiveServerUrl();
     if (!base) return;
     try {
       const res = await serverFetch(`${base}/api/tools/exa-key`, { method: 'DELETE' });
