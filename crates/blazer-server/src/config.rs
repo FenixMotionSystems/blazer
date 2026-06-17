@@ -487,6 +487,10 @@ pub struct BackendConfig {
     /// the vision provider, then the active provider, when unset.
     #[serde(default)]
     pub ocr_provider: Option<String>,
+    /// Dedicated provider for session-title generation (e.g. a tiny title
+    /// model). Falls back to the active provider when unset.
+    #[serde(default)]
+    pub title_provider: Option<String>,
     /// Credential namespace used in `~/.blazer/auth.json`.
     #[serde(default)]
     pub auth_namespace: Option<String>,
@@ -503,6 +507,7 @@ impl Default for BackendConfig {
             vision_provider: None,
             oracle_provider: None,
             ocr_provider: None,
+            title_provider: None,
             auth_namespace: Some("server".into()),
             allow_outbound_api: false,
         }
@@ -737,6 +742,10 @@ impl Config {
 
     pub fn ocr_provider_id(&self) -> Option<String> {
         self.resolve_provider_id(self.backend.ocr_provider.as_deref())
+    }
+
+    pub fn title_provider_id(&self) -> Option<String> {
+        self.resolve_provider_id(self.backend.title_provider.as_deref())
     }
 
     pub fn auth_namespaces(&self) -> Vec<String> {

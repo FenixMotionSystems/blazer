@@ -71,6 +71,36 @@ impl App {
         }
     }
 
+    pub(super) async fn backend_title(message: String) -> std::result::Result<String, String> {
+        match Self::resolved_connection_mode().as_str() {
+            "server" => {
+                let base = Self::server_http_base_url(&Self::resolved_server_url());
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(45))
+                    .build()
+                    .map_err(|error| error.to_string())?;
+                let mut request = client
+                    .post(format!("{}/api/backend/title", base))
+                    .json(&serde_json::json!({ "message": message }));
+                if let Some(token) = Self::server_api_token() {
+                    request = request.bearer_auth(token);
+                }
+                let response = request.send().await.map_err(|e| e.to_string())?;
+                if !response.status().is_success() {
+                    return Err(format!("HTTP {}", response.status()));
+                }
+                let payload: serde_json::Value =
+                    response.json().await.map_err(|e| e.to_string())?;
+                payload
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .ok_or_else(|| "missing title in response".to_string())
+            }
+            _ => Err("title route requires server mode".to_string()),
+        }
+    }
+
     pub(super) async fn compact_current_session(
         &mut self,
         automatic: bool,

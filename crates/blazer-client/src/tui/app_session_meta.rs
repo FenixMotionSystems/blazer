@@ -251,12 +251,17 @@ impl App {
                 Err(error) => tracing::warn!(target: "blazer::naming", session_id = %session_id, %error, "backend_complete ERR (will use fallback title)"),
             }
             let metadata_xml = backend_result.ok();
-            let title = metadata_xml
-                .as_deref()
-                .and_then(|value| extract_meta_tag(value, "TITLE"))
-                .and_then(|value| blazer_core::sanitize_session_title(&value))
-                .or(existing_title)
-                .unwrap_or_else(|| metadata_fallback_session_title(&first_user));
+            // Prefer the dedicated title route (separate provider → runs in
+            // parallel with the main turn); fall back to the <META> parse.
+            let title = match Self::backend_title(representative_user.clone()).await {
+                Ok(t) if !t.trim().is_empty() => t,
+                _ => metadata_xml
+                    .as_deref()
+                    .and_then(|value| extract_meta_tag(value, "TITLE"))
+                    .and_then(|value| blazer_core::sanitize_session_title(&value))
+                    .or(existing_title)
+                    .unwrap_or_else(|| metadata_fallback_session_title(&first_user)),
+            };
             let preview = metadata_xml
                 .as_deref()
                 .and_then(|value| extract_meta_tag(value, "SUMMARY"))

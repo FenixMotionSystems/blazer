@@ -742,7 +742,15 @@ impl App {
 
         let config = if connection_mode == "server" {
             match server_relay_provider_config(&llm.endpoint, llm.model.clone()) {
-                Ok(config) => config,
+                // The relay endpoint (`/v1/chat/completions`) is behind the
+                // accounts auth layer, so the relay provider must carry the
+                // logged-in token (JWT/API key). `server_relay_provider_config`
+                // is intentionally keyless transport; thread the token here or
+                // every server-mode turn 401s.
+                Ok(mut config) => {
+                    config.api_key = llm.api_key.clone();
+                    config
+                }
                 Err(err) => {
                     self.status = AppStatus::Error(format!("LLM no configurado: {}", err));
                     if let Some(s) = self.active_session_mut() {

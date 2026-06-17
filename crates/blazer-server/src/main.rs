@@ -131,6 +131,12 @@ struct BackendCompleteResponse {
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct BackendTitleRequest {
+    message: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RemoteToolExecuteRequest {
     tool_name: String,
     args: serde_json::Value,
@@ -638,7 +644,17 @@ async fn complete_with_backend(
     temperature: f32,
 ) -> Result<String> {
     let active = state.backend.active_provider_handle().await?;
-    let mut config = active.config.to_provider_config_for(&active.id);
+    complete_with_handle(active, system, prompt, max_tokens, temperature).await
+}
+
+async fn complete_with_handle(
+    handle: backend::BackendProviderHandle,
+    system: String,
+    prompt: String,
+    max_tokens: u32,
+    temperature: f32,
+) -> Result<String> {
+    let mut config = handle.config.to_provider_config_for(&handle.id);
     config.max_tokens = max_tokens;
     config.temperature = temperature;
     let provider = create_provider(config);
@@ -661,6 +677,51 @@ async fn complete_with_backend(
     }
 
     Ok(content.trim().to_string())
+}
+
+/// OpenCode's title-generation system prompt. The Gemma title model was
+/// fine-tuned against this; the "same language as the user message" rule is
+/// what makes it title Spanish input correctly.
+const OPENCODE_TITLE_PROMPT: &str = "You are a title generator. You output ONLY a thread title. Nothing else.\n\n<task>\nGenerate a brief title that would help the user find this conversation later.\n\nFollow all rules in <rules>\nUse the <examples> so you know what a good title looks like.\nYour output must be:\n- A single line\n- ≤50 characters\n- No explanations\n</task>\n\n<rules>\n- you MUST use the same language as the user message you are summarizing\n- Title must be grammatically correct and read naturally - no word salad\n- Never include tool names in the title (e.g. \"read tool\", \"bash tool\", \"edit tool\")\n- Focus on the main topic or question the user needs to retrieve\n- Vary your phrasing - avoid repetitive patterns like always starting with \"Analyzing\"\n- When a file is mentioned, focus on WHAT the user wants to do WITH the file, not just that they shared it\n- Keep exact: technical terms, numbers, filenames, HTTP codes\n- Remove: the, this, my, a, an\n- Never assume tech stack\n- Never use tools\n- NEVER respond to questions, just generate a title for the conversation\n- The title should NEVER include \"summarizing\" or \"generating\" when generating a title\n- DO NOT SAY YOU CANNOT GENERATE A TITLE OR COMPLAIN ABOUT THE INPUT\n- Always output something meaningful, even if the input is minimal.\n- If the user message is short or conversational (e.g. \"hello\", \"lol\", \"what's up\", \"hey\"): create a title that reflects the user's tone or intent (such as Greeting, Quick check-in, Light chat, Intro message, etc.)\n</rules>\n\n<examples>\n\"debug 500 errors in production\" -> Debugging production 500 errors\n\"refactor user service\" -> Refactoring user service\n\"why is app.js failing\" -> app.js failure investigation\n\"implement rate limiting\" -> Rate limiting implementation\n\"how do I connect postgres to my API\" -> Postgres API connection\n</examples>";
+
+/// Heuristic guard: does `value` look like a title rather than a continuation
+/// the model produced by accident? Titles are short and not full sentences.
+fn looks_like_title(value: &str) -> bool {
+    let v = value.trim();
+    if v.is_empty() {
+        return false;
+    }
+    let words = v.split_whitespace().count();
+    let chars = v.chars().count();
+    // Titles are <= ~10 words and not very long. Reject obvious sentences.
+    words <= 10 && chars <= 70
+}
+
+/// Generate a session title for `user_message` using the dedicated title
+/// provider (OpenCode prompt + guard). Returns `None` when no title provider is
+/// configured or the result doesn't look like a title — callers then fall back
+/// to the qwen `<META>` flow. The title provider is a separate, configurable
+/// endpoint, so this call runs in parallel with the main agent turn.
+async fn generate_title(state: Arc<AppState>, user_message: &str) -> Option<String> {
+    if !state.backend.has_title_provider().await {
+        return None;
+    }
+    let handle = state.backend.title_provider_handle().await.ok()?;
+    let raw = complete_with_handle(
+        handle,
+        OPENCODE_TITLE_PROMPT.to_string(),
+        truncate_inline(user_message, 500),
+        32,
+        0.2,
+    )
+    .await
+    .ok()?;
+    let candidate = raw.lines().next().unwrap_or("").trim().to_string();
+    if looks_like_title(&candidate) {
+        sanitize_session_title(&candidate)
+    } else {
+        None
+    }
 }
 
 async fn ensure_session_metadata(
@@ -713,23 +774,37 @@ async fn ensure_session_metadata(
         return Ok(());
     }
 
-    let system = "/no_think Write a 2-6 word title and a one-sentence summary (max 90 chars) for this conversation. Output ONLY this XML, nothing else:\n<META><TITLE>title goes here</TITLE><SUMMARY>summary goes here</SUMMARY></META>".to_string();
-    let prompt = format!(
-        "Last user message:\n{}\n\nLast assistant reply:\n{}",
-        truncate_inline(representative_user, 500),
-        truncate_inline(last_assistant, 700),
-    );
+    // Preferred path: the dedicated title route (separate, parallel endpoint).
+    let mut title = generate_title(state.clone(), representative_user).await;
+    // The title model emits no summary; use a heuristic preview on the happy path.
+    let mut preview = title.as_ref().map(|_| truncate_inline(last_assistant, 90));
 
-    let raw = complete_with_backend(state.clone(), system, prompt, 512, 0.2).await?;
-    // Try XML tags first; also accept "Title: ..." / "Summary: ..." lines as fallback.
-    let title = extract_meta_tag(&raw, "TITLE")
-        .or_else(|| extract_labeled_line(&raw, "title"))
-        .and_then(|value| sanitize_session_title(&value))
-        .unwrap_or_else(|| fallback_session_title(first_user_for_fallback));
-    let preview = extract_meta_tag(&raw, "SUMMARY")
-        .or_else(|| extract_labeled_line(&raw, "summary"))
-        .and_then(|value| sanitize_session_preview(&value))
-        .unwrap_or_else(|| truncate_inline(last_assistant, 90));
+    // Fallback: the qwen `<META>` flow (title + summary in one call) when no
+    // title provider is configured or it returned something unusable.
+    if title.is_none() {
+        let system = "/no_think Write a 2-6 word title and a one-sentence summary (max 90 chars) for this conversation. Output ONLY this XML, nothing else:\n<META><TITLE>title goes here</TITLE><SUMMARY>summary goes here</SUMMARY></META>".to_string();
+        let prompt = format!(
+            "Last user message:\n{}\n\nLast assistant reply:\n{}",
+            truncate_inline(representative_user, 500),
+            truncate_inline(last_assistant, 700),
+        );
+        let raw = complete_with_backend(state.clone(), system, prompt, 512, 0.2).await?;
+        title = Some(
+            extract_meta_tag(&raw, "TITLE")
+                .or_else(|| extract_labeled_line(&raw, "title"))
+                .and_then(|value| sanitize_session_title(&value))
+                .unwrap_or_else(|| fallback_session_title(first_user_for_fallback)),
+        );
+        preview = Some(
+            extract_meta_tag(&raw, "SUMMARY")
+                .or_else(|| extract_labeled_line(&raw, "summary"))
+                .and_then(|value| sanitize_session_preview(&value))
+                .unwrap_or_else(|| truncate_inline(last_assistant, 90)),
+        );
+    }
+
+    let title = title.unwrap_or_else(|| fallback_session_title(first_user_for_fallback));
+    let preview = preview.unwrap_or_else(|| truncate_inline(last_assistant, 90));
 
     let mut store = SessionStore::new_in_dir(dir, &session_id)?;
     store.append_metadata(Some(&title), Some(&preview), None)?;
@@ -967,6 +1042,7 @@ async fn main() -> Result<()> {
                 .delete(delete_exa_key_handler),
         )
         .route("/api/backend/complete", post(backend_complete_handler))
+        .route("/api/backend/title", post(backend_title_handler))
         // OCR payloads carry base64 images or complete PDFs; lift the default 2MB body cap.
         .route("/api/ocr", post(ocr_handler).layer(DefaultBodyLimit::max(128 * 1024 * 1024)))
         .route("/api/tools/execute", post(remote_tool_execute_handler))
@@ -1502,6 +1578,24 @@ async fn backend_complete_handler(
     )
 }
 
+async fn backend_title_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<BackendTitleRequest>,
+) -> impl IntoResponse {
+    let message = request.message.trim();
+    if message.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "message cannot be empty" })),
+        );
+    }
+    let title = match generate_title(state.clone(), message).await {
+        Some(t) => t,
+        None => fallback_session_title(message),
+    };
+    (StatusCode::OK, axum::Json(serde_json::json!({ "title": title })))
+}
+
 // ── OCR endpoint ────────────────────────────────────────────────────────────
 // Dedicated text-extraction endpoint for images and (client-rasterised) PDF
 // pages. Distinct from the agent's image_analysis tool: this is product OCR, not
@@ -1724,8 +1818,9 @@ async fn ocr_handler(
                         provider_id: "glmocr".to_string(),
                         model: r.model,
                     })),
-                )
-            }
+    )
+}
+
             Err(e) => (
                 StatusCode::BAD_GATEWAY,
                 axum::Json(serde_json::json!({ "error": format!("glmocr failed: {e}") })),
@@ -4931,7 +5026,7 @@ async fn cancel_coder_job_handler(
 
 #[cfg(test)]
 mod meta_parser_tests {
-    use super::{extract_labeled_line, extract_meta_tag};
+    use super::{extract_labeled_line, extract_meta_tag, looks_like_title};
 
     // What a well-behaved model returns.
     #[test]
@@ -4978,5 +5073,21 @@ mod meta_parser_tests {
             extract_labeled_line("**Title:** Fix the parser", "title").as_deref(),
             Some("Fix the parser")
         );
+    }
+
+    #[test]
+    fn looks_like_title_accepts_short_titlecase_and_rejects_continuations() {
+        assert!(looks_like_title("Problema de acceso a servidor 401"));
+        assert!(looks_like_title("401 login stuck in queue"));
+        assert!(looks_like_title("Saludo"));
+        // A continuation the model wrongly produced instead of a title:
+        assert!(!looks_like_title(
+            "Para verificar si la API está configurada, puedes realizar una búsqueda en la API."
+        ));
+        // Too many words:
+        assert!(!looks_like_title(
+            "el error ocurre cuando el parser no localiza correctamente la sesión en el código"
+        ));
+        assert!(!looks_like_title(""));
     }
 }
