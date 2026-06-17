@@ -11,6 +11,23 @@
 
   const copy = $derived(copyFor(app.locale));
 
+  const providerWorkloads = $derived.by(() => {
+    const map: Record<string, string[]> = {};
+    const b = conn.backend;
+    if (!b) return map;
+    const add = (providerId: string | undefined, workload: string) => {
+      if (!providerId) return;
+      if (!map[providerId]) map[providerId] = [];
+      map[providerId].push(workload);
+    };
+    add(b.configuredVisionProviderId, 'vision');
+    add(b.configuredOcrProviderId, 'ocr');
+    add(b.configuredOracleProviderId, 'oracle');
+    add(b.configuredTitleProviderId, 'title');
+    add(b.configuredFimProviderId, 'fim');
+    return map;
+  });
+
   let newProviderBusy = $state(false);
   let newProviderMsg = $state('');
   let newProviderMsgKind = $state<'idle' | 'ok' | 'error'>('idle');
@@ -158,7 +175,14 @@
           <div class="prov-id-cell">
             <ProviderLogo id={provider.id} />
             <div>
-              <div class="prov-name">{provider.label || provider.id}</div>
+              <div class="prov-name">
+                {provider.label || provider.id}
+                {#if providerWorkloads[provider.id]}
+                  {#each providerWorkloads[provider.id] as wl}
+                    <span class="prov-badge">{wl}</span>
+                  {/each}
+                {/if}
+              </div>
               <div class="prov-endpoint">{provider.baseUrl}</div>
             </div>
           </div>
@@ -327,4 +351,17 @@
 <style>
   .prov-id-cell { display: flex; align-items: center; gap: 10px; }
   .preset-btn-logo { display: inline-flex; align-items: center; gap: 6px; }
+  .prov-badge {
+    display: inline-block;
+    font-size: 9.5px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(155, 135, 255, 0.12);
+    color: var(--accent);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.3px;
+    vertical-align: middle;
+    margin-left: 4px;
+  }
 </style>
