@@ -129,29 +129,28 @@ impl App {
                             .ok()
                             .and_then(|connection| connection.auth_namespace)
                             .unwrap_or_else(|| "tui".to_string());
-                        match Self::server_login_request(&url, &user, &pass).await {
-                            Ok(jwt) => {
-                                // Persistent surface: prefer a long-lived, revocable
-                                // API key over the 7-day JWT. Fall back to the JWT if
-                                // minting fails so login never regresses.
-                                let (credential, kind) = match Self::server_create_api_key(
-                                    &url, &jwt, "tui",
-                                )
-                                .await
-                                {
-                                    Ok(key) => (key, "API key"),
-                                    Err(_) => (jwt, "token de sesión"),
+                        // Persistent surface: log in and mint a long-lived,
+                        // revocable API key (falls back to the JWT if minting
+                        // fails). Shared bootstrap in blazer-common so FenixPad/
+                        // Nexus reuse the same flow.
+                        match blazer_common::login_and_mint_key(&url, &user, &pass, "tui").await {
+                            Ok(cred) => {
+                                let kind = match cred.kind {
+                                    blazer_common::SessionCredentialKind::ApiKey => "API key",
+                                    blazer_common::SessionCredentialKind::SessionToken => {
+                                        "token de sesión"
+                                    }
                                 };
                                 match blazer_common::store_provider_api_key(
                                     &namespace,
                                     blazer_common::BLAZER_SERVER_PROVIDER_ID,
-                                    &credential,
+                                    &cred.value,
                                 ) {
                                     Ok(_) => self.push_system_message(format!(
                                         "Sesión iniciada como '{}'. {} guardada ({}). Aplica desde el próximo turno.",
                                         user,
                                         kind,
-                                        mask_secret(&credential)
+                                        mask_secret(&cred.value)
                                     )),
                                     Err(e) => self.push_system_message(format!(
                                         "Login OK pero no se pudo guardar la credencial: {}",

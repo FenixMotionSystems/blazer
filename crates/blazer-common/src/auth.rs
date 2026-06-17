@@ -237,11 +237,137 @@ pub fn remove_provider_credential(namespace: &str, provider_id: &str) -> Result<
     store.save()
 }
 
+// ── Server session bootstrap (login → mint long-lived key) ───────────────────
+// Shared by every persistent surface (TUI, FenixPad, Nexus) so the
+// login → mint → store flow lives in ONE place instead of being reimplemented
+// per surface. The surface only needs to call `login_and_mint_key` and then
+// persist the result with `store_provider_api_key`.
+
+/// Which kind of credential [`login_and_mint_key`] produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionCredentialKind {
+    /// A long-lived, revocable API key (preferred for persistent surfaces).
+    ApiKey,
+    /// The login JWT — fallback returned only when minting a key failed, so
+    /// login never regresses to "no credential".
+    SessionToken,
+}
+
+/// A credential obtained from a blazer-server, ready to persist with
+/// [`store_provider_api_key`] under the surface namespace +
+/// [`BLAZER_SERVER_PROVIDER_ID`].
+#[derive(Debug, Clone)]
+pub struct MintedCredential {
+    pub value: String,
+    pub kind: SessionCredentialKind,
+}
+
+/// Normalize a server URL to its HTTP API base: trim a trailing `/`, drop a
+/// `/ws/chat` suffix, and map `ws(s)://` → `http(s)://`.
+pub fn normalize_http_base_url(server_url: &str) -> String {
+    let trimmed = server_url.trim().trim_end_matches('/');
+    let without_ws = trimmed.strip_suffix("/ws/chat").unwrap_or(trimmed);
+    without_ws
+        .replacen("ws://", "http://", 1)
+        .replacen("wss://", "https://", 1)
+}
+
+/// Log in with username/password against a blazer-server, then mint a
+/// long-lived, revocable API key. Falls back to the login JWT when minting
+/// fails so login never regresses. `server_url` may be the ws chat URL or an
+/// http base — it is normalized internally.
+pub async fn login_and_mint_key(
+    server_url: &str,
+    username: &str,
+    password: &str,
+    label: &str,
+) -> std::result::Result<MintedCredential, String> {
+    let base = normalize_http_base_url(server_url);
+    let jwt = login_request(&base, username, password).await?;
+    match create_api_key(&base, &jwt, label).await {
+        Ok(key) => Ok(MintedCredential {
+            value: key,
+            kind: SessionCredentialKind::ApiKey,
+        }),
+        Err(_) => Ok(MintedCredential {
+            value: jwt,
+            kind: SessionCredentialKind::SessionToken,
+        }),
+    }
+}
+
+async fn login_request(
+    base: &str,
+    username: &str,
+    password: &str,
+) -> std::result::Result<String, String> {
+    let url = format!("{}/api/auth/login", base);
+    let resp = reqwest::Client::new()
+        .post(&url)
+        .json(&serde_json::json!({ "username": username, "password": password }))
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("no se pudo conectar a {url}: {e}"))?;
+    let status = resp.status();
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("respuesta no-JSON del server: {e}"))?;
+    if !status.is_success() {
+        let err = body
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or("credenciales inválidas");
+        return Err(err.to_string());
+    }
+    body.get("token")
+        .and_then(|t| t.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| "el server no devolvió un token".to_string())
+}
+
+async fn create_api_key(
+    base: &str,
+    jwt: &str,
+    label: &str,
+) -> std::result::Result<String, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .post(format!("{}/api/auth/api-keys", base))
+        .bearer_auth(jwt)
+        .json(&serde_json::json!({ "label": label }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let payload: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    payload
+        .get("key")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| "missing key in response".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Mutex, OnceLock};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn normalize_http_base_url_maps_ws_and_strips_ws_chat() {
+        assert_eq!(normalize_http_base_url("http://h:8080/"), "http://h:8080");
+        assert_eq!(normalize_http_base_url("ws://h:8080/ws/chat"), "http://h:8080");
+        assert_eq!(normalize_http_base_url("wss://h/ws/chat"), "https://h");
+        assert_eq!(normalize_http_base_url("https://h:8181"), "https://h:8181");
+        assert_eq!(normalize_http_base_url("  http://h/  "), "http://h");
+    }
 
     fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
