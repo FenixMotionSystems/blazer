@@ -12,6 +12,17 @@ pub enum RiskLevel {
 pub fn classify_bash_command(command: &str) -> RiskLevel {
     let cmd = command.trim();
 
+    // Opaque shell wrappers (`bash -c "…"`, `sh -c '…'`, `eval "…"`) hide their
+    // real payload from the token-based checks below, so e.g. `bash -c "rm -rf /"`
+    // would score Safe and get auto-approved in AcceptEdits. Reclassify by what
+    // they actually run. Recursion terminates: the unwrapped payload is strictly
+    // shorter and stops matching once the wrapper is peeled.
+    if let Some(inner) = unwrap_shell_command(cmd) {
+        if inner != cmd {
+            return classify_bash_command(inner);
+        }
+    }
+
     if is_fork_bomb(cmd) {
         return RiskLevel::Critical;
     }
@@ -149,6 +160,37 @@ fn targets_device(cmd: &str) -> bool {
     cmd.contains("/dev/")
 }
 
+/// Strip one matching pair of surrounding quotes (the common `bash -c "…"` form).
+fn strip_one_quote_layer(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if s.len() >= 2 {
+        let first = bytes[0];
+        let last = bytes[s.len() - 1];
+        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+            return &s[1..s.len() - 1];
+        }
+    }
+    s
+}
+
+/// If `cmd` is an opaque shell-wrapper invocation, return the inner command it
+/// runs so it can be reclassified: `bash -c "<payload>"`, any POSIX shell with
+/// `-c`, or `eval "<payload>"`. Returns `None` for non-wrapper commands.
+fn unwrap_shell_command(cmd: &str) -> Option<&str> {
+    let cmd = cmd.trim();
+    if let Some(rest) = cmd.strip_prefix("eval ") {
+        return Some(strip_one_quote_layer(rest.trim()));
+    }
+    let shells = ["bash", "sh", "zsh", "fish", "ksh", "dash"];
+    let first = cmd.split_whitespace().next()?;
+    if shells.contains(&first) {
+        if let Some(idx) = cmd.find(" -c ") {
+            return Some(strip_one_quote_layer(cmd[idx + 4..].trim()));
+        }
+    }
+    None
+}
+
 fn strip_wrappers(cmd: &str) -> &str {
     let wrappers = ["sudo ", "env ", "nice ", "nohup ", "ionice "];
     let mut s = cmd;
@@ -252,6 +294,30 @@ fn is_network_download_to_path(cmd: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_wrappers_are_classified_by_their_payload() {
+        // Opaque wrappers must be scored by what they actually run, not Safe.
+        assert_eq!(
+            classify_bash_command(r#"bash -c "rm -rf /""#),
+            RiskLevel::Critical
+        );
+        assert_eq!(
+            classify_bash_command("sh -c 'sudo apt-get install x'"),
+            RiskLevel::High
+        );
+        assert_eq!(
+            classify_bash_command(r#"eval "rm -rf /home""#),
+            RiskLevel::Critical
+        );
+        // A harmless wrapped command is still Safe (no over-prompting).
+        assert_eq!(classify_bash_command(r#"bash -c "echo hi""#), RiskLevel::Safe);
+        // Regression: the dangerous wrapper must NOT be auto-approved in AcceptEdits.
+        assert!(!is_auto_approvable(
+            r#"bash -c "rm -rf /""#,
+            &PermissionMode::AcceptEdits
+        ));
+    }
 
     #[test]
     fn safe_commands() {
