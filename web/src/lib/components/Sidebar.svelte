@@ -69,6 +69,9 @@
   }
 
   function openSession(id: string) {
+    if (typeof window !== 'undefined' && window.innerWidth < 768) {
+      app.sidebarOpen = false;
+    }
     if (APP_HOST === 'web' && isServerConnectionMode(conn.config)) {
       requestLoadSession(id);
       return;
@@ -77,6 +80,9 @@
   }
 
   function newChat() {
+    if (typeof window !== 'undefined' && window.innerWidth < 768) {
+      app.sidebarOpen = false;
+    }
     startNewChat();
   }
 
@@ -118,6 +124,9 @@
 </script>
 
 {#if app.sidebarOpen}
+<!-- svelte-ignore a11y_click_events_have_key_events -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="sidebar-overlay" onclick={() => app.sidebarOpen = false}></div>
 <aside class="sidebar" style="--sidebar-w: {app.sidebarWidth}px">
   <!-- Brand -->
   <div class="sidebar-top">
@@ -136,7 +145,7 @@
       <button
         class="mode-tab"
         class:active={app.mode === 'chat'}
-        onclick={() => app.mode = 'chat'}
+        onclick={() => { app.mode = 'chat'; if (typeof window !== 'undefined' && window.innerWidth < 768) app.sidebarOpen = false; }}
       >
         <svg viewBox="0 0 16 16" fill="currentColor">
           <path d="M2.678 11.894a1 1 0 0 1 .287.801 10.97 10.97 0 0 1-.398 2c1.395-.323 2.247-.697 2.634-.893a1 1 0 0 1 .71-.074A8.06 8.06 0 0 0 8 14c3.996 0 7-2.807 7-6 0-3.192-3.004-6-7-6S1 4.808 1 8c0 1.468.617 2.83 1.678 3.894z"/>
@@ -148,7 +157,7 @@
         class:active={app.mode === 'coder'}
         class:disabled={!coderAvailable}
         disabled={!coderAvailable}
-        onclick={() => { if (coderAvailable) app.mode = 'coder'; }}
+        onclick={() => { if (coderAvailable) { app.mode = 'coder'; if (typeof window !== 'undefined' && window.innerWidth < 768) app.sidebarOpen = false; } }}
         title={!coderAvailable ? 'blazer-remote unavailable in current connection mode' : ''}
       >
         <svg viewBox="0 0 16 16" fill="currentColor">
@@ -165,7 +174,7 @@
         <button
           class="mode-tab"
           class:active={app.mode === 'agent'}
-          onclick={() => app.mode = 'agent'}
+          onclick={() => { app.mode = 'agent'; if (typeof window !== 'undefined' && window.innerWidth < 768) app.sidebarOpen = false; }}
         >
           <svg viewBox="0 0 16 16" fill="currentColor">
             <path d="M6 13c0 1.1-.9 2-2 2s-2-.9-2-2 .9-2 2-2 2 .9 2 2zm7-2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm-1.8-3.3c.5-.6.8-1.4.8-2.2 0-2.2-1.8-4-4-4S4 3.3 4 5.5c0 .8.3 1.6.8 2.2L2.3 11c-.2-.4-.3-.9-.3-1.5 0-2.8 2.2-5 5-5s5 2.2 5 5c0 .5-.1 1.1-.3 1.5l-2.5-3.3z"/>
@@ -343,7 +352,7 @@
       class="gear-btn"
       class:active={app.mode === 'settings'}
       aria-label={copy.settings}
-      onclick={openSettings}
+      onclick={() => { openSettings(); if (typeof window !== 'undefined' && window.innerWidth < 768) app.sidebarOpen = false; }}
     >
       <svg viewBox="0 0 16 16" fill="currentColor">
         <path d="M9.405 1.05c-.413-1.4-2.397-1.4-2.81 0l-.1.34a1.464 1.464 0 0 1-2.105.872l-.31-.17c-1.283-.698-2.686.705-1.987 1.987l.169.311c.446.82.023 1.841-.872 2.105l-.34.1c-1.4.413-1.4 2.397 0 2.81l.34.1a1.464 1.464 0 0 1 .872 2.105l-.17.31c-.698 1.283.705 2.686 1.987 1.987l.311-.169a1.464 1.464 0 0 1 2.105.872l.1.34c.413 1.4 2.397 1.4 2.81 0l.1-.34a1.464 1.464 0 0 1 2.105-.872l.31.17c1.283.698 2.686-.705 1.987-1.987l-.169-.311a1.464 1.464 0 0 1 .872-2.105l.34-.1c1.4-.413 1.4-2.397 0-2.81l-.34-.1a1.464 1.464 0 0 1-.872-2.105l.17-.31c.698-1.283-.705-2.686-1.987-1.987l-.311.169a1.464 1.464 0 0 1-2.105-.872l-.1-.34zM8 10.93a2.929 2.929 0 1 1 0-5.858 2.929 2.929 0 0 1 0 5.858z"/>
@@ -600,14 +609,30 @@
 .empty-icon svg { width: 14px; height: 14px; opacity: .4; }
 
 /* Mobile: sidebar becomes overlay drawer */
-@media (max-width: 720px) {
+.sidebar-overlay {
+  display: none;
+}
+
+@media (max-width: 768px) {
+  .sidebar-overlay {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.45);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+    z-index: 99;
+    animation: fade-in 0.2s ease-out;
+  }
+
   .sidebar {
     position: fixed;
     inset: 0;
     width: 280px !important;
     min-width: 280px !important;
     z-index: 100;
-    box-shadow: 8px 0 32px rgba(0,0,0,0.4);
+    box-shadow: 8px 0 32px rgba(0,0,0,0.45);
+    padding-left: env(safe-area-inset-left, 0px);
   }
 }
 

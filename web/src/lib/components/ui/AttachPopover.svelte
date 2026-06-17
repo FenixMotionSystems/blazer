@@ -243,4 +243,13 @@
   color: var(--text-3); font-size: 11.5px; font-weight: 400;
   line-height: 1.3;
 }
+
+@media (max-width: 768px) {
+  .attach-btn {
+    min-height: 44px;
+    padding: 8px 14px;
+    font-size: 13.5px;
+    border-radius: 10px;
+  }
+}
 </style>

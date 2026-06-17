@@ -329,7 +329,7 @@
 
 <style>
 .input-zone {
-  padding: 10px 36px 16px; flex-shrink: 0;
+  padding: 10px 36px calc(16px + env(safe-area-inset-bottom, 0px)); flex-shrink: 0;
   max-width: 860px; width: 100%; align-self: center;
 }
 
@@ -385,8 +385,9 @@
 .inco-indicator svg { width: 10px; height: 10px; }
 
 .toolbar {
-  display: flex; align-items: center; gap: 4px;
-  padding: 7px 9px 0;
+  display: flex; align-items: center; gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px 0;
 }
 .canvas-btn {
   display: flex; align-items: center; gap: 4px;
@@ -481,8 +482,22 @@ textarea::placeholder { color: var(--text-3); }
 
 .hint { font-size: 11px; color: var(--text-3); text-align: right; padding: 0 12px 6px; }
 
-@media (max-width: 720px) {
-  .input-zone { padding: 8px 16px 12px; }
+@media (max-width: 768px) {
+  .input-zone { padding: 8px 12px calc(12px + env(safe-area-inset-bottom, 0px)); }
   .input-card { border-radius: 14px; }
+  .canvas-btn {
+    min-height: 44px;
+    padding: 8px 14px;
+    font-size: 13.5px;
+    border-radius: 10px;
+  }
+  .send-btn {
+    width: 44px;
+    height: 44px;
+    border-radius: 10px;
+  }
+  textarea {
+    font-size: 16px;
+  }
 }
 </style>

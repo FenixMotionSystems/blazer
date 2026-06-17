@@ -189,6 +189,13 @@
   let canvasEditTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingCanvasEditReminder = '';
 
+  // Sync mobile canvas view state
+  $effect(() => {
+    if (app.canvas?.active) {
+      app.mobileCanvasView = 'canvas';
+    }
+  });
+
   function toggleCanvasView() {
     const canvas = ensureCanvasState();
     canvas.viewMode = canvas.viewMode === 'code' ? 'preview' : 'code';
@@ -306,7 +313,11 @@
 <svelte:window on:keydown={onKeydown} />
 
 <div class="chat-view" class:is-incognito={app.incognito}>
-  <div class="chat-main" class:with-canvas={app.canvas?.active ?? false}>
+  <div class="chat-main"
+    class:with-canvas={app.canvas?.active ?? false}
+    class:show-canvas={app.canvas?.active && app.mobileCanvasView === 'canvas'}
+    class:show-chat={app.canvas?.active && app.mobileCanvasView === 'chat'}
+  >
     <div class="chat-column">
   <!-- Topbar -->
   <div class="topbar">
@@ -323,6 +334,17 @@
     </div>
     <ModelSelector tone="chat" />
     <div class="topbar-actions">
+      {#if app.canvas?.active && app.mobileCanvasView === 'chat'}
+        <button class="icon-btn mobile-canvas-toggle" onclick={() => app.mobileCanvasView = 'canvas'} title="Ver Canvas">
+          <svg viewBox="0 0 16 16" fill="currentColor" style="width:12px;height:12px;">
+            <rect x="2" y="2" width="5" height="5" rx="1" />
+            <rect x="9" y="2" width="5" height="5" rx="1" />
+            <rect x="2" y="9" width="5" height="5" rx="1" />
+            <rect x="9" y="9" width="5" height="5" rx="1" />
+          </svg>
+          <span class="btn-text">Ver Canvas</span>
+        </button>
+      {/if}
       {#if allAttachments.length > 0}
         <div class="history-wrap">
           <button 
@@ -731,16 +753,60 @@
     margin-top: 0;
   }
 }
-@media (max-width: 720px) {
+@media (max-width: 768px) {
+  .chat-main.with-canvas {
+    padding: 0;
+  }
+  
+  /* Toggle visibility of chat/canvas column based on mobileCanvasView */
+  .chat-main.with-canvas.show-canvas .chat-column {
+    display: none !important;
+  }
+  .chat-main.with-canvas.show-chat .canvas-column {
+    display: none !important;
+  }
+  
   .canvas-scrim {
-    background: var(--bg);
+    display: none !important;
   }
+  
   .canvas-column {
-    inset: 0;
+    position: absolute;
+    inset: 0 !important;
+    width: 100% !important;
+    max-width: none !important;
+    min-width: 0 !important;
+    height: 100% !important;
+    margin: 0 !important;
+    border-radius: 0 !important;
+    animation: fade-in 0.2s ease-out both !important;
   }
-  .chat-main.with-canvas .chat-column {
-    opacity: 0;
-    pointer-events: none;
+}
+
+.mobile-canvas-toggle {
+  display: none;
+}
+@media (max-width: 768px) {
+  .mobile-canvas-toggle {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 0 10px;
+    height: 32px;
+    width: auto;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent);
+    border-color: rgba(155, 135, 255, 0.35);
+    white-space: nowrap;
+    border-radius: var(--r-sm);
+    flex-shrink: 0;
+  }
+  .mobile-canvas-toggle:hover {
+    background: var(--accent-soft);
+  }
+  .mobile-canvas-toggle .btn-text {
+    display: inline;
   }
 }
 
@@ -794,7 +860,7 @@
    The chat dissolves upward into the header rather than being cut by a border. */
 .topbar {
   display: flex; align-items: center; gap: 10px;
-  padding: 11px 20px;
+  padding: 11px calc(20px + env(safe-area-inset-right, 0px)) 11px calc(20px + env(safe-area-inset-left, 0px));
   border-bottom: 1px solid transparent;
   background: linear-gradient(
     to bottom,
@@ -823,7 +889,21 @@
   font-weight: 600;
   color: var(--text);
 }
-.topbar-actions { margin-left: auto; display: flex; gap: 6px; }
+.topbar-actions { margin-left: auto; display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
+
+/* Ensure the ModelSelector pill in the topbar can shrink on mobile */
+.topbar :global(.selector-shell) {
+  min-width: 0;
+  flex-shrink: 1;
+}
+@media (max-width: 768px) {
+  .topbar :global(.model-pill) {
+    max-width: min(160px, 36vw);
+  }
+  .topbar :global(.pill-model) {
+    max-width: 100%;
+  }
+}
 .icon-btn {
   width: 32px; height: 32px; background: transparent;
   border: 1px solid var(--border); color: var(--text-3);
@@ -1316,6 +1396,8 @@
   line-height: 1.6; font-size: 14.5px;
   background: var(--surface-2); border: 1px solid var(--border);
   transition: border-color 0.2s;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 .msg-wrap:hover .bubble {
   border-color: var(--border-2);

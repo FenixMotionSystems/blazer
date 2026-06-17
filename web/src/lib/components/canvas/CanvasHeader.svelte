@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { CanvasState } from '$lib/types';
   import { activeCanvas } from '$lib/types';
+  import { app } from '$lib/stores/app.svelte';
 
   let { canvas, onToggleView, onClose, onSelectCanvas, onDownload }: {
     canvas: CanvasState;
@@ -55,6 +56,9 @@
     {/if}
   </div>
   <div class="ch-right">
+    <button class="ch-tab mobile-chat-toggle" onclick={() => app.mobileCanvasView = 'chat'}>
+      Ver Chat
+    </button>
     <div class="ch-toggle">
       <button
         class="ch-tab"
@@ -140,4 +144,18 @@
   .ch-icon-btn:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
   .ch-icon-btn:disabled { opacity: 0.35; cursor: default; }
   .ch-icon-btn svg { width: 14px; height: 14px; }
+
+  .mobile-chat-toggle {
+    display: none;
+  }
+  @media (max-width: 768px) {
+    .mobile-chat-toggle {
+      display: inline-block;
+      background: var(--accent);
+      color: #fff;
+      border-radius: var(--r-sm, 7px);
+      font-weight: 600;
+      padding: 5px 10px;
+    }
+  }
 </style>
