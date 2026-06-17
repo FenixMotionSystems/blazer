@@ -5505,6 +5505,7 @@ mod meta_parser_tests {
             models: vec!["granite-fim".into()],
             vision_supported: false,
             context_size: 4096,
+            candidate_models: None,
         };
         let v = serde_json::to_value(&cap).unwrap();
         assert_eq!(v["providerId"], "granite-fim");
