@@ -1861,7 +1861,8 @@ impl ToolType {
             Self::BrowserOpen => serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "description": "URL to load on open. Omit to start at about:blank." }
+                    "url": { "type": "string", "description": "URL to load on open. Omit to start at about:blank." },
+                    "connect_url": { "type": "string", "description": "Remote debugging URL of an existing Chrome instance (e.g. http://localhost:9222). Connects instead of launching." }
                 },
                 "required": []
             }),
@@ -2350,11 +2351,12 @@ impl ToolType {
                 ]
             }),
             Self::BrowserOpen => serde_json::json!({
-                "summary": "Launch a headed Chromium browser. Session persists across all browser_* calls until browser_close.",
-                "whenToUse": ["Starting browser automation, web debugging, or visual inspection of a website."],
+                "summary": "Launch a headed Chromium browser, or connect to an existing Chrome instance via remote debugging URL. Session persists across all browser_* calls until browser_close.",
+                "whenToUse": ["Starting browser automation, web debugging, or visual inspection of a website.", "Connecting to a user's running Chrome (use connect_url)."],
                 "avoidWhen": ["A browser session is already open — use browser_navigate instead."],
                 "examples": [
                     { "url": "https://example.com" },
+                    { "connect_url": "http://localhost:9222" },
                     {}
                 ]
             }),
@@ -2503,7 +2505,7 @@ impl ToolType {
             Self::MouseClick => "x: int, y: int, button?: str",
             Self::KeyPress => "key: str",
             Self::TypeText => "text: str",
-            Self::BrowserOpen => "url?: str",
+            Self::BrowserOpen => "url?: str, headless?: bool, connect_url?: str",
             Self::BrowserNavigate => "url: str",
             Self::BrowserScreenshot => "full_page?: bool, selector?: str",
             Self::BrowserClick => "selector?: str, x?: int, y?: int",
@@ -2590,7 +2592,7 @@ impl ToolType {
             Self::MouseClick => "x: int, y: int, button?: str",
             Self::KeyPress => "key: str",
             Self::TypeText => "text: str",
-            Self::BrowserOpen => "url?: str",
+            Self::BrowserOpen => "url?: str, headless?: bool, connect_url?: str",
             Self::BrowserNavigate => "url: str",
             Self::BrowserScreenshot => "full_page?: bool, selector?: str",
             Self::BrowserClick => "selector?: str, x?: int, y?: int",

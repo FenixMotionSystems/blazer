@@ -36,6 +36,10 @@ pub struct BrowserOpenArgs {
     /// Run Chromium headless (no visible window). Default: headed.
     #[serde(default)]
     pub headless: Option<bool>,
+    /// Connect to an existing Chrome instance via its remote-debugging URL (e.g. http://localhost:9222).
+    /// When set, launches no new browser — attaches to the user's running Chrome.
+    #[serde(default)]
+    pub connect_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -275,6 +279,8 @@ pub mod session {
         pub page: chromiumoxide::Page,
         pub console_log: Arc<Mutex<Vec<ConsoleMessage>>>,
         pub closing: Arc<std::sync::atomic::AtomicBool>,
+        /// True when attached to an existing Chrome (do NOT kill on drop).
+        pub connected: bool,
         _handler_task: tokio::task::JoinHandle<()>,
         _console_task: tokio::task::JoinHandle<()>,
     }
@@ -387,6 +393,84 @@ pub mod session {
                 page,
                 console_log,
                 closing,
+                connected: false,
+                _handler_task: handler_task,
+                _console_task: console_task,
+            })
+        }
+
+        /// Connect to an existing Chrome instance via its remote-debugging URL.
+        /// Does NOT launch a new browser — attaches to the user's running Chrome.
+        pub async fn connect(
+            connect_url: &str,
+            injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+            session_slot: Arc<Mutex<Option<BrowserSession>>>,
+        ) -> anyhow::Result<BrowserSession> {
+            let (browser, mut handler) = Browser::connect(connect_url).await?;
+
+            let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let closing_clone = Arc::clone(&closing);
+
+            // Drive CDP handler and detect browser close
+            let handler_task = tokio::spawn(async move {
+                while handler.next().await.is_some() {}
+                // Handler ended → browser disconnected
+                if !closing_clone.load(Ordering::Relaxed) {
+                    let mut slot = session_slot.lock().await;
+                    let had_session = slot.take().is_some();
+                    drop(slot);
+                    if had_session {
+                        if let Some(tx) = injection_tx {
+                            let _ = tx.send("[Browser] The connected browser was closed.".to_string());
+                        }
+                    }
+                }
+            });
+
+            // Use an existing page or create a new one
+            let page = {
+                let pages = browser.pages().await?;
+                if let Some(p) = pages.into_iter().next() {
+                    p
+                } else {
+                    browser.new_page("about:blank").await?
+                }
+            };
+
+            let console_log: Arc<Mutex<Vec<ConsoleMessage>>> = Arc::new(Mutex::new(Vec::new()));
+            let console_log_clone = Arc::clone(&console_log);
+
+            // Subscribe to console events
+            let console_task = {
+                let mut events: futures::stream::BoxStream<'static, Arc<EventConsoleApiCalled>> =
+                    page.event_listener::<EventConsoleApiCalled>()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("Console subscription failed: {}", e))?
+                        .boxed();
+                tokio::spawn(async move {
+                    while let Some(event) = events.next().await {
+                        let level = format!("{:?}", event.r#type).to_lowercase();
+                        let text = event
+                            .args
+                            .iter()
+                            .filter_map(|a| a.value.as_ref())
+                            .map(|v: &serde_json::Value| v.to_string())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        console_log_clone
+                            .lock()
+                            .await
+                            .push(ConsoleMessage { level, text });
+                    }
+                })
+            };
+
+            Ok(BrowserSession {
+                browser,
+                page,
+                console_log,
+                closing,
+                connected: true,
                 _handler_task: handler_task,
                 _console_task: console_task,
             })
@@ -396,14 +480,13 @@ pub mod session {
     impl Drop for BrowserSession {
         fn drop(&mut self) {
             self.closing.store(true, Ordering::Relaxed);
-            // Best-effort kill of the Chromium child process. chromiumoxide's
-            // own Drop does NOT terminate the spawned browser, so a session
-            // dropped without an explicit browser_close (e.g. the session ends
-            // with the browser still open) would otherwise leak a chromium
-            // process — these accumulate server-side. Drop is sync, so we kill
-            // the child directly instead of awaiting browser.close().
-            if let Some(child) = self.browser.get_mut_child() {
-                let _ = child.kill();
+            // Only kill the child process if we launched it ourselves.
+            // When connected to an existing Chrome, the user owns the process —
+            // killing it on drop would shut down their browser session.
+            if !self.connected {
+                if let Some(child) = self.browser.get_mut_child() {
+                    let _ = child.kill();
+                }
             }
         }
     }
@@ -424,18 +507,30 @@ pub async fn browser_open(
     let args: BrowserOpenArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_open args: {}", e))?;
 
-    let sess = session::BrowserSession::launch(
-        args.url.as_deref(),
-        injection_tx,
-        Arc::clone(&session_arc),
-        args.headless.unwrap_or(false),
-    )
-    .await?;
+    let sess = if let Some(ref connect_url) = args.connect_url {
+        // Connect to an existing Chrome instance
+        session::BrowserSession::connect(
+            connect_url,
+            injection_tx,
+            Arc::clone(&session_arc),
+        )
+        .await?
+    } else {
+        // Launch a new browser instance
+        session::BrowserSession::launch(
+            args.url.as_deref(),
+            injection_tx,
+            Arc::clone(&session_arc),
+            args.headless.unwrap_or(false),
+        )
+        .await?
+    };
 
     let title = sess.page.get_title().await?.unwrap_or_default();
     let url = sess.page.url().await?.unwrap_or_default();
+    let mode = if args.connect_url.is_some() { "Connected to" } else { "Opened" };
     *slot = Some(sess);
-    Ok(format!("Browser opened.\nTitle: {}\nURL: {}", title, url))
+    Ok(format!("{} browser.\nTitle: {}\nURL: {}", mode, title, url))
 }
 
 #[cfg(feature = "browser")]
