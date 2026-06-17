@@ -520,9 +520,7 @@ pub async fn browser_click(
     args: serde_json::Value,
     session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
 ) -> anyhow::Result<String> {
-    use chromiumoxide::cdp::browser_protocol::input::{
-        DispatchMouseEventParams, DispatchMouseEventType, MouseButton,
-    };
+    use chromiumoxide::layout::Point;
     let slot = session_arc.lock().await;
     let sess = slot
         .as_ref()
@@ -542,23 +540,7 @@ pub async fn browser_click(
 
     let x = args.x.unwrap_or(0) as f64;
     let y = args.y.unwrap_or(0) as f64;
-    for event_type in [
-        DispatchMouseEventType::MousePressed,
-        DispatchMouseEventType::MouseReleased,
-    ] {
-        sess.page
-            .execute(
-                DispatchMouseEventParams::builder()
-                    .r#type(event_type)
-                    .x(x)
-                    .y(y)
-                    .button(MouseButton::Left)
-                    .click_count(1)
-                    .build()
-                    .unwrap(),
-            )
-            .await?;
-    }
+    sess.page.click(Point::new(x, y)).await?;
     Ok(format!("Clicked at ({}, {})", x, y))
 }
 
@@ -654,19 +636,36 @@ pub async fn browser_resize(
         .map_err(|e| anyhow::anyhow!("Bad browser_resize args: {}", e))?;
 
     let (w, h) = resolve_viewport(&args);
+    let is_mobile = args.preset.as_deref() == Some("mobile");
+    let dsf = if is_mobile { 2.0 } else { 1.0 };
+
     sess.page
         .execute(
             SetDeviceMetricsOverrideParams::builder()
                 .width(w as i64)
                 .height(h as i64)
-                .device_scale_factor(1.0)
-                .mobile(false)
+                .device_scale_factor(dsf)
+                .mobile(is_mobile)
                 .build()
                 .unwrap(),
         )
         .await?;
 
-    Ok(format!("Viewport set to {}×{}", w, h))
+    // Enable touch emulation for mobile presets
+    if is_mobile {
+        use chromiumoxide::cdp::browser_protocol::emulation::SetTouchEmulationEnabledParams;
+        sess.page
+            .execute(
+                SetTouchEmulationEnabledParams::builder()
+                    .enabled(true)
+                    .max_touch_points(5)
+                    .build()
+                    .unwrap(),
+            )
+            .await?;
+    }
+
+    Ok(format!("Viewport set to {}×{} (mobile={}, dsf={})", w, h, is_mobile, dsf))
 }
 
 #[cfg(feature = "browser")]
