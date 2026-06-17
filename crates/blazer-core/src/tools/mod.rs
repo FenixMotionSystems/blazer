@@ -41,7 +41,7 @@ pub mod workspace;
 
 pub use ask_user::*;
 pub use bash::*;
-pub use bash_classifier::{classify_bash_command, is_auto_approvable, RiskLevel};
+pub use bash_classifier::{classify_bash_command, is_auto_approvable, risk_warning, RiskLevel};
 pub use file::*;
 pub use image::*;
 pub use parser::*;
@@ -518,27 +518,6 @@ impl ToolExecutor {
                         background: false,
                         description: None,
                     });
-                let risk = bash_classifier::classify_bash_command(&bash_args.command);
-                if risk == bash_classifier::RiskLevel::Critical {
-                    return Ok(ToolExecutionResult {
-                        success: false,
-                        output: format!(
-                            "⛔ Command blocked: classified as Critical risk.\n\
-                             Command: {}\n\
-                             Critical commands that destroy system data or escalate to shell \
-                             are never executed, regardless of permission mode. \
-                             Use a safer alternative.",
-                            bash_args.command
-                        ),
-                        error: Some("Critical risk command blocked".to_string()),
-                        metadata: ToolMetadata {
-                            duration_ms: 0,
-                            bytes_read: None,
-                            bytes_written: None,
-                            files_affected: vec![],
-                        },
-                    });
-                }
                 bash::execute_bash_with_log_and_notify(
                     &bash_args,
                     self.timeout_seconds,
@@ -1010,6 +989,7 @@ mod bash_classifier_integration_tests {
             "rm -rf /",
             &crate::PermissionMode::BypassPermissions
         ));
+        assert!(bash_classifier::risk_warning(bash_classifier::RiskLevel::Critical).is_some());
     }
 }
 

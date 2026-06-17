@@ -1512,6 +1512,29 @@ impl Agent {
                     call.arguments.clone()
                 };
 
+                // Risk-graded approval for command-running tools. is_auto_approvable
+                // encodes the per-mode policy (Critical never auto-approves in ANY mode).
+                let (risk_based, risk_warning) = match tool_type {
+                    ToolType::Bash => {
+                        let cmd = tool_request_args
+                            .get("command")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let level = crate::tools::classify_bash_command(cmd);
+                        (
+                            Some(!crate::tools::is_auto_approvable(
+                                cmd,
+                                &self.permission_mode,
+                            )),
+                            crate::tools::risk_warning(level),
+                        )
+                    }
+                    _ => (None, None),
+                };
+                let requires_approval = risk_based
+                    .unwrap_or_else(|| self.tool_requires_approval(&tool_type))
+                    || doom_loop_detected;
+
                 // Notify host of tool request
                 let _ = self
                     .event_tx
@@ -1520,7 +1543,7 @@ impl Agent {
                         tool_name: call.name.clone(),
                         args: tool_request_args,
                         requires_approval,
-                        risk_warning: None,
+                        risk_warning,
                     })
                     .await;
 

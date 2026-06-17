@@ -144,6 +144,20 @@ pub fn is_auto_approvable(command: &str, mode: &PermissionMode) -> bool {
     }
 }
 
+pub fn risk_warning(level: RiskLevel) -> Option<String> {
+    match level {
+        RiskLevel::Critical => Some(
+            "⚠️ CRITICAL: this command can destroy data or escalate to a shell. \
+             Approve ONLY if you are certain.".to_string(),
+        ),
+        RiskLevel::High => Some(
+            "⚠️ High-risk command (sudo / ssh / network / privileged). Review before approving."
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
+
 fn has_token(cmd: &str, token: &str) -> bool {
     cmd == token
         || cmd.starts_with(&format!("{} ", token))
