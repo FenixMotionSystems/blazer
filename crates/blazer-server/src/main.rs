@@ -924,6 +924,29 @@ async fn main() -> Result<()> {
         },
     });
 
+    // Inject BLAZER_SERVER_URL for the in-process agent so tools that call back
+    // (artifact_publish, workspace_manage, …) can reach the server.  Mirrors the
+    // BLAZER_INTERNAL_TOKEN injection above — only set when not already present
+    // so a deploy-time override wins.
+    if std::env::var("BLAZER_SERVER_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .is_none()
+    {
+        let host = if config.server.host.is_empty()
+            || config.server.host == "0.0.0.0"
+            || config.server.host == "[::]"
+            || config.server.host == "[::0]"
+        {
+            "127.0.0.1"
+        } else {
+            &config.server.host
+        };
+        let url = format!("http://{}:{}", host, config.server.port);
+        std::env::set_var("BLAZER_SERVER_URL", &url);
+        info!("Injected BLAZER_SERVER_URL={url} for in-process agent");
+    }
+
     blazer_core::tools::bash::cleanup_old_tmp_files();
 
     let backend = Arc::new(BackendManager::new(&config)?);

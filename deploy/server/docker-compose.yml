@@ -74,6 +74,10 @@ services:
       # If set, every runner request must carry `Authorization: Bearer <token>`.
       # Unset = open (back-compat until blazer-server is wired to send it).
       BLAZER_RUNNER_TOKEN: ${BLAZER_RUNNER_TOKEN:-}
+      # The runner's tools (artifact_publish, workspace_manage, …) call back into
+      # the server API. In compose the server is reachable as "blazer" on the
+      # internal network; the container port is 8080 (mapped to 8181 on the host).
+      BLAZER_SERVER_URL: http://blazer:8080
       BLAZER_RUNNER_EXEC_TIMEOUT_SECS: "300"
       # Block web_fetch to private/loopback/link-local IPs (SSRF protection).
       # Only needed in server/runner deployments; local/TUI mode leaves it unset.
