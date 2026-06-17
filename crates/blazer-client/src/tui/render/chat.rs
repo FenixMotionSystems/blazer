@@ -612,6 +612,49 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 ]);
                 current_y += visual_height_of(&tl, inner.width as usize);
                 lines.push(tl);
+
+                // Render screenshot image chip for completed tool-results so the
+                // card is visible while the session is still streaming (not only
+                // after the response is finalized into a ChatMessage).
+                if let Some(result) = &tool.result {
+                    if let Some(img_path) =
+                        crate::tui::text_utils::detect_result_image_path(&result.output)
+                    {
+                        let file_name = std::path::Path::new(&img_path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| img_path.clone());
+                        let indicator_line = Line::from(vec![
+                            Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
+                            Span::styled(
+                                format!("🖼 {}  ", file_name),
+                                Style::default().fg(theme.accent),
+                            ),
+                            Span::styled(
+                                "[click para previsualizar]",
+                                Style::default()
+                                    .fg(theme.primary)
+                                    .add_modifier(Modifier::ITALIC),
+                            ),
+                        ]);
+                        let screen_y = current_y as i32
+                            - session.map_or(0, |s| s.scroll_offset) as i32;
+                        if screen_y >= 0 && (screen_y as u16) < inner.height {
+                            clickable_regions.push(ClickableRegion {
+                                rect: Rect::new(
+                                    inner.x,
+                                    inner.y + screen_y as u16,
+                                    inner.width,
+                                    1,
+                                ),
+                                action: ClickAction::OpenImagePreview(img_path),
+                            });
+                        }
+                        current_y +=
+                            visual_height_of(&indicator_line, inner.width as usize);
+                        lines.push(indicator_line);
+                    }
+                }
             }
 
             let content = &stream.content;
