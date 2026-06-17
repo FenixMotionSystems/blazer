@@ -491,6 +491,18 @@ pub struct BackendConfig {
     /// model). Falls back to the active provider when unset.
     #[serde(default)]
     pub title_provider: Option<String>,
+    /// Per-workload model overrides — when set, the workload targets this
+    /// specific model on the routed provider instead of the provider's default.
+    #[serde(default)]
+    pub fim_model: Option<String>,
+    #[serde(default)]
+    pub vision_model: Option<String>,
+    #[serde(default)]
+    pub oracle_model: Option<String>,
+    #[serde(default)]
+    pub ocr_model: Option<String>,
+    #[serde(default)]
+    pub title_model: Option<String>,
     /// Credential namespace used in `~/.blazer/auth.json`.
     #[serde(default)]
     pub auth_namespace: Option<String>,
@@ -508,6 +520,11 @@ impl Default for BackendConfig {
             oracle_provider: None,
             ocr_provider: None,
             title_provider: None,
+            fim_model: None,
+            vision_model: None,
+            oracle_model: None,
+            ocr_model: None,
+            title_model: None,
             auth_namespace: Some("server".into()),
             allow_outbound_api: false,
         }
@@ -746,6 +763,22 @@ impl Config {
 
     pub fn title_provider_id(&self) -> Option<String> {
         self.resolve_provider_id(self.backend.title_provider.as_deref())
+    }
+
+    pub fn vision_model(&self) -> Option<String> {
+        self.backend.vision_model.clone()
+    }
+    pub fn ocr_model(&self) -> Option<String> {
+        self.backend.ocr_model.clone()
+    }
+    pub fn oracle_model(&self) -> Option<String> {
+        self.backend.oracle_model.clone()
+    }
+    pub fn fim_model(&self) -> Option<String> {
+        self.backend.fim_model.clone()
+    }
+    pub fn title_model(&self) -> Option<String> {
+        self.backend.title_model.clone()
     }
 
     pub fn auth_namespaces(&self) -> Vec<String> {
@@ -992,5 +1025,19 @@ base = "execute"
         assert_eq!(profiles["fast-explore"].generation.temperature, Some(0.9));
         assert!(profiles.contains_key("local-execute"));
         assert_eq!(profiles["local-execute"].provider, None);
+    }
+
+    #[test]
+    fn backend_config_model_fields_default_none_and_roundtrip() {
+        // Legacy toml with only providers → models default to None (back-compat).
+        let legacy: BackendConfig =
+            toml::from_str(r#"vision_provider = "p1""#).unwrap();
+        assert_eq!(legacy.vision_provider.as_deref(), Some("p1"));
+        assert_eq!(legacy.vision_model, None);
+
+        // New toml carrying a model round-trips.
+        let with_model: BackendConfig =
+            toml::from_str("vision_provider = \"p1\"\nvision_model = \"glm-4.6v\"").unwrap();
+        assert_eq!(with_model.vision_model.as_deref(), Some("glm-4.6v"));
     }
 }
