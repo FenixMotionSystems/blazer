@@ -41,7 +41,6 @@ pub struct BashArgs {
 // Shell detection — cached at first call
 // =============================================================================
 
-
 /// Returns a one-line description of the execution environment for the system prompt.
 pub fn environment_info() -> String {
     let os = std::env::consts::OS;
@@ -204,14 +203,22 @@ pub async fn execute_bash_with_log_and_notify(
                     }
                     ShellKind::Pwsh => {
                         let mut c = tokio::process::Command::new("pwsh");
-                        c.args(["-NoProfile", "-NonInteractive", "-Command",
-                            &format!("{} '{}'", read_cmd, log_str)]);
+                        c.args([
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-Command",
+                            &format!("{} '{}'", read_cmd, log_str),
+                        ]);
                         c
                     }
                     ShellKind::PowerShell => {
                         let mut c = tokio::process::Command::new("powershell");
-                        c.args(["-NoProfile", "-NonInteractive", "-Command",
-                            &format!("{} '{}'", read_cmd, log_str)]);
+                        c.args([
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-Command",
+                            &format!("{} '{}'", read_cmd, log_str),
+                        ]);
                         c
                     }
                     ShellKind::Cmd => {

@@ -20,9 +20,9 @@ use blazer_common::llm::{
     ImageAttachment, StreamEvent,
 };
 use blazer_common::{
-    build_memory_prompt_with_roots, build_system_prompt_with_options, ClientContext,
-    ClientMessage, ClientSurface, FimRequest, FimResponse, MemoryRoot, MemoryScope,
-    PromptExecutionMode, PromptProfile, PromptWorkload, ServerMessage, ToolType,
+    build_memory_prompt_with_roots, build_system_prompt_with_options, ClientContext, ClientMessage,
+    ClientSurface, FimRequest, FimResponse, MemoryRoot, MemoryScope, PromptExecutionMode,
+    PromptProfile, PromptWorkload, ServerMessage, ToolType,
 };
 use blazer_core::lsp::hook::LspDiagnosticsHook;
 use blazer_core::{
@@ -133,6 +133,17 @@ struct BackendCompleteResponse {
 #[serde(rename_all = "camelCase")]
 struct BackendTitleRequest {
     message: String,
+}
+
+#[derive(serde::Deserialize)]
+struct FimInfillRequest {
+    input_prefix: String,
+    #[serde(default)]
+    input_suffix: String,
+    #[serde(default)]
+    n_predict: Option<u32>,
+    #[serde(default)]
+    temperature: Option<f32>,
 }
 
 #[derive(serde::Deserialize)]
@@ -304,6 +315,28 @@ struct PublishArtifactRequest {
     move_source: Option<bool>,
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkloadCapability {
+    provider_id: String,
+    active_model: Option<String>,
+    models: Vec<String>,
+    vision_supported: bool,
+    context_size: u32,
+}
+
+impl WorkloadCapability {
+    fn from_handle(handle: &backend::BackendProviderHandle) -> Self {
+        WorkloadCapability {
+            provider_id: handle.id.clone(),
+            active_model: handle.config.model_name.clone(),
+            models: handle.config.advertised_models(),
+            vision_supported: handle.config.vision_supported_for_active_model(),
+            context_size: handle.config.context_size_for_active_model(),
+        }
+    }
+}
+
 fn normalize_inline_text(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -341,7 +374,9 @@ fn extract_labeled_line(raw: &str, label: &str) -> Option<String> {
         };
         let head = line[..colon_pos]
             .trim()
-            .trim_matches(|c: char| c == '*' || c == '#' || c == '-' || c == '_' || c.is_whitespace())
+            .trim_matches(|c: char| {
+                c == '*' || c == '#' || c == '-' || c == '_' || c.is_whitespace()
+            })
             .to_lowercase();
         if labels.iter().any(|l| head == *l) {
             // Strip trailing markdown emphasis the colon may sit inside
@@ -446,6 +481,15 @@ fn fallback_session_title(first_user: &str) -> String {
         return "Inspección del system prompt".to_string();
     }
     truncate_inline(first_user, 48)
+}
+
+/// llama.cpp serves `/infill` at the root, while a provider base URL is often
+/// `…/v1` (the OpenAI-compatible base). Strip a trailing `/v1` and append
+/// `/infill`.
+fn infill_url_from_base(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    format!("{}/infill", root)
 }
 
 fn metadata_needs_refresh(
@@ -822,7 +866,11 @@ async fn main() -> Result<()> {
     // back into /api/tools/execute (artifact runner, workspace_manage, …) send it
     // as the bearer to pass the auth middleware without a user account. Generated
     // here (not read from deploy env) so it rotates per process and is never on disk.
-    if std::env::var("BLAZER_INTERNAL_TOKEN").ok().filter(|t| !t.trim().is_empty()).is_none() {
+    if std::env::var("BLAZER_INTERNAL_TOKEN")
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+        .is_none()
+    {
         use rand::RngCore;
         let mut bytes = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut bytes);
@@ -891,7 +939,9 @@ async fn main() -> Result<()> {
             "Loading MCP config with {} servers",
             mcp_config.mcp_servers.len()
         );
-        let mgr = Arc::new(blazer_mcp::McpConnectionManager::new(mcp_config.mcp_servers));
+        let mgr = Arc::new(blazer_mcp::McpConnectionManager::new(
+            mcp_config.mcp_servers,
+        ));
         let mgr_c = Arc::clone(&mgr);
         tokio::spawn(async move {
             if let Err(e) = mgr_c.connect_all().await {
@@ -928,7 +978,8 @@ async fn main() -> Result<()> {
     // global BLAZER_API_TOKEN bearer.
     let accounts_path = blazer_common::accounts::default_accounts_path()
         .unwrap_or_else(|| std::path::PathBuf::from(".blazer/accounts.json"));
-    let account_store = match blazer_common::accounts::AccountStore::load_from_path(&accounts_path) {
+    let account_store = match blazer_common::accounts::AccountStore::load_from_path(&accounts_path)
+    {
         Ok(s) => s,
         Err(e) => {
             // Do NOT overwrite a possibly-corrupt store; start empty (setup) and warn.
@@ -972,17 +1023,23 @@ async fn main() -> Result<()> {
             if let Ok(entries) = std::fs::read_dir(&workspaces_root) {
                 for workspace in entries.flatten() {
                     let workspace_sessions = workspace.path().join("sessions");
-                    if !workspace_sessions.is_dir() { continue; }
+                    if !workspace_sessions.is_dir() {
+                        continue;
+                    }
                     if let Ok(surfaces) = std::fs::read_dir(&workspace_sessions) {
                         for surface_entry in surfaces.flatten() {
                             let src = surface_entry.path();
-                            if !src.is_dir() { continue; }
+                            if !src.is_dir() {
+                                continue;
+                            }
                             let surface_name = surface_entry.file_name();
                             let dst = sess_dir.parent().unwrap_or(&sess_dir).join(&surface_name);
                             match migrate_sessions_base_dir(&src, &dst) {
                                 Ok(n) if n > 0 => info!(
                                     "Session migration: moved {} sessions from {} → {}",
-                                    n, src.display(), dst.display()
+                                    n,
+                                    src.display(),
+                                    dst.display()
                                 ),
                                 Ok(_) => {}
                                 Err(e) => warn!("Session migration failed: {}", e),
@@ -1033,8 +1090,14 @@ async fn main() -> Result<()> {
         .route("/api/backend/routes", post(update_backend_routes_handler))
         .route("/api/backend/refresh-models", post(refresh_models_handler))
         .route("/api/backend/add-provider", post(add_provider_handler))
-        .route("/api/backend/remove-provider", post(remove_provider_handler))
-        .route("/api/backend/set-model-context", post(set_model_context_handler))
+        .route(
+            "/api/backend/remove-provider",
+            post(remove_provider_handler),
+        )
+        .route(
+            "/api/backend/set-model-context",
+            post(set_model_context_handler),
+        )
         .route(
             "/api/tools/exa-key",
             get(get_exa_key_handler)
@@ -1044,7 +1107,10 @@ async fn main() -> Result<()> {
         .route("/api/backend/complete", post(backend_complete_handler))
         .route("/api/backend/title", post(backend_title_handler))
         // OCR payloads carry base64 images or complete PDFs; lift the default 2MB body cap.
-        .route("/api/ocr", post(ocr_handler).layer(DefaultBodyLimit::max(128 * 1024 * 1024)))
+        .route(
+            "/api/ocr",
+            post(ocr_handler).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
         .route("/api/tools/execute", post(remote_tool_execute_handler))
         .route("/api/provider-catalog", get(provider_catalog_handler))
         .route("/v1/chat/completions", post(relay::relay_chat_completions))
@@ -1068,7 +1134,10 @@ async fn main() -> Result<()> {
         .route("/api/sessions/import", post(import_session_handler))
         // Session sync ("git remote for sessions"): per-slug push/pull.
         .route("/api/sync", get(sync::list_slugs_handler))
-        .route("/api/sync/:slug/sessions", get(sync::list_sync_sessions_handler))
+        .route(
+            "/api/sync/:slug/sessions",
+            get(sync::list_sync_sessions_handler),
+        )
         .route(
             "/api/sync/:slug/push",
             post(sync::push_sync_handler).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
@@ -1102,7 +1171,10 @@ async fn main() -> Result<()> {
         .route("/api/github/connect", post(connect_github_handler))
         .route("/api/github/disconnect", post(disconnect_github_handler))
         .route("/api/github/repos/:login", get(list_github_repos_handler))
-        .route("/api/github/branches/:login/:owner/:repo", get(list_github_branches_handler))
+        .route(
+            "/api/github/branches/:login/:owner/:repo",
+            get(list_github_branches_handler),
+        )
         // Coder
         .route("/api/coder/jobs", get(list_coder_jobs_handler))
         .route("/api/coder/jobs/:id", get(get_coder_job_handler))
@@ -1222,6 +1294,26 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
         .unwrap_or_else(|| vision.config.provider.clone());
     let oracle_model = oracle.config.model_name.clone();
 
+    let mut workloads = serde_json::Map::new();
+    workloads.insert(
+        "llm".into(),
+        serde_json::to_value(WorkloadCapability::from_handle(&active)).unwrap(),
+    );
+    workloads.insert(
+        "fim".into(),
+        serde_json::to_value(WorkloadCapability::from_handle(&fim)).unwrap(),
+    );
+    workloads.insert(
+        "vision".into(),
+        serde_json::to_value(WorkloadCapability::from_handle(&vision)).unwrap(),
+    );
+    if let Ok(ocr) = state.backend.ocr_provider_handle().await {
+        workloads.insert(
+            "ocr".into(),
+            serde_json::to_value(WorkloadCapability::from_handle(&ocr)).unwrap(),
+        );
+    }
+
     axum::Json(serde_json::json!({
         "chat":        true,
         "coder":       true,
@@ -1259,6 +1351,7 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
             "publish": true,
             "download": true,
         },
+        "workloads": workloads,
         "version":     env!("CARGO_PKG_VERSION"),
     }))
 }
@@ -1593,7 +1686,10 @@ async fn backend_title_handler(
         Some(t) => t,
         None => fallback_session_title(message),
     };
-    (StatusCode::OK, axum::Json(serde_json::json!({ "title": title })))
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!({ "title": title })),
+    )
 }
 
 // ── OCR endpoint ────────────────────────────────────────────────────────────
@@ -1703,7 +1799,9 @@ async fn glmocr_parse(image_urls: Vec<String>) -> Result<GlmOcrResponse, String>
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    resp.json::<GlmOcrResponse>().await.map_err(|e| e.to_string())
+    resp.json::<GlmOcrResponse>()
+        .await
+        .map_err(|e| e.to_string())
 }
 
 async fn stage_pdf_for_glmocr(bytes: &[u8]) -> Result<(PathBuf, String), String> {
@@ -1818,8 +1916,8 @@ async fn ocr_handler(
                         provider_id: "glmocr".to_string(),
                         model: r.model,
                     })),
-    )
-}
+                )
+            }
 
             Err(e) => (
                 StatusCode::BAD_GATEWAY,
@@ -1833,9 +1931,7 @@ async fn ocr_handler(
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(
-                    serde_json::json!({ "error": format!("ocr backend unavailable: {e}") }),
-                ),
+                axum::Json(serde_json::json!({ "error": format!("ocr backend unavailable: {e}") })),
             );
         }
     };
@@ -1881,7 +1977,9 @@ async fn ocr_handler(
                 }
             }
         }
-        pages.push(OcrPageOut { text: text.trim().to_string() });
+        pages.push(OcrPageOut {
+            text: text.trim().to_string(),
+        });
     }
 
     let combined = pages
@@ -1906,10 +2004,22 @@ async fn handle_put_attachment_tool(
     request: &RemoteToolExecuteRequest,
 ) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
     let args = &request.args;
-    let session_id = args.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
-    let attachment_id = args.get("attachment_id").and_then(|v| v.as_str()).unwrap_or("");
-    let runner_base_url = args.get("runner_base_url").and_then(|v| v.as_str()).unwrap_or("");
-    let runner_workspace_id = args.get("runner_workspace_id").and_then(|v| v.as_str()).unwrap_or("");
+    let session_id = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let attachment_id = args
+        .get("attachment_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let runner_base_url = args
+        .get("runner_base_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let runner_workspace_id = args
+        .get("runner_workspace_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
 
     if session_id.is_empty() || attachment_id.is_empty() {
         return (
@@ -1917,7 +2027,9 @@ async fn handle_put_attachment_tool(
             axum::Json(RemoteToolExecuteResponse {
                 success: false,
                 output: String::new(),
-                error: Some("workspace_put_attachment needs session_id and attachment_id".to_string()),
+                error: Some(
+                    "workspace_put_attachment needs session_id and attachment_id".to_string(),
+                ),
             }),
         );
     }
@@ -1930,7 +2042,13 @@ async fn handle_put_attachment_tool(
     let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
     match crate::files::load_session_file(&worktrees_dir, session_id, attachment_id).await {
         Ok(record) => {
-            match crate::runner::put_attachment(&ws, std::path::Path::new(&record.absolute_path), &record.original_name).await {
+            match crate::runner::put_attachment(
+                &ws,
+                std::path::Path::new(&record.absolute_path),
+                &record.original_name,
+            )
+            .await
+            {
                 Ok(name) => (
                     StatusCode::OK,
                     axum::Json(RemoteToolExecuteResponse {
@@ -1976,7 +2094,10 @@ async fn handle_runner_artifact_tool(
     tool_type: ToolType,
     request: &RemoteToolExecuteRequest,
 ) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
-    fn fail(status: StatusCode, msg: impl Into<String>) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+    fn fail(
+        status: StatusCode,
+        msg: impl Into<String>,
+    ) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
         (
             status,
             axum::Json(RemoteToolExecuteResponse {
@@ -1988,12 +2109,24 @@ async fn handle_runner_artifact_tool(
     }
 
     let args = &request.args;
-    let session_id = args.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+    let session_id = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     if session_id.is_empty() {
-        return fail(StatusCode::BAD_REQUEST, "artifact runner tool needs session_id");
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "artifact runner tool needs session_id",
+        );
     }
-    let runner_base_url = args.get("runner_base_url").and_then(|v| v.as_str()).unwrap_or("");
-    let runner_workspace_id = args.get("runner_workspace_id").and_then(|v| v.as_str()).unwrap_or("");
+    let runner_base_url = args
+        .get("runner_base_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let runner_workspace_id = args
+        .get("runner_workspace_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let base = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
 
     let result: anyhow::Result<String> = match tool_type {
@@ -2061,7 +2194,10 @@ async fn handle_runner_artifact_tool(
         ToolType::ArtifactRead => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let limit = args.get("limit").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
             crate::files::read_artifact_text(&base, session_id, path, offset, limit).await
         }
         _ => Err(anyhow::anyhow!("unsupported artifact tool")),
@@ -2088,19 +2224,51 @@ async fn handle_workspace_manage_tool(
     request: &RemoteToolExecuteRequest,
 ) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
     fn ok(output: String) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
-        (StatusCode::OK, axum::Json(RemoteToolExecuteResponse { success: true, output, error: None }))
+        (
+            StatusCode::OK,
+            axum::Json(RemoteToolExecuteResponse {
+                success: true,
+                output,
+                error: None,
+            }),
+        )
     }
-    fn fail(status: StatusCode, msg: impl Into<String>) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
-        (status, axum::Json(RemoteToolExecuteResponse { success: false, output: String::new(), error: Some(msg.into()) }))
+    fn fail(
+        status: StatusCode,
+        msg: impl Into<String>,
+    ) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+        (
+            status,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(msg.into()),
+            }),
+        )
     }
 
     let args = &request.args;
-    let session_id = args.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
-    let base_url = args.get("runner_base_url").and_then(|v| v.as_str()).unwrap_or("");
-    let my_active = args.get("runner_workspace_id").and_then(|v| v.as_str()).unwrap_or("");
-    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+    let session_id = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let base_url = args
+        .get("runner_base_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let my_active = args
+        .get("runner_workspace_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("list");
     if session_id.is_empty() || base_url.is_empty() {
-        return fail(StatusCode::BAD_REQUEST, "workspace_manage needs session_id and runner_base_url");
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "workspace_manage needs session_id and runner_base_url",
+        );
     }
     let dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
 
@@ -2122,7 +2290,13 @@ async fn handle_workspace_manage_tool(
                     let id = ws.get("id").and_then(|v| v.as_str()).unwrap_or("");
                     let others: Vec<String> = users
                         .get(id)
-                        .map(|sessions| sessions.iter().filter(|s| s.as_str() != session_id).cloned().collect())
+                        .map(|sessions| {
+                            sessions
+                                .iter()
+                                .filter(|s| s.as_str() != session_id)
+                                .cloned()
+                                .collect()
+                        })
                         .unwrap_or_default();
                     let status = if busy.iter().any(|b| b == id) {
                         "executing"
@@ -2154,8 +2328,16 @@ async fn handle_workspace_manage_tool(
             ok(serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".into()))
         }
         "attach" => {
-            let template = args.get("template").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
-            let workspace_id = args.get("workspace_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            let template = args
+                .get("template")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let workspace_id = args
+                .get("workspace_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             if let Some(template) = template {
                 let name = args
                     .get("name")
@@ -2170,11 +2352,17 @@ async fn handle_workspace_manage_tool(
                             "Created a '{template}' workspace ({new_id}) and attached the session to it. It becomes active on your next turn. Promote it with workspace_persist if you want to keep/share it."
                         ))
                     }
-                    Err(e) => fail(StatusCode::BAD_GATEWAY, format!("could not create '{template}' workspace: {e}")),
+                    Err(e) => fail(
+                        StatusCode::BAD_GATEWAY,
+                        format!("could not create '{template}' workspace: {e}"),
+                    ),
                 }
             } else if let Some(workspace_id) = workspace_id {
                 if !crate::runner::workspace_is_live(base_url, workspace_id).await {
-                    return fail(StatusCode::NOT_FOUND, format!("workspace '{workspace_id}' was not found on the runner"));
+                    return fail(
+                        StatusCode::NOT_FOUND,
+                        format!("workspace '{workspace_id}' was not found on the runner"),
+                    );
                 }
                 let others: usize = crate::runner::active_users(&dir)
                     .get(workspace_id)
@@ -2186,9 +2374,14 @@ async fn handle_workspace_manage_tool(
                 } else {
                     String::new()
                 };
-                ok(format!("Attached the session to workspace {workspace_id} (active next turn).{note}"))
+                ok(format!(
+                    "Attached the session to workspace {workspace_id} (active next turn).{note}"
+                ))
             } else {
-                fail(StatusCode::BAD_REQUEST, "attach needs either 'template' or 'workspace_id'")
+                fail(
+                    StatusCode::BAD_REQUEST,
+                    "attach needs either 'template' or 'workspace_id'",
+                )
             }
         }
         "reset" => {
@@ -2198,18 +2391,32 @@ async fn handle_workspace_manage_tool(
             match home {
                 Some(home) if crate::runner::workspace_is_live(base_url, &home).await => {
                     crate::runner::attach_session(&dir, session_id, &home);
-                    ok(format!("Reset to the session's basic workspace ({home}); active next turn."))
+                    ok(format!(
+                        "Reset to the session's basic workspace ({home}); active next turn."
+                    ))
                 }
-                _ => match crate::runner::create_workspace_with_profile(base_url, session_id, "repo_analysis").await {
+                _ => match crate::runner::create_workspace_with_profile(
+                    base_url,
+                    session_id,
+                    "repo_analysis",
+                )
+                .await
+                {
                     Ok(new_id) => {
                         crate::runner::rebind_home(&dir, session_id, &new_id);
                         ok(format!("The basic workspace was gone; created a fresh one ({new_id}); active next turn."))
                     }
-                    Err(e) => fail(StatusCode::BAD_GATEWAY, format!("could not recreate the basic workspace: {e}")),
+                    Err(e) => fail(
+                        StatusCode::BAD_GATEWAY,
+                        format!("could not recreate the basic workspace: {e}"),
+                    ),
                 },
             }
         }
-        other => fail(StatusCode::BAD_REQUEST, format!("unknown workspace_manage action '{other}'")),
+        other => fail(
+            StatusCode::BAD_REQUEST,
+            format!("unknown workspace_manage action '{other}'"),
+        ),
     }
 }
 
@@ -2961,102 +3168,57 @@ async fn mcp_prompts_handler(
 
 async fn fim_handler(
     State(state): State<Arc<AppState>>,
-    Json(request): Json<FimRequest>,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
-
-    if request.prefix.trim().is_empty() {
-        return (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({ "error": "prefix cannot be empty" }))).into_response();
+    Json(request): Json<FimInfillRequest>,
+) -> impl IntoResponse {
+    if request.input_prefix.trim().is_empty() && request.input_suffix.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "input_prefix or input_suffix required" })),
+        );
+    }
+    let handle = match state.backend.fim_provider_handle().await {
+        Ok(h) => h,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": e.to_string() })),
+            );
+        }
+    };
+    let url = infill_url_from_base(&handle.config.base_url);
+    let mut body = serde_json::json!({
+        "input_prefix": request.input_prefix,
+        "input_suffix": request.input_suffix,
+        "n_predict": request.n_predict.unwrap_or(64),
+        "temperature": request.temperature.unwrap_or(0.1),
+    });
+    if let Some(model) = handle.config.model_name.clone() {
+        body["model"] = serde_json::Value::String(model);
     }
 
-    let fim_backend = match state.backend.fim_provider_handle().await {
-        Ok(b) => b,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
-    };
-
-    let mut cfg = fim_backend.config.clone();
-    if let Some(model) = request.model.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
-        cfg.model_name = Some(model.to_string());
-        if !cfg.models.iter().any(|c| c == model) {
-            cfg.models.insert(0, model.to_string());
-        }
+    let client = reqwest::Client::new();
+    let mut req = client.post(&url).json(&body);
+    if let Some(key) = handle.config.resolved_api_key() {
+        req = req.bearer_auth(key);
     }
-    if let Some(max_tokens) = request.max_tokens.filter(|v| *v > 0) { cfg.max_tokens = max_tokens; }
-    if let Some(temperature) = request.temperature { cfg.temperature = temperature; }
-    if !request.stop.is_empty() { cfg.stop_sequences = request.stop.clone(); }
-
-    let provider = create_provider(cfg.to_provider_config_for(&fim_backend.id));
-    let suffix = request.suffix.unwrap_or_default();
-    let prompt = if let Some(fim_sp) = state.config.agent.fim_system_prompt.as_deref().filter(|s| !s.trim().is_empty()) {
-        fim_sp.to_string()
-    } else {
-        prompt_for(&state.config, request.surface.unwrap_or(state.config.agent.default_surface), PromptWorkload::Fim, PromptExecutionMode::Server, None, true)
-    };
-    let input = ChatInput {
-        system: prompt,
-        messages: vec![LlmChatMessage::text(
-            "user",
-            format!("<PREFIX>\n{}\n</PREFIX>\n<SUFFIX>\n{}\n</SUFFIX>\nReturn only the missing continuation.", request.prefix, suffix),
-        )],
-        chat_template_kwargs: Some(serde_json::json!({ "enable_thinking": false })),
-        ..Default::default()
-    };
-
-    let model_name = cfg.model_name.clone().unwrap_or_else(|| cfg.provider.clone());
-    let provider_id = fim_backend.id.clone();
-    let mut rx = provider.stream_completion(input, CancellationToken::new());
-
-    if request.stream {
-        // SSE streaming — emit data: {"delta":"..."} per token, then data: [DONE]
-        let (tx, rx_body) = tokio::sync::mpsc::unbounded_channel::<String>();
-        tokio::spawn(async move {
-            while let Some(event) = rx.recv().await {
-                match event {
-                    StreamEvent::Token { content } => {
-                        let line = format!("data: {}\n\n", serde_json::json!({ "delta": content }));
-                        if tx.send(line).is_err() { break; }
-                    }
-                    StreamEvent::Done { .. } => {
-                        let _ = tx.send("data: [DONE]\n\n".to_string());
-                        break;
-                    }
-                    StreamEvent::Error { message } => {
-                        let line = format!("data: {}\n\n", serde_json::json!({ "error": message }));
-                        let _ = tx.send(line);
-                        break;
-                    }
-                }
-            }
-        });
-        let stream = futures::stream::unfold(rx_body, |mut rx_body| async move {
-            rx_body.recv().await.map(|s| (Ok::<_, std::convert::Infallible>(s), rx_body))
-        });
-        axum::response::Response::builder()
-            .status(200)
-            .header("Content-Type", "text/event-stream")
-            .header("Cache-Control", "no-cache")
-            .body(axum::body::Body::from_stream(stream))
-            .unwrap()
-    } else {
-        let mut completion = String::new();
-        let mut duration_ms = 0u64;
-        let mut tokens_used = 0usize;
-        while let Some(event) = rx.recv().await {
-            match event {
-                StreamEvent::Token { content } => completion.push_str(&content),
-                StreamEvent::Done { tokens_predicted, duration_ms: dur, .. } => {
-                    tokens_used = tokens_predicted;
-                    duration_ms = dur;
-                    break;
-                }
-                StreamEvent::Error { message } => {
-                    return (StatusCode::BAD_GATEWAY, axum::Json(serde_json::json!({ "error": message }))).into_response();
-                }
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            match resp.json::<serde_json::Value>().await {
+                Ok(json) => (
+                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK),
+                    axum::Json(json),
+                ),
+                Err(e) => (
+                    StatusCode::BAD_GATEWAY,
+                    axum::Json(serde_json::json!({ "error": format!("fim upstream decode: {e}") })),
+                ),
             }
         }
-        (StatusCode::OK, axum::Json(serde_json::json!(FimResponse {
-            completion, provider_id, model: model_name, duration_ms, tokens_used,
-        }))).into_response()
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({ "error": format!("fim upstream: {e}") })),
+        ),
     }
 }
 
@@ -3277,7 +3439,12 @@ async fn authed_username(state: &AppState, headers: &axum::http::HeaderMap) -> O
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "))
         .map(|t| t.trim().to_string())?;
-    state.accounts.read().await.authenticate(&token).map(|a| a.username)
+    state
+        .accounts
+        .read()
+        .await
+        .authenticate(&token)
+        .map(|a| a.username)
 }
 
 async fn auth_status_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -3336,7 +3503,10 @@ async fn auth_me_handler(
     match authed_username(&state, &headers).await {
         Some(username) => {
             let store = state.accounts.read().await;
-            let role = store.find(&username).map(|a| a.role.clone()).unwrap_or_default();
+            let role = store
+                .find(&username)
+                .map(|a| a.role.clone())
+                .unwrap_or_default();
             (
                 StatusCode::OK,
                 axum::Json(serde_json::json!({ "username": username, "role": role })),
@@ -3403,7 +3573,10 @@ async fn list_api_keys_handler(
                 .collect()
         })
         .unwrap_or_default();
-    (StatusCode::OK, axum::Json(serde_json::json!({ "keys": keys })))
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!({ "keys": keys })),
+    )
 }
 
 async fn delete_api_key_handler(
@@ -3421,7 +3594,10 @@ async fn delete_api_key_handler(
     match store.remove_api_key(&username, &id) {
         Ok(true) => {
             persist_accounts(&state, &store);
-            (StatusCode::OK, axum::Json(serde_json::json!({ "deleted": id })))
+            (
+                StatusCode::OK,
+                axum::Json(serde_json::json!({ "deleted": id })),
+            )
         }
         Ok(false) => (
             StatusCode::NOT_FOUND,
@@ -3885,9 +4061,8 @@ async fn handle_client_message(
         } => {
             if let Some(handle) = state.session_manager.get(&session_id).await {
                 if let Some(host_tx) = handle.host_tx.as_ref() {
-                    let _ = host_tx.send(blazer_core::protocol::HostMessage::RuntimeContext {
-                        text: content,
-                    });
+                    let _ = host_tx
+                        .send(blazer_core::protocol::HostMessage::RuntimeContext { text: content });
                 }
             }
         }
@@ -3945,9 +4120,9 @@ async fn handle_client_message(
         } => {
             if let Some(handle) = state.session_manager.get(&session_id).await {
                 if let Some(ref tx) = handle.host_tx {
-                    if let Err(e) =
-                        tx.send(blazer_core::protocol::HostMessage::UserInputResponse(answer))
-                    {
+                    if let Err(e) = tx.send(blazer_core::protocol::HostMessage::UserInputResponse(
+                        answer,
+                    )) {
                         warn!("Failed to send user answer to agent: {}", e);
                     }
                 }
@@ -4223,22 +4398,26 @@ async fn handle_client_message(
                                     match status {
                                         Some(coder::CoderJobStatus::Done { pr_url }) => {
                                             let _ = tx_fwd.send(WsMessage::Text(
-                                                serde_json::to_string(&ServerMessage::CoderJobDone {
-                                                    session_id: session_id_fwd,
-                                                    job_id: job_id_fwd,
-                                                    pr_url,
-                                                    branch: agent_branch,
-                                                })
+                                                serde_json::to_string(
+                                                    &ServerMessage::CoderJobDone {
+                                                        session_id: session_id_fwd,
+                                                        job_id: job_id_fwd,
+                                                        pr_url,
+                                                        branch: agent_branch,
+                                                    },
+                                                )
                                                 .unwrap_or_default(),
                                             ));
                                         }
                                         Some(coder::CoderJobStatus::Error { message }) => {
                                             let _ = tx_fwd.send(WsMessage::Text(
-                                                serde_json::to_string(&ServerMessage::CoderJobError {
-                                                    session_id: session_id_fwd,
-                                                    job_id: job_id_fwd,
-                                                    message,
-                                                })
+                                                serde_json::to_string(
+                                                    &ServerMessage::CoderJobError {
+                                                        session_id: session_id_fwd,
+                                                        job_id: job_id_fwd,
+                                                        message,
+                                                    },
+                                                )
                                                 .unwrap_or_default(),
                                             ));
                                         }
@@ -4301,10 +4480,18 @@ async fn handle_client_message(
             let backend_routes = state.backend.route_handles().await?;
             let active_backend = match provider_id.as_deref() {
                 Some(pid) if !pid.trim().is_empty() => {
-                    match state.backend.provider_handle_for(pid, model.as_deref()).await {
+                    match state
+                        .backend
+                        .provider_handle_for(pid, model.as_deref())
+                        .await
+                    {
                         Ok(h) => h,
                         Err(e) => {
-                            tracing::warn!("requested provider '{}' unresolved ({}); using active", pid, e);
+                            tracing::warn!(
+                                "requested provider '{}' unresolved ({}); using active",
+                                pid,
+                                e
+                            );
                             backend_routes.agent.clone()
                         }
                     }
@@ -4477,13 +4664,20 @@ async fn handle_client_message(
             // workspace is active (the model needs it to call workspace_put_attachment).
             let attachments_catalog = if runner_workspace.is_some() {
                 let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
-                let atts = list_session_files(&worktrees_dir, &session_id).await.unwrap_or_default();
-                let catalog: Vec<serde_json::Value> = atts.iter().map(|r| serde_json::json!({
-                    "attachment_id": r.id,
-                    "name": r.original_name,
-                    "kind": r.kind,
-                    "size_bytes": r.size_bytes,
-                })).collect();
+                let atts = list_session_files(&worktrees_dir, &session_id)
+                    .await
+                    .unwrap_or_default();
+                let catalog: Vec<serde_json::Value> = atts
+                    .iter()
+                    .map(|r| {
+                        serde_json::json!({
+                            "attachment_id": r.id,
+                            "name": r.original_name,
+                            "kind": r.kind,
+                            "size_bytes": r.size_bytes,
+                        })
+                    })
+                    .collect();
                 Some(serde_json::Value::Array(catalog))
             } else {
                 None
@@ -4506,7 +4700,8 @@ async fn handle_client_message(
             let host_manifest_str = serde_json::to_string_pretty(&host_capabilities_manifest)?;
 
             let (injection_tx, injection_rx) = mpsc::unbounded_channel::<String>();
-            let (host_tx, host_rx) = mpsc::unbounded_channel::<blazer_core::protocol::HostMessage>();
+            let (host_tx, host_rx) =
+                mpsc::unbounded_channel::<blazer_core::protocol::HostMessage>();
             let workspace_dir = if restrict_web_chat {
                 Some(session_workspace_root.clone())
             } else {
@@ -4541,7 +4736,8 @@ async fn handle_client_message(
                         if let Some(ref pid) = profile.provider {
                             if !catalog.contains_key(pid) {
                                 if let Some(llm_cfg) = normalized.get(pid) {
-                                    catalog.insert(pid.clone(), llm_cfg.to_provider_config_for(pid));
+                                    catalog
+                                        .insert(pid.clone(), llm_cfg.to_provider_config_for(pid));
                                 }
                             }
                         }
@@ -4640,7 +4836,10 @@ async fn handle_client_message(
                     } else {
                         None
                     },
-                    built_with: (active_backend.id.clone(), active_backend.config.model_name.clone().unwrap_or_default()),
+                    built_with: (
+                        active_backend.id.clone(),
+                        active_backend.config.model_name.clone().unwrap_or_default(),
+                    ),
                 })
                 .await;
             let agent = builder.cancel_token(agent_cancel).build(agent_tx)?;
@@ -4735,7 +4934,7 @@ async fn handle_client_message(
                             let client_runs =
                                 handle.as_ref().map_or(false, |h| h.client_executes_tools);
 
-  let server_msg = ServerMessage::ToolRequest {
+                            let server_msg = ServerMessage::ToolRequest {
                                 id: tool_id,
                                 name: tool_name.clone(),
                                 args,
@@ -4810,8 +5009,7 @@ async fn handle_client_message(
                         // of the agent's event_tx, so agent_rx stays open until it finishes,
                         // then closes and ends this loop. `should_refresh_session_metadata`
                         // still fires on Done (below). Only a hard Error abandons the stream.
-                        let is_terminal =
-                            matches!(m, ServerMessage::Error { .. });
+                        let is_terminal = matches!(m, ServerMessage::Error { .. });
                         let json = match serde_json::to_string(&m) {
                             Ok(j) => j,
                             Err(e) => {
@@ -5026,13 +5224,19 @@ async fn cancel_coder_job_handler(
 
 #[cfg(test)]
 mod meta_parser_tests {
-    use super::{extract_labeled_line, extract_meta_tag, looks_like_title};
+    use super::{
+        extract_labeled_line, extract_meta_tag, infill_url_from_base, looks_like_title,
+        WorkloadCapability,
+    };
 
     // What a well-behaved model returns.
     #[test]
     fn extracts_exact_uppercase_tag() {
         let raw = "<META><TITLE>Fix the parser</TITLE><SUMMARY>Done.</SUMMARY></META>";
-        assert_eq!(extract_meta_tag(raw, "TITLE").as_deref(), Some("Fix the parser"));
+        assert_eq!(
+            extract_meta_tag(raw, "TITLE").as_deref(),
+            Some("Fix the parser")
+        );
         assert_eq!(extract_meta_tag(raw, "SUMMARY").as_deref(), Some("Done."));
     }
 
@@ -5040,26 +5244,39 @@ mod meta_parser_tests {
     #[test]
     fn extracts_lowercase_tag() {
         let raw = "<title>Fix the parser</title>";
-        assert_eq!(extract_meta_tag(raw, "TITLE").as_deref(), Some("Fix the parser"));
+        assert_eq!(
+            extract_meta_tag(raw, "TITLE").as_deref(),
+            Some("Fix the parser")
+        );
     }
 
     #[test]
     fn extracts_mixed_case_tag() {
         let raw = "<Title>Fix the parser</Title>";
-        assert_eq!(extract_meta_tag(raw, "TITLE").as_deref(), Some("Fix the parser"));
+        assert_eq!(
+            extract_meta_tag(raw, "TITLE").as_deref(),
+            Some("Fix the parser")
+        );
     }
 
     #[test]
     fn extracts_tag_with_inner_whitespace() {
         let raw = "< TITLE >Fix the parser</ TITLE >";
-        assert_eq!(extract_meta_tag(raw, "TITLE").as_deref(), Some("Fix the parser"));
+        assert_eq!(
+            extract_meta_tag(raw, "TITLE").as_deref(),
+            Some("Fix the parser")
+        );
     }
 
     #[test]
     fn extracts_tag_after_leaked_reasoning() {
         // qwen ignores /no_think and rambles before the real XML.
-        let raw = "Okay, the user wants a title. Let me write <META><TITLE>Real Title</TITLE></META>";
-        assert_eq!(extract_meta_tag(raw, "TITLE").as_deref(), Some("Real Title"));
+        let raw =
+            "Okay, the user wants a title. Let me write <META><TITLE>Real Title</TITLE></META>";
+        assert_eq!(
+            extract_meta_tag(raw, "TITLE").as_deref(),
+            Some("Real Title")
+        );
     }
 
     #[test]
@@ -5089,5 +5306,41 @@ mod meta_parser_tests {
             "el error ocurre cuando el parser no localiza correctamente la sesión en el código"
         ));
         assert!(!looks_like_title(""));
+    }
+
+    #[test]
+    fn workload_capability_serializes_camelcase() {
+        let cap = WorkloadCapability {
+            provider_id: "granite-fim".into(),
+            active_model: Some("granite-fim".into()),
+            models: vec!["granite-fim".into()],
+            vision_supported: false,
+            context_size: 4096,
+        };
+        let v = serde_json::to_value(&cap).unwrap();
+        assert_eq!(v["providerId"], "granite-fim");
+        assert_eq!(v["activeModel"], "granite-fim");
+        assert_eq!(v["visionSupported"], false);
+        assert_eq!(v["contextSize"], 4096);
+    }
+
+    #[test]
+    fn infill_url_strips_v1_and_appends_infill() {
+        assert_eq!(
+            infill_url_from_base("http://host:11437/v1"),
+            "http://host:11437/infill"
+        );
+        assert_eq!(
+            infill_url_from_base("http://host:11437/v1/"),
+            "http://host:11437/infill"
+        );
+        assert_eq!(
+            infill_url_from_base("http://host:11437"),
+            "http://host:11437/infill"
+        );
+        assert_eq!(
+            infill_url_from_base("http://host:11437/"),
+            "http://host:11437/infill"
+        );
     }
 }

@@ -314,13 +314,13 @@ mod tests {
         let user = GenerationConfig {
             temperature: Some(0.9),
             top_k: Some(40),
-            enable_thinking: None,  // None does NOT override Some
+            enable_thinking: None, // None does NOT override Some
             ..Default::default()
         };
         let merged = base.merge(user);
-        assert_eq!(merged.temperature, Some(0.9));     // user wins
+        assert_eq!(merged.temperature, Some(0.9)); // user wins
         assert_eq!(merged.presence_penalty, Some(0.0)); // base preserved
-        assert_eq!(merged.top_k, Some(40));             // user adds
+        assert_eq!(merged.top_k, Some(40)); // user adds
         assert_eq!(merged.enable_thinking, Some(false)); // None doesn't override Some
     }
 
@@ -370,12 +370,16 @@ mod tests {
         // Simulate the three-layer merge
         let with_defaults = builtin.merge(user_cfg.defaults.clone());
         let final_cfg = with_defaults.merge(
-            user_cfg.per_type.get("execute").cloned().unwrap_or_default(),
+            user_cfg
+                .per_type
+                .get("execute")
+                .cloned()
+                .unwrap_or_default(),
         );
 
-        assert_eq!(final_cfg.temperature, Some(0.5));       // per_type wins
-        assert_eq!(final_cfg.presence_penalty, Some(0.0));  // builtin preserved
-        assert_eq!(final_cfg.enable_thinking, Some(true));  // defaults win over builtin
+        assert_eq!(final_cfg.temperature, Some(0.5)); // per_type wins
+        assert_eq!(final_cfg.presence_penalty, Some(0.0)); // builtin preserved
+        assert_eq!(final_cfg.enable_thinking, Some(true)); // defaults win over builtin
     }
 
     #[test]
@@ -408,6 +412,9 @@ provider = "local"
 "#;
         let cfg: UserAgentGenerationConfig = toml::from_str(toml).unwrap();
         assert!(cfg.profiles.contains_key("fast-explore"));
-        assert_eq!(cfg.profiles["fast-explore"].provider.as_deref(), Some("local"));
+        assert_eq!(
+            cfg.profiles["fast-explore"].provider.as_deref(),
+            Some("local")
+        );
     }
 }

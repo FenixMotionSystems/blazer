@@ -1,4 +1,7 @@
-use crate::{clone, exec, workspace::{Kind, Store}};
+use crate::{
+    clone, exec,
+    workspace::{Kind, Store},
+};
 use axum::{
     extract::{Path, Query, State},
     http::{header, StatusCode},
@@ -12,11 +15,14 @@ use serde_json::{json, Value};
 #[derive(Deserialize)]
 pub struct CreateReq {
     pub name: Option<String>,
-    #[serde(default = "ephemeral")] pub kind: Kind,
+    #[serde(default = "ephemeral")]
+    pub kind: Kind,
     /// Optional workspace template id (see `GET /profiles`).
     pub profile: Option<String>,
 }
-fn ephemeral() -> Kind { Kind::Ephemeral }
+fn ephemeral() -> Kind {
+    Kind::Ephemeral
+}
 
 pub async fn list_workspaces(State(store): State<Store>) -> Json<serde_json::Value> {
     Json(json!({
@@ -36,24 +42,39 @@ pub async fn list_recipes() -> Json<serde_json::Value> {
     Json(json!({ "recipes": crate::recipes::RECIPES }))
 }
 
-pub async fn create_workspace(State(store): State<Store>, Json(req): Json<CreateReq>) -> impl axum::response::IntoResponse {
+pub async fn create_workspace(
+    State(store): State<Store>,
+    Json(req): Json<CreateReq>,
+) -> impl axum::response::IntoResponse {
     // A named profile must exist in the catalog — reject typos loudly rather than
     // silently creating a workspace with no guidance.
     if let Some(p) = req.profile.as_deref() {
         if crate::profiles::lookup(p).is_none() {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("unknown profile '{p}'")})));
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("unknown profile '{p}'")})),
+            );
         }
     }
     match store.create(req.name, req.kind, req.profile) {
         Ok(meta) => (StatusCode::OK, Json(json!(meta))),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        ),
     }
 }
 
-pub async fn delete_workspace(State(store): State<Store>, Path(id): Path<String>) -> impl axum::response::IntoResponse {
+pub async fn delete_workspace(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+) -> impl axum::response::IntoResponse {
     match store.delete(&id) {
         Ok(()) => (StatusCode::OK, Json(json!({"deleted": id}))),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        ),
     }
 }
 
@@ -83,12 +104,17 @@ pub async fn get_workspace_doc(
 ) -> impl axum::response::IntoResponse {
     match store.read_doc(&id) {
         Ok(doc) => (StatusCode::OK, Json(json!({ "doc": doc }))),
-        Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e.to_string() }))),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": e.to_string() })),
+        ),
     }
 }
 
 #[derive(Deserialize)]
-pub struct PersistReq { pub name: Option<String> }
+pub struct PersistReq {
+    pub name: Option<String>,
+}
 
 /// Promote an ephemeral workspace to persistent (stops being garbage-collected).
 pub async fn persist_workspace(
@@ -103,21 +129,38 @@ pub async fn persist_workspace(
 }
 
 #[derive(Deserialize)]
-pub struct CloneReq { pub workspace_id: String, pub repo_url: String }
+pub struct CloneReq {
+    pub workspace_id: String,
+    pub repo_url: String,
+}
 
-pub async fn clone_repo(State(store): State<Store>, Json(req): Json<CloneReq>) -> impl axum::response::IntoResponse {
+pub async fn clone_repo(
+    State(store): State<Store>,
+    Json(req): Json<CloneReq>,
+) -> impl axum::response::IntoResponse {
     let manifest = match store.manifest(&req.workspace_id) {
-        Ok(m) => m, Err(e) => return (StatusCode::NOT_FOUND, Json(json!({"error": e.to_string()}))),
+        Ok(m) => m,
+        Err(e) => return (StatusCode::NOT_FOUND, Json(json!({"error": e.to_string()}))),
     };
-    let store2 = store.clone(); let id = req.workspace_id.clone();
-    let res = match tokio::task::spawn_blocking(move || clone::clone(&manifest, &req.repo_url)).await {
-        Ok(r) => r,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("clone task failed: {e}")}))),
-    };
+    let store2 = store.clone();
+    let id = req.workspace_id.clone();
+    let res =
+        match tokio::task::spawn_blocking(move || clone::clone(&manifest, &req.repo_url)).await {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": format!("clone task failed: {e}")})),
+                )
+            }
+        };
     let _ = store2.touch(&id);
     match res {
         Ok(name) => (StatusCode::OK, Json(json!({"cloned": name}))),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": e.to_string()})),
+        ),
     }
 }
 
@@ -125,44 +168,68 @@ pub async fn clone_repo(State(store): State<Store>, Json(req): Json<CloneReq>) -
 pub struct ExecReq {
     pub workspace_id: String,
     pub command: String,
-    #[serde(default = "general")] pub profile: String,
+    #[serde(default = "general")]
+    pub profile: String,
     pub cwd: Option<String>,
 }
-fn general() -> String { "general".into() }
+fn general() -> String {
+    "general".into()
+}
 
-pub async fn exec(State(store): State<Store>, Json(req): Json<ExecReq>) -> impl axum::response::IntoResponse {
+pub async fn exec(
+    State(store): State<Store>,
+    Json(req): Json<ExecReq>,
+) -> impl axum::response::IntoResponse {
     let manifest = match store.manifest(&req.workspace_id) {
-        Ok(m) => m, Err(e) => return (StatusCode::NOT_FOUND, Json(json!({"error": e.to_string()}))),
+        Ok(m) => m,
+        Err(e) => return (StatusCode::NOT_FOUND, Json(json!({"error": e.to_string()}))),
     };
     // cwd defaults to scratch; if provided it MUST stay within the workspace.
     let cwd = match &req.cwd {
         Some(c) => {
             let candidate = manifest.workspace_root.join(c);
             if !blazer_common::sandbox::path_is_within(&candidate, &manifest.workspace_root) {
-                return (StatusCode::BAD_REQUEST, Json(json!({"error":"cwd escapes workspace"})));
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":"cwd escapes workspace"})),
+                );
             }
             candidate
         }
         None => manifest.scratch_dir.clone(),
     };
-    let store2 = store.clone(); let id = req.workspace_id.clone();
+    let store2 = store.clone();
+    let id = req.workspace_id.clone();
     // Flag the workspace as executing for the duration of the command so other
     // sessions see a live "executing" status; cleared even if the task fails.
     store.mark_busy(&id);
-    let res = match tokio::task::spawn_blocking(move || exec::run(&manifest, &req.profile, &req.command, &cwd)).await {
+    let res = match tokio::task::spawn_blocking(move || {
+        exec::run(&manifest, &req.profile, &req.command, &cwd)
+    })
+    .await
+    {
         Ok(r) => r,
         Err(e) => {
             store.mark_idle(&id);
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("exec task failed: {e}")})));
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("exec task failed: {e}")})),
+            );
         }
     };
     store.mark_idle(&id);
     let _ = store2.touch(&id);
     match res {
-        Ok(o) => (StatusCode::OK, Json(json!({
-            "stdout": o.stdout, "stderr": o.stderr, "exit_code": o.exit_code,
-        }))),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))),
+        Ok(o) => (
+            StatusCode::OK,
+            Json(json!({
+                "stdout": o.stdout, "stderr": o.stderr, "exit_code": o.exit_code,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        ),
     }
 }
 
@@ -181,7 +248,10 @@ pub fn write_attachment(
     std::fs::create_dir_all(&manifest.attachments_dir)?;
     let dest = manifest.attachments_dir.join(&base);
     if !path_is_within(&dest, &manifest.attachments_dir) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "path escapes attachments"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path escapes attachments",
+        ));
     }
     std::fs::write(&dest, bytes)?;
     Ok(dest)
@@ -210,9 +280,15 @@ pub async fn put_file(
     match write_attachment(&manifest, &req.file_name, &bytes) {
         Ok(path) => {
             let _ = store.touch(&req.workspace_id);
-            (StatusCode::OK, Json(json!({"written": path.file_name().and_then(|n| n.to_str())})))
+            (
+                StatusCode::OK,
+                Json(json!({"written": path.file_name().and_then(|n| n.to_str())})),
+            )
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        ),
     }
 }
 
@@ -262,11 +338,17 @@ pub async fn get_file(
         }
     };
     let Some(candidate) = resolve_within_workspace(&manifest.workspace_root, &q.path) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "path escapes workspace"})))
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "path escapes workspace"})),
+        )
             .into_response();
     };
     if candidate.is_dir() {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "path is a directory, not a file"})))
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "path is a directory, not a file"})),
+        )
             .into_response();
     }
     match std::fs::read(&candidate) {
@@ -274,19 +356,26 @@ pub async fn get_file(
             let _ = store.touch(&id);
             ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response()
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            (StatusCode::NOT_FOUND, Json(json!({"error": "file not found"}))).into_response()
-        }
-        Err(e) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "file not found"})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
     }
 }
 
 pub fn delete_workspace_file(manifest: &WorkspaceManifest, rel: &str) -> std::io::Result<()> {
     let candidate = manifest.workspace_root.join(rel);
     if !path_is_within(&candidate, &manifest.workspace_root) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "path escapes workspace"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path escapes workspace",
+        ));
     }
     if candidate.is_file() {
         std::fs::remove_file(&candidate)?;
@@ -313,7 +402,10 @@ pub async fn delete_file(
             let _ = store.touch(&id);
             (StatusCode::OK, Json(json!({"deleted": q.path})))
         }
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": e.to_string()})),
+        ),
     }
 }
 

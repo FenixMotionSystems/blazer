@@ -490,7 +490,12 @@ fn extract_tag_opt(xml: &str, tag: &str) -> Option<String> {
 /// runaway response can't bloat the carried-over summary.
 fn fallback_brief(xml: &str) -> String {
     let mut text = xml.to_string();
-    for tag in ["<COMPACTION>", "</COMPACTION>", "<compaction>", "</compaction>"] {
+    for tag in [
+        "<COMPACTION>",
+        "</COMPACTION>",
+        "<compaction>",
+        "</compaction>",
+    ] {
         text = text.replace(tag, "");
     }
     let text = text.trim();

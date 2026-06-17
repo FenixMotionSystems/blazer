@@ -17,12 +17,11 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 use blazer_common::sandbox::{
-    build_bwrap_command, bubblewrap_supported, normalize_path, path_is_within,
+    bubblewrap_supported, build_bwrap_command, normalize_path, path_is_within,
     sanitized_path_value, ShellKind, WorkspaceManifest,
 };
 
 const MAX_TIMEOUT_MS: u64 = 900_000;
-
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,7 +49,6 @@ struct WorkspaceExecRecord {
     stderr_preview: String,
     notes: Vec<String>,
 }
-
 
 fn preview_text(value: &str, max_chars: usize) -> String {
     if value.is_empty() {
@@ -144,7 +142,10 @@ fn parse_runner(manifest: Option<&str>) -> Option<RunnerRef> {
     if base_url.is_empty() || workspace_id.is_empty() {
         return None;
     }
-    Some(RunnerRef { base_url, workspace_id })
+    Some(RunnerRef {
+        base_url,
+        workspace_id,
+    })
 }
 
 /// Execute `command` in the runner's jail over HTTP and shape the result like the
@@ -246,7 +247,10 @@ pub async fn persist(args: &Value, manifest: Option<&str>) -> Result<String> {
 
     let client = reqwest::Client::new();
     let mut req = client
-        .post(format!("{}/workspace/{}/persist", runner.base_url, runner.workspace_id))
+        .post(format!(
+            "{}/workspace/{}/persist",
+            runner.base_url, runner.workspace_id
+        ))
         .timeout(Duration::from_secs(20))
         .json(&body);
     if let Some(token) = token {
@@ -259,7 +263,10 @@ pub async fn persist(args: &Value, manifest: Option<&str>) -> Result<String> {
     let status = response.status();
     let payload: Value = response.json().await.context("runner returned non-JSON")?;
     if !status.is_success() {
-        let err = payload.get("error").and_then(|e| e.as_str()).unwrap_or("unknown");
+        let err = payload
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or("unknown");
         bail!("workspace_persist failed: {err}");
     }
 
@@ -298,14 +305,18 @@ pub async fn put_attachment(args: &Value, manifest: Option<&str>) -> Result<Stri
         .and_then(|w| w.get("sessionId"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("workspace_put_attachment: sessionId not found in manifest"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!("workspace_put_attachment: sessionId not found in manifest")
+        })?;
 
     // Forward to the server which holds the file and can push it to the runner.
     let server_base = std::env::var("BLAZER_SERVER_URL")
         .ok()
         .map(|v| v.trim().trim_end_matches('/').to_string())
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("BLAZER_SERVER_URL not set — cannot reach server to push attachment"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!("BLAZER_SERVER_URL not set — cannot reach server to push attachment")
+        })?;
 
     let client = reqwest::Client::new();
     let body = serde_json::json!({
@@ -332,10 +343,16 @@ pub async fn put_attachment(args: &Value, manifest: Option<&str>) -> Result<Stri
     let status = resp.status();
     let payload: Value = resp.json().await.context("server returned non-JSON")?;
     if !status.is_success() {
-        let err = payload.get("error").and_then(|e| e.as_str()).unwrap_or("unknown server error");
+        let err = payload
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or("unknown server error");
         bail!("workspace_put_attachment failed: {err}");
     }
-    let output = payload.get("output").and_then(|v| v.as_str()).unwrap_or("done");
+    let output = payload
+        .get("output")
+        .and_then(|v| v.as_str())
+        .unwrap_or("done");
     Ok(output.to_string())
 }
 
@@ -359,7 +376,9 @@ pub async fn manage(args: &Value, manifest: Option<&str>) -> Result<String> {
         .ok()
         .map(|v| v.trim().trim_end_matches('/').to_string())
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("BLAZER_SERVER_URL not set — cannot reach server for workspace_manage"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!("BLAZER_SERVER_URL not set — cannot reach server for workspace_manage")
+        })?;
 
     let action = args
         .get("action")
@@ -394,14 +413,23 @@ pub async fn manage(args: &Value, manifest: Option<&str>) -> Result<String> {
         .context("failed to reach server for workspace_manage")?;
     let status = resp.status();
     let payload: Value = resp.json().await.context("server returned non-JSON")?;
-    if !status.is_success() || !payload.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if !status.is_success()
+        || !payload
+            .get("success")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    {
         let err = payload
             .get("error")
             .and_then(|e| e.as_str())
             .unwrap_or("unknown server error");
         bail!("workspace_manage failed: {err}");
     }
-    Ok(payload.get("output").and_then(|v| v.as_str()).unwrap_or("done").to_string())
+    Ok(payload
+        .get("output")
+        .and_then(|v| v.as_str())
+        .unwrap_or("done")
+        .to_string())
 }
 
 fn blocked_workspace_command(command: &str) -> Option<&'static str> {
@@ -524,7 +552,6 @@ fn build_workspace_command(command: &str) -> Command {
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
 }
-
 
 async fn write_log_file(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
@@ -755,7 +782,10 @@ mod tests {
         assert_eq!(r.workspace_id, "abc-123");
         // No runner block, empty fields, or no manifest → None (local bwrap path).
         assert!(parse_runner(Some(r#"{"workspace":{"root":"/x"}}"#)).is_none());
-        assert!(parse_runner(Some(r#"{"workspace":{"runner":{"baseUrl":"","workspaceId":""}}}"#)).is_none());
+        assert!(parse_runner(Some(
+            r#"{"workspace":{"runner":{"baseUrl":"","workspaceId":""}}}"#
+        ))
+        .is_none());
         assert!(parse_runner(None).is_none());
     }
 }

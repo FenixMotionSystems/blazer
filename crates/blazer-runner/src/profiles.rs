@@ -238,7 +238,15 @@ mod tests {
 
     #[test]
     fn lookup_finds_known_profiles_and_rejects_unknown() {
-        for id in ["repo_analysis", "docs", "node", "python", "data", "go", "compile"] {
+        for id in [
+            "repo_analysis",
+            "docs",
+            "node",
+            "python",
+            "data",
+            "go",
+            "compile",
+        ] {
             assert!(lookup(id).is_some(), "missing profile {id}");
         }
         assert!(lookup("does-not-exist").is_none());
@@ -254,7 +262,10 @@ mod tests {
         for p in PROFILES {
             let md = p.guidance_markdown();
             assert!(md.contains(p.title), "guidance should name the profile");
-            assert!(md.contains("artifacts/"), "guidance should point at artifacts/");
+            assert!(
+                md.contains("artifacts/"),
+                "guidance should point at artifacts/"
+            );
         }
     }
 }

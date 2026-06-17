@@ -324,14 +324,18 @@ pub fn render_markdown_prefixed(
             // H5 — dark gray, bold
             parse_inline_chunks(
                 &format!("{}{}", indent_text, rest),
-                base_style.fg(Color::Rgb(100, 103, 122)).add_modifier(Modifier::BOLD),
+                base_style
+                    .fg(Color::Rgb(100, 103, 122))
+                    .add_modifier(Modifier::BOLD),
                 theme,
             )
         } else if let Some(rest) = trimmed.strip_prefix("#### ") {
             // H4 — medium gray, bold
             parse_inline_chunks(
                 &format!("{}{}", indent_text, rest),
-                base_style.fg(Color::Rgb(140, 143, 165)).add_modifier(Modifier::BOLD),
+                base_style
+                    .fg(Color::Rgb(140, 143, 165))
+                    .add_modifier(Modifier::BOLD),
                 theme,
             )
         } else if let Some(rest) = trimmed.strip_prefix("### ") {

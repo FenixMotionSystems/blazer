@@ -76,16 +76,25 @@ mod tests {
 
     #[test]
     fn rebuild_when_provider_changes() {
-        assert!(should_rebuild_agent(("local", "qwen3.6-35b"), ("xiaomi-token-plan-ams", "qwen3.6-35b")));
+        assert!(should_rebuild_agent(
+            ("local", "qwen3.6-35b"),
+            ("xiaomi-token-plan-ams", "qwen3.6-35b")
+        ));
     }
 
     #[test]
     fn rebuild_when_model_changes() {
-        assert!(should_rebuild_agent(("xiaomi", "mimo-v2.5"), ("xiaomi", "mimo-v2.5-pro")));
+        assert!(should_rebuild_agent(
+            ("xiaomi", "mimo-v2.5"),
+            ("xiaomi", "mimo-v2.5-pro")
+        ));
     }
 
     #[test]
     fn no_rebuild_when_same() {
-        assert!(!should_rebuild_agent(("xiaomi", "mimo-v2.5"), ("xiaomi", "mimo-v2.5")));
+        assert!(!should_rebuild_agent(
+            ("xiaomi", "mimo-v2.5"),
+            ("xiaomi", "mimo-v2.5")
+        ));
     }
 }

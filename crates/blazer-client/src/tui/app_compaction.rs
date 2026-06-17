@@ -16,14 +16,14 @@ impl App {
                     .timeout(std::time::Duration::from_secs(45))
                     .build()
                     .map_err(|error| error.to_string())?;
-                let mut request = client
-                    .post(format!("{}/api/backend/complete", base))
-                    .json(&serde_json::json!({
+                let mut request = client.post(format!("{}/api/backend/complete", base)).json(
+                    &serde_json::json!({
                         "system": system,
                         "prompt": prompt,
                         "maxTokens": max_tokens,
                         "temperature": 0.2,
-                    }));
+                    }),
+                );
                 // /api/backend/complete is behind the API-token middleware; this
                 // path builds its own client (for the 45s timeout) so it must add
                 // the bearer token itself or it 401s once BLAZER_API_TOKEN is set
@@ -31,10 +31,7 @@ impl App {
                 if let Some(token) = Self::server_api_token() {
                     request = request.bearer_auth(token);
                 }
-                let response = request
-                    .send()
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let response = request.send().await.map_err(|error| error.to_string())?;
 
                 if !response.status().is_success() {
                     return Err(format!("HTTP {}", response.status()));
@@ -160,7 +157,8 @@ impl App {
             let mut s = raw_summary;
             for tag in &["<think>", "<thinking>"] {
                 let close = tag.replacen('<', "</", 1);
-                while let (Some(open_pos), Some(close_pos)) = (s.find(tag), s.find(close.as_str())) {
+                while let (Some(open_pos), Some(close_pos)) = (s.find(tag), s.find(close.as_str()))
+                {
                     if open_pos < close_pos {
                         s.drain(open_pos..close_pos + close.len());
                     } else {

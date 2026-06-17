@@ -19,11 +19,7 @@ impl McpConfig {
     pub fn load_default() -> anyhow::Result<Self> {
         let path = Self::default_path();
         let content = std::fs::read_to_string(&path).map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to read MCP config at {}: {}",
-                path.display(),
-                e
-            )
+            anyhow::anyhow!("Failed to read MCP config at {}: {}", path.display(), e)
         })?;
         let config = serde_json::from_str(&content).map_err(|e| {
             anyhow::anyhow!("Failed to parse MCP config at {}: {}", path.display(), e)
@@ -42,11 +38,7 @@ impl McpConfig {
     /// Load from an explicit path (useful for testing).
     pub fn load_from(path: &Path) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path).map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to read MCP config at {}: {}",
-                path.display(),
-                e
-            )
+            anyhow::anyhow!("Failed to read MCP config at {}: {}", path.display(), e)
         })?;
         let config = serde_json::from_str(&content).map_err(|e| {
             anyhow::anyhow!("Failed to parse MCP config at {}: {}", path.display(), e)

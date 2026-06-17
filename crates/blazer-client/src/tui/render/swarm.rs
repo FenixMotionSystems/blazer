@@ -51,7 +51,11 @@ pub fn render_swarm_panel(
         .title(Line::from(vec![Span::styled(
             session_title,
             Style::default()
-                .fg(if is_active { theme.accent } else { theme.fg_dim })
+                .fg(if is_active {
+                    theme.accent
+                } else {
+                    theme.fg_dim
+                })
                 .add_modifier(if is_active {
                     Modifier::BOLD
                 } else {
@@ -101,7 +105,12 @@ pub fn render_swarm_view(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
             .sessions
             .iter()
             .filter(|(id, _)| *id != &coordinator_id)
-            .map(|(id, s)| (id.clone(), s.spawned_at.unwrap_or(std::time::Instant::now())))
+            .map(|(id, s)| {
+                (
+                    id.clone(),
+                    s.spawned_at.unwrap_or(std::time::Instant::now()),
+                )
+            })
             .collect();
         pairs.sort_by_key(|(_, t)| *t);
         pairs.into_iter().map(|(id, _)| id).collect()

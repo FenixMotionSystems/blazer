@@ -5,8 +5,8 @@ use anyhow::{Context, Result};
 use axum::extract::multipart::Field;
 use axum::extract::Multipart;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use chrono::Utc;
 use blazer_core::workspace_id_from_path;
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
@@ -475,7 +475,9 @@ pub async fn read_artifact_text(
         anyhow::bail!("artifact_read path must stay within the artifacts directory");
     }
     if !resolved.exists() {
-        anyhow::bail!("Artifact not found: {trimmed}. Use artifact_list to see available artifacts.");
+        anyhow::bail!(
+            "Artifact not found: {trimmed}. Use artifact_list to see available artifacts."
+        );
     }
     let content = fs::read_to_string(&resolved)
         .await

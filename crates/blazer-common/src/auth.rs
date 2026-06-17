@@ -73,7 +73,10 @@ pub fn write_secret_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
         .parent()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("secret");
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
     let tmp = dir.join(format!(".{}.{}.tmp", file_name, std::process::id()));
 
     let result = (|| -> std::io::Result<()> {
@@ -368,7 +371,11 @@ mod tests {
         store.save().unwrap();
 
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "auth file must be owner rw only, got {:o}", mode);
+        assert_eq!(
+            mode, 0o600,
+            "auth file must be owner rw only, got {:o}",
+            mode
+        );
 
         let _ = std::fs::remove_file(&path);
         // SAFETY: tests serialize access to process env with a global mutex.

@@ -93,8 +93,18 @@ fn httpdate_parse(s: &str) -> Result<Duration, ()> {
     }
     let day: u32 = parts[1].parse().map_err(|_| ())?;
     let month = match parts[2] {
-        "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4, "May" => 5, "Jun" => 6,
-        "Jul" => 7, "Aug" => 8, "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
         _ => return Err(()),
     };
     let year: i32 = parts[3].parse().map_err(|_| ())?;
@@ -272,6 +282,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let unique: std::collections::HashSet<_> = samples.iter().collect();
-        assert!(unique.len() > 1, "expected jitter to produce varying delays");
+        assert!(
+            unique.len() > 1,
+            "expected jitter to produce varying delays"
+        );
     }
 }

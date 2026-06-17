@@ -20,7 +20,12 @@ fn exec_timeout_secs() -> u64 {
 }
 
 /// Run `command` inside the workspace jail. `cwd` MUST be inside the workspace.
-pub fn run(manifest: &WorkspaceManifest, profile: &str, command: &str, cwd: &Path) -> Result<ExecOutput> {
+pub fn run(
+    manifest: &WorkspaceManifest,
+    profile: &str,
+    command: &str,
+    cwd: &Path,
+) -> Result<ExecOutput> {
     run_with_timeout(manifest, profile, command, cwd, exec_timeout_secs())
 }
 
@@ -61,9 +66,19 @@ mod tests {
 
     #[test]
     fn echo_runs_in_jail_when_bwrap_available() {
-        if !bubblewrap_supported() { eprintln!("skip: no bwrap"); return; }
+        if !bubblewrap_supported() {
+            eprintln!("skip: no bwrap");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
-        for sub in ["repo","scratch","scratch/tmp","artifacts","logs","attachments"] {
+        for sub in [
+            "repo",
+            "scratch",
+            "scratch/tmp",
+            "artifacts",
+            "logs",
+            "attachments",
+        ] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
         let m = WorkspaceManifest {
@@ -75,16 +90,32 @@ mod tests {
             scratch_dir: dir.path().join("scratch"),
             logs_dir: dir.path().join("logs"),
         };
-        let out = run(&m, "general", "echo blazer-jail-ok", &dir.path().join("scratch")).unwrap();
+        let out = run(
+            &m,
+            "general",
+            "echo blazer-jail-ok",
+            &dir.path().join("scratch"),
+        )
+        .unwrap();
         assert_eq!(out.exit_code, Some(0));
         assert!(out.stdout.contains("blazer-jail-ok"));
     }
 
     #[test]
     fn kills_a_runaway_command_at_the_timeout() {
-        if !bubblewrap_supported() { eprintln!("skip: no bwrap"); return; }
+        if !bubblewrap_supported() {
+            eprintln!("skip: no bwrap");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
-        for sub in ["repo","scratch","scratch/tmp","artifacts","logs","attachments"] {
+        for sub in [
+            "repo",
+            "scratch",
+            "scratch/tmp",
+            "artifacts",
+            "logs",
+            "attachments",
+        ] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
         let m = WorkspaceManifest {
@@ -97,7 +128,8 @@ mod tests {
             logs_dir: dir.path().join("logs"),
         };
         // A 30s sleep under a 1s budget must be killed; `timeout` exits 124.
-        let out = run_with_timeout(&m, "general", "sleep 30", &dir.path().join("scratch"), 1).unwrap();
+        let out =
+            run_with_timeout(&m, "general", "sleep 30", &dir.path().join("scratch"), 1).unwrap();
         assert_eq!(out.exit_code, Some(124));
     }
 }

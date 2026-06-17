@@ -85,7 +85,13 @@ fn load_bindings(path: &Path) -> HashMap<String, SessionBinding> {
     for (key, value) in raw {
         if let Some(id) = value.as_str() {
             if !id.is_empty() {
-                out.insert(key, SessionBinding { home: id.to_string(), active: id.to_string() });
+                out.insert(
+                    key,
+                    SessionBinding {
+                        home: id.to_string(),
+                        active: id.to_string(),
+                    },
+                );
             }
         } else if let Ok(binding) = serde_json::from_value::<SessionBinding>(value) {
             if !binding.active.is_empty() {
@@ -121,10 +127,12 @@ pub fn attach_session(dir: &Path, session_id: &str, active: &str) {
     {
         let _guard = bindings_lock().lock().unwrap();
         let mut map = load_bindings(&path);
-        let entry = map.entry(session_id.to_string()).or_insert_with(|| SessionBinding {
-            home: active.to_string(),
-            active: active.to_string(),
-        });
+        let entry = map
+            .entry(session_id.to_string())
+            .or_insert_with(|| SessionBinding {
+                home: active.to_string(),
+                active: active.to_string(),
+            });
         entry.active = active.to_string();
         persist_bindings(&path, &map);
     }
@@ -140,7 +148,10 @@ pub fn rebind_home(dir: &Path, session_id: &str, workspace_id: &str) {
     write_binding(
         &bindings_file(dir),
         session_id,
-        SessionBinding { home: workspace_id.to_string(), active: workspace_id.to_string() },
+        SessionBinding {
+            home: workspace_id.to_string(),
+            active: workspace_id.to_string(),
+        },
     );
     cache()
         .lock()
@@ -200,11 +211,15 @@ async fn workspace_exists(base_url: &str, workspace_id: &str) -> bool {
     if let Some(token) = runner_token() {
         req = req.bearer_auth(token);
     }
-    let Ok(resp) = req.send().await else { return true };
+    let Ok(resp) = req.send().await else {
+        return true;
+    };
     if !resp.status().is_success() {
         return true;
     }
-    let Ok(value) = resp.json::<Value>().await else { return true };
+    let Ok(value) = resp.json::<Value>().await else {
+        return true;
+    };
     match value.get("workspaces").and_then(|w| w.as_array()) {
         Some(list) => list
             .iter()
@@ -226,7 +241,10 @@ pub async fn ensure_workspace_for_session(
 
     // 1. Fast in-memory cache (the ACTIVE workspace, same process lifetime).
     if let Some(id) = cache().lock().unwrap().get(session_id).cloned() {
-        return Some(RunnerWorkspace { base_url, workspace_id: id });
+        return Some(RunnerWorkspace {
+            base_url,
+            workspace_id: id,
+        });
     }
 
     // 2. Durable binding from disk — survives restarts. Prefer the ACTIVE
@@ -239,15 +257,24 @@ pub async fn ensure_workspace_for_session(
                 .unwrap()
                 .insert(session_id.to_string(), binding.active.clone());
             tracing::info!(session_id, workspace_id = %binding.active, "reattached session to its active workspace");
-            return Some(RunnerWorkspace { base_url, workspace_id: binding.active });
+            return Some(RunnerWorkspace {
+                base_url,
+                workspace_id: binding.active,
+            });
         }
         if !binding.home.is_empty() && workspace_exists(&base_url, &binding.home).await {
             // Active was reaped → fall back to the basic home workspace.
             attach_session(bindings_dir, session_id, &binding.home);
             tracing::info!(session_id, workspace_id = %binding.home, "active workspace was reaped; fell back to home");
-            return Some(RunnerWorkspace { base_url, workspace_id: binding.home });
+            return Some(RunnerWorkspace {
+                base_url,
+                workspace_id: binding.home,
+            });
         }
-        tracing::info!(session_id, "bound workspaces were reaped; creating a fresh home");
+        tracing::info!(
+            session_id,
+            "bound workspaces were reaped; creating a fresh home"
+        );
     }
 
     // 3. No usable binding → create the session's home workspace and bind it.
@@ -260,10 +287,20 @@ pub async fn ensure_workspace_for_session(
             write_binding(
                 &path,
                 session_id,
-                SessionBinding { home: workspace_id.clone(), active: workspace_id.clone() },
+                SessionBinding {
+                    home: workspace_id.clone(),
+                    active: workspace_id.clone(),
+                },
             );
-            tracing::info!(session_id, workspace_id, "created runner workspace for session");
-            Some(RunnerWorkspace { base_url, workspace_id })
+            tracing::info!(
+                session_id,
+                workspace_id,
+                "created runner workspace for session"
+            );
+            Some(RunnerWorkspace {
+                base_url,
+                workspace_id,
+            })
         }
         Err(e) => {
             tracing::warn!("blazer-runner workspace ensure failed ({base_url}): {e}");
@@ -296,7 +333,10 @@ pub async fn create_workspace_with_profile(
     let status = resp.status();
     let value: Value = resp.json().await.context("runner returned non-JSON")?;
     if !status.is_success() {
-        let err = value.get("error").and_then(|e| e.as_str()).unwrap_or("unknown");
+        let err = value
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or("unknown");
         anyhow::bail!("runner create workspace failed: {err}");
     }
     value
@@ -329,7 +369,11 @@ pub async fn list_runner_workspaces(base_url: &str) -> Result<(Vec<Value>, Vec<S
     let busy = value
         .get("busy")
         .and_then(|b| b.as_array())
-        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default();
     Ok((workspaces, busy))
 }
@@ -345,12 +389,20 @@ pub async fn list_runner_templates(base_url: &str) -> (Vec<Value>, Vec<Value>) {
         if let Some(token) = runner_token() {
             req = req.bearer_auth(token);
         }
-        let Ok(resp) = req.send().await else { return Vec::new() };
+        let Ok(resp) = req.send().await else {
+            return Vec::new();
+        };
         if !resp.status().is_success() {
             return Vec::new();
         }
-        let Ok(value) = resp.json::<Value>().await else { return Vec::new() };
-        value.get(key).and_then(|v| v.as_array()).cloned().unwrap_or_default()
+        let Ok(value) = resp.json::<Value>().await else {
+            return Vec::new();
+        };
+        value
+            .get(key)
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
     }
     let profiles = fetch_array(base_url, "/profiles", "profiles").await;
     let recipes = fetch_array(base_url, "/recipes", "recipes").await;
@@ -404,8 +456,15 @@ pub async fn fetch_consolidation_hint(base_url: &str) -> Option<String> {
     let value: Value = resp.json().await.ok()?;
     let clusters = value.get("clusters")?.as_array()?;
     for cluster in clusters {
-        let count = cluster.get("workspaceIds").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
-        let profile = cluster.get("profile").and_then(|p| p.as_str()).unwrap_or("");
+        let count = cluster
+            .get("workspaceIds")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let profile = cluster
+            .get("profile")
+            .and_then(|p| p.as_str())
+            .unwrap_or("");
         if count >= 3 && !profile.is_empty() {
             return Some(format!(
                 "{count} throwaway '{profile}' workspaces are piling up. If this kind of work recurs, at a natural stopping point propose keeping ONE as a persistent workspace (workspace_persist) instead of spawning a fresh ephemeral each time."
@@ -434,7 +493,10 @@ async fn create_workspace(base_url: &str, session_id: &str) -> Result<String> {
     let status = resp.status();
     let value: Value = resp.json().await.context("runner returned non-JSON")?;
     if !status.is_success() {
-        let err = value.get("error").and_then(|e| e.as_str()).unwrap_or("unknown");
+        let err = value
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or("unknown");
         anyhow::bail!("runner create workspace failed: {err}");
     }
     value
@@ -460,7 +522,10 @@ pub async fn put_attachment(
 
     let client = reqwest::Client::new();
     let mut req = client
-        .post(format!("{}/workspace/{}/put-file", ws.base_url, ws.workspace_id))
+        .post(format!(
+            "{}/workspace/{}/put-file",
+            ws.base_url, ws.workspace_id
+        ))
         .timeout(std::time::Duration::from_secs(60))
         .json(&serde_json::json!({
             "workspace_id": ws.workspace_id,
@@ -489,7 +554,10 @@ pub async fn put_attachment(
 pub async fn get_file(ws: &RunnerWorkspace, path: &str) -> Result<Vec<u8>> {
     let client = reqwest::Client::new();
     let mut req = client
-        .get(format!("{}/workspace/{}/file", ws.base_url, ws.workspace_id))
+        .get(format!(
+            "{}/workspace/{}/file",
+            ws.base_url, ws.workspace_id
+        ))
         .query(&[("path", path)])
         .timeout(std::time::Duration::from_secs(120));
     if let Some(token) = runner_token() {
@@ -517,7 +585,10 @@ mod tests {
         std::env::remove_var("BLAZER_RUNNER_URL");
         assert!(runner_base_url().is_none());
         std::env::set_var("BLAZER_RUNNER_URL", "http://blazer-runner:5100/");
-        assert_eq!(runner_base_url().as_deref(), Some("http://blazer-runner:5100"));
+        assert_eq!(
+            runner_base_url().as_deref(),
+            Some("http://blazer-runner:5100")
+        );
         std::env::remove_var("BLAZER_RUNNER_URL");
     }
 
@@ -534,7 +605,10 @@ mod tests {
         write_binding(
             &path,
             "sess-1",
-            SessionBinding { home: "ws-home".into(), active: "ws-home".into() },
+            SessionBinding {
+                home: "ws-home".into(),
+                active: "ws-home".into(),
+            },
         );
         let b = read_binding(&path, "sess-1").unwrap();
         assert_eq!(b.home, "ws-home");
@@ -548,7 +622,10 @@ mod tests {
 
         // active_users reverse map flags ws-docs as in use by sess-1.
         let users = active_users(&dir);
-        assert_eq!(users.get("ws-docs").map(|v| v.as_slice()), Some(&["sess-1".to_string()][..]));
+        assert_eq!(
+            users.get("ws-docs").map(|v| v.as_slice()),
+            Some(&["sess-1".to_string()][..])
+        );
 
         // Reset = attach back to home.
         attach_session(&dir, "sess-1", &b.home);

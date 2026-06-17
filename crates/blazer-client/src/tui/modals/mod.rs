@@ -284,8 +284,7 @@ impl RevertPickerModal {
                 };
                 SnapshotEntry {
                     id: s.id.clone(),
-                    created_at: std::time::UNIX_EPOCH
-                        + std::time::Duration::from_secs(s.timestamp),
+                    created_at: std::time::UNIX_EPOCH + std::time::Duration::from_secs(s.timestamp),
                     message_index: mi,
                     summary: format_snapshot_summary(s, mi),
                 }
@@ -440,7 +439,10 @@ pub fn render_revert_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let subtitle = if modal.snapshots.is_empty() {
         String::from("No hay snapshots para esta sesión")
     } else {
-        format!("{} snapshots disponibles (más recientes primero)", modal.snapshots.len())
+        format!(
+            "{} snapshots disponibles (más recientes primero)",
+            modal.snapshots.len()
+        )
     };
     f.render_widget(
         Paragraph::new(subtitle).style(Style::default().fg(theme.fg_dim)),
@@ -949,8 +951,10 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
         f.render_stateful_widget(List::new(items), chunks[2], &mut state);
 
         f.render_widget(
-            Paragraph::new("[Enter] Activar  [Ctrl+K] Cambiar API key  [Del] Desconectar  [Esc] Cerrar")
-                .style(Style::default().fg(theme.fg_dim)),
+            Paragraph::new(
+                "[Enter] Activar  [Ctrl+K] Cambiar API key  [Del] Desconectar  [Esc] Cerrar",
+            )
+            .style(Style::default().fg(theme.fg_dim)),
             chunks[3],
         );
     }
@@ -976,8 +980,7 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
         .collect();
     // Wall-clock-driven frame so the dot advances even across irregular redraws.
     let spinner = SESSION_SPINNER[((chrono::Local::now().timestamp_millis() / 150)
-        .rem_euclid(SESSION_SPINNER.len() as i64))
-        as usize];
+        .rem_euclid(SESSION_SPINNER.len() as i64)) as usize];
 
     let modal = match app.modal.as_mut() {
         Some(AppModal::SessionPicker(m)) => m,
@@ -1302,7 +1305,7 @@ pub fn render_image_preview_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     };
 
     let size = f.size();
-    
+
     // Detect image protocol to determine capabilities.
     // `from_termios()` is Unix-only (queries the tty via rustix); on Windows fall
     // back to a sensible default cell size — protocol is overridden below anyway.
@@ -1324,7 +1327,8 @@ pub fn render_image_preview_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 || term.contains("xterm")
         } else {
             false
-        } || if let Ok(prog) = std::env::var("TERM_PROGRAM") {
+        }
+        || if let Ok(prog) = std::env::var("TERM_PROGRAM") {
             prog.eq_ignore_ascii_case("WezTerm") || prog.eq_ignore_ascii_case("tmux")
         } else {
             false
@@ -1342,13 +1346,16 @@ pub fn render_image_preview_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     };
 
     // Load and cache the ResizeProtocol dynamically if it doesn't match the cached path
-    let cache_hit = app.image_preview_cache.as_ref()
+    let cache_hit = app
+        .image_preview_cache
+        .as_ref()
         .map_or(false, |(cached_path, _, _, _)| cached_path == &path);
 
     if !cache_hit {
-        if let Ok(img) = image::io::Reader::open(&path)
-            .and_then(|r| r.decode().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e)))
-        {
+        if let Ok(img) = image::io::Reader::open(&path).and_then(|r| {
+            r.decode()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+        }) {
             let img_w = img.width();
             let img_h = img.height();
             let protocol = picker.new_resize_protocol(img);
@@ -1501,8 +1508,7 @@ mod revert_modal_tests {
                 let mi = message_count.saturating_sub(i);
                 SnapshotEntry {
                     id: s.id.clone(),
-                    created_at: std::time::UNIX_EPOCH
-                        + std::time::Duration::from_secs(s.timestamp),
+                    created_at: std::time::UNIX_EPOCH + std::time::Duration::from_secs(s.timestamp),
                     message_index: mi,
                     summary: format_snapshot_summary(s, mi),
                 }
@@ -1634,9 +1640,7 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .split(inner);
 
     let subtitle = if modal.profiles.is_empty() {
-        String::from(
-            "No profiles defined. Press [n] to create the first one.",
-        )
+        String::from("No profiles defined. Press [n] to create the first one.")
     } else {
         format!("{} profile(s) defined", modal.profiles.len())
     };
@@ -1683,10 +1687,8 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     );
 
     f.render_widget(
-        Paragraph::new(
-            "[n] new  [d] delete  [e] edit  [↑↓] navegar  [Esc] cerrar",
-        )
-        .style(Style::default().fg(theme.fg_dim)),
+        Paragraph::new("[n] new  [d] delete  [e] edit  [↑↓] navegar  [Esc] cerrar")
+            .style(Style::default().fg(theme.fg_dim)),
         chunks[3],
     );
 }
@@ -1728,11 +1730,7 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         ])
         .split(inner);
 
-    fn field_block<'a>(
-        title: &'a str,
-        focused: bool,
-        theme: &'a Theme,
-    ) -> Block<'a> {
+    fn field_block<'a>(title: &'a str, focused: bool, theme: &'a Theme) -> Block<'a> {
         let color = if focused { theme.primary } else { theme.fg_dim };
         Block::default()
             .borders(Borders::ALL)
@@ -1799,11 +1797,7 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     f.render_widget(
         Paragraph::new(modal.system_prompt.as_str())
             .wrap(Wrap { trim: false })
-            .block(field_block(
-                "System prompt (optional)",
-                sp_focus,
-                theme,
-            ))
+            .block(field_block("System prompt (optional)", sp_focus, theme))
             .style(Style::default().fg(theme.fg)),
         chunks[4],
     );
@@ -1829,19 +1823,13 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     }
 
     f.render_widget(
-        Paragraph::new(
-            "[Tab] next  [Shift+Tab] prev  [Enter] save  [Esc] cancel",
-        )
-        .style(Style::default().fg(theme.fg_dim)),
+        Paragraph::new("[Tab] next  [Shift+Tab] prev  [Enter] save  [Esc] cancel")
+            .style(Style::default().fg(theme.fg_dim)),
         chunks[7],
     );
 }
 
-pub fn render_agent_delete_confirm_modal(
-    f: &mut Frame,
-    app: &mut App,
-    theme: &Theme,
-) {
+pub fn render_agent_delete_confirm_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = centered_rect(50, 25, f.size());
     app.modal_rendered_area = Some(area);
 

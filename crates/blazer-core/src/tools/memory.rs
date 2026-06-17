@@ -50,7 +50,12 @@ fn ensure_memory_path_allowed(path: &str, manifest: Option<&str>) -> Result<()> 
     let mut roots: Vec<PathBuf> = [ws, plat, global].into_iter().flatten().collect();
     // Allowed: the project-config files the indexer surfaces (AGENTS/CLAUDE .md).
     if let Some(root) = project_root.as_ref() {
-        for name in ["AGENTS.md", "CLAUDE.md", ".blazer/AGENTS.md", ".blazer/CLAUDE.md"] {
+        for name in [
+            "AGENTS.md",
+            "CLAUDE.md",
+            ".blazer/AGENTS.md",
+            ".blazer/CLAUDE.md",
+        ] {
             if target == norm(&root.join(name)) {
                 return Ok(());
             }

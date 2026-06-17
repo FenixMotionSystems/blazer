@@ -107,7 +107,9 @@ impl AccountStore {
 
     pub fn find(&self, username: &str) -> Option<&Account> {
         let u = username.trim().to_lowercase();
-        self.accounts.iter().find(|a| a.username.to_lowercase() == u)
+        self.accounts
+            .iter()
+            .find(|a| a.username.to_lowercase() == u)
     }
 
     fn find_mut(&mut self, username: &str) -> Option<&mut Account> {

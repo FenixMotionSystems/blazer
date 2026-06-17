@@ -128,11 +128,7 @@ async fn search_exa_rest(query: &str, max_results: usize, api_key: &str) -> anyh
     let mut output = format!("# WebSearch\n- Provider: exa\n- Query: {}\n\n", query);
 
     for (index, result) in json.results.iter().enumerate() {
-        let title = result
-            .title
-            .as_deref()
-            .unwrap_or("(No title)")
-            .trim();
+        let title = result.title.as_deref().unwrap_or("(No title)").trim();
         if title.is_empty() || title == "(No title)" {
             let title_from_url = result
                 .url
@@ -149,7 +145,12 @@ async fn search_exa_rest(query: &str, max_results: usize, api_key: &str) -> anyh
                 result.url
             ));
         } else {
-            output.push_str(&format!("{}. {}\n   URL: {}\n", index + 1, title, result.url));
+            output.push_str(&format!(
+                "{}. {}\n   URL: {}\n",
+                index + 1,
+                title,
+                result.url
+            ));
         }
 
         if let Some(highlights) = &result.highlights {
@@ -228,7 +229,9 @@ async fn fetch_exa_contents(url: &str, api_key: &str) -> anyhow::Result<String> 
         }
     }
 
-    Err(anyhow::anyhow!("Exa contents returned no text for the requested URL"))
+    Err(anyhow::anyhow!(
+        "Exa contents returned no text for the requested URL"
+    ))
 }
 
 // =============================================================================
@@ -252,7 +255,10 @@ pub async fn web_fetch(args: &Value, exa_key: Option<&str>) -> anyhow::Result<St
             }
             Err(e) => {
                 // Fall through to direct fetch if Exa fails
-                tracing::warn!("Exa contents fetch failed, falling back to direct fetch: {}", e);
+                tracing::warn!(
+                    "Exa contents fetch failed, falling back to direct fetch: {}",
+                    e
+                );
             }
         }
     }

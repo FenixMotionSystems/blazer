@@ -117,9 +117,7 @@ pub enum AgentMessage {
     },
 
     /// Swarm mode activated on this session (coordinator role).
-    SwarmModeActivated {
-        coordinator_session_id: String,
-    },
+    SwarmModeActivated { coordinator_session_id: String },
 
     /// A new swarm sub-agent has been spawned and its events will arrive on this channel.
     SwarmMemberAdded {

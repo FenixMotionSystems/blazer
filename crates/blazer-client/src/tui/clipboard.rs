@@ -12,7 +12,10 @@ pub fn clipboard_has_image() -> bool {
     {
         for (program, args) in &[
             ("wl-paste", vec!["--type", "image/png"]),
-            ("xclip", vec!["-selection", "clipboard", "-t", "image/png", "-o"]),
+            (
+                "xclip",
+                vec!["-selection", "clipboard", "-t", "image/png", "-o"],
+            ),
         ] {
             if let Ok(out) = std::process::Command::new(program)
                 .args(args)

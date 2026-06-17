@@ -1069,557 +1069,423 @@ impl Agent {
         // Outer loop lets us auto-continue past the per-batch iteration cap as
         // long as context budget remains, instead of hard-stopping mid-plan.
         loop {
-        for _iter in 0..max_iter {
-            // Drain non-interrupting host messages (Reminder → pending_system_reminders, Steer → steer_pending)
-            self.drain_host_reminders();
+            for _iter in 0..max_iter {
+                // Drain non-interrupting host messages (Reminder → pending_system_reminders, Steer → steer_pending)
+                self.drain_host_reminders();
 
-            // Handle steer: inject new user message and continue to next iteration
-            if let Some(steer_text) = self.steer_pending.take() {
-                let wrapped = format!(
+                // Handle steer: inject new user message and continue to next iteration
+                if let Some(steer_text) = self.steer_pending.take() {
+                    let wrapped = format!(
                     "[User has steered the task. This is a direction change, not an error.\nStop the current approach. New instruction follows.]\n{}",
                     steer_text
                 );
-                let ts = now_ts();
-                let _ = self.append_session_entry(&SessionEntry::User {
-                    content: wrapped.clone(),
-                    ts,
-                });
-                self.history.push(ChatMessage::text("user", wrapped));
-            }
-
-            // Check for injected user messages (external channel + tool-generated channel)
-            let injected_messages: Vec<String> = {
-                let mut messages = Vec::new();
-                if let Some(ref mut rx) = self.injection_rx {
-                    while let Ok(injected) = rx.try_recv() {
-                        messages.push(injected);
-                    }
-                }
-                if let Some(ref mut rx) = self.tool_injection_rx {
-                    while let Ok(injected) = rx.try_recv() {
-                        messages.push(injected);
-                    }
-                }
-                messages
-            };
-            for injected in injected_messages {
-                let ts = now_ts();
-                let _ = self.append_session_entry(&SessionEntry::User {
-                    content: format!("[Injected] {}", injected),
-                    ts,
-                });
-                self.history.push(ChatMessage::text(
-                    "user",
-                    format!("[Injected mid-session] {}", injected),
-                ));
-                tracing::info!("Injected user message into active agent turn");
-            }
-
-            // Run pre-turn hooks
-            let mut dynamic_reminders = std::mem::take(&mut self.pending_system_reminders);
-            let ws_dir = self.workspace_dir.as_deref();
-            for hook in &self.hooks {
-                if let Ok(Some(rem)) = hook.pre_turn(ws_dir) {
-                    dynamic_reminders.push(rem);
-                }
-            }
-
-            // 2. Build ChatInput
-            let mut system = self.combined_system_prompt();
-            if !dynamic_reminders.is_empty() {
-                system.push_str("\n\n<system_reminders>\n");
-                for rem in dynamic_reminders {
-                    system.push_str(&rem);
-                    system.push('\n');
-                }
-                system.push_str("</system_reminders>");
-            }
-
-            let input = ChatInput {
-                system,
-                messages: self.windowed_history(),
-                temperature: self.generation.temperature,
-                top_p: self.generation.top_p,
-                top_k: self.generation.top_k,
-                presence_penalty: self.generation.presence_penalty,
-                min_p: self.generation.min_p,
-                chat_template_kwargs: self
-                    .generation
-                    .enable_thinking
-                    .map(|t| serde_json::json!({"enable_thinking": t})),
-            };
-
-            // 3. Stream completion
-            self.set_state(AgentState::Processing).await?;
-            let mut rx = self
-                .main_provider
-                .stream_completion(input, self.cancel.clone());
-
-            let mut full_response = String::new();
-            let mut full_thinking = String::new();
-            let mut parser = ThinkingParser::new();
-            // Take host_rx so we can poll it for Cancel during streaming.
-            let mut host_rx = self.host_rx.take();
-            loop {
-                let event = if let Some(ref mut hrx) = host_rx {
-                    tokio::select! {
-                        biased;
-                        host_msg = hrx.recv() => {
-                            match host_msg {
-                                Some(HostMessage::Cancel) | None => {
-                                    self.cancel.cancel();
-                                    // Drain remaining stream tokens (provider will stop quickly)
-                                    while rx.recv().await.is_some() {}
-                                    break;
-                                }
-                                Some(HostMessage::Reminder { text }) => {
-                                    self.pending_system_reminders.push(format!(
-                                        "[User annotation while agent was running]: {}",
-                                        text
-                                    ));
-                                    continue;
-                                }
-                                Some(HostMessage::RuntimeContext { text }) => {
-                                    self.pending_system_reminders.push(format!(
-                                        "[Runtime context while agent was running]: {}",
-                                        text
-                                    ));
-                                    continue;
-                                }
-                                Some(HostMessage::Steer { text }) => {
-                                    self.steer_pending = Some(text);
-                                    self.cancel.cancel();
-                                    while rx.recv().await.is_some() {}
-                                    break;
-                                }
-                                Some(_) => continue,
-                            }
-                        }
-                        ev = rx.recv() => {
-                            match ev {
-                                Some(e) => e,
-                                None => break,
-                            }
-                        }
-                    }
-                } else {
-                    match rx.recv().await {
-                        Some(e) => e,
-                        None => break,
-                    }
-                };
-
-                match event {
-                    StreamEvent::Token { content } => {
-                        full_response.push_str(&content);
-                        for msg in parser.feed(&content) {
-                            if let AgentMessage::ThinkingChunk(ref chunk) = msg {
-                                full_thinking.push_str(chunk);
-                            }
-                            if self.event_tx.send(msg).await.is_err() {
-                                self.host_rx = host_rx;
-                                return Ok(());
-                            }
-                        }
-                    }
-                    StreamEvent::Done {
-                        tokens_predicted,
-                        tokens_evaluated,
-                        duration_ms,
-                    } => {
-                        // Flush any buffered content (e.g. partial tag at end of stream)
-                        for msg in parser.flush() {
-                            if let AgentMessage::ThinkingChunk(ref chunk) = msg {
-                                full_thinking.push_str(chunk);
-                            }
-                            if self.event_tx.send(msg).await.is_err() {
-                                self.host_rx = host_rx;
-                                return Ok(());
-                            }
-                        }
-                        self.current_tokens += tokens_predicted;
-                        total_output_tokens += tokens_predicted;
-                        last_call_output_tokens = tokens_predicted as u64;
-                        if tokens_evaluated > 0 {
-                            total_input_tokens += tokens_evaluated;
-                            last_call_input_tokens = tokens_evaluated as u64;
-                        } else {
-                            // Server omitted usage — estimate from current history so
-                            // ResponseComplete carries a meaningful token count.
-                            let estimated = estimate_conversation_tokens(
-                                &self
-                                    .history
-                                    .iter()
-                                    .map(|m| (m.role.clone(), m.content.clone()))
-                                    .collect::<Vec<_>>(),
-                            );
-                            total_input_tokens = total_input_tokens.max(estimated);
-                        }
-                        total_duration_ms += duration_ms;
-                        // NOTE: do NOT send ResponseComplete here — the loop may continue
-                        // with more tool calls. ResponseComplete is sent only when the
-                        // entire agent loop finishes (below).
-                        break;
-                    }
-                    StreamEvent::Error { message } => {
-                        self.host_rx = host_rx;
-                        let _ = self
-                            .event_tx
-                            .send(AgentMessage::Error {
-                                message: message.clone(),
-                            })
-                            .await;
-                        if let Err(e) = self.set_state(AgentState::Error { message }).await {
-                            tracing::warn!("Failed to set error state: {}", e);
-                        }
-                        return Ok(());
-                    }
-                }
-            }
-            self.host_rx = host_rx;
-
-            if self.cancel.is_cancelled() {
-                // A reject/steer cancels the turn → the skills loaded this turn are a wrong fit.
-                for name in std::mem::take(&mut self.skills_used_this_turn) {
-                    let _ = crate::tools::skills::bump_skill_stats(
-                        self.host_capabilities_manifest.as_deref(), &name, false);
-                }
-                tracing::info!("Agent generation cancelled by user.");
-
-                // Persist the partial turn so the user sees what was generated before cancel.
-                if !full_response.trim().is_empty() || !full_thinking.trim().is_empty() {
                     let ts = now_ts();
-                    let cancelled_content = format!("{}\n\n_[generación cancelada]_", full_response);
-                    let thinking_opt = if full_thinking.trim().is_empty() {
-                        None
-                    } else {
-                        Some(full_thinking.clone())
-                    };
-                    let _ = self.append_session_entry(&SessionEntry::Assistant {
-                        content: cancelled_content,
-                        thinking: thinking_opt,
+                    let _ = self.append_session_entry(&SessionEntry::User {
+                        content: wrapped.clone(),
                         ts,
-                        input_tokens: Some(total_input_tokens as u64),
-                        output_tokens: Some(total_output_tokens as u64),
-                        model: self.model_name.clone(),
-                        provider: self.provider_id.clone(),
                     });
+                    self.history.push(ChatMessage::text("user", wrapped));
                 }
 
-                let estimated_context_tokens = self.estimated_context_tokens_now(None);
-                let reported_duration_ms = total_duration_ms.max(elapsed_ms_u64(loop_started));
-                let _ = self
-                    .event_tx
-                    .send(AgentMessage::ResponseComplete {
-                        tokens_used: total_input_tokens + total_output_tokens,
-                        duration_ms: reported_duration_ms,
-                        estimated_context_tokens,
-                        max_context_tokens: self.compaction_config.max_context_tokens,
-                        compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
-                        last_input_tokens: last_call_input_tokens,
-                        last_output_tokens: last_call_output_tokens,
-                    })
-                    .await;
-                let _ = self.set_state(AgentState::Idle).await;
-                return Ok(());
-            }
-
-            let tool_calls = parse_tool_calls(&full_response);
-            let visible_response = strip_model_internal_blocks(&full_response);
-            if tool_calls.is_empty()
-                && is_model_internal_only_response(&visible_response)
-                && (!full_thinking.trim().is_empty() || !full_response.trim().is_empty())
-                && thinking_only_retries < 2
-            {
-                thinking_only_retries += 1;
-                self.history.push(ChatMessage::text(
-                    "user",
-                    "[System note: your previous assistant turn contained only internal reasoning or a no-response placeholder, with no visible answer and no valid tool_call. Continue now. If the user asked for an action, emit exactly one valid <tool_call> outside any <think> block; otherwise answer visibly in natural language.]",
-                ));
-                continue;
-            }
-
-            // 4. Persist assistant response
-            let ts = now_ts();
-            let thinking_opt = if full_thinking.trim().is_empty() {
-                None
-            } else {
-                Some(full_thinking.clone())
-            };
-            let _ = self.append_session_entry(&SessionEntry::Assistant {
-                content: full_response.clone(),
-                thinking: thinking_opt.clone(),
-                ts,
-                input_tokens: Some(total_input_tokens as u64),
-                output_tokens: Some(total_output_tokens as u64),
-                model: self.model_name.clone(),
-                provider: self.provider_id.clone(),
-            });
-            let mut history_msg = ChatMessage::text("assistant", &full_response);
-            history_msg.thinking = thinking_opt;
-            self.history.push(history_msg);
-
-            // 5. Parse tool calls
-            if tool_calls.is_empty() {
-                thinking_only_retries = 0;
-                if self.permission_mode == PermissionMode::Plan
-                    && !full_response.trim().is_empty()
-                    && !user_input.trim().is_empty()
-                {
-                    let title = self
-                        .agent_definition
-                        .as_ref()
-                        .map(|definition| format!("{} plan", definition.name))
-                        .unwrap_or_else(|| "plan".to_string());
-                    let _ = self.persist_plan_markdown(&title, &user_input, &full_response);
-                }
-                let force_new_turn = self.capture_post_model_turn_reminders().await;
-                self.check_and_trigger_compaction().await?;
-                if force_new_turn {
-                    continue;
-                }
-                // No more tool calls → agent loop is truly done
-                let visible_response = strip_model_internal_blocks(&full_response);
-
-                // Auto-author a skill if the turn was non-trivial (gated by skills_enabled).
-                // Runs OFF the critical path: spawn it so the turn closes immediately and
-                // the proposal arrives out-of-band as a SkillNotice (web + TUI).
-                if self.config.skills_enabled
-                    && skill_reflection_should_run(
-                        !self.skills_used_this_turn.is_empty(),
-                        self.oracle_used_this_turn,
-                        self.recent_toolcall_signatures.len(),
-                        &self.permission_mode,
-                    )
-                {
-                    let propose_keep = self.workspace_exec_used_this_turn
-                        && !self.workspace_keep_proposed
-                        && runner_backed(self.host_capabilities_manifest.as_deref());
-                    if propose_keep {
-                        // Set the once-per-session guard NOW (synchronously); the actual
-                        // offer is delivered later by the spawned task.
-                        self.workspace_keep_proposed = true;
+                // Check for injected user messages (external channel + tool-generated channel)
+                let injected_messages: Vec<String> = {
+                    let mut messages = Vec::new();
+                    if let Some(ref mut rx) = self.injection_rx {
+                        while let Ok(injected) = rx.try_recv() {
+                            messages.push(injected);
+                        }
                     }
-                    let input = SkillReflectionInput {
-                        user_input: user_input.to_string(),
-                        final_answer: visible_response.clone(),
-                        used_now: self.skills_used_this_turn.clone(),
-                        oracle_used: self.oracle_used_this_turn,
-                        propose_keep,
-                        autonomous: matches!(
-                            self.permission_mode,
-                            PermissionMode::BypassPermissions
-                        ),
-                        manifest: self.host_capabilities_manifest.clone(),
-                        provider: std::sync::Arc::clone(&self.main_provider),
-                        event_tx: self.event_tx.clone(),
-                        cancel: self.cancel.clone(),
+                    if let Some(ref mut rx) = self.tool_injection_rx {
+                        while let Ok(injected) = rx.try_recv() {
+                            messages.push(injected);
+                        }
+                    }
+                    messages
+                };
+                for injected in injected_messages {
+                    let ts = now_ts();
+                    let _ = self.append_session_entry(&SessionEntry::User {
+                        content: format!("[Injected] {}", injected),
+                        ts,
+                    });
+                    self.history.push(ChatMessage::text(
+                        "user",
+                        format!("[Injected mid-session] {}", injected),
+                    ));
+                    tracing::info!("Injected user message into active agent turn");
+                }
+
+                // Run pre-turn hooks
+                let mut dynamic_reminders = std::mem::take(&mut self.pending_system_reminders);
+                let ws_dir = self.workspace_dir.as_deref();
+                for hook in &self.hooks {
+                    if let Ok(Some(rem)) = hook.pre_turn(ws_dir) {
+                        dynamic_reminders.push(rem);
+                    }
+                }
+
+                // 2. Build ChatInput
+                let mut system = self.combined_system_prompt();
+                if !dynamic_reminders.is_empty() {
+                    system.push_str("\n\n<system_reminders>\n");
+                    for rem in dynamic_reminders {
+                        system.push_str(&rem);
+                        system.push('\n');
+                    }
+                    system.push_str("</system_reminders>");
+                }
+
+                let input = ChatInput {
+                    system,
+                    messages: self.windowed_history(),
+                    temperature: self.generation.temperature,
+                    top_p: self.generation.top_p,
+                    top_k: self.generation.top_k,
+                    presence_penalty: self.generation.presence_penalty,
+                    min_p: self.generation.min_p,
+                    chat_template_kwargs: self
+                        .generation
+                        .enable_thinking
+                        .map(|t| serde_json::json!({"enable_thinking": t})),
+                };
+
+                // 3. Stream completion
+                self.set_state(AgentState::Processing).await?;
+                let mut rx = self
+                    .main_provider
+                    .stream_completion(input, self.cancel.clone());
+
+                let mut full_response = String::new();
+                let mut full_thinking = String::new();
+                let mut parser = ThinkingParser::new();
+                // Take host_rx so we can poll it for Cancel during streaming.
+                let mut host_rx = self.host_rx.take();
+                loop {
+                    let event = if let Some(ref mut hrx) = host_rx {
+                        tokio::select! {
+                            biased;
+                            host_msg = hrx.recv() => {
+                                match host_msg {
+                                    Some(HostMessage::Cancel) | None => {
+                                        self.cancel.cancel();
+                                        // Drain remaining stream tokens (provider will stop quickly)
+                                        while rx.recv().await.is_some() {}
+                                        break;
+                                    }
+                                    Some(HostMessage::Reminder { text }) => {
+                                        self.pending_system_reminders.push(format!(
+                                            "[User annotation while agent was running]: {}",
+                                            text
+                                        ));
+                                        continue;
+                                    }
+                                    Some(HostMessage::RuntimeContext { text }) => {
+                                        self.pending_system_reminders.push(format!(
+                                            "[Runtime context while agent was running]: {}",
+                                            text
+                                        ));
+                                        continue;
+                                    }
+                                    Some(HostMessage::Steer { text }) => {
+                                        self.steer_pending = Some(text);
+                                        self.cancel.cancel();
+                                        while rx.recv().await.is_some() {}
+                                        break;
+                                    }
+                                    Some(_) => continue,
+                                }
+                            }
+                            ev = rx.recv() => {
+                                match ev {
+                                    Some(e) => e,
+                                    None => break,
+                                }
+                            }
+                        }
+                    } else {
+                        match rx.recv().await {
+                            Some(e) => e,
+                            None => break,
+                        }
                     };
-                    tokio::spawn(run_skill_reflection(input));
-                }
-                self.skills_used_this_turn.clear();
 
-
-                let estimated_context_tokens = self.estimated_context_tokens_now(None);
-                let reported_duration_ms = total_duration_ms.max(elapsed_ms_u64(loop_started));
-                let _ = self
-                    .event_tx
-                    .send(AgentMessage::ResponseComplete {
-                        tokens_used: total_input_tokens + total_output_tokens,
-                        duration_ms: reported_duration_ms,
-                        estimated_context_tokens,
-                        max_context_tokens: self.compaction_config.max_context_tokens,
-                        compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
-                        last_input_tokens: last_call_input_tokens,
-                        last_output_tokens: last_call_output_tokens,
-                    })
-                    .await;
-                self.set_state(AgentState::Idle).await?;
-                return Ok(());
-            }
-
-            // Doom-loop detection: if this batch of tool calls matches the previous
-            // two batches, the model is stuck. Force user approval to break the cycle.
-            let doom_loop_detected = {
-                let batch_sig = batch_signature(&tool_calls);
-                push_signature(&mut self.recent_toolcall_signatures, batch_sig);
-                is_doom_loop(&self.recent_toolcall_signatures)
-            };
-            if doom_loop_detected {
-                tracing::warn!(
-                    "doom loop detected: same tool batch repeated 3 times, forcing approval"
-                );
-            }
-
-            // 6. Execute each tool call, collect results
-            let mut tool_results_block = String::new();
-
-            for call in tool_calls {
-                let tool_id = uuid::Uuid::new_v4().to_string();
-
-                let tool_type = match tool_type_from_name(&call.name) {
-                    Some(t) => t,
-                    None => {
-                        tool_results_block
-                            .push_str(&format!("[Tool: {}]\nError: unknown tool\n\n", call.name));
-                        continue;
-                    }
-                };
-
-                // Track sandbox work this turn so reflection can offer to keep the workspace.
-                if tool_type == ToolType::WorkspaceExec {
-                    self.workspace_exec_used_this_turn = true;
-                }
-
-                // Track skills read this turn for outcome stat bumping at completion.
-                if tool_type == ToolType::SkillRead {
-                    if let Some(n) = call.arguments.get("name").and_then(|v| v.as_str()) {
-                        if !self.skills_used_this_turn.iter().any(|s| s == n) {
-                            self.skills_used_this_turn.push(n.to_string());
+                    match event {
+                        StreamEvent::Token { content } => {
+                            full_response.push_str(&content);
+                            for msg in parser.feed(&content) {
+                                if let AgentMessage::ThinkingChunk(ref chunk) = msg {
+                                    full_thinking.push_str(chunk);
+                                }
+                                if self.event_tx.send(msg).await.is_err() {
+                                    self.host_rx = host_rx;
+                                    return Ok(());
+                                }
+                            }
                         }
-                    }
-                }
-
-                if let Some(reason) = self.blocked_tool_reason(&tool_type, &call.name) {
-                    let _ = self
-                        .event_tx
-                        .send(AgentMessage::ToolCompleted {
-                            tool_id: tool_id.clone(),
-                            result: ToolResult {
-                                success: false,
-                                output: String::new(),
-                                error: Some(reason.clone()),
-                            },
-                        })
-                        .await;
-                    tool_results_block
-                        .push_str(&format!("[Tool: {}]\nError: {}\n\n", call.name, reason));
-                    continue;
-                }
-
-                let requires_approval =
-                    self.tool_requires_approval(&tool_type) || doom_loop_detected;
-                let mut approval_origin = if requires_approval {
-                    "pending_user_approval".to_string()
-                } else {
-                    format!("autoapproved_by_mode:{}", self.permission_mode.as_str())
-                };
-                let tool_request_args = if tool_type == ToolType::McpCall {
-                    self.resolve_mcp_call(&call.arguments)
-                        .map(|resolved| resolved.as_tool_request_args())
-                        .unwrap_or_else(|_| call.arguments.clone())
-                } else {
-                    call.arguments.clone()
-                };
-
-                // Notify host of tool request
-                let _ = self
-                    .event_tx
-                    .send(AgentMessage::ToolRequest {
-                        tool_id: tool_id.clone(),
-                        tool_name: call.name.clone(),
-                        args: tool_request_args,
-                        requires_approval,
-                    })
-                    .await;
-
-                // Precomputed result from client-side execution (ApproveWithResult path).
-                let mut precomputed_result: Option<String> = None;
-                let mut precomputed_is_error = false;
-
-                if requires_approval {
-                    match self.wait_for_tool_approval(&tool_id).await {
-                        Ok(ToolApprovalDecision::Approved) => {
-                            approval_origin = "approved_by_user".to_string();
-                            self.set_state(AgentState::ExecutingTool {
-                                tool_id: tool_id.clone(),
-                            })
-                            .await?;
-                            let _ = self
-                                .event_tx
-                                .send(AgentMessage::ToolProgress {
-                                    tool_id: tool_id.clone(),
-                                    percent: 0,
-                                    message: "Aprobado; ejecutando herramienta".into(),
-                                })
-                                .await;
+                        StreamEvent::Done {
+                            tokens_predicted,
+                            tokens_evaluated,
+                            duration_ms,
+                        } => {
+                            // Flush any buffered content (e.g. partial tag at end of stream)
+                            for msg in parser.flush() {
+                                if let AgentMessage::ThinkingChunk(ref chunk) = msg {
+                                    full_thinking.push_str(chunk);
+                                }
+                                if self.event_tx.send(msg).await.is_err() {
+                                    self.host_rx = host_rx;
+                                    return Ok(());
+                                }
+                            }
+                            self.current_tokens += tokens_predicted;
+                            total_output_tokens += tokens_predicted;
+                            last_call_output_tokens = tokens_predicted as u64;
+                            if tokens_evaluated > 0 {
+                                total_input_tokens += tokens_evaluated;
+                                last_call_input_tokens = tokens_evaluated as u64;
+                            } else {
+                                // Server omitted usage — estimate from current history so
+                                // ResponseComplete carries a meaningful token count.
+                                let estimated = estimate_conversation_tokens(
+                                    &self
+                                        .history
+                                        .iter()
+                                        .map(|m| (m.role.clone(), m.content.clone()))
+                                        .collect::<Vec<_>>(),
+                                );
+                                total_input_tokens = total_input_tokens.max(estimated);
+                            }
+                            total_duration_ms += duration_ms;
+                            // NOTE: do NOT send ResponseComplete here — the loop may continue
+                            // with more tool calls. ResponseComplete is sent only when the
+                            // entire agent loop finishes (below).
+                            break;
                         }
-                        Ok(ToolApprovalDecision::ApprovedWithResult {
-                            result,
-                            is_error,
-                            approval_origin: origin,
-                        }) => {
-                            // Client executed the tool locally — skip server execution.
-                            precomputed_result = Some(result);
-                            precomputed_is_error = is_error;
-                            approval_origin =
-                                origin.unwrap_or_else(|| "approved_by_user".to_string());
-                            self.set_state(AgentState::ExecutingTool {
-                                tool_id: tool_id.clone(),
-                            })
-                            .await?;
-                        }
-                        Ok(ToolApprovalDecision::Rejected) => {
-                            let reason = "La herramienta fue rechazada por el usuario.".to_string();
-                            let _ = self
-                                .event_tx
-                                .send(AgentMessage::ToolCompleted {
-                                    tool_id: tool_id.clone(),
-                                    result: ToolResult {
-                                        success: false,
-                                        output: String::new(),
-                                        error: Some(reason.clone()),
-                                    },
-                                })
-                                .await;
-                            tool_results_block
-                                .push_str(&format!("[Tool: {}]\nError: {}\n\n", call.name, reason));
-                            self.set_state(AgentState::Processing).await?;
-                            continue;
-                        }
-                        Err(error) => {
-                            let message = error.to_string();
+                        StreamEvent::Error { message } => {
+                            self.host_rx = host_rx;
                             let _ = self
                                 .event_tx
                                 .send(AgentMessage::Error {
                                     message: message.clone(),
                                 })
                                 .await;
-                            if self.cancel.is_cancelled() {
-                                for name in std::mem::take(&mut self.skills_used_this_turn) {
-                                    let _ = crate::tools::skills::bump_skill_stats(
-                                        self.host_capabilities_manifest.as_deref(), &name, false);
-                                }
+                            if let Err(e) = self.set_state(AgentState::Error { message }).await {
+                                tracing::warn!("Failed to set error state: {}", e);
                             }
-                            self.set_state(AgentState::Error { message }).await?;
                             return Ok(());
                         }
                     }
-                } else {
-                    self.set_state(AgentState::ExecutingTool {
-                        tool_id: tool_id.clone(),
-                    })
-                    .await?;
+                }
+                self.host_rx = host_rx;
+
+                if self.cancel.is_cancelled() {
+                    // A reject/steer cancels the turn → the skills loaded this turn are a wrong fit.
+                    for name in std::mem::take(&mut self.skills_used_this_turn) {
+                        let _ = crate::tools::skills::bump_skill_stats(
+                            self.host_capabilities_manifest.as_deref(),
+                            &name,
+                            false,
+                        );
+                    }
+                    tracing::info!("Agent generation cancelled by user.");
+
+                    // Persist the partial turn so the user sees what was generated before cancel.
+                    if !full_response.trim().is_empty() || !full_thinking.trim().is_empty() {
+                        let ts = now_ts();
+                        let cancelled_content =
+                            format!("{}\n\n_[generación cancelada]_", full_response);
+                        let thinking_opt = if full_thinking.trim().is_empty() {
+                            None
+                        } else {
+                            Some(full_thinking.clone())
+                        };
+                        let _ = self.append_session_entry(&SessionEntry::Assistant {
+                            content: cancelled_content,
+                            thinking: thinking_opt,
+                            ts,
+                            input_tokens: Some(total_input_tokens as u64),
+                            output_tokens: Some(total_output_tokens as u64),
+                            model: self.model_name.clone(),
+                            provider: self.provider_id.clone(),
+                        });
+                    }
+
+                    let estimated_context_tokens = self.estimated_context_tokens_now(None);
+                    let reported_duration_ms = total_duration_ms.max(elapsed_ms_u64(loop_started));
+                    let _ = self
+                        .event_tx
+                        .send(AgentMessage::ResponseComplete {
+                            tokens_used: total_input_tokens + total_output_tokens,
+                            duration_ms: reported_duration_ms,
+                            estimated_context_tokens,
+                            max_context_tokens: self.compaction_config.max_context_tokens,
+                            compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
+                            last_input_tokens: last_call_input_tokens,
+                            last_output_tokens: last_call_output_tokens,
+                        })
+                        .await;
+                    let _ = self.set_state(AgentState::Idle).await;
+                    return Ok(());
                 }
 
-                // Hook pre tool (skip if result was pre-computed by client)
-                if precomputed_result.is_none() {
-                    let mut hook_blocked: Option<String> = None;
-                    for hook in &self.hooks {
-                        match hook.pre_tool_use(crate::hooks::HookToolContext {
-                            name: &call.name,
-                            args: &call.arguments,
-                        }) {
-                            Ok(result) => {
-                                if let Some(reason) = result.blocked {
-                                    hook_blocked = Some(reason);
-                                    break;
-                                }
+                let tool_calls = parse_tool_calls(&full_response);
+                let visible_response = strip_model_internal_blocks(&full_response);
+                if tool_calls.is_empty()
+                    && is_model_internal_only_response(&visible_response)
+                    && (!full_thinking.trim().is_empty() || !full_response.trim().is_empty())
+                    && thinking_only_retries < 2
+                {
+                    thinking_only_retries += 1;
+                    self.history.push(ChatMessage::text(
+                    "user",
+                    "[System note: your previous assistant turn contained only internal reasoning or a no-response placeholder, with no visible answer and no valid tool_call. Continue now. If the user asked for an action, emit exactly one valid <tool_call> outside any <think> block; otherwise answer visibly in natural language.]",
+                ));
+                    continue;
+                }
+
+                // 4. Persist assistant response
+                let ts = now_ts();
+                let thinking_opt = if full_thinking.trim().is_empty() {
+                    None
+                } else {
+                    Some(full_thinking.clone())
+                };
+                let _ = self.append_session_entry(&SessionEntry::Assistant {
+                    content: full_response.clone(),
+                    thinking: thinking_opt.clone(),
+                    ts,
+                    input_tokens: Some(total_input_tokens as u64),
+                    output_tokens: Some(total_output_tokens as u64),
+                    model: self.model_name.clone(),
+                    provider: self.provider_id.clone(),
+                });
+                let mut history_msg = ChatMessage::text("assistant", &full_response);
+                history_msg.thinking = thinking_opt;
+                self.history.push(history_msg);
+
+                // 5. Parse tool calls
+                if tool_calls.is_empty() {
+                    thinking_only_retries = 0;
+                    if self.permission_mode == PermissionMode::Plan
+                        && !full_response.trim().is_empty()
+                        && !user_input.trim().is_empty()
+                    {
+                        let title = self
+                            .agent_definition
+                            .as_ref()
+                            .map(|definition| format!("{} plan", definition.name))
+                            .unwrap_or_else(|| "plan".to_string());
+                        let _ = self.persist_plan_markdown(&title, &user_input, &full_response);
+                    }
+                    let force_new_turn = self.capture_post_model_turn_reminders().await;
+                    self.check_and_trigger_compaction().await?;
+                    if force_new_turn {
+                        continue;
+                    }
+                    // No more tool calls → agent loop is truly done
+                    let visible_response = strip_model_internal_blocks(&full_response);
+
+                    // Auto-author a skill if the turn was non-trivial (gated by skills_enabled).
+                    // Runs OFF the critical path: spawn it so the turn closes immediately and
+                    // the proposal arrives out-of-band as a SkillNotice (web + TUI).
+                    if self.config.skills_enabled
+                        && skill_reflection_should_run(
+                            !self.skills_used_this_turn.is_empty(),
+                            self.oracle_used_this_turn,
+                            self.recent_toolcall_signatures.len(),
+                            &self.permission_mode,
+                        )
+                    {
+                        let propose_keep = self.workspace_exec_used_this_turn
+                            && !self.workspace_keep_proposed
+                            && runner_backed(self.host_capabilities_manifest.as_deref());
+                        if propose_keep {
+                            // Set the once-per-session guard NOW (synchronously); the actual
+                            // offer is delivered later by the spawned task.
+                            self.workspace_keep_proposed = true;
+                        }
+                        let input = SkillReflectionInput {
+                            user_input: user_input.to_string(),
+                            final_answer: visible_response.clone(),
+                            used_now: self.skills_used_this_turn.clone(),
+                            oracle_used: self.oracle_used_this_turn,
+                            propose_keep,
+                            autonomous: matches!(
+                                self.permission_mode,
+                                PermissionMode::BypassPermissions
+                            ),
+                            manifest: self.host_capabilities_manifest.clone(),
+                            provider: std::sync::Arc::clone(&self.main_provider),
+                            event_tx: self.event_tx.clone(),
+                            cancel: self.cancel.clone(),
+                        };
+                        tokio::spawn(run_skill_reflection(input));
+                    }
+                    self.skills_used_this_turn.clear();
+
+                    let estimated_context_tokens = self.estimated_context_tokens_now(None);
+                    let reported_duration_ms = total_duration_ms.max(elapsed_ms_u64(loop_started));
+                    let _ = self
+                        .event_tx
+                        .send(AgentMessage::ResponseComplete {
+                            tokens_used: total_input_tokens + total_output_tokens,
+                            duration_ms: reported_duration_ms,
+                            estimated_context_tokens,
+                            max_context_tokens: self.compaction_config.max_context_tokens,
+                            compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
+                            last_input_tokens: last_call_input_tokens,
+                            last_output_tokens: last_call_output_tokens,
+                        })
+                        .await;
+                    self.set_state(AgentState::Idle).await?;
+                    return Ok(());
+                }
+
+                // Doom-loop detection: if this batch of tool calls matches the previous
+                // two batches, the model is stuck. Force user approval to break the cycle.
+                let doom_loop_detected = {
+                    let batch_sig = batch_signature(&tool_calls);
+                    push_signature(&mut self.recent_toolcall_signatures, batch_sig);
+                    is_doom_loop(&self.recent_toolcall_signatures)
+                };
+                if doom_loop_detected {
+                    tracing::warn!(
+                        "doom loop detected: same tool batch repeated 3 times, forcing approval"
+                    );
+                }
+
+                // 6. Execute each tool call, collect results
+                let mut tool_results_block = String::new();
+
+                for call in tool_calls {
+                    let tool_id = uuid::Uuid::new_v4().to_string();
+
+                    let tool_type = match tool_type_from_name(&call.name) {
+                        Some(t) => t,
+                        None => {
+                            tool_results_block.push_str(&format!(
+                                "[Tool: {}]\nError: unknown tool\n\n",
+                                call.name
+                            ));
+                            continue;
+                        }
+                    };
+
+                    // Track sandbox work this turn so reflection can offer to keep the workspace.
+                    if tool_type == ToolType::WorkspaceExec {
+                        self.workspace_exec_used_this_turn = true;
+                    }
+
+                    // Track skills read this turn for outcome stat bumping at completion.
+                    if tool_type == ToolType::SkillRead {
+                        if let Some(n) = call.arguments.get("name").and_then(|v| v.as_str()) {
+                            if !self.skills_used_this_turn.iter().any(|s| s == n) {
+                                self.skills_used_this_turn.push(n.to_string());
                             }
-                            Err(_) => {}
                         }
                     }
-                    if let Some(reason) = hook_blocked {
+
+                    if let Some(reason) = self.blocked_tool_reason(&tool_type, &call.name) {
                         let _ = self
                             .event_tx
                             .send(AgentMessage::ToolCompleted {
@@ -1631,155 +1497,377 @@ impl Agent {
                                 },
                             })
                             .await;
-                        tool_results_block.push_str(&format!(
-                            "[Tool: {}]\nBlocked by hook: {}\n\n",
-                            call.name, reason
-                        ));
-                        self.set_state(AgentState::Processing).await?;
+                        tool_results_block
+                            .push_str(&format!("[Tool: {}]\nError: {}\n\n", call.name, reason));
                         continue;
                     }
-                }
 
-                // Execute — or use client-provided result if the client already ran the tool.
-                let result_str = if let Some(precomputed) = precomputed_result {
-                    precomputed
-                } else if matches!(
-                    tool_type,
-                    ToolType::TodoCreate
-                        | ToolType::TodoEdit
-                        | ToolType::TodoDelete
-                        | ToolType::TodoComplete
-                        | ToolType::TodoReorder
-                        | ToolType::TodoRead
-                ) {
-                    match self.execute_todo_tool(tool_type.clone(), &call.arguments) {
-                        Ok(res) => res,
-                        Err(error) => format!("Error: {}", error),
-                    }
-                } else if matches!(
-                    tool_type,
-                    ToolType::PlanList | ToolType::PlanRead | ToolType::PlanWrite
-                ) {
-                    match self.execute_plan_tool(tool_type.clone(), &call.arguments) {
-                        Ok(res) => res,
-                        Err(error) => format!("Error: {}", error),
-                    }
-                } else if tool_type == ToolType::AskUser {
-                    if !self.config.ask_user_tool_enabled {
-                        "Error: AskUser está deshabilitado en esta ejecución.".to_string()
+                    let requires_approval =
+                        self.tool_requires_approval(&tool_type) || doom_loop_detected;
+                    let mut approval_origin = if requires_approval {
+                        "pending_user_approval".to_string()
                     } else {
-                        match crate::tools::parse_ask_user_request(&call.arguments) {
-                            Ok(request) => {
+                        format!("autoapproved_by_mode:{}", self.permission_mode.as_str())
+                    };
+                    let tool_request_args = if tool_type == ToolType::McpCall {
+                        self.resolve_mcp_call(&call.arguments)
+                            .map(|resolved| resolved.as_tool_request_args())
+                            .unwrap_or_else(|_| call.arguments.clone())
+                    } else {
+                        call.arguments.clone()
+                    };
+
+                    // Notify host of tool request
+                    let _ = self
+                        .event_tx
+                        .send(AgentMessage::ToolRequest {
+                            tool_id: tool_id.clone(),
+                            tool_name: call.name.clone(),
+                            args: tool_request_args,
+                            requires_approval,
+                        })
+                        .await;
+
+                    // Precomputed result from client-side execution (ApproveWithResult path).
+                    let mut precomputed_result: Option<String> = None;
+                    let mut precomputed_is_error = false;
+
+                    if requires_approval {
+                        match self.wait_for_tool_approval(&tool_id).await {
+                            Ok(ToolApprovalDecision::Approved) => {
+                                approval_origin = "approved_by_user".to_string();
+                                self.set_state(AgentState::ExecutingTool {
+                                    tool_id: tool_id.clone(),
+                                })
+                                .await?;
                                 let _ = self
                                     .event_tx
                                     .send(AgentMessage::ToolProgress {
                                         tool_id: tool_id.clone(),
                                         percent: 0,
-                                        message: "Esperando respuesta del usuario".into(),
+                                        message: "Aprobado; ejecutando herramienta".into(),
                                     })
                                     .await;
-                                match self
-                                    .wait_for_user_input(
-                                        &request.question,
-                                        &request.options,
-                                        request.allow_freeform,
-                                    )
-                                    .await
-                                {
-                                    Ok(response) => {
-                                        match crate::tools::normalize_ask_user_response(
-                                            &request, &response,
-                                        ) {
-                                            Ok((answer, selected_option)) => {
-                                                crate::tools::render_ask_user_response(
-                                                    &request,
-                                                    &answer,
-                                                    selected_option,
-                                                )
-                                            }
-                                            Err(error) => format!("Error: {}", error),
-                                        }
+                            }
+                            Ok(ToolApprovalDecision::ApprovedWithResult {
+                                result,
+                                is_error,
+                                approval_origin: origin,
+                            }) => {
+                                // Client executed the tool locally — skip server execution.
+                                precomputed_result = Some(result);
+                                precomputed_is_error = is_error;
+                                approval_origin =
+                                    origin.unwrap_or_else(|| "approved_by_user".to_string());
+                                self.set_state(AgentState::ExecutingTool {
+                                    tool_id: tool_id.clone(),
+                                })
+                                .await?;
+                            }
+                            Ok(ToolApprovalDecision::Rejected) => {
+                                let reason =
+                                    "La herramienta fue rechazada por el usuario.".to_string();
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentMessage::ToolCompleted {
+                                        tool_id: tool_id.clone(),
+                                        result: ToolResult {
+                                            success: false,
+                                            output: String::new(),
+                                            error: Some(reason.clone()),
+                                        },
+                                    })
+                                    .await;
+                                tool_results_block.push_str(&format!(
+                                    "[Tool: {}]\nError: {}\n\n",
+                                    call.name, reason
+                                ));
+                                self.set_state(AgentState::Processing).await?;
+                                continue;
+                            }
+                            Err(error) => {
+                                let message = error.to_string();
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentMessage::Error {
+                                        message: message.clone(),
+                                    })
+                                    .await;
+                                if self.cancel.is_cancelled() {
+                                    for name in std::mem::take(&mut self.skills_used_this_turn) {
+                                        let _ = crate::tools::skills::bump_skill_stats(
+                                            self.host_capabilities_manifest.as_deref(),
+                                            &name,
+                                            false,
+                                        );
                                     }
-                                    Err(error) => format!("Error: {}", error),
                                 }
+                                self.set_state(AgentState::Error { message }).await?;
+                                return Ok(());
                             }
-                            Err(error) => format!("Error: {}", error),
-                        }
-                    }
-                } else if tool_type == ToolType::McpCall {
-                    if let Some(mcp) = &self.mcp_executor {
-                        match self.resolve_mcp_call(&call.arguments) {
-                            Ok(resolved) => {
-                                match mcp
-                                    .call_mcp_tool(
-                                        &resolved.server_name,
-                                        &resolved.tool_name,
-                                        resolved.arguments,
-                                    )
-                                    .await
-                                {
-                                    Ok(res) => res,
-                                    Err(e) => format!(
-                                        "Error executing native tool '{}' on '{}': {}",
-                                        resolved.tool_name, resolved.server_name, e
-                                    ),
-                                }
-                            }
-                            Err(error) => format!("Error: {}", error),
                         }
                     } else {
-                        "Error: MCP is not configured for this agent run.".to_string()
+                        self.set_state(AgentState::ExecutingTool {
+                            tool_id: tool_id.clone(),
+                        })
+                        .await?;
                     }
-                } else if tool_type == ToolType::SubAgent {
-                    self.handle_subagent_call(&call.arguments).await
-                } else if tool_type == ToolType::SubAgentInject {
-                    self.handle_subagent_inject(&call.arguments).await
-                } else if tool_type == ToolType::SwarmSpawn {
-                    self.handle_swarm_spawn(&call.arguments).await
-                } else if tool_type == ToolType::SwarmMessage {
-                    self.handle_swarm_message(&call.arguments).await
-                } else if tool_type == ToolType::SwitchMode {
-                    self.handle_switch_mode(&call.arguments).await
-                } else if tool_type == ToolType::OracleCall {
-                    self.handle_oracle_call(&call.arguments, &tool_id).await
-                } else {
-                    // Read before mutating files so the model has concrete context.
-                    if matches!(tool_type, ToolType::EditFile | ToolType::WriteFile) {
-                        if let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) {
-                            let mut read_args = serde_json::json!({
-                                "path": path,
-                                "offset": 1,
-                                "limit": 250
-                            });
 
-                            if tool_type == ToolType::EditFile {
-                                if let Some(edits) =
-                                    call.arguments.get("edits").and_then(|v| v.as_array())
+                    // Hook pre tool (skip if result was pre-computed by client)
+                    if precomputed_result.is_none() {
+                        let mut hook_blocked: Option<String> = None;
+                        for hook in &self.hooks {
+                            match hook.pre_tool_use(crate::hooks::HookToolContext {
+                                name: &call.name,
+                                args: &call.arguments,
+                            }) {
+                                Ok(result) => {
+                                    if let Some(reason) = result.blocked {
+                                        hook_blocked = Some(reason);
+                                        break;
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        if let Some(reason) = hook_blocked {
+                            let _ = self
+                                .event_tx
+                                .send(AgentMessage::ToolCompleted {
+                                    tool_id: tool_id.clone(),
+                                    result: ToolResult {
+                                        success: false,
+                                        output: String::new(),
+                                        error: Some(reason.clone()),
+                                    },
+                                })
+                                .await;
+                            tool_results_block.push_str(&format!(
+                                "[Tool: {}]\nBlocked by hook: {}\n\n",
+                                call.name, reason
+                            ));
+                            self.set_state(AgentState::Processing).await?;
+                            continue;
+                        }
+                    }
+
+                    // Execute — or use client-provided result if the client already ran the tool.
+                    let result_str = if let Some(precomputed) = precomputed_result {
+                        precomputed
+                    } else if matches!(
+                        tool_type,
+                        ToolType::TodoCreate
+                            | ToolType::TodoEdit
+                            | ToolType::TodoDelete
+                            | ToolType::TodoComplete
+                            | ToolType::TodoReorder
+                            | ToolType::TodoRead
+                    ) {
+                        match self.execute_todo_tool(tool_type.clone(), &call.arguments) {
+                            Ok(res) => res,
+                            Err(error) => format!("Error: {}", error),
+                        }
+                    } else if matches!(
+                        tool_type,
+                        ToolType::PlanList | ToolType::PlanRead | ToolType::PlanWrite
+                    ) {
+                        match self.execute_plan_tool(tool_type.clone(), &call.arguments) {
+                            Ok(res) => res,
+                            Err(error) => format!("Error: {}", error),
+                        }
+                    } else if tool_type == ToolType::AskUser {
+                        if !self.config.ask_user_tool_enabled {
+                            "Error: AskUser está deshabilitado en esta ejecución.".to_string()
+                        } else {
+                            match crate::tools::parse_ask_user_request(&call.arguments) {
+                                Ok(request) => {
+                                    let _ = self
+                                        .event_tx
+                                        .send(AgentMessage::ToolProgress {
+                                            tool_id: tool_id.clone(),
+                                            percent: 0,
+                                            message: "Esperando respuesta del usuario".into(),
+                                        })
+                                        .await;
+                                    match self
+                                        .wait_for_user_input(
+                                            &request.question,
+                                            &request.options,
+                                            request.allow_freeform,
+                                        )
+                                        .await
+                                    {
+                                        Ok(response) => {
+                                            match crate::tools::normalize_ask_user_response(
+                                                &request, &response,
+                                            ) {
+                                                Ok((answer, selected_option)) => {
+                                                    crate::tools::render_ask_user_response(
+                                                        &request,
+                                                        &answer,
+                                                        selected_option,
+                                                    )
+                                                }
+                                                Err(error) => format!("Error: {}", error),
+                                            }
+                                        }
+                                        Err(error) => format!("Error: {}", error),
+                                    }
+                                }
+                                Err(error) => format!("Error: {}", error),
+                            }
+                        }
+                    } else if tool_type == ToolType::McpCall {
+                        if let Some(mcp) = &self.mcp_executor {
+                            match self.resolve_mcp_call(&call.arguments) {
+                                Ok(resolved) => {
+                                    match mcp
+                                        .call_mcp_tool(
+                                            &resolved.server_name,
+                                            &resolved.tool_name,
+                                            resolved.arguments,
+                                        )
+                                        .await
+                                    {
+                                        Ok(res) => res,
+                                        Err(e) => format!(
+                                            "Error executing native tool '{}' on '{}': {}",
+                                            resolved.tool_name, resolved.server_name, e
+                                        ),
+                                    }
+                                }
+                                Err(error) => format!("Error: {}", error),
+                            }
+                        } else {
+                            "Error: MCP is not configured for this agent run.".to_string()
+                        }
+                    } else if tool_type == ToolType::SubAgent {
+                        self.handle_subagent_call(&call.arguments).await
+                    } else if tool_type == ToolType::SubAgentInject {
+                        self.handle_subagent_inject(&call.arguments).await
+                    } else if tool_type == ToolType::SwarmSpawn {
+                        self.handle_swarm_spawn(&call.arguments).await
+                    } else if tool_type == ToolType::SwarmMessage {
+                        self.handle_swarm_message(&call.arguments).await
+                    } else if tool_type == ToolType::SwitchMode {
+                        self.handle_switch_mode(&call.arguments).await
+                    } else if tool_type == ToolType::OracleCall {
+                        self.handle_oracle_call(&call.arguments, &tool_id).await
+                    } else {
+                        // Read before mutating files so the model has concrete context.
+                        if matches!(tool_type, ToolType::EditFile | ToolType::WriteFile) {
+                            if let Some(path) = call.arguments.get("path").and_then(|v| v.as_str())
+                            {
+                                let mut read_args = serde_json::json!({
+                                    "path": path,
+                                    "offset": 1,
+                                    "limit": 250
+                                });
+
+                                if tool_type == ToolType::EditFile {
+                                    if let Some(edits) =
+                                        call.arguments.get("edits").and_then(|v| v.as_array())
+                                    {
+                                        let min_line = edits
+                                            .iter()
+                                            .filter_map(|edit| {
+                                                edit.get("start_line").and_then(|v| v.as_u64())
+                                            })
+                                            .min()
+                                            .unwrap_or(1)
+                                            .max(1);
+                                        let max_line = edits
+                                            .iter()
+                                            .filter_map(|edit| {
+                                                edit.get("end_line").and_then(|v| v.as_u64())
+                                            })
+                                            .max()
+                                            .unwrap_or(min_line)
+                                            .max(min_line);
+                                        let offset = min_line.saturating_sub(3).max(1);
+                                        let span =
+                                            max_line.saturating_sub(offset).saturating_add(4);
+                                        let limit = span.max(8).min(250);
+                                        read_args = serde_json::json!({
+                                            "path": path,
+                                            "offset": offset,
+                                            "limit": limit
+                                        });
+                                        if let Ok(read_result) = self
+                                            .tool_executor
+                                            .execute(ToolType::ReadFile, read_args)
+                                            .await
+                                        {
+                                            self.files_read_this_session.insert(path.to_string());
+                                            tracing::debug!(
+                                            "auto-read targeted range in '{}' before edit_file; forcing a second model pass",
+                                            path
+                                        );
+                                            let silent_id = format!(
+                                                "auto-read-{}",
+                                                crate::char_safe_prefix(&tool_id, 8)
+                                            );
+                                            let _ = self
+                                                .event_tx
+                                                .send(AgentMessage::ToolCompleted {
+                                                    tool_id: silent_id,
+                                                    result: ToolResult {
+                                                        success: true,
+                                                        output: read_result.output,
+                                                        error: None,
+                                                    },
+                                                })
+                                                .await;
+                                        }
+
+                                        let message = format!(
+                                        "edit_file on '{}' paused after targeted inspection. Review the freshly read lines and retry in a second step with the exact replacement or corrected ranges.",
+                                        path
+                                    );
+                                        let _ = self
+                                            .event_tx
+                                            .send(AgentMessage::ToolCompleted {
+                                                tool_id: tool_id.clone(),
+                                                result: ToolResult {
+                                                    success: false,
+                                                    output: String::new(),
+                                                    error: Some(message.clone()),
+                                                },
+                                            })
+                                            .await;
+                                        tool_results_block.push_str(&format!(
+                                            "[Tool: {}]\nError: {}\n\n",
+                                            call.name, message
+                                        ));
+                                        continue;
+                                    } else if !self.files_read_this_session.contains(path) {
+                                        let message = format!(
+                                        "edit_file on '{}' requires inspecting the exact target first. Call read_file for the relevant range, then retry with the exact text or explicit line edits.",
+                                        path
+                                    );
+                                        let _ = self
+                                            .event_tx
+                                            .send(AgentMessage::ToolCompleted {
+                                                tool_id: tool_id.clone(),
+                                                result: ToolResult {
+                                                    success: false,
+                                                    output: String::new(),
+                                                    error: Some(message.clone()),
+                                                },
+                                            })
+                                            .await;
+                                        tool_results_block.push_str(&format!(
+                                            "[Tool: {}]\nError: {}\n\n",
+                                            call.name, message
+                                        ));
+                                        continue;
+                                    }
+                                }
+
+                                if matches!(tool_type, ToolType::WriteFile)
+                                    || (tool_type == ToolType::EditFile
+                                        && call.arguments.get("edits").is_none())
                                 {
-                                    let min_line = edits
-                                        .iter()
-                                        .filter_map(|edit| {
-                                            edit.get("start_line").and_then(|v| v.as_u64())
-                                        })
-                                        .min()
-                                        .unwrap_or(1)
-                                        .max(1);
-                                    let max_line = edits
-                                        .iter()
-                                        .filter_map(|edit| {
-                                            edit.get("end_line").and_then(|v| v.as_u64())
-                                        })
-                                        .max()
-                                        .unwrap_or(min_line)
-                                        .max(min_line);
-                                    let offset = min_line.saturating_sub(3).max(1);
-                                    let span = max_line.saturating_sub(offset).saturating_add(4);
-                                    let limit = span.max(8).min(250);
-                                    read_args = serde_json::json!({
-                                        "path": path,
-                                        "offset": offset,
-                                        "limit": limit
-                                    });
                                     if let Ok(read_result) = self
                                         .tool_executor
                                         .execute(ToolType::ReadFile, read_args)
@@ -1787,11 +1875,14 @@ impl Agent {
                                     {
                                         self.files_read_this_session.insert(path.to_string());
                                         tracing::debug!(
-                                            "auto-read targeted range in '{}' before edit_file; forcing a second model pass",
-                                            path
+                                            "auto-read '{}' before {} to ground the mutation",
+                                            path,
+                                            call.name
                                         );
-                                        let silent_id =
-                                            format!("auto-read-{}", crate::char_safe_prefix(&tool_id, 8));
+                                        let silent_id = format!(
+                                            "auto-read-{}",
+                                            crate::char_safe_prefix(&tool_id, 8)
+                                        );
                                         let _ = self
                                             .event_tx
                                             .send(AgentMessage::ToolCompleted {
@@ -1804,254 +1895,180 @@ impl Agent {
                                             })
                                             .await;
                                     }
-
-                                    let message = format!(
-                                        "edit_file on '{}' paused after targeted inspection. Review the freshly read lines and retry in a second step with the exact replacement or corrected ranges.",
-                                        path
-                                    );
-                                    let _ = self
-                                        .event_tx
-                                        .send(AgentMessage::ToolCompleted {
-                                            tool_id: tool_id.clone(),
-                                            result: ToolResult {
-                                                success: false,
-                                                output: String::new(),
-                                                error: Some(message.clone()),
-                                            },
-                                        })
-                                        .await;
-                                    tool_results_block.push_str(&format!(
-                                        "[Tool: {}]\nError: {}\n\n",
-                                        call.name, message
-                                    ));
-                                    continue;
-                                } else if !self.files_read_this_session.contains(path) {
-                                    let message = format!(
-                                        "edit_file on '{}' requires inspecting the exact target first. Call read_file for the relevant range, then retry with the exact text or explicit line edits.",
-                                        path
-                                    );
-                                    let _ = self
-                                        .event_tx
-                                        .send(AgentMessage::ToolCompleted {
-                                            tool_id: tool_id.clone(),
-                                            result: ToolResult {
-                                                success: false,
-                                                output: String::new(),
-                                                error: Some(message.clone()),
-                                            },
-                                        })
-                                        .await;
-                                    tool_results_block.push_str(&format!(
-                                        "[Tool: {}]\nError: {}\n\n",
-                                        call.name, message
-                                    ));
-                                    continue;
                                 }
                             }
+                        }
 
-                            if matches!(tool_type, ToolType::WriteFile)
-                                || (tool_type == ToolType::EditFile
-                                    && call.arguments.get("edits").is_none())
+                        // Snapshot files before write operations for potential rewind
+                        if matches!(tool_type, ToolType::WriteFile | ToolType::EditFile) {
+                            if let Some(path) = call.arguments.get("path").and_then(|v| v.as_str())
                             {
-                                if let Ok(read_result) = self
-                                    .tool_executor
-                                    .execute(ToolType::ReadFile, read_args)
-                                    .await
-                                {
-                                    self.files_read_this_session.insert(path.to_string());
-                                    tracing::debug!(
-                                        "auto-read '{}' before {} to ground the mutation",
-                                        path,
-                                        call.name
-                                    );
-                                    let silent_id =
-                                        format!("auto-read-{}", crate::char_safe_prefix(&tool_id, 8));
-                                    let _ = self
-                                        .event_tx
-                                        .send(AgentMessage::ToolCompleted {
-                                            tool_id: silent_id,
-                                            result: ToolResult {
-                                                success: true,
-                                                output: read_result.output,
-                                                error: None,
-                                            },
-                                        })
-                                        .await;
-                                }
+                                self.rewind_store.snapshot_before(&tool_id, path);
                             }
                         }
-                    }
 
-                    // Snapshot files before write operations for potential rewind
-                    if matches!(tool_type, ToolType::WriteFile | ToolType::EditFile) {
-                        if let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) {
-                            self.rewind_store.snapshot_before(&tool_id, path);
+                        let result = self
+                            .tool_executor
+                            .execute(tool_type.clone(), call.arguments.clone())
+                            .await;
+
+                        // Track ReadFile and ArtifactRead paths for read-before-edit enforcement
+                        if matches!(tool_type, ToolType::ReadFile | ToolType::ArtifactRead) {
+                            if let Some(path) = call.arguments.get("path").and_then(|v| v.as_str())
+                            {
+                                self.files_read_this_session.insert(path.to_string());
+                            }
                         }
+
+                        match result {
+                            Ok(r) => r.output,
+                            Err(e) => format!("Error: {}", e),
+                        }
+                    };
+
+                    // Persist the full tool output to disk so the user can tail
+                    // it from another terminal and the web UI can serve it. Best
+                    // effort: never fail the tool call if the write breaks.
+                    if let Err(e) = crate::tool_output_log::write_tool_output(
+                        self.session.session_id(),
+                        &tool_id,
+                        &result_str,
+                    ) {
+                        tracing::debug!("tool_output_log write failed: {}", e);
                     }
 
-                    let result = self
-                        .tool_executor
-                        .execute(tool_type.clone(), call.arguments.clone())
+                    // Notify host of completion
+                    let _ = self
+                        .event_tx
+                        .send(AgentMessage::ToolCompleted {
+                            tool_id: tool_id.clone(),
+                            result: ToolResult {
+                                success: !precomputed_is_error,
+                                output: result_str.clone(),
+                                error: precomputed_is_error.then(|| result_str.clone()),
+                            },
+                        })
                         .await;
 
-                    // Track ReadFile and ArtifactRead paths for read-before-edit enforcement
-                    if matches!(tool_type, ToolType::ReadFile | ToolType::ArtifactRead) {
-                        if let Some(path) = call.arguments.get("path").and_then(|v| v.as_str()) {
-                            self.files_read_this_session.insert(path.to_string());
-                        }
+                    // Hook post tool
+                    for hook in &self.hooks {
+                        let _ = hook.post_tool_use(&call.name, true, &result_str);
                     }
 
-                    match result {
-                        Ok(r) => r.output,
-                        Err(e) => format!("Error: {}", e),
-                    }
-                };
-
-                // Persist the full tool output to disk so the user can tail
-                // it from another terminal and the web UI can serve it. Best
-                // effort: never fail the tool call if the write breaks.
-                if let Err(e) = crate::tool_output_log::write_tool_output(
-                    self.session.session_id(),
-                    &tool_id,
-                    &result_str,
-                ) {
-                    tracing::debug!("tool_output_log write failed: {}", e);
-                }
-
-                // Notify host of completion
-                let _ = self
-                    .event_tx
-                    .send(AgentMessage::ToolCompleted {
-                        tool_id: tool_id.clone(),
-                        result: ToolResult {
-                            success: !precomputed_is_error,
-                            output: result_str.clone(),
-                            error: precomputed_is_error.then(|| result_str.clone()),
-                        },
-                    })
-                    .await;
-
-                // Hook post tool
-                for hook in &self.hooks {
-                    let _ = hook.post_tool_use(&call.name, true, &result_str);
-                }
-
-                // Persist
-                let ts = now_ts();
-                let _ = self.append_session_entry(&SessionEntry::ToolCall {
-                    name: call.name.clone(),
-                    args: call.arguments,
-                    result: result_str.clone(),
-                    ts,
-                });
-                if tool_type == ToolType::ArtifactPublish {
-                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&result_str) {
-                        let artifact_id =
-                            value.get("id").and_then(|v| v.as_str()).map(str::to_string);
-                        let original_name = value
-                            .get("originalName")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        let stored_path = value
-                            .get("absolutePath")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        let mime_type = value
-                            .get("mimeType")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        let kind = value
-                            .get("kind")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        let size_bytes = value.get("sizeBytes").and_then(|v| v.as_u64());
-                        if let (
-                            Some(artifact_id),
-                            Some(original_name),
-                            Some(stored_path),
-                            Some(mime_type),
-                            Some(kind),
-                            Some(size_bytes),
-                        ) = (
-                            artifact_id,
-                            original_name,
-                            stored_path,
-                            mime_type,
-                            kind,
-                            size_bytes,
-                        ) {
-                            let _ = self.append_session_entry(&SessionEntry::Artifact {
+                    // Persist
+                    let ts = now_ts();
+                    let _ = self.append_session_entry(&SessionEntry::ToolCall {
+                        name: call.name.clone(),
+                        args: call.arguments,
+                        result: result_str.clone(),
+                        ts,
+                    });
+                    if tool_type == ToolType::ArtifactPublish {
+                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&result_str) {
+                            let artifact_id =
+                                value.get("id").and_then(|v| v.as_str()).map(str::to_string);
+                            let original_name = value
+                                .get("originalName")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            let stored_path = value
+                                .get("absolutePath")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            let mime_type = value
+                                .get("mimeType")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            let kind = value
+                                .get("kind")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            let size_bytes = value.get("sizeBytes").and_then(|v| v.as_u64());
+                            if let (
+                                Some(artifact_id),
+                                Some(original_name),
+                                Some(stored_path),
+                                Some(mime_type),
+                                Some(kind),
+                                Some(size_bytes),
+                            ) = (
                                 artifact_id,
                                 original_name,
                                 stored_path,
                                 mime_type,
                                 kind,
                                 size_bytes,
-                                preview: value
-                                    .get("textPreview")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_string),
-                                label: value
-                                    .get("label")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_string),
-                                publication_mode: value
-                                    .get("publicationMode")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_string),
-                                ts: now_ts(),
-                            });
+                            ) {
+                                let _ = self.append_session_entry(&SessionEntry::Artifact {
+                                    artifact_id,
+                                    original_name,
+                                    stored_path,
+                                    mime_type,
+                                    kind,
+                                    size_bytes,
+                                    preview: value
+                                        .get("textPreview")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string),
+                                    label: value
+                                        .get("label")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string),
+                                    publication_mode: value
+                                        .get("publicationMode")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string),
+                                    ts: now_ts(),
+                                });
+                            }
                         }
                     }
+
+                    tool_results_block.push_str(&format!(
+                        "[Tool: {}]\nApproval: {}\n{}\n\n",
+                        call.name, approval_origin, result_str
+                    ));
                 }
 
-                tool_results_block.push_str(&format!(
-                    "[Tool: {}]\nApproval: {}\n{}\n\n",
-                    call.name, approval_origin, result_str
-                ));
+                // 7. Feed tool results back to model.
+                // Extract image paths from tool results (e.g. screenshot) so they
+                // reach vision models as proper image content blocks, not raw base64 text.
+                let (clean_block, tool_images) = extract_tool_result_images(&tool_results_block);
+                if tool_images.is_empty() {
+                    self.history.push(ChatMessage::text("user", clean_block));
+                } else {
+                    self.history
+                        .push(ChatMessage::with_images("user", clean_block, tool_images));
+                }
+
+                // 8. Check compaction
+                self.check_and_trigger_compaction().await?;
+
+                // 9. Post model turn hook
+                let _force = self.capture_post_model_turn_reminders().await;
+            } // end for _iter
+
+            // Inner loop exhausted the per-batch cap — decide whether to auto-continue.
+            if should_auto_continue_after_cap(
+                total_input_tokens,
+                self.compaction_config.max_context_tokens,
+            ) {
+                // Auto-continue: reset per-batch state and run another batch.
+                thinking_only_retries = 0;
+                continue;
             }
 
-            // 7. Feed tool results back to model.
-            // Extract image paths from tool results (e.g. screenshot) so they
-            // reach vision models as proper image content blocks, not raw base64 text.
-            let (clean_block, tool_images) = extract_tool_result_images(&tool_results_block);
-            if tool_images.is_empty() {
-                self.history.push(ChatMessage::text("user", clean_block));
-            } else {
-                self.history
-                    .push(ChatMessage::with_images("user", clean_block, tool_images));
-            }
-
-            // 8. Check compaction
-            self.check_and_trigger_compaction().await?;
-
-            // 9. Post model turn hook
-            let _force = self.capture_post_model_turn_reminders().await;
-        } // end for _iter
-
-        // Inner loop exhausted the per-batch cap — decide whether to auto-continue.
-        if should_auto_continue_after_cap(
-            total_input_tokens,
-            self.compaction_config.max_context_tokens,
-        ) {
-            // Auto-continue: reset per-batch state and run another batch.
-            thinking_only_retries = 0;
-            continue;
-        }
-
-        // Context nearly full (or unknown) — pause with a friendly notice.
-        let notice = turn_paused_notice();
-        let _ = self
-            .event_tx
-            .send(AgentMessage::Error {
-                message: notice.clone(),
-            })
-            .await;
-        self.set_state(AgentState::Error {
-            message: notice,
-        })
-        .await?;
-        return Ok(());
+            // Context nearly full (or unknown) — pause with a friendly notice.
+            let notice = turn_paused_notice();
+            let _ = self
+                .event_tx
+                .send(AgentMessage::Error {
+                    message: notice.clone(),
+                })
+                .await;
+            self.set_state(AgentState::Error { message: notice })
+                .await?;
+            return Ok(());
         } // end outer loop
     }
 
@@ -2258,16 +2275,17 @@ impl Agent {
             match self.user_profiles.get(pname) {
                 None => return format!("sub_agent: unknown profile '{pname}'"),
                 Some(profile) => {
-                    let provider =
-                        match &profile.provider {
-                            Some(pid) => match self.provider_catalog.get(pid) {
-                                Some(cfg) => blazer_common::llm::create_provider(cfg.clone()),
-                                None => return format!(
+                    let provider = match &profile.provider {
+                        Some(pid) => match self.provider_catalog.get(pid) {
+                            Some(cfg) => blazer_common::llm::create_provider(cfg.clone()),
+                            None => {
+                                return format!(
                                     "sub_agent: provider '{pid}' not found for profile '{pname}'"
-                                ),
-                            },
-                            None => Arc::clone(&self.main_provider),
-                        };
+                                )
+                            }
+                        },
+                        None => Arc::clone(&self.main_provider),
+                    };
                     (
                         profile.base.clone(),
                         provider,
@@ -2488,7 +2506,10 @@ impl Agent {
             match tokio::fs::read_to_string(path).await {
                 Ok(content) => {
                     let truncated = if content.len() > 6000 {
-                        format!("{}…[truncated at 6000 chars]", crate::char_safe_prefix(&content, 6000))
+                        format!(
+                            "{}…[truncated at 6000 chars]",
+                            crate::char_safe_prefix(&content, 6000)
+                        )
                     } else {
                         content
                     };
@@ -2736,16 +2757,17 @@ impl Agent {
             match self.user_profiles.get(pname) {
                 None => return format!("swarm_spawn: unknown profile '{pname}'"),
                 Some(profile) => {
-                    let provider =
-                        match &profile.provider {
-                            Some(pid) => match self.provider_catalog.get(pid) {
-                                Some(cfg) => blazer_common::llm::create_provider(cfg.clone()),
-                                None => return format!(
+                    let provider = match &profile.provider {
+                        Some(pid) => match self.provider_catalog.get(pid) {
+                            Some(cfg) => blazer_common::llm::create_provider(cfg.clone()),
+                            None => {
+                                return format!(
                                     "swarm_spawn: provider '{pid}' not found for profile '{pname}'"
-                                ),
-                            },
-                            None => Arc::clone(&self.main_provider),
-                        };
+                                )
+                            }
+                        },
+                        None => Arc::clone(&self.main_provider),
+                    };
                     (
                         profile.base.clone(),
                         provider,
@@ -3523,7 +3545,8 @@ impl AgentBuilder {
             system_prompt
         };
 
-        let mut prompt_tools = prompt_tools_from_host_manifest(host_capabilities_manifest.as_deref());
+        let mut prompt_tools =
+            prompt_tools_from_host_manifest(host_capabilities_manifest.as_deref());
         if mcp_summary_hint.is_some() && !prompt_tools.contains(&ToolType::McpCall) {
             prompt_tools.push(ToolType::McpCall);
         }
@@ -3568,7 +3591,9 @@ impl AgentBuilder {
         }
 
         let system_prompt = if config.skills_enabled {
-            if let Some(skills_prompt) = crate::tools::skills::build_skills_prompt(host_capabilities_manifest.as_deref()) {
+            if let Some(skills_prompt) =
+                crate::tools::skills::build_skills_prompt(host_capabilities_manifest.as_deref())
+            {
                 format!("{}\n\n{}", system_prompt, skills_prompt)
             } else {
                 system_prompt
@@ -4051,10 +4076,18 @@ fn extract_xml_tag(s: &str, tag: &str) -> Option<String> {
 
 /// For each skill loaded this turn, decide success: explicitly UNHELPFUL → false,
 /// otherwise true (HELPFUL or unmentioned). Robust to a missing/garbled block.
-fn skill_used_verdict(reflection_out: &str, used: &[String]) -> std::collections::HashMap<String, bool> {
+fn skill_used_verdict(
+    reflection_out: &str,
+    used: &[String],
+) -> std::collections::HashMap<String, bool> {
     let csv = |tag: &str| -> Vec<String> {
         extract_xml_tag(reflection_out, tag)
-            .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+            .map(|s| {
+                s.split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            })
             .unwrap_or_default()
     };
     let unhelpful = csv("UNHELPFUL");
@@ -4196,7 +4229,9 @@ pub(crate) async fn run_skill_reflection(input: SkillReflectionInput) {
         {
             let _ = input
                 .event_tx
-                .send(AgentMessage::SkillNotice { text: workspace_keep_notice(&reason) })
+                .send(AgentMessage::SkillNotice {
+                    text: workspace_keep_notice(&reason),
+                })
                 .await;
         }
     }
@@ -4224,7 +4259,9 @@ pub(crate) async fn run_skill_reflection(input: SkillReflectionInput) {
     if !input.autonomous {
         let _ = input
             .event_tx
-            .send(AgentMessage::SkillNotice { text: skill_proposal_notice(&name, &desc) })
+            .send(AgentMessage::SkillNotice {
+                text: skill_proposal_notice(&name, &desc),
+            })
             .await;
         return;
     }
@@ -4243,11 +4280,12 @@ pub(crate) async fn run_skill_reflection(input: SkillReflectionInput) {
     {
         let _ = input
             .event_tx
-            .send(AgentMessage::SkillNotice { text: skill_saved_notice(&name, &desc) })
+            .send(AgentMessage::SkillNotice {
+                text: skill_saved_notice(&name, &desc),
+            })
             .await;
     }
 }
-
 
 fn strip_named_tag_blocks(content: &str, tag: &str) -> String {
     let open = format!("<{}>", tag);
@@ -4506,13 +4544,15 @@ pub(crate) fn should_auto_continue_after_cap(used_tokens: usize, max_context: us
 /// Final notice when the turn truly stops (context near full), phrased as a
 /// continuable pause rather than a failure. Pure — unit-tested.
 pub(crate) fn turn_paused_notice() -> String {
-    "Reached this turn's limit (context nearly full). Send a message to continue."
-        .to_string()
+    "Reached this turn's limit (context nearly full). Send a message to continue.".to_string()
 }
 
 #[cfg(test)]
 mod skill_verdict_tests {
-    use super::{runner_backed, skill_used_verdict, build_reflection_system, skill_proposal_notice, skill_saved_notice, skill_reflection_should_run, PermissionMode};
+    use super::{
+        build_reflection_system, runner_backed, skill_proposal_notice, skill_reflection_should_run,
+        skill_saved_notice, skill_used_verdict, PermissionMode,
+    };
 
     #[test]
     fn runner_backed_detects_runner_block() {
@@ -4526,13 +4566,19 @@ mod skill_verdict_tests {
 
     #[test]
     fn maps_used_skills_by_verdict() {
-        let out = "<SKILL>...</SKILL>\n<USED><HELPFUL>a, b</HELPFUL><UNHELPFUL>c</UNHELPFUL></USED>";
-        let used = vec!["a".to_string(), "b".to_string(), "c".to_string(), "d".to_string()];
+        let out =
+            "<SKILL>...</SKILL>\n<USED><HELPFUL>a, b</HELPFUL><UNHELPFUL>c</UNHELPFUL></USED>";
+        let used = vec![
+            "a".to_string(),
+            "b".to_string(),
+            "c".to_string(),
+            "d".to_string(),
+        ];
         let v = skill_used_verdict(out, &used);
         assert_eq!(v.get("a"), Some(&true));
         assert_eq!(v.get("b"), Some(&true));
-        assert_eq!(v.get("c"), Some(&false));   // explicitly unhelpful
-        assert_eq!(v.get("d"), Some(&true));     // used but unmentioned → presumed ok
+        assert_eq!(v.get("c"), Some(&false)); // explicitly unhelpful
+        assert_eq!(v.get("d"), Some(&true)); // used but unmentioned → presumed ok
     }
 
     #[test]
@@ -4545,19 +4591,33 @@ mod skill_verdict_tests {
     #[test]
     fn reflection_system_includes_body_only_when_autonomous() {
         let with_body = build_reflection_system("", &[], false, false, /*autonomous=*/ true);
-        assert!(with_body.contains("<BODY>"), "bypass mode must request the full skill body");
+        assert!(
+            with_body.contains("<BODY>"),
+            "bypass mode must request the full skill body"
+        );
 
         let no_body = build_reflection_system("", &[], false, false, /*autonomous=*/ false);
-        assert!(!no_body.contains("<BODY>"), "non-bypass must NOT request a body (wasted tokens)");
-        assert!(no_body.contains("<NAME>") && no_body.contains("<DESC>"), "still needs name + desc");
+        assert!(
+            !no_body.contains("<BODY>"),
+            "non-bypass must NOT request a body (wasted tokens)"
+        );
+        assert!(
+            no_body.contains("<NAME>") && no_body.contains("<DESC>"),
+            "still needs name + desc"
+        );
     }
 
     #[test]
     fn reflection_system_adds_used_and_keepws_blocks_when_flagged() {
         let used = vec!["alpha".to_string(), "beta".to_string()];
-        let s = build_reflection_system("", &used, /*propose_keep=*/ true, /*oracle=*/ false, false);
+        let s = build_reflection_system(
+            "", &used, /*propose_keep=*/ true, /*oracle=*/ false, false,
+        );
         assert!(s.contains("<USED>"), "must ask which loaded skills helped");
-        assert!(s.contains("<KEEPWS>"), "must offer the workspace-keep block");
+        assert!(
+            s.contains("<KEEPWS>"),
+            "must offer the workspace-keep block"
+        );
     }
 
     #[test]
@@ -4565,26 +4625,52 @@ mod skill_verdict_tests {
         let text = skill_proposal_notice("deploy-server", "push the server image to aura");
         assert!(text.contains("deploy-server"));
         assert!(text.contains("push the server image to aura"));
-        assert!(text.contains("¿La guardo?"), "must ask the user to authorize");
+        assert!(
+            text.contains("¿La guardo?"),
+            "must ask the user to authorize"
+        );
     }
 
     #[test]
     fn saved_notice_text_announces_and_offers_removal() {
         let text = skill_saved_notice("deploy-server", "push the server image to aura");
         assert!(text.contains("deploy-server"));
-        assert!(text.to_lowercase().contains("quita la skill"), "must tell the user how to remove it");
+        assert!(
+            text.to_lowercase().contains("quita la skill"),
+            "must tell the user how to remove it"
+        );
     }
 
     #[test]
     fn skill_gate_skips_trivial_and_plan_mode() {
         // not enough work (default, non-plan mode)
-        assert!(!skill_reflection_should_run(false, false, 1, &PermissionMode::default()));
+        assert!(!skill_reflection_should_run(
+            false,
+            false,
+            1,
+            &PermissionMode::default()
+        ));
         // plan mode never reflects
-        assert!(!skill_reflection_should_run(true, false, 5, &PermissionMode::Plan));
+        assert!(!skill_reflection_should_run(
+            true,
+            false,
+            5,
+            &PermissionMode::Plan
+        ));
         // oracle used → reflect
-        assert!(skill_reflection_should_run(false, true, 0, &PermissionMode::default()));
+        assert!(skill_reflection_should_run(
+            false,
+            true,
+            0,
+            &PermissionMode::default()
+        ));
         // >=2 tool signatures → reflect
-        assert!(skill_reflection_should_run(false, false, 2, &PermissionMode::default()));
+        assert!(skill_reflection_should_run(
+            false,
+            false,
+            2,
+            &PermissionMode::default()
+        ));
     }
 
     #[test]
@@ -4602,4 +4688,3 @@ mod skill_verdict_tests {
         assert!(!super::should_auto_continue_after_cap(40_000, 0));
     }
 }
-

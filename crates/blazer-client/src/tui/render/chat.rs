@@ -223,8 +223,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             let tool_line = Line::from(header_spans);
 
             // Clickable regions at actual character positions (not hardcoded to right edge)
-            let screen_y =
-                current_y as i32 - session.map_or(0, |s| s.scroll_offset) as i32;
+            let screen_y = current_y as i32 - session.map_or(0, |s| s.scroll_offset) as i32;
             if screen_y >= 0 && (screen_y as u16) < inner.height {
                 // All tool results are clickable to open the full modal
                 clickable_regions.push(ClickableRegion {
@@ -340,10 +339,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                             for l in msg.lines().take(3) {
                                 let el = Line::from(vec![
                                     Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
-                                    Span::styled(
-                                        l.to_string(),
-                                        Style::default().fg(theme.warning),
-                                    ),
+                                    Span::styled(l.to_string(), Style::default().fg(theme.warning)),
                                 ]);
                                 current_y += visual_height_of(&el, inner.width as usize);
                                 lines.push(el);
@@ -409,51 +405,47 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                                     .add_modifier(Modifier::ITALIC),
                             ),
                         ]);
-                        let screen_y = current_y as i32
-                            - session.map_or(0, |s| s.scroll_offset) as i32;
+                        let screen_y =
+                            current_y as i32 - session.map_or(0, |s| s.scroll_offset) as i32;
                         if screen_y >= 0 && (screen_y as u16) < inner.height {
                             clickable_regions.push(ClickableRegion {
-                                rect: Rect::new(
-                                    inner.x,
-                                    inner.y + screen_y as u16,
-                                    inner.width,
-                                    1,
-                                ),
+                                rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
                                 action: ClickAction::OpenImagePreview(img_path),
                             });
                         }
                         current_y += visual_height_of(&indicator_line, inner.width as usize);
                         lines.push(indicator_line);
                     } else {
-                    // Other tools: generic output preview (Bash, Search, etc.)
-                    let preview = preview_text_block(&result.output, GENERIC_TOOL_PREVIEW_LINES);
-                    for line in preview.visible_text.lines() {
-                        push_wrapped_prefixed_lines(
-                            &mut lines,
-                            &mut current_y,
-                            "  │ ",
-                            Style::default().fg(theme.bg_alt),
-                            line,
-                            Style::default().fg(theme.fg_dim),
-                            inner.width as usize,
-                        );
-                    }
-                    if preview.hidden_lines() > 0 {
-                        let l = Line::from(vec![
-                            Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
-                            Span::styled(
-                                format!(
-                                    "... {} línea(s) más · click [diff] para ver completo",
-                                    preview.hidden_lines()
+                        // Other tools: generic output preview (Bash, Search, etc.)
+                        let preview =
+                            preview_text_block(&result.output, GENERIC_TOOL_PREVIEW_LINES);
+                        for line in preview.visible_text.lines() {
+                            push_wrapped_prefixed_lines(
+                                &mut lines,
+                                &mut current_y,
+                                "  │ ",
+                                Style::default().fg(theme.bg_alt),
+                                line,
+                                Style::default().fg(theme.fg_dim),
+                                inner.width as usize,
+                            );
+                        }
+                        if preview.hidden_lines() > 0 {
+                            let l = Line::from(vec![
+                                Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
+                                Span::styled(
+                                    format!(
+                                        "... {} línea(s) más · click [diff] para ver completo",
+                                        preview.hidden_lines()
+                                    ),
+                                    Style::default()
+                                        .fg(theme.fg_dim)
+                                        .add_modifier(Modifier::ITALIC),
                                 ),
-                                Style::default()
-                                    .fg(theme.fg_dim)
-                                    .add_modifier(Modifier::ITALIC),
-                            ),
-                        ]);
-                        current_y += visual_height_of(&l, inner.width as usize);
-                        lines.push(l);
-                    }
+                            ]);
+                            current_y += visual_height_of(&l, inner.width as usize);
+                            lines.push(l);
+                        }
                     } // end else (non-image tool results)
                 }
             }
@@ -496,8 +488,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         // carries a local path is clickable → opens the image preview modal,
         // mirroring the input-area chips and the tool-result image chip.
         if is_user && !msg.attachments.is_empty() {
-            let screen_y = current_y as i32
-                - session.map_or(0, |s| s.scroll_offset) as i32;
+            let screen_y = current_y as i32 - session.map_or(0, |s| s.scroll_offset) as i32;
             let on_screen = screen_y >= 0 && (screen_y as u16) < inner.height;
             let lead = "  ";
             let mut x_offset = inner.x + display_width(lead) as u16;
@@ -528,9 +519,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     }
 
     // Streaming — only show block when there is actually something to display
-    if let Some(stream) = session
-        .and_then(|s| s.streaming_response.as_ref())
-    {
+    if let Some(stream) = session.and_then(|s| s.streaming_response.as_ref()) {
         let has_content = !stream.thinking.is_empty()
             || !stream.tool_results.is_empty()
             || !stream.content.is_empty();
@@ -555,9 +544,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             ]));
             current_y += 1;
 
-            if session.map_or(false, |s| s.show_thinking)
-                && !stream.thinking.is_empty()
-            {
+            if session.map_or(false, |s| s.show_thinking) && !stream.thinking.is_empty() {
                 // First line: "▼ Thinking..." header
                 lines.push(Line::from(vec![
                     Span::styled("▌ ", Style::default().fg(theme.accent)),
@@ -663,18 +650,13 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             } else {
                 ("▌", Style::default().fg(theme.bg))
             };
-            lines.push(Line::from(Span::styled(
-                cursor_char,
-                cursor_style,
-            )));
+            lines.push(Line::from(Span::styled(cursor_char, cursor_style)));
             current_y += 1;
         } // end has_content
     }
 
     // ── Pending approval prompt (estilo Gemini CLI) ──────────────────
-    if session
-        .map_or(true, |s| s.pending_approvals.is_empty())
-    {
+    if session.map_or(true, |s| s.pending_approvals.is_empty()) {
     } else {
         let (tool_name, tool_icon, path) = {
             let a = &session.unwrap().pending_approvals[0];
@@ -732,8 +714,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 )])
             };
             // Register click region for this option
-            let screen_y =
-                current_y as i32 - session.map_or(0, |s| s.scroll_offset) as i32;
+            let screen_y = current_y as i32 - session.map_or(0, |s| s.scroll_offset) as i32;
             if screen_y >= 0 && (screen_y as u16) < inner.height {
                 clickable_regions.push(ClickableRegion {
                     rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
@@ -746,11 +727,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
 
         // Deny-with-reason input box (shown when option 3 is active)
         if let Some(ref di) = deny_input {
-            let cursor_char = if frame_count % 20 < 10 {
-                "█"
-            } else {
-                " "
-            };
+            let cursor_char = if frame_count % 20 < 10 { "█" } else { " " };
             let before = &di[..deny_input_cursor];
             let after = &di[deny_input_cursor..];
             let input_display = format!("{}{}{}", before, cursor_char, after);
@@ -774,8 +751,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         )]));
         current_y += 1;
     }
-    let question_opt = session
-        .and_then(|s| s.pending_user_question.as_ref().cloned());
+    let question_opt = session.and_then(|s| s.pending_user_question.as_ref().cloned());
     if let Some(question) = question_opt {
         lines.push(Line::from(""));
         current_y += 1;
@@ -864,11 +840,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
 
             // Show text input below when freeform option is selected
             if is_freeform_sel {
-                let cursor_ch = if frame_count % 20 < 10 {
-                    "█"
-                } else {
-                    " "
-                };
+                let cursor_ch = if frame_count % 20 < 10 { "█" } else { " " };
                 let fi = &question.freeform_input;
                 let fc = question.freeform_cursor;
                 let before = &fi[..fc];
@@ -1043,21 +1015,26 @@ pub fn render_subagent_cards(
         .split(area);
 
     for (session_id, card_area) in visible.iter().zip(slots.iter()) {
-        let Some(s) = app.sessions.get(*session_id) else { continue };
+        let Some(s) = app.sessions.get(*session_id) else {
+            continue;
+        };
 
         let name = s.sub_agent_name.as_deref().unwrap_or("agent");
         let agent_type = s.agent_type_name.as_deref().unwrap_or("sub-agent");
-        let elapsed = s.spawned_at.map(|t| {
-            let secs = t.elapsed().as_secs();
-            format!("{}m {}s", secs / 60, secs % 60)
-        }).unwrap_or_default();
+        let elapsed = s
+            .spawned_at
+            .map(|t| {
+                let secs = t.elapsed().as_secs();
+                format!("{}m {}s", secs / 60, secs % 60)
+            })
+            .unwrap_or_default();
 
         let (status_icon, status_color) = if s.agent_errored {
-            ("\u{2717}", theme.error)   // ✗ crashed
+            ("\u{2717}", theme.error) // ✗ crashed
         } else if s.is_agent_running && !s.pending_approvals.is_empty() {
             ("\u{26a0}", theme.warning) // ⚠ blocked (waiting for approval)
         } else if s.is_agent_running || s.streaming_response.is_some() {
-            ("\u{27f3}", theme.accent)  // ⟳ running
+            ("\u{27f3}", theme.accent) // ⟳ running
         } else {
             ("\u{2713}", ratatui::style::Color::Green) // ✓ done
         };
@@ -1065,7 +1042,10 @@ pub fn render_subagent_cards(
         let activity = s.current_tool_activity.as_deref().unwrap_or("");
 
         let title = Line::from(vec![
-            Span::styled(format!(" {} ", status_icon), Style::default().fg(status_color)),
+            Span::styled(
+                format!(" {} ", status_icon),
+                Style::default().fg(status_color),
+            ),
             Span::styled(
                 format!("{} · {}", agent_type, name),
                 Style::default().add_modifier(Modifier::BOLD),

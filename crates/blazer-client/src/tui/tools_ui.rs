@@ -139,7 +139,11 @@ pub fn parse_unified_diff(diff: &str) -> ParsedDiff {
         }
     }
 
-    ParsedDiff { left, right, inline }
+    ParsedDiff {
+        left,
+        right,
+        inline,
+    }
 }
 
 #[cfg(test)]
@@ -157,8 +161,14 @@ mod diff_parse_tests {
         assert_eq!(parsed.inline[2], ('+', "    new();".to_string()));
 
         // removed line only on the left, added only on the right
-        assert!(parsed.left.iter().any(|d| d.content == "    old();" && d.diff_type == DiffType::Removed));
-        assert!(parsed.right.iter().any(|d| d.content == "    new();" && d.diff_type == DiffType::Added));
+        assert!(parsed
+            .left
+            .iter()
+            .any(|d| d.content == "    old();" && d.diff_type == DiffType::Removed));
+        assert!(parsed
+            .right
+            .iter()
+            .any(|d| d.content == "    new();" && d.diff_type == DiffType::Added));
         // context appears on both sides
         assert!(parsed.left.iter().any(|d| d.content == "fn main() {"));
         assert!(parsed.right.iter().any(|d| d.content == "fn main() {"));
@@ -172,12 +182,19 @@ mod diff_parse_tests {
         let parsed = parse_unified_diff(diff);
         // One separator row on each side between the two hunks.
         assert_eq!(
-            parsed.left.iter().filter(|d| d.diff_type == DiffType::Header).count(),
+            parsed
+                .left
+                .iter()
+                .filter(|d| d.diff_type == DiffType::Header)
+                .count(),
             1
         );
         assert!(parsed.inline.iter().any(|(m, _)| *m == '~'));
         // No separator before the first hunk.
-        assert_ne!(parsed.left.first().map(|d| &d.diff_type), Some(&DiffType::Header));
+        assert_ne!(
+            parsed.left.first().map(|d| &d.diff_type),
+            Some(&DiffType::Header)
+        );
     }
 }
 

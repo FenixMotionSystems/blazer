@@ -311,7 +311,10 @@ mod tests {
             RiskLevel::Critical
         );
         // A harmless wrapped command is still Safe (no over-prompting).
-        assert_eq!(classify_bash_command(r#"bash -c "echo hi""#), RiskLevel::Safe);
+        assert_eq!(
+            classify_bash_command(r#"bash -c "echo hi""#),
+            RiskLevel::Safe
+        );
         // Regression: the dangerous wrapper must NOT be auto-approved in AcceptEdits.
         assert!(!is_auto_approvable(
             r#"bash -c "rm -rf /""#,

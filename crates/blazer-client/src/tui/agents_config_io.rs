@@ -98,10 +98,7 @@ pub fn builtin_agent_names() -> Vec<String> {
 ///   * alphanumeric or `_`/`-`
 ///   * not collide with a builtin agent name
 ///   * not collide with an existing profile in `existing`
-pub fn validate_profile_name(
-    name: &str,
-    existing: &[String],
-) -> Result<(), AgentsConfigError> {
+pub fn validate_profile_name(name: &str, existing: &[String]) -> Result<(), AgentsConfigError> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return Err(AgentsConfigError::Validation(
@@ -214,10 +211,7 @@ pub fn append_profile_to_config(profile: &NewProfile) -> Result<PathBuf, AgentsC
     Ok(path)
 }
 
-pub fn append_profile_to_path(
-    path: &Path,
-    profile: &NewProfile,
-) -> Result<(), AgentsConfigError> {
+pub fn append_profile_to_path(path: &Path, profile: &NewProfile) -> Result<(), AgentsConfigError> {
     let existing_text = if path.exists() {
         std::fs::read_to_string(path)?
     } else {
