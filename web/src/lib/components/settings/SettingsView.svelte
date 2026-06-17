@@ -381,7 +381,10 @@
 }
 
 @media (max-width: 720px) {
-  .s-layout { grid-template-columns: 1fr; }
+  .s-layout {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr;
+  }
   .s-nav {
     flex-direction: row;
     overflow-x: auto;
