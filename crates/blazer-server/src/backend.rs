@@ -133,6 +133,11 @@ pub struct BackendStateView {
     pub configured_oracle_provider_id: Option<String>,
     pub configured_ocr_provider_id: Option<String>,
     pub configured_title_provider_id: Option<String>,
+    pub configured_fim_model: Option<String>,
+    pub configured_vision_model: Option<String>,
+    pub configured_oracle_model: Option<String>,
+    pub configured_ocr_model: Option<String>,
+    pub configured_title_model: Option<String>,
     pub routes: BackendRoutesView,
     pub providers: Vec<BackendProviderView>,
 }
@@ -202,6 +207,16 @@ pub struct UpdateBackendRoutesRequest {
     pub oracle_provider_id: Option<String>,
     #[serde(default)]
     pub ocr_provider_id: Option<String>,
+    #[serde(default)]
+    pub fim_model: Option<String>,
+    #[serde(default)]
+    pub vision_model: Option<String>,
+    #[serde(default)]
+    pub oracle_model: Option<String>,
+    #[serde(default)]
+    pub ocr_model: Option<String>,
+    #[serde(default)]
+    pub title_model: Option<String>,
 }
 
 pub struct BackendManager {
@@ -212,6 +227,11 @@ pub struct BackendManager {
     oracle_provider_id: RwLock<Option<String>>,
     ocr_provider_id: RwLock<Option<String>>,
     title_provider_id: RwLock<Option<String>>,
+    fim_model: RwLock<Option<String>>,
+    vision_model: RwLock<Option<String>>,
+    oracle_model: RwLock<Option<String>>,
+    ocr_model: RwLock<Option<String>>,
+    title_model: RwLock<Option<String>>,
     configured_provider_ids: RwLock<HashSet<String>>,
     allow_outbound_api: bool,
     auth_namespaces: Vec<String>,
@@ -263,6 +283,11 @@ impl BackendManager {
             oracle_provider_id: RwLock::new(config.oracle_provider_id()),
             ocr_provider_id: RwLock::new(config.ocr_provider_id()),
             title_provider_id: RwLock::new(config.title_provider_id()),
+            fim_model: RwLock::new(config.fim_model()),
+            vision_model: RwLock::new(config.vision_model()),
+            oracle_model: RwLock::new(config.oracle_model()),
+            ocr_model: RwLock::new(config.ocr_model()),
+            title_model: RwLock::new(config.title_model()),
             configured_provider_ids: RwLock::new(configured_provider_ids),
             allow_outbound_api: config.backend.allow_outbound_api,
             auth_namespaces,
@@ -342,24 +367,36 @@ impl BackendManager {
         let configured_fim_provider_id = self.fim_provider_id.read().await.clone();
         let configured_vision_provider_id = self.vision_provider_id.read().await.clone();
         let configured_oracle_provider_id = self.oracle_provider_id.read().await.clone();
+        let fim_model = self.fim_model.read().await.clone();
+        let vision_model = self.vision_model.read().await.clone();
+        let oracle_model = self.oracle_model.read().await.clone();
         let providers = self.providers.read().await;
 
         let agent = Self::provider_handle_from_map(&providers, &active_id)?;
         let resolved_fim_id = configured_fim_provider_id
             .clone()
             .unwrap_or_else(|| active_id.clone());
-        let fim = Self::provider_handle_from_map(&providers, &resolved_fim_id)?;
+        let mut fim = Self::provider_handle_from_map(&providers, &resolved_fim_id)?;
+        if let Some(model) = fim_model.filter(|m| !m.is_empty()) {
+            fim.config.model_name = Some(model);
+        }
         let resolved_vision_id = configured_vision_provider_id
             .clone()
             .or_else(|| configured_fim_provider_id.clone())
             .unwrap_or_else(|| active_id.clone());
-        let vision = Self::provider_handle_from_map(&providers, &resolved_vision_id)?;
+        let mut vision = Self::provider_handle_from_map(&providers, &resolved_vision_id)?;
+        if let Some(model) = vision_model.filter(|m| !m.is_empty()) {
+            vision.config.model_name = Some(model);
+        }
         // Oracle falls back to active provider when not explicitly configured.
         // The agent loop checks capability flags independently to decide whether to expose the tool.
         let resolved_oracle_id = configured_oracle_provider_id
             .clone()
             .unwrap_or_else(|| active_id.clone());
-        let oracle = Self::provider_handle_from_map(&providers, &resolved_oracle_id)?;
+        let mut oracle = Self::provider_handle_from_map(&providers, &resolved_oracle_id)?;
+        if let Some(model) = oracle_model.filter(|m| !m.is_empty()) {
+            oracle.config.model_name = Some(model);
+        }
 
         Ok(BackendRouteHandles {
             agent,
@@ -407,9 +444,14 @@ impl BackendManager {
         let active_id = self.active_provider_id.read().await.clone();
         let configured_ocr = self.ocr_provider_id.read().await.clone();
         let configured_vision = self.vision_provider_id.read().await.clone();
+        let ocr_model = self.ocr_model.read().await.clone();
         let resolved = configured_ocr.or(configured_vision).unwrap_or(active_id);
         let providers = self.providers.read().await;
-        Self::provider_handle_from_map(&providers, &resolved)
+        let mut handle = Self::provider_handle_from_map(&providers, &resolved)?;
+        if let Some(model) = ocr_model.filter(|m| !m.is_empty()) {
+            handle.config.model_name = Some(model);
+        }
+        Ok(handle)
     }
 
     /// Resolve the provider used for session-title generation: the dedicated
@@ -417,9 +459,14 @@ impl BackendManager {
     pub async fn title_provider_handle(&self) -> Result<BackendProviderHandle> {
         let active_id = self.active_provider_id.read().await.clone();
         let configured_title = self.title_provider_id.read().await.clone();
+        let title_model = self.title_model.read().await.clone();
         let resolved = configured_title.unwrap_or(active_id);
         let providers = self.providers.read().await;
-        Self::provider_handle_from_map(&providers, &resolved)
+        let mut handle = Self::provider_handle_from_map(&providers, &resolved)?;
+        if let Some(model) = title_model.filter(|m| !m.is_empty()) {
+            handle.config.model_name = Some(model);
+        }
+        Ok(handle)
     }
 
     /// True when a dedicated title provider is configured (so the caller knows
@@ -436,6 +483,11 @@ impl BackendManager {
         let configured_ids = self.configured_provider_ids.read().await;
         let configured_ocr_provider_id = self.ocr_provider_id.read().await.clone();
         let configured_title_provider_id = self.title_provider_id.read().await.clone();
+        let configured_fim_model = self.fim_model.read().await.clone();
+        let configured_vision_model = self.vision_model.read().await.clone();
+        let configured_oracle_model = self.oracle_model.read().await.clone();
+        let configured_ocr_model = self.ocr_model.read().await.clone();
+        let configured_title_model = self.title_model.read().await.clone();
 
         let views = providers
             .iter()
@@ -478,6 +530,11 @@ impl BackendManager {
             configured_oracle_provider_id: routes.configured_oracle_provider_id.clone(),
             configured_ocr_provider_id,
             configured_title_provider_id,
+            configured_fim_model,
+            configured_vision_model,
+            configured_oracle_model,
+            configured_ocr_model,
+            configured_title_model,
             routes: BackendRoutesView {
                 agent: Self::route_view("agent", None, &routes.agent),
                 fim: Self::route_view(
@@ -763,6 +820,29 @@ impl BackendManager {
         *self.vision_provider_id.write().await = next_vision_provider_id;
         *self.oracle_provider_id.write().await = next_oracle_provider_id;
         *self.ocr_provider_id.write().await = next_ocr_provider_id;
+
+        // Apply per-workload model overrides.
+        // Some("") means clear (None), Some("value") means set, None means leave unchanged.
+        if let Some(value) = request.fim_model {
+            let trimmed = value.trim().to_string();
+            *self.fim_model.write().await = (!trimmed.is_empty()).then_some(trimmed);
+        }
+        if let Some(value) = request.vision_model {
+            let trimmed = value.trim().to_string();
+            *self.vision_model.write().await = (!trimmed.is_empty()).then_some(trimmed);
+        }
+        if let Some(value) = request.oracle_model {
+            let trimmed = value.trim().to_string();
+            *self.oracle_model.write().await = (!trimmed.is_empty()).then_some(trimmed);
+        }
+        if let Some(value) = request.ocr_model {
+            let trimmed = value.trim().to_string();
+            *self.ocr_model.write().await = (!trimmed.is_empty()).then_some(trimmed);
+        }
+        if let Some(value) = request.title_model {
+            let trimmed = value.trim().to_string();
+            *self.title_model.write().await = (!trimmed.is_empty()).then_some(trimmed);
+        }
 
         self.snapshot().await
     }
@@ -1400,6 +1480,11 @@ mod tests {
                 vision_provider_id: None,
                 oracle_provider_id: None,
                 ocr_provider_id: Some("beta".to_string()),
+                fim_model: None,
+                vision_model: None,
+                oracle_model: None,
+                ocr_model: None,
+                title_model: None,
             })
             .await
             .unwrap();
@@ -1414,6 +1499,11 @@ mod tests {
                 vision_provider_id: None,
                 oracle_provider_id: None,
                 ocr_provider_id: Some("".to_string()),
+                fim_model: None,
+                vision_model: None,
+                oracle_model: None,
+                ocr_model: None,
+                title_model: None,
             })
             .await
             .unwrap();
@@ -1428,6 +1518,11 @@ mod tests {
                 vision_provider_id: None,
                 oracle_provider_id: None,
                 ocr_provider_id: Some("ghost".to_string()),
+                fim_model: None,
+                vision_model: None,
+                oracle_model: None,
+                ocr_model: None,
+                title_model: None,
             })
             .await
             .is_err());
@@ -1468,5 +1563,74 @@ mod tests {
             .is_none());
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn update_routes_sets_and_clears_ocr_model() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-ocr-model.json");
+        let auth_path = unique_temp_path("auth-ocr-model.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _codex_providers_env = EnvOverride::set("CODEX_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _codex_auth_env = EnvOverride::set("CODEX_AUTH_FILE", &auth_path);
+
+        let mut config = Config::default();
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        config
+            .providers
+            .insert("beta".into(), local_provider("Beta", "beta-model"));
+
+        let manager = BackendManager::new(&config).unwrap();
+
+        // set ocr → beta with model
+        manager
+            .update_routes(UpdateBackendRoutesRequest {
+                active_provider_id: None,
+                fim_provider_id: None,
+                vision_provider_id: None,
+                oracle_provider_id: None,
+                ocr_provider_id: Some("beta".to_string()),
+                fim_model: None,
+                vision_model: None,
+                oracle_model: None,
+                ocr_model: Some("glm-ocr".to_string()),
+                title_model: None,
+            })
+            .await
+            .unwrap();
+        let view = manager.snapshot().await.unwrap();
+        assert_eq!(view.configured_ocr_provider_id.as_deref(), Some("beta"));
+        assert_eq!(view.configured_ocr_model.as_deref(), Some("glm-ocr"));
+        // The OCR route handle should carry the configured model
+        let ocr_handle = manager.ocr_provider_handle().await.unwrap();
+        assert_eq!(ocr_handle.config.model_name.as_deref(), Some("glm-ocr"));
+
+        // clear ocr model → empty string means None
+        manager
+            .update_routes(UpdateBackendRoutesRequest {
+                active_provider_id: None,
+                fim_provider_id: None,
+                vision_provider_id: None,
+                oracle_provider_id: None,
+                ocr_provider_id: None,
+                fim_model: None,
+                vision_model: None,
+                oracle_model: None,
+                ocr_model: Some("".to_string()),
+                title_model: None,
+            })
+            .await
+            .unwrap();
+        let view = manager.snapshot().await.unwrap();
+        assert_eq!(view.configured_ocr_model, None);
+        // OCR handle falls back to the provider's default model
+        let ocr_handle = manager.ocr_provider_handle().await.unwrap();
+        assert_eq!(ocr_handle.config.model_name.as_deref(), Some("beta-model"));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
     }
 }
