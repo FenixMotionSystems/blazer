@@ -15,6 +15,12 @@ export interface ServerCapabilities {
   fimModel?:   string;
   visionModel?: string;
   oracleModel?: string;
+  ocrModel?:    string;
+  titleModel?:  string;
+  ocrProviderId?: string;
+  ocrProviderLabel?: string;
+  titleProviderId?: string;
+  titleProviderLabel?: string;
   workloads?:  Record<string, WorkloadCapability>;
 }
 

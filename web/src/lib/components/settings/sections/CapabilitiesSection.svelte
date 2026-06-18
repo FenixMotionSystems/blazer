@@ -96,6 +96,18 @@
       <span class="model-v">{conn.caps.oracleModel}</span>
     </div>
   {/if}
+  {#if conn.caps.titleModel}
+    <div class="model-row">
+      <span class="model-k">Title</span>
+      <span class="model-v">{conn.caps.titleModel}</span>
+    </div>
+  {/if}
+  {#if conn.caps.ocrModel}
+    <div class="model-row">
+      <span class="model-k">OCR</span>
+      <span class="model-v">{conn.caps.ocrModel}</span>
+    </div>
+  {/if}
 </section>
 
 {#if isServerMode && conn.backend}

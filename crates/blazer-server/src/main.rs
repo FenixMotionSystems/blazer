@@ -1387,6 +1387,11 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
         .unwrap_or_else(|| vision.config.provider.clone());
     let oracle_model = oracle.config.model_name.clone();
 
+    let ocr_handle = state.backend.ocr_provider_handle().await.ok();
+    let title_handle = state.backend.title_provider_handle().await.ok();
+    let ocr_model = ocr_handle.as_ref().and_then(|h| h.config.model_name.clone());
+    let title_model = title_handle.as_ref().and_then(|h| h.config.model_name.clone());
+
     let mut workloads = serde_json::Map::new();
     workloads.insert(
         "llm".into(),
@@ -1455,6 +1460,12 @@ async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoRe
         "fimModel":    fim_model,
         "visionModel": vision_model,
         "oracleModel": oracle_model,
+        "ocrModel": ocr_model,
+        "titleModel": title_model,
+        "ocrProviderId": ocr_handle.as_ref().map(|h| h.id.clone()),
+        "ocrProviderLabel": ocr_handle.as_ref().map(|h| h.config.display_name(&h.id)),
+        "titleProviderId": title_handle.as_ref().map(|h| h.id.clone()),
+        "titleProviderLabel": title_handle.as_ref().map(|h| h.config.display_name(&h.id)),
         "providerId":  active.id,
         "providerLabel": active.config.display_name(&active.id),
         "fimProviderId": fim.id,
