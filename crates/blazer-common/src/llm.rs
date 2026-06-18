@@ -434,6 +434,16 @@ pub fn writable_providers_path() -> Option<PathBuf> {
     home_dir().map(|h| h.join(".blazer").join("providers.json"))
 }
 
+/// The path the route manager writes to: sits beside `providers.json` so both
+/// live in the same writable directory. `BLAZER_ROUTES_FILE` env override takes
+/// priority; otherwise derives from the providers path.
+pub fn writable_routes_path() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("BLAZER_ROUTES_FILE") {
+        return Some(PathBuf::from(explicit));
+    }
+    writable_providers_path().map(|p| p.with_file_name("routes.json"))
+}
+
 fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
     DIRECT_PROVIDER_PRESETS
         .iter()

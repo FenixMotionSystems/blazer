@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
@@ -238,6 +239,7 @@ pub struct BackendManager {
     allow_outbound_api: bool,
     auth_namespaces: Vec<String>,
     auth_primary_namespace: String,
+    routes_path: Option<PathBuf>,
 }
 
 impl BackendManager {
@@ -277,23 +279,87 @@ impl BackendManager {
             return Err(anyhow!("no backend providers configured"));
         }
 
+        // Derive the routes.json path (beside providers.json).
+        let routes_path = blazer_common::llm::writable_routes_path();
+
+        // Load persisted routes; the store overrides read-only config defaults.
+        let stored_routes = routes_path
+            .as_ref()
+            .map(|p| blazer_common::routes_store::load_at(p))
+            .unwrap_or_default();
+
         Ok(Self {
             providers: RwLock::new(providers),
-            active_provider_id: RwLock::new(config.active_provider_id()),
-            fim_provider_id: RwLock::new(config.fim_provider_id()),
-            vision_provider_id: RwLock::new(config.vision_provider_id()),
-            oracle_provider_id: RwLock::new(config.oracle_provider_id()),
-            ocr_provider_id: RwLock::new(config.ocr_provider_id()),
-            title_provider_id: RwLock::new(config.title_provider_id()),
-            fim_model: RwLock::new(config.fim_model()),
-            vision_model: RwLock::new(config.vision_model()),
-            oracle_model: RwLock::new(config.oracle_model()),
-            ocr_model: RwLock::new(config.ocr_model()),
-            title_model: RwLock::new(config.title_model()),
+            active_provider_id: RwLock::new(
+                stored_routes
+                    .active_provider_id
+                    .unwrap_or_else(|| config.active_provider_id()),
+            ),
+            fim_provider_id: RwLock::new(
+                stored_routes
+                    .fim_provider_id
+                    .clone()
+                    .or_else(|| config.fim_provider_id()),
+            ),
+            vision_provider_id: RwLock::new(
+                stored_routes
+                    .vision_provider_id
+                    .clone()
+                    .or_else(|| config.vision_provider_id()),
+            ),
+            oracle_provider_id: RwLock::new(
+                stored_routes
+                    .oracle_provider_id
+                    .clone()
+                    .or_else(|| config.oracle_provider_id()),
+            ),
+            ocr_provider_id: RwLock::new(
+                stored_routes
+                    .ocr_provider_id
+                    .clone()
+                    .or_else(|| config.ocr_provider_id()),
+            ),
+            title_provider_id: RwLock::new(
+                stored_routes
+                    .title_provider_id
+                    .clone()
+                    .or_else(|| config.title_provider_id()),
+            ),
+            fim_model: RwLock::new(
+                stored_routes
+                    .fim_model
+                    .clone()
+                    .or_else(|| config.fim_model()),
+            ),
+            vision_model: RwLock::new(
+                stored_routes
+                    .vision_model
+                    .clone()
+                    .or_else(|| config.vision_model()),
+            ),
+            oracle_model: RwLock::new(
+                stored_routes
+                    .oracle_model
+                    .clone()
+                    .or_else(|| config.oracle_model()),
+            ),
+            ocr_model: RwLock::new(
+                stored_routes
+                    .ocr_model
+                    .clone()
+                    .or_else(|| config.ocr_model()),
+            ),
+            title_model: RwLock::new(
+                stored_routes
+                    .title_model
+                    .clone()
+                    .or_else(|| config.title_model()),
+            ),
             configured_provider_ids: RwLock::new(configured_provider_ids),
             allow_outbound_api: config.backend.allow_outbound_api,
             auth_namespaces,
             auth_primary_namespace,
+            routes_path,
         })
     }
 
@@ -863,6 +929,24 @@ impl BackendManager {
             *self.title_model.write().await = (!trimmed.is_empty()).then_some(trimmed);
         }
 
+        // Persist the updated routes to the writable store so they survive restarts.
+        if let Some(ref routes_path) = self.routes_path {
+            let file = blazer_common::routes_store::RoutesStoreFile {
+                active_provider_id: Some(self.active_provider_id.read().await.clone()),
+                fim_provider_id: self.fim_provider_id.read().await.clone(),
+                vision_provider_id: self.vision_provider_id.read().await.clone(),
+                oracle_provider_id: self.oracle_provider_id.read().await.clone(),
+                ocr_provider_id: self.ocr_provider_id.read().await.clone(),
+                title_provider_id: self.title_provider_id.read().await.clone(),
+                fim_model: self.fim_model.read().await.clone(),
+                vision_model: self.vision_model.read().await.clone(),
+                oracle_model: self.oracle_model.read().await.clone(),
+                ocr_model: self.ocr_model.read().await.clone(),
+                title_model: self.title_model.read().await.clone(),
+            };
+            let _ = blazer_common::routes_store::save_at(routes_path, &file);
+        }
+
         self.snapshot().await
     }
 
@@ -1386,10 +1470,12 @@ mod tests {
         let _guard = env_lock().lock().unwrap();
         let providers_path = unique_temp_path("providers.json");
         let auth_path = unique_temp_path("auth.json");
+        let routes_path = unique_temp_path("routes.json");
         let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
         let _codex_providers_env = EnvOverride::set("CODEX_PROVIDERS_FILE", &providers_path);
         let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
         let _codex_auth_env = EnvOverride::set("CODEX_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
 
         let mut config = Config::default();
         config.backend.active_provider = Some("alpha".into());
@@ -1469,6 +1555,7 @@ mod tests {
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
     }
 
     #[tokio::test]
@@ -1476,10 +1563,12 @@ mod tests {
         let _guard = env_lock().lock().unwrap();
         let providers_path = unique_temp_path("providers-ocr.json");
         let auth_path = unique_temp_path("auth-ocr.json");
+        let routes_path = unique_temp_path("routes-ocr.json");
         let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
         let _codex_providers_env = EnvOverride::set("CODEX_PROVIDERS_FILE", &providers_path);
         let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
         let _codex_auth_env = EnvOverride::set("CODEX_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
 
         let mut config = Config::default();
         config
@@ -1551,6 +1640,7 @@ mod tests {
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
     }
 
     #[test]
@@ -1592,10 +1682,12 @@ mod tests {
         let _guard = env_lock().lock().unwrap();
         let providers_path = unique_temp_path("providers-ocr-model.json");
         let auth_path = unique_temp_path("auth-ocr-model.json");
+        let routes_path = unique_temp_path("routes-ocr-model.json");
         let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
         let _codex_providers_env = EnvOverride::set("CODEX_PROVIDERS_FILE", &providers_path);
         let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
         let _codex_auth_env = EnvOverride::set("CODEX_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
 
         let mut config = Config::default();
         config
@@ -1656,5 +1748,73 @@ mod tests {
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn routes_persist_and_reload_after_restart() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-routes-reload.json");
+        let auth_path = unique_temp_path("auth-routes-reload.json");
+        let routes_path = unique_temp_path("routes-reload.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _codex_providers_env = EnvOverride::set("CODEX_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _codex_auth_env = EnvOverride::set("CODEX_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        config
+            .providers
+            .insert("beta".into(), local_provider("Beta", "beta-model"));
+
+        let manager = BackendManager::new(&config).unwrap();
+
+        // Set vision, ocr, and title routes (title is the regression guard).
+        manager
+            .update_routes(UpdateBackendRoutesRequest {
+                active_provider_id: None,
+                fim_provider_id: None,
+                vision_provider_id: Some("beta".into()),
+                oracle_provider_id: None,
+                ocr_provider_id: Some("beta".into()),
+                title_provider_id: Some("alpha".into()),
+                fim_model: None,
+                vision_model: Some("glm-4.6v".into()),
+                oracle_model: None,
+                ocr_model: Some("glm-ocr".into()),
+                title_model: Some("gemma-title".into()),
+            })
+            .await
+            .unwrap();
+
+        // Verify the routes.json file was written.
+        assert!(routes_path.exists());
+
+        // Drop the manager and recreate from the same config + routes_path.
+        drop(manager);
+        let restarted = BackendManager::new(&config).unwrap();
+        let view = restarted.snapshot().await.unwrap();
+
+        // Routes should survive the restart.
+        assert_eq!(view.configured_vision_provider_id.as_deref(), Some("beta"));
+        assert_eq!(view.configured_ocr_provider_id.as_deref(), Some("beta"));
+        assert_eq!(
+            view.configured_title_provider_id.as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(view.configured_vision_model.as_deref(), Some("glm-4.6v"));
+        assert_eq!(view.configured_ocr_model.as_deref(), Some("glm-ocr"));
+        assert_eq!(
+            view.configured_title_model.as_deref(),
+            Some("gemma-title")
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
     }
 }

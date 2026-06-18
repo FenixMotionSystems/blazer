@@ -9,6 +9,7 @@ pub mod protocol;
 pub mod provider_error;
 pub mod providers_store;
 pub mod retry;
+pub mod routes_store;
 pub mod sandbox;
 pub mod session_sync;
 pub mod tools;
