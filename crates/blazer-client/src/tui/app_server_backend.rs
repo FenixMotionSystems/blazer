@@ -127,6 +127,49 @@ impl App {
         }
     }
 
+    /// Fetch the shared-memory index from the server's `/api/memory` endpoint
+    /// and cache it in app state. Non-fatal on error — startup never blocks.
+    pub(super) async fn fetch_memory_index(&mut self) {
+        let url = Self::resolved_server_url();
+        let token = match Self::server_api_token() {
+            Some(t) => t,
+            None => return,
+        };
+        let base = Self::server_http_base_url(&url);
+        match Self::server_http_client()
+            .get(format!("{}/api/memory", base))
+            .send()
+            .await
+        {
+            Ok(res) if res.status().is_success() => {
+                if let Ok(value) = res.json::<serde_json::Value>().await {
+                    let entries = value
+                        .get("entries")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| {
+                                    Some(blazer_common::RemoteMemoryEntry {
+                                        scope: item.get("scope")?.as_str()?.to_string(),
+                                        name: item.get("name")?.as_str()?.to_string(),
+                                        title: item
+                                            .get("title")
+                                            .and_then(|v| v.as_str())
+                                            .map(|s| s.to_string()),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    self.memory_entries = entries;
+                }
+            }
+            _ => {
+                self.memory_entries = Vec::new();
+            }
+        }
+    }
+
     /// List runner workspaces via the server's workspace_manage tool endpoint.
     pub(super) async fn workspace_list(
         base_url: &str,

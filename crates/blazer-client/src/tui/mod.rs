@@ -278,6 +278,9 @@ pub struct App {
     // Cached sync folder listing (fetched on server-mode startup)
     sync_folders: Vec<blazer_common::session_sync::SyncFolder>,
 
+    // Shared-memory index entries fetched from the server's /api/memory
+    memory_entries: Vec<blazer_common::RemoteMemoryEntry>,
+
     // Approval panel navigation (0=Allow once, 1=Allow session, 2=Deny)
     approval_selected: usize,
 
@@ -424,6 +427,7 @@ impl Default for App {
             last_output_tokens: 0,
             server_backend_state: None,
             sync_folders: Vec::new(),
+            memory_entries: Vec::new(),
             approval_selected: 0,
             deny_input: None,
             deny_input_cursor: 0,
@@ -838,7 +842,7 @@ impl App {
                 ),
                 MemoryRoot::new(global_memory_dir.clone(), MemoryScope::Global),
             ],
-            &[],
+            &self.memory_entries,
         );
         let system_prompt = if memory_prompt.is_empty() {
             base_system_prompt
@@ -3058,6 +3062,7 @@ pub async fn run_app<B: Backend>(
                         "server" => match app.refresh_server_backend_state() {
                             Ok(_) => {
                                 app.refresh_sync_folders().await;
+                                app.fetch_memory_index().await;
                                 AppStatus::Ready
                             }
                             Err(error) => AppStatus::Error(format!(
