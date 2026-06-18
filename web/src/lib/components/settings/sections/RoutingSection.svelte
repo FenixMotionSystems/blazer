@@ -584,7 +584,7 @@
         <select id="vision-provider-select" class="finput" bind:value={visionProviderDraft}>
           <option value="">{app.locale === 'en' ? '(auto: use agent)' : '(auto: usa el agente)'}</option>
           {#each configuredBackendProviders as p}
-            <option value={p.id}>{p.label} ({p.id})</option>
+            <option value={p.id}>{p.label} ({p.id}){p.visionSupported ? '' : ' — OCR only'}</option>
           {/each}
         </select>
       </div>
