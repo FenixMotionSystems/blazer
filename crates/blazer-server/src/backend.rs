@@ -208,6 +208,8 @@ pub struct UpdateBackendRoutesRequest {
     #[serde(default)]
     pub ocr_provider_id: Option<String>,
     #[serde(default)]
+    pub title_provider_id: Option<String>,
+    #[serde(default)]
     pub fim_model: Option<String>,
     #[serde(default)]
     pub vision_model: Option<String>,
@@ -735,6 +737,7 @@ impl BackendManager {
         let current_vision_provider_id = self.vision_provider_id.read().await.clone();
         let current_oracle_provider_id = self.oracle_provider_id.read().await.clone();
         let current_ocr_provider_id = self.ocr_provider_id.read().await.clone();
+        let current_title_provider_id = self.title_provider_id.read().await.clone();
         let providers = self.providers.read().await;
 
         let next_active_provider_id = match request.active_provider_id {
@@ -811,6 +814,21 @@ impl BackendManager {
             None => current_ocr_provider_id,
         };
 
+        let next_title_provider_id = match request.title_provider_id {
+            Some(value) => {
+                let trimmed = value.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    if !providers.contains_key(&trimmed) {
+                        return Err(anyhow!("provider '{}' is not configured", trimmed));
+                    }
+                    Some(trimmed)
+                }
+            }
+            None => current_title_provider_id,
+        };
+
         drop(providers);
 
         if let Some(active_provider_id) = next_active_provider_id {
@@ -820,6 +838,7 @@ impl BackendManager {
         *self.vision_provider_id.write().await = next_vision_provider_id;
         *self.oracle_provider_id.write().await = next_oracle_provider_id;
         *self.ocr_provider_id.write().await = next_ocr_provider_id;
+        *self.title_provider_id.write().await = next_title_provider_id;
 
         // Apply per-workload model overrides.
         // Some("") means clear (None), Some("value") means set, None means leave unchanged.
@@ -1480,6 +1499,7 @@ mod tests {
                 vision_provider_id: None,
                 oracle_provider_id: None,
                 ocr_provider_id: Some("beta".to_string()),
+                title_provider_id: None,
                 fim_model: None,
                 vision_model: None,
                 oracle_model: None,
@@ -1499,6 +1519,7 @@ mod tests {
                 vision_provider_id: None,
                 oracle_provider_id: None,
                 ocr_provider_id: Some("".to_string()),
+                title_provider_id: None,
                 fim_model: None,
                 vision_model: None,
                 oracle_model: None,
@@ -1518,6 +1539,7 @@ mod tests {
                 vision_provider_id: None,
                 oracle_provider_id: None,
                 ocr_provider_id: Some("ghost".to_string()),
+                title_provider_id: None,
                 fim_model: None,
                 vision_model: None,
                 oracle_model: None,
@@ -1593,6 +1615,7 @@ mod tests {
                 vision_provider_id: None,
                 oracle_provider_id: None,
                 ocr_provider_id: Some("beta".to_string()),
+                title_provider_id: None,
                 fim_model: None,
                 vision_model: None,
                 oracle_model: None,
@@ -1616,6 +1639,7 @@ mod tests {
                 vision_provider_id: None,
                 oracle_provider_id: None,
                 ocr_provider_id: None,
+                title_provider_id: None,
                 fim_model: None,
                 vision_model: None,
                 oracle_model: None,

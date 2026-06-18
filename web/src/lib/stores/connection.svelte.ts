@@ -498,6 +498,7 @@ export async function updateBackendRoutes(patch: {
   visionProviderId?: string;
   oracleProviderId?: string;
   ocrProviderId?: string;
+  titleProviderId?: string;
   fimModel?: string;
   visionModel?: string;
   oracleModel?: string;

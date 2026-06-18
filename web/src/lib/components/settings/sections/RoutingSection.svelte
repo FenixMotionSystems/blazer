@@ -295,6 +295,7 @@
     routeMsgKind = 'idle';
     try {
       await updateBackendRoutes({
+        titleProviderId: titleProviderDraft,
         titleModel: titleProviderDraft ? titleModelDraft : '',
       });
       routeMsg = app.locale === 'en' ? 'Title provider updated' : 'Provider de título actualizado';
