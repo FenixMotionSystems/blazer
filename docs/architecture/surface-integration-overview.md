@@ -1,0 +1,62 @@
+# Surface Integration Overview
+
+This document describes how external surfaces (clients, editors, UIs) integrate with the blazer-server at runtime.
+
+## Per-Surface Workload Matrix
+
+Each surface registers only the workloads it needs. The server resolves each workload to a provider + model independently.
+
+| Workload | TUI | Editor | Web |
+|----------|-----|--------|-----|
+| LLM (chat/agent) | yes | yes | yes |
+| FIM (autocomplete) | — | yes | — |
+| Vision | yes | yes | yes |
+| Oracle | yes | yes | yes |
+| OCR | — | yes | yes |
+| Title | yes | yes | yes |
+
+## Consumer-Configures-at-Runtime
+
+Deploy ships **code only**. Providers and routes are registered by surfaces at runtime:
+
+1. **Providers** — added/removed via `POST /api/backend/add-provider` and `DELETE /api/backend/:id`. Persisted to the writable `providers.json` store.
+2. **Routes** — each workload's provider + model is set via `POST /api/backend/routes`. Persisted to the writable `routes.json` store.
+
+The config directory (`/opt/blazer/config`) is mounted **read-only** in deploy. Both `providers.json` and `routes.json` live in a writable volume (same directory as the auth store).
+
+## Discovery
+
+Surfaces discover server capabilities via `GET /api/capabilities`, which returns:
+
+- Boolean capability flags (`chat`, `fim`, `vision`, `webSearch`, `oracleCall`)
+- Resolved model names per workload (`agentModel`, `fimModel`, `visionModel`, `oracleModel`, `ocrModel`, `titleModel`)
+- Provider IDs and labels per workload
+- Candidate models with per-model metadata (vision support, context window)
+
+## Authentication
+
+All API calls use Bearer token auth. The login flow:
+
+1. Surface calls `POST /api/auth/login` with credentials.
+2. Server returns a JWT session token.
+3. Surface stores the token and includes it as `Authorization: Bearer <token>` on subsequent requests.
+
+API keys for external providers (e.g., Exa) are stored separately via `PUT /api/tools/exa-key` and never appear in `providers.json`.
+
+## Memory / Sync Model
+
+### Shared Memory
+
+The server exposes a shared-memory index at `GET /api/memory`. Entries are scoped as `workspace`, `platform`, or `global`. Each entry has a scope, name, and optional title.
+
+TUI surfaces fetch this index on startup and include it in the system prompt via `build_memory_prompt_with_roots`. The memory index is non-blocking — fetch failures are silently ignored.
+
+### Session Sync
+
+Sessions can be synced to the server under named slugs. The sync API (`/api/sync/*`) supports listing folders, listing sessions, pulling bundles, and pushing bundles.
+
+## Route Persistence
+
+Per-workload routes (which provider + model handles each workload) persist to `routes.json` via `routes_store`. On server restart, stored routes override the read-only TOML config defaults. This means routes set via the web UI survive restarts.
+
+The store file sits beside `providers.json` in the same writable directory. The path is derived from the `BLAZER_PROVIDERS_FILE` env var or defaults to `~/.blazer/providers.json`.

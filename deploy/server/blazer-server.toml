@@ -1,5 +1,8 @@
 # Blazer Server — example production config
 # Copy this file to your server and edit to match your setup.
+# EXAMPLE ONLY — the real server config lives at /opt/blazer/config on the host
+# (read-only mount). Providers + routes are registered by surfaces at runtime and
+# persisted to the writable providers.json / routes.json store.
 
 [server]
 host = "0.0.0.0"
