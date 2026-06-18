@@ -275,6 +275,9 @@ pub struct App {
     // Cached backend state while running in server mode
     server_backend_state: Option<ServerBackendStateView>,
 
+    // Cached sync folder listing (fetched on server-mode startup)
+    sync_folders: Vec<blazer_common::session_sync::SyncFolder>,
+
     // Approval panel navigation (0=Allow once, 1=Allow session, 2=Deny)
     approval_selected: usize,
 
@@ -420,6 +423,7 @@ impl Default for App {
             last_input_tokens: 0,
             last_output_tokens: 0,
             server_backend_state: None,
+            sync_folders: Vec::new(),
             approval_selected: 0,
             deny_input: None,
             deny_input_cursor: 0,
@@ -834,6 +838,7 @@ impl App {
                 ),
                 MemoryRoot::new(global_memory_dir.clone(), MemoryScope::Global),
             ],
+            &[],
         );
         let system_prompt = if memory_prompt.is_empty() {
             base_system_prompt
@@ -3051,7 +3056,10 @@ pub async fn run_app<B: Backend>(
                 } else {
                     app.status = match App::resolved_connection_mode().as_str() {
                         "server" => match app.refresh_server_backend_state() {
-                            Ok(_) => AppStatus::Ready,
+                            Ok(_) => {
+                                app.refresh_sync_folders().await;
+                                AppStatus::Ready
+                            }
                             Err(error) => AppStatus::Error(format!(
                                 "No se pudo conectar al server: {}",
                                 error

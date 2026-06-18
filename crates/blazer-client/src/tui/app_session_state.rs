@@ -181,24 +181,21 @@ impl App {
                     Some(slug) => vec![format!("Vinculado al slug remoto '{}'.", slug)],
                     None => vec!["Sin vincular.".to_string()],
                 };
-                match Self::sync_list_slugs(&Self::resolved_server_url()).await {
-                    Ok(slugs) if slugs.is_empty() => {
+                match &self.sync_folders {
+                    folders if folders.is_empty() => {
                         lines.push("No hay slugs en el server todavía. Crea uno con /link <slug> y luego /sync push all.".to_string());
                     }
-                    Ok(slugs) => {
+                    folders => {
                         lines.push("Slugs disponibles en el server:".to_string());
-                        for s in slugs.iter().take(50) {
-                            let slug = s.get("slug").and_then(|v| v.as_str()).unwrap_or("?");
-                            let count = s.get("sessions").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let mark = if Some(slug) == current.as_deref() {
+                        for f in folders.iter().take(50) {
+                            let mark = if Some(f.slug.as_str()) == current.as_deref() {
                                 "  ← actual"
                             } else {
                                 ""
                             };
-                            lines.push(format!("  • {}  ({} sesiones){}", slug, count, mark));
+                            lines.push(format!("  • {}  ({} sesiones){}", f.slug, f.sessions, mark));
                         }
                     }
-                    Err(e) => lines.push(format!("(no se pudieron listar los slugs: {})", e)),
                 }
                 lines.push(
                     "Uso: /link <slug> para vincular · /link clear para desvincular.".to_string(),
@@ -234,10 +231,29 @@ impl App {
         }
     }
 
-    /// `/sync [list | pull <ids|all> | push <ids|all>]` — the "git for sessions"
+    /// `/sync [list | folders | pull <ids|all> | push <ids|all>]` — the "git for sessions"
     /// client. Sessions live locally in the TUI; this pushes them to the linked
     /// slug on the server (the remote) and pulls them back on another machine.
     pub(super) async fn handle_sync_command(&mut self, cmd: &str) {
+        let parts: Vec<&str> = cmd.split_whitespace().collect();
+        let sub = parts.get(1).copied().unwrap_or("list");
+
+        // `/sync folders` works without a linked slug — uses the cached listing.
+        if sub == "folders" {
+            if self.sync_folders.is_empty() {
+                self.push_system_message(
+                    "No hay carpetas en el server. Empuja sesiones con /sync push <slug> all.".to_string(),
+                );
+            } else {
+                let mut lines = vec![format!("Carpetas en el server ({}):", self.sync_folders.len())];
+                for f in self.sync_folders.iter().take(50) {
+                    lines.push(format!("  • {}  ({} sesiones)", f.slug, f.sessions));
+                }
+                self.push_system_message(lines.join("\n"));
+            }
+            return;
+        }
+
         let Some(slug) = Self::current_client_connection()
             .ok()
             .and_then(|connection| connection.sync_slug)
@@ -248,8 +264,6 @@ impl App {
             return;
         };
         let url = Self::resolved_server_url();
-        let parts: Vec<&str> = cmd.split_whitespace().collect();
-        let sub = parts.get(1).copied().unwrap_or("list");
         // Selection: ids after the subcommand, comma/space separated. Empty or
         // "all" → None, meaning "everything".
         let selection: Option<Vec<String>> = {
@@ -335,6 +349,22 @@ impl App {
                     self.push_system_message("No hay sesiones locales que enviar.".to_string());
                     return;
                 }
+                // Show what we're about to push (with titles if available)
+                {
+                    let index = blazer_core::load_session_index_in_dir(&dir).unwrap_or_default();
+                    let mut preview = Vec::new();
+                    for id in &ids {
+                        let label = index.iter()
+                            .find(|e| &e.id == id)
+                            .and_then(|e| e.title.as_deref())
+                            .unwrap_or("(sin título)");
+                        preview.push(format!("  • {}  {}", id, label));
+                    }
+                    self.push_system_message(format!(
+                        "Empujando {} sesión(es) a '{}':\n{}\nProcesando...",
+                        ids.len(), slug, preview.join("\n")
+                    ));
+                }
                 match crate::tui::session_sync::build_bundle(&dir, &ids) {
                     Ok(bundle) => match Self::sync_push(&url, &slug, bundle).await {
                         Ok(outcomes) => {
@@ -373,6 +403,8 @@ impl App {
                                 ));
                             }
                             self.push_system_message(msg);
+                            // Refresh folder listing since push may have created a new folder.
+                            self.refresh_sync_folders().await;
                         }
                         Err(e) => self.push_system_message(format!("Push falló: {}", e)),
                     },
@@ -380,7 +412,7 @@ impl App {
                 }
             }
             other => self.push_system_message(format!(
-                "Subcomando '{}' desconocido. Uso: /sync [list | pull <ids|all> | push <ids|all>]",
+                "Subcomando '{}' desconocido. Uso: /sync [list | folders | pull <ids|all> | push <ids|all>]",
                 other
             )),
         }

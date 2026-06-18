@@ -1,6 +1,14 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+/// A remote memory entry fetched from the server's `/api/memory` endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteMemoryEntry {
+    pub scope: String,
+    pub name: String,
+    pub title: Option<String>,
+}
+
 const MAX_FILE_SIZE_BYTES: u64 = 40 * 1024;
 const MAX_INCLUDE_DEPTH: usize = 10;
 
@@ -43,12 +51,16 @@ pub struct MemoryFileInfo {
 }
 
 pub fn build_memory_prompt(anchor: Option<&Path>) -> String {
-    build_memory_prompt_with_roots(anchor, &[])
+    build_memory_prompt_with_roots(anchor, &[], &[])
 }
 
-pub fn build_memory_prompt_with_roots(anchor: Option<&Path>, extra_roots: &[MemoryRoot]) -> String {
+pub fn build_memory_prompt_with_roots(
+    anchor: Option<&Path>,
+    extra_roots: &[MemoryRoot],
+    remote_entries: &[RemoteMemoryEntry],
+) -> String {
     let files = load_all_memory_files_with_roots(anchor, extra_roots);
-    if files.is_empty() {
+    if files.is_empty() && remote_entries.is_empty() {
         return String::new();
     }
 
@@ -56,12 +68,22 @@ pub fn build_memory_prompt_with_roots(anchor: Option<&Path>, extra_roots: &[Memo
         "Memory files are available in this runtime. Treat the list below as an index and read the file you need on demand instead of assuming its full contents.".to_string(),
     ];
 
+    // Local files
     for file in files {
         lines.push(format!(
             "- [{}] {} — {}",
             memory_scope_label(file.scope),
             memory_title(&file),
             file.path.display()
+        ));
+    }
+
+    // Remote entries (from server shared memory)
+    for entry in remote_entries {
+        let title = entry.title.as_deref().unwrap_or(&entry.name);
+        lines.push(format!(
+            "- [remote/{}] {} — /api/memory/{}/{}",
+            entry.scope, title, entry.scope, entry.name
         ));
     }
 
@@ -437,5 +459,29 @@ mod tests {
         assert!(scopes.contains(&MemoryScope::Workspace));
         assert!(scopes.contains(&MemoryScope::Platform));
         assert!(scopes.contains(&MemoryScope::Global));
+    }
+
+    #[test]
+    fn build_memory_prompt_includes_remote_entries_tagged() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+
+        let remote_entries = vec![
+            RemoteMemoryEntry {
+                scope: "global".to_string(),
+                name: "shared.md".to_string(),
+                title: Some("Shared Memory".to_string()),
+            },
+            RemoteMemoryEntry {
+                scope: "workspace".to_string(),
+                name: "project.md".to_string(),
+                title: None,
+            },
+        ];
+
+        let prompt = build_memory_prompt_with_roots(Some(&project), &[], &remote_entries);
+        assert!(prompt.contains("[remote/global] Shared Memory — /api/memory/global/shared.md"));
+        assert!(prompt.contains("[remote/workspace] project.md — /api/memory/workspace/project.md"));
     }
 }

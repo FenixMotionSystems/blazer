@@ -10,6 +10,7 @@ pub mod provider_error;
 pub mod providers_store;
 pub mod retry;
 pub mod sandbox;
+pub mod session_sync;
 pub mod tools;
 pub mod types;
 pub mod workload;

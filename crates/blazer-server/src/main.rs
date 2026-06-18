@@ -55,6 +55,7 @@ mod relay;
 mod runner;
 mod session_manager;
 mod sessions;
+mod memory_api;
 mod sync;
 
 use backend::{
@@ -1215,6 +1216,14 @@ async fn main() -> Result<()> {
         .route("/api/sessions/:id/export", get(export_session_handler))
         .route("/api/sessions/:id/rename", post(rename_session_handler))
         .route("/api/sessions/import", post(import_session_handler))
+        // Memory API (shared memory as virtual remote folder).
+        .route("/api/memory", get(memory_api::index_handler))
+        .route(
+            "/api/memory/:scope/:name",
+            get(memory_api::get_handler)
+                .put(memory_api::put_handler)
+                .delete(memory_api::delete_handler),
+        )
         // Session sync ("git remote for sessions"): per-slug push/pull.
         .route("/api/sync", get(sync::list_slugs_handler))
         .route(
@@ -4008,7 +4017,7 @@ fn prompt_for(
         let _ = std::fs::create_dir_all(&root.path);
     }
     let memory_prompt =
-        build_memory_prompt_with_roots(workspace_root.or(cwd.as_deref()), &extra_memory_roots);
+        build_memory_prompt_with_roots(workspace_root.or(cwd.as_deref()), &extra_memory_roots, &[]);
     if memory_prompt.trim().is_empty() {
         prompt
     } else {

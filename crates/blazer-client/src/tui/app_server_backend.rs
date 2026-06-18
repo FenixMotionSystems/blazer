@@ -37,73 +37,52 @@ impl App {
     // `blazer_common::login_and_mint_key` (shared by TUI/FenixPad/Nexus). The
     // `/login` command handler calls it directly; see `app_session_state.rs`.
 
-    /// List the sessions stored under a sync slug on the server (the "git remote"
-    /// for sessions). Authenticated GET; returns the raw session objects so the
-    /// caller can render id/title/date/size.
+    /// List the sessions stored under a sync slug on the server.
+    /// Delegates to the shared `blazer_common::session_sync` client.
     pub(super) async fn sync_list_request(
         base_url: &str,
         slug: &str,
     ) -> std::result::Result<Vec<serde_json::Value>, String> {
-        // The slug is validated (`is_safe_session_id`) before we ever get here, so
-        // it contains no characters that need percent-encoding.
-        let url = format!(
-            "{}/api/sync/{}/sessions",
-            base_url.trim_end_matches('/'),
-            slug
-        );
-        let resp = Self::server_http_client()
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(20))
-            .send()
-            .await
-            .map_err(|e| format!("no se pudo conectar a {url}: {e}"))?;
-        let status = resp.status();
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("respuesta no-JSON del server: {e}"))?;
-        if !status.is_success() {
-            let err = body
-                .get("error")
-                .and_then(|e| e.as_str())
-                .unwrap_or("error desconocido");
-            return Err(err.to_string());
-        }
-        Ok(body
-            .get("sessions")
-            .and_then(|s| s.as_array())
-            .cloned()
-            .unwrap_or_default())
+        let token = Self::server_api_token().ok_or("no API token available")?;
+        let sessions = blazer_common::session_sync::list_sessions(base_url, &token, slug).await?;
+        Ok(sessions
+            .into_iter()
+            .map(|s| {
+                let mut map = serde_json::Map::new();
+                map.insert("id".into(), serde_json::Value::String(s.id));
+                if let Some(title) = s.title {
+                    map.insert("title".into(), serde_json::Value::String(title));
+                }
+                if let Some(updated) = s.updated_at {
+                    map.insert("updatedAt".into(), serde_json::Value::String(updated));
+                }
+                map.insert(
+                    "sizeBytes".into(),
+                    serde_json::Value::Number(s.size_bytes.into()),
+                );
+                serde_json::Value::Object(map)
+            })
+            .collect())
     }
 
     /// List the sync slugs available on the server (for `/link` discovery).
     pub(super) async fn sync_list_slugs(
         base_url: &str,
     ) -> std::result::Result<Vec<serde_json::Value>, String> {
-        let url = format!("{}/api/sync", base_url.trim_end_matches('/'));
-        let resp = Self::server_http_client()
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(20))
-            .send()
-            .await
-            .map_err(|e| format!("no se pudo conectar a {url}: {e}"))?;
-        let status = resp.status();
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("respuesta no-JSON del server: {e}"))?;
-        if !status.is_success() {
-            let err = body
-                .get("error")
-                .and_then(|e| e.as_str())
-                .unwrap_or("error desconocido");
-            return Err(err.to_string());
-        }
-        Ok(body
-            .get("slugs")
-            .and_then(|s| s.as_array())
-            .cloned()
-            .unwrap_or_default())
+        let token = Self::server_api_token().ok_or("no API token available")?;
+        let folders = blazer_common::session_sync::list_folders(base_url, &token).await?;
+        Ok(folders
+            .into_iter()
+            .map(|f| {
+                let mut map = serde_json::Map::new();
+                map.insert("slug".into(), serde_json::Value::String(f.slug));
+                map.insert(
+                    "sessions".into(),
+                    serde_json::Value::Number(f.sessions.into()),
+                );
+                serde_json::Value::Object(map)
+            })
+            .collect())
     }
 
     /// Download a `.tar.zst` bundle of the slug's sessions (all, or the given ids).
@@ -112,65 +91,40 @@ impl App {
         slug: &str,
         ids: Option<&[String]>,
     ) -> std::result::Result<Vec<u8>, String> {
-        let mut url = format!("{}/api/sync/{}/pull", base_url.trim_end_matches('/'), slug);
-        if let Some(ids) = ids.filter(|v| !v.is_empty()) {
-            url.push_str("?ids=");
-            url.push_str(&ids.join(","));
-        }
-        let resp = Self::server_http_client()
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(120))
-            .send()
-            .await
-            .map_err(|e| format!("no se pudo conectar a {url}: {e}"))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            let err = serde_json::from_str::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
-                .unwrap_or_else(|| format!("HTTP {status}"));
-            return Err(err);
-        }
-        resp.bytes()
-            .await
-            .map(|b| b.to_vec())
-            .map_err(|e| format!("error leyendo el bundle: {e}"))
+        let token = Self::server_api_token().ok_or("no API token available")?;
+        blazer_common::session_sync::pull(base_url, &token, slug, ids).await
     }
 
-    /// Upload a `.tar.zst` bundle (one or more sessions) to the slug. Returns the
-    /// server's per-session outcomes (written / skipped_older / unchanged).
+    /// Upload a `.tar.zst` bundle (one or more sessions) to the slug.
     pub(super) async fn sync_push(
         base_url: &str,
         slug: &str,
         bundle: Vec<u8>,
     ) -> std::result::Result<Vec<serde_json::Value>, String> {
-        let url = format!("{}/api/sync/{}/push", base_url.trim_end_matches('/'), slug);
-        let resp = Self::server_http_client()
-            .post(&url)
-            .header(reqwest::header::CONTENT_TYPE, "application/zstd")
-            .timeout(std::time::Duration::from_secs(120))
-            .body(bundle)
-            .send()
-            .await
-            .map_err(|e| format!("no se pudo conectar a {url}: {e}"))?;
-        let status = resp.status();
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("respuesta no-JSON del server: {e}"))?;
-        if !status.is_success() {
-            let err = body
-                .get("error")
-                .and_then(|e| e.as_str())
-                .unwrap_or("error desconocido");
-            return Err(err.to_string());
+        let token = Self::server_api_token().ok_or("no API token available")?;
+        blazer_common::session_sync::push(base_url, &token, slug, bundle).await
+    }
+
+    /// Fetch the sync folder listing from the server and cache it in app state.
+    /// Non-fatal on error — startup never blocks.
+    pub(super) async fn refresh_sync_folders(&mut self) {
+        let url = Self::resolved_server_url();
+        let token = match Self::server_api_token() {
+            Some(t) => t,
+            None => return,
+        };
+        match blazer_common::session_sync::list_folders(&url, &token).await {
+            Ok(folders) => {
+                self.sync_folders = folders;
+            }
+            Err(e) => {
+                self.sync_folders = Vec::new();
+                self.push_system_message(format!(
+                    "(no se pudieron listar las carpetas de sync: {})",
+                    e
+                ));
+            }
         }
-        Ok(body
-            .get("pushed")
-            .and_then(|p| p.as_array())
-            .cloned()
-            .unwrap_or_default())
     }
 
     /// List runner workspaces via the server's workspace_manage tool endpoint.
