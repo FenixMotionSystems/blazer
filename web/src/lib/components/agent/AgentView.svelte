@@ -10,7 +10,7 @@
   const activeProject = $derived(
     app.activeProjectSlug ? app.projects.find(p => p.slug === app.activeProjectSlug) ?? null : null
   );
-  const showBuilder = $derived(app.mode === 'agent' && activeProject?.hasAgent);
+  const showBuilder = $derived(app.mode === 'agent' && (app.showAgentBuilder || activeProject?.hasAgent));
 </script>
 
 <div class="agent-shell">

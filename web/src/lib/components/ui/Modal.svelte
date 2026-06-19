@@ -1,5 +1,9 @@
 <script lang="ts">
   import { app } from '$lib/stores/app.svelte';
+  import NewProjectModal from '../agentes/NewProjectModal.svelte';
+  import { copyFor } from '$lib/i18n';
+
+  const copy = $derived(copyFor(app.locale));
 
   function close() { app.modal = null; }
   function onKey(e: KeyboardEvent) { if (e.key === 'Escape') close(); }
@@ -23,6 +27,7 @@
           {:else if app.modal.type === 'pdf'}  📄 {app.modal.name}
           {:else if app.modal.type === 'aud'}  🎤 {app.modal.name}
           {:else if app.modal.type === 'code'} 💻 {app.modal.name}
+          {:else if app.modal.type === 'newProject'} 📂 {copy.newProject}
           {/if}
         </span>
         <button class="close-btn" onclick={close}>×</button>
@@ -82,6 +87,8 @@
               <p>Yeah the Redis thing is intentional, next sprint. Just focus on the endpoint mismatch — where exactly do I fix it?</p>
             </div>
           </div>
+        {:else if app.modal.type === 'newProject'}
+          <NewProjectModal />
         {/if}
 
       </div>

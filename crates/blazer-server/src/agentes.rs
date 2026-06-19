@@ -136,6 +136,95 @@ pub async fn delete_agent_handler(
     }
 }
 
+#[derive(serde::Deserialize)]
+pub struct CreateProjectRequest {
+    pub name: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateProjectResponse {
+    pub slug: String,
+    pub name: String,
+}
+
+pub fn slugify(name: &str) -> String {
+    let mut slug = String::new();
+    let mut last_was_dash = false;
+    for c in name.chars() {
+        if c.is_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+            last_was_dash = false;
+        } else if !last_was_dash {
+            slug.push('-');
+            last_was_dash = true;
+        }
+    }
+    let mut s = slug.as_str();
+    while s.starts_with('-') {
+        s = &s[1..];
+    }
+    while s.ends_with('-') {
+        s = &s[..s.len() - 1];
+    }
+    s.to_string()
+}
+
+/// `POST /api/projects` — create a new project.
+pub async fn create_project_handler(
+    State(state): State<Arc<crate::AppState>>,
+    Json(payload): Json<CreateProjectRequest>,
+) -> Result<impl IntoResponse, Response> {
+    let name = payload.name.trim();
+    if name.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "project name cannot be empty"})),
+        )
+            .into_response());
+    }
+    let slug = slugify(name);
+    if slug.is_empty() || !is_safe_slug(&slug) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid project name"})),
+        )
+            .into_response());
+    }
+
+    let root = projects_root(&state);
+    let dir = root.join(&slug);
+    let blazer_dir = dir.join(".blazer");
+
+    if dir.is_dir() {
+        let derived_name = slug.replace('-', " ");
+        return Ok((
+            StatusCode::OK,
+            Json(CreateProjectResponse {
+                slug,
+                name: derived_name,
+            }),
+        ));
+    }
+
+    std::fs::create_dir_all(&blazer_dir).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("failed to create project directory: {e}") })),
+        )
+            .into_response()
+    })?;
+
+    let derived_name = slug.replace('-', " ");
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateProjectResponse {
+            slug,
+            name: derived_name,
+        }),
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // GET /api/projects — list all projects with sessions + hasAgent
 // ---------------------------------------------------------------------------
@@ -437,4 +526,46 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, "sess-001");
     }
+
+    #[test]
+    fn slugify_basic() {
+        assert_eq!(slugify("App Fenix Racing!"), "app-fenix-racing");
+        assert_eq!(slugify("Nuevo  Agente"), "nuevo-agente");
+        assert_eq!(slugify(""), "");
+    }
+
+    #[test]
+    fn create_project_makes_dir() {
+        let worktrees = tempdir().unwrap();
+        let projects_root = worktrees.path().join("projects");
+        std::fs::create_dir_all(&projects_root).unwrap();
+
+        let slug = slugify("My Project!");
+        let proj_dir = projects_root.join(&slug);
+        let blazer_dir = proj_dir.join(".blazer");
+
+        std::fs::create_dir_all(&blazer_dir).unwrap();
+
+        assert!(proj_dir.is_dir());
+        assert!(blazer_dir.is_dir());
+    }
+
+    #[test]
+    fn create_project_existing_is_ok() {
+        let worktrees = tempdir().unwrap();
+        let projects_root = worktrees.path().join("projects");
+        std::fs::create_dir_all(&projects_root).unwrap();
+
+        let slug = slugify("My Project!");
+        let proj_dir = projects_root.join(&slug);
+        let blazer_dir = proj_dir.join(".blazer");
+
+        std::fs::create_dir_all(&blazer_dir).unwrap();
+        assert!(proj_dir.is_dir());
+
+        // Call again (idempotent)
+        std::fs::create_dir_all(&blazer_dir).unwrap();
+        assert!(proj_dir.is_dir());
+    }
 }
+

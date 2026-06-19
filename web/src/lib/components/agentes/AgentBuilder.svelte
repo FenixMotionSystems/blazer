@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { app } from '$lib/stores/app.svelte';
+  import { app, fetchProjects, enterProject } from '$lib/stores/app.svelte';
   import { serverFetch } from '$lib/stores/connection.svelte';
 
   interface AgentDef {
@@ -20,9 +20,13 @@
     };
   }
 
-  const slug = $derived(app.activeProjectSlug);
+  let selectedSlug = $state<string>('');
+  let newProjectName = $state<string>('');
+
   const project = $derived(
-    slug ? app.projects.find(p => p.slug === slug) ?? null : null
+    selectedSlug && selectedSlug !== 'NEW_PROJECT'
+      ? app.projects.find(p => p.slug === selectedSlug) ?? null
+      : null
   );
 
   let loading = $state(true);
@@ -56,19 +60,46 @@
   let newTool = $state('');
 
   onMount(() => {
-    loadAgent();
+    fetchProjects();
+    if (app.activeProjectSlug) {
+      selectedSlug = app.activeProjectSlug;
+    } else {
+      selectedSlug = 'NEW_PROJECT';
+    }
+  });
+
+  $effect(() => {
+    if (selectedSlug) {
+      loadAgent();
+    }
   });
 
   async function loadAgent() {
-    if (!slug) return;
+    if (!selectedSlug || selectedSlug === 'NEW_PROJECT') {
+      form = {
+        name: '',
+        description: '',
+        system_prompt: '',
+        permission_mode: 'default',
+        max_iterations: null,
+        recommended_model: null,
+        tools_blocked: [],
+        conversation_starters: [],
+        knowledge: [],
+        mcp: [],
+        generation: { temperature: null, enable_thinking: null },
+      };
+      loading = false;
+      return;
+    }
     loading = true;
     error = null;
     try {
-      const res = await serverFetch(`/api/projects/${slug}/agent`);
+      const res = await serverFetch(`/api/projects/${selectedSlug}/agent`);
       if (res.status === 404) {
         // No agent yet — start with defaults
         form = {
-          name: project?.name ?? slug,
+          name: project?.name ?? selectedSlug,
           description: '',
           system_prompt: '',
           permission_mode: 'default',
@@ -92,11 +123,34 @@
   }
 
   async function saveAgent() {
-    if (!slug) return;
     saving = true;
     error = null;
+    let targetSlug = selectedSlug;
     try {
-      const res = await serverFetch(`/api/projects/${slug}/agent`, {
+      if (targetSlug === 'NEW_PROJECT') {
+        const projectName = newProjectName.trim();
+        if (!projectName) {
+          error = app.locale === 'en' ? 'Project name is required' : 'El nombre del proyecto es obligatorio';
+          saving = false;
+          return;
+        }
+
+        const projRes = await serverFetch('/api/projects', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ name: projectName }),
+        });
+        if (!projRes.ok) {
+          const body = await projRes.json().catch(() => ({}));
+          error = body.error ?? `HTTP ${projRes.status}`;
+          saving = false;
+          return;
+        }
+        const projData = await projRes.json();
+        targetSlug = projData.slug;
+      }
+
+      const res = await serverFetch(`/api/projects/${targetSlug}/agent`, {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(form),
@@ -107,9 +161,9 @@
         return;
       }
       dirty = false;
-      // Refresh project list to update hasAgent
-      const { fetchProjects } = await import('$lib/stores/app.svelte');
       fetchProjects();
+      enterProject(targetSlug);
+      app.showAgentBuilder = false;
     } catch (e) {
       error = String(e);
     } finally {
@@ -182,7 +236,14 @@
   async function handleKnowledgeUpload(e: Event) {
     const input = e.target as HTMLInputElement;
     const files = input.files;
-    if (!files || files.length === 0 || !slug) return;
+    if (!files || files.length === 0 || !selectedSlug || selectedSlug === 'NEW_PROJECT') {
+      if (selectedSlug === 'NEW_PROJECT') {
+        error = app.locale === 'en'
+          ? 'Save the agent and project first to enable knowledge uploads.'
+          : 'Guarda el agente y el proyecto primero para habilitar la carga de archivos de conocimiento.';
+      }
+      return;
+    }
 
     const formData = new FormData();
     for (const file of files) {
@@ -190,7 +251,7 @@
     }
 
     try {
-      const res = await serverFetch(`/api/projects/${slug}/knowledge`, {
+      const res = await serverFetch(`/api/projects/${selectedSlug}/knowledge`, {
         method: 'POST',
         body: formData,
       });
@@ -286,23 +347,49 @@
         <!-- Knowledge -->
         <div class="field-label">
           Knowledge
-          {#if form.knowledge.length > 0}
-            <div class="knowledge-list">
-              {#each form.knowledge as file}
-                <div class="knowledge-chip">{file}</div>
-              {/each}
+          {#if selectedSlug === 'NEW_PROJECT'}
+            <div class="empty-knowledge">
+              {app.locale === 'en'
+                ? 'Save the agent and project first to enable knowledge uploads.'
+                : 'Guarda el agente y el proyecto primero para habilitar la carga de archivos de conocimiento.'}
             </div>
           {:else}
-            <div class="empty-knowledge">Sin archivos aún</div>
+            {#if form.knowledge.length > 0}
+              <div class="knowledge-list">
+                {#each form.knowledge as file}
+                  <div class="knowledge-chip">{file}</div>
+                {/each}
+              </div>
+            {:else}
+              <div class="empty-knowledge">Sin archivos aún</div>
+            {/if}
+            <div class="knowledge-upload">
+              <label class="upload-btn">
+                <svg viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 1.146a.5.5 0 0 1 .708 0l3 3a.5.5 0 0 1-.708.708L8.5 2.707V11.5a.5.5 0 0 1-1 0V2.707L5.354 4.854a.5.5 0 1 1-.708-.708l3-3z"/></svg>
+                Cargar archivos
+                <input type="file" multiple accept=".md,.txt,.pdf" hidden onchange={handleKnowledgeUpload} />
+              </label>
+            </div>
           {/if}
-          <div class="knowledge-upload">
-            <label class="upload-btn">
-              <svg viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 1.146a.5.5 0 0 1 .708 0l3 3a.5.5 0 0 1-.708.708L8.5 2.707V11.5a.5.5 0 0 1-1 0V2.707L5.354 4.854a.5.5 0 1 1-.708-.708l3-3z"/></svg>
-              Cargar archivos
-              <input type="file" multiple accept=".md,.txt,.pdf" hidden onchange={handleKnowledgeUpload} />
-            </label>
-          </div>
         </div>
+
+        <!-- Target Project -->
+        <label class="field-label">
+          {app.locale === 'en' ? 'Target Project' : 'Proyecto destino'}
+          <select bind:value={selectedSlug} onchange={markDirty}>
+            {#each app.projects as p}
+              <option value={p.slug}>{p.name}</option>
+            {/each}
+            <option value="NEW_PROJECT">{app.locale === 'en' ? 'Nuevo proyecto…' : 'Nuevo proyecto…'}</option>
+          </select>
+        </label>
+
+        {#if selectedSlug === 'NEW_PROJECT'}
+          <label class="field-label">
+            {app.locale === 'en' ? 'New Project Name' : 'Nombre del nuevo proyecto'}
+            <input type="text" bind:value={newProjectName} oninput={markDirty} placeholder={app.locale === 'en' ? 'e.g. My App' : 'ej. Mi Aplicación'} />
+          </label>
+        {/if}
       </div>
     {/if}
   </div>
@@ -392,13 +479,13 @@
     display: flex; flex-direction: column; gap: 5px;
     font-size: 12px; font-weight: 600; color: var(--text-2);
   }
-  .field-label input, .field-label textarea {
+  .field-label input, .field-label textarea, .field-label select {
     padding: 8px 10px; border-radius: var(--r-sm);
     border: 1px solid var(--border); background: var(--bg);
     color: var(--text); font-size: 13px; font-family: inherit;
     resize: vertical;
   }
-  .field-label input:focus, .field-label textarea:focus {
+  .field-label input:focus, .field-label textarea:focus, .field-label select:focus {
     outline: none; border-color: var(--accent);
   }
 

@@ -1281,7 +1281,10 @@ async fn main() -> Result<()> {
         )
         .route("/api/auth/api-keys/:id", delete(delete_api_key_handler))
         // Agentes — project agent CRUD
-        .route("/api/projects", get(agentes::list_projects_handler))
+        .route(
+            "/api/projects",
+            get(agentes::list_projects_handler).post(agentes::create_project_handler),
+        )
         .route(
             "/api/projects/:slug/agent",
             get(agentes::get_agent_handler)

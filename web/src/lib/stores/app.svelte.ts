@@ -24,6 +24,7 @@ export type ModalPayload =
   | { type: 'pdf';  name: string; url?: string }
   | { type: 'aud';  name: string; url?: string }
   | { type: 'code'; name: string; content?: string }
+  | { type: 'newProject' }
   | null;
 
 interface PersistedChatSession extends ChatSession {
@@ -139,6 +140,7 @@ export const app = $state({
   // Projects (agentes)
   projects: [] as Project[],
   activeProjectSlug: null as string | null,
+  showAgentBuilder: false,
 
   modal: null as ModalPayload,
 });

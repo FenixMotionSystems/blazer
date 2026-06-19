@@ -261,6 +261,24 @@
           </svg>
           {copy.newChat}
         </button>
+        {#if showProjectsView && !activeProject}
+          <div class="creation-actions">
+            <button class="secondary-btn" onclick={() => app.modal = { type: 'newProject' }}>
+              <svg viewBox="0 0 16 16" fill="currentColor">
+                <path d="M2 2a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-5.5L6.5 2z"/>
+                <path d="M8 7.5a.5.5 0 0 1 .5.5v1.5H10a.5.5 0 0 1 0 1H8.5V12a.5.5 0 0 1-1 0v-1.5H6a.5.5 0 0 1 0-1h1.5V8a.5.5 0 0 1 .5-.5z"/>
+              </svg>
+              {copy.newProject}
+            </button>
+            <button class="secondary-btn" onclick={() => { app.mode = 'agent'; app.showAgentBuilder = true; }}>
+              <svg viewBox="0 0 16 16" fill="currentColor">
+                <path d="M6 12.5a.5.5 0 0 1 .5-.5h3a.5.5 0 0 1 0 1h-3a.5.5 0 0 1-.5-.5zM3 8.005a3.5 3.5 0 1 1 7 0 3.5 3.5 0 0 1-7 0z"/>
+                <path d="M1 8a.5.5 0 0 1 .5-.5h1a.5.5 0 0 1 0 1h-1A.5.5 0 0 1 1 8zm10.5-.5h1a.5.5 0 0 1 0 1h-1a.5.5 0 0 1 0-1zM8 1a.5.5 0 0 1 .5.5v1a.5.5 0 0 1-1 0v-1A.5.5 0 0 1 8 1zm0 10.5a.5.5 0 0 1 .5.5v1a.5.5 0 0 1-1 0v-1a.5.5 0 0 1 .5-.5z"/>
+              </svg>
+              {copy.newAgent}
+            </button>
+          </div>
+        {/if}
       </div>
 
       <div class="sessions-list">
@@ -613,6 +631,39 @@
   transform: translateY(-1px);
 }
 .new-btn svg { width: 12px; height: 12px; }
+
+.creation-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+.secondary-btn {
+  flex: 1;
+  padding: 6px 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  transition: all 0.18s ease;
+  font-family: inherit;
+}
+.secondary-btn:hover {
+  background: var(--surface-3);
+  border-color: var(--border-2);
+  color: var(--text);
+  transform: translateY(-1px);
+}
+.secondary-btn svg {
+  width: 12px;
+  height: 12px;
+}
 
 /* Sessions list */
 .sessions-list { flex: 1; overflow-y: auto; padding: 0 0 8px; }
