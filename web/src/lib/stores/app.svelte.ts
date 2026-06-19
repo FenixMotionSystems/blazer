@@ -5,6 +5,20 @@ import { serverFetch } from '$lib/stores/connection.svelte';
 
 export type Locale = 'es' | 'en';
 
+// ---- Project types (agentes) ----
+export interface ProjectSession {
+  id: string;
+  title: string | null;
+}
+
+export interface Project {
+  slug: string;
+  name: string;
+  hasAgent: boolean;
+  agentName: string | null;
+  sessions: ProjectSession[];
+}
+
 export type ModalPayload =
   | { type: 'img';  name: string; url?: string }
   | { type: 'pdf';  name: string; url?: string }
@@ -121,6 +135,10 @@ export const app = $state({
 
   // Canvas
   canvas: createEmptyCanvas() as CanvasState,
+
+  // Projects (agentes)
+  projects: [] as Project[],
+  activeProjectSlug: null as string | null,
 
   modal: null as ModalPayload,
 });
@@ -570,6 +588,25 @@ export function fetchCoderJobs(): void {
   serverFetch('/api/coder/jobs')
     .then(r => r.json())
     .then(data => { if (data.jobs) app.coderJobs = data.jobs; });
+}
+
+// ---- Projects (agentes) ----
+
+export function fetchProjects(): void {
+  serverFetch('/api/projects')
+    .then(r => r.json())
+    .then(data => {
+      if (Array.isArray(data)) app.projects = data;
+    })
+    .catch(() => { app.projects = []; });
+}
+
+export function enterProject(slug: string): void {
+  app.activeProjectSlug = slug;
+}
+
+export function leaveProject(): void {
+  app.activeProjectSlug = null;
 }
 
 function now(): string {
