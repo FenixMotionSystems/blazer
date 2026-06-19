@@ -85,6 +85,10 @@ pub enum ClientMessage {
         provider_id: Option<String>,
         #[serde(default)]
         model: Option<String>,
+        #[serde(default)]
+        builder_mode: bool,
+        #[serde(default)]
+        agent_draft: Option<serde_json::Value>,
     },
 
     /// Inject a user message into an already-running agent session.

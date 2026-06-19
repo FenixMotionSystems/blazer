@@ -286,6 +286,9 @@ pub enum ToolType {
     /// After calling this, wrap the patch in :::canvasedit ... :::end markers.
     CanvasEdit,
 
+    /// Update the agent draft under construction.
+    UpdateAgentDraft,
+
     // --- Backward compatibility alias ---
     /// Legacy alias for Grep. Will be removed in future.
     #[serde(alias = "search")]
@@ -371,6 +374,7 @@ impl ToolType {
             Self::BrowserNetwork => "browser_network",
             Self::Canvas => "canvas",
             Self::CanvasEdit => "canvas_edit",
+            Self::UpdateAgentDraft => "update_agent_draft",
             Self::Search => "grep", // Legacy → maps to grep
         }
     }
@@ -470,6 +474,7 @@ impl ToolType {
             "browser_network" | "BrowserNetwork" => Some(Self::BrowserNetwork),
             "canvas" | "Canvas" => Some(Self::Canvas),
             "canvas_edit" | "CanvasEdit" | "edit_canvas" => Some(Self::CanvasEdit),
+            "update_agent_draft" | "UpdateAgentDraft" => Some(Self::UpdateAgentDraft),
             _ => None,
         }
     }
@@ -577,6 +582,7 @@ impl ToolType {
             Self::BrowserNetwork => "List recent network requests with URL, method, and status",
             Self::Canvas => "Open or update the Canvas live preview panel",
             Self::CanvasEdit => "Patch an existing Canvas using streamed SEARCH/REPLACE edits",
+            Self::UpdateAgentDraft => "Updates the agent draft under construction with the provided fields live in real-time.",
         }
     }
 
@@ -658,6 +664,7 @@ impl ToolType {
             Self::BrowserNetwork => "🌐",
             Self::Canvas => "📐",
             Self::CanvasEdit => "📝",
+            Self::UpdateAgentDraft => "📝",
             Self::Search => "🔍", // Legacy alias
         }
     }
@@ -695,6 +702,7 @@ impl ToolType {
                 | Self::SuperShellListExecutions
                 | Self::Canvas
                 | Self::CanvasEdit
+                | Self::UpdateAgentDraft
                 | Self::BrowserSnapshot
                 | Self::BrowserNetwork
         )
@@ -851,6 +859,7 @@ impl ToolType {
             Self::BrowserNetwork,
             Self::Canvas,
             Self::CanvasEdit,
+            Self::UpdateAgentDraft,
         ]
     }
 
@@ -2047,6 +2056,42 @@ impl ToolType {
                 },
                 "required": []
             }),
+            Self::UpdateAgentDraft => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "The name of the agent draft"
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "A short description of the agent draft"
+                    },
+                    "instructions": {
+                        "type": "string",
+                        "description": "System instructions/prompt for the agent"
+                    },
+                    "recommended_model": {
+                        "type": "string",
+                        "description": "The model recommended for this agent (e.g. gemma2, claude-3-5-sonnet)"
+                    },
+                    "tools_blocked": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "The full array of blocked tool names"
+                    },
+                    "conversation_starters": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "The full array of conversation starter strings"
+                    },
+                    "knowledge": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "The full array of knowledge document titles/paths"
+                    }
+                }
+            }),
         }
     }
 
@@ -2521,6 +2566,7 @@ impl ToolType {
             Self::BrowserNetwork => "filter?: str",
             Self::Canvas => "action?: open|close, type?: html|markdown|code|slides, title?: str",
             Self::CanvasEdit => "title?: str, type?: html|markdown|code|slides, mode?: search_replace|insert",
+            Self::UpdateAgentDraft => "name?: str, description?: str, instructions?: str, recommended_model?: str, tools_blocked?: [str], conversation_starters?: [str], knowledge?: [str]",
             Self::SwarmSpawn => "objective: str, workspace: str, agent_type: str, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str",
             Self::SwitchMode => "mode: str, reason: str",
@@ -2608,6 +2654,7 @@ impl ToolType {
             Self::BrowserNetwork => "filter?: str",
             Self::Canvas => "action?: open|close, type?: html|markdown|code|slides, title?: str",
             Self::CanvasEdit => "title?: str, type?: html|markdown|code|slides, mode?: search_replace|insert",
+            Self::UpdateAgentDraft => "name?: str, description?: str, instructions?: str, recommended_model?: str, tools_blocked?: [str], conversation_starters?: [str], knowledge?: [str]",
             Self::SwarmSpawn => "objective: str, workspace: str, agent_type: plan|investigate|execute|build|review|explore, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str",
             Self::SwitchMode => "mode: plan|swarm|accept_edits, reason: str",
@@ -2714,6 +2761,22 @@ mod tests {
         assert!(all.contains(&ToolType::BrowserOpen));
         assert!(all.contains(&ToolType::BrowserClose));
         assert!(all.contains(&ToolType::Canvas));
+    }
+
+    #[test]
+    fn update_agent_draft_tool_roundtrips() {
+        assert_eq!(ToolType::UpdateAgentDraft.name(), "update_agent_draft");
+        let t: ToolType = serde_json::from_str("\"update_agent_draft\"").unwrap();
+        assert_eq!(t, ToolType::UpdateAgentDraft);
+        let schema = ToolType::UpdateAgentDraft.parameters_schema();
+        let props = schema["properties"].as_object().unwrap();
+        assert!(props.contains_key("name"));
+        assert!(props.contains_key("description"));
+        assert!(props.contains_key("instructions"));
+        assert!(props.contains_key("recommended_model"));
+        assert!(props.contains_key("tools_blocked"));
+        assert!(props.contains_key("conversation_starters"));
+        assert!(props.contains_key("knowledge"));
     }
 }
 

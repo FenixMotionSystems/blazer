@@ -984,6 +984,9 @@ impl ToolExecutor {
                     title, canvas_type, canvas_type, title
                 ))
             }
+            ToolType::UpdateAgentDraft => {
+                Ok("{\"ok\":true}".to_string())
+            }
         };
 
         let elapsed = start.elapsed();

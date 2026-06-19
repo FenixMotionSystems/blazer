@@ -395,6 +395,30 @@ pub fn build_skills_prompt(manifest: Option<&str>) -> Option<String> {
     Some(lines.join("\n"))
 }
 
+pub fn ensure_seed_skill_installed(base: &Path) -> Result<()> {
+    if find_skill_dir(base, "agent-builder").is_none() {
+        let seed = include_str!("../../../../prompts/skills/agent-builder.md");
+        let body = if let Some(idx) = seed.find("\n---\n") {
+            &seed[idx + 5..]
+        } else {
+            seed
+        };
+        write_skill_at(
+            base,
+            "general",
+            "agent-builder",
+            "Designs custom agents by interviewing the user and filling the draft",
+            body,
+        )?;
+    }
+    Ok(())
+}
+
+pub fn agent_builder_skill_body(base: &Path) -> Option<String> {
+    let dir = find_skill_dir(base, "agent-builder")?;
+    std::fs::read_to_string(dir.join("SKILL.md")).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,5 +491,28 @@ mod tests {
         // Should not error even if the skill doesn't exist
         let result = bump_skill_stats(None, "nonexistent-skill", true);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn ensure_seed_skill_installs_when_absent() {
+        let dir = tempdir().unwrap();
+        assert!(find_skill_dir(dir.path(), "agent-builder").is_none());
+        ensure_seed_skill_installed(dir.path()).unwrap();
+        assert!(find_skill_dir(dir.path(), "agent-builder").is_some());
+        let body = agent_builder_skill_body(dir.path()).unwrap();
+        assert!(body.contains("agent-builder"));
+        assert!(body.contains("Designs custom agents"));
+    }
+
+    #[test]
+    fn ensure_seed_skill_idempotent() {
+        let dir = tempdir().unwrap();
+        ensure_seed_skill_installed(dir.path()).unwrap();
+        // Modify it
+        write_skill_at(dir.path(), "general", "agent-builder", "desc", "modified body").unwrap();
+        // Install again
+        ensure_seed_skill_installed(dir.path()).unwrap();
+        let body = agent_builder_skill_body(dir.path()).unwrap();
+        assert!(body.contains("modified body"));
     }
 }

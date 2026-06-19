@@ -17,6 +17,10 @@ export type WsStatus = 'idle' | 'connecting' | 'connected' | 'error' | 'closed';
 
 export const ws = $state({
   status: 'idle' as WsStatus,
+  builderSessionId: null as string | null,
+  builderMessages: [] as ChatMessage[],
+  builderGenerating: false,
+  onUpdateAgentDraft: null as ((args: any) => void) | null,
 });
 
 let _socket: WebSocket | null = null;
@@ -628,13 +632,20 @@ export function disconnectWs(): void {
 }
 
 export function stopGeneration(): void {
-  if (app.isGenerating) {
+  if (app.isGenerating || ws.builderGenerating) {
     if (conn.config.mode === 'server' && _socket?.readyState === WebSocket.OPEN) {
-      _socket.send(JSON.stringify({ type: 'stop_generation', session_id: app.activeChatId ?? '' }));
+      const activeId = ws.builderGenerating ? ws.builderSessionId : app.activeChatId;
+      _socket.send(JSON.stringify({ type: 'stop_generation', session_id: activeId ?? '' }));
     }
-    const last = app.messages.at(-1);
-    if (last && last.role === 'assistant') last.done = true;
-    app.isGenerating = false;
+    if (ws.builderGenerating) {
+      const last = ws.builderMessages.at(-1);
+      if (last && last.role === 'assistant') last.done = true;
+      ws.builderGenerating = false;
+    } else {
+      const last = app.messages.at(-1);
+      if (last && last.role === 'assistant') last.done = true;
+      app.isGenerating = false;
+    }
     _generatingSessionId = null;
   }
 }
@@ -733,12 +744,17 @@ function addAssistantMessage(): ChatMessage {
     content: '',
     timestamp: now(),
   };
-  app.messages.push(message);
+  if (_generatingSessionId === ws.builderSessionId) {
+    ws.builderMessages.push(message);
+  } else {
+    app.messages.push(message);
+  }
   return message;
 }
 
 function ensureAssistantStreamMessage(): ChatMessage {
-  let message = app.messages.at(-1);
+  const targetMessages = _generatingSessionId === ws.builderSessionId ? ws.builderMessages : app.messages;
+  let message = targetMessages.at(-1);
   if (!message || message.role !== 'assistant' || message.done || _needsAssistantRollover) {
     message = addAssistantMessage();
     _needsAssistantRollover = false;
@@ -866,6 +882,7 @@ async function sendDirectChatMessage(content: string, attachments: Attachment[])
 
 function handleMessage(msg: Record<string, unknown>): void {
   const msgSessionId = msg.session_id as string | undefined;
+  const isBuilderSession = msgSessionId && msgSessionId === ws.builderSessionId;
   // A message is "foreground" if it belongs to the chat the user is currently
   // viewing OR the session we're actively generating in this tab. The second
   // condition is critical for incognito/ephemeral chats: those sessions are not
@@ -874,7 +891,8 @@ function handleMessage(msg: Record<string, unknown>): void {
   // would silently route to an invisible background buffer (thinking shows, the
   // answer never does). _generatingSessionId is the source of truth mid-stream.
   const isForegroundSession =
-    !msgSessionId
+    isBuilderSession
+    || !msgSessionId
     || msgSessionId === app.activeChatId
     || (msgSessionId === _generatingSessionId && !app.activeChatId);
   const isActiveSession = isForegroundSession;
@@ -915,6 +933,40 @@ function handleMessage(msg: Record<string, unknown>): void {
 
     case 'tool_request': {
       if (!isActiveSession) break;
+
+      if (isBuilderSession) {
+        let last = ws.builderMessages.at(-1);
+        const shouldSplitAssistant =
+          !last
+          || last.role !== 'assistant'
+          || Boolean((last.content ?? '').trim().length)
+          || Boolean((last.thinkingContent ?? '').trim().length);
+        
+        if (shouldSplitAssistant && last) {
+          last.done = true;
+        }
+        if (shouldSplitAssistant) {
+          last = addAssistantMessage();
+        }
+        (last.toolCalls ??= []).push({
+          id:                msg.id as string,
+          name:              msg.name as string,
+          args:              JSON.stringify(msg.args),
+          status:            'running',
+          requires_approval: false,
+        });
+        
+        if (msg.name === 'update_agent_draft') {
+          const args = msg.args as any;
+          if (args) {
+            ws.onUpdateAgentDraft?.(args);
+          }
+        }
+        last.done = true;
+        _inThinking = false;
+        _needsAssistantRollover = true;
+        break;
+      }
 
       // Canvas tool: open/update the canvas panel
       const isCanvasTool = msg.name === 'canvas' || msg.name === 'canvas_edit';
@@ -982,7 +1034,8 @@ function handleMessage(msg: Record<string, unknown>): void {
 
     case 'tool_result': {
       if (!isActiveSession) break;
-      const targetMessage = [...app.messages]
+      const targetMessages = isBuilderSession ? ws.builderMessages : app.messages;
+      const targetMessage = [...targetMessages]
         .reverse()
         .find((entry) => entry.role === 'assistant' && entry.toolCalls?.some(t => t.id === (msg.id as string)));
       const tc = targetMessage?.toolCalls?.find(t => t.id === (msg.id as string));
@@ -998,25 +1051,31 @@ function handleMessage(msg: Record<string, unknown>): void {
       flushStreamNow();
       if (msgSessionId) app.generatingSessions.delete(msgSessionId);
       if (!isActiveSession) break;
-      const last = app.messages.at(-1);
-      if (last?.role === 'assistant') last.done = true;
-      app.isGenerating = false;
-      // Auto-render: switch a non-code canvas to its rendered preview as soon as
-      // generation finishes, rather than waiting for the session-naming reload
-      // (SessionUpdated -> requestLoadSession), which can lag several seconds
-      // while the server generates the title. Read app.canvas directly (do not
-      // call ensureCanvasState) so we never create an empty canvas here.
-      {
-        const canvas = app.canvas;
-        if (canvas?.active && canvas.activeCanvasId) {
-          const active = canvas.canvases.find((c) => c.id === canvas.activeCanvasId);
-          if (active && active.content && normalizeCanvasType(active.type) !== 'code') {
-            canvas.viewMode = 'preview';
+      if (isBuilderSession) {
+        const last = ws.builderMessages.at(-1);
+        if (last?.role === 'assistant') last.done = true;
+        ws.builderGenerating = false;
+      } else {
+        const last = app.messages.at(-1);
+        if (last?.role === 'assistant') last.done = true;
+        app.isGenerating = false;
+        // Auto-render: switch a non-code canvas to its rendered preview as soon as
+        // generation finishes, rather than waiting for the session-naming reload
+        // (SessionUpdated -> requestLoadSession), which can lag several seconds
+        // while the server generates the title. Read app.canvas directly (do not
+        // call ensureCanvasState) so we never create an empty canvas here.
+        {
+          const canvas = app.canvas;
+          if (canvas?.active && canvas.activeCanvasId) {
+            const active = canvas.canvases.find((c) => c.id === canvas.activeCanvasId);
+            if (active && active.content && normalizeCanvasType(active.type) !== 'code') {
+              canvas.viewMode = 'preview';
+            }
           }
         }
+        updateActiveChatSession();
+        void maybeGenerateSessionMetadata(app.activeChatId);
       }
-      updateActiveChatSession();
-      void maybeGenerateSessionMetadata(app.activeChatId);
       break;
     }
 
@@ -1099,27 +1158,48 @@ function handleMessage(msg: Record<string, unknown>): void {
       flushStreamNow();
       if (msgSessionId) app.generatingSessions.delete(msgSessionId);
       if (!isActiveSession) break;
-      app.isGenerating = false;
-      // Surface the raw error to the user instead of silently stopping.
-      // Upstream provider failures (e.g. a 451 cross-border block) arrive here.
-      const errText = (msg.message as string) || (app.locale === 'en'
-        ? 'The model returned an error.'
-        : 'El modelo devolvió un error.');
-      const last = app.messages.at(-1);
-      if (last?.role === 'assistant' && !(last.content ?? '').trim() && !(last.thinkingContent ?? '').trim()) {
-        last.errorText = errText;
-        last.done = true;
+      if (isBuilderSession) {
+        ws.builderGenerating = false;
+        const errText = (msg.message as string) || (app.locale === 'en'
+          ? 'The model returned an error.'
+          : 'El modelo devolvió un error.');
+        const last = ws.builderMessages.at(-1);
+        if (last?.role === 'assistant' && !(last.content ?? '').trim() && !(last.thinkingContent ?? '').trim()) {
+          last.errorText = errText;
+          last.done = true;
+        } else {
+          ws.builderMessages.push({
+            id: crypto.randomUUID(),
+            role: 'assistant',
+            content: '',
+            timestamp: now(),
+            done: true,
+            errorText: errText,
+          } as ChatMessage);
+        }
       } else {
-        app.messages.push({
-          id: crypto.randomUUID(),
-          role: 'assistant',
-          content: '',
-          timestamp: now(),
-          done: true,
-          errorText: errText,
-        } as ChatMessage);
+        app.isGenerating = false;
+        // Surface the raw error to the user instead of silently stopping.
+        // Upstream provider failures (e.g. a 451 cross-border block) arrive here.
+        const errText = (msg.message as string) || (app.locale === 'en'
+          ? 'The model returned an error.'
+          : 'El modelo devolvió un error.');
+        const last = app.messages.at(-1);
+        if (last?.role === 'assistant' && !(last.content ?? '').trim() && !(last.thinkingContent ?? '').trim()) {
+          last.errorText = errText;
+          last.done = true;
+        } else {
+          app.messages.push({
+            id: crypto.randomUUID(),
+            role: 'assistant',
+            content: '',
+            timestamp: now(),
+            done: true,
+            errorText: errText,
+          } as ChatMessage);
+        }
+        updateActiveChatSession();
       }
-      updateActiveChatSession();
       break;
     }
 
@@ -1286,54 +1366,56 @@ function routeChunk(raw: string): void {
   // chat during generation. A null activeChatId means we're still on the
   // generating session (e.g. incognito chats that aren't tracked in the sidebar),
   // so we must NOT drop — otherwise the streamed answer silently disappears.
-  if (_generatingSessionId && app.activeChatId && _generatingSessionId !== app.activeChatId) return;
+  if (_generatingSessionId && _generatingSessionId !== ws.builderSessionId && app.activeChatId && _generatingSessionId !== app.activeChatId) return;
 
-  // Canvas parser: extract canvas blocks, return chat content
-  const chatContent = _canvasParser.feed(raw);
-  if (_canvasParser.inCanvas || _canvasParser.hasCanvasContent) {
-    const canvas = ensureCanvasState();
-    const cs = _canvasParser.state;
-    if (!canvas.userClosed) {
-      canvas.active = cs.active || canvas.active;
-    }
-
-    const title = cs.title || 'Canvas';
-    const type = normalizeCanvasType(cs.type);
-    let target = findCanvasByIdentity(canvas, title, type)
-      ?? (cs.title ? undefined : canvas.canvases.find(c => c.id === canvas.activeCanvasId));
-    if (!target && cs.active) {
-      target = upsertCanvas(canvas, {
-        title,
-        type,
-        language: cs.language,
-        content: '',
-      }, { clearGenerated: true });
+  if (_generatingSessionId !== ws.builderSessionId) {
+    // Canvas parser: extract canvas blocks, return chat content
+    const chatContent = _canvasParser.feed(raw);
+    if (_canvasParser.inCanvas || _canvasParser.hasCanvasContent) {
+      const canvas = ensureCanvasState();
+      const cs = _canvasParser.state;
       if (!canvas.userClosed) {
-        canvas.viewMode = 'code';
+        canvas.active = cs.active || canvas.active;
       }
-    } else if (target) {
-      canvas.activeCanvasId = target.id;
+
+      const title = cs.title || 'Canvas';
+      const type = normalizeCanvasType(cs.type);
+      let target = findCanvasByIdentity(canvas, title, type)
+        ?? (cs.title ? undefined : canvas.canvases.find(c => c.id === canvas.activeCanvasId));
+      if (!target && cs.active) {
+        target = upsertCanvas(canvas, {
+          title,
+          type,
+          language: cs.language,
+          content: '',
+        }, { clearGenerated: true });
+        if (!canvas.userClosed) {
+          canvas.viewMode = 'code';
+        }
+      } else if (target) {
+        canvas.activeCanvasId = target.id;
+      }
+
+      if (target) {
+        const previousGenerated = _canvasGeneratedContent.get(target.id) ?? '';
+        const nextGenerated = cs.content;
+        if (previousGenerated === '' || target.content === previousGenerated) {
+          target.content = nextGenerated;
+        } else if (nextGenerated.startsWith(previousGenerated)) {
+          target.content += nextGenerated.slice(previousGenerated.length);
+        } else {
+          target.content = nextGenerated;
+        }
+        _canvasGeneratedContent.set(target.id, nextGenerated);
+        if (cs.title) target.title = title;
+        if (cs.type) target.type = type;
+        if (cs.language) target.language = cs.language;
+      }
     }
 
-    if (target) {
-      const previousGenerated = _canvasGeneratedContent.get(target.id) ?? '';
-      const nextGenerated = cs.content;
-      if (previousGenerated === '' || target.content === previousGenerated) {
-        target.content = nextGenerated;
-      } else if (nextGenerated.startsWith(previousGenerated)) {
-        target.content += nextGenerated.slice(previousGenerated.length);
-      } else {
-        target.content = nextGenerated;
-      }
-      _canvasGeneratedContent.set(target.id, nextGenerated);
-      if (cs.title) target.title = title;
-      if (cs.type) target.type = type;
-      if (cs.language) target.language = cs.language;
+    for (const edit of _canvasParser.consumeCompletedEdits()) {
+      applyCanvasEdit(edit);
     }
-  }
-
-  for (const edit of _canvasParser.consumeCompletedEdits()) {
-    applyCanvasEdit(edit);
   }
 
   // Ensure there's an open assistant message to write into
@@ -1415,6 +1497,38 @@ export function rejectTool(id: string): void {
     const tc = msg.toolCalls?.find(t => t.id === id);
     if (tc) { tc.status = 'error'; tc.requires_approval = false; break; }
   }
+}
+
+export function sendBuilderChatMessage(content: string, agentDraft: any): void {
+  if (!_socket || _socket.readyState !== WebSocket.OPEN || !ws.builderSessionId) {
+    return;
+  }
+
+  _inThinking = false;
+  _hadThinkingInTurn = false;
+  _thinkTagBuffer = '';
+  _needsAssistantRollover = false;
+
+  ws.builderMessages.push({
+    id: crypto.randomUUID(),
+    role: 'user',
+    content,
+    timestamp: now(),
+  });
+
+  _generatingSessionId = ws.builderSessionId;
+  ws.builderGenerating = true;
+
+  _socket.send(JSON.stringify({
+    type: 'message',
+    content,
+    session_id: ws.builderSessionId,
+    surface: 'web',
+    workload: 'chat',
+    ephemeral: true,
+    builder_mode: true,
+    agent_draft: agentDraft,
+  }));
 }
 
 function now(): string {

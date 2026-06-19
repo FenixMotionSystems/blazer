@@ -71,7 +71,7 @@ use files::{
     platform_memory_dir, publish_artifact, repo_worktree_dir, save_base64_uploads, save_uploads,
     session_workspace_dir, workspace_memory_dir, workspace_sessions_dir,
 };
-use host_capabilities::{build_host_capabilities_manifest, build_host_capabilities_prompt_hint};
+use host_capabilities::{build_host_capabilities_manifest, build_host_capabilities_prompt_hint, build_builder_system_prompt};
 use session_manager::{AgentHandle, SessionManager};
 use sessions::{
     delete_session_handler, export_session_handler, import_session_handler, list_sessions_handler,
@@ -1034,6 +1034,12 @@ async fn main() -> Result<()> {
     tokio::spawn(async {
         let _ = blazer_common::models_dev::refresh_cache_if_stale().await;
     });
+
+    // Idempotently install the baked agent-builder seed skill
+    let base = dirs::home_dir().unwrap_or_default().join(".blazer");
+    if let Err(e) = blazer_core::tools::skills::ensure_seed_skill_installed(&base) {
+        tracing::warn!("Failed to ensure seed skill is installed: {}", e);
+    }
 
     // Periodic skills audit: prune consistently-failing skills in background.
     // Gated by `skills_audit_interval_hours > 0` in config (default 0 = disabled).
@@ -4718,6 +4724,8 @@ async fn handle_client_message(
             client_context,
             provider_id,
             model,
+            builder_mode,
+            agent_draft,
         } => {
             let resolved_surface = surface.unwrap_or(state.config.agent.default_surface);
             let resolved_workload = workload.unwrap_or(state.config.agent.default_workload);
@@ -4917,6 +4925,17 @@ async fn handle_client_message(
                 }
             }
 
+            if builder_mode {
+                let base_dir = dirs::home_dir().unwrap_or_default().join(".blazer");
+                let skill_body = blazer_core::tools::skills::agent_builder_skill_body(&base_dir)
+                    .unwrap_or_else(|| "".to_string());
+                let draft_json = agent_draft
+                    .as_ref()
+                    .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
+                    .unwrap_or_else(|| "{}".to_string());
+                system_prompt = build_builder_system_prompt(&system_prompt, &skill_body, &draft_json);
+            }
+
             // Web chat: ensure an isolated runner workspace for this session (if a
             // runner is configured) so workspace_exec runs in the sidecar's jail.
             let runner_workspace = if restrict_web_chat {
@@ -4962,20 +4981,35 @@ async fn handle_client_message(
                 .as_ref()
                 .map(|a| a.tools_blocked.as_slice())
                 .unwrap_or(&[]);
-            let host_capabilities_manifest = build_host_capabilities_manifest(
-                &state.config,
-                &backend_routes,
-                resolved_surface,
-                resolved_workload,
-                Some(&session_id),
-                runner_workspace
-                    .as_ref()
-                    .map(|r| (r.base_url.as_str(), r.workspace_id.as_str())),
-                runner_doc.as_deref(),
-                runner_consolidation.as_deref(),
-                attachments_catalog,
-                blocked_tools,
-            );
+            let host_capabilities_manifest = if builder_mode {
+                serde_json::json!({
+                    "schema": "blazer.host_capabilities/v1",
+                    "tools": {
+                        "available": [
+                            {
+                                "id": "update_agent_draft",
+                                "summary": "Updates the agent draft under construction with the provided fields live in real-time.",
+                                "schemaHint": "update_agent_draft(name?: str, description?: str, instructions?: str, recommended_model?: str, tools_blocked?: [str], conversation_starters?: [str], knowledge?: [str])",
+                            }
+                        ]
+                    }
+                })
+            } else {
+                build_host_capabilities_manifest(
+                    &state.config,
+                    &backend_routes,
+                    resolved_surface,
+                    resolved_workload,
+                    Some(&session_id),
+                    runner_workspace
+                        .as_ref()
+                        .map(|r| (r.base_url.as_str(), r.workspace_id.as_str())),
+                    runner_doc.as_deref(),
+                    runner_consolidation.as_deref(),
+                    attachments_catalog,
+                    blocked_tools,
+                )
+            };
             let host_capabilities_prompt_hint =
                 build_host_capabilities_prompt_hint(&host_capabilities_manifest);
             let host_manifest_str = serde_json::to_string_pretty(&host_capabilities_manifest)?;
@@ -5077,7 +5111,7 @@ async fn handle_client_message(
             }
             builder =
                 builder.oracle_escalation_threshold(state.config.agent.oracle_escalation_threshold);
-            builder = builder.skills_enabled(state.config.agent.skills_enabled);
+            builder = builder.skills_enabled(if builder_mode { false } else { state.config.agent.skills_enabled });
 
             if let Some(workspace_dir) = workspace_dir {
                 let lsp_hook_dir = workspace_dir.clone();

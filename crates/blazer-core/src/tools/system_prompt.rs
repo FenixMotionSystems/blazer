@@ -59,6 +59,7 @@ fn should_expose_in_prompt(
                 | ToolType::ImageAnalysis
                 | ToolType::Canvas
                 | ToolType::CanvasEdit
+                | ToolType::UpdateAgentDraft
         );
     }
 
@@ -121,6 +122,7 @@ fn should_expose_in_prompt(
             | ToolType::BrowserClose
             | ToolType::Canvas
             | ToolType::CanvasEdit
+            | ToolType::UpdateAgentDraft
     ) && workload != Some(PromptWorkload::Autonomous)
         && !(surface == Some("web")
             && matches!(

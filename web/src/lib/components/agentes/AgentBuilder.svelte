@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { app, fetchProjects, enterProject } from '$lib/stores/app.svelte';
   import { serverFetch } from '$lib/stores/connection.svelte';
+  import { ws, sendBuilderChatMessage } from '$lib/stores/ws.svelte';
 
   interface AgentDef {
     name: string;
@@ -22,7 +23,7 @@
 
   let selectedSlug = $state<string>('');
   let newProjectName = $state<string>('');
-  let activeTab = $state<'configure' | 'preview'>('configure');
+  let activeTab = $state<'create' | 'configure' | 'preview'>('create');
 
   const project = $derived(
     selectedSlug && selectedSlug !== 'NEW_PROJECT'
@@ -60,6 +61,86 @@
   let newStarter = $state('');
   let newTool = $state('');
 
+  // Agent builder chat variables
+  let builderInput = $state('');
+
+  function sendBuilderMessage() {
+    const text = builderInput.trim();
+    if (!text || ws.builderGenerating) return;
+    builderInput = '';
+    sendBuilderChatMessage(text, $state.snapshot(form));
+  }
+
+  function applyAgentDraftPatch(targetForm: AgentDef, args: any) {
+    if (!args || typeof args !== 'object') return;
+    let updated = false;
+    
+    if (typeof args.name === 'string') {
+      targetForm.name = args.name;
+      updated = true;
+    }
+    if (typeof args.description === 'string') {
+      targetForm.description = args.description;
+      updated = true;
+    }
+    if (typeof args.instructions === 'string') {
+      targetForm.system_prompt = args.instructions;
+      updated = true;
+    }
+    if (typeof args.recommended_model === 'string') {
+      targetForm.recommended_model = args.recommended_model || null;
+      updated = true;
+    }
+    if (Array.isArray(args.tools_blocked)) {
+      targetForm.tools_blocked = args.tools_blocked.filter((t: any) => typeof t === 'string');
+      updated = true;
+    }
+    if (Array.isArray(args.conversation_starters)) {
+      targetForm.conversation_starters = args.conversation_starters.filter((t: any) => typeof t === 'string');
+      updated = true;
+    }
+    if (Array.isArray(args.knowledge)) {
+      targetForm.knowledge = args.knowledge.filter((t: any) => typeof t === 'string');
+      updated = true;
+    }
+    
+    if (updated) {
+      dirty = true;
+    }
+  }
+
+  // Manage builder session lifecycles
+  $effect(() => {
+    if (selectedSlug) {
+      ws.builderSessionId = crypto.randomUUID();
+      ws.builderMessages = [];
+      ws.builderGenerating = false;
+    }
+  });
+
+  // Automatically trigger the greeting message when entering the Crear tab
+  $effect(() => {
+    if (activeTab === 'create' && ws.builderSessionId && ws.builderMessages.length === 0 && !loading) {
+      const isNew = !selectedSlug || selectedSlug === 'NEW_PROJECT';
+      const prompt = isNew 
+        ? (app.locale === 'en' ? "Hello, I want to create a new agent." : "Hola, quiero crear un nuevo agente.")
+        : (app.locale === 'en' ? "Hello, I want to edit this agent." : "Hola, quiero ajustar este agente.");
+      sendBuilderChatMessage(prompt, $state.snapshot(form));
+    }
+  });
+
+  // Auto-scroll builder chat
+  $effect(() => {
+    if (ws.builderMessages.length || ws.builderGenerating) {
+      setTimeout(() => {
+        const el = document.getElementById('builder-chat-messages');
+        if (el) {
+          el.scrollTop = el.scrollHeight;
+        }
+      }, 50);
+    }
+  });
+
   onMount(() => {
     fetchProjects();
     if (app.activeProjectSlug) {
@@ -67,6 +148,17 @@
     } else {
       selectedSlug = 'NEW_PROJECT';
     }
+
+    ws.onUpdateAgentDraft = (args) => {
+      applyAgentDraftPatch(form, args);
+    };
+
+    return () => {
+      ws.onUpdateAgentDraft = null;
+      ws.builderSessionId = null;
+      ws.builderMessages = [];
+      ws.builderGenerating = false;
+    };
   });
 
   $effect(() => {
@@ -90,6 +182,7 @@
         mcp: [],
         generation: { temperature: null, enable_thinking: null },
       };
+      activeTab = 'create';
       loading = false;
       return;
     }
@@ -112,9 +205,11 @@
           mcp: [],
           generation: { temperature: null, enable_thinking: null },
         };
+        activeTab = 'create';
       } else if (res.ok) {
         const def = await res.json();
         form = { ...form, ...def };
+        activeTab = 'configure';
       }
     } catch (e) {
       error = String(e);
@@ -274,6 +369,9 @@
 <div class="agent-builder">
   <!-- Tab selector for mobile/narrow viewports -->
   <div class="builder-tabs">
+    <button type="button" class="tab-btn" class:active={activeTab === 'create'} onclick={() => activeTab = 'create'}>
+      Crear
+    </button>
     <button type="button" class="tab-btn" class:active={activeTab === 'configure'} onclick={() => activeTab = 'configure'}>
       Configurar
     </button>
@@ -282,8 +380,109 @@
     </button>
   </div>
 
+  <!-- Left pane: Crear chat -->
+  <div 
+    class="builder-create" 
+    class:hidden-mobile={activeTab !== 'create'} 
+    class:hidden-desktop={activeTab !== 'create' && activeTab !== 'preview'}
+  >
+    <div class="left-pane-header">
+      <button type="button" class="left-tab-btn" class:active={activeTab === 'create'} onclick={() => activeTab = 'create'}>
+        Crear
+      </button>
+      <button type="button" class="left-tab-btn" class:active={activeTab === 'configure'} onclick={() => activeTab = 'configure'}>
+        Configurar
+      </button>
+    </div>
+
+    <div class="creator-chat">
+      <div class="chat-header">
+        <h3>Crear Agente</h3>
+        <span class="chat-subtitle">Conversa con el diseñador para autoconfigurar tu agente</span>
+      </div>
+
+      <div class="chat-messages" id="builder-chat-messages">
+        {#if ws.builderMessages.length === 0}
+          <div class="chat-empty">
+            Iniciando conversación con el diseñador de agentes...
+          </div>
+        {/if}
+        {#each ws.builderMessages as msg}
+          <div class="chat-msg" class:user={msg.role === 'user'} class:assistant={msg.role === 'assistant'}>
+            <div class="msg-role">{msg.role === 'user' ? 'Tú' : 'Diseñador'}</div>
+            
+            {#if msg.role === 'assistant'}
+              {#if msg.thinkingContent}
+                <div class="thinking-box">
+                  <div class="thinking-header">
+                    <span class="thinking-icon">🧠</span> Pensamiento del diseñador
+                  </div>
+                  <div class="thinking-content">{msg.thinkingContent}</div>
+                </div>
+              {/if}
+
+              {#if msg.toolCalls && msg.toolCalls.length > 0}
+                <div class="tool-calls-box">
+                  {#each msg.toolCalls as tc}
+                    <div class="tool-call-status" class:running={tc.status === 'running'} class:done={tc.status === 'done'}>
+                      <span class="tool-icon">🛠️</span>
+                      {#if tc.name === 'update_agent_draft'}
+                        Actualizando borrador...
+                      {:else}
+                        Ejecutando {tc.name}...
+                      {/if}
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            {/if}
+
+            {#if msg.content}
+              <div class="msg-content">{msg.content}</div>
+            {/if}
+            {#if msg.errorText}
+              <div class="msg-content error">{msg.errorText}</div>
+            {/if}
+          </div>
+        {/each}
+        {#if ws.builderGenerating && !ws.builderMessages.some(m => m.role === 'assistant' && !m.done)}
+          <div class="chat-msg assistant">
+            <div class="msg-role">Diseñador</div>
+            <div class="msg-content typing">Pensando…</div>
+          </div>
+        {/if}
+      </div>
+
+      <div class="chat-input-wrap">
+        <input
+          type="text"
+          bind:value={builderInput}
+          placeholder="Habla con el diseñador…"
+          onkeydown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendBuilderMessage(); } }}
+          disabled={ws.builderGenerating}
+        />
+        <button onclick={sendBuilderMessage} disabled={ws.builderGenerating || !builderInput.trim()}>
+          <svg viewBox="0 0 16 16" fill="currentColor"><path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11z"/></svg>
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- Left pane: Configurar form -->
-  <div class="builder-form" class:hidden={activeTab !== 'configure'}>
+  <div 
+    class="builder-form" 
+    class:hidden-mobile={activeTab !== 'configure'}
+    class:hidden-desktop={activeTab !== 'configure'}
+  >
+    <div class="left-pane-header">
+      <button type="button" class="left-tab-btn" class:active={activeTab === 'create'} onclick={() => activeTab = 'create'}>
+        Crear
+      </button>
+      <button type="button" class="left-tab-btn" class:active={activeTab === 'configure'} onclick={() => activeTab = 'configure'}>
+        Configurar
+      </button>
+    </div>
+
     <div class="form-header">
       <h3>Configurar</h3>
       {#if dirty}
@@ -406,7 +605,10 @@
   </div>
 
   <!-- Right pane: test/preview chat -->
-  <div class="builder-chat" class:hidden={activeTab !== 'preview'}>
+  <div 
+    class="builder-chat" 
+    class:hidden-mobile={activeTab !== 'preview'}
+  >
     <div class="chat-header">
       <h3>Preview</h3>
       <span class="preview-badge">Sin ejecución de herramientas</span>
@@ -644,8 +846,125 @@
     color: var(--accent);
   }
 
-  .builder-form.hidden, .builder-chat.hidden {
-    display: none !important;
+  /* Creator Chat Styles */
+  .builder-create {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    border-right: 1px solid var(--border);
+    background: var(--bg);
+  }
+  .creator-chat {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .chat-subtitle {
+    font-size: 11px;
+    color: var(--text-3);
+    font-weight: 400;
+    margin-top: 2px;
+  }
+  .thinking-box {
+    margin-bottom: 8px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: rgba(155, 135, 255, 0.04);
+    border-left: 2px solid rgba(155, 135, 255, 0.4);
+    max-width: 85%;
+    align-self: flex-start;
+  }
+  .thinking-header {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--accent);
+    margin-bottom: 4px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .thinking-content {
+    font-size: 12px;
+    color: var(--text-2);
+    font-style: italic;
+    line-height: 1.4;
+    white-space: pre-wrap;
+  }
+  .tool-calls-box {
+    margin-bottom: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    align-self: flex-start;
+  }
+  .tool-call-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--text-3);
+    background: var(--surface-2);
+    padding: 4px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    max-width: max-content;
+  }
+  .tool-call-status.running {
+    border-color: var(--accent-soft);
+    color: var(--accent);
+  }
+  .tool-call-status.done {
+    border-color: rgba(34, 197, 94, 0.2);
+    color: rgb(34, 197, 94);
+  }
+  .tool-icon {
+    font-size: 12px;
+  }
+  .msg-content.error {
+    background: rgba(239, 68, 68, 0.1) !important;
+    border: 1px solid rgba(239, 68, 68, 0.2);
+    color: rgb(239, 68, 68) !important;
+  }
+
+  @media (min-width: 901px) {
+    .left-pane-header {
+      display: flex;
+      border-bottom: 1px solid var(--border);
+      padding: 10px 20px;
+      gap: 12px;
+      background: var(--surface);
+      flex-shrink: 0;
+      align-items: center;
+    }
+    .left-tab-btn {
+      padding: 6px 12px;
+      border: none;
+      background: transparent;
+      color: var(--text-3);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      border-radius: var(--r-sm, 7px);
+      transition: all 0.15s ease;
+      font-family: inherit;
+    }
+    .left-tab-btn.active {
+      background: rgba(155, 135, 255, 0.12);
+      color: var(--accent);
+    }
+    
+    /* On desktop, right preview pane is always visible */
+    .builder-chat {
+      display: flex !important;
+    }
+    
+    /* Desktop visibility based on class settings */
+    .builder-create.hidden-desktop,
+    .builder-form.hidden-desktop {
+      display: none !important;
+    }
   }
 
   @media (max-width: 900px) {
@@ -655,7 +974,18 @@
     .builder-tabs {
       display: flex;
     }
-    .builder-form, .builder-chat {
+    
+    .left-pane-header {
+      display: none !important;
+    }
+    
+    .builder-create.hidden-mobile,
+    .builder-form.hidden-mobile,
+    .builder-chat.hidden-mobile {
+      display: none !important;
+    }
+    
+    .builder-create, .builder-form, .builder-chat {
       flex: 1;
       width: 100%;
       height: 100%;

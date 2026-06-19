@@ -985,9 +985,29 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
     )
 }
 
+pub fn build_builder_system_prompt(base_prompt: &str, skill_body: &str, draft_json: &str) -> String {
+    format!(
+        "{}\n\n## Agent builder skill\n{}\n\n## Current draft\n{}",
+        base_prompt, skill_body, draft_json
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_build_builder_system_prompt() {
+        let base = "base system prompt";
+        let skill = "builder skill body";
+        let draft = "{\"name\": \"agent\"}";
+        let res = build_builder_system_prompt(base, skill, draft);
+        assert!(res.contains(base));
+        assert!(res.contains("## Agent builder skill"));
+        assert!(res.contains(skill));
+        assert!(res.contains("## Current draft"));
+        assert!(res.contains(draft));
+    }
 
     #[test]
     fn test_available_host_tools_json_filtering() {
