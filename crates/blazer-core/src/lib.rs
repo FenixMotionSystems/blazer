@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod agent_profile;
+pub mod agent_def_file;
 pub mod away_summary;
 pub mod command_queue;
 pub mod compaction;
@@ -29,6 +30,7 @@ pub mod mock;
 
 pub use agent::*;
 pub use agent_profile::*;
+pub use agent_def_file::*;
 pub use away_summary::*;
 pub use blazer_common::llm;
 pub use command_queue::*;

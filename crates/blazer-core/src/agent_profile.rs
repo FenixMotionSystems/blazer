@@ -93,6 +93,16 @@ pub struct AgentDefinition {
     pub permission_mode: PermissionMode,
     pub max_iterations: Option<usize>,
     pub generation: GenerationConfig,
+    #[serde(default)]
+    pub recommended_model: Option<String>,
+    #[serde(default)]
+    pub tools_blocked: Vec<String>,
+    #[serde(default)]
+    pub conversation_starters: Vec<String>,
+    #[serde(default)]
+    pub knowledge: Vec<String>,
+    #[serde(default)]
+    pub mcp: Vec<String>,
 }
 
 pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
@@ -121,6 +131,11 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
                 enable_thinking: Some(false),
                 ..Default::default()
             },
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
         },
     );
 
@@ -147,6 +162,11 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
                 enable_thinking: Some(true),
                 ..Default::default()
             },
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
         },
     );
 
@@ -173,6 +193,11 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
                 enable_thinking: Some(true),
                 ..Default::default()
             },
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
         },
     );
 
@@ -200,6 +225,11 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
                 enable_thinking: Some(false),
                 ..Default::default()
             },
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
         },
     );
 
@@ -226,6 +256,11 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
                 enable_thinking: Some(false),
                 ..Default::default()
             },
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
         },
     );
 
@@ -251,6 +286,11 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
                 enable_thinking: Some(true),
                 ..Default::default()
             },
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
         },
     );
 
@@ -282,6 +322,11 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
                 enable_thinking: Some(true),
                 ..Default::default()
             },
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
         },
     );
 

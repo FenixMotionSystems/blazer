@@ -110,6 +110,10 @@ pub fn workspace_root_dir(base_dir: &Path) -> PathBuf {
     base_dir.join("workspaces").join(current_workspace_id())
 }
 
+pub fn project_assets_dir(base_dir: &Path) -> PathBuf {
+    workspace_root_dir(base_dir).join("assets")
+}
+
 pub fn workspace_sessions_dir(base_dir: &Path) -> PathBuf {
     workspace_root_dir(base_dir).join("sessions")
 }
@@ -163,6 +167,7 @@ pub async fn ensure_session_workspace(base_dir: &Path, session_id: &str) -> Resu
     fs::create_dir_all(root.join("logs")).await?;
     fs::create_dir_all(workspace_memory_dir(base_dir)).await?;
     fs::create_dir_all(global_memory_dir(base_dir)).await?;
+    fs::create_dir_all(project_assets_dir(base_dir)).await?;
     Ok(root)
 }
 
@@ -172,7 +177,7 @@ pub async fn save_uploads(
     mut multipart: Multipart,
 ) -> Result<UploadResponse> {
     let workspace_dir = ensure_session_workspace(base_dir, session_id).await?;
-    let attach_dir = workspace_dir.join("attachments");
+    let attach_dir = project_assets_dir(base_dir);
     let mut files = Vec::new();
 
     while let Some(field) = multipart.next_field().await? {
@@ -200,7 +205,7 @@ pub async fn save_base64_uploads(
     attachments: Vec<String>,
 ) -> Result<UploadResponse> {
     let workspace_dir = ensure_session_workspace(base_dir, session_id).await?;
-    let attach_dir = workspace_dir.join("attachments");
+    let attach_dir = project_assets_dir(base_dir);
     let mut files = Vec::new();
 
     for data_url in attachments {
@@ -264,9 +269,8 @@ async fn save_base64_item(
         original_name,
         stored_name,
         relative_path: format!(
-            "workspaces/{}/sessions/{}/attachments/{}",
+            "workspaces/{}/assets/{}",
             current_workspace_id(),
-            session_id,
             file_path
                 .file_name()
                 .and_then(|v| v.to_str())
@@ -300,7 +304,12 @@ pub async fn load_session_file(
     if !blazer_core::is_safe_session_id(file_id) {
         anyhow::bail!("invalid attachment id: {file_id}");
     }
-    let path = attachments_dir(base_dir, session_id).join(format!("{}.json", file_id));
+    let project_path = project_assets_dir(base_dir).join(format!("{}.json", file_id));
+    let path = if project_path.exists() {
+        project_path
+    } else {
+        attachments_dir(base_dir, session_id).join(format!("{}.json", file_id))
+    };
     let content = fs::read_to_string(&path)
         .await
         .with_context(|| format!("Attachment metadata not found: {}", path.display()))?;
@@ -314,23 +323,45 @@ pub async fn list_session_files(
     if !blazer_core::is_safe_session_id(session_id) {
         anyhow::bail!("invalid session id: {session_id}");
     }
-    let dir = attachments_dir(base_dir, session_id);
-    if !dir.exists() {
-        return Ok(Vec::new());
+    let mut files = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    let project_dir = project_assets_dir(base_dir);
+    if project_dir.exists() {
+        let mut entries = fs::read_dir(&project_dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&path).await {
+                if let Ok(record) = serde_json::from_str::<SessionFileRecord>(&text) {
+                    seen_ids.insert(record.id.clone());
+                    files.push(record);
+                }
+            }
+        }
     }
 
-    let mut entries = fs::read_dir(&dir).await?;
-    let mut files = Vec::new();
-    while let Some(entry) = entries.next_entry().await? {
-        let path = entry.path();
-        if path.extension().and_then(|value| value.to_str()) != Some("json") {
-            continue;
-        }
-        let text = fs::read_to_string(&path).await?;
-        if let Ok(record) = serde_json::from_str::<SessionFileRecord>(&text) {
-            files.push(record);
+    let dir = attachments_dir(base_dir, session_id);
+    if dir.exists() {
+        let mut entries = fs::read_dir(&dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&path).await {
+                if let Ok(record) = serde_json::from_str::<SessionFileRecord>(&text) {
+                    if !seen_ids.contains(&record.id) {
+                        seen_ids.insert(record.id.clone());
+                        files.push(record);
+                    }
+                }
+            }
         }
     }
+
     files.sort_by(|left, right| right.created_at.cmp(&left.created_at));
     Ok(files)
 }
@@ -792,9 +823,8 @@ async fn save_field(
         original_name,
         stored_name,
         relative_path: format!(
-            "workspaces/{}/sessions/{}/attachments/{}",
+            "workspaces/{}/assets/{}",
             current_workspace_id(),
-            session_id,
             file_path
                 .file_name()
                 .and_then(|value| value.to_str())
@@ -989,4 +1019,56 @@ fn truncate_preview(text: &str) -> String {
         "{}…",
         normalized.chars().take(400).collect::<String>().trim()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn project_assets_dir_is_workspace_level() {
+        let base = Path::new("/tmp/blazer-test");
+        let assets = project_assets_dir(base);
+        assert_eq!(
+            assets,
+            base.join("workspaces").join(current_workspace_id()).join("assets")
+        );
+    }
+
+    #[tokio::test]
+    async fn save_and_load_list_fallback() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let session_id = "session123";
+
+        // Create directories
+        std::fs::create_dir_all(project_assets_dir(base)).unwrap();
+        std::fs::create_dir_all(attachments_dir(base, session_id)).unwrap();
+
+        // Upload a file to project_assets_dir
+        let bytes = b"hello project asset";
+        let record = save_base64_item(&project_assets_dir(base), session_id, "data:text/plain;name=test.txt;base64,aGVsbG8gcHJvamVjdCBhc3NldA==").await.unwrap();
+
+        // Load should find it in project_assets_dir
+        let loaded = load_session_file(base, session_id, &record.id).await.unwrap();
+        assert_eq!(loaded.id, record.id);
+        assert_eq!(loaded.original_name, "test.txt");
+
+        // List should include it
+        let list = list_session_files(base, session_id).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, record.id);
+
+        // Create a legacy file directly in session attachments_dir
+        let legacy_record = save_base64_item(&attachments_dir(base, session_id), session_id, "data:text/plain;name=legacy.txt;base64,aGVsbG8gbGVnYWN5").await.unwrap();
+
+        // Load should fallback to attachments_dir
+        let loaded_legacy = load_session_file(base, session_id, &legacy_record.id).await.unwrap();
+        assert_eq!(loaded_legacy.id, legacy_record.id);
+
+        // List should include both project-scoped and legacy files
+        let list_both = list_session_files(base, session_id).await.unwrap();
+        assert_eq!(list_both.len(), 2);
+    }
 }

@@ -97,6 +97,7 @@ pub struct BackendProviderView {
     /// True when `context_size` is the generic fallback (no per-model entry).
     #[serde(default)]
     pub context_is_default: bool,
+    pub chat_selectable: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -119,6 +120,25 @@ pub struct BackendRoutesView {
     pub fim: BackendRouteView,
     pub vision: BackendRouteView,
     pub oracle: BackendRouteView,
+    pub ocr: BackendRouteView,
+    pub title: BackendRouteView,
+}
+
+pub fn chat_selectable_providers(
+    mut providers: Vec<BackendProviderView>,
+    routes: &BackendRoutesView,
+) -> Vec<BackendProviderView> {
+    for p in &mut providers {
+        let is_ocr_only = p.id == routes.ocr.provider_id;
+        let is_title_only = p.id == routes.title.provider_id;
+        let is_used_elsewhere = p.id == routes.agent.provider_id
+            || p.id == routes.fim.provider_id
+            || p.id == routes.vision.provider_id
+            || p.id == routes.oracle.provider_id;
+
+        p.chat_selectable = !((is_ocr_only || is_title_only) && !is_used_elsewhere);
+    }
+    providers
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -584,8 +604,43 @@ impl BackendManager {
                         .filter(|v| *v > 0)
                         .is_none()
                 },
+                chat_selectable: true,
             })
             .collect();
+
+        let ocr_handle = self.ocr_provider_handle().await?;
+        let title_handle = self.title_provider_handle().await?;
+
+        let routes_view = BackendRoutesView {
+            agent: Self::route_view("agent", None, &routes.agent),
+            fim: Self::route_view(
+                "fim",
+                routes.configured_fim_provider_id.clone(),
+                &routes.fim,
+            ),
+            vision: Self::route_view(
+                "vision",
+                routes.configured_vision_provider_id.clone(),
+                &routes.vision,
+            ),
+            oracle: Self::route_view(
+                "oracle",
+                routes.configured_oracle_provider_id.clone(),
+                &routes.oracle,
+            ),
+            ocr: Self::route_view(
+                "ocr",
+                configured_ocr_provider_id.clone(),
+                &ocr_handle,
+            ),
+            title: Self::route_view(
+                "title",
+                configured_title_provider_id.clone(),
+                &title_handle,
+            ),
+        };
+
+        let views = chat_selectable_providers(views, &routes_view);
 
         Ok(BackendStateView {
             active_provider_id: active_id.clone(),
@@ -603,24 +658,7 @@ impl BackendManager {
             configured_oracle_model,
             configured_ocr_model,
             configured_title_model,
-            routes: BackendRoutesView {
-                agent: Self::route_view("agent", None, &routes.agent),
-                fim: Self::route_view(
-                    "fim",
-                    routes.configured_fim_provider_id.clone(),
-                    &routes.fim,
-                ),
-                vision: Self::route_view(
-                    "vision",
-                    routes.configured_vision_provider_id.clone(),
-                    &routes.vision,
-                ),
-                oracle: Self::route_view(
-                    "oracle",
-                    routes.configured_oracle_provider_id.clone(),
-                    &routes.oracle,
-                ),
-            },
+            routes: routes_view,
             providers: views,
         })
     }
@@ -1816,5 +1854,68 @@ mod tests {
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);
         let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[test]
+    fn test_chat_selectable_providers_filtering() {
+        let route_view = |provider_id: &str| BackendRouteView {
+            route: String::new(),
+            configured_provider_id: None,
+            provider_id: provider_id.to_string(),
+            provider_label: String::new(),
+            provider_kind: String::new(),
+            base_url: String::new(),
+            model: None,
+            vision_supported: false,
+        };
+
+        let routes = BackendRoutesView {
+            agent: route_view("main-agent"),
+            fim: route_view("fim-model"),
+            vision: route_view("vision-model"),
+            oracle: route_view("oracle-model"),
+            ocr: route_view("ocr-only-model"),
+            title: route_view("title-only-model"),
+        };
+
+        let make_provider = |id: &str| BackendProviderView {
+            id: id.to_string(),
+            label: String::new(),
+            provider: String::new(),
+            source: ProviderSource::Local,
+            base_url: String::new(),
+            active_model: None,
+            models: vec![],
+            context_size: 2048,
+            model_context_sizes: std::collections::BTreeMap::new(),
+            reasoning_effort: None,
+            vision_supported: false,
+            api_key_configured: false,
+            api_key_env: None,
+            configured: true,
+            context_is_default: true,
+            chat_selectable: true,
+        };
+
+        let providers = vec![
+            make_provider("main-agent"),
+            make_provider("ocr-only-model"),
+            make_provider("title-only-model"),
+            make_provider("unused-model"),
+        ];
+
+        let result = chat_selectable_providers(providers, &routes);
+
+        let main_agent = result.iter().find(|p| p.id == "main-agent").unwrap();
+        assert!(main_agent.chat_selectable);
+
+        let ocr_only = result.iter().find(|p| p.id == "ocr-only-model").unwrap();
+        assert!(!ocr_only.chat_selectable);
+
+        let title_only = result.iter().find(|p| p.id == "title-only-model").unwrap();
+        assert!(!title_only.chat_selectable);
+
+        let unused = result.iter().find(|p| p.id == "unused-model").unwrap();
+        assert!(unused.chat_selectable);
     }
 }

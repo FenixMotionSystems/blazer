@@ -45,6 +45,7 @@ use tracing::{debug, error, info, warn};
 
 mod api_auth;
 mod backend;
+mod agentes;
 mod coder;
 mod config;
 mod files;
@@ -4708,25 +4709,50 @@ async fn handle_client_message(
 
             let (agent_tx, mut agent_rx) = mpsc::channel::<AgentMessage>(64);
             let backend_routes = state.backend.route_handles().await?;
-            let active_backend = match provider_id.as_deref() {
-                Some(pid) if !pid.trim().is_empty() => {
-                    match state
-                        .backend
-                        .provider_handle_for(pid, model.as_deref())
-                        .await
-                    {
+
+            let current_project_root = current_project_root();
+            let project_agent = current_project_root
+                .as_ref()
+                .and_then(|p| agentes::load_project_agent(p));
+
+            let client_has_specified_model = (provider_id.is_some() && !provider_id.as_ref().unwrap().trim().is_empty())
+                || (model.is_some() && !model.as_ref().unwrap().trim().is_empty());
+
+            let active_backend = if client_has_specified_model {
+                let pid = provider_id.as_deref().unwrap_or("");
+                match state
+                    .backend
+                    .provider_handle_for(pid, model.as_deref())
+                    .await
+                {
+                    Ok(h) => h,
+                    Err(e) => {
+                        tracing::warn!(
+                            "requested provider '{}' unresolved ({}); using active",
+                            pid,
+                            e
+                        );
+                        backend_routes.agent.clone()
+                    }
+                }
+            } else if let Some(ref agent) = project_agent {
+                if let Some(ref rec_model) = agent.recommended_model {
+                    match state.backend.provider_handle_for(rec_model, None).await {
                         Ok(h) => h,
                         Err(e) => {
                             tracing::warn!(
-                                "requested provider '{}' unresolved ({}); using active",
-                                pid,
+                                "recommended project agent model '{}' unresolved ({}); using active",
+                                rec_model,
                                 e
                             );
                             backend_routes.agent.clone()
                         }
                     }
+                } else {
+                    backend_routes.agent.clone()
                 }
-                _ => backend_routes.agent.clone(),
+            } else {
+                backend_routes.agent.clone()
             };
             let provider = Arc::clone(&active_backend.client);
             let session_store_dir = sessions_dir_for_surface(&state.config, Some(resolved_surface));
@@ -4782,8 +4808,7 @@ async fn handle_client_message(
 
             // Determine early whether the agent model has native vision support,
             // so we can route uploaded images accordingly before building the agent.
-            let agent_has_native_vision_early = backend_routes
-                .agent
+            let agent_has_native_vision_early = active_backend
                 .config
                 .vision_supported_for_active_model();
 
@@ -4847,7 +4872,6 @@ async fn handle_client_message(
                 crate::files::session_workspace_dir(&worktrees_root, &session_id);
             // Ensure workspace subdirectories (attachments, artifacts, scratch, logs) exist
             let _ = crate::files::ensure_session_workspace(&worktrees_root, &session_id).await;
-            let current_project_root = current_project_root();
             let restrict_web_chat = matches!(resolved_surface, ClientSurface::Web)
                 && matches!(resolved_workload, PromptWorkload::Chat);
             let prompt_workspace_root = if restrict_web_chat {
@@ -4859,7 +4883,7 @@ async fn handle_client_message(
                     .or_else(|| current_project_root.as_deref())
             };
 
-            let system_prompt = append_runtime_context(
+            let mut system_prompt = append_runtime_context(
                 prompt_for(
                     &state.config,
                     resolved_surface,
@@ -4870,6 +4894,12 @@ async fn handle_client_message(
                 ),
                 canvas_runtime_context(client_context.as_ref()),
             );
+            if let Some(ref agent) = project_agent {
+                if !agent.system_prompt.trim().is_empty() {
+                    system_prompt.push_str("\n\n");
+                    system_prompt.push_str(agent.system_prompt.trim());
+                }
+            }
 
             // Web chat: ensure an isolated runner workspace for this session (if a
             // runner is configured) so workspace_exec runs in the sidecar's jail.
@@ -4912,6 +4942,10 @@ async fn handle_client_message(
             } else {
                 None
             };
+            let blocked_tools = project_agent
+                .as_ref()
+                .map(|a| a.tools_blocked.as_slice())
+                .unwrap_or(&[]);
             let host_capabilities_manifest = build_host_capabilities_manifest(
                 &state.config,
                 &backend_routes,
@@ -4924,6 +4958,7 @@ async fn handle_client_message(
                 runner_doc.as_deref(),
                 runner_consolidation.as_deref(),
                 attachments_catalog,
+                blocked_tools,
             );
             let host_capabilities_prompt_hint =
                 build_host_capabilities_prompt_hint(&host_capabilities_manifest);
@@ -4981,6 +5016,12 @@ async fn handle_client_message(
                 "ask" => builder.permission_mode(PermissionMode::Ask),
                 _ => builder,
             };
+            if let Some(ref agent) = project_agent {
+                if agent.permission_mode != PermissionMode::Default {
+                    builder = builder.permission_mode(agent.permission_mode.clone());
+                }
+                builder = builder.profile_generation_override(agent.generation.clone());
+            }
             // Wire model/provider metadata for JSONL persistence
             if let Some(ref mn) = active_backend.config.model_name {
                 builder = builder.model_name(mn.clone());

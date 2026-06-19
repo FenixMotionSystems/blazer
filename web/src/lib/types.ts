@@ -59,6 +59,7 @@ export interface BackendProvider {
   apiKeyConfigured: boolean;
   apiKeyEnv?:       string;
   configured?:      boolean;
+  chatSelectable?:  boolean;
 }
 
 export interface BackendState {

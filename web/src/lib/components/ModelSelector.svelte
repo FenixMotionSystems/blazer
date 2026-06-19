@@ -24,13 +24,7 @@
   );
   const selectableProviders = $derived(
     conn.backend?.providers.filter((provider) => {
-      // The dedicated OCR provider (e.g. glm-ocr) is a text-extraction
-      // endpoint, not a chat model — never offer it in the chat picker,
-      // unless it also happens to be the active agent provider.
-      const isOcrOnly =
-        provider.id === conn.backend?.configuredOcrProviderId &&
-        provider.id !== conn.backend?.activeProviderId;
-      if (isOcrOnly) return false;
+      if (provider.chatSelectable === false) return false;
       return provider.configured !== false || provider.id === conn.backend?.activeProviderId;
     }) ?? []
   );

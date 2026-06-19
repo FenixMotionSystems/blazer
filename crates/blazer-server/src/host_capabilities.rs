@@ -149,6 +149,7 @@ fn available_host_tools_json(
     vision_supported: bool,
     has_mcp: bool,
     has_oracle: bool,
+    blocked_tools: &[String],
 ) -> Vec<Value> {
     let restrict_web_chat =
         matches!(surface, ClientSurface::Web) && workload == PromptWorkload::Chat;
@@ -239,6 +240,7 @@ fn available_host_tools_json(
             ToolType::McpCall => has_mcp,
             _ => true,
         })
+        .filter(|tool| !blocked_tools.contains(&tool.name().to_string()))
         .map(|tool| {
             let guidance = tool.guidance();
             json!({
@@ -337,6 +339,7 @@ pub fn build_host_capabilities_manifest(
     // Catalog of session attachments (id, name, kind, size) — injected so the model
     // knows what files it can pull with workspace_put_attachment.
     available_attachments: Option<Value>,
+    blocked_tools: &[String],
 ) -> Value {
     let backend = &routes.agent;
     let fim_backend = &routes.fim;
@@ -478,6 +481,7 @@ pub fn build_host_capabilities_manifest(
         vision_backend.config.vision_supported_for_active_model(),
         has_mcp,
         has_oracle,
+        blocked_tools,
     );
 
     let mut manifest = json!({
@@ -979,4 +983,29 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
         "This run is server-managed. If you need exact host details, call host_capabilities(topic?: str).\nAgent backend: {} / {}.\nFIM backend model: {}.\nVision backend model: {}.\nPreferred generated-file area: {}.\nUploaded inputs for this session live under: {}.\nIsolation mode: {} (bubblewrap available: {}).\nUseful detail topics: tools, workspace, storage, attachments, artifacts, memory, git, mcp, policy, backend.\nDo not assume VM-grade isolation unless host_capabilities explicitly says so.{}{}{}",
         provider, model, fim_model, vision_model, artifacts_dir, attachments_dir, isolation_mode, bubblewrap_available, workspace_hint, git_hint, mcp_hint
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_available_host_tools_json_filtering() {
+        let blocked = vec!["web_fetch".to_string(), "bash".to_string()];
+        let tools = available_host_tools_json(
+            ClientSurface::Tui,
+            PromptWorkload::Chat,
+            true, // allow_outbound_api
+            true, // vision_supported
+            false, // has_mcp
+            false, // has_oracle
+            &blocked,
+        );
+
+        for tool in tools {
+            let id = tool.get("id").unwrap().as_str().unwrap();
+            assert_ne!(id, "web_fetch");
+            assert_ne!(id, "bash");
+        }
+    }
 }
