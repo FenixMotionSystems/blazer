@@ -210,13 +210,16 @@
 
   function closeCanvas() {
     // Don't clear content — keep last canvas for reopening
-    ensureCanvasState().active = false;
+    const canvas = ensureCanvasState();
+    canvas.active = false;
+    canvas.userClosed = true;
   }
 
   function selectCanvas(id: string) {
     const canvas = ensureCanvasState();
     canvas.activeCanvasId = id;
     canvas.active = true;
+    canvas.userClosed = false;
   }
 
   type CanvasCardInfo = {
@@ -280,6 +283,7 @@
     canvas.activeCanvasId = snapshot.id;
     canvas.viewMode = card.type === 'code' ? 'code' : 'preview';
     canvas.active = true;
+    canvas.userClosed = false;
   }
 
   function openCanvasFromChatMessage(msg: { role: string; content: string }) {
@@ -305,8 +309,8 @@
     if (msg.role === 'user') {
       c = c.replace(/^\[CANVAS_ACTIVE\]\s*/, '');
     }
-    // Strip canvas blocks from assistant messages (markers + HTML content between them)
-    c = c.replace(/:::canvas[^\n]*\n[\s\S]*?:::end/g, '');
+    // Strip canvas blocks from assistant messages (markers + HTML content between them, both complete and incomplete)
+    c = c.replace(/:::(?:canvas|canvasedit)[^\n]*\n[\s\S]*?(?::::end|$)/g, '');
     return c.trim();
   }
   function onKeydown(e: KeyboardEvent) {

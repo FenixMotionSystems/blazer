@@ -114,7 +114,9 @@ function upsertCanvas(
     _canvasGeneratedContent.set(target.id, content);
   }
   canvas.activeCanvasId = target.id;
-  canvas.active = true;
+  if (!canvas.userClosed) {
+    canvas.active = true;
+  }
   return target;
 }
 
@@ -224,7 +226,9 @@ function applyCanvasEdit(edit: ParsedCanvasEditState): void {
   target.content = result.content;
   if (edit.language) target.language = edit.language;
   canvas.activeCanvasId = target.id;
-  canvas.active = true;
+  if (!canvas.userClosed) {
+    canvas.active = true;
+  }
   canvas.viewMode = target.type === 'code' ? 'code' : 'preview';
   _canvasGeneratedContent.set(target.id, target.content);
 }
@@ -252,7 +256,8 @@ function rollingContextSummary(omitted: ChatMessage[]): { role: 'assistant'; con
   const lines = [header];
 
   for (const message of omitted.slice(-6)) {
-    const snippet = truncate(message.content, 160);
+    const cleanMsgContent = message.content.replace(/:::(?:canvas|canvasedit)[^\n]*\n[\s\S]*?(?::::end|$)/g, '').trim();
+    const snippet = truncate(cleanMsgContent, 160);
     if (!snippet) continue;
     const role = message.role === 'assistant'
       ? (app.locale === 'en' ? 'assistant' : 'asistente')
@@ -549,7 +554,8 @@ async function maybeGenerateSessionMetadata(sessionId: string | null): Promise<v
     || !session.title
     || session.title === defaultSessionTitle()
     || session.title === rawFallbackTitle;
-  const shouldResummarize = !session?.preview || session.preview === truncate(firstAssistant.content, 120);
+  const cleanFirstAssistant = firstAssistant.content.replace(/:::(?:canvas|canvasedit)[^\n]*\n[\s\S]*?(?::::end|$)/g, '').trim();
+  const shouldResummarize = !session?.preview || session.preview === truncate(cleanFirstAssistant, 120);
   if (!shouldRetitle && !shouldResummarize) return;
 
   _labelingSessions.add(sessionId);
@@ -558,8 +564,8 @@ async function maybeGenerateSessionMetadata(sessionId: string | null): Promise<v
       ? 'You generate chat metadata. Return EXACTLY this XML and nothing else: <META><TITLE>short chat title, 2 to 6 words, no quotes</TITLE><SUMMARY>one-line summary, max 90 characters</SUMMARY></META>'
       : 'Generas metadatos de conversación. Devuelve EXACTAMENTE este XML y nada más: <META><TITLE>título corto del chat, 2 a 6 palabras, sin comillas</TITLE><SUMMARY>resumen de una sola línea, máximo 90 caracteres</SUMMARY></META>';
     const prompt = app.locale === 'en'
-      ? `User asked:\n${truncate(firstUser.content, 500)}\n\nAssistant replied:\n${truncate(firstAssistant.content, 700)}`
-      : `El usuario preguntó:\n${truncate(firstUser.content, 500)}\n\nEl asistente respondió:\n${truncate(firstAssistant.content, 700)}`;
+      ? `User asked:\n${truncate(firstUser.content, 500)}\n\nAssistant replied:\n${truncate(cleanFirstAssistant, 700)}`
+      : `El usuario preguntó:\n${truncate(firstUser.content, 500)}\n\nEl asistente respondió:\n${truncate(cleanFirstAssistant, 700)}`;
 
     const raw = await runMetadataCompletion(system, prompt);
     const titleRaw = extractTag(raw, 'TITLE');
@@ -573,12 +579,12 @@ async function maybeGenerateSessionMetadata(sessionId: string | null): Promise<v
 
     setChatSessionMetadata(sessionId, {
       title: title || rawFallbackTitle || defaultSessionTitle(),
-      preview: summary || truncate(firstAssistant.content, 120),
+      preview: summary || truncate(cleanFirstAssistant, 120),
     });
     updateServerSessionMetadata(
       sessionId,
       title || rawFallbackTitle || defaultSessionTitle(),
-      summary || truncate(firstAssistant.content, 120),
+      summary || truncate(cleanFirstAssistant, 120),
     );
   } catch {
     // Session metadata is best-effort only.
@@ -684,6 +690,8 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
   _needsAssistantRollover = false;
   _canvasParser.reset();
   _canvasGeneratedContent.clear();
+  const canvas = ensureCanvasState();
+  canvas.userClosed = false;
   addUserMessage(content, attachments);
   updateActiveChatSession();
   _generatingSessionId = app.activeChatId;
@@ -1285,7 +1293,9 @@ function routeChunk(raw: string): void {
   if (_canvasParser.inCanvas || _canvasParser.hasCanvasContent) {
     const canvas = ensureCanvasState();
     const cs = _canvasParser.state;
-    canvas.active = cs.active || canvas.active;
+    if (!canvas.userClosed) {
+      canvas.active = cs.active || canvas.active;
+    }
 
     const title = cs.title || 'Canvas';
     const type = normalizeCanvasType(cs.type);
@@ -1298,7 +1308,9 @@ function routeChunk(raw: string): void {
         language: cs.language,
         content: '',
       }, { clearGenerated: true });
-      canvas.viewMode = 'code';
+      if (!canvas.userClosed) {
+        canvas.viewMode = 'code';
+      }
     } else if (target) {
       canvas.activeCanvasId = target.id;
     }
@@ -1324,14 +1336,11 @@ function routeChunk(raw: string): void {
     applyCanvasEdit(edit);
   }
 
-  // If the entire chunk was consumed by canvas/canvas edit, nothing goes to chat
-  if (chatContent.length === 0 && (_canvasParser.inCanvas || _canvasParser.inCanvasEdit || _canvasParser.hasCanvasContent)) return;
-
   // Ensure there's an open assistant message to write into
   let msg = ensureAssistantStreamMessage();
 
   // Prepend any buffered partial <think>/</ think> tag from previous chunk
-  let rest = _thinkTagBuffer + chatContent;
+  let rest = _thinkTagBuffer + raw;
   _thinkTagBuffer = '';
   while (rest.length > 0) {
     if (!_inThinking) {

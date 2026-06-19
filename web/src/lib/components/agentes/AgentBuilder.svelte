@@ -22,6 +22,7 @@
 
   let selectedSlug = $state<string>('');
   let newProjectName = $state<string>('');
+  let activeTab = $state<'configure' | 'preview'>('configure');
 
   const project = $derived(
     selectedSlug && selectedSlug !== 'NEW_PROJECT'
@@ -271,8 +272,18 @@
 </script>
 
 <div class="agent-builder">
+  <!-- Tab selector for mobile/narrow viewports -->
+  <div class="builder-tabs">
+    <button type="button" class="tab-btn" class:active={activeTab === 'configure'} onclick={() => activeTab = 'configure'}>
+      Configurar
+    </button>
+    <button type="button" class="tab-btn" class:active={activeTab === 'preview'} onclick={() => activeTab = 'preview'}>
+      Probar agente
+    </button>
+  </div>
+
   <!-- Left pane: Configurar form -->
-  <div class="builder-form">
+  <div class="builder-form" class:hidden={activeTab !== 'configure'}>
     <div class="form-header">
       <h3>Configurar</h3>
       {#if dirty}
@@ -395,7 +406,7 @@
   </div>
 
   <!-- Right pane: test/preview chat -->
-  <div class="builder-chat">
+  <div class="builder-chat" class:hidden={activeTab !== 'preview'}>
     <div class="chat-header">
       <h3>Preview</h3>
       <span class="preview-badge">Sin ejecución de herramientas</span>
@@ -606,4 +617,49 @@
   .chat-input-wrap button:hover { filter: brightness(1.1); }
   .chat-input-wrap button:disabled { opacity: 0.4; cursor: not-allowed; }
   .chat-input-wrap button svg { width: 14px; height: 14px; }
+  /* Tabs for mobile */
+  .builder-tabs {
+    display: none;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+    padding: 6px;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .tab-btn {
+    flex: 1;
+    padding: 8px 16px;
+    border: none;
+    background: transparent;
+    color: var(--text-3);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    border-radius: var(--r-sm, 7px);
+    transition: all 0.15s ease;
+    font-family: inherit;
+  }
+  .tab-btn.active {
+    background: rgba(155, 135, 255, 0.12);
+    color: var(--accent);
+  }
+
+  .builder-form.hidden, .builder-chat.hidden {
+    display: none !important;
+  }
+
+  @media (max-width: 900px) {
+    .agent-builder {
+      flex-direction: column;
+    }
+    .builder-tabs {
+      display: flex;
+    }
+    .builder-form, .builder-chat {
+      flex: 1;
+      width: 100%;
+      height: 100%;
+      border-right: none;
+    }
+  }
 </style>

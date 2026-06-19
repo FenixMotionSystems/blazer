@@ -242,12 +242,14 @@
           const canvas = ensureCanvasState();
           if (canvas.active) {
             canvas.active = false;
+            canvas.userClosed = true;
           } else {
             // Reopen last canvas or create empty state
             if (canvas.canvases.length > 0 && !canvas.activeCanvasId) {
               canvas.activeCanvasId = canvas.canvases[canvas.canvases.length - 1].id;
             }
             canvas.active = true;
+            canvas.userClosed = false;
           }
         }}
       >
@@ -259,14 +261,6 @@
         </svg>
         Canvas
       </button>
-      {#if app.incognito}
-        <div class="inco-indicator">
-          <svg viewBox="0 0 16 16" fill="currentColor">
-            <path d="M7.5 1A5.5 5.5 0 0 0 2 6.5C2 9.5 4.5 12 7.5 12s5.5-2.5 5.5-5.5A5.5 5.5 0 0 0 7.5 1zm3.7.8a4.5 4.5 0 1 1-7.4 0 4.5 4.5 0 0 1 7.4 0zM8 8.5a.5.5 0 0 1-1 0V4a.5.5 0 0 1 1 0v4.5zM7.5 10a.5.5 0 1 1 0-1 .5.5 0 0 1 0 1z"/>
-          </svg>
-          {copy.incognito}
-        </div>
-      {/if}
     </div>
 
     <!-- Pending attachments -->
@@ -374,15 +368,6 @@
   box-shadow: 0 0 20px rgba(155,135,255,0.06);
 }
 
-.inco-indicator {
-  margin-left: auto;
-  display: flex; align-items: center; gap: 4px;
-  padding: 3px 8px; border-radius: 4px;
-  background: rgba(155,135,255,0.1);
-  color: #a78bfa; font-size: 10px; font-weight: 700;
-  text-transform: uppercase; letter-spacing: 0.5px;
-}
-.inco-indicator svg { width: 10px; height: 10px; }
 
 .toolbar {
   display: flex; align-items: center; gap: 8px;

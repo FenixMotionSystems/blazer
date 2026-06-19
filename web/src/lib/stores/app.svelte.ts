@@ -313,8 +313,11 @@ function buildSessionSummary(id: string, messages: ChatMessage[], existing?: Cha
   const title = (existing?.title && existing.title !== defaultTitle && existing.title !== rawFallbackTitle)
     ? existing.title
     : (rawFallbackTitle || defaultTitle);
-  const preview = lastMeaningful?.content?.trim().slice(0, 120)
-    || firstUser?.content?.trim().slice(0, 120)
+
+  const cleanLastContent = (lastMeaningful?.content ?? '').replace(/:::(?:canvas|canvasedit)[^\n]*\n[\s\S]*?(?::::end|$)/g, '').trim();
+  const cleanFirstUserContent = (firstUser?.content ?? '').trim();
+  const preview = cleanLastContent.slice(0, 120)
+    || cleanFirstUserContent.slice(0, 120)
     || existing?.preview
     || '';
   const lastAt = lastMeaningful?.timestamp || existing?.lastAt || now();

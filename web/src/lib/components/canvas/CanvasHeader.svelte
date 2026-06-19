@@ -14,31 +14,27 @@
   const current = $derived(activeCanvas(canvas));
   let menuOpen = $state(false);
   const languageLabel = $derived((current?.language || current?.type || 'html').toUpperCase());
+
+  function handleTitleClick(e: MouseEvent) {
+    if (canvas.canvases.length <= 1) return;
+    const selection = window.getSelection();
+    if (selection && selection.toString().trim().length > 0) {
+      // User is selecting text, do not toggle the dropdown
+      return;
+    }
+    menuOpen = !menuOpen;
+  }
 </script>
 
 <div class="canvas-header">
   <div class="ch-left">
-    <div class="ch-icon">
-      <svg viewBox="0 0 16 16" fill="currentColor">
-        <rect x="2" y="2" width="5" height="5" rx="1" />
-        <rect x="9" y="2" width="5" height="5" rx="1" />
-        <rect x="2" y="9" width="5" height="5" rx="1" />
-        <rect x="9" y="9" width="5" height="5" rx="1" />
-      </svg>
-    </div>
-    <span class="ch-brand">Canvas</span>
-    <span class="ch-type">{languageLabel}</span>
-    <span class="ch-title">{current?.title || 'Sin título'}</span>
-
-    {#if canvas.canvases.length > 1}
-      <div class="ch-selector">
-        <button class="ch-sel-btn" onclick={() => menuOpen = !menuOpen}>
-          {canvas.canvases.length} canvases
-          <svg viewBox="0 0 16 16" fill="currentColor" class="ch-chevron"><path d="M1.646 4.646a.5.5 0 0 1 .708 0L8 10.293l5.646-5.647a.5.5 0 0 1 .708.708l-6 6a.5.5 0 0 1-.708 0l-6-6a.5.5 0 0 1 0-.708z"/></svg>
-        </button>
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="ch-title-wrap" class:clickable={canvas.canvases.length > 1} onclick={handleTitleClick}>
+      <span class="ch-title">{current?.title || 'Sin título'}</span>
+      {#if canvas.canvases.length > 1}
+        <svg viewBox="0 0 16 16" fill="currentColor" class="ch-title-chevron" class:open={menuOpen}><path d="M1.646 4.646a.5.5 0 0 1 .708 0L8 10.293l5.646-5.647a.5.5 0 0 1 .708.708l-6 6a.5.5 0 0 1-.708 0l-6-6a.5.5 0 0 1 0-.708z"/></svg>
         {#if menuOpen}
-          <!-- svelte-ignore a11y_click_events_have_key_events -->
-          <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div class="ch-dropdown" onclick={() => menuOpen = false}>
             {#each canvas.canvases as c}
               <button
@@ -52,13 +48,12 @@
             {/each}
           </div>
         {/if}
-      </div>
-    {/if}
+      {/if}
+    </div>
+
+    <span class="ch-type">{languageLabel}</span>
   </div>
   <div class="ch-right">
-    <button class="ch-tab mobile-chat-toggle" onclick={() => app.mobileCanvasView = 'chat'}>
-      Ver Chat
-    </button>
     <div class="ch-toggle">
       <button
         class="ch-tab"
@@ -97,20 +92,37 @@
     z-index: 10;
   }
   .ch-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  .ch-icon { width: 18px; height: 18px; color: var(--accent, #9b87ff); flex-shrink: 0; }
-  .ch-icon svg { width: 100%; height: 100%; }
-  .ch-brand { font-size: 13px; font-weight: 700; color: var(--text, #e0e0e0); white-space: nowrap; }
   .ch-title { font-size: 12px; font-weight: 500; color: var(--text-2, #a1a1aa); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 220px; }
   .ch-type { font-size: 11px; color: var(--text-3, #666); background: color-mix(in srgb, var(--surface-2, #252538) 80%, transparent); padding: 2px 6px; border-radius: var(--r-xs, 5px); letter-spacing: 0; flex-shrink: 0; }
 
-  .ch-selector { position: relative; flex-shrink: 0; }
-  .ch-sel-btn {
-    display: flex; align-items: center; gap: 4px;
-    padding: 3px 8px; border-radius: 5px; background: var(--surface-2);
-    border: 1px solid var(--border-2); color: var(--text-2);
-    font-size: 11px; cursor: pointer; font-family: inherit;
+  .ch-title-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    user-select: text;
   }
-  .ch-chevron { width: 10px; height: 10px; }
+  .ch-title-wrap.clickable {
+    cursor: pointer;
+  }
+  .ch-title-wrap.clickable:hover .ch-title {
+    color: var(--text, #e0e0e0);
+  }
+  .ch-title-chevron {
+    width: 10px;
+    height: 10px;
+    color: var(--text-3, #666);
+    flex-shrink: 0;
+    transition: transform 0.2s ease, color 0.15s ease;
+  }
+  .ch-title-chevron.open {
+    transform: rotate(180deg);
+  }
+  .ch-title-wrap.clickable:hover .ch-title-chevron {
+    color: var(--text-2, #a1a1aa);
+  }
+
   .ch-dropdown {
     position: absolute; top: 100%; left: 0; margin-top: 4px;
     background: var(--surface, #1e1e2e); border: 1px solid var(--border-2);
@@ -145,17 +157,10 @@
   .ch-icon-btn:disabled { opacity: 0.35; cursor: default; }
   .ch-icon-btn svg { width: 14px; height: 14px; }
 
-  .mobile-chat-toggle {
-    display: none;
-  }
   @media (max-width: 768px) {
-    .mobile-chat-toggle {
-      display: inline-block;
-      background: var(--accent);
-      color: #fff;
-      border-radius: var(--r-sm, 7px);
-      font-weight: 600;
-      padding: 5px 10px;
+    .ch-title {
+      max-width: 120px;
     }
   }
 </style>
+
