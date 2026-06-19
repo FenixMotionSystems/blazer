@@ -65,6 +65,14 @@
     });
   });
 
+  // Loose/general sessions = top-level sessions not inside any project.
+  // (At the top level there is no active project; we exclude any session that
+  // belongs to a project so it isn't duplicated under "Recientes".)
+  const looseSessions = $derived.by(() => {
+    const inProject = new Set(app.projects.flatMap((p) => p.sessions.map((s) => s.id)));
+    return filteredChatSessions.filter((s) => !inProject.has(s.id));
+  });
+
   $effect(() => {
     void app.chatSearchFocusNonce;
     if (app.mode !== 'chat') return;
@@ -256,6 +264,54 @@
       </div>
 
       <div class="sessions-list">
+        {#snippet sessionRow(sess)}
+          <!-- svelte-ignore a11y_click_events_have_key_events -->
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            class="sess-item"
+            class:active={app.activeChatId === sess.id}
+            onclick={() => openSession(sess.id)}
+          >
+            <span class="sess-dot dot-dim"></span>
+            <span class="sess-title">{sess.title}</span>
+            {#if app.generatingSessions.has(sess.id)}
+              <span class="generating-dot" title="Generando...">●</span>
+            {/if}
+            <span class="sess-time" title={sess.lastAt}>
+              {(() => {
+                if (!sess.lastAt) return '';
+                const d = new Date(sess.lastAt);
+                if (isNaN(d.getTime())) return '';
+                const now = new Date();
+                const todayStr = now.toDateString();
+                const yesterday = new Date(now);
+                yesterday.setDate(now.getDate() - 1);
+                const dStr = d.toDateString();
+                const locale = app.locale === 'en' ? 'en-US' : 'es-ES';
+                const timePart = d.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
+                if (dStr === todayStr) {
+                  return timePart;
+                } else if (dStr === yesterday.toDateString()) {
+                  return app.locale === 'en' ? 'yesterday' : 'ayer';
+                } else {
+                  const day = String(d.getDate()).padStart(2, '0');
+                  const month = String(d.getMonth() + 1).padStart(2, '0');
+                  return `${day}/${month} ${timePart}`;
+                }
+              })()}
+            </span>
+            {#if sess.preview}
+              <span class="sess-preview">{sess.preview}</span>
+            {/if}
+            <button class="sess-del" onclick={(e) => deleteSession(sess.id, e)} title="Delete chat">
+              <svg viewBox="0 0 16 16" fill="currentColor">
+                <path d="M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm2.5 0a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0V6z"/>
+                <path fill-rule="evenodd" d="M14.5 3a1 1 0 0 1-1 1H13v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4h-.5a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1H6a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1h3.5a1 1 0 0 1 1 1v1zM4.118 4 4 4.059V13a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V4.059L11.882 4H4.118zM2.5 3V2h11v1h-11z"/>
+              </svg>
+            </button>
+          </div>
+        {/snippet}
+
         {#if activeProject}
           <!-- Inside a project: show its sessions -->
           {#if filteredChatSessions.length > 0}
@@ -336,76 +392,22 @@
                 <span class="sess-time">{project.sessions.length}</span>
               </div>
             {/each}
-          {:else if showProjectsView}
+          {/if}
+          {#if looseSessions.length > 0}
+            <div class="list-label">{copy.recent}</div>
+            {#each looseSessions as sess (sess.id)}
+              {@render sessionRow(sess)}
+            {/each}
+          {/if}
+          {#if (!showProjectsView || app.projects.length === 0) && looseSessions.length === 0}
             <div class="empty-state">
               <div class="empty-icon">
                 <svg viewBox="0 0 16 16" fill="currentColor">
-                  <path d="M1 2.828c.885-.37 2.154-.769 3.388-.893 1.33-.134 2.458.063 3.112.752v9.746c-.935-.53-2.12-.603-3.213-.493-1.18.12-2.37.461-3.287.811V2.828zm7.5-.141c.654-.689 1.782-.886 3.112-.752 1.234.124 2.503.523 3.388.893v9.923c-.918-.35-2.107-.692-3.287-.81-1.094-.111-2.278-.039-3.213.492V2.687zM8 1.783C7.015.936 5.587.81 4.287.94c-1.514.153-3.042.672-3.994 1.105A.5.5 0 0 0 0 2.5v11a.5.5 0 0 0 .707.352c.882-.4 2.303-.881 3.68-1.02 1.409-.142 2.59.087 3.223.877a.5.5 0 0 0 .78 0c.633-.79 1.814-1.019 3.222-.877 1.378.139 2.8.62 3.681 1.02A.5.5 0 0 0 16 13.5v-11a.5.5 0 0 0-.293-.455c-.952-.433-2.48-.952-3.994-1.105C10.413.809 8.985.936 8 1.783z"/>
+                  <path d="M2.678 11.894a1 1 0 0 1 .287.801 10.97 10.97 0 0 1-.398 2c1.395-.323 2.247-.697 2.634-.893a1 1 0 0 1 .71-.074A8.06 8.06 0 0 0 8 14c3.996 0 7-2.807 7-6 0-3.192-3.004-6-7-6S1 4.808 1 8c0 1.468.617 2.83 1.678 3.894z"/>
                 </svg>
               </div>
-              <span>{copy.noProjects ?? 'Sin proyectos'}</span>
+              <span>{app.chatSearchQuery.trim() ? copy.noSearchMatches : copy.noConversations}</span>
             </div>
-          {:else}
-            <!-- Fallback: flat session list (no server mode or projects not loaded) -->
-            {#if filteredChatSessions.length > 0}
-              <div class="list-label">{copy.recent}</div>
-              {#each filteredChatSessions as sess (sess.id)}
-                <!-- svelte-ignore a11y_click_events_have_key_events -->
-                <!-- svelte-ignore a11y_no_static_element_interactions -->
-                <div
-                  class="sess-item"
-                  class:active={app.activeChatId === sess.id}
-                  onclick={() => openSession(sess.id)}
-                >
-                  <span class="sess-dot dot-dim"></span>
-                  <span class="sess-title">{sess.title}</span>
-                  {#if app.generatingSessions.has(sess.id)}
-                    <span class="generating-dot" title="Generando...">●</span>
-                  {/if}
-                  <span class="sess-time" title={sess.lastAt}>
-                    {(() => {
-                      if (!sess.lastAt) return '';
-                      const d = new Date(sess.lastAt);
-                      if (isNaN(d.getTime())) return '';
-                      const now = new Date();
-                      const todayStr = now.toDateString();
-                      const yesterday = new Date(now);
-                      yesterday.setDate(now.getDate() - 1);
-                      const dStr = d.toDateString();
-                      const locale = app.locale === 'en' ? 'en-US' : 'es-ES';
-                      const timePart = d.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
-                      if (dStr === todayStr) {
-                        return timePart;
-                      } else if (dStr === yesterday.toDateString()) {
-                        return app.locale === 'en' ? 'yesterday' : 'ayer';
-                      } else {
-                        const day = String(d.getDate()).padStart(2, '0');
-                        const month = String(d.getMonth() + 1).padStart(2, '0');
-                        return `${day}/${month} ${timePart}`;
-                      }
-                    })()}
-                  </span>
-                  {#if sess.preview}
-                    <span class="sess-preview">{sess.preview}</span>
-                  {/if}
-                  <button class="sess-del" onclick={(e) => deleteSession(sess.id, e)} title="Delete chat">
-                    <svg viewBox="0 0 16 16" fill="currentColor">
-                      <path d="M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm2.5 0a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0V6z"/>
-                      <path fill-rule="evenodd" d="M14.5 3a1 1 0 0 1-1 1H13v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4h-.5a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1H6a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1h3.5a1 1 0 0 1 1 1v1zM4.118 4 4 4.059V13a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V4.059L11.882 4H4.118zM2.5 3V2h11v1h-11z"/>
-                    </svg>
-                  </button>
-                </div>
-              {/each}
-            {:else}
-              <div class="empty-state">
-                <div class="empty-icon">
-                  <svg viewBox="0 0 16 16" fill="currentColor">
-                    <path d="M2.678 11.894a1 1 0 0 1 .287.801 10.97 10.97 0 0 1-.398 2c1.395-.323 2.247-.697 2.634-.893a1 1 0 0 1 .71-.074A8.06 8.06 0 0 0 8 14c3.996 0 7-2.807 7-6 0-3.192-3.004-6-7-6S1 4.808 1 8c0 1.468.617 2.83 1.678 3.894z"/>
-                  </svg>
-                </div>
-                <span>{app.chatSearchQuery.trim() ? copy.noSearchMatches : copy.noConversations}</span>
-              </div>
-            {/if}
           {/if}
         {/if}
       </div>
