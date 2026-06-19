@@ -183,6 +183,13 @@
       : (app.chatSessions.find(s => s.id === app.activeChatId)?.title ||
         (app.locale === 'en' ? 'New conversation' : 'Nueva conversación'))
   );
+
+  // Active project (agentes)
+  const activeProject = $derived(
+    app.activeProjectSlug ? app.projects.find(p => p.slug === app.activeProjectSlug) ?? null : null
+  );
+  const hasAgentProject = $derived(Boolean(activeProject?.hasAgent));
+
   const incognitoAvailable = $derived(!app.activeChatId && app.messages.length === 0 && !app.isGenerating);
 
   // Canvas
@@ -329,11 +336,28 @@
       </button>
     {/if}
     <div class="topbar-copy" class:shifted={!app.sidebarOpen}>
-      <div class="topbar-kicker">{app.locale === 'en' ? 'conversation surface' : 'superficie conversacional'}</div>
-      <div class="topbar-title">{activeSessionTitle}</div>
+      {#if hasAgentProject && activeProject}
+        <div class="topbar-kicker">
+          <span class="agent-name-badge">{activeProject.agentName ?? activeProject.name}</span>
+          <span class="topbar-sep">·</span>
+          {activeSessionTitle}
+        </div>
+        <div class="topbar-title">{activeProject.name}</div>
+      {:else}
+        <div class="topbar-kicker">{app.locale === 'en' ? 'conversation surface' : 'superficie conversacional'}</div>
+        <div class="topbar-title">{activeSessionTitle}</div>
+      {/if}
     </div>
     <ModelSelector tone="chat" />
     <div class="topbar-actions">
+      {#if hasAgentProject}
+        <button class="icon-btn agent-edit-btn" title={app.locale === 'en' ? 'Adjust agent' : 'Ajustar agente'} onclick={() => app.mode = 'agent'}>
+          <svg viewBox="0 0 16 16" fill="currentColor">
+            <path d="M9.405 1.05c-.413-1.4-2.397-1.4-2.81 0l-.1.34a1.464 1.464 0 0 1-2.105.872l-.31-.17c-1.283-.698-2.686.705-1.987 1.987l.169.311c.446.82.023 1.841-.872 2.105l-.34.1c-1.4.413-1.4 2.397 0 2.81l.34.1a1.464 1.464 0 0 1 .872 2.105l-.17.31c-.698 1.283.705 2.686 1.987 1.987l.311-.169a1.464 1.464 0 0 1 2.105.872l.1.34c.413 1.4 2.397 1.4 2.81 0l.1-.34a1.464 1.464 0 0 1 2.105-.872l.31.17c1.283.698 2.686-.705 1.987-1.987l-.169-.311a1.464 1.464 0 0 1 .872-2.105l.34-.1c1.4-.413 1.4-2.397 0-2.81l-.34-.1a1.464 1.464 0 0 1-.872-2.105l.17-.31c.698-1.283-.705-2.686-1.987-1.987l-.311.169a1.464 1.464 0 0 1-2.105-.872l-.1-.34zM8 10.93a2.929 2.929 0 1 1 0-5.858 2.929 2.929 0 0 1 0 5.858z"/>
+          </svg>
+          <span class="btn-text">{app.locale === 'en' ? 'Adjust' : 'Ajustar'}</span>
+        </button>
+      {/if}
       {#if app.canvas?.active && app.mobileCanvasView === 'chat'}
         <button class="icon-btn mobile-canvas-toggle" onclick={() => app.mobileCanvasView = 'canvas'} title="Ver Canvas">
           <svg viewBox="0 0 16 16" fill="currentColor" style="width:12px;height:12px;">
@@ -893,6 +917,29 @@
   color: var(--text);
 }
 .topbar-actions { margin-left: auto; display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
+
+/* Agent project header */
+.agent-name-badge {
+  color: var(--accent);
+  font-weight: 600;
+}
+.topbar-sep { margin: 0 4px; color: var(--text-3); }
+.agent-edit-btn {
+  display: flex; align-items: center; gap: 4px;
+  background: var(--accent-soft);
+  border: 1px solid rgba(155,135,255,0.22);
+  color: var(--accent);
+  padding: 4px 10px;
+  border-radius: var(--r-sm);
+  font-size: 12px; font-weight: 500;
+  cursor: pointer; font-family: inherit;
+  transition: all 0.15s;
+}
+.agent-edit-btn:hover {
+  background: rgba(155,135,255,0.2);
+  border-color: rgba(155,135,255,0.4);
+}
+.agent-edit-btn svg { width: 12px; height: 12px; }
 
 /* Ensure the ModelSelector pill in the topbar can shrink on mobile */
 .topbar :global(.selector-shell) {
