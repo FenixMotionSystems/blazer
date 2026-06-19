@@ -1,9 +1,16 @@
 <script lang="ts">
   import SwarmAgentPanel from './SwarmAgentPanel.svelte';
   import ComputerAgentPanel from './ComputerAgentPanel.svelte';
+  import AgentBuilder from '$lib/components/agentes/AgentBuilder.svelte';
   import { app } from '$lib/stores/app.svelte';
 
   let activeTab = $state<'swarm' | 'computer'>('swarm');
+
+  // When in an agent project, show the builder
+  const activeProject = $derived(
+    app.activeProjectSlug ? app.projects.find(p => p.slug === app.activeProjectSlug) ?? null : null
+  );
+  const showBuilder = $derived(app.mode === 'agent' && activeProject?.hasAgent);
 </script>
 
 <div class="agent-shell">
@@ -18,11 +25,16 @@
             </svg>
           </button>
         {/if}
-        <h2 class="agent-title">Agent Control</h2>
+        {#if showBuilder && activeProject}
+          <h2 class="agent-title">{activeProject.agentName ?? activeProject.name}</h2>
+        {:else}
+          <h2 class="agent-title">Agent Control</h2>
+        {/if}
       </div>
-      <span class="agent-kicker">MISSION CONTROL</span>
+      <span class="agent-kicker">{showBuilder ? 'CONFIGURAR' : 'MISSION CONTROL'}</span>
     </div>
 
+    {#if !showBuilder}
     <div class="agent-tabs">
       <button 
         class="agent-tab" 
@@ -45,11 +57,14 @@
         Computer / Web Action
       </button>
     </div>
+    {/if}
   </header>
 
   <!-- Panel Content -->
   <div class="agent-content">
-    {#if activeTab === 'swarm'}
+    {#if showBuilder}
+      <AgentBuilder />
+    {:else if activeTab === 'swarm'}
       <SwarmAgentPanel />
     {:else}
       <ComputerAgentPanel />
@@ -160,7 +175,7 @@
 
   .agent-content {
     flex: 1;
-    min-height: 0; /* Important for flex child scrolling */
+    min-height: 0;
     position: relative;
     overflow: hidden;
   }
