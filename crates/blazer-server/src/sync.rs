@@ -35,7 +35,7 @@ use crate::sessions::is_safe_archive_entry;
 /// A slug is a single, safe path segment — same shape as a session id (no
 /// traversal, no separators). `session_dir`/`join` do not sanitize, so every slug
 /// from input is validated before it touches the filesystem.
-fn is_safe_slug(slug: &str) -> bool {
+pub fn is_safe_slug(slug: &str) -> bool {
     is_safe_session_id(slug)
 }
 

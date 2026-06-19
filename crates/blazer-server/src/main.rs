@@ -1280,6 +1280,13 @@ async fn main() -> Result<()> {
             get(list_api_keys_handler).post(create_api_key_handler),
         )
         .route("/api/auth/api-keys/:id", delete(delete_api_key_handler))
+        // Agentes — project agent CRUD
+        .route(
+            "/api/projects/:slug/agent",
+            get(agentes::get_agent_handler)
+                .put(agentes::put_agent_handler)
+                .delete(agentes::delete_agent_handler),
+        )
         .layer(middleware::from_fn_with_state(
             accounts.clone(),
             api_auth::require_token,
