@@ -208,6 +208,86 @@ pub async fn list_projects_handler(
     Json(projects)
 }
 
+// ---------------------------------------------------------------------------
+// POST /api/projects/:slug/knowledge — upload knowledge files
+// ---------------------------------------------------------------------------
+
+/// Knowledge directory for a project: `<project>/.blazer/knowledge/`.
+fn knowledge_dir(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(".blazer").join("knowledge")
+}
+
+/// `POST /api/projects/:slug/knowledge` — upload a file to the project's knowledge dir.
+pub async fn upload_knowledge_handler(
+    State(state): State<Arc<crate::AppState>>,
+    AxumPath(slug): AxumPath<String>,
+    multipart: axum::extract::Multipart,
+) -> Result<Json<serde_json::Value>, Response> {
+    if !is_safe_slug(&slug) {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid slug"}))).into_response());
+    }
+
+    let dir = project_dir(&state, &slug);
+    let kdir = knowledge_dir(&dir);
+    std::fs::create_dir_all(&kdir).map_err(|e| {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()
+    })?;
+
+    let mut uploaded = Vec::new();
+
+    let mut fields = multipart;
+    while let Some(field) = fields.next_field().await.map_err(|e| {
+        (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response()
+    })? {
+        let filename = field.file_name().unwrap_or("upload.bin").to_string();
+        // Sanitize: strip path separators
+        let safe_name = filename.replace(['/', '\\'], "_");
+
+        let data = field.bytes().await.map_err(|e| {
+            (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response()
+        })?;
+
+        let path = kdir.join(&safe_name);
+        std::fs::write(&path, &data).map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()
+        })?;
+
+        info!("Uploaded knowledge file: {}", path.display());
+        uploaded.push(safe_name);
+    }
+
+    Ok(Json(json!({"ok": true, "files": uploaded})))
+}
+
+/// `GET /api/projects/:slug/knowledge` — list knowledge files for a project.
+pub async fn list_knowledge_handler(
+    State(state): State<Arc<crate::AppState>>,
+    AxumPath(slug): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, Response> {
+    if !is_safe_slug(&slug) {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid slug"}))).into_response());
+    }
+
+    let dir = project_dir(&state, &slug);
+    let kdir = knowledge_dir(&dir);
+
+    let mut files = Vec::new();
+    if kdir.exists() {
+        if let Ok(entries) = std::fs::read_dir(&kdir) {
+            for entry in entries.flatten() {
+                if entry.path().is_file() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        files.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    files.sort();
+
+    Ok(Json(json!({"files": files})))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

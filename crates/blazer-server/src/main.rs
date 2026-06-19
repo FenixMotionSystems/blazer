@@ -1288,6 +1288,11 @@ async fn main() -> Result<()> {
                 .put(agentes::put_agent_handler)
                 .delete(agentes::delete_agent_handler),
         )
+        .route(
+            "/api/projects/:slug/knowledge",
+            get(agentes::list_knowledge_handler)
+                .post(agentes::upload_knowledge_handler),
+        )
         .layer(middleware::from_fn_with_state(
             accounts.clone(),
             api_auth::require_token,

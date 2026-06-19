@@ -159,8 +159,6 @@
     testGenerating = true;
 
     try {
-      // Preview mode: send via WebSocket or API with empty allowlist
-      // For now, use the completion endpoint with a preview flag
       const res = await serverFetch('/api/backend/complete', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -178,6 +176,35 @@
       testMessages = [...testMessages, { role: 'assistant', content: '[Error connecting to backend]' }];
     } finally {
       testGenerating = false;
+    }
+  }
+
+  async function handleKnowledgeUpload(e: Event) {
+    const input = e.target as HTMLInputElement;
+    const files = input.files;
+    if (!files || files.length === 0 || !slug) return;
+
+    const formData = new FormData();
+    for (const file of files) {
+      formData.append('file', file);
+    }
+
+    try {
+      const res = await serverFetch(`/api/projects/${slug}/knowledge`, {
+        method: 'POST',
+        body: formData,
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.files) {
+          form.knowledge = [...form.knowledge, ...data.files];
+          markDirty();
+        }
+      }
+    } catch (e) {
+      error = String(e);
+    } finally {
+      input.value = '';
     }
   }
 </script>
@@ -268,6 +295,13 @@
           {:else}
             <div class="empty-knowledge">Sin archivos aún</div>
           {/if}
+          <div class="knowledge-upload">
+            <label class="upload-btn">
+              <svg viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 1.146a.5.5 0 0 1 .708 0l3 3a.5.5 0 0 1-.708.708L8.5 2.707V11.5a.5.5 0 0 1-1 0V2.707L5.354 4.854a.5.5 0 1 1-.708-.708l3-3z"/></svg>
+              Cargar archivos
+              <input type="file" multiple accept=".md,.txt,.pdf" hidden onchange={handleKnowledgeUpload} />
+            </label>
+          </div>
         </div>
       </div>
     {/if}
@@ -409,6 +443,16 @@
     font-size: 12px; color: var(--text-2);
   }
   .empty-knowledge { font-size: 12px; color: var(--text-3); font-weight: 400; }
+  .knowledge-upload { margin-top: 6px; }
+  .upload-btn {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 5px 10px; border-radius: var(--r-sm);
+    background: var(--surface-2); border: 1px dashed var(--border);
+    color: var(--text-3); font-size: 12px; cursor: pointer;
+    font-family: inherit; transition: all 0.15s;
+  }
+  .upload-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .upload-btn svg { width: 12px; height: 12px; }
 
   /* Right: chat */
   .builder-chat {
