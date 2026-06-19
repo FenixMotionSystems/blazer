@@ -45,7 +45,7 @@ fn sync_root(state: &crate::AppState) -> PathBuf {
 }
 
 /// Directory for a single slug's sessions. Caller MUST have validated `slug`.
-fn slug_dir(state: &crate::AppState, slug: &str) -> PathBuf {
+pub fn slug_dir(state: &crate::AppState, slug: &str) -> PathBuf {
     sync_root(state).join(slug)
 }
 
@@ -104,14 +104,14 @@ pub async fn list_sync_sessions_handler(
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SyncSessionInfo {
-    id: String,
-    title: Option<String>,
-    updated_at: String,
-    size_bytes: u64,
+pub struct SyncSessionInfo {
+    pub id: String,
+    pub title: Option<String>,
+    pub updated_at: String,
+    pub size_bytes: u64,
 }
 
-fn list_slug_sessions(dir: &Path) -> anyhow::Result<Vec<SyncSessionInfo>> {
+pub fn list_slug_sessions(dir: &Path) -> anyhow::Result<Vec<SyncSessionInfo>> {
     let mut out = Vec::new();
     if !dir.exists() {
         return Ok(out);

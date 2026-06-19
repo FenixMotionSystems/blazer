@@ -8,10 +8,11 @@ use axum::{
     Json,
 };
 use blazer_core::{parse_agent_md, to_agent_md, AgentDefinition};
+use serde::Serialize;
 use serde_json::json;
 use tracing::{info, warn};
 
-use crate::sync::is_safe_slug;
+use crate::sync::{is_safe_slug, list_slug_sessions, slug_dir};
 
 /// Root directory for projects: `<worktrees_dir>/projects`.
 fn projects_root(state: &crate::AppState) -> PathBuf {
@@ -135,6 +136,78 @@ pub async fn delete_agent_handler(
     }
 }
 
+// ---------------------------------------------------------------------------
+// GET /api/projects — list all projects with sessions + hasAgent
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSessionInfo {
+    pub id: String,
+    pub title: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectInfo {
+    pub slug: String,
+    pub name: String,
+    pub has_agent: bool,
+    pub agent_name: Option<String>,
+    pub sessions: Vec<ProjectSessionInfo>,
+}
+
+/// `GET /api/projects` — enumerate projects, their agents, and sessions.
+pub async fn list_projects_handler(
+    State(state): State<Arc<crate::AppState>>,
+) -> Json<Vec<ProjectInfo>> {
+    let root = projects_root(&state);
+    let mut projects: Vec<ProjectInfo> = Vec::new();
+
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(slug) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !is_safe_slug(slug) {
+                continue;
+            }
+
+            let agent = load_project_agent(&path);
+            let has_agent = agent.is_some();
+            let agent_name = agent.map(|a| a.name);
+
+            let sync_sessions = slug_dir(&state, slug);
+            let sessions = list_slug_sessions(&sync_sessions)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| ProjectSessionInfo {
+                    id: s.id,
+                    title: s.title,
+                })
+                .collect();
+
+            // Derive a human-friendly name from the slug
+            let name = slug.replace('-', " ");
+
+            projects.push(ProjectInfo {
+                slug: slug.to_string(),
+                name,
+                has_agent,
+                agent_name,
+                sessions,
+            });
+        }
+    }
+
+    projects.sort_by(|a, b| a.slug.cmp(&b.slug));
+    Json(projects)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,5 +312,49 @@ mod tests {
         let loaded = load_project_agent(dir.path()).unwrap();
         assert_eq!(loaded.name, "updated-agent");
         assert_eq!(loaded.system_prompt, "Updated prompt");
+    }
+
+    #[test]
+    fn list_projects_includes_has_agent() {
+        use crate::sync::list_slug_sessions;
+
+        // We need an AppState-like structure to test list_projects_handler.
+        // Instead, test the building blocks directly.
+        let worktrees = tempdir().unwrap();
+        let projects_root = worktrees.path().join("projects");
+        let sync_root = worktrees.path().join("session-sync");
+
+        // Create project with agent
+        let proj_a = projects_root.join("my-project");
+        let blazer_dir = proj_a.join(".blazer");
+        std::fs::create_dir_all(&blazer_dir).unwrap();
+        let def = sample_def();
+        std::fs::write(blazer_dir.join("agent.md"), to_agent_md(&def)).unwrap();
+
+        // Create project without agent
+        let proj_b = projects_root.join("other-project");
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        // Create a session under my-project
+        let session_dir = sync_root.join("my-project").join("sess-001");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::write(
+            session_dir.join("conversation.jsonl"),
+            r#"{"role":"user","content":"hello"}"#,
+        )
+        .unwrap();
+
+        // Verify hasAgent detection
+        let agent_a = load_project_agent(&proj_a);
+        assert!(agent_a.is_some());
+        assert_eq!(agent_a.unwrap().name, "test-agent");
+
+        let agent_b = load_project_agent(&proj_b);
+        assert!(agent_b.is_none());
+
+        // Verify session listing
+        let sessions = list_slug_sessions(&sync_root.join("my-project")).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "sess-001");
     }
 }
