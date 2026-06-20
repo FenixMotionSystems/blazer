@@ -470,6 +470,9 @@ impl App {
                             .filter(|provider| {
                                 (provider.configured || provider.id == active)
                                     && !is_hidden_ocr(&provider.id)
+                                    // Hide workload-only endpoints (title/OCR) from the
+                                    // chat-provider list, unless one is the active provider.
+                                    && (provider.chat_selectable || provider.id == active)
                             })
                             .map(|provider| provider.id.clone())
                             .collect();
@@ -480,6 +483,9 @@ impl App {
                             .filter(|provider| {
                                 (provider.configured || provider.id == active)
                                     && !is_hidden_ocr(&provider.id)
+                                    // Hide workload-only endpoints (title/OCR) from the
+                                    // chat-provider list, unless one is the active provider.
+                                    && (provider.chat_selectable || provider.id == active)
                             })
                             .map(|provider| ProviderPickerEntry {
                                 label: provider.label.clone(),

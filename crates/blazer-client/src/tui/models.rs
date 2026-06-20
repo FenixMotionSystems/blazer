@@ -139,6 +139,10 @@ pub struct ServerBackendProviderView {
     /// True when `context_size` is the generic fallback (no per-model entry).
     #[serde(default)]
     pub context_is_default: bool,
+    /// False for workload-only endpoints (title/OCR) that shouldn't be offered as
+    /// a chat provider. Defaults to true so an older server doesn't hide everything.
+    #[serde(default = "default_true")]
+    pub chat_selectable: bool,
 }
 
 pub fn default_true() -> bool {
