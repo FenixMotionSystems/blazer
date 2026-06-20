@@ -521,8 +521,21 @@ pub async fn list_knowledge_handler(
         }
     }
     files.sort();
+    let files = visible_knowledge_files(files);
 
     Ok(Json(json!({"files": files})))
+}
+
+/// Hide derived `.md` sidecars from the knowledge listing: a file `X.md` is
+/// hidden when its original `X` also exists in the dir (the `.md` is the internal
+/// converted text written next to the upload). Originals and standalone `.md`
+/// files stay, so the UI shows each knowledge file once.
+fn visible_knowledge_files(names: Vec<String>) -> Vec<String> {
+    let set: std::collections::HashSet<String> = names.iter().cloned().collect();
+    names
+        .into_iter()
+        .filter(|n| !(n.ends_with(".md") && set.contains(&n[..n.len() - 3])))
+        .collect()
 }
 
 #[cfg(test)]
@@ -530,6 +543,22 @@ mod tests {
     use super::*;
     use blazer_core::{to_agent_md, GenerationConfig, PermissionMode};
     use tempfile::tempdir;
+
+    #[test]
+    fn hides_derived_md_sidecars() {
+        let v = visible_knowledge_files(vec![
+            "report.docx".into(),
+            "report.docx.md".into(), // sidecar of report.docx -> hidden
+            "notes.md".into(),       // a real .md upload -> kept
+            "notes.md.md".into(),    // sidecar of notes.md -> hidden
+            "standalone.md".into(),  // no sibling original -> kept
+        ]);
+        assert!(v.contains(&"report.docx".to_string()));
+        assert!(!v.contains(&"report.docx.md".to_string()));
+        assert!(v.contains(&"notes.md".to_string()));
+        assert!(!v.contains(&"notes.md.md".to_string()));
+        assert!(v.contains(&"standalone.md".to_string()));
+    }
 
     fn sample_def() -> AgentDefinition {
         AgentDefinition {
