@@ -1,0 +1,115 @@
+# =============================================================================
+# Blazer — inference stack (P100 / CUDA llama.cpp workloads)
+#
+# Formalises the per-workload inference containers that back blazer-server's
+# routes (title, fim, embeddings, OCR). Each is an independent, NAMED service you
+# can disable by commenting its block out — nothing else breaks. They mirror the
+# containers run by hand on server; this file makes that stack reproducible
+# and repo-level for "half-cooked" deploys.
+#
+# All llama.cpp services share `ghcr.io/ggml-org/llama.cpp:server-cuda` and bind
+# GGUF models from a per-service subdir of $MODELS_DIR. The NVIDIA runtime only
+# exposes the P100, so `capabilities: [gpu]` lands these on the P100 (the MI50 /
+# main Qwen runs separately under ROCm).
+#
+# DEPLOY:
+#   1. Put each model's GGUF in $MODELS_DIR/<service>/ (see each `command`).
+#   2. docker compose -f docker-compose.inference.yml up -d
+#   3. Point blazer-server's routes at the services (title -> :11436,
+#      fim -> :11437, embeddings -> http://granite-embed:8080, ocr -> glmocr:5002).
+# =============================================================================
+
+x-llamacpp: &llamacpp
+  image: ghcr.io/ggml-org/llama.cpp:server-cuda
+  restart: unless-stopped
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - capabilities: [gpu]   # NVIDIA runtime -> P100
+  healthcheck:
+    test: ["CMD", "curl", "-sf", "http://localhost:8080/health"]
+    interval: 30s
+    timeout: 10s
+    retries: 10
+    start_period: 120s
+
+services:
+
+  # --- Session-title generator (route: title) -------------------------------
+  gemma-title:
+    <<: *llamacpp
+    container_name: gemma-title
+    command: >
+      -m /models/gemma-3-270m-it-OpenCode-Title-Generator-Q8_0.gguf
+      --alias gemma-title -ngl 99 --ctx-size 2048 -np 2
+      --host 0.0.0.0 --port 8080 -t 4
+    ports:
+      - "11436:8080"
+    volumes:
+      - ${MODELS_DIR:-/data/deploy/lmstudio-models}/gemma-title:/models:ro
+
+  # --- Fill-in-the-middle / code completion (route: fim) --------------------
+  granite-fim:
+    <<: *llamacpp
+    container_name: granite-fim
+    command: >
+      -m /models/granite-4.0-h-350m-Q8_0.gguf
+      --alias granite-fim -ngl 99 --ctx-size 4096 -np 2
+      --host 0.0.0.0 --port 8080 -t 4
+    ports:
+      - "11437:8080"
+    volumes:
+      - ${MODELS_DIR:-/data/deploy/lmstudio-models}/granite-fim:/models:ro
+
+  # --- Embeddings for knowledge RAG (route: embeddings) — NEW ---------------
+  # Recommended default: granite-embedding-311m-multilingual-r2 (Apache-2.0,
+  # multilingual, 768-dim, no instruction prefix). Reachable internally as
+  # http://granite-embed:8080 on blazer-net (no host port exposed).
+  #   `--embedding` enables POST /v1/embeddings.
+  #   `-ub` (ubatch) must be >= ctx for non-causal embedding models.
+  # Verify the GGUF's pooling: granite-embedding uses CLS pooling.
+  granite-embed:
+    <<: *llamacpp
+    container_name: granite-embed
+    command: >
+      -m /models/granite-embedding-311m-multilingual-r2-Q8_0.gguf
+      --alias granite-embed --embedding --pooling cls
+      -ngl 99 --ctx-size 512 -ub 512 -np 2
+      --host 0.0.0.0 --port 8080 -t 4
+    volumes:
+      - ${MODELS_DIR:-/data/deploy/lmstudio-models}/granite-embed:/models:ro
+    networks:
+      - blazer-net
+
+  # --- OCR vision model, backs glmocr (route: ocr) --------------------------
+  glm-ocr:
+    <<: *llamacpp
+    container_name: glm-ocr
+    command: >
+      -m /models/GLM-OCR-Q8_0.gguf --mmproj /models/mmproj-GLM-OCR-Q8_0.gguf
+      --alias glm-ocr -ngl 99 --ctx-size 8192 -np 1 --flash-attn on --temp 0.1
+      --host 0.0.0.0 --port 8080 -t 4
+    volumes:
+      - ${MODELS_DIR:-/data/deploy/lmstudio-models}/ggml-org/GLM-OCR-GGUF:/models:ro
+    networks:
+      - blazer-net
+
+  # --- OCR orchestrator (PDF rasterise + parse), exposes :5002 --------------
+  glmocr:
+    image: glmocr:latest
+    container_name: glmocr
+    restart: unless-stopped
+    command: ["python", "-m", "glmocr.server", "--config", "config.yaml"]
+    ports:
+      - "5002:5002"
+    volumes:
+      - ${GLMOCR_MODELS_DIR:-/data/deploy/glmocr-models}:/models
+    networks:
+      - blazer-net
+
+# blazer-net is the STABLE external network shared with blazer-server, so OCR /
+# embeddings survive `docker compose down/up` and project renames.
+networks:
+  blazer-net:
+    external: true
