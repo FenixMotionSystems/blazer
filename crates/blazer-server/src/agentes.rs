@@ -330,6 +330,61 @@ fn knowledge_dir(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".blazer").join("knowledge")
 }
 
+/// Build a knowledge manifest string for the agent prompt.
+/// Lists `.blazer/knowledge/*.md` files with their first heading/line.
+/// Returns None if no knowledge files exist.
+pub fn knowledge_manifest(project_dir: &Path) -> Option<String> {
+    let kdir = knowledge_dir(project_dir);
+    if !kdir.exists() {
+        return None;
+    }
+
+    let mut entries = Vec::new();
+    if let Ok(dir_entries) = std::fs::read_dir(&kdir) {
+        for entry in dir_entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
+                if let Some(name) = path.file_stem().and_then(|n| n.to_str()) {
+                    // Read the first non-empty line as a summary
+                    let summary = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|content| {
+                            content
+                                .lines()
+                                .find(|l| !l.trim().is_empty())
+                                .map(|l| {
+                                    let trimmed = l.trim_start_matches('#').trim();
+                                    // Truncate to 80 chars
+                                    if trimmed.len() > 80 {
+                                        format!("{}...", &trimmed[..77])
+                                    } else {
+                                        trimmed.to_string()
+                                    }
+                                })
+                        })
+                        .unwrap_or_else(|| "no preview".to_string());
+
+                    let size_kb = std::fs::metadata(&path)
+                        .map(|m| m.len() as f64 / 1024.0)
+                        .unwrap_or(0.0);
+
+                    entries.push(format!("- {} — {} ({:.1} KB)", name, summary, size_kb));
+                }
+            }
+        }
+    }
+
+    if entries.is_empty() {
+        return None;
+    }
+
+    entries.sort();
+    let mut manifest = "The following knowledge files are available for this project:\n".to_string();
+    manifest.push_str(&entries.join("\n"));
+    manifest.push_str("\n\nYou can use the `knowledge_search` tool to search within these documents semantically.");
+    Some(manifest)
+}
+
 /// `POST /api/projects/:slug/knowledge` — upload a file to the project's knowledge dir.
 /// Converts documents to readable `.md` files; scanned PDFs route to the OCR pipeline.
 pub async fn upload_knowledge_handler(
@@ -652,6 +707,50 @@ mod tests {
         // Call again (idempotent)
         std::fs::create_dir_all(&blazer_dir).unwrap();
         assert!(proj_dir.is_dir());
+    }
+
+    #[test]
+    fn knowledge_manifest_with_files() {
+        let dir = tempdir().unwrap();
+        let kdir = dir.path().join(".blazer").join("knowledge");
+        std::fs::create_dir_all(&kdir).unwrap();
+
+        // Create two knowledge files with headings
+        std::fs::write(
+            kdir.join("design.md"),
+            "# Design Document\n\nThis is the design spec.",
+        )
+        .unwrap();
+        std::fs::write(
+            kdir.join("api.md"),
+            "# API Reference\n\nEndpoints and schemas.",
+        )
+        .unwrap();
+
+        let manifest = knowledge_manifest(dir.path()).unwrap();
+        assert!(manifest.contains("design"), "Should contain design");
+        assert!(manifest.contains("api"), "Should contain api");
+        assert!(manifest.contains("Design Document"), "Should contain heading");
+        assert!(manifest.contains("API Reference"), "Should contain heading");
+        assert!(
+            manifest.contains("knowledge_search"),
+            "Should mention knowledge_search"
+        );
+    }
+
+    #[test]
+    fn knowledge_manifest_empty_dir_returns_none() {
+        let dir = tempdir().unwrap();
+        let kdir = dir.path().join(".blazer").join("knowledge");
+        std::fs::create_dir_all(&kdir).unwrap();
+
+        assert!(knowledge_manifest(dir.path()).is_none());
+    }
+
+    #[test]
+    fn knowledge_manifest_no_knowledge_dir_returns_none() {
+        let dir = tempdir().unwrap();
+        assert!(knowledge_manifest(dir.path()).is_none());
     }
 }
 

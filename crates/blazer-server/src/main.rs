@@ -4983,6 +4983,13 @@ async fn handle_client_message(
                     system_prompt.push_str(agent.system_prompt.trim());
                 }
             }
+            // Inject knowledge manifest so the agent knows what knowledge is available
+            if let Some(proj_root) = current_project_root.as_ref() {
+                if let Some(manifest) = agentes::knowledge_manifest(proj_root) {
+                    system_prompt.push_str("\n\n## Knowledge available\n");
+                    system_prompt.push_str(&manifest);
+                }
+            }
 
             if builder_mode {
                 let base_dir = dirs::home_dir().unwrap_or_default().join(".blazer");
