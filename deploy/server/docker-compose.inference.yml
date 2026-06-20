@@ -7,20 +7,18 @@
 # containers run by hand on server; this file makes that stack reproducible
 # and repo-level for "half-cooked" deploys.
 #
-# All llama.cpp services share `ghcr.io/ggml-org/llama.cpp:server-cuda` and bind
-# GGUF models from a per-service subdir of $MODELS_DIR. The NVIDIA runtime only
-# exposes the P100, so `capabilities: [gpu]` lands these on the P100 (the MI50 /
-# main Qwen runs separately under ROCm).
+# The P100 services use `ghcr.io/ggml-org/llama.cpp:server-cuda` (NVIDIA runtime
+# exposes only the P100, so `capabilities: [gpu]` lands them there). The main
+# model (qwen) runs on the MI50 via `server-vulkan` + /dev/dri/renderD128 — its
+# own GPU, so it does not compete with the P100 group for VRAM.
 #
 # PROFILES — control the whole group with one flag:
 #   docker compose -f docker-compose.inference.yml --profile prod up -d    # wake prod stack
 #   docker compose -f docker-compose.inference.yml --profile prod down     # stop it cleanly
 #   docker compose -f docker-compose.inference.yml --profile test up -d    # swap in test models
 # With no `--profile`, nothing starts (so a bare `up` can't accidentally boot
-# models). `down` stops everything in the project regardless of profile.
-# The main agent model (Qwen on the MI50, ROCm) is deliberately NOT here — it is
-# its own always-on service on `llm-net`, wired into many things; keep it apart
-# from blazer-net. It lives in deploy/docker-compose.yml (service `llama-mi50`).
+# models). `down` stops everything in the project regardless of profile. You can
+# also bring up a subset by name, e.g. `up -d granite-embed gemma-title glm-ocr`.
 #
 # ROLES (one service per blazer route — swap the model via the env var, the
 # defaults are this server's; override in a .env for your own models):
