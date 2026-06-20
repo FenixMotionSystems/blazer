@@ -14,6 +14,7 @@ mimalloc.workspace = true
 blazer-common = { path = "../blazer-common" }
 blazer-core   = { path = "../blazer-core" }
 blazer-mcp    = { path = "../blazer-mcp" }
+blazer-rag    = { path = "../blazer-rag" }
 
 # Async runtime
 tokio.workspace = true

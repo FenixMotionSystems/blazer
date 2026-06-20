@@ -8,6 +8,7 @@ use axum::{
     Json,
 };
 use blazer_core::{parse_agent_md, to_agent_md, AgentDefinition};
+use blazer_rag::{HttpEmbedder, RagEngine, VectorStore};
 use serde::Serialize;
 use serde_json::json;
 use tracing::{info, warn};
@@ -302,6 +303,28 @@ pub async fn list_projects_handler(
 // POST /api/projects/:slug/knowledge — upload knowledge files
 // ---------------------------------------------------------------------------
 
+/// Create a RAG engine for the given state, or None if no embeddings route is configured.
+pub async fn rag_engine_for(state: &crate::AppState) -> Option<RagEngine> {
+    let backend = &state.backend;
+    // Try to resolve the active provider as the embeddings source.
+    // For now, use the active provider's base_url and api_key with a default embedding model.
+    // A future improvement would add a dedicated embeddings route in BackendManager.
+    let handle = backend.active_provider_handle().await.ok()?;
+    let base_url = handle.config.base_url.clone();
+    let api_key = handle.config.resolved_api_key().map(|k| k.to_string());
+    // Default embedding model — small, multilingual, fast.
+    // In production this should come from the embeddings route config.
+    let model = "Alibaba-NLP/gte-base-en-v1.5".to_string();
+    let dim = 768;
+
+    let rag_root = PathBuf::from(&state.config.storage.worktrees_dir)
+        .join(".blazer")
+        .join("rag");
+    let store = VectorStore::open(&rag_root).await.ok()?;
+    let embedder = Arc::new(HttpEmbedder::new(base_url, api_key, model, dim));
+    Some(RagEngine::new(store, embedder))
+}
+
 /// Knowledge directory for a project: `<project>/.blazer/knowledge/`.
 fn knowledge_dir(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".blazer").join("knowledge")
@@ -382,6 +405,25 @@ pub async fn upload_knowledge_handler(
             doc_convert::ConvertOutcome::Unsupported => {
                 let note = format!("File '{}' uploaded but could not be converted to text.", safe_name);
                 let _ = std::fs::write(&md_path, &note);
+            }
+        }
+
+        // Ingest converted markdown into RAG engine (best-effort, never fails the upload)
+        if md_path.exists() {
+            if let Some(engine) = rag_engine_for(&state).await {
+                match tokio::fs::read_to_string(&md_path).await {
+                    Ok(md_content) => {
+                        let source_name = safe_name.clone();
+                        let slug_clone = slug.clone();
+                        tokio::spawn(async move {
+                            match engine.ingest(&slug_clone, &md_content, &source_name).await {
+                                Ok(n) => info!("Ingested {} chunks for {}", n, source_name),
+                                Err(e) => warn!("RAG ingest failed for {}: {}", source_name, e),
+                            }
+                        });
+                    }
+                    Err(e) => warn!("Failed to read converted md for RAG ingest: {}", e),
+                }
             }
         }
 

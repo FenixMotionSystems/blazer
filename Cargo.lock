@@ -1163,6 +1163,7 @@ dependencies = [
  "blazer-common",
  "blazer-core",
  "blazer-mcp",
+ "blazer-rag",
  "calamine",
  "chrono",
  "csv",
