@@ -89,7 +89,7 @@ services:
     <<: *llamacpp
     container_name: granite-embed
     command: >
-      -m /models/granite-embedding-311m-multilingual-r2-Q8_0.gguf
+      -m /models/granite-embedding-311M-multilingual-r2-Q8_0.gguf
       --alias granite-embed --embedding
       -ngl 99 --ctx-size 512 -ub 512 -np 2
       --host 0.0.0.0 --port 8080 -t 4
