@@ -24,6 +24,7 @@ COPY crates/blazer-core/Cargo.toml     crates/blazer-core/Cargo.toml
 COPY crates/blazer-server/Cargo.toml   crates/blazer-server/Cargo.toml
 COPY crates/blazer-client/Cargo.toml   crates/blazer-client/Cargo.toml
 COPY crates/blazer-mcp/Cargo.toml      crates/blazer-mcp/Cargo.toml
+COPY crates/blazer-rag/Cargo.toml      crates/blazer-rag/Cargo.toml
 
 RUN mkdir -p \
     crates/blazer-common/src \
@@ -31,10 +32,12 @@ RUN mkdir -p \
     crates/blazer-server/src \
     crates/blazer-client/src \
     crates/blazer-mcp/src \
+    crates/blazer-rag/src \
     && echo 'fn main() {}' > crates/blazer-server/src/main.rs \
     && echo '' > crates/blazer-common/src/lib.rs \
     && echo '' > crates/blazer-core/src/lib.rs \
     && echo '' > crates/blazer-mcp/src/lib.rs \
+    && echo '' > crates/blazer-rag/src/lib.rs \
     && echo 'fn main() {}' > crates/blazer-client/src/main.rs
 
 RUN sed -i '/"desktop\/src-tauri",/d' Cargo.toml && cargo fetch
