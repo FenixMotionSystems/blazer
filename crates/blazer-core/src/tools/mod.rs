@@ -987,6 +987,10 @@ impl ToolExecutor {
             ToolType::UpdateAgentDraft => {
                 Ok("{\"ok\":true}".to_string())
             }
+            ToolType::KnowledgeSearch => {
+                // KnowledgeSearch is handled server-side, not by the core executor
+                Ok("{\"ok\":true,\"note\":\"handled by server\"}".to_string())
+            }
         };
 
         let elapsed = start.elapsed();

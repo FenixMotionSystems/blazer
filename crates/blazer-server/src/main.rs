@@ -1643,6 +1643,7 @@ async fn available_server_tools(state: &AppState) -> Vec<ToolType> {
         ToolType::ToolSearch,
         ToolType::AskUser,
         ToolType::McpCall,
+        ToolType::KnowledgeSearch,
     ]
     .iter()
     .filter(|tool| match *tool {
@@ -2673,6 +2674,11 @@ async fn remote_tool_execute_handler(
         return handle_put_attachment_tool(&state, &request).await;
     }
 
+    // knowledge_search needs the RAG engine which lives in the server
+    if tool_type == ToolType::KnowledgeSearch {
+        return handle_knowledge_search_tool(&state, &request).await;
+    }
+
     // Artifact tools reach this endpoint ONLY from the runner branch in
     // blazer-core (the local path never forwards). The file the agent produced
     // lives in the runner, so the server fetches it, writes it into the session's
@@ -2737,6 +2743,89 @@ async fn remote_tool_execute_handler(
                 success: false,
                 output: String::new(),
                 error: Some(error.to_string()),
+            }),
+        ),
+    }
+}
+
+/// Handle the knowledge_search tool call by querying the RAG engine.
+async fn handle_knowledge_search_tool(
+    state: &AppState,
+    request: &RemoteToolExecuteRequest,
+) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+    let query = request
+        .args
+        .get("query")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let top_k = request
+        .args
+        .get("top_k")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(5) as usize;
+
+    if query.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some("query parameter is required".to_string()),
+            }),
+        );
+    }
+
+    // For now, use "default" as the project slug.
+    // The session's project context should be passed through the tool call context.
+    let project_slug = "default";
+
+    match agentes::rag_engine_for(state).await {
+        Some(engine) => match engine.search(project_slug, query, top_k).await {
+            Ok(results) => {
+                if results.is_empty() {
+                    return (
+                        StatusCode::OK,
+                        axum::Json(RemoteToolExecuteResponse {
+                            success: true,
+                            output: "No relevant knowledge found for this query.".to_string(),
+                            error: None,
+                        }),
+                    );
+                }
+                let mut output = String::new();
+                for chunk in &results {
+                    output.push_str(&format!(
+                        "### {} (score: {:.2})\n{}\n\n",
+                        chunk.source, chunk.score, chunk.text
+                    ));
+                }
+                (
+                    StatusCode::OK,
+                    axum::Json(RemoteToolExecuteResponse {
+                        success: true,
+                        output,
+                        error: None,
+                    }),
+                )
+            }
+            Err(e) => (
+                StatusCode::OK,
+                axum::Json(RemoteToolExecuteResponse {
+                    success: true,
+                    output: format!(
+                        "Knowledge search is temporarily unavailable: {}. You can read the knowledge files directly using the read_file tool.",
+                        e
+                    ),
+                    error: None,
+                }),
+            ),
+        },
+        None => (
+            StatusCode::OK,
+            axum::Json(RemoteToolExecuteResponse {
+                success: true,
+                output: "Knowledge search is not configured. No embeddings route is available. You can read knowledge files directly using the read_file tool.".to_string(),
+                error: None,
             }),
         ),
     }
