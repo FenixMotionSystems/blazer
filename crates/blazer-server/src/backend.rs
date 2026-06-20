@@ -255,6 +255,8 @@ pub struct BackendManager {
     oracle_model: RwLock<Option<String>>,
     ocr_model: RwLock<Option<String>>,
     title_model: RwLock<Option<String>>,
+    embeddings_provider_id: RwLock<Option<String>>,
+    embeddings_model: RwLock<Option<String>>,
     configured_provider_ids: RwLock<HashSet<String>>,
     allow_outbound_api: bool,
     auth_namespaces: Vec<String>,
@@ -375,6 +377,11 @@ impl BackendManager {
                     .clone()
                     .or_else(|| config.title_model()),
             ),
+            // Embeddings (RAG) route comes from the writable routes store only —
+            // an embeddings endpoint is a distinct service from the chat LLM and
+            // is not assumed from config.toml.
+            embeddings_provider_id: RwLock::new(stored_routes.embeddings_provider_id.clone()),
+            embeddings_model: RwLock::new(stored_routes.embeddings_model.clone()),
             configured_provider_ids: RwLock::new(configured_provider_ids),
             allow_outbound_api: config.backend.allow_outbound_api,
             auth_namespaces,
@@ -539,6 +546,30 @@ impl BackendManager {
         if let Some(model) = ocr_model.filter(|m| !m.is_empty()) {
             handle.config.model_name = Some(model);
         }
+        Ok(handle)
+    }
+
+    /// Resolve the provider used for embeddings (RAG). Unlike the other
+    /// workloads this **does NOT fall back to the active chat provider** — an
+    /// embeddings endpoint is a distinct service. Without a dedicated embeddings
+    /// provider configured this returns an error so the caller (RAG) degrades to
+    /// the manifest + lazy read instead of calling the chat endpoint with
+    /// `/v1/embeddings`. The model defaults to the recommended multilingual
+    /// Granite embedder when the route leaves it unset (still configurable).
+    pub async fn embeddings_provider_handle(&self) -> Result<BackendProviderHandle> {
+        let configured = self.embeddings_provider_id.read().await.clone();
+        let resolved =
+            configured.ok_or_else(|| anyhow!("no embeddings provider configured"))?;
+        let model = self
+            .embeddings_model
+            .read()
+            .await
+            .clone()
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "ibm-granite/granite-embedding-311m-multilingual-r2".to_string());
+        let providers = self.providers.read().await;
+        let mut handle = Self::provider_handle_from_map(&providers, &resolved)?;
+        handle.config.model_name = Some(model);
         Ok(handle)
     }
 
@@ -981,6 +1012,8 @@ impl BackendManager {
                 oracle_model: self.oracle_model.read().await.clone(),
                 ocr_model: self.ocr_model.read().await.clone(),
                 title_model: self.title_model.read().await.clone(),
+                embeddings_provider_id: self.embeddings_provider_id.read().await.clone(),
+                embeddings_model: self.embeddings_model.read().await.clone(),
             };
             let _ = blazer_common::routes_store::save_at(routes_path, &file);
         }

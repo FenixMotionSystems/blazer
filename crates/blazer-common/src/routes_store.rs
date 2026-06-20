@@ -20,6 +20,8 @@ pub struct RoutesStoreFile {
     #[serde(default)]
     pub title_provider_id: Option<String>,
     #[serde(default)]
+    pub embeddings_provider_id: Option<String>,
+    #[serde(default)]
     pub fim_model: Option<String>,
     #[serde(default)]
     pub vision_model: Option<String>,
@@ -29,6 +31,8 @@ pub struct RoutesStoreFile {
     pub ocr_model: Option<String>,
     #[serde(default)]
     pub title_model: Option<String>,
+    #[serde(default)]
+    pub embeddings_model: Option<String>,
 }
 
 /// Load routes from an explicit file path. Returns defaults on a missing or
@@ -68,11 +72,13 @@ mod tests {
             oracle_provider_id: None,
             ocr_provider_id: Some("delta".into()),
             title_provider_id: Some("gemma-title".into()),
+            embeddings_provider_id: Some("granite-embed".into()),
             fim_model: Some("codestral".into()),
             vision_model: Some("glm-4.6v".into()),
             oracle_model: None,
             ocr_model: Some("glm-ocr".into()),
             title_model: Some("gemma-2b-title".into()),
+            embeddings_model: Some("ibm-granite/granite-embedding-311m-multilingual-r2".into()),
         };
 
         save_at(&path, &routes).unwrap();

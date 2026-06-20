@@ -306,15 +306,22 @@ pub async fn list_projects_handler(
 /// Create a RAG engine for the given state, or None if no embeddings route is configured.
 pub async fn rag_engine_for(state: &crate::AppState) -> Option<RagEngine> {
     let backend = &state.backend;
-    // Try to resolve the active provider as the embeddings source.
-    // For now, use the active provider's base_url and api_key with a default embedding model.
-    // A future improvement would add a dedicated embeddings route in BackendManager.
-    let handle = backend.active_provider_handle().await.ok()?;
+    // Resolve the DEDICATED embeddings route — never the chat provider. When no
+    // embeddings provider is configured this is None and the caller degrades to
+    // the manifest + lazy `.md` read (so we never POST /v1/embeddings at a chat
+    // endpoint).
+    let handle = backend.embeddings_provider_handle().await.ok()?;
     let base_url = handle.config.base_url.clone();
     let api_key = handle.config.resolved_api_key().map(|k| k.to_string());
-    // Default embedding model — small, multilingual, fast.
-    // In production this should come from the embeddings route config.
-    let model = "Alibaba-NLP/gte-base-en-v1.5".to_string();
+    // The handle already carries the route's embeddings model (or the Granite
+    // default). `dim` matches the recommended Granite-311m-r2 (768); if you
+    // configure a different-dimension model, set the dim accordingly (a future
+    // route field can carry it).
+    let model = handle
+        .config
+        .model_name
+        .clone()
+        .unwrap_or_else(|| "ibm-granite/granite-embedding-311m-multilingual-r2".to_string());
     let dim = 768;
 
     let rag_root = PathBuf::from(&state.config.storage.worktrees_dir)
