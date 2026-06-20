@@ -6,6 +6,18 @@ pub struct Chunk {
     pub ordinal: usize,
 }
 
+/// Largest char boundary `<= i`, so slicing at the result never panics on
+/// multibyte UTF-8. (`str::floor_char_boundary` is still unstable.)
+fn floor_char_boundary(s: &str, mut i: usize) -> usize {
+    if i >= s.len() {
+        return s.len();
+    }
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 /// Split a converted markdown doc into overlapping, heading-aware chunks.
 /// `max_chars` ~ token budget * 4; `overlap_chars` keeps local context.
 pub fn chunk_markdown(
@@ -65,24 +77,24 @@ pub fn chunk_markdown(
             });
             ordinal += 1;
         } else {
-            // Window the text into max_chars slices
+            // Window into max_chars-byte slices, snapping EVERY offset to a UTF-8
+            // char boundary. Slicing raw byte offsets panics on multibyte content
+            // (Spanish accents, emoji); the old code adjusted only the END, and only
+            // AFTER already slicing — and never adjusted START.
             let mut start = 0;
             while start < trimmed.len() {
-                let end = std::cmp::min(start + max_chars, trimmed.len());
+                let target = std::cmp::min(start + max_chars, trimmed.len());
+                let mut end = floor_char_boundary(trimmed, target);
+                if end <= start {
+                    // A single char is larger than max_chars: take at least one char.
+                    end = trimmed[start..]
+                        .char_indices()
+                        .nth(1)
+                        .map(|(i, _)| start + i)
+                        .unwrap_or(trimmed.len());
+                }
+
                 let slice = &trimmed[start..end];
-
-                // Ensure we don't break in the middle of a UTF-8 char
-                let slice = if end < trimmed.len() {
-                    // Find a valid boundary
-                    let mut boundary = slice.len();
-                    while boundary > 0 && !slice.is_char_boundary(boundary) {
-                        boundary -= 1;
-                    }
-                    &slice[..boundary]
-                } else {
-                    slice
-                };
-
                 if !slice.trim().is_empty() {
                     chunks.push(Chunk {
                         text: slice.to_string(),
@@ -92,12 +104,12 @@ pub fn chunk_markdown(
                     ordinal += 1;
                 }
 
-                // Move forward by max_chars - overlap_chars
+                // Step forward by max_chars - overlap, snapped to a char boundary,
+                // always making progress past `start`.
                 let step = max_chars.saturating_sub(overlap_chars).max(1);
-                start += step;
-                if start >= trimmed.len() {
-                    break;
-                }
+                let next =
+                    floor_char_boundary(trimmed, std::cmp::min(start + step, trimmed.len()));
+                start = if next > start { next } else { end };
             }
         }
     }
@@ -160,6 +172,25 @@ mod tests {
     fn empty_doc_returns_no_chunks() {
         let chunks = chunk_markdown("", "empty.md", 100, 10);
         assert!(chunks.is_empty());
+    }
+
+    #[test]
+    fn windows_multibyte_utf8_without_panic() {
+        // Spanish accents + emoji, longer than max_chars so it windows. The old
+        // byte-offset slicing panicked here ("byte index is not a char boundary").
+        let doc = "# Título de sección\n\n".to_string()
+            + &"Árboles, niños, camión, corazón — ñoño. 🔥🚀 ".repeat(40);
+        let chunks = chunk_markdown(&doc, "es.md", 50, 10);
+        assert!(!chunks.is_empty());
+        // Every chunk stays within the byte budget and is valid UTF-8 (it's a String).
+        for c in &chunks {
+            assert!(c.text.len() <= 50, "chunk over budget: {}", c.text.len());
+            assert_eq!(c.source, "es.md");
+        }
+        // Ordinals are contiguous.
+        for (i, c) in chunks.iter().enumerate() {
+            assert_eq!(c.ordinal, i);
+        }
     }
 
     #[test]
