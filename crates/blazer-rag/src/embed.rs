@@ -28,6 +28,19 @@ struct EmbeddingData {
     embedding: Vec<f32>,
 }
 
+/// Build the embeddings endpoint URL, mirroring blazer's chat client: `/v1` is
+/// only appended when the base URL doesn't already include it. Providers are
+/// usually configured WITH `/v1` (e.g. `http://host:11434/v1`), so unconditionally
+/// appending `/v1/embeddings` would produce a double-`/v1` 404.
+fn embeddings_url(base_url: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    if base.ends_with("/v1") {
+        format!("{}/embeddings", base)
+    } else {
+        format!("{}/v1/embeddings", base)
+    }
+}
+
 impl HttpEmbedder {
     pub fn new(base_url: String, api_key: Option<String>, model: String, dim: usize) -> Self {
         Self {
@@ -43,7 +56,7 @@ impl HttpEmbedder {
 #[async_trait]
 impl Embedder for HttpEmbedder {
     async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
-        let url = format!("{}/v1/embeddings", self.base_url.trim_end_matches('/'));
+        let url = embeddings_url(&self.base_url);
 
         let mut request = self.http.post(&url).json(&serde_json::json!({
             "model": self.model,
@@ -102,6 +115,24 @@ pub(crate) mod tests {
         assert_eq!(vectors[0].len(), 128);
         assert_eq!(vectors[1].len(), 128);
         assert!(vectors[0].iter().all(|&v| (v - 0.1).abs() < f32::EPSILON));
+    }
+
+    #[test]
+    fn embeddings_url_avoids_double_v1() {
+        // base without /v1 → append /v1/embeddings (e.g. granite-embed:8080)
+        assert_eq!(
+            embeddings_url("http://granite-embed:8080"),
+            "http://granite-embed:8080/v1/embeddings"
+        );
+        // base WITH /v1 (the usual provider config) → only append /embeddings
+        assert_eq!(
+            embeddings_url("http://host:11434/v1"),
+            "http://host:11434/v1/embeddings"
+        );
+        assert_eq!(
+            embeddings_url("http://host:11434/v1/"),
+            "http://host:11434/v1/embeddings"
+        );
     }
 
     #[tokio::test]
