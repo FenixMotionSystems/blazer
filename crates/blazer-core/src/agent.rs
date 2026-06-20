@@ -2397,22 +2397,9 @@ impl Agent {
             let monitor = async move {
                 let mut last_msg = String::new();
                 while let Some(msg) = child_rx.recv().await {
-                    match msg {
-                        AgentMessage::ResponseChunk(text) => {
-                            if !text.is_empty() {
-                                last_msg = text;
-                            }
-                        }
-                        AgentMessage::ThinkingChunk(text) => {
-                            if !text.is_empty() {
-                                last_msg = text;
-                            }
-                        }
-                        AgentMessage::Error { message } => {
-                            last_msg = format!("sub_agent error: {message}");
-                            break;
-                        }
-                        _ => {}
+                    if let Some(err) = fold_subagent_result(&mut last_msg, &msg) {
+                        last_msg = err;
+                        break;
                     }
                 }
                 {
@@ -2446,22 +2433,17 @@ impl Agent {
                 let _ = tokio::runtime::Handle::current()
                     .block_on(child.run_autonomous_loop(user_message));
             });
-            let mut last_msg = String::from("(sub-agent completed with no output)");
+            let mut last_msg = String::new();
             while let Some(msg) = child_rx.recv().await {
-                match msg {
-                    AgentMessage::ResponseChunk(text) => {
-                        if !text.is_empty() {
-                            last_msg = text;
-                        }
-                    }
-                    AgentMessage::Error { message } => {
-                        last_msg = format!("sub_agent error: {message}");
-                        break;
-                    }
-                    _ => {}
+                if let Some(err) = fold_subagent_result(&mut last_msg, &msg) {
+                    last_msg = err;
+                    break;
                 }
             }
             let _ = runner.await;
+            if last_msg.trim().is_empty() {
+                last_msg = "(sub-agent completed with no output)".to_string();
+            }
             last_msg
         }
     }
@@ -2869,12 +2851,22 @@ impl Agent {
             let running_ref = Arc::clone(&self.running_subagents);
             let parent_tx = self.parent_injection_tx.clone();
             tokio::spawn(async move {
+                let mut result = String::new();
                 while let Some(msg) = child_rx.recv().await {
+                    // Accumulate the member's final answer for the parent, then
+                    // forward the event to the swarm bridge (TUI). Fold first —
+                    // the send moves `msg`.
+                    let _ = fold_subagent_result(&mut result, &msg);
                     let _ = swarm_tx.send((sid.clone(), msg));
                 }
                 running_ref.lock().unwrap().remove(&sid);
                 if let Some(tx) = parent_tx {
-                    let _ = tx.send(format!("[swarm member {} completed]", sid));
+                    let body = if result.trim().is_empty() {
+                        "(no output)".to_string()
+                    } else {
+                        result
+                    };
+                    let _ = tx.send(format!("[swarm member {} completed]\n{}", sid, body));
                 }
             });
         }
@@ -4714,5 +4706,78 @@ mod skill_verdict_tests {
     #[test]
     fn stops_when_context_unknown() {
         assert!(!super::should_auto_continue_after_cap(40_000, 0));
+    }
+}
+
+/// Fold one sub-agent event into the running result accumulator.
+///
+/// Streamed `ResponseChunk`s are ACCUMULATED. The previous code did
+/// `last_msg = text` per chunk, so the captured result was only the LAST streamed
+/// token — usually the final "." — which is why blocking/async/swarm sub-agents
+/// all came back as ".". A tool call resets the accumulator, so the captured
+/// result is the sub-agent's final answer (the text after its last tool), not the
+/// whole transcript. Returns `Some(err)` when the caller should stop.
+fn fold_subagent_result(acc: &mut String, msg: &AgentMessage) -> Option<String> {
+    match msg {
+        AgentMessage::ResponseChunk(text) => {
+            acc.push_str(text);
+            None
+        }
+        AgentMessage::ToolRequest { .. } => {
+            // Text before a tool call is interim reasoning; the final answer is
+            // whatever the agent says after its last tool. Reset to keep that.
+            acc.clear();
+            None
+        }
+        AgentMessage::Error { message } => Some(format!("sub_agent error: {message}")),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod subagent_result_tests {
+    use super::*;
+
+    #[test]
+    fn accumulates_chunks_instead_of_keeping_last_token() {
+        let msgs = [
+            AgentMessage::ResponseChunk("The files are: ".into()),
+            AgentMessage::ResponseChunk("a.txt, b.txt".into()),
+            AgentMessage::ResponseChunk(".".into()),
+        ];
+        let mut acc = String::new();
+        for m in &msgs {
+            assert!(fold_subagent_result(&mut acc, m).is_none());
+        }
+        // The old bug returned just "."; now we get the full answer.
+        assert_eq!(acc, "The files are: a.txt, b.txt.");
+    }
+
+    #[test]
+    fn resets_after_tool_to_keep_final_answer() {
+        let msgs = [
+            AgentMessage::ResponseChunk("Let me list the dir.".into()),
+            AgentMessage::ToolRequest {
+                tool_id: "1".into(),
+                tool_name: "list_dir".into(),
+                args: serde_json::json!({}),
+                requires_approval: false,
+                risk_warning: None,
+            },
+            AgentMessage::ResponseChunk("Found 2 files: a.txt, b.txt.".into()),
+        ];
+        let mut acc = String::new();
+        for m in &msgs {
+            fold_subagent_result(&mut acc, m);
+        }
+        assert_eq!(acc, "Found 2 files: a.txt, b.txt.");
+    }
+
+    #[test]
+    fn error_signals_stop() {
+        let mut acc = String::new();
+        let r =
+            fold_subagent_result(&mut acc, &AgentMessage::Error { message: "boom".into() });
+        assert_eq!(r, Some("sub_agent error: boom".to_string()));
     }
 }
