@@ -19,6 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl-dev \
     curl \
     protobuf-compiler \
+    libprotobuf-dev \
     cmake \
     && rm -rf /var/lib/apt/lists/*
 
