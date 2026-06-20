@@ -22,6 +22,15 @@
 # its own always-on service on `llm-net`, wired into many things; keep it apart
 # from blazer-net. It lives in deploy/docker-compose.yml (service `llama-mi50`).
 #
+# ROLES (one service per blazer route — swap the model via the env var, the
+# defaults are this server's; override in a .env for your own models):
+#   llamacpp-mi50  = INFERENCE   (main chat LLM)         $QWEN_GGUF   -> :11434
+#   granite-embed  = EMBEDDINGS  (knowledge RAG)         $EMBED_GGUF  -> :8080 (blazer-net)
+#   gemma-title    = TITLE       (session titles)        $TITLE_GGUF  -> :11436
+#   granite-fim    = FIM         (code completion)       $FIM_GGUF    -> :11437
+#   glm-ocr        = OCR-VISION  (backs glmocr)          $OCR_GGUF
+#   glmocr         = OCR         (PDF rasterise+parse)                -> :5002
+#
 # DEPLOY:
 #   1. Put each model's GGUF in $MODELS_DIR/<service>/ (see each `command`).
 #   2. docker compose -f docker-compose.inference.yml --profile prod up -d
@@ -57,7 +66,7 @@ services:
     restart: unless-stopped
     profiles: ["prod"]
     command: >
-      -m /models/Qwen3.6-35B-A3B-UD-IQ4_NL_XL.gguf --alias qwen3.6-35b
+      -m /models/${QWEN_GGUF:-Qwen3.6-35B-A3B-UD-IQ4_NL_XL.gguf} --alias qwen3.6-35b
       --device Vulkan0 -mg 0 -sm none -ngl 99 --fit off --ctx-size 1048576 -np 4
       --cache-ram 0 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on
       --reasoning on --host 0.0.0.0 --port 8080 -t 4 --no-warmup
@@ -79,7 +88,7 @@ services:
     <<: *llamacpp
     container_name: gemma-title
     command: >
-      -m /models/gemma-3-270m-it-OpenCode-Title-Generator-Q8_0.gguf
+      -m /models/${TITLE_GGUF:-gemma-3-270m-it-OpenCode-Title-Generator-Q8_0.gguf}
       --alias gemma-title -ngl 99 --ctx-size 2048 -np 2
       --host 0.0.0.0 --port 8080 -t 4
     ports:
@@ -92,7 +101,7 @@ services:
     <<: *llamacpp
     container_name: granite-fim
     command: >
-      -m /models/granite-4.0-h-350m-Q8_0.gguf
+      -m /models/${FIM_GGUF:-granite-4.0-h-350m-Q8_0.gguf}
       --alias granite-fim -ngl 99 --ctx-size 4096 -np 2
       --host 0.0.0.0 --port 8080 -t 4
     ports:
@@ -116,7 +125,7 @@ services:
     <<: *llamacpp
     container_name: granite-embed
     command: >
-      -m /models/granite-embedding-311M-multilingual-r2-Q8_0.gguf
+      -m /models/${EMBED_GGUF:-granite-embedding-311M-multilingual-r2-Q8_0.gguf}
       --alias granite-embed --embedding
       -ngl 99 --ctx-size 512 -ub 512 -np 2
       --host 0.0.0.0 --port 8080 -t 4
@@ -130,7 +139,7 @@ services:
     <<: *llamacpp
     container_name: glm-ocr
     command: >
-      -m /models/GLM-OCR-Q8_0.gguf --mmproj /models/mmproj-GLM-OCR-Q8_0.gguf
+      -m /models/${OCR_GGUF:-GLM-OCR-Q8_0.gguf} --mmproj /models/${OCR_MMPROJ_GGUF:-mmproj-GLM-OCR-Q8_0.gguf}
       --alias glm-ocr -ngl 99 --ctx-size 8192 -np 1 --flash-attn on --temp 0.1
       --host 0.0.0.0 --port 8080 -t 4
     volumes:
