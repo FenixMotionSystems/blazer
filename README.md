@@ -95,6 +95,10 @@ Blazer is used daily; it's also moving fast. Honest state:
 | Web app (chat + canvas), sessions, memory | ✅ working, daily-driver |
 | `blazer-server` + `/ws/chat`, direct & server modes | ✅ working |
 | Self-improving skills (auto-author, outcome scoring, prune) | ✅ working |
+| Custom **Agentes** (instructions + tool policy + per-project knowledge, built via a conversational builder) | ✅ working — create/edit agents, upload knowledge (docx/pdf/xlsx → text) |
+| Knowledge **RAG** (semantic retrieval over an agent's knowledge, server-side) | 🆕 landing — `blazer-rag` engine (chunk + embed + LanceDB), prompt manifest + `knowledge_search` tool |
+| Sub-agents & **swarm** (spawn focused child agents — blocking / async / parallel) | ⚙️ working |
+| **Coder** (autonomous coding jobs that ingest spec docs and push to a branch) | 🧪 newer, less battle-tested |
 | Terminal UI | ⚙️ working, rougher edges |
 | Sandboxed web "workspaces" (clone & investigate repos in a bwrap jail) | ✅ wired: web-chat `workspace_exec` routes to the runner jail (clone + isolated exec + templates + idle GC), surfaced in capabilities/prompt; opt-in toggle + persistent-workspace UI still pending |
 | Browser tools (drive a headless Chromium) | 🧪 experimental, off by default — works for simple flows (open → navigate → screenshot), heavy on vision tokens |
