@@ -63,18 +63,23 @@ services:
       - ${MODELS_DIR:-/data/deploy/lmstudio-models}/granite-fim:/models:ro
 
   # --- Embeddings for knowledge RAG (route: embeddings) — NEW ---------------
-  # Recommended default: granite-embedding-311m-multilingual-r2 (Apache-2.0,
-  # multilingual, 768-dim, no instruction prefix). Reachable internally as
+  # Default: granite-embedding-311m-multilingual-r2 (Apache-2.0, multilingual,
+  # 768-dim, no instruction prefix). Reachable internally as
   # http://granite-embed:8080 on blazer-net (no host port exposed).
   #   `--embedding` enables POST /v1/embeddings.
   #   `-ub` (ubatch) must be >= ctx for non-causal embedding models.
-  # Verify the GGUF's pooling: granite-embedding uses CLS pooling.
+  #   Pooling is read from the GGUF metadata — do not force it.
+  # GGUF: needs a `:server-cuda` image built AFTER llama.cpp PR #22716 (ModernBERT
+  # r2 support, merged ~2026-05). Get the GGUF from huggingface (e.g.
+  # mykor/granite-embedding-311m-multilingual-r2-GGUF) or self-convert:
+  #   python convert_hf_to_gguf.py ibm-granite/granite-embedding-311m-multilingual-r2 \
+  #       --outfile granite-embedding-311m-multilingual-r2.gguf
   granite-embed:
     <<: *llamacpp
     container_name: granite-embed
     command: >
       -m /models/granite-embedding-311m-multilingual-r2-Q8_0.gguf
-      --alias granite-embed --embedding --pooling cls
+      --alias granite-embed --embedding
       -ngl 99 --ctx-size 512 -ub 512 -np 2
       --host 0.0.0.0 --port 8080 -t 4
     volumes:
