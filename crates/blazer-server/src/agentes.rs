@@ -8,6 +8,7 @@ use axum::{
     Json,
 };
 use blazer_core::{parse_agent_md, to_agent_md, AgentDefinition};
+use blazer_rag::{HttpEmbedder, RagEngine, VectorStore};
 use serde::Serialize;
 use serde_json::json;
 use tracing::{info, warn};
@@ -302,9 +303,93 @@ pub async fn list_projects_handler(
 // POST /api/projects/:slug/knowledge — upload knowledge files
 // ---------------------------------------------------------------------------
 
+/// Create a RAG engine for the given state, or None if no embeddings route is configured.
+pub async fn rag_engine_for(state: &crate::AppState) -> Option<RagEngine> {
+    let backend = &state.backend;
+    // Resolve the DEDICATED embeddings route — never the chat provider. When no
+    // embeddings provider is configured this is None and the caller degrades to
+    // the manifest + lazy `.md` read (so we never POST /v1/embeddings at a chat
+    // endpoint).
+    let handle = backend.embeddings_provider_handle().await.ok()?;
+    let base_url = handle.config.base_url.clone();
+    let api_key = handle.config.resolved_api_key().map(|k| k.to_string());
+    // The handle already carries the route's embeddings model (or the Granite
+    // default). `dim` matches the recommended Granite-311m-r2 (768); if you
+    // configure a different-dimension model, set the dim accordingly (a future
+    // route field can carry it).
+    let model = handle
+        .config
+        .model_name
+        .clone()
+        .unwrap_or_else(|| "ibm-granite/granite-embedding-311m-multilingual-r2".to_string());
+    let dim = 768;
+
+    let rag_root = PathBuf::from(&state.config.storage.worktrees_dir)
+        .join(".blazer")
+        .join("rag");
+    let store = VectorStore::open(&rag_root).await.ok()?;
+    let embedder = Arc::new(HttpEmbedder::new(base_url, api_key, model, dim));
+    Some(RagEngine::new(store, embedder))
+}
+
 /// Knowledge directory for a project: `<project>/.blazer/knowledge/`.
 fn knowledge_dir(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".blazer").join("knowledge")
+}
+
+/// Build a knowledge manifest string for the agent prompt.
+/// Lists `.blazer/knowledge/*.md` files with their first heading/line.
+/// Returns None if no knowledge files exist.
+pub fn knowledge_manifest(project_dir: &Path) -> Option<String> {
+    let kdir = knowledge_dir(project_dir);
+    if !kdir.exists() {
+        return None;
+    }
+
+    let mut entries = Vec::new();
+    if let Ok(dir_entries) = std::fs::read_dir(&kdir) {
+        for entry in dir_entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
+                if let Some(name) = path.file_stem().and_then(|n| n.to_str()) {
+                    // Read the first non-empty line as a summary
+                    let summary = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|content| {
+                            content
+                                .lines()
+                                .find(|l| !l.trim().is_empty())
+                                .map(|l| {
+                                    let trimmed = l.trim_start_matches('#').trim();
+                                    // Truncate to 80 chars
+                                    if trimmed.len() > 80 {
+                                        format!("{}...", &trimmed[..77])
+                                    } else {
+                                        trimmed.to_string()
+                                    }
+                                })
+                        })
+                        .unwrap_or_else(|| "no preview".to_string());
+
+                    let size_kb = std::fs::metadata(&path)
+                        .map(|m| m.len() as f64 / 1024.0)
+                        .unwrap_or(0.0);
+
+                    entries.push(format!("- {} — {} ({:.1} KB)", name, summary, size_kb));
+                }
+            }
+        }
+    }
+
+    if entries.is_empty() {
+        return None;
+    }
+
+    entries.sort();
+    let mut manifest = "The following knowledge files are available for this project:\n".to_string();
+    manifest.push_str(&entries.join("\n"));
+    manifest.push_str("\n\nYou can use the `knowledge_search` tool to search within these documents semantically.");
+    Some(manifest)
 }
 
 /// `POST /api/projects/:slug/knowledge` — upload a file to the project's knowledge dir.
@@ -382,6 +467,25 @@ pub async fn upload_knowledge_handler(
             doc_convert::ConvertOutcome::Unsupported => {
                 let note = format!("File '{}' uploaded but could not be converted to text.", safe_name);
                 let _ = std::fs::write(&md_path, &note);
+            }
+        }
+
+        // Ingest converted markdown into RAG engine (best-effort, never fails the upload)
+        if md_path.exists() {
+            if let Some(engine) = rag_engine_for(&state).await {
+                match tokio::fs::read_to_string(&md_path).await {
+                    Ok(md_content) => {
+                        let source_name = safe_name.clone();
+                        let slug_clone = slug.clone();
+                        tokio::spawn(async move {
+                            match engine.ingest(&slug_clone, &md_content, &source_name).await {
+                                Ok(n) => info!("Ingested {} chunks for {}", n, source_name),
+                                Err(e) => warn!("RAG ingest failed for {}: {}", source_name, e),
+                            }
+                        });
+                    }
+                    Err(e) => warn!("Failed to read converted md for RAG ingest: {}", e),
+                }
             }
         }
 
@@ -610,6 +714,50 @@ mod tests {
         // Call again (idempotent)
         std::fs::create_dir_all(&blazer_dir).unwrap();
         assert!(proj_dir.is_dir());
+    }
+
+    #[test]
+    fn knowledge_manifest_with_files() {
+        let dir = tempdir().unwrap();
+        let kdir = dir.path().join(".blazer").join("knowledge");
+        std::fs::create_dir_all(&kdir).unwrap();
+
+        // Create two knowledge files with headings
+        std::fs::write(
+            kdir.join("design.md"),
+            "# Design Document\n\nThis is the design spec.",
+        )
+        .unwrap();
+        std::fs::write(
+            kdir.join("api.md"),
+            "# API Reference\n\nEndpoints and schemas.",
+        )
+        .unwrap();
+
+        let manifest = knowledge_manifest(dir.path()).unwrap();
+        assert!(manifest.contains("design"), "Should contain design");
+        assert!(manifest.contains("api"), "Should contain api");
+        assert!(manifest.contains("Design Document"), "Should contain heading");
+        assert!(manifest.contains("API Reference"), "Should contain heading");
+        assert!(
+            manifest.contains("knowledge_search"),
+            "Should mention knowledge_search"
+        );
+    }
+
+    #[test]
+    fn knowledge_manifest_empty_dir_returns_none() {
+        let dir = tempdir().unwrap();
+        let kdir = dir.path().join(".blazer").join("knowledge");
+        std::fs::create_dir_all(&kdir).unwrap();
+
+        assert!(knowledge_manifest(dir.path()).is_none());
+    }
+
+    #[test]
+    fn knowledge_manifest_no_knowledge_dir_returns_none() {
+        let dir = tempdir().unwrap();
+        assert!(knowledge_manifest(dir.path()).is_none());
     }
 }
 

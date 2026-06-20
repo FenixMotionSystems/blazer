@@ -289,6 +289,9 @@ pub enum ToolType {
     /// Update the agent draft under construction.
     UpdateAgentDraft,
 
+    /// Search project knowledge using semantic vector retrieval.
+    KnowledgeSearch,
+
     // --- Backward compatibility alias ---
     /// Legacy alias for Grep. Will be removed in future.
     #[serde(alias = "search")]
@@ -375,6 +378,7 @@ impl ToolType {
             Self::Canvas => "canvas",
             Self::CanvasEdit => "canvas_edit",
             Self::UpdateAgentDraft => "update_agent_draft",
+            Self::KnowledgeSearch => "knowledge_search",
             Self::Search => "grep", // Legacy → maps to grep
         }
     }
@@ -475,6 +479,7 @@ impl ToolType {
             "canvas" | "Canvas" => Some(Self::Canvas),
             "canvas_edit" | "CanvasEdit" | "edit_canvas" => Some(Self::CanvasEdit),
             "update_agent_draft" | "UpdateAgentDraft" => Some(Self::UpdateAgentDraft),
+            "knowledge_search" | "KnowledgeSearch" => Some(Self::KnowledgeSearch),
             _ => None,
         }
     }
@@ -583,6 +588,7 @@ impl ToolType {
             Self::Canvas => "Open or update the Canvas live preview panel",
             Self::CanvasEdit => "Patch an existing Canvas using streamed SEARCH/REPLACE edits",
             Self::UpdateAgentDraft => "Updates the agent draft under construction with the provided fields live in real-time.",
+            Self::KnowledgeSearch => "Search project knowledge documents using semantic vector retrieval. Returns relevant chunks with source attribution.",
         }
     }
 
@@ -665,6 +671,7 @@ impl ToolType {
             Self::Canvas => "📐",
             Self::CanvasEdit => "📝",
             Self::UpdateAgentDraft => "📝",
+            Self::KnowledgeSearch => "📚",
             Self::Search => "🔍", // Legacy alias
         }
     }
@@ -703,6 +710,7 @@ impl ToolType {
                 | Self::Canvas
                 | Self::CanvasEdit
                 | Self::UpdateAgentDraft
+                | Self::KnowledgeSearch
                 | Self::BrowserSnapshot
                 | Self::BrowserNetwork
         )
@@ -860,6 +868,7 @@ impl ToolType {
             Self::Canvas,
             Self::CanvasEdit,
             Self::UpdateAgentDraft,
+            Self::KnowledgeSearch,
         ]
     }
 
@@ -2092,6 +2101,21 @@ impl ToolType {
                     }
                 }
             }),
+            Self::KnowledgeSearch => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search query to find relevant knowledge"
+                    },
+                    "top_k": {
+                        "type": "integer",
+                        "description": "Number of results to return (default 5)",
+                        "default": 5
+                    }
+                },
+                "required": ["query"]
+            }),
         }
     }
 
@@ -2567,6 +2591,7 @@ impl ToolType {
             Self::Canvas => "action?: open|close, type?: html|markdown|code|slides, title?: str",
             Self::CanvasEdit => "title?: str, type?: html|markdown|code|slides, mode?: search_replace|insert",
             Self::UpdateAgentDraft => "name?: str, description?: str, instructions?: str, recommended_model?: str, tools_blocked?: [str], conversation_starters?: [str], knowledge?: [str]",
+            Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::SwarmSpawn => "objective: str, workspace: str, agent_type: str, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str",
             Self::SwitchMode => "mode: str, reason: str",
@@ -2655,6 +2680,7 @@ impl ToolType {
             Self::Canvas => "action?: open|close, type?: html|markdown|code|slides, title?: str",
             Self::CanvasEdit => "title?: str, type?: html|markdown|code|slides, mode?: search_replace|insert",
             Self::UpdateAgentDraft => "name?: str, description?: str, instructions?: str, recommended_model?: str, tools_blocked?: [str], conversation_starters?: [str], knowledge?: [str]",
+            Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::SwarmSpawn => "objective: str, workspace: str, agent_type: plan|investigate|execute|build|review|explore, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str",
             Self::SwitchMode => "mode: plan|swarm|accept_edits, reason: str",
