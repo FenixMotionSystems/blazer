@@ -58,6 +58,7 @@ mod session_manager;
 mod sessions;
 mod memory_api;
 mod sync;
+mod doc_convert;
 
 use backend::{
     AddProviderRequest, BackendManager, RefreshModelsRequest, SelectBackendRequest,
@@ -2009,14 +2010,14 @@ fn decode_data_url(s: &str) -> Option<Vec<u8>> {
 }
 
 #[derive(serde::Deserialize)]
-struct GlmOcrResponse {
+pub(crate) struct GlmOcrResponse {
     #[serde(default)]
     markdown_result: String,
     #[serde(default)]
     model: Option<String>,
 }
 
-async fn glmocr_parse(image_urls: Vec<String>) -> Result<GlmOcrResponse, String> {
+pub(crate) async fn glmocr_parse(image_urls: Vec<String>) -> Result<GlmOcrResponse, String> {
     let client = reqwest::Client::builder()
         .timeout(glmocr_timeout())
         .build()
@@ -2035,7 +2036,7 @@ async fn glmocr_parse(image_urls: Vec<String>) -> Result<GlmOcrResponse, String>
         .map_err(|e| e.to_string())
 }
 
-async fn stage_pdf_for_glmocr(bytes: &[u8]) -> Result<(PathBuf, String), String> {
+pub(crate) async fn stage_pdf_for_glmocr(bytes: &[u8]) -> Result<(PathBuf, String), String> {
     if !bytes.starts_with(b"%PDF-") {
         return Err("invalid PDF payload".to_string());
     }
@@ -4546,6 +4547,7 @@ async fn handle_client_message(
             repo,
             base_branch,
             prompt,
+            attachment_ids,
             provider_id,
             model,
             ..
@@ -4567,6 +4569,63 @@ async fn handle_client_message(
                 )?));
                 return Ok(());
             };
+
+            // Resolve attached spec documents and convert to markdown
+            let mut enriched_prompt = prompt;
+            if !attachment_ids.is_empty() {
+                let worktrees_root = PathBuf::from(&state.config.storage.worktrees_dir);
+                for attachment_id in &attachment_ids {
+                    if let Ok(record) = files::load_session_file(
+                        &worktrees_root,
+                        &session_id,
+                        attachment_id,
+                    )
+                    .await
+                    {
+                        if let Ok(bytes) = std::fs::read(&record.absolute_path) {
+                            let converted = doc_convert::convert(&bytes, &record.original_name);
+                            match converted {
+                                doc_convert::ConvertOutcome::Text(md) => {
+                                    enriched_prompt.push_str(&format!(
+                                        "\n\n## Attached spec: {}\n{}",
+                                        record.original_name, md
+                                    ));
+                                }
+                                doc_convert::ConvertOutcome::NeedsOcr => {
+                                    // Try OCR for scanned PDFs
+                                    match crate::stage_pdf_for_glmocr(&bytes).await {
+                                        Ok((_staged, glmocr_url)) => {
+                                            match crate::glmocr_parse(vec![glmocr_url]).await {
+                                                Ok(ocr) => {
+                                                    let md = ocr.markdown_result.trim().to_string();
+                                                    if !md.is_empty() {
+                                                        enriched_prompt.push_str(&format!(
+                                                            "\n\n## Attached spec: {}\n{}",
+                                                            record.original_name, md
+                                                        ));
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    warn!("OCR failed for coder spec {}: {}", record.original_name, e);
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            warn!("Failed to stage PDF for coder OCR {}: {}", record.original_name, e);
+                                        }
+                                    }
+                                }
+                                doc_convert::ConvertOutcome::Unsupported => {
+                                    enriched_prompt.push_str(&format!(
+                                        "\n\n## Attached spec: {} (could not be converted to text)\n",
+                                        record.original_name
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             // Build provider config override if requested
             let provider_override = provider_id.as_deref().map(|pid| {
@@ -4595,7 +4654,7 @@ async fn handle_client_message(
                 session_id.clone(),
                 repo,
                 base_branch,
-                prompt,
+                enriched_prompt,
                 token,
                 provider_override,
             )

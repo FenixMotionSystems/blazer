@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::json;
 use tracing::{info, warn};
 
+use crate::doc_convert;
 use crate::sync::{is_safe_slug, list_slug_sessions, slug_dir};
 
 /// Root directory for projects: `<worktrees_dir>/projects`.
@@ -307,6 +308,7 @@ fn knowledge_dir(workspace_root: &Path) -> PathBuf {
 }
 
 /// `POST /api/projects/:slug/knowledge` — upload a file to the project's knowledge dir.
+/// Converts documents to readable `.md` files; scanned PDFs route to the OCR pipeline.
 pub async fn upload_knowledge_handler(
     State(state): State<Arc<crate::AppState>>,
     AxumPath(slug): AxumPath<String>,
@@ -329,7 +331,6 @@ pub async fn upload_knowledge_handler(
         (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response()
     })? {
         let filename = field.file_name().unwrap_or("upload.bin").to_string();
-        // Sanitize: strip path separators
         let safe_name = filename.replace(['/', '\\'], "_");
 
         let data = field.bytes().await.map_err(|e| {
@@ -340,6 +341,49 @@ pub async fn upload_knowledge_handler(
         std::fs::write(&path, &data).map_err(|e| {
             (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()
         })?;
+
+        // Convert the uploaded file to readable markdown
+        let md_path = kdir.join(format!("{}.md", safe_name));
+        match doc_convert::convert(&data, &safe_name) {
+            doc_convert::ConvertOutcome::Text(md) => {
+                if let Err(e) = std::fs::write(&md_path, &md) {
+                    warn!("Failed to write converted markdown for {}: {}", safe_name, e);
+                } else {
+                    info!("Converted {} to {}", safe_name, md_path.display());
+                }
+            }
+            doc_convert::ConvertOutcome::NeedsOcr => {
+                // Route scanned PDFs to the OCR pipeline
+                match crate::stage_pdf_for_glmocr(&data).await {
+                    Ok((_staged_path, glmocr_url)) => {
+                        match crate::glmocr_parse(vec![glmocr_url]).await {
+                            Ok(ocr_result) => {
+                                let md = ocr_result.markdown_result.trim().to_string();
+                                if md.is_empty() {
+                                    let note = "OCR returned empty result for this scanned PDF.";
+                                    let _ = std::fs::write(&md_path, note);
+                                } else {
+                                    let _ = std::fs::write(&md_path, &md);
+                                    info!("OCR-converted {} to {}", safe_name, md_path.display());
+                                }
+                            }
+                            Err(e) => {
+                                warn!("OCR failed for {}: {}", safe_name, e);
+                                let _ = std::fs::write(&md_path, format!("OCR failed: {}", e));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!("Failed to stage PDF for OCR {}: {}", safe_name, e);
+                        let _ = std::fs::write(&md_path, format!("PDF staging failed: {}", e));
+                    }
+                }
+            }
+            doc_convert::ConvertOutcome::Unsupported => {
+                let note = format!("File '{}' uploaded but could not be converted to text.", safe_name);
+                let _ = std::fs::write(&md_path, &note);
+            }
+        }
 
         info!("Uploaded knowledge file: {}", path.display());
         uploaded.push(safe_name);
