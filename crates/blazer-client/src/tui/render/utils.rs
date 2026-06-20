@@ -279,6 +279,21 @@ pub fn format_tool_args_summary(args: &serde_json::Value) -> String {
         path.to_string()
     } else if let Some(url) = args.get("url").and_then(|v| v.as_str()) {
         url.to_string()
+    } else if let Some(task) = args
+        .get("task")
+        .or_else(|| args.get("objective"))
+        .and_then(|v| v.as_str())
+    {
+        // sub_agent (`task`/`type`) and swarm_spawn (`objective`/`agent_type`):
+        // surface what the parent asked, prefixed with the agent kind when present.
+        let kind = args
+            .get("type")
+            .or_else(|| args.get("agent_type"))
+            .and_then(|v| v.as_str());
+        match kind {
+            Some(k) => format!("{} · {}", k, task),
+            None => task.to_string(),
+        }
     } else {
         String::new()
     }

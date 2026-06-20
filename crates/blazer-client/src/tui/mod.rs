@@ -2617,7 +2617,9 @@ impl App {
                          Ctrl+C         — Salir\n\
                          Esc            — Cerrar modal / menu / cancelar approval\n\
                          ↑↓             — Navegar menu\n\
-                         1/2/3          — Aprobar / Aprobar sesión / Denegar tool",
+                         1/2/3          — Aprobar / Aprobar sesión / Denegar tool\n\
+                         Alt+W          — Vista de sub-agentes (grid) / volver\n\
+                         Shift+Tab      — Ciclar entre paneles de sub-agentes",
                          mode_name
                       );
                 self.push_system_message(content);
