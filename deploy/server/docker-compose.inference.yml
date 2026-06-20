@@ -12,9 +12,19 @@
 # exposes the P100, so `capabilities: [gpu]` lands these on the P100 (the MI50 /
 # main Qwen runs separately under ROCm).
 #
+# PROFILES — control the whole group with one flag:
+#   docker compose -f docker-compose.inference.yml --profile prod up -d    # wake prod stack
+#   docker compose -f docker-compose.inference.yml --profile prod down     # stop it cleanly
+#   docker compose -f docker-compose.inference.yml --profile test up -d    # swap in test models
+# With no `--profile`, nothing starts (so a bare `up` can't accidentally boot
+# models). `down` stops everything in the project regardless of profile.
+# The main agent model (Qwen on the MI50, ROCm) is deliberately NOT here — it is
+# its own always-on service on `llm-net`, wired into many things; keep it apart
+# from blazer-net. It lives in deploy/docker-compose.yml (service `llama-mi50`).
+#
 # DEPLOY:
 #   1. Put each model's GGUF in $MODELS_DIR/<service>/ (see each `command`).
-#   2. docker compose -f docker-compose.inference.yml up -d
+#   2. docker compose -f docker-compose.inference.yml --profile prod up -d
 #   3. Point blazer-server's routes at the services (title -> :11436,
 #      fim -> :11437, embeddings -> http://granite-embed:8080, ocr -> glmocr:5002).
 # =============================================================================
@@ -22,6 +32,7 @@
 x-llamacpp: &llamacpp
   image: ghcr.io/ggml-org/llama.cpp:server-cuda
   restart: unless-stopped
+  profiles: ["prod"]
   deploy:
     resources:
       reservations:
@@ -105,6 +116,7 @@ services:
     image: glmocr:latest
     container_name: glmocr
     restart: unless-stopped
+    profiles: ["prod"]
     command: ["python", "-m", "glmocr.server", "--config", "config.yaml"]
     ports:
       - "5002:5002"
@@ -112,6 +124,24 @@ services:
       - ${GLMOCR_MODELS_DIR:-/data/deploy/glmocr-models}:/models
     networks:
       - blazer-net
+
+  # ===========================================================================
+  # TEST MODELS (profile: test) — for swapping experimental models onto the
+  # P100 without touching the prod blocks. Bring prod down, bring test up:
+  #   docker compose ... --profile prod down && docker compose ... --profile test up -d
+  # Fill in real models; this is a ready-to-edit template, disabled by default.
+  # ===========================================================================
+  # test-llm:
+  #   <<: *llamacpp
+  #   profiles: ["test"]          # overrides the anchor's ["prod"]
+  #   container_name: test-llm
+  #   command: >
+  #     -m /models/<your-test-model>.gguf --alias test-llm
+  #     -ngl 99 --ctx-size 8192 -np 2 --host 0.0.0.0 --port 8080 -t 4
+  #   ports:
+  #     - "11439:8080"
+  #   volumes:
+  #     - ${MODELS_DIR:-/data/deploy/lmstudio-models}/test-llm:/models:ro
 
 # blazer-net is the STABLE external network shared with blazer-server, so OCR /
 # embeddings survive `docker compose down/up` and project renames.
