@@ -47,6 +47,33 @@ x-llamacpp: &llamacpp
 
 services:
 
+  # --- Main agent model: Qwen3.6-35B-A3B on the MI50 (Vulkan, renderD128) ----
+  # Separate GPU from the P100 group below, so it does not compete for VRAM.
+  # `--reasoning on` makes thinking the default again (TUI/web render the
+  # reasoning blocks; `--reasoning off` silently dropped them). Host :11434.
+  llamacpp-mi50:
+    image: ghcr.io/ggml-org/llama.cpp:server-vulkan
+    container_name: llamacpp-mi50
+    restart: unless-stopped
+    profiles: ["prod"]
+    command: >
+      -m /models/Qwen3.6-35B-A3B-UD-IQ4_NL_XL.gguf --alias qwen3.6-35b
+      --device Vulkan0 -mg 0 -sm none -ngl 99 --fit off --ctx-size 1048576 -np 4
+      --cache-ram 0 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on
+      --reasoning on --host 0.0.0.0 --port 8080 -t 4 --no-warmup
+    devices:
+      - "/dev/dri/renderD128:/dev/dri/renderD128"
+    ports:
+      - "11434:8080"
+    volumes:
+      - ${MODELS_DIR:-/data/deploy/lmstudio-models}/unsloth/Qwen3.6-35B-A3B-GGUF:/models:ro
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 20
+      start_period: 300s
+
   # --- Session-title generator (route: title) -------------------------------
   gemma-title:
     <<: *llamacpp
