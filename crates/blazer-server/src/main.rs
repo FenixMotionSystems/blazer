@@ -4285,6 +4285,7 @@ async fn handle_client_message(
             title,
             preview,
             surface,
+            ephemeral,
         } => {
             if !blazer_core::is_safe_session_id(&id) {
                 let _ = tx.send(WsMessage::Text(serde_json::to_string(
@@ -4308,7 +4309,29 @@ async fn handle_client_message(
             }
 
             let mut store = SessionStore::new_in_dir(&dir, &id)?;
-            store.append_metadata(title.as_deref(), preview.as_deref(), None)?;
+
+            if let Some(false) = ephemeral {
+                store.append_ephemeral_metadata(false)?;
+                ephemeral_sessions.remove(&(dir.clone(), id.clone()));
+                if let Some((session, _)) = load_protocol_session(&dir, &id)? {
+                    let project_dir = if session.workspace == "server" {
+                        None
+                    } else {
+                        Some(session.workspace.as_str())
+                    };
+                    let _ = blazer_core::update_session_index_in_dir(
+                        &dir,
+                        &id,
+                        project_dir,
+                        Some(&session.name),
+                        session.preview.as_deref(),
+                    );
+                }
+            }
+
+            if title.is_some() || preview.is_some() {
+                store.append_metadata(title.as_deref(), preview.as_deref(), None)?;
+            }
 
             if let Some((session, _)) = load_protocol_session(&dir, &id)? {
                 let _ = tx.send(WsMessage::Text(serde_json::to_string(

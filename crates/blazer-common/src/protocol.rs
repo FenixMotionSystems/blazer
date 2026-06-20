@@ -54,6 +54,8 @@ pub enum ClientMessage {
         preview: Option<String>,
         #[serde(default)]
         surface: Option<ClientSurface>,
+        #[serde(default)]
+        ephemeral: Option<bool>,
     },
     DeleteSession {
         id: String,

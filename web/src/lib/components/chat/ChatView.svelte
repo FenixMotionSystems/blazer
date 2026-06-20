@@ -3,7 +3,7 @@
   import { slide } from 'svelte/transition';
   import { copyFor } from '$lib/i18n';
   import { app, ensureCanvasState, requestChatSearchFocus } from '$lib/stores/app.svelte';
-  import { ws, connectWs, disconnectWs, approveTool, rejectTool, sendRuntimeContext, stopGeneration } from '$lib/stores/ws.svelte';
+  import { ws, connectWs, disconnectWs, approveTool, rejectTool, sendRuntimeContext, stopGeneration, toggleIncognitoSessionPersistence } from '$lib/stores/ws.svelte';
   import { conn, isServerMode as isServerConnectionMode, probeServer, serverAssetUrl, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import 'katex/dist/katex.min.css';
   import { renderMarkdown as renderContent, escHtml } from '$lib/markdown';
@@ -409,9 +409,22 @@
           class="icon-btn incognito-btn"
           class:active={app.incognito}
           aria-label={copy.incognito}
-          title={app.incognito && !incognitoAvailable ? (app.locale === 'en' ? 'Temporary conversation' : 'Conversación temporal') : copy.incognito}
-          disabled={!incognitoAvailable}
-          onclick={() => app.incognito = !app.incognito}
+          title={app.incognito && !incognitoAvailable ? (app.locale === 'en' ? 'Save conversation (disable incognito)' : 'Guardar conversación (desactivar modo efímero)') : copy.incognito}
+          disabled={!incognitoAvailable && !app.incognito}
+          onclick={() => {
+            if (app.incognito && !incognitoAvailable) {
+              if (app.activeChatId) {
+                app.incognito = false;
+                const activeSession = app.chatSessions.find(s => s.id === app.activeChatId);
+                if (activeSession) {
+                  activeSession.ephemeral = false;
+                }
+                toggleIncognitoSessionPersistence(app.activeChatId);
+              }
+            } else {
+              app.incognito = !app.incognito;
+            }
+          }}
         >
           <svg viewBox="0 0 16 16" fill="currentColor">
             <path d="M7.5 1A5.5 5.5 0 0 0 2 6.5C2 9.5 4.5 12 7.5 12s5.5-2.5 5.5-5.5A5.5 5.5 0 0 0 7.5 1zm3.7.8a4.5 4.5 0 1 1-7.4 0 4.5 4.5 0 0 1 7.4 0zM8 8.5a.5.5 0 0 1-1 0V4a.5.5 0 0 1 1 0v4.5zM7.5 10a.5.5 0 1 1 0-1 .5.5 0 0 1 0 1z"/>

@@ -362,9 +362,9 @@ export function updateActiveChatSession(): void {
 
 export function setChatSessionMetadata(
   id: string,
-  patch: { title?: string; preview?: string },
+  patch: { title?: string; preview?: string; ephemeral?: boolean },
 ): void {
-  if (app.incognito && id === app.activeChatId) return;
+  if (app.incognito && id === app.activeChatId && patch.ephemeral !== false) return;
   const existing = app.chatSessions.find((session) => session.id === id);
   // Upsert: if the session isn't in the local list yet (e.g. server emitted
   // SessionUpdated before the next session_list arrived), create a placeholder
@@ -380,6 +380,7 @@ export function setChatSessionMetadata(
     ...base,
     title: patch.title?.trim() || base.title,
     preview: patch.preview?.trim() || base.preview,
+    ephemeral: patch.ephemeral !== undefined ? patch.ephemeral : base.ephemeral,
     lastAt: now(),
   };
 
