@@ -858,7 +858,7 @@ pub async fn browser_snapshot(
                 let s = s.trim_matches('"');
                 // Truncate long names
                 if s.len() > 80 {
-                    format!("{}…", &s[..79])
+                    format!("{}…", crate::char_safe_prefix(s, 79))
                 } else {
                     s.to_string()
                 }

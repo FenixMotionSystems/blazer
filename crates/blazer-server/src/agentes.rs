@@ -363,7 +363,7 @@ pub fn knowledge_manifest(project_dir: &Path) -> Option<String> {
                                     let trimmed = l.trim_start_matches('#').trim();
                                     // Truncate to 80 chars
                                     if trimmed.len() > 80 {
-                                        format!("{}...", &trimmed[..77])
+                                        format!("{}...", blazer_core::char_safe_prefix(trimmed, 77))
                                     } else {
                                         trimmed.to_string()
                                     }
