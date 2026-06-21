@@ -1504,6 +1504,7 @@ impl App {
                     s.agent_host_tx = None;
                     s.pending_user_question = None;
                     s.is_agent_running = false;
+                    s.completed_at = Some(std::time::Instant::now());
                 }
                 // Auto-return to coordinator if all sub-agents are done
                 let all_done = self
@@ -1564,6 +1565,7 @@ impl App {
                     s.agent_host_tx = None;
                     s.pending_user_question = None;
                     s.is_agent_running = false;
+                    s.completed_at = Some(std::time::Instant::now());
                     if s.is_subagent {
                         s.agent_errored = true;
                     }

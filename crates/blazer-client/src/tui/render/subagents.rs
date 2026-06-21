@@ -22,13 +22,7 @@ fn render_mini_topbar(
 
     let name = s.sub_agent_name.as_deref().unwrap_or("agent");
     let agent_type = s.agent_type_name.as_deref().unwrap_or("sub");
-    let elapsed = s
-        .spawned_at
-        .map(|t| {
-            let secs = t.elapsed().as_secs();
-            format!("{}m{}s", secs / 60, secs % 60)
-        })
-        .unwrap_or_default();
+    let elapsed = s.elapsed_label();
 
     let (icon, icon_color) = if s.agent_errored {
         ("\u{2717}", theme.error) // ✗ crashed

@@ -48,6 +48,9 @@ pub struct TuiSessionState {
     pub is_subagent: bool,
     pub sub_agent_name: Option<String>,
     pub spawned_at: Option<std::time::Instant>,
+    /// Set once when the sub-agent finishes, so the card's elapsed time freezes
+    /// instead of ticking forever (V1b). `None` while still running.
+    pub completed_at: Option<std::time::Instant>,
     pub current_tool_activity: Option<String>,
     pub agent_type_name: Option<String>,
     pub agent_errored: bool,
@@ -85,9 +88,53 @@ impl TuiSessionState {
             is_subagent: false,
             sub_agent_name: None,
             spawned_at: None,
+            completed_at: None,
             current_tool_activity: None,
             agent_type_name: None,
             agent_errored: false,
         }
+    }
+
+    /// Elapsed-time label for the sub-agent card. Freezes at `completed_at` once
+    /// the agent is done; otherwise ticks live from `spawned_at`. (V1b)
+    pub fn elapsed_label(&self) -> String {
+        let Some(start) = self.spawned_at else {
+            return String::new();
+        };
+        let done = !self.is_agent_running && self.streaming_response.is_none();
+        let secs = if done {
+            self.completed_at
+                .map(|c| c.saturating_duration_since(start).as_secs())
+                .unwrap_or_else(|| start.elapsed().as_secs())
+        } else {
+            start.elapsed().as_secs()
+        };
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TuiSessionState;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn elapsed_label_freezes_when_done() {
+        let mut s = TuiSessionState::new("x".into());
+        let now = Instant::now();
+        // spawned 2m5s ago, completed 5s ago → frozen elapsed = 120s = "2m 0s".
+        s.spawned_at = now.checked_sub(Duration::from_secs(125));
+        s.completed_at = now.checked_sub(Duration::from_secs(5));
+        s.is_agent_running = false; // streaming_response is None by default
+        assert_eq!(s.elapsed_label(), "2m 0s");
+    }
+
+    #[test]
+    fn elapsed_label_running_ticks_live() {
+        let mut s = TuiSessionState::new("x".into());
+        s.spawned_at = Some(Instant::now());
+        s.completed_at = Instant::now().checked_sub(Duration::from_secs(999));
+        s.is_agent_running = true; // running → live (ignores completed_at), near 0
+        assert!(s.elapsed_label().starts_with("0m"));
     }
 }
