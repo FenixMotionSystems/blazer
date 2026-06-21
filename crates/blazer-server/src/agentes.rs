@@ -440,7 +440,7 @@ pub async fn upload_knowledge_handler(
             doc_convert::ConvertOutcome::NeedsOcr => {
                 // Route scanned PDFs to the OCR pipeline
                 match crate::stage_pdf_for_glmocr(&data).await {
-                    Ok((_staged_path, glmocr_url)) => {
+                    Ok((staged_path, glmocr_url)) => {
                         match crate::glmocr_parse(vec![glmocr_url]).await {
                             Ok(ocr_result) => {
                                 let md = ocr_result.markdown_result.trim().to_string();
@@ -457,6 +457,9 @@ pub async fn upload_knowledge_handler(
                                 let _ = std::fs::write(&md_path, format!("OCR failed: {}", e));
                             }
                         }
+                        // The staged PDF only needs to exist during OCR; clean it up
+                        // so the OCR tmp dir doesn't leak one file per scanned upload.
+                        let _ = tokio::fs::remove_file(&staged_path).await;
                     }
                     Err(e) => {
                         warn!("Failed to stage PDF for OCR {}: {}", safe_name, e);

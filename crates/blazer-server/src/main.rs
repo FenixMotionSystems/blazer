@@ -4706,7 +4706,7 @@ async fn handle_client_message(
                                 doc_convert::ConvertOutcome::NeedsOcr => {
                                     // Try OCR for scanned PDFs
                                     match crate::stage_pdf_for_glmocr(&bytes).await {
-                                        Ok((_staged, glmocr_url)) => {
+                                        Ok((staged, glmocr_url)) => {
                                             match crate::glmocr_parse(vec![glmocr_url]).await {
                                                 Ok(ocr) => {
                                                     let md = ocr.markdown_result.trim().to_string();
@@ -4721,6 +4721,9 @@ async fn handle_client_message(
                                                     warn!("OCR failed for coder spec {}: {}", record.original_name, e);
                                                 }
                                             }
+                                            // Clean up the staged PDF (it only needs to
+                                            // exist during the OCR call).
+                                            let _ = tokio::fs::remove_file(&staged).await;
                                         }
                                         Err(e) => {
                                             warn!("Failed to stage PDF for coder OCR {}: {}", record.original_name, e);
