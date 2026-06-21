@@ -1629,6 +1629,7 @@ impl LlmProvider for AnthropicCompatClient {
         let max_tokens = self.config.max_tokens;
         let api_key = self.config.api_key.clone().unwrap_or_default();
         let http = self.http.clone();
+        let reasoning_effort = self.config.reasoning_effort.clone();
 
         tokio::spawn(async move {
             let start = Instant::now();
@@ -1648,7 +1649,7 @@ impl LlmProvider for AnthropicCompatClient {
                 })
                 .collect();
 
-            let body = AnthropicRequest {
+            let typed = AnthropicRequest {
                 model: &model,
                 max_tokens,
                 system,
@@ -1656,6 +1657,22 @@ impl LlmProvider for AnthropicCompatClient {
                 temperature,
                 stream: true,
             };
+            let mut body = match serde_json::to_value(&typed) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = tx
+                        .send(StreamEvent::Error { message: format!("request serialization error: {e}") })
+                        .await;
+                    return;
+                }
+            };
+            crate::reasoning::apply_reasoning(
+                &mut body,
+                crate::reasoning::ReasoningStyle::Anthropic,
+                reasoning_effort.as_deref(),
+                &crate::reasoning::ReasoningCaps::default(),
+                max_tokens,
+            );
 
             let res: Result<(), String> = async {
                 let mut req = http
