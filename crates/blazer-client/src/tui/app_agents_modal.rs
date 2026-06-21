@@ -36,11 +36,21 @@ impl App {
             v.sort();
             v
         };
+        // V2: offer only providers a spawned member can actually resolve — not the
+        // whole models.dev catalog. Server mode: the server's configured providers;
+        // direct mode: user-configured catalog entries (exclude models.dev).
+        let is_server = Self::resolved_connection_mode() == "server";
+        let server_ids: Vec<String> = self
+            .server_backend_state
+            .as_ref()
+            .map(|s| s.providers.iter().map(|p| p.id.clone()).collect())
+            .unwrap_or_default();
         let cwd = std::env::current_dir().ok();
-        let provider_options: Vec<String> = load_direct_provider_catalog(cwd.as_deref())
+        let direct: Vec<(String, Option<String>)> = load_direct_provider_catalog(cwd.as_deref())
             .into_iter()
-            .map(|entry| entry.id)
+            .map(|e| (e.id, e.source))
             .collect();
+        let provider_options = configured_provider_options(is_server, &server_ids, &direct);
         self.modal = Some(AppModal::AgentNew(AgentNewModal::new(
             base_options,
             provider_options,
@@ -289,6 +299,26 @@ impl App {
     }
 }
 
+/// Provider ids to offer when creating an agent profile. Only the providers a
+/// spawned sub_agent/swarm member can actually resolve — NOT the full models.dev
+/// catalog (V2 fix). Server mode: the providers the server has configured.
+/// Direct mode: user-configured catalog entries (exclude `source == "models.dev"`).
+fn configured_provider_options(
+    is_server: bool,
+    server_provider_ids: &[String],
+    direct_catalog: &[(String, Option<String>)],
+) -> Vec<String> {
+    if is_server {
+        server_provider_ids.to_vec()
+    } else {
+        direct_catalog
+            .iter()
+            .filter(|(_, source)| source.as_deref() != Some("models.dev"))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+}
+
 enum ListAction {
     New,
     DeleteConfirm(String),
@@ -302,6 +332,24 @@ mod tests {
     };
     use super::super::modals::{AgentFormField, AgentNewModal, AgentsListModal};
     use tempfile::tempdir;
+
+    #[test]
+    fn configured_options_server_mode_uses_server_providers() {
+        let server = vec!["local".to_string(), "minimax".to_string()];
+        let out = super::configured_provider_options(true, &server, &[]);
+        assert_eq!(out, vec!["local".to_string(), "minimax".to_string()]);
+    }
+
+    #[test]
+    fn configured_options_direct_excludes_models_dev() {
+        let catalog = vec![
+            ("302ai".to_string(), Some("models.dev".to_string())),
+            ("mylocal".to_string(), None),
+            ("openai".to_string(), Some("models.dev".to_string())),
+        ];
+        let out = super::configured_provider_options(false, &[], &catalog);
+        assert_eq!(out, vec!["mylocal".to_string()]);
+    }
 
     #[test]
     fn tab_cycles_fields() {
