@@ -3197,6 +3197,8 @@ pub struct AgentBuilder {
     user_generation: Option<UserAgentGenerationConfig>,
     exa_api_key: Option<String>,
     server_tool_base_url: Option<String>,
+    knowledge_search: Option<std::sync::Arc<dyn crate::KnowledgeSearch>>,
+    project_slug: Option<String>,
     swarm_events_tx:
         Option<tokio::sync::mpsc::UnboundedSender<(String, crate::protocol::AgentMessage)>>,
     provider_catalog: std::collections::HashMap<String, blazer_common::llm::ProviderConfig>,
@@ -3234,6 +3236,8 @@ impl AgentBuilder {
             user_generation: None,
             exa_api_key: None,
             server_tool_base_url: None,
+            knowledge_search: None,
+            project_slug: None,
             swarm_events_tx: None,
             provider_catalog: std::collections::HashMap::new(),
             profile_generation_override: None,
@@ -3375,6 +3379,16 @@ impl AgentBuilder {
         self
     }
 
+    pub fn knowledge_search(mut self, ks: std::sync::Arc<dyn crate::KnowledgeSearch>) -> Self {
+        self.knowledge_search = Some(ks);
+        self
+    }
+
+    pub fn project_slug(mut self, slug: String) -> Self {
+        self.project_slug = Some(slug);
+        self
+    }
+
     pub fn agent_definition(mut self, definition: AgentDefinition) -> Self {
         self.config.permission_mode = definition.permission_mode.clone();
         if let Some(max_iterations) = definition.max_iterations {
@@ -3467,6 +3481,8 @@ impl AgentBuilder {
             user_generation,
             exa_api_key,
             server_tool_base_url,
+            knowledge_search,
+            project_slug,
             swarm_events_tx,
             provider_catalog,
             profile_generation_override,
@@ -3679,6 +3695,8 @@ impl AgentBuilder {
                 te.injection_tx = Some(tool_tx);
                 te.set_exa_api_key(exa_api_key);
                 te.set_server_tool_base_url(server_tool_base_url);
+                te.set_knowledge_search(knowledge_search);
+                te.set_project_slug(project_slug);
                 te.set_mcp_tools(mcp_tools);
                 te
             },
