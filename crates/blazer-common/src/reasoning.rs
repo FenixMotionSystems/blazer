@@ -9,6 +9,12 @@ pub const WIDELY_SUPPORTED_EFFORTS: &[&str] = &["low", "medium", "high"];
 /// Full OpenAI vocabulary. opencode `OPENAI_EFFORTS`.
 pub const OPENAI_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
 
+/// opencode legacy Anthropic budget anchors.
+pub const ANTHROPIC_BUDGET_HIGH: u32 = 16_000;
+pub const ANTHROPIC_BUDGET_MAX: u32 = 31_999;
+/// Anthropic Messages API minimum `budget_tokens`.
+pub const ANTHROPIC_BUDGET_MIN: u32 = 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReasoningStyle {
     /// Local llama.cpp / open models: toggle via `chat_template_kwargs.enable_thinking`.
@@ -41,7 +47,7 @@ pub fn apply_reasoning(
     style: ReasoningStyle,
     effort: Option<&str>,
     caps: &ReasoningCaps,
-    _max_tokens: u32,
+    max_tokens: u32,
 ) {
     match style {
         ReasoningStyle::Llamacpp => {
@@ -71,9 +77,42 @@ pub fn apply_reasoning(
             };
             body["reasoning_effort"] = json!(level);
         }
-        // Plan 2 completes these.
-        ReasoningStyle::Anthropic | ReasoningStyle::Gemini => {}
+        ReasoningStyle::Anthropic => {
+            if is_disabled(effort) {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("thinking");
+                }
+                return;
+            }
+            let level = effort.map(str::trim).unwrap_or("");
+            match anthropic_budget_tokens(level, max_tokens) {
+                Some(budget) => {
+                    body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+                }
+                None => {
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.remove("thinking");
+                    }
+                }
+            }
+        }
+        ReasoningStyle::Gemini => {}
     }
+}
+
+/// Clamped Anthropic `budget_tokens` for `effort`, or `None` when thinking
+/// cannot be enabled (the model's `max_tokens` leaves < 1024 room).
+/// `max`/`xhigh` use the 31999 anchor; everything else uses the 16000 anchor.
+pub fn anthropic_budget_tokens(effort: &str, max_tokens: u32) -> Option<u32> {
+    let target = match effort.trim() {
+        "max" | "xhigh" => ANTHROPIC_BUDGET_MAX,
+        _ => ANTHROPIC_BUDGET_HIGH,
+    };
+    let cap = max_tokens.saturating_sub(1);
+    if cap < ANTHROPIC_BUDGET_MIN {
+        return None;
+    }
+    Some(target.min(cap))
 }
 
 /// Parse a llama.cpp `/props` response into reasoning capabilities.
@@ -241,5 +280,77 @@ mod tests {
         let mut body = json!({"model": "gpt"});
         apply_reasoning(&mut body, style, Some("high"), &caps, 4096);
         assert_eq!(body["reasoning_effort"], json!("high"));
+    }
+
+    #[test]
+    fn anthropic_high_uses_16000_budget() {
+        let mut body = json!({"model": "claude-sonnet-4", "max_tokens": 64000});
+        apply_reasoning(&mut body, ReasoningStyle::Anthropic, Some("high"), &ReasoningCaps::default(), 64000);
+        assert_eq!(body["thinking"]["type"], json!("enabled"));
+        assert_eq!(body["thinking"]["budget_tokens"], json!(16000));
+    }
+
+    #[test]
+    fn anthropic_max_uses_31999_budget() {
+        let mut body = json!({"model": "claude-opus-4", "max_tokens": 64000});
+        apply_reasoning(&mut body, ReasoningStyle::Anthropic, Some("max"), &ReasoningCaps::default(), 64000);
+        assert_eq!(body["thinking"]["budget_tokens"], json!(31999));
+    }
+
+    #[test]
+    fn anthropic_low_and_medium_map_to_high_anchor() {
+        for level in ["minimal", "low", "medium", "high"] {
+            let mut body = json!({"model": "claude-sonnet-4"});
+            apply_reasoning(&mut body, ReasoningStyle::Anthropic, Some(level), &ReasoningCaps::default(), 64000);
+            assert_eq!(body["thinking"]["budget_tokens"], json!(16000), "level {level}");
+        }
+    }
+
+    #[test]
+    fn anthropic_none_removes_thinking() {
+        let mut body = json!({"model": "claude-sonnet-4", "thinking": {"type": "enabled", "budget_tokens": 16000}});
+        apply_reasoning(&mut body, ReasoningStyle::Anthropic, Some("none"), &ReasoningCaps::default(), 64000);
+        assert!(body.get("thinking").is_none());
+    }
+
+    #[test]
+    fn anthropic_budget_clamped_below_max_tokens() {
+        // max_tokens 8000 → budget must be < 8000, so 31999 clamps to 7999.
+        let mut body = json!({"model": "claude-opus-4"});
+        apply_reasoning(&mut body, ReasoningStyle::Anthropic, Some("max"), &ReasoningCaps::default(), 8000);
+        assert_eq!(body["thinking"]["budget_tokens"], json!(7999));
+    }
+
+    #[test]
+    fn anthropic_disabled_when_max_tokens_too_small() {
+        // max_tokens 1024 → max_tokens-1 = 1023 < 1024 minimum → cannot enable.
+        let mut body = json!({"model": "claude-sonnet-4"});
+        apply_reasoning(&mut body, ReasoningStyle::Anthropic, Some("high"), &ReasoningCaps::default(), 1024);
+        assert!(body.get("thinking").is_none());
+    }
+
+    #[test]
+    fn anthropic_budget_helper_values() {
+        assert_eq!(anthropic_budget_tokens("high", 64000), Some(16000));
+        assert_eq!(anthropic_budget_tokens("max", 64000), Some(31999));
+        assert_eq!(anthropic_budget_tokens("max", 8000), Some(7999));
+        assert_eq!(anthropic_budget_tokens("high", 1024), None);
+    }
+
+    #[test]
+    fn anthropic_request_value_gets_thinking_injected() {
+        // Simulates the client: serialize a request-like value, then translate.
+        let mut body = json!({
+            "model": "claude-opus-4",
+            "max_tokens": 32000,
+            "messages": [],
+            "temperature": 0.7,
+            "stream": true
+        });
+        apply_reasoning(&mut body, ReasoningStyle::Anthropic, Some("high"), &ReasoningCaps::default(), 32000);
+        // Original fields preserved + thinking added.
+        assert_eq!(body["model"], json!("claude-opus-4"));
+        assert_eq!(body["stream"], json!(true));
+        assert_eq!(body["thinking"]["budget_tokens"], json!(16000));
     }
 }
