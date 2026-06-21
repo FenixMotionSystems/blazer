@@ -55,7 +55,14 @@ pub fn apply_reasoning(
             if !caps.supports_enable_thinking {
                 return;
             }
-            let enable = !is_disabled(effort);
+            // Distinguish "unset" (leave the server/template default — so a
+            // container configured thinking-on stays on) from an explicit "none"
+            // (actively disable). Any real level enables thinking.
+            let enable = match effort.map(str::trim) {
+                None | Some("") | Some("auto") | Some("default") => return,
+                Some("none") => false,
+                Some(_) => true,
+            };
             // Preserve sibling kwargs; create the object if missing.
             if !body["chat_template_kwargs"].is_object() {
                 body["chat_template_kwargs"] = json!({});
@@ -179,11 +186,20 @@ mod tests {
     }
 
     #[test]
-    fn llamacpp_none_effort_argument_disables() {
-        // effort=None is treated the same as "none".
+    fn llamacpp_unset_leaves_server_default() {
+        // effort=None (unset) must NOT touch the body — leave the server/template
+        // default untouched, so a container configured thinking-on stays on.
         let mut body = json!({"model": "qwen"});
         apply_reasoning(&mut body, ReasoningStyle::Llamacpp, None, &caps_llamacpp(), 4096);
-        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(false));
+        assert!(body.get("chat_template_kwargs").is_none());
+    }
+
+    #[test]
+    fn llamacpp_auto_leaves_server_default() {
+        // "auto"/"default" are "let the server decide" — also no-touch.
+        let mut body = json!({"model": "qwen"});
+        apply_reasoning(&mut body, ReasoningStyle::Llamacpp, Some("auto"), &caps_llamacpp(), 4096);
+        assert!(body.get("chat_template_kwargs").is_none());
     }
 
     #[test]
