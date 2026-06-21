@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use crate::tools::bash::PersistentShell;
@@ -9,6 +10,15 @@ pub use blazer_common::tools::{
     AppSettings, AppToolConfig, BashConfig, BashPermission, PermissionEvaluator, PermissionResult,
     ProjectToolConfig, SecurityRules, ToolType,
 };
+
+/// Server-side semantic knowledge retrieval (RAG). Implemented by blazer-server
+/// over the RagEngine and injected into the ToolExecutor for a server-hosted core.
+/// blazer-core never depends on the RAG implementation — this trait is the seam.
+#[async_trait::async_trait]
+pub trait KnowledgeSearch: Send + Sync {
+    /// Returns a formatted result string for `query` within `project`.
+    async fn search(&self, project: &str, query: &str, top_k: usize) -> anyhow::Result<String>;
+}
 
 // Re-export execution types from blazer-common protocol (also single source)
 pub use blazer_common::protocol::{ToolExecution, ToolExecutionResult, ToolMetadata, ToolStatus};
@@ -80,6 +90,8 @@ pub struct ToolExecutor {
     persistent_shell: Mutex<Option<PersistentShell>>,
     exa_api_key: std::sync::Mutex<Option<String>>,
     server_tool_base_url: std::sync::Mutex<Option<String>>,
+    knowledge_search: std::sync::Mutex<Option<Arc<dyn KnowledgeSearch>>>,
+    project_slug: std::sync::Mutex<Option<String>>,
     mcp_tools: Vec<McpToolEntry>,
     pub browser_session: BrowserSlot,
 }
@@ -342,6 +354,8 @@ impl ToolExecutor {
             persistent_shell: Mutex::new(None),
             exa_api_key: std::sync::Mutex::new(None),
             server_tool_base_url: std::sync::Mutex::new(None),
+            knowledge_search: std::sync::Mutex::new(None),
+            project_slug: std::sync::Mutex::new(None),
             mcp_tools: Vec::new(),
             browser_session: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         }
@@ -360,6 +374,8 @@ impl ToolExecutor {
             persistent_shell: Mutex::new(None),
             exa_api_key: std::sync::Mutex::new(None),
             server_tool_base_url: std::sync::Mutex::new(None),
+            knowledge_search: std::sync::Mutex::new(None),
+            project_slug: std::sync::Mutex::new(None),
             mcp_tools: Vec::new(),
             browser_session: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         }
@@ -394,6 +410,14 @@ impl ToolExecutor {
         *self.server_tool_base_url.lock().unwrap() = base_url
             .map(|value| value.trim().trim_end_matches('/').to_string())
             .filter(|value| !value.is_empty());
+    }
+
+    pub fn set_knowledge_search(&self, ks: Option<Arc<dyn KnowledgeSearch>>) {
+        *self.knowledge_search.lock().unwrap() = ks;
+    }
+
+    pub fn set_project_slug(&self, slug: Option<String>) {
+        *self.project_slug.lock().unwrap() = slug;
     }
 
     pub fn set_mcp_tools(&mut self, tools: Vec<McpToolEntry>) {
@@ -639,8 +663,9 @@ impl ToolExecutor {
                                             "error": format!("unknown host capability topic '{}'", topic),
                                             "available_topics": available
                                         }))?
-                                    }
-                                }
+    }
+}
+
                                 Err(_) => manifest.to_string(),
                             }
                         };
@@ -1055,5 +1080,34 @@ mod browser_dispatch_tests {
                 || r.output.contains("browser_open")
                 || r.output.contains("Browser tools are disabled")
         );
+    }
+}
+
+#[cfg(test)]
+mod knowledge_search_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    struct MockKs;
+    #[async_trait::async_trait]
+    impl KnowledgeSearch for MockKs {
+        async fn search(&self, project: &str, query: &str, _top_k: usize) -> anyhow::Result<String> {
+            Ok(format!("hit project={project} query={query}"))
+        }
+    }
+
+    #[tokio::test]
+    async fn executor_holds_and_uses_knowledge_search() {
+        let exec = ToolExecutor::new(30);
+        exec.set_knowledge_search(Some(Arc::new(MockKs)));
+        exec.set_project_slug(Some("proj-a".to_string()));
+        let ks = exec.knowledge_search.lock().unwrap().clone();
+        let slug = exec.project_slug.lock().unwrap().clone();
+        let out = ks
+            .unwrap()
+            .search(slug.as_deref().unwrap_or("default"), "q", 5)
+            .await
+            .unwrap();
+        assert_eq!(out, "hit project=proj-a query=q");
     }
 }
