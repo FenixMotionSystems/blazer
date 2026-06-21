@@ -59,6 +59,7 @@ mod sessions;
 mod memory_api;
 mod sync;
 mod doc_convert;
+mod knowledge_search_impl;
 
 use backend::{
     AddProviderRequest, BackendManager, RefreshModelsRequest, SelectBackendRequest,
@@ -5344,6 +5345,20 @@ async fn handle_client_message(
                     ),
                 })
                 .await;
+            // Server-hosted core: give knowledge_search direct RAG access for this project.
+            if let Some(engine) = crate::agentes::rag_engine_for(&state).await {
+                builder = builder.knowledge_search(std::sync::Arc::new(
+                    crate::knowledge_search_impl::ServerKnowledgeSearch::new(engine),
+                ));
+            }
+            if let Some(ref proj_root) = current_project_root {
+                let slug = proj_root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("default")
+                    .to_string();
+                builder = builder.project_slug(slug);
+            }
             let agent = builder.cancel_token(agent_cancel).build(agent_tx)?;
             let mut full_content = content;
             if !effective_attachment_ids.is_empty() {

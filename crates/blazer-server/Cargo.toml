@@ -15,6 +15,7 @@ blazer-common = { path = "../blazer-common" }
 blazer-core   = { path = "../blazer-core" }
 blazer-mcp    = { path = "../blazer-mcp" }
 blazer-rag    = { path = "../blazer-rag" }
+async-trait = "0.1"
 
 # Async runtime
 tokio.workspace = true
