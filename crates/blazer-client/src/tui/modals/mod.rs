@@ -766,14 +766,14 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
 
         let display_key: String = if step.show_key || step.input.is_empty() {
             step.input.clone()
-        } else if step.input.len() > 8 {
-            format!(
-                "{}…{}",
-                &step.input[..4],
-                &step.input[step.input.len() - 4..]
-            )
+        } else if step.input.chars().count() > 8 {
+            // char-based head/tail so a non-ASCII value can't panic mid-character
+            let head: String = step.input.chars().take(4).collect();
+            let n = step.input.chars().count();
+            let tail: String = step.input.chars().skip(n - 4).collect();
+            format!("{}…{}", head, tail)
         } else {
-            "*".repeat(step.input.len())
+            "*".repeat(step.input.chars().count())
         };
         let key_title = if step.show_key {
             " API Key (visible) "
