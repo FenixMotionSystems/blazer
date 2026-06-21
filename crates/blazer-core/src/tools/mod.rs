@@ -420,6 +420,37 @@ impl ToolExecutor {
         *self.project_slug.lock().unwrap() = slug;
     }
 
+    async fn run_knowledge_search(&self, args: &serde_json::Value) -> String {
+        let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+        let top_k = args.get("top_k").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+        if query.is_empty() {
+            return "knowledge_search: query parameter is required".to_string();
+        }
+        let ks = self.knowledge_search.lock().unwrap().clone();
+        match ks {
+            Some(ks) => {
+                let project = self
+                    .project_slug
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| "default".to_string());
+                match ks.search(&project, query, top_k).await {
+                    Ok(out) => out,
+                    Err(e) => format!("knowledge_search error: {e}"),
+                }
+            }
+            None => {
+                "knowledge_search is not available in this runtime (no server-side RAG).".to_string()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    async fn execute_knowledge_search_for_test(&self, args: &serde_json::Value) -> String {
+        self.run_knowledge_search(args).await
+    }
+
     pub fn set_mcp_tools(&mut self, tools: Vec<McpToolEntry>) {
         self.mcp_tools = tools;
     }
@@ -1012,10 +1043,7 @@ impl ToolExecutor {
             ToolType::UpdateAgentDraft => {
                 Ok("{\"ok\":true}".to_string())
             }
-            ToolType::KnowledgeSearch => {
-                // KnowledgeSearch is handled server-side, not by the core executor
-                Ok("{\"ok\":true,\"note\":\"handled by server\"}".to_string())
-            }
+            ToolType::KnowledgeSearch => Ok(self.run_knowledge_search(&args).await),
         };
 
         let elapsed = start.elapsed();
@@ -1109,5 +1137,23 @@ mod knowledge_search_tests {
             .await
             .unwrap();
         assert_eq!(out, "hit project=proj-a query=q");
+    }
+
+    #[tokio::test]
+    async fn dispatch_uses_executor_when_set() {
+        let exec = ToolExecutor::new(30);
+        exec.set_knowledge_search(Some(Arc::new(MockKs)));
+        exec.set_project_slug(Some("proj-b".to_string()));
+        let args = serde_json::json!({"query": "needle", "top_k": 3});
+        let out = exec.execute_knowledge_search_for_test(&args).await;
+        assert_eq!(out, "hit project=proj-b query=needle");
+    }
+
+    #[tokio::test]
+    async fn dispatch_graceful_when_unset() {
+        let exec = ToolExecutor::new(30);
+        let args = serde_json::json!({"query": "needle"});
+        let out = exec.execute_knowledge_search_for_test(&args).await;
+        assert!(out.contains("not available"));
     }
 }
