@@ -63,6 +63,10 @@ RUN cargo fetch
 COPY crates/ crates/
 # Los crates `include_str!` recursos desde ../../prompts/
 COPY prompts/ prompts/
+# aura sólo tiene ~7 GB de RAM y el árbol de lance/arrow (RAG) hace que un solo
+# rustc en release pueda usar varios GB. Compilar de 1 en 1 (sin paralelismo de
+# crates) mantiene el pico bajo y evita el OOM, a cambio de un build más lento.
+ENV CARGO_BUILD_JOBS=1
 RUN cargo build --release -p blazer-server
 
 # ---------------------------------------------------------------------------
