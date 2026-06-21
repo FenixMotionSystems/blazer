@@ -74,6 +74,8 @@ struct MdModel {
     modalities: MdModalities,
     #[serde(default)]
     limit: MdLimit,
+    #[serde(default)]
+    reasoning: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -121,6 +123,7 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
         let mut models: Vec<String> = Vec::new();
         let mut model_context_sizes = BTreeMap::new();
         let mut model_vision_support = BTreeMap::new();
+        let mut model_reasoning_support = BTreeMap::new();
         for (mid, m) in &p.models {
             models.push(mid.clone());
             if let Some(ctx) = m.limit.context {
@@ -128,6 +131,7 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             }
             let vision = m.modalities.input.iter().any(|i| i == "image");
             model_vision_support.insert(mid.clone(), vision);
+            model_reasoning_support.insert(mid.clone(), m.reasoning);
         }
         models.sort();
 
@@ -155,6 +159,7 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             reasoning_effort: None,
             vision_supported: None,
             model_vision_support,
+            model_reasoning_support,
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -334,6 +339,18 @@ mod tests {
                 .any(|e| e.id == "deepseek" && e.context_size.is_some()),
             "baked snapshot should contain deepseek with a context size"
         );
+    }
+
+    #[test]
+    fn maps_reasoning_capability_per_model() {
+        let entries = map_models_dev(sample()).expect("parse");
+        let anthropic = entries
+            .iter()
+            .find(|e| e.id == "anthropic")
+            .expect("anthropic entry");
+        // The fixture marks claude-sonnet-4 reasoning:true, claude-haiku-4 reasoning:false.
+        assert_eq!(anthropic.model_reasoning_support.get("claude-sonnet-4"), Some(&true));
+        assert_eq!(anthropic.model_reasoning_support.get("claude-haiku-4"), Some(&false));
     }
 
     #[test]

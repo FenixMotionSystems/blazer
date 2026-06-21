@@ -289,6 +289,9 @@ pub struct DirectProviderCatalogEntry {
     pub vision_supported: Option<bool>,
     #[serde(default)]
     pub model_vision_support: BTreeMap<String, bool>,
+    /// Per-model reasoning capability from models.dev (`reasoning: bool`).
+    #[serde(default)]
+    pub model_reasoning_support: BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -466,6 +469,7 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             reasoning_effort: None,
             vision_supported: None,
             model_vision_support: BTreeMap::new(),
+            model_reasoning_support: BTreeMap::new(),
         })
         .collect()
 }
