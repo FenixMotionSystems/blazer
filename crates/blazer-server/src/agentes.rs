@@ -154,22 +154,30 @@ pub fn slugify(name: &str) -> String {
     let mut slug = String::new();
     let mut last_was_dash = false;
     for c in name.chars() {
-        if c.is_alphanumeric() {
-            slug.push(c.to_ascii_lowercase());
+        // Transliterate common accented Latin chars to ASCII so Spanish names
+        // (Niño, Café, Diseño) produce valid slugs. Previously `is_alphanumeric()`
+        // (Unicode) kept the accent and `to_ascii_lowercase()` left it untouched,
+        // so the slug failed `is_safe_slug` (ASCII-only) and the project was
+        // rejected with a 400.
+        let mapped = match c {
+            'á' | 'à' | 'ä' | 'â' | 'ã' | 'Á' | 'À' | 'Ä' | 'Â' | 'Ã' => 'a',
+            'é' | 'è' | 'ë' | 'ê' | 'É' | 'È' | 'Ë' | 'Ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' | 'Í' | 'Ì' | 'Ï' | 'Î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' | 'õ' | 'Ó' | 'Ò' | 'Ö' | 'Ô' | 'Õ' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' | 'Ú' | 'Ù' | 'Ü' | 'Û' => 'u',
+            'ñ' | 'Ñ' => 'n',
+            'ç' | 'Ç' => 'c',
+            other => other,
+        };
+        if mapped.is_ascii_alphanumeric() {
+            slug.push(mapped.to_ascii_lowercase());
             last_was_dash = false;
         } else if !last_was_dash {
             slug.push('-');
             last_was_dash = true;
         }
     }
-    let mut s = slug.as_str();
-    while s.starts_with('-') {
-        s = &s[1..];
-    }
-    while s.ends_with('-') {
-        s = &s[..s.len() - 1];
-    }
-    s.to_string()
+    slug.trim_matches('-').to_string()
 }
 
 /// `POST /api/projects` — create a new project.
@@ -561,6 +569,15 @@ mod tests {
         assert!(v.contains(&"notes.md".to_string()));
         assert!(!v.contains(&"notes.md.md".to_string()));
         assert!(v.contains(&"standalone.md".to_string()));
+    }
+
+    #[test]
+    fn slugify_transliterates_spanish_accents() {
+        assert_eq!(slugify("Niño"), "nino");
+        assert_eq!(slugify("Café Diseño"), "cafe-diseno");
+        assert_eq!(slugify("  Hola Mundo  "), "hola-mundo");
+        assert_eq!(slugify("Proyecto #1"), "proyecto-1");
+        assert_eq!(slugify("🔥🔥"), ""); // no alphanumerics → empty (rejected upstream)
     }
 
     fn sample_def() -> AgentDefinition {
