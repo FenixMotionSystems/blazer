@@ -826,6 +826,8 @@ pub struct OpenAiCompatClient {
     /// flipped to false automatically when the backend returns a vision-related
     /// 400 error, so that subsequent requests skip image content blocks.
     vision_supported: Arc<AtomicBool>,
+    /// Lazily-probed reasoning caps for this endpoint (one `/props` call).
+    reasoning_caps: Arc<tokio::sync::OnceCell<crate::reasoning::ReasoningCaps>>,
 }
 
 /// HTTP client for LLM providers. Sets a connect_timeout so a dead/unreachable
@@ -847,6 +849,7 @@ impl OpenAiCompatClient {
             config,
             http: build_llm_http_client(),
             vision_supported: vision,
+            reasoning_caps: Arc::new(tokio::sync::OnceCell::new()),
         }
     }
 
@@ -873,6 +876,29 @@ impl OpenAiCompatClient {
         } else {
             format!("{}/v1/chat/completions", base)
         }
+    }
+
+    /// URL of the llama.cpp `/props` endpoint (server root, NOT under `/v1`).
+    fn props_url(&self) -> String {
+        format!("{}/props", self.config.base_url.trim_end_matches('/'))
+    }
+
+    /// Probe `/props` once and cache the result. Best-effort: any failure
+    /// (non-llama.cpp endpoint, network error, non-JSON) yields default caps
+    /// (`is_llamacpp = false`), so cloud endpoints fall through to the OpenAI path.
+    async fn reasoning_caps(&self) -> crate::reasoning::ReasoningCaps {
+        self.reasoning_caps
+            .get_or_init(|| async {
+                match self.http.get(self.props_url()).send().await {
+                    Ok(resp) => match resp.text().await {
+                        Ok(body) => crate::reasoning::parse_props_caps(&body),
+                        Err(_) => crate::reasoning::ReasoningCaps::default(),
+                    },
+                    Err(_) => crate::reasoning::ReasoningCaps::default(),
+                }
+            })
+            .await
+            .clone()
     }
 
     fn reasoning_effort_for_model(&self, model: &str) -> Option<String> {
