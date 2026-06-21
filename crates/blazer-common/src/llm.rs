@@ -1125,6 +1125,9 @@ impl LlmProvider for OpenAiCompatClient {
         let http = self.http.clone();
         let api_key = self.config.api_key.clone().unwrap_or_default();
         let reasoning_effort = self.reasoning_effort_for_model(&model);
+        let caps_cell = Arc::clone(&self.reasoning_caps);
+        let caps_http = self.http.clone();
+        let caps_props_url = self.props_url();
 
         tokio::spawn(async move {
             let start = Instant::now();
@@ -1132,6 +1135,20 @@ impl LlmProvider for OpenAiCompatClient {
             let mut tok_eval: usize = 0;
             // When the server provides usage counts we trust those and stop counting manually.
             let mut got_server_usage = false;
+
+            let reasoning_caps = caps_cell
+                .get_or_init(|| async {
+                    match caps_http.get(&caps_props_url).send().await {
+                        Ok(resp) => match resp.text().await {
+                            Ok(b) => crate::reasoning::parse_props_caps(&b),
+                            Err(_) => crate::reasoning::ReasoningCaps::default(),
+                        },
+                        Err(_) => crate::reasoning::ReasoningCaps::default(),
+                    }
+                })
+                .await
+                .clone();
+            let reasoning_style = crate::reasoning::style_for_openai_compat(&reasoning_caps);
 
             let res: Result<(), String> = async {
                 // vision_flag may be flipped to false mid-session if the backend
@@ -1152,9 +1169,13 @@ impl LlmProvider for OpenAiCompatClient {
                         .map_err(|e| format!("request build error: {e}"))?;
                     let mut body = serde_json::to_value(&request)
                         .map_err(|e| format!("request serialization error: {e}"))?;
-                    if let Some(effort) = reasoning_effort.as_deref() {
-                        body["reasoning_effort"] = serde_json::Value::String(effort.to_string());
-                    }
+                    crate::reasoning::apply_reasoning(
+                        &mut body,
+                        reasoning_style,
+                        reasoning_effort.as_deref(),
+                        &reasoning_caps,
+                        max_tokens,
+                    );
                     body["stream_options"] = serde_json::json!({"include_usage": true});
                     if let Some(top_p) = input.top_p {
                         body["top_p"] = serde_json::Value::from(top_p);
