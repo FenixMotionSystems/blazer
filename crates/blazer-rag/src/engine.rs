@@ -34,6 +34,16 @@ impl RagEngine {
         let texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
         let vectors = self.embedder.embed(&texts).await?;
 
+        // A conformant embedder returns one vector per input. If it returns fewer,
+        // `zip` would silently drop the trailing chunks — fail loudly instead.
+        if vectors.len() != texts.len() {
+            anyhow::bail!(
+                "embedder returned {} vectors for {} chunks",
+                vectors.len(),
+                texts.len()
+            );
+        }
+
         let items: Vec<_> = chunks.into_iter().zip(vectors).collect();
         let count = items.len();
 
