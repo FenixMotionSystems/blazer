@@ -63,10 +63,17 @@ RUN cargo fetch
 COPY crates/ crates/
 # Los crates `include_str!` recursos desde ../../prompts/
 COPY prompts/ prompts/
-# aura sólo tiene ~7 GB de RAM y el árbol de lance/arrow (RAG) hace que un solo
-# rustc en release pueda usar varios GB. Compilar de 1 en 1 (sin paralelismo de
-# crates) mantiene el pico bajo y evita el OOM, a cambio de un build más lento.
-ENV CARGO_BUILD_JOBS=1
+# Paralelismo de compilación configurable. Por defecto 1 (seguro en hosts con
+# poca RAM como aura, ~7 GB, donde el árbol lance/arrow OOMea con varios rustc a
+# la vez). En máquinas con RAM de sobra, override con --build-arg CARGO_BUILD_JOBS=N.
+ARG CARGO_BUILD_JOBS=1
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+# Disable LTO for the server binary. LTO holds the whole crate graph's IR in
+# memory for the final `blazer_server` rustc — that single process peaked ~8.4GB
+# (lance/arrow monomorphized in) and OOM-killed on constrained build hosts. The
+# server is an internal self-hosted binary; LTO's marginal runtime gain isn't
+# worth the build-RAM blowup. Functionally identical output.
+ENV CARGO_PROFILE_RELEASE_LTO=false
 RUN cargo build --release -p blazer-server
 
 # ---------------------------------------------------------------------------
