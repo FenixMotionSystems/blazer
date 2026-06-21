@@ -534,10 +534,14 @@ impl App {
 
     /// Returns sub-agent session IDs sorted by spawn time (earliest first).
     pub(crate) fn sub_agents_ordered(&self) -> Vec<String> {
+        // V1-a: only the active session's own sub-agents — don't bleed into others/new.
         let mut pairs: Vec<(String, std::time::Instant)> = self
             .sessions
             .iter()
-            .filter(|(_, s)| s.is_subagent)
+            .filter(|(_, s)| {
+                s.is_subagent
+                    && s.parent_session_id.as_deref() == self.active_session_id.as_deref()
+            })
             .map(|(id, s)| {
                 (
                     id.clone(),
@@ -1411,9 +1415,9 @@ impl App {
                     return;
                 }
                 if let Some(s) = self.sessions.get_mut(session_id) {
-                    if s.is_subagent {
-                        s.current_tool_activity = None;
-                    }
+                    // V1-d: do NOT blank current_tool_activity on each tool completion —
+                    // between tools the sub-agent card would flash to black. Keep the
+                    // last activity until the next tool starts (cleared on agent completion).
                     if s.denied_tool_ids.contains(&tool_id) {
                         s.active_tool_catalog.remove(&tool_id);
                         s.tool_start_times.remove(&tool_id);
@@ -1624,18 +1628,18 @@ impl App {
                     let mut child_state = session_state::TuiSessionState::new(session_id.clone());
                     child_state.mode = agent_type.clone();
                     child_state.is_subagent = true;
+                    // V1-a: scope this sub-agent's card to the session that spawned it.
+                    child_state.parent_session_id = self.active_session_id.clone();
                     child_state.sub_agent_name =
                         Some(crate::tui::subagent_names::pick_name().to_string());
                     child_state.spawned_at = Some(std::time::Instant::now());
                     child_state.agent_type_name = Some(agent_type.clone());
                     let now = chrono::Utc::now().to_rfc3339();
+                    // char-safe truncate (byte slicing panics on multibyte objectives)
+                    let obj_short: String = objective.chars().take(40).collect();
                     child_state.session = Some(SessionIndexEntry {
                         id: session_id.clone(),
-                        title: Some(format!(
-                            "[{}] {}",
-                            agent_type,
-                            &objective[..objective.len().min(40)]
-                        )),
+                        title: Some(format!("[{}] {}", agent_type, obj_short)),
                         preview: None,
                         project_dir: None,
                         created_at: now.clone(),

@@ -46,6 +46,9 @@ pub struct TuiSessionState {
 
     // Sub-agent tracking
     pub is_subagent: bool,
+    /// The session that spawned this sub-agent (V1-a). Sub-agent cards are scoped
+    /// to their parent so they don't bleed into other/new sessions.
+    pub parent_session_id: Option<String>,
     pub sub_agent_name: Option<String>,
     pub spawned_at: Option<std::time::Instant>,
     /// Set once when the sub-agent finishes, so the card's elapsed time freezes
@@ -86,6 +89,7 @@ impl TuiSessionState {
             suppress_next_empty_stream_warning: false,
             metadata_pending: false,
             is_subagent: false,
+            parent_session_id: None,
             sub_agent_name: None,
             spawned_at: None,
             completed_at: None,
