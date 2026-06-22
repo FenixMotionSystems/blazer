@@ -152,6 +152,9 @@
   }
 
   const copy = $derived(copyFor(app.locale));
+  const isActiveCompacting = $derived(
+    !!app.activeChatId && app.compactingSessions.has(app.activeChatId)
+  );
   const emptyCapabilitiesCopy = $derived.by(() => {
     if (!isServerConnectionMode(conn.config)) {
       return app.locale === 'en'
@@ -482,6 +485,14 @@
       </div>
     {/if}
     {#each app.messages as msg (msg.id)}
+      {#if msg.kind === 'compaction'}
+        <!-- Distinct, non-bubble marker overlaid on the background. -->
+        <div class="compaction-marker">
+          <span class="compaction-rule"></span>
+          <span class="compaction-text">⟲ {msg.content}</span>
+          <span class="compaction-rule"></span>
+        </div>
+      {:else}
       <div class="msg-wrap" class:user={msg.role === 'user'}>
         <div class="msg-ava" class:ai={msg.role === 'assistant'} class:hu={msg.role === 'user'}>
           {#if msg.role === 'assistant'}<img src="/favicon.png" alt="AI" style="width:100%;height:100%;object-fit:contain;" />{:else}J{/if}
@@ -612,17 +623,25 @@
           {/if}
         </div>
       </div>
+      {/if}
     {/each}
 
-    {#if app.isGenerating}
+    {#if app.isGenerating || isActiveCompacting}
       <div class="msg-wrap typing-indicator-wrap">
         <div class="msg-ava ai"><img src="/favicon.png" alt="AI" style="width:100%;height:100%;object-fit:contain;padding:4px" /></div>
         <div class="msg-body">
-          <div class="typing-indicator">
-            <span class="typing-dot"></span>
-            <span class="typing-dot"></span>
-            <span class="typing-dot"></span>
-          </div>
+          {#if isActiveCompacting}
+            <div class="compacting-note">
+              <span class="compacting-spinner"></span>
+              <span>{copy.compactingNote}</span>
+            </div>
+          {:else}
+            <div class="typing-indicator">
+              <span class="typing-dot"></span>
+              <span class="typing-dot"></span>
+              <span class="typing-dot"></span>
+            </div>
+          {/if}
         </div>
       </div>
     {/if}
@@ -1093,6 +1112,35 @@
 }
 .typing-dot:nth-child(2) { animation-delay: 0.16s; }
 .typing-dot:nth-child(3) { animation-delay: 0.32s; }
+
+/* Compaction — transient "compacting…" affordance (replaces the dots). */
+.compacting-note {
+  display: inline-flex; align-items: center; gap: 9px;
+  padding: 9px 15px; border-radius: 12px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  font-size: 12.5px; color: var(--text-2); font-style: italic;
+}
+.compacting-spinner {
+  width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0;
+  border: 2px solid var(--border); border-top-color: var(--accent);
+  animation: compacting-spin 0.7s linear infinite;
+}
+@keyframes compacting-spin { to { transform: rotate(360deg); } }
+
+/* Compaction marker — distinct, overlaid on the background (NOT a chat bubble). */
+.compaction-marker {
+  display: flex; align-items: center; gap: 10px;
+  margin: 16px 6px; user-select: none;
+}
+.compaction-rule {
+  flex: 1; height: 1px;
+  background: linear-gradient(to right, transparent, var(--border) 40%, var(--border) 60%, transparent);
+}
+.compaction-text {
+  font-size: 11px; font-weight: 600; letter-spacing: 0.05em;
+  text-transform: uppercase; white-space: nowrap;
+  color: var(--text-3);
+}
 
 /* Attachment chips */
 .att-row { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; }

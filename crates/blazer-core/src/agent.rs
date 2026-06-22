@@ -2255,6 +2255,11 @@ impl Agent {
             return Ok(());
         }
 
+        // Signal the surface that compaction has begun, so it can show a
+        // transient "compacting…" affordance (the LLM summarisation below takes
+        // a moment and would otherwise look like the agent froze).
+        let _ = self.event_tx.send(AgentMessage::Compacting).await;
+
         let compacted = self.history[..messages_to_compact].to_vec();
         let recent = self.history[messages_to_compact..].to_vec();
         let original_tokens = compacted
@@ -2362,6 +2367,18 @@ impl Agent {
             .chain(recent.into_iter())
             .collect();
         self.current_tokens = self.estimated_context_tokens_now(None);
+
+        // Tell the surface compaction finished so it can replace the
+        // "compacting…" affordance with a distinct "session compacted" marker.
+        let _ = self
+            .event_tx
+            .send(AgentMessage::Compacted {
+                messages_compacted: compacted.len(),
+                tokens_before: original_tokens,
+                tokens_after: summary.summary_tokens,
+                part,
+            })
+            .await;
 
         Ok(())
     }

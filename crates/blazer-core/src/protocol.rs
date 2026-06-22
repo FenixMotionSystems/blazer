@@ -104,6 +104,20 @@ pub enum AgentMessage {
         description: String,
     },
 
+    /// Automatic in-session compaction has STARTED. Surfaces show a transient
+    /// "compacting…" affordance so the user knows the agent isn't stuck (it is
+    /// folding old turns into a summary to keep the conversation going).
+    Compacting,
+
+    /// Automatic compaction FINISHED: `messages_compacted` old turns were folded
+    /// into a summary. Surfaces show a distinct "session compacted" marker.
+    Compacted {
+        messages_compacted: usize,
+        tokens_before: usize,
+        tokens_after: usize,
+        part: u32,
+    },
+
     /// Response generation completed
     ResponseComplete {
         tokens_used: usize,

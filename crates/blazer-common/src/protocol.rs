@@ -289,6 +289,22 @@ pub enum ServerMessage {
         session_id: String,
     },
 
+    // Auto-compaction started — { "type": "compacting", "session_id": "..." }.
+    // The web shows a transient "compacting to keep chatting…" affordance.
+    Compacting {
+        session_id: String,
+    },
+
+    // Auto-compaction finished — the web shows a distinct "session compacted"
+    // marker (overlaid on the background, not a chat bubble).
+    Compacted {
+        messages_compacted: usize,
+        tokens_before: usize,
+        tokens_after: usize,
+        part: u32,
+        session_id: String,
+    },
+
     // Mode changed
     ModeChanged {
         mode: String,

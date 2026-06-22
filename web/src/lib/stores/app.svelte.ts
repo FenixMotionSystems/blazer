@@ -109,6 +109,7 @@ export const app = $state({
   messages:      initialActiveChatId ? cloneMessages(persistedMessages[initialActiveChatId] ?? []) : [],
   isGenerating:  false,
   generatingSessions: new Set<string>(),
+  compactingSessions: new Set<string>(),
   incognito:     false,
 
   // Coder

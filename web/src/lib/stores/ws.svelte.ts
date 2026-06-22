@@ -12,6 +12,7 @@ import {
 } from './app.svelte';
 import { conn, directBaseUrl, isServerMode as isServerConnectionMode, openAiCompatUrl, serverFetch, serverWebSocketUrl, effectiveServerUrl } from './connection.svelte';
 import { buildPromptProfile } from '$lib/promptProfiles';
+import { copyFor } from '$lib/i18n';
 
 export type WsStatus = 'idle' | 'connecting' | 'connected' | 'error' | 'closed';
 
@@ -1059,7 +1060,12 @@ function handleMessage(msg: Record<string, unknown>): void {
     case 'done': {
       // Flush any remaining buffered content before marking stream complete
       flushStreamNow();
-      if (msgSessionId) app.generatingSessions.delete(msgSessionId);
+      if (msgSessionId) {
+        app.generatingSessions.delete(msgSessionId);
+        // Defensive: if a compaction started but never reported completion
+        // (e.g. it failed), clear the affordance when the turn ends.
+        app.compactingSessions.delete(msgSessionId);
+      }
       if (!isActiveSession) break;
       if (isBuilderSession) {
         const last = ws.builderMessages.at(-1);
@@ -1155,6 +1161,31 @@ function handleMessage(msg: Record<string, unknown>): void {
         done: true,
         kind: 'skill_notice',
       } as any);
+      break;
+    }
+
+    case 'compacting': {
+      // Auto-compaction started — flag the session so the chat shows a
+      // transient "compacting to keep chatting…" affordance.
+      if (msgSessionId) app.compactingSessions.add(msgSessionId);
+      break;
+    }
+
+    case 'compacted': {
+      // Auto-compaction finished — clear the affordance and drop a distinct
+      // (non-bubble) "session compacted" marker into the transcript.
+      if (msgSessionId) {
+        app.compactingSessions.delete(msgSessionId);
+        const buf = (app.chatMessages[msgSessionId] ??= []);
+        buf.push({
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          content: copyFor(app.locale).sessionCompacted,
+          timestamp: new Date().toISOString(),
+          done: true,
+          kind: 'compaction',
+        } as any);
+      }
       break;
     }
 

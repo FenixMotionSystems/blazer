@@ -5517,6 +5517,21 @@ async fn handle_client_message(
                             text,
                             session_id: sid,
                         }),
+                        AgentMessage::Compacting => {
+                            Some(ServerMessage::Compacting { session_id: sid })
+                        }
+                        AgentMessage::Compacted {
+                            messages_compacted,
+                            tokens_before,
+                            tokens_after,
+                            part,
+                        } => Some(ServerMessage::Compacted {
+                            messages_compacted,
+                            tokens_before,
+                            tokens_after,
+                            part,
+                            session_id: sid,
+                        }),
                         _ => None,
                     };
 

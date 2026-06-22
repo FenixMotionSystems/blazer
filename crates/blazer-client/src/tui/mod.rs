@@ -1787,6 +1787,10 @@ impl App {
             AgentMessage::SkillNotice { text } => {
                 self.push_system_message(text);
             }
+            // The TUI surfaces compaction through its own app_compaction path
+            // (markers + idle levels); the core-loop's events are a no-op here.
+            AgentMessage::Compacting => {}
+            AgentMessage::Compacted { .. } => {}
             AgentMessage::SwarmModeActivated {
                 coordinator_session_id,
             } => {
