@@ -3,6 +3,7 @@
   import { app, fetchProjects, enterProject } from '$lib/stores/app.svelte';
   import { serverFetch } from '$lib/stores/connection.svelte';
   import { ws, sendBuilderChatMessage } from '$lib/stores/ws.svelte';
+  import { renderMarkdown } from '$lib/markdown';
 
   interface AgentDef {
     name: string;
@@ -417,7 +418,7 @@
                   <div class="thinking-header">
                     <span class="thinking-icon">🧠</span> Pensamiento del diseñador
                   </div>
-                  <div class="thinking-content">{msg.thinkingContent}</div>
+                  <div class="thinking-content">{@html renderMarkdown(msg.thinkingContent)}</div>
                 </div>
               {/if}
 
@@ -438,7 +439,7 @@
             {/if}
 
             {#if msg.content}
-              <div class="msg-content">{msg.content}</div>
+              <div class="msg-content">{@html renderMarkdown(msg.content)}</div>
             {/if}
             {#if msg.errorText}
               <div class="msg-content error">{msg.errorText}</div>
@@ -622,7 +623,7 @@
       {#each testMessages as msg}
         <div class="chat-msg" class:user={msg.role === 'user'} class:assistant={msg.role === 'assistant'}>
           <div class="msg-role">{msg.role === 'user' ? 'Tú' : (form.name || 'Agente')}</div>
-          <div class="msg-content">{msg.content}</div>
+          <div class="msg-content">{@html renderMarkdown(msg.content)}</div>
         </div>
       {/each}
       {#if testGenerating}
@@ -798,6 +799,51 @@
   .chat-msg.assistant .msg-content {
     background: var(--surface-2); border-bottom-left-radius: 4px;
   }
+  /* Rendered markdown inside builder/preview bubbles (content is @html). */
+  .msg-content :global(strong) { font-weight: 700; }
+  .msg-content :global(em) { font-style: italic; }
+  .msg-content :global(h1),
+  .msg-content :global(h2),
+  .msg-content :global(h3) {
+    margin: 8px 0 4px; font-size: 13px; font-weight: 700; line-height: 1.3;
+  }
+  .msg-content :global(ul) { margin: 4px 0; padding-left: 18px; }
+  .msg-content :global(li) { margin: 2px 0; }
+  .msg-content :global(a) { color: var(--accent); text-decoration: underline; }
+  .msg-content :global(code) {
+    font-family: var(--font-mono, monospace); font-size: 12px;
+    background: rgba(127, 127, 127, 0.18); padding: 1px 4px; border-radius: 4px;
+  }
+  .msg-content :global(pre) {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; overflow-x: auto; margin: 6px 0;
+  }
+  .msg-content :global(pre code) { background: none; padding: 0; }
+  .msg-content :global(.pre-lang) {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 10.5px; color: var(--text-3); margin: 6px 0 -2px;
+  }
+  .msg-content :global(blockquote) {
+    margin: 4px 0; padding-left: 10px; border-left: 2px solid var(--border);
+    color: var(--text-2);
+  }
+  .msg-content :global(hr.md-hr) {
+    border: none; border-top: 1px solid var(--border); margin: 8px 0;
+  }
+  .msg-content :global(table) { border-collapse: collapse; font-size: 12px; margin: 6px 0; }
+  .msg-content :global(th),
+  .msg-content :global(td) {
+    border: 1px solid var(--border); padding: 3px 8px; text-align: left;
+  }
+  /* User bubble has accent background — keep code/links readable. */
+  .chat-msg.user .msg-content :global(code) { background: rgba(255, 255, 255, 0.2); }
+  .chat-msg.user .msg-content :global(a) { color: #fff; }
+  /* Thinking bubble also renders markdown now. */
+  .thinking-content :global(strong) { font-weight: 700; font-style: normal; }
+  .thinking-content :global(code) {
+    font-family: var(--font-mono, monospace); font-style: normal;
+    background: rgba(127, 127, 127, 0.18); padding: 1px 4px; border-radius: 4px;
+  }
   .typing { color: var(--text-3); font-style: italic; }
 
   .chat-input-wrap {
@@ -890,7 +936,7 @@
     color: var(--text-2);
     font-style: italic;
     line-height: 1.4;
-    white-space: pre-wrap;
+    white-space: normal;
   }
   .tool-calls-box {
     margin-bottom: 8px;
