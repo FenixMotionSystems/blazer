@@ -381,6 +381,21 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                             }
                         }
                     }
+                } else if matches!(
+                    tool.tool_name.as_str(),
+                    "sub_agent_result" | "swarm_member_result"
+                ) {
+                    let l = Line::from(vec![
+                        Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
+                        Span::styled(
+                            "resultado disponible · click [diff] para ver completo",
+                            Style::default()
+                                .fg(theme.fg_dim)
+                                .add_modifier(Modifier::ITALIC),
+                        ),
+                    ]);
+                    current_y += visual_height_of(&l, inner.width as usize);
+                    lines.push(l);
                 } else if let Some(result) = &tool.result {
                     // Any tool whose result references an image (screenshot,
                     // computer_use, browser capture, …): show a clickable image chip.

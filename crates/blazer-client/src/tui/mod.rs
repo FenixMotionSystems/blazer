@@ -64,16 +64,17 @@ use blazer_common::{
 };
 use blazer_common::{
     build_memory_prompt_with_roots, build_system_prompt_with_workspace, ChatMessage, ClientMessage,
-    MemoryRoot, MemoryScope, MessageRole, PromptExecutionMode, PromptProfile, PromptWorkload, Session, ToolExecution, ToolExecutionResult, ToolMetadata, ToolPermissions,
-    ToolStatus, ToolType,
+    MemoryRoot, MemoryScope, MessageRole, PromptExecutionMode, PromptProfile, PromptWorkload,
+    Session, ToolExecution, ToolExecutionResult, ToolMetadata, ToolPermissions, ToolStatus,
+    ToolType,
 };
 use blazer_common::{expand_env_placeholders, load_dotenv_for_path};
 use blazer_core::lsp::hook::LspDiagnosticsHook;
 use blazer_core::{
-    build_away_summary, estimate_conversation_tokens, load_entries_from_path, now_ts, parse_compaction_output, session_file_path, AgentBuilder, AgentMessage,
-    CommandPriority, CommandQueue, HostMessage, McpToolEntry, PermissionMode, QueuedCommand,
-    SessionEntry, SessionIndexEntry, SessionStore,
-    WorkspaceChangeHook, AWAY_SUMMARY_PREFIX, COMPACTION_PROMPT,
+    build_away_summary, estimate_conversation_tokens, load_entries_from_path, now_ts,
+    parse_compaction_output, session_file_path, AgentBuilder, AgentMessage, CommandPriority,
+    CommandQueue, HostMessage, McpToolEntry, PermissionMode, QueuedCommand, SessionEntry,
+    SessionIndexEntry, SessionStore, WorkspaceChangeHook, AWAY_SUMMARY_PREFIX, COMPACTION_PROMPT,
     DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
 };
 use clipboard::{clipboard_has_image, try_copy_to_clipboard, try_paste_from_clipboard};
@@ -88,8 +89,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use text_utils::{
-    agent_message_kind, delete_range, next_char_boundary, next_word_boundary,
-    prev_char_boundary, previous_word_boundary,
+    agent_message_kind, delete_range, next_char_boundary, next_word_boundary, prev_char_boundary,
+    previous_word_boundary,
 };
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
@@ -563,12 +564,13 @@ impl App {
 
     /// Returns sub-agent session IDs sorted by spawn time (earliest first).
     pub(crate) fn sub_agents_ordered(&self) -> Vec<String> {
-        // V1-a: only the active session's own sub-agents — don't bleed into others/new.
+        // V1-a: only the current coordinator/parent's own sub-agents — don't bleed into others/new.
+        let parent_id = self.sub_agent_parent_session_id();
         let mut pairs: Vec<(String, std::time::Instant)> = self
             .sessions
             .iter()
             .filter(|(_, s)| {
-                s.is_subagent && s.parent_session_id.as_deref() == self.active_session_id.as_deref()
+                s.is_subagent && s.parent_session_id.as_deref() == parent_id.as_deref()
             })
             .map(|(id, s)| {
                 (
@@ -579,6 +581,26 @@ impl App {
             .collect();
         pairs.sort_by_key(|(_, t)| *t);
         pairs.into_iter().map(|(id, _)| id).collect()
+    }
+
+    pub(crate) fn sub_agent_parent_session_id(&self) -> Option<String> {
+        let active_id = self.active_session_id.as_deref()?;
+        let active = self.sessions.get(active_id)?;
+        if active.is_subagent {
+            active.parent_session_id.clone()
+        } else {
+            Some(active_id.to_string())
+        }
+    }
+
+    pub(crate) fn return_to_sub_agent_parent(&mut self) {
+        let parent_id = self
+            .active_session()
+            .and_then(|s| s.parent_session_id.clone())
+            .or_else(|| self.swarm_coordinator_id.clone());
+        if let Some(parent_id) = parent_id {
+            self.active_session_id = Some(parent_id);
+        }
     }
 
     /// Returns only sub-agent session IDs that still need live bottom-strip space.
@@ -1504,6 +1526,106 @@ impl App {
                     s.active_tool_catalog.remove(&tool_id);
                 }
             }
+            AgentMessage::SubAgentResult {
+                session_id: child_session_id,
+                output,
+                status,
+                tool_name,
+            } => {
+                let success = status != "error";
+                let tool_name = tool_name.unwrap_or_else(|| "sub_agent_result".to_string());
+                let description = if tool_name == "swarm_member_result" {
+                    "Swarm member result"
+                } else {
+                    "Async sub-agent result"
+                };
+                let tool_id = format!("{}-{}", tool_name.replace('_', "-"), child_session_id);
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    let tool = ToolExecution {
+                        id: tool_id.clone(),
+                        tool_name,
+                        args: serde_json::json!({
+                            "session_id": child_session_id,
+                            "description": description,
+                            "status": status,
+                        }),
+                        status: if success {
+                            ToolStatus::Success { duration_ms: 0 }
+                        } else {
+                            ToolStatus::Error {
+                                message: "sub-agent failed".to_string(),
+                            }
+                        },
+                        result: Some(ToolExecutionResult {
+                            success,
+                            output,
+                            error: if success {
+                                None
+                            } else {
+                                Some("sub-agent failed".to_string())
+                            },
+                            metadata: ToolMetadata {
+                                duration_ms: 0,
+                                bytes_read: None,
+                                bytes_written: None,
+                                files_affected: vec![],
+                            },
+                        }),
+                    };
+                    s.collapsed_tools.insert(tool_id);
+                    s.messages.push(ChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::Assistant,
+                        content: String::new(),
+                        thinking: None,
+                        tools: vec![tool],
+                        attachments: vec![],
+                        timestamp: chrono::Local::now().into(),
+                    });
+                    s.scroll_offset = usize::MAX;
+                }
+            }
+            AgentMessage::SwarmNotification {
+                sender_id,
+                target_session_id,
+                description,
+            } => {
+                let tool_id = format!("swarm-message-{}-{}", sender_id, target_session_id);
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    let tool = ToolExecution {
+                        id: tool_id.clone(),
+                        tool_name: "swarm_message".to_string(),
+                        args: serde_json::json!({
+                            "sender_id": sender_id.clone(),
+                            "target_session_id": target_session_id.clone(),
+                            "description": description.clone(),
+                        }),
+                        status: ToolStatus::Success { duration_ms: 0 },
+                        result: Some(ToolExecutionResult {
+                            success: true,
+                            output: description,
+                            error: None,
+                            metadata: ToolMetadata {
+                                duration_ms: 0,
+                                bytes_read: None,
+                                bytes_written: None,
+                                files_affected: vec![],
+                            },
+                        }),
+                    };
+                    s.collapsed_tools.insert(tool_id);
+                    s.messages.push(ChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::Assistant,
+                        content: String::new(),
+                        thinking: None,
+                        tools: vec![tool],
+                        attachments: vec![],
+                        timestamp: chrono::Local::now().into(),
+                    });
+                    s.scroll_offset = usize::MAX;
+                }
+            }
             AgentMessage::AskUserQuestion {
                 question,
                 options,
@@ -1554,12 +1676,16 @@ impl App {
                     s.completed_at = Some(std::time::Instant::now());
                 }
                 // Auto-return to coordinator if all sub-agents are done
+                let parent_id = self.sub_agent_parent_session_id();
                 let all_done = self
                     .sessions
                     .values()
-                    .filter(|s| s.is_subagent)
+                    .filter(|s| {
+                        s.is_subagent && s.parent_session_id.as_deref() == parent_id.as_deref()
+                    })
                     .all(|s| !s.is_agent_running && s.streaming_response.is_none());
                 if all_done && !matches!(self.sub_agent_view, SubAgentView::Coordinator) {
+                    self.return_to_sub_agent_parent();
                     self.sub_agent_view = SubAgentView::Coordinator;
                 }
                 if is_active {
@@ -1619,12 +1745,16 @@ impl App {
                     }
                 }
                 // Auto-return to coordinator if all sub-agents are done
+                let parent_id = self.sub_agent_parent_session_id();
                 let all_done = self
                     .sessions
                     .values()
-                    .filter(|s| s.is_subagent)
+                    .filter(|s| {
+                        s.is_subagent && s.parent_session_id.as_deref() == parent_id.as_deref()
+                    })
                     .all(|s| !s.is_agent_running && s.streaming_response.is_none());
                 if all_done && !matches!(self.sub_agent_view, SubAgentView::Coordinator) {
+                    self.return_to_sub_agent_parent();
                     self.sub_agent_view = SubAgentView::Coordinator;
                 }
                 if is_active {
@@ -1697,7 +1827,6 @@ impl App {
                 self.swarm_mode = false;
                 self.swarm_coordinator_id = None;
             }
-            _ => {}
         }
     }
 
@@ -2796,7 +2925,12 @@ fn build_local_host_manifest(
         .collect::<Vec<_>>();
     let available_tools = ToolType::all()
         .iter()
-        .filter(|tool| !matches!(tool, ToolType::ImageAnalysis))
+        .filter(|tool| {
+            !matches!(
+                tool,
+                ToolType::ImageAnalysis | ToolType::Canvas | ToolType::CanvasEdit
+            )
+        })
         .map(|tool| {
             serde_json::json!({
                 "id": tool.name(),
@@ -4367,6 +4501,7 @@ pub async fn run_app<B: Backend>(
                                                     let ids = app.sub_agents_ordered();
                                                     if let Some(first) = ids.into_iter().next() {
                                                         app.sub_agent_focus = Some(first.clone());
+                                                        app.active_session_id = Some(first.clone());
                                                         app.sub_agent_view = SubAgentView::SubAgentFull(first);
                                                     }
                                                 } else {
@@ -4377,6 +4512,7 @@ pub async fn run_app<B: Backend>(
                                                         let pos = ids.iter().position(|id| id == current).unwrap_or(0);
                                                         let next = (pos + 1) % ids.len();
                                                         app.sub_agent_focus = ids.get(next).cloned();
+                                                        app.active_session_id = ids.get(next).cloned();
                                                     }
                                                 }
                                             }
@@ -4389,10 +4525,12 @@ pub async fn run_app<B: Backend>(
                                                     let next = pos + 1;
                                                     if next >= ids.len() {
                                                         // wrapped past end → back to grid
+                                                        app.sub_agent_focus = Some(current_id);
                                                         app.sub_agent_view = SubAgentView::SubAgents;
                                                     } else {
                                                         let next_id = ids[next].clone();
                                                         app.sub_agent_focus = Some(next_id.clone());
+                                                        app.active_session_id = Some(next_id.clone());
                                                         app.sub_agent_view = SubAgentView::SubAgentFull(next_id);
                                                     }
                                                 }
@@ -4681,10 +4819,16 @@ pub async fn run_app<B: Backend>(
                                         SubAgentView::Coordinator => {
                                             // Focus first sub-agent when entering grid
                                             let first = app.sub_agents_ordered().into_iter().next();
-                                            app.sub_agent_focus = first;
+                                            app.sub_agent_focus = first.clone();
+                                            if let Some(first) = first {
+                                                app.active_session_id = Some(first);
+                                            }
                                             SubAgentView::SubAgents
                                         }
-                                        _ => SubAgentView::Coordinator,
+                                        _ => {
+                                            app.return_to_sub_agent_parent();
+                                            SubAgentView::Coordinator
+                                        }
                                     };
                                 }
                                 _ => {}
@@ -4814,10 +4958,12 @@ fn open_image_externally(path: &str) {
 
 #[cfg(test)]
 mod server_attachment_tests {
+    use crate::tui::image_utils::images_to_data_urls_sync;
+
     #[test]
     fn image_to_data_url_png() {
         let bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00";
-        let result = super::images_to_data_urls_sync(&[("/tmp/test.png", bytes)]);
+        let result = images_to_data_urls_sync(&[("/tmp/test.png", bytes)]);
         assert_eq!(result.len(), 1);
         assert!(result[0].starts_with("data:image/png;name=test.png;base64,"));
     }
@@ -4850,6 +4996,8 @@ mod memory_manifest_tests {
             .collect::<Vec<_>>();
         assert!(tool_ids.contains(&"host_capabilities"));
         assert!(!tool_ids.contains(&"image_analysis"));
+        assert!(!tool_ids.contains(&"canvas"));
+        assert!(!tool_ids.contains(&"canvas_edit"));
         // Workspace memory must be in the centralised blazer workspaces dir,
         // NOT inside the project directory.
         let ws_path = v["memory"]["workspace"].as_str().unwrap();

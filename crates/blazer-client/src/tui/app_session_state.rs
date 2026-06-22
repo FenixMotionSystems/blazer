@@ -659,6 +659,9 @@ impl App {
         for entry in entries {
             match entry {
                 SessionEntry::User { content, ts } => {
+                    if blazer_core::is_hidden_injected_user_content(content) {
+                        continue;
+                    }
                     let timestamp = chrono::DateTime::parse_from_rfc3339(ts)
                         .map(|dt| dt.with_timezone(&chrono::Utc))
                         .unwrap_or_else(|_| chrono::Utc::now());
@@ -700,29 +703,60 @@ impl App {
                     let timestamp = chrono::DateTime::parse_from_rfc3339(ts)
                         .map(|dt| dt.with_timezone(&chrono::Utc))
                         .unwrap_or_else(|_| chrono::Utc::now());
+                    let is_agent_result_tool =
+                        matches!(name.as_str(), "sub_agent_result" | "swarm_member_result");
+                    let tool_success = !is_agent_result_tool
+                        || (args.get("status").and_then(|value| value.as_str()) != Some("error")
+                            && !result.trim_start().starts_with("sub_agent error:"));
+                    let tool = ToolExecution {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        tool_name: name.clone(),
+                        args: args.clone(),
+                        status: if tool_success {
+                            ToolStatus::Success { duration_ms: 0 }
+                        } else {
+                            ToolStatus::Error {
+                                message: "sub-agent failed".to_string(),
+                            }
+                        },
+                        result: Some(ToolExecutionResult {
+                            success: tool_success,
+                            output: result.clone(),
+                            error: if tool_success {
+                                None
+                            } else {
+                                Some("sub-agent failed".to_string())
+                            },
+                            metadata: ToolMetadata {
+                                duration_ms: 0,
+                                bytes_read: None,
+                                bytes_written: None,
+                                files_affected: vec![],
+                            },
+                        }),
+                    };
+                    if matches!(
+                        name.as_str(),
+                        "sub_agent_result" | "swarm_member_result" | "swarm_message"
+                    ) {
+                        messages.push(ChatMessage {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            role: MessageRole::Assistant,
+                            content: String::new(),
+                            thinking: None,
+                            tools: vec![tool],
+                            attachments: vec![],
+                            timestamp,
+                        });
+                        continue;
+                    }
                     // Attach to the last assistant message if there is one
                     if let Some(last_assistant) = messages
                         .iter_mut()
                         .rev()
                         .find(|m| matches!(m.role, MessageRole::Assistant))
                     {
-                        last_assistant.tools.push(ToolExecution {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            tool_name: name.clone(),
-                            args: args.clone(),
-                            status: ToolStatus::Success { duration_ms: 0 },
-                            result: Some(ToolExecutionResult {
-                                success: true,
-                                output: result.clone(),
-                                error: None,
-                                metadata: ToolMetadata {
-                                    duration_ms: 0,
-                                    bytes_read: None,
-                                    bytes_written: None,
-                                    files_affected: vec![],
-                                },
-                            }),
-                        });
+                        last_assistant.tools.push(tool);
                     } else {
                         // Orphaned tool call — create a synthetic assistant message
                         messages.push(ChatMessage {
@@ -730,23 +764,7 @@ impl App {
                             role: MessageRole::Assistant,
                             content: String::new(),
                             thinking: None,
-                            tools: vec![ToolExecution {
-                                id: uuid::Uuid::new_v4().to_string(),
-                                tool_name: name.clone(),
-                                args: args.clone(),
-                                status: ToolStatus::Success { duration_ms: 0 },
-                                result: Some(ToolExecutionResult {
-                                    success: true,
-                                    output: result.clone(),
-                                    error: None,
-                                    metadata: ToolMetadata {
-                                        duration_ms: 0,
-                                        bytes_read: None,
-                                        bytes_written: None,
-                                        files_affected: vec![],
-                                    },
-                                }),
-                            }],
+                            tools: vec![tool],
                             attachments: vec![],
                             timestamp,
                         });

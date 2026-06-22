@@ -17,6 +17,8 @@ pub fn agent_message_kind(msg: &AgentMessage) -> &'static str {
         AgentMessage::ToolProgress { .. } => "ToolProgress",
         AgentMessage::AskUserQuestion { .. } => "AskUserQuestion",
         AgentMessage::ToolCompleted { .. } => "ToolCompleted",
+        AgentMessage::SubAgentResult { .. } => "SubAgentResult",
+        AgentMessage::SwarmNotification { .. } => "SwarmNotification",
         AgentMessage::ResponseComplete { .. } => "ResponseComplete",
         AgentMessage::Error { .. } => "Error",
         AgentMessage::SessionMetadataUpdated { .. } => "SessionMetadataUpdated",

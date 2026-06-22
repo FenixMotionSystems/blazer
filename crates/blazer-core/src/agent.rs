@@ -2138,6 +2138,53 @@ impl Agent {
 
     fn append_injected_message(&mut self, injected: String) {
         let ts = now_ts();
+        if let Some(completion) = parse_agent_completion_injection(&injected) {
+            let tool_ts = ts.clone();
+            let status = if completion
+                .output
+                .trim_start()
+                .starts_with("sub_agent error:")
+            {
+                "error"
+            } else {
+                "success"
+            };
+            let _ = self.append_session_entry(&SessionEntry::ToolCall {
+                name: completion.tool_name.to_string(),
+                args: serde_json::json!({
+                    "session_id": completion.session_id.clone(),
+                    "description": completion.description,
+                    "status": status,
+                }),
+                result: completion.output.clone(),
+                ts: tool_ts,
+            });
+            let _ = self.event_tx.try_send(AgentMessage::SubAgentResult {
+                session_id: completion.session_id,
+                output: completion.output,
+                status: status.to_string(),
+                tool_name: Some(completion.tool_name.to_string()),
+            });
+        } else if let Some((sender_id, target_session_id, description)) =
+            parse_swarm_message_injection(&injected)
+        {
+            let tool_ts = ts.clone();
+            let _ = self.append_session_entry(&SessionEntry::ToolCall {
+                name: "swarm_message".to_string(),
+                args: serde_json::json!({
+                    "sender_id": sender_id.clone(),
+                    "target_session_id": target_session_id.clone(),
+                    "description": description.clone(),
+                }),
+                result: description.clone(),
+                ts: tool_ts,
+            });
+            let _ = self.event_tx.try_send(AgentMessage::SwarmNotification {
+                sender_id,
+                target_session_id,
+                description,
+            });
+        }
         let _ = self.append_session_entry(&SessionEntry::User {
             content: format!("[Injected] {}", injected),
             ts,
@@ -4825,6 +4872,67 @@ fn fold_subagent_result(acc: &mut String, msg: &AgentMessage) -> Option<String> 
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct InjectedCompletion {
+    tool_name: &'static str,
+    description: &'static str,
+    session_id: String,
+    output: String,
+}
+
+fn parse_completion_injection_with_prefix(
+    injected: &str,
+    prefix: &str,
+    tool_name: &'static str,
+    description: &'static str,
+) -> Option<InjectedCompletion> {
+    let rest = injected.strip_prefix(prefix)?;
+    let (session_id, output) = rest.split_once(" completed]\n")?;
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return None;
+    }
+    Some(InjectedCompletion {
+        tool_name,
+        description,
+        session_id: session_id.to_string(),
+        output: output.to_string(),
+    })
+}
+
+fn parse_agent_completion_injection(injected: &str) -> Option<InjectedCompletion> {
+    parse_completion_injection_with_prefix(
+        injected,
+        "[subagent ",
+        "sub_agent_result",
+        "Async sub-agent completed",
+    )
+    .or_else(|| {
+        parse_completion_injection_with_prefix(
+            injected,
+            "[swarm member ",
+            "swarm_member_result",
+            "Swarm member completed",
+        )
+    })
+}
+
+fn parse_swarm_message_injection(injected: &str) -> Option<(String, String, String)> {
+    let rest = injected.strip_prefix("[swarm_message: ")?;
+    let (route, description) = rest.split_once("]\n")?;
+    let (sender_id, target_session_id) = route.split_once(" \u{2192} ")?;
+    let sender_id = sender_id.trim();
+    let target_session_id = target_session_id.trim();
+    if sender_id.is_empty() || target_session_id.is_empty() {
+        return None;
+    }
+    Some((
+        sender_id.to_string(),
+        target_session_id.to_string(),
+        description.to_string(),
+    ))
+}
+
 #[cfg(test)]
 mod subagent_result_tests {
     use super::*;
@@ -4874,5 +4982,39 @@ mod subagent_result_tests {
             },
         );
         assert_eq!(r, Some("sub_agent error: boom".to_string()));
+    }
+
+    #[test]
+    fn parses_async_completion_injection() {
+        let parsed = parse_agent_completion_injection(
+            "[subagent 123e4567 completed]\nHere is the report.\nLine 2.",
+        )
+        .unwrap();
+        assert_eq!(parsed.tool_name, "sub_agent_result");
+        assert_eq!(parsed.session_id, "123e4567");
+        assert_eq!(parsed.output, "Here is the report.\nLine 2.");
+    }
+
+    #[test]
+    fn parses_swarm_member_completion_injection() {
+        let parsed = parse_agent_completion_injection(
+            "[swarm member abc12345 completed]\nInventory complete.",
+        )
+        .unwrap();
+        assert_eq!(parsed.tool_name, "swarm_member_result");
+        assert_eq!(parsed.description, "Swarm member completed");
+        assert_eq!(parsed.session_id, "abc12345");
+        assert_eq!(parsed.output, "Inventory complete.");
+    }
+
+    #[test]
+    fn parses_swarm_message_injection() {
+        let parsed = parse_swarm_message_injection(
+            "[swarm_message: abc12345 \u{2192} def67890]\nSchema handed off.",
+        )
+        .unwrap();
+        assert_eq!(parsed.0, "abc12345");
+        assert_eq!(parsed.1, "def67890");
+        assert_eq!(parsed.2, "Schema handed off.");
     }
 }

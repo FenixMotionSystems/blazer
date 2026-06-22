@@ -278,6 +278,24 @@ pub fn format_tool_args_summary(args: &serde_json::Value) -> String {
         path.to_string()
     } else if let Some(url) = args.get("url").and_then(|v| v.as_str()) {
         url.to_string()
+    } else if let (Some(sender_id), Some(target_session_id)) = (
+        args.get("sender_id").and_then(|v| v.as_str()),
+        args.get("target_session_id").and_then(|v| v.as_str()),
+    ) {
+        let sender: String = sender_id.chars().take(8).collect();
+        let target: String = target_session_id.chars().take(8).collect();
+        let description = args
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("swarm message");
+        format!("{} → {} · {}", sender, target, description)
+    } else if let Some(session_id) = args.get("session_id").and_then(|v| v.as_str()) {
+        let short_id: String = session_id.chars().take(8).collect();
+        let description = args
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("sub-agent result");
+        format!("{} · {}", short_id, description)
     } else if let Some(task) = args
         .get("task")
         .or_else(|| args.get("objective"))

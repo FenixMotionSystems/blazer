@@ -254,6 +254,13 @@ impl App {
         }
 
         // Update UI status from the target session.
+        let loaded_title = self
+            .active_session()
+            .and_then(|state| state.session.as_ref())
+            .and_then(|entry| entry.title.as_deref())
+            .and_then(blazer_core::sanitize_session_title)
+            .unwrap_or_else(|| session.name.clone());
+
         let running = self.active_session().map_or(false, |s| s.is_agent_running);
         self.status = if running {
             AppStatus::Generating
@@ -261,10 +268,7 @@ impl App {
             AppStatus::Ready
         };
 
-        Ok(format!(
-            "Sesión cargada: {}",
-            entry.title.as_deref().unwrap_or("Sin título")
-        ))
+        Ok(format!("Sesión cargada: {}", loaded_title))
     }
 
     pub(super) fn load_session_history_messages(session_id: &str) -> Option<Vec<ChatMessage>> {

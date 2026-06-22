@@ -1409,6 +1409,9 @@ fn protocol_session_from_entries(
                 updated_at = parse_rfc3339_ts(&ts);
             }
             SessionEntry::User { content, ts } => {
+                if is_hidden_injected_user_content(&content) {
+                    continue;
+                }
                 updated_at = parse_rfc3339_ts(&ts);
                 let sanitized_content = sanitize_user_content(&content);
                 messages.push(ProtocolChatMessage {
@@ -1445,28 +1448,59 @@ fn protocol_session_from_entries(
                 ts,
             } => {
                 updated_at = parse_rfc3339_ts(&ts);
+                let is_agent_result_tool =
+                    matches!(name.as_str(), "sub_agent_result" | "swarm_member_result");
+                let tool_success = !is_agent_result_tool
+                    || (args.get("status").and_then(|value| value.as_str()) != Some("error")
+                        && !result.trim_start().starts_with("sub_agent error:"));
+                let tool = ToolExecution {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    tool_name: name.clone(),
+                    args: args.clone(),
+                    status: if tool_success {
+                        ToolStatus::Success { duration_ms: 0 }
+                    } else {
+                        ToolStatus::Error {
+                            message: "sub-agent failed".to_string(),
+                        }
+                    },
+                    result: Some(ToolExecutionResult {
+                        success: tool_success,
+                        output: result.clone(),
+                        error: if tool_success {
+                            None
+                        } else {
+                            Some("sub-agent failed".to_string())
+                        },
+                        metadata: ToolMetadata {
+                            duration_ms: 0,
+                            bytes_read: None,
+                            bytes_written: None,
+                            files_affected: Vec::new(),
+                        },
+                    }),
+                };
+                if matches!(
+                    name.as_str(),
+                    "sub_agent_result" | "swarm_member_result" | "swarm_message"
+                ) {
+                    messages.push(ProtocolChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::Assistant,
+                        content: String::new(),
+                        thinking: None,
+                        tools: vec![tool],
+                        attachments: Vec::new(),
+                        timestamp: updated_at,
+                    });
+                    continue;
+                }
                 if let Some(last_assistant) = messages
                     .iter_mut()
                     .rev()
                     .find(|message| matches!(message.role, MessageRole::Assistant))
                 {
-                    last_assistant.tools.push(ToolExecution {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        tool_name: name,
-                        args,
-                        status: ToolStatus::Success { duration_ms: 0 },
-                        result: Some(ToolExecutionResult {
-                            success: true,
-                            output: result,
-                            error: None,
-                            metadata: ToolMetadata {
-                                duration_ms: 0,
-                                bytes_read: None,
-                                bytes_written: None,
-                                files_affected: Vec::new(),
-                            },
-                        }),
-                    });
+                    last_assistant.tools.push(tool);
                 }
             }
             SessionEntry::Attachment {
@@ -1602,6 +1636,13 @@ pub fn sanitize_user_content(content: &str) -> String {
     visible
 }
 
+pub fn is_hidden_injected_user_content(content: &str) -> bool {
+    let content = content.trim_start();
+    content.starts_with("[Injected] [subagent ")
+        || content.starts_with("[Injected] [swarm member ")
+        || content.starts_with("[Injected] [swarm_message:")
+}
+
 /// Reduce a candidate title to plain text: drop bracketed groups (which usually
 /// wrap model self-commentary like "(5 words)") and any character that is not a
 /// Unicode letter, a digit, or whitespace. Accents and ñ are preserved; dashes,
@@ -1661,11 +1702,29 @@ pub fn sanitize_session_title(value: &str) -> Option<String> {
     // Titles are always plain text (letters/digits/spaces). Strip special
     // characters and bracketed meta; reject if nothing legible remains.
     let plain = to_plain_title(&trimmed);
-    if plain.is_empty() {
+    if plain.is_empty() || is_generic_session_title(&plain) {
         None
     } else {
         Some(plain)
     }
+}
+
+fn is_generic_session_title(value: &str) -> bool {
+    let plain = to_plain_title(value);
+    let normalized = plain
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    matches!(
+        normalized.as_str(),
+        "sin título"
+            | "sin titulo"
+            | "new conversation"
+            | "nueva conversación"
+            | "nueva conversacion"
+            | "nuevo chat"
+    ) || normalized.starts_with("blazer session")
 }
 
 pub fn sanitize_session_preview(value: &str) -> Option<String> {
@@ -1832,6 +1891,13 @@ mod title_sanitizer_tests {
     #[test]
     fn still_rejects_template_placeholders() {
         assert!(sanitize_session_title("<TITLE>2-6 word title</TITLE>").is_none());
+    }
+
+    #[test]
+    fn rejects_generic_session_titles() {
+        assert!(sanitize_session_title("Blazer Session").is_none());
+        assert!(sanitize_session_title("Blazer Session 23:03").is_none());
+        assert!(sanitize_session_title("Sin título").is_none());
     }
 }
 

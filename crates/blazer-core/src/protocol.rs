@@ -88,6 +88,22 @@ pub enum AgentMessage {
     /// Tool execution completed
     ToolCompleted { tool_id: String, result: ToolResult },
 
+    /// A background sub-agent completed and delivered its final answer.
+    SubAgentResult {
+        session_id: String,
+        output: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_name: Option<String>,
+    },
+
+    /// A swarm member sent a peer-to-peer message; the coordinator is notified.
+    SwarmNotification {
+        sender_id: String,
+        target_session_id: String,
+        description: String,
+    },
+
     /// Response generation completed
     ResponseComplete {
         tokens_used: usize,

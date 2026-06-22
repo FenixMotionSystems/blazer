@@ -2,14 +2,12 @@ pub mod chat;
 pub mod input;
 pub mod splash;
 pub mod subagents;
-pub mod swarm;
 pub mod utils;
 
 pub use self::chat::*;
 pub use self::input::*;
 pub use self::splash::*;
 pub use self::subagents::*;
-pub use self::swarm::*;
 pub use self::utils::*;
 
 use crate::tui::chrome::{render_status_bar, render_top_bar};
@@ -24,7 +22,7 @@ use crate::tui::modals::{
 use crate::tui::tools_ui::render_tool_modal;
 use crate::tui::{App, SubAgentView};
 use ratatui::{
-    layout::{Constraint, Direction, Layout},
+    layout::{Constraint, Direction, Layout, Rect},
     Frame,
 };
 
@@ -81,18 +79,15 @@ pub fn ui(f: &mut Frame, app: &mut App) {
 
     let _ = tab_height; // strip removed; slot kept 0-height to preserve indices
 
-    // Swarm mode: use multi-panel layout instead of the normal single-chat view
-    if app.swarm_mode && matches!(app.sub_agent_view, SubAgentView::Coordinator) {
-        render_swarm_view(f, layout[2], app, &theme);
-        render_status_bar(f, layout[4], app, &theme);
-        render_modals(f, app, &theme);
-        return;
-    }
-
     match &app.sub_agent_view.clone() {
         SubAgentView::SubAgents => {
-            render_subagents_grid(f, layout[2], app, &theme);
-            render_input_area(f, layout[3], app, &theme);
+            let grid_area = Rect::new(
+                layout[2].x,
+                layout[2].y,
+                layout[2].width,
+                layout[2].height.saturating_add(layout[3].height),
+            );
+            render_subagents_grid(f, grid_area, app, &theme);
             render_status_bar(f, layout[4], app, &theme);
             render_modals(f, app, &theme);
             return;
