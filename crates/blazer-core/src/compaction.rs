@@ -271,33 +271,34 @@ impl SessionFileInfo {
 /// System prompt for the compaction sub-agent.
 /// The model receives this + the messages to compact, and must output
 /// a structured 3-phase summary.
-pub const COMPACTION_PROMPT: &str = r#"You are a conversation compactor. Your job is to compress a conversation into a 3-phase summary. You MUST output EXACTLY this XML format:
+pub const COMPACTION_PROMPT: &str = r#"You are a conversation compactor. Compress the conversation into a dense, faithful summary that lets the assistant resume with NO loss of critical context. You MUST output EXACTLY this XML format:
 
 <COMPACTION>
 <BRIEF>
-A concise overview of what was discussed and done. 2-4 sentences maximum.
-Example: "User asked to implement authentication. I added JWT middleware in auth.rs, created user model in models/user.rs, and added login/register endpoints. User then asked for rate limiting."
+2-5 sentences: the user's overall goal and what has been accomplished so far. Capture the user's intent and any explicit requirements, preferences, or constraints they stated — quote short key phrases verbatim when they matter (e.g. exact names, versions, "must not", "always"). Under ~120 words.
+Example: "User wants JWT auth for the API, insisting tokens live in httpOnly cookies (not localStorage). Implemented the middleware and login/register; now adding rate limiting."
 </BRIEF>
 <EVENTS>
-Detailed chronological events. For each significant action, mention:
-- What the problem/request was
-- What files/functions were affected (NO code, just names)
-- What was the outcome
-Example: "1. Added JWT auth: created auth/middleware.rs with verify_token(), modified main.rs to add auth routes. 2. User reported bug in token refresh - fixed expiry logic in auth/token.rs::refresh(). 3. Added rate limiter: new file middleware/rate_limit.rs, configured in config.rs."
+Detailed chronological record. For EACH significant step give:
+- the request/problem,
+- the files / functions / components / commands touched (names only, NO code),
+- the outcome — and for any bug, the ROOT CAUSE and the fix.
+Also capture key technical DECISIONS (and why) and any constraints / gotchas discovered (things that must not be repeated, or that limit the approach). Numbered list.
+Example: "1. Added JWT auth: auth/middleware.rs::verify_token(), wired routes in main.rs. 2. Token-refresh bug — root cause: expiry compared in ms not s; fixed auth/token.rs::refresh(). 3. Decided cookie-based sessions over headers (user requirement). Gotcha: the test DB resets between runs."
 </EVENTS>
 <CURRENT_STATE>
-What was being worked on right before compaction. What's pending. Reference the todo list if items exist.
-Example: "Was implementing rate limiting tests. The middleware is done but tests are incomplete. See todo list for remaining items. For full conversation: {jsonl_path}"
+What was being worked on right before compaction; what is verified DONE; and what is still PENDING with the concrete next step. Explicitly call out anything that must NOT be redone (already tried/failed or already complete). Reference the todo list if items exist instead of repeating them.
+Example: "Rate-limit middleware written and compiling; tests incomplete — next: write the 429 test. JWT + refresh already done, do not reimplement. See todo list. For full conversation: {jsonl_path}"
 </CURRENT_STATE>
 </COMPACTION>
 
 RULES:
-- NEVER include code snippets, only file names and function names
-- Keep BRIEF under 100 words
-- Keep EVENTS factual and chronological
-- CURRENT_STATE must mention what was actively being worked on
-- If there's a todo list, reference it instead of repeating items
-- Replace {jsonl_path} with the actual path provided
+- NEVER include code snippets — only names of files, functions, types, commands.
+- Be faithful and specific: preserve names, IDs, paths, versions, and decisions exactly.
+- Give MORE weight to recent and pending work than to old, already-resolved detail.
+- Dense but complete; omit pleasantries and meta-commentary.
+- If there's a todo list, reference it instead of repeating its items.
+- Replace {jsonl_path} with the actual path provided.
 "#;
 
 // =============================================================================
