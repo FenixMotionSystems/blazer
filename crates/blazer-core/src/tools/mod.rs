@@ -527,6 +527,10 @@ impl ToolExecutor {
         struct RemoteToolExecuteRequest<'a> {
             tool_name: &'a str,
             args: &'a serde_json::Value,
+            /// Project context so server-hosted tools (e.g. knowledge_search RAG)
+            /// route to the right project instead of falling back to "default".
+            #[serde(skip_serializing_if = "Option::is_none")]
+            project: Option<String>,
         }
 
         #[derive(serde::Deserialize)]
@@ -554,6 +558,7 @@ impl ToolExecutor {
             .json(&RemoteToolExecuteRequest {
                 tool_name: tool.name(),
                 args,
+                project: self.project_slug.lock().unwrap().clone(),
             });
         if let Some(token) = internal_server_token() {
             request = request.bearer_auth(token);

@@ -156,6 +156,10 @@ struct FimInfillRequest {
 struct RemoteToolExecuteRequest {
     tool_name: String,
     args: serde_json::Value,
+    /// Project context from the calling core (for server-hosted tools like
+    /// knowledge_search). Absent on older clients → handler falls back.
+    #[serde(default)]
+    project: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -2776,9 +2780,15 @@ async fn handle_knowledge_search_tool(
         );
     }
 
-    // For now, use "default" as the project slug.
-    // The session's project context should be passed through the tool call context.
-    let project_slug = "default";
+    // Route to the caller's project; fall back to "default" only for older
+    // clients that don't yet send it. (The web/server-hosted core uses the
+    // direct ServerKnowledgeSearch path with the real project; this is the
+    // remote/runner path.)
+    let project_slug = request
+        .project
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
 
     match agentes::rag_engine_for(state).await {
         Some(engine) => match engine.search(project_slug, query, top_k).await {
