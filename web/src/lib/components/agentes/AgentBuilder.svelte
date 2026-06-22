@@ -455,13 +455,16 @@
       </div>
 
       <div class="chat-input-wrap">
-        <input
-          type="text"
+        <textarea
+          rows="1"
+          autocomplete="off"
+          autocapitalize="sentences"
+          spellcheck="true"
           bind:value={builderInput}
           placeholder="Habla con el diseñador…"
           onkeydown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendBuilderMessage(); } }}
           disabled={ws.builderGenerating}
-        />
+        ></textarea>
         <button onclick={sendBuilderMessage} disabled={ws.builderGenerating || !builderInput.trim()}>
           <svg viewBox="0 0 16 16" fill="currentColor"><path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11z"/></svg>
         </button>
@@ -634,13 +637,16 @@
       {/if}
     </div>
     <div class="chat-input-wrap">
-      <input
-        type="text"
+      <textarea
+        rows="1"
+        autocomplete="off"
+        autocapitalize="sentences"
+        spellcheck="true"
         bind:value={testInput}
         placeholder="Probar el agente…"
         onkeydown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendTestMessage(); } }}
         disabled={testGenerating}
-      />
+      ></textarea>
       <button onclick={sendTestMessage} disabled={testGenerating || !testInput.trim()}>
         <svg viewBox="0 0 16 16" fill="currentColor"><path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11z"/></svg>
       </button>
@@ -849,13 +855,20 @@
   .chat-input-wrap {
     display: flex; gap: 8px; padding: 12px 20px;
     border-top: 1px solid var(--border); flex-shrink: 0;
+    align-items: flex-end;
   }
-  .chat-input-wrap input {
-    flex: 1; padding: 10px 14px; border-radius: var(--r-sm);
+  .chat-input-wrap textarea {
+    flex: 1; padding: 9px 14px; border-radius: var(--r-sm);
     border: 1px solid var(--border); background: var(--bg);
     color: var(--text); font-size: 13px; font-family: inherit;
+    line-height: 1.4; resize: none; box-sizing: border-box;
+    /* Grow with content up to ~3 lines, then scroll vertically (never sideways). */
+    field-sizing: content;
+    min-height: 38px; max-height: 84px;
+    overflow-y: auto; overflow-x: hidden;
+    white-space: pre-wrap; word-break: break-word;
   }
-  .chat-input-wrap input:focus { outline: none; border-color: var(--accent); }
+  .chat-input-wrap textarea:focus { outline: none; border-color: var(--accent); }
   .chat-input-wrap button {
     width: 38px; height: 38px; border-radius: var(--r-sm);
     background: var(--accent); color: #fff; border: none;
