@@ -1,0 +1,10 @@
+# Keep the build context small. The image builds everything from source inside
+# the builder stages; none of these belong in the context.
+target/
+**/target/
+.git/
+**/node_modules/
+docs/
+*.log
+.env
+.DS_Store

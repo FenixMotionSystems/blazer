@@ -131,7 +131,7 @@ impl App {
     /// and cache it in app state. Non-fatal on error — startup never blocks.
     pub(super) async fn fetch_memory_index(&mut self) {
         let url = Self::resolved_server_url();
-        let token = match Self::server_api_token() {
+        let _token = match Self::server_api_token() {
             Some(t) => t,
             None => return,
         };

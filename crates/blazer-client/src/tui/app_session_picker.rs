@@ -158,9 +158,16 @@ impl App {
         &mut self,
         entry: &SessionIndexEntry,
     ) -> anyhow::Result<String> {
-        let sessions_dir = Self::local_sessions_dir();
+        self.load_session_from_picker_entry_in_dir(entry, &Self::local_sessions_dir())
+    }
+
+    pub(super) fn load_session_from_picker_entry_in_dir(
+        &mut self,
+        entry: &SessionIndexEntry,
+        sessions_dir: &std::path::Path,
+    ) -> anyhow::Result<String> {
         let (session, mut messages) = if let Some((session, messages)) =
-            load_local_protocol_session(&sessions_dir, &entry.id)?
+            load_local_protocol_session(sessions_dir, &entry.id)?
         {
             (session, messages)
         } else if let Some(history_messages) = Self::load_session_history_messages(&entry.id) {
@@ -178,10 +185,10 @@ impl App {
                         .as_deref()
                         .and_then(blazer_core::sanitize_session_preview),
                     mode: "chat".to_string(),
-                    workspace: std::env::current_dir()
-                        .unwrap_or_else(|_| PathBuf::from("."))
-                        .display()
-                        .to_string(),
+                    workspace: entry
+                        .project_dir
+                        .clone()
+                        .unwrap_or_else(|| Self::current_workspace_dir().display().to_string()),
                     created_at: chrono::DateTime::parse_from_rfc3339(&entry.created_at)
                         .map(|value| value.with_timezone(&chrono::Utc))
                         .unwrap_or(now),

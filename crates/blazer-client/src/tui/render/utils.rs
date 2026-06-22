@@ -1,7 +1,6 @@
 use crate::tui::theme::Theme;
 use crate::tui::App;
 use ratatui::{
-    layout::Rect,
     style::{Modifier, Style},
     Frame,
 };

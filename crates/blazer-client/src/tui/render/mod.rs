@@ -17,9 +17,9 @@ use crate::tui::messages::wrap_char_ranges;
 use crate::tui::modals::AppModal;
 use crate::tui::modals::{
     render_agent_delete_confirm_modal, render_agent_new_modal, render_agents_list_modal,
-    render_image_preview_modal, render_mcp_action_picker_modal, render_mcp_registry_picker_modal,
-    render_model_picker_modal, render_provider_picker_modal, render_revert_picker_modal,
-    render_session_picker_modal,
+    render_effort_picker_modal, render_image_preview_modal, render_mcp_action_picker_modal,
+    render_mcp_registry_picker_modal, render_model_picker_modal, render_provider_picker_modal,
+    render_revert_picker_modal, render_session_picker_modal,
 };
 use crate::tui::tools_ui::render_tool_modal;
 use crate::tui::{App, SubAgentView};
@@ -82,7 +82,7 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     let _ = tab_height; // strip removed; slot kept 0-height to preserve indices
 
     // Swarm mode: use multi-panel layout instead of the normal single-chat view
-    if app.swarm_mode {
+    if app.swarm_mode && matches!(app.sub_agent_view, SubAgentView::Coordinator) {
         render_swarm_view(f, layout[2], app, &theme);
         render_status_bar(f, layout[4], app, &theme);
         render_modals(f, app, &theme);
@@ -115,7 +115,7 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     }
 
     // Coordinator view — split chat area for sub-agent cards
-    let sub_agents = app.sub_agents_ordered();
+    let sub_agents = app.active_sub_agents_ordered();
     let card_area_height = (sub_agents.len() as u16 * 3).min(layout[2].height.saturating_sub(6));
     let chat_constraints = if card_area_height > 0 {
         vec![Constraint::Min(0), Constraint::Length(card_area_height)]
@@ -149,7 +149,6 @@ pub fn ui(f: &mut Frame, app: &mut App) {
 
 fn render_swarm_spawn_approval_modal(f: &mut Frame, app: &App, theme: &crate::tui::theme::Theme) {
     use ratatui::{
-        layout::{Alignment, Constraint, Direction, Layout},
         style::Modifier,
         text::{Line, Span},
         widgets::{Block, Borders, Clear, Paragraph, Wrap},
@@ -218,6 +217,9 @@ fn render_modals(f: &mut Frame, app: &mut App, theme: &crate::tui::theme::Theme)
         }
         Some(AppModal::ModelPicker(_)) => {
             render_model_picker_modal(f, app, &theme);
+        }
+        Some(AppModal::EffortPicker(_)) => {
+            render_effort_picker_modal(f, app, &theme);
         }
         Some(AppModal::ProviderPicker(_)) => {
             render_provider_picker_modal(f, app, &theme);

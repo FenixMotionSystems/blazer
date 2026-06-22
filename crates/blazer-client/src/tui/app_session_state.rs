@@ -193,7 +193,8 @@ impl App {
                             } else {
                                 ""
                             };
-                            lines.push(format!("  • {}  ({} sesiones){}", f.slug, f.sessions, mark));
+                            lines
+                                .push(format!("  • {}  ({} sesiones){}", f.slug, f.sessions, mark));
                         }
                     }
                 }
@@ -242,10 +243,14 @@ impl App {
         if sub == "folders" {
             if self.sync_folders.is_empty() {
                 self.push_system_message(
-                    "No hay carpetas en el server. Empuja sesiones con /sync push <slug> all.".to_string(),
+                    "No hay carpetas en el server. Empuja sesiones con /sync push <slug> all."
+                        .to_string(),
                 );
             } else {
-                let mut lines = vec![format!("Carpetas en el server ({}):", self.sync_folders.len())];
+                let mut lines = vec![format!(
+                    "Carpetas en el server ({}):",
+                    self.sync_folders.len()
+                )];
                 for f in self.sync_folders.iter().take(50) {
                     lines.push(format!("  • {}  ({} sesiones)", f.slug, f.sessions));
                 }
@@ -580,7 +585,7 @@ impl App {
                     id: uuid::Uuid::new_v4().to_string(),
                     title: Some("Blazer Session".into()),
                     preview: None,
-                    project_dir: Some(".".into()),
+                    project_dir: Some(Self::current_workspace_dir().to_string_lossy().to_string()),
                     created_at: now.clone(),
                     last_updated: now,
                 });
@@ -795,7 +800,7 @@ impl App {
                 id: uuid::Uuid::new_v4().to_string(),
                 title: Some(name.clone()),
                 preview: None,
-                project_dir: Some(".".into()),
+                project_dir: Some(Self::current_workspace_dir().to_string_lossy().to_string()),
                 created_at: now.clone(),
                 last_updated: now,
             });

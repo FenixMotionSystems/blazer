@@ -2,9 +2,7 @@ use super::*;
 
 impl App {
     pub(super) fn local_sessions_dir() -> PathBuf {
-        blazer_core::blazer_sessions_dir_for_project(
-            &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-        )
+        Self::sessions_dir_for_workspace(&Self::current_workspace_dir())
     }
 
     pub(super) async fn confirm_session_picker(&mut self) -> bool {
@@ -65,10 +63,9 @@ impl App {
     pub(super) fn session_entries_for_current_context_uncached(&self) -> Vec<SessionEntry> {
         if let Some(s) = self.active_session() {
             if let Some(session) = &s.session {
-                if let Ok(store) = SessionStore::new_for_project(
-                    &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-                    &session.id,
-                ) {
+                if let Ok(store) =
+                    SessionStore::new_for_project(&Self::current_workspace_dir(), &session.id)
+                {
                     if let Ok(entries) = store.load() {
                         if Self::has_persisted_context_entries(&entries) {
                             return entries;

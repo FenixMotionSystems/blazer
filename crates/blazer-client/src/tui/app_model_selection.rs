@@ -288,6 +288,140 @@ impl App {
         msg
     }
 
+    pub(super) fn open_effort_picker(&mut self) -> String {
+        let options = vec![
+            EffortPickerOption {
+                label: "Default".into(),
+                value: None,
+                detail: "usa el valor del provider/modelo".into(),
+            },
+            EffortPickerOption {
+                label: "low".into(),
+                value: Some("low".into()),
+                detail: "rapido, ampliamente soportado".into(),
+            },
+            EffortPickerOption {
+                label: "medium".into(),
+                value: Some("medium".into()),
+                detail: "equilibrado".into(),
+            },
+            EffortPickerOption {
+                label: "high".into(),
+                value: Some("high".into()),
+                detail: "mas razonamiento".into(),
+            },
+            EffortPickerOption {
+                label: "none".into(),
+                value: Some("none".into()),
+                detail: "desactiva reasoning cuando el provider lo permite".into(),
+            },
+            EffortPickerOption {
+                label: "minimal".into(),
+                value: Some("minimal".into()),
+                detail: "OpenAI compatible".into(),
+            },
+            EffortPickerOption {
+                label: "max".into(),
+                value: Some("max".into()),
+                detail: "maximo en providers que lo traduzcan".into(),
+            },
+            EffortPickerOption {
+                label: "xhigh".into(),
+                value: Some("xhigh".into()),
+                detail: "variante extendida si el modelo la soporta".into(),
+            },
+        ];
+
+        self.modal = Some(AppModal::EffortPicker(EffortPickerModal {
+            title: "Select effort".into(),
+            subtitle: self.current_reasoning_effort_status(),
+            filtered_indices: (0..options.len()).collect(),
+            options,
+            filter: String::new(),
+            selected: 0,
+        }));
+        self.modal_scroll = 0;
+        "Selector de effort abierto. Usa ↑↓ y Enter para elegir, escribe para filtrar.".into()
+    }
+
+    pub(super) fn update_effort_picker_filter(
+        &mut self,
+        push: Option<char>,
+        backspace: bool,
+    ) -> bool {
+        let Some(AppModal::EffortPicker(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+
+        if let Some(ch) = push {
+            modal.filter.push(ch);
+        } else if backspace {
+            modal.filter.pop();
+        }
+
+        let fragments: Vec<String> = modal
+            .filter
+            .split_whitespace()
+            .map(|fragment| fragment.to_lowercase())
+            .collect();
+        if fragments.is_empty() {
+            modal.filtered_indices = (0..modal.options.len()).collect();
+        } else {
+            modal.filtered_indices = modal
+                .options
+                .iter()
+                .enumerate()
+                .filter(|(_, option)| {
+                    let haystack = format!(
+                        "{} {} {}",
+                        option.label,
+                        option.value.as_deref().unwrap_or("default"),
+                        option.detail
+                    )
+                    .to_lowercase();
+                    fragments.iter().all(|fragment| haystack.contains(fragment))
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+        }
+
+        if modal.filtered_indices.is_empty() {
+            modal.selected = 0;
+        } else {
+            modal.selected = modal.selected.min(modal.filtered_indices.len() - 1);
+        }
+        true
+    }
+
+    pub(super) fn move_effort_picker_selection(&mut self, delta: isize) -> bool {
+        let Some(AppModal::EffortPicker(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        if modal.filtered_indices.is_empty() {
+            return true;
+        }
+
+        let len = modal.filtered_indices.len() as isize;
+        let current = modal.selected as isize;
+        modal.selected = (current + delta).clamp(0, len - 1) as usize;
+        true
+    }
+
+    pub(super) fn confirm_effort_picker(&mut self) -> bool {
+        let Some(AppModal::EffortPicker(modal)) = self.modal.as_ref() else {
+            return false;
+        };
+        let Some(&option_idx) = modal.filtered_indices.get(modal.selected) else {
+            self.push_system_message("No hay efforts que coincidan con el filtro actual.");
+            return true;
+        };
+        let value = modal.options[option_idx].value.clone();
+        self.close_modal();
+        let message = self.set_reasoning_effort_for_current_connection(value.as_deref());
+        self.push_system_message(message);
+        true
+    }
+
     pub(super) fn apply_mode_selection(&mut self, idx: usize) {
         let modes = [
             ("ask", "✋ Ask before"),

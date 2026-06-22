@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 
 /// Cap on total decompressed bytes when extracting a pulled bundle (zstd-bomb
 /// guard) — generous for jsonl + assets.
@@ -88,7 +88,7 @@ pub fn extract_bundle(sessions_dir: &Path, data: &[u8]) -> Result<Vec<String>> {
     let mut total_written: u64 = 0;
 
     for entry in archive.entries()? {
-        let mut entry = entry?;
+        let entry = entry?;
         let entry_path = entry.path()?.to_path_buf();
         if !is_safe_entry(&entry_path) {
             bail!("unsafe archive entry: {}", entry_path.display());

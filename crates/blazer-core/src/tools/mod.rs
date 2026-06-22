@@ -241,6 +241,16 @@ fn ensure_policy_path(
     }
 }
 
+fn resolve_local_workspace_path(raw: &str, policy: &HostPathPolicy) -> Option<PathBuf> {
+    let root = policy.workspace_root.as_ref()?;
+    let raw_path = PathBuf::from(raw);
+    Some(if raw_path.is_absolute() {
+        raw_path
+    } else {
+        root.join(raw_path)
+    })
+}
+
 fn sanitize_args_for_host_policy(
     tool: &ToolType,
     args: &serde_json::Value,
@@ -250,7 +260,60 @@ fn sanitize_args_for_host_policy(
         return Ok(args.clone());
     };
     if !policy.is_web_surface() {
-        return Ok(args.clone());
+        let mut sanitized = args.clone();
+        match tool {
+            ToolType::ReadFile | ToolType::WriteFile | ToolType::EditFile => {
+                if let Some(path) = sanitized.get("path").and_then(|value| value.as_str()) {
+                    if let Some(resolved) = resolve_local_workspace_path(path, &policy) {
+                        sanitized["path"] =
+                            serde_json::Value::String(resolved.display().to_string());
+                    }
+                }
+            }
+            ToolType::ListDir => {
+                let path = sanitized
+                    .get("path")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or(".");
+                if let Some(resolved) = resolve_local_workspace_path(path, &policy) {
+                    sanitized["path"] = serde_json::Value::String(resolved.display().to_string());
+                }
+            }
+            ToolType::Grep | ToolType::Search | ToolType::Glob => {
+                if let Some(path) = sanitized
+                    .get("path")
+                    .and_then(|value| value.as_str())
+                    .or(Some("."))
+                {
+                    if let Some(resolved) = resolve_local_workspace_path(path, &policy) {
+                        sanitized["path"] =
+                            serde_json::Value::String(resolved.display().to_string());
+                    }
+                }
+            }
+            ToolType::CopyFile => {
+                for key in ["from", "to"] {
+                    if let Some(path) = sanitized.get(key).and_then(|value| value.as_str()) {
+                        if let Some(resolved) = resolve_local_workspace_path(path, &policy) {
+                            sanitized[key] =
+                                serde_json::Value::String(resolved.display().to_string());
+                        }
+                    }
+                }
+            }
+            ToolType::MoveFile => {
+                for key in ["from", "to", "src", "dst"] {
+                    if let Some(path) = sanitized.get(key).and_then(|value| value.as_str()) {
+                        if let Some(resolved) = resolve_local_workspace_path(path, &policy) {
+                            sanitized[key] =
+                                serde_json::Value::String(resolved.display().to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        return Ok(sanitized);
     }
 
     let mut sanitized = args.clone();
@@ -440,9 +503,8 @@ impl ToolExecutor {
                     Err(e) => format!("knowledge_search error: {e}"),
                 }
             }
-            None => {
-                "knowledge_search is not available in this runtime (no server-side RAG).".to_string()
-            }
+            None => "knowledge_search is not available in this runtime (no server-side RAG)."
+                .to_string(),
         }
     }
 
@@ -571,7 +633,7 @@ impl ToolExecutor {
 
             // Terminal
             ToolType::Bash => {
-                let bash_args: bash::BashArgs = serde_json::from_value(args.clone())
+                let mut bash_args: bash::BashArgs = serde_json::from_value(args.clone())
                     .unwrap_or_else(|_| bash::BashArgs {
                         command: args
                             .get("command")
@@ -580,8 +642,14 @@ impl ToolExecutor {
                             .to_string(),
                         read_after: None,
                         background: false,
+                        cwd: None,
                         description: None,
                     });
+                if bash_args.cwd.is_none() {
+                    bash_args.cwd =
+                        HostPathPolicy::from_manifest(self.host_capabilities_manifest.as_deref())
+                            .and_then(|policy| policy.workspace_root);
+                }
                 bash::execute_bash_with_log_and_notify(
                     &bash_args,
                     self.timeout_seconds,
@@ -589,7 +657,23 @@ impl ToolExecutor {
                 )
                 .await
             }
-            ToolType::Git => bash::execute_git(&args, self.timeout_seconds).await,
+            ToolType::Git => {
+                let mut git_args = args.clone();
+                if git_args.get("cwd").is_none() {
+                    if let Some(root) =
+                        HostPathPolicy::from_manifest(self.host_capabilities_manifest.as_deref())
+                            .and_then(|policy| policy.workspace_root)
+                    {
+                        if let Some(obj) = git_args.as_object_mut() {
+                            obj.insert(
+                                "cwd".to_string(),
+                                serde_json::Value::String(root.display().to_string()),
+                            );
+                        }
+                    }
+                }
+                bash::execute_git(&git_args, self.timeout_seconds).await
+            }
             ToolType::WorkspaceExec => {
                 workspace::execute(
                     &args,
@@ -694,8 +778,8 @@ impl ToolExecutor {
                                             "error": format!("unknown host capability topic '{}'", topic),
                                             "available_topics": available
                                         }))?
-    }
-}
+                                    }
+                                }
 
                                 Err(_) => manifest.to_string(),
                             }
@@ -847,7 +931,9 @@ impl ToolExecutor {
                     .get("name")
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
-                supershell::spawn_supershell(name, self.injection_tx.clone())
+                let cwd = HostPathPolicy::from_manifest(self.host_capabilities_manifest.as_deref())
+                    .and_then(|policy| policy.workspace_root);
+                supershell::spawn_supershell_in_dir(name, self.injection_tx.clone(), cwd.as_deref())
                     .await
                     .map(|handle| format!(
                         "SuperShell spawned.\nshell_id: {}\nlog: {}\nUse SuperShellWrite to send commands.",
@@ -864,7 +950,16 @@ impl ToolExecutor {
                     .get("text")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("Missing text"))?;
-                supershell::supershell_write(shell_id, text).await
+                let watch_patterns: Option<Vec<String>> = args
+                    .get("watch_patterns")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .filter(|v: &Vec<String>| !v.is_empty());
+                supershell::supershell_write(shell_id, text, watch_patterns.as_deref()).await
             }
             ToolType::SuperShellRead => {
                 let shell_id = args
@@ -1040,9 +1135,7 @@ impl ToolExecutor {
                     title, canvas_type, canvas_type, title
                 ))
             }
-            ToolType::UpdateAgentDraft => {
-                Ok("{\"ok\":true}".to_string())
-            }
+            ToolType::UpdateAgentDraft => Ok("{\"ok\":true}".to_string()),
             ToolType::KnowledgeSearch => Ok(self.run_knowledge_search(&args).await),
         };
 
@@ -1119,7 +1212,12 @@ mod knowledge_search_tests {
     struct MockKs;
     #[async_trait::async_trait]
     impl KnowledgeSearch for MockKs {
-        async fn search(&self, project: &str, query: &str, _top_k: usize) -> anyhow::Result<String> {
+        async fn search(
+            &self,
+            project: &str,
+            query: &str,
+            _top_k: usize,
+        ) -> anyhow::Result<String> {
             Ok(format!("hit project={project} query={query}"))
         }
     }

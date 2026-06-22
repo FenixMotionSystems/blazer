@@ -4,7 +4,6 @@ use crate::tui::messages::{
 };
 use crate::tui::models::*;
 use crate::tui::render::utils::format_tool_args_summary;
-use crate::tui::session_state::TuiSessionState;
 use crate::tui::theme::Theme;
 use crate::tui::utils::*;
 use crate::tui::App;
@@ -637,21 +636,15 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                                     .add_modifier(Modifier::ITALIC),
                             ),
                         ]);
-                        let screen_y = current_y as i32
-                            - session.map_or(0, |s| s.scroll_offset) as i32;
+                        let screen_y =
+                            current_y as i32 - session.map_or(0, |s| s.scroll_offset) as i32;
                         if screen_y >= 0 && (screen_y as u16) < inner.height {
                             clickable_regions.push(ClickableRegion {
-                                rect: Rect::new(
-                                    inner.x,
-                                    inner.y + screen_y as u16,
-                                    inner.width,
-                                    1,
-                                ),
+                                rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
                                 action: ClickAction::OpenImagePreview(img_path),
                             });
                         }
-                        current_y +=
-                            visual_height_of(&indicator_line, inner.width as usize);
+                        current_y += visual_height_of(&indicator_line, inner.width as usize);
                         lines.push(indicator_line);
                     }
                 }
@@ -1045,12 +1038,12 @@ pub fn render_subagent_cards(
 ) {
     use ratatui::{
         layout::{Constraint, Direction, Layout},
-        style::{Color, Modifier, Style},
+        style::{Modifier, Style},
         text::{Line, Span},
         widgets::{Block, Borders, Paragraph},
     };
 
-    let sub_agents = app.sub_agents_ordered();
+    let sub_agents = app.active_sub_agents_ordered();
     if sub_agents.is_empty() || area.height == 0 {
         return;
     }

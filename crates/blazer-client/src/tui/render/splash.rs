@@ -2,10 +2,10 @@ use crate::tui::theme::Theme;
 use crate::tui::utils::{BLAZER_LOGO, RAIN_CHARS};
 use crate::tui::App;
 use ratatui::{
-    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    layout::{Alignment, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Paragraph},
+    widgets::{Block, Borders, Paragraph},
     Frame,
 };
 

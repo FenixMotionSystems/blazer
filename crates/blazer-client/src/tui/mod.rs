@@ -48,7 +48,7 @@ mod text_utils;
 pub mod theme;
 pub mod tools_ui;
 
-use crate::tui::messages::{truncate_display_text, wrap_char_ranges};
+use crate::tui::messages::wrap_char_ranges;
 use crate::tui::theme::Theme;
 use crate::tui::tools_ui::{DiffLine, DiffType, ToolModal};
 use anyhow::Result;
@@ -64,40 +64,34 @@ use blazer_common::{
 };
 use blazer_common::{
     build_memory_prompt_with_roots, build_system_prompt_with_workspace, ChatMessage, ClientMessage,
-    MemoryRoot, MemoryScope, MessageRole, PromptExecutionMode, PromptProfile, PromptWorkload,
-    ServerMessage, Session, ToolExecution, ToolExecutionResult, ToolMetadata, ToolPermissions,
+    MemoryRoot, MemoryScope, MessageRole, PromptExecutionMode, PromptProfile, PromptWorkload, Session, ToolExecution, ToolExecutionResult, ToolMetadata, ToolPermissions,
     ToolStatus, ToolType,
 };
 use blazer_common::{expand_env_placeholders, load_dotenv_for_path};
 use blazer_core::lsp::hook::LspDiagnosticsHook;
 use blazer_core::{
-    blazer_sessions_dir_for_project, build_away_summary, build_tool_definitions,
-    compute_context_window_metrics, estimate_context_window_tokens, estimate_conversation_tokens,
-    latest_assistant_token_usage, load_entries_from_path,
-    load_protocol_session as load_local_protocol_session, now_ts, parse_compaction_output,
-    prompt_tools_from_host_manifest, session_file_path, Agent, AgentBuilder, AgentMessage,
+    build_away_summary, estimate_conversation_tokens, load_entries_from_path, now_ts, parse_compaction_output, session_file_path, AgentBuilder, AgentMessage,
     CommandPriority, CommandQueue, HostMessage, McpToolEntry, PermissionMode, QueuedCommand,
-    SessionEntry, SessionIndexEntry, SessionStore, ToolResult as CoreToolResult,
+    SessionEntry, SessionIndexEntry, SessionStore,
     WorkspaceChangeHook, AWAY_SUMMARY_PREFIX, COMPACTION_PROMPT,
     DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
 };
 use clipboard::{clipboard_has_image, try_copy_to_clipboard, try_paste_from_clipboard};
 use config_paths::{find_client_config_path, find_server_config_path};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use futures::{SinkExt, StreamExt};
-use image_utils::{images_to_data_urls_sync, is_image_path, pending_images_to_data_urls};
+use image_utils::is_image_path;
 use ratatui::{backend::Backend, layout::Rect, Terminal};
 use regex::RegexBuilder;
 use std::collections::BTreeMap;
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use text_utils::{
-    agent_message_kind, compact_token_count, delete_range, next_char_boundary, next_word_boundary,
+    agent_message_kind, delete_range, next_char_boundary, next_word_boundary,
     prev_char_boundary, previous_word_boundary,
 };
-use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
 
 fn tool_verb(tool_name: &str) -> &'static str {
@@ -368,14 +362,7 @@ pub struct App {
 /// cwd when no project root is found, and to an empty string when the cwd is
 /// unavailable (the top bar then simply omits the path).
 fn compute_project_label() -> String {
-    let cwd = std::env::current_dir().ok();
-    let root = cwd
-        .as_deref()
-        .and_then(|p| blazer_core::find_project_root(Some(p)))
-        .or(cwd);
-    let Some(root) = root else {
-        return String::new();
-    };
+    let root = effective_workspace_dir();
     let display = root.display().to_string();
     if let Some(home) = std::env::var_os("HOME") {
         let home = home.to_string_lossy();
@@ -386,6 +373,26 @@ fn compute_project_label() -> String {
         }
     }
     display
+}
+
+fn effective_workspace_dir() -> PathBuf {
+    let cwd = std::env::var_os("PWD")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_dir())
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let detected = blazer_core::find_project_root(Some(&cwd)).unwrap_or_else(|| cwd.clone());
+
+    // ~/.blazer/config.toml is a global client config, not a project marker. If
+    // root detection climbed all the way to HOME from a child cwd (for example
+    // ~/proyectos), keep the launch cwd as the TUI workspace.
+    if let Some(home) = dirs::home_dir() {
+        if detected == home && cwd != home && cwd.starts_with(&home) {
+            return cwd;
+        }
+    }
+
+    detected
 }
 
 impl Default for App {
@@ -486,6 +493,28 @@ impl App {
         app
     }
 
+    pub(super) fn current_workspace_dir() -> PathBuf {
+        effective_workspace_dir()
+    }
+
+    pub(super) fn sessions_dir_for_workspace(workspace_dir: &Path) -> PathBuf {
+        blazer_core::blazer_sessions_dir_for_project(workspace_dir)
+    }
+
+    pub(super) fn all_known_session_dirs() -> Vec<PathBuf> {
+        let mut dirs = vec![Self::local_sessions_dir()];
+        let workspaces = blazer_core::blazer_workspaces_dir();
+        if let Ok(entries) = std::fs::read_dir(workspaces) {
+            for entry in entries.flatten() {
+                let sessions = entry.path().join("sessions");
+                if sessions.is_dir() && !dirs.iter().any(|dir| dir == &sessions) {
+                    dirs.push(sessions);
+                }
+            }
+        }
+        dirs
+    }
+
     pub(crate) fn active_session(&self) -> Option<&session_state::TuiSessionState> {
         self.active_session_id
             .as_deref()
@@ -539,8 +568,7 @@ impl App {
             .sessions
             .iter()
             .filter(|(_, s)| {
-                s.is_subagent
-                    && s.parent_session_id.as_deref() == self.active_session_id.as_deref()
+                s.is_subagent && s.parent_session_id.as_deref() == self.active_session_id.as_deref()
             })
             .map(|(id, s)| {
                 (
@@ -553,9 +581,24 @@ impl App {
         pairs.into_iter().map(|(id, _)| id).collect()
     }
 
+    /// Returns only sub-agent session IDs that still need live bottom-strip space.
+    pub(crate) fn active_sub_agents_ordered(&self) -> Vec<String> {
+        self.sub_agents_ordered()
+            .into_iter()
+            .filter(|id| {
+                self.sessions.get(id).map_or(false, |s| {
+                    s.is_agent_running
+                        || s.streaming_response.is_some()
+                        || !s.pending_approvals.is_empty()
+                        || s.pending_user_question.is_some()
+                })
+            })
+            .collect()
+    }
+
     /// Returns true if the Alt+W shortcut should be active (at least one sub-agent session).
     pub(crate) fn has_subagents(&self) -> bool {
-        self.sessions.values().any(|s| s.is_subagent)
+        !self.sub_agents_ordered().is_empty()
     }
 }
 
@@ -802,7 +845,7 @@ impl App {
         };
         let native_vision_supported = config.vision_supported;
         let provider = create_provider(config);
-        let cwd = std::env::current_dir().ok();
+        let workspace_dir = Self::current_workspace_dir();
         let mode_str = self
             .active_session()
             .map_or("chat".to_string(), |s| s.mode.clone());
@@ -813,13 +856,6 @@ impl App {
             "ask" => PermissionMode::Ask,
             _ => PermissionMode::Default,
         };
-        let workspace_dir = cwd
-            .as_deref()
-            .and_then(|path| {
-                blazer_core::find_project_root(Some(path)).or_else(|| Some(path.to_path_buf()))
-            })
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-
         // Set up memory directories
         let global_memory_dir = dirs::home_dir()
             .map(|h| h.join(".blazer").join("memory"))
@@ -832,12 +868,12 @@ impl App {
 
         let base_system_prompt = build_system_prompt_with_workspace(
             &Self::current_prompt_profile(connection_mode.as_str()),
-            cwd.as_deref(),
+            Some(workspace_dir.as_path()),
         );
 
         // Build memory prompt from all memory roots
         let memory_prompt = build_memory_prompt_with_roots(
-            cwd.as_deref(),
+            Some(workspace_dir.as_path()),
             &[
                 MemoryRoot::new(workspace_memory_dir.clone(), MemoryScope::Workspace),
                 MemoryRoot::new(
@@ -858,7 +894,7 @@ impl App {
             .then(|| Self::resolved_server_url())
             .filter(|url| !url.trim().is_empty());
 
-        let session_store_dir = blazer_core::blazer_sessions_dir_for_project(&workspace_dir);
+        let session_store_dir = Self::sessions_dir_for_workspace(&workspace_dir);
         let local_host_manifest = build_local_host_manifest(
             &workspace_dir,
             &global_memory_dir,
@@ -902,7 +938,7 @@ impl App {
             .native_vision_supported(native_vision_supported)
             .session_store_dir(session_store_dir.clone())
             .workspace_root(workspace_root)
-            .workspace_dir(workspace_dir)
+            .workspace_dir(workspace_dir.clone())
             .host_message_receiver(host_rx)
             .with_auto_approve_read_only(self.is_chat_mode())
             .permission_mode(permission_mode)
@@ -927,8 +963,14 @@ impl App {
             .with_hook(Arc::new(user_hooks));
         if let Some(url) = server_tool_base_url {
             builder = builder.tool_runtime_hint(format!(
-                "When connected in server mode, web_search and web_fetch execute on the remote blazer-server runtime at {}. Other tools continue using the local runtime unless a tool description says otherwise.",
+                "Current local TUI workspace/project root: {}. Treat this as the default directory for file, bash, git, memory, and sub-agent work unless the user explicitly gives another path. When connected in server mode, web_search and web_fetch execute on the remote blazer-server runtime at {}. Other tools continue using the local runtime unless a tool description says otherwise.",
+                workspace_dir.display(),
                 url
+            ));
+        } else {
+            builder = builder.tool_runtime_hint(format!(
+                "Current local TUI workspace/project root: {}. Treat this as the default directory for file, bash, git, memory, and sub-agent work unless the user explicitly gives another path.",
+                workspace_dir.display()
             ));
         }
         let builder_mode = self
@@ -1508,6 +1550,7 @@ impl App {
                     s.agent_host_tx = None;
                     s.pending_user_question = None;
                     s.is_agent_running = false;
+                    s.current_tool_activity = None;
                     s.completed_at = Some(std::time::Instant::now());
                 }
                 // Auto-return to coordinator if all sub-agents are done
@@ -1569,6 +1612,7 @@ impl App {
                     s.agent_host_tx = None;
                     s.pending_user_question = None;
                     s.is_agent_running = false;
+                    s.current_tool_activity = None;
                     s.completed_at = Some(std::time::Instant::now());
                     if s.is_subagent {
                         s.agent_errored = true;
@@ -1620,16 +1664,17 @@ impl App {
                 self.swarm_coordinator_id = Some(coordinator_session_id);
             }
             AgentMessage::SwarmMemberAdded {
-                session_id,
+                session_id: child_session_id,
                 agent_type,
                 objective,
             } => {
-                if !self.sessions.contains_key(&session_id) {
-                    let mut child_state = session_state::TuiSessionState::new(session_id.clone());
+                if !self.sessions.contains_key(&child_session_id) {
+                    let mut child_state =
+                        session_state::TuiSessionState::new(child_session_id.clone());
                     child_state.mode = agent_type.clone();
                     child_state.is_subagent = true;
                     // V1-a: scope this sub-agent's card to the session that spawned it.
-                    child_state.parent_session_id = self.active_session_id.clone();
+                    child_state.parent_session_id = Some(session_id.to_string());
                     child_state.sub_agent_name =
                         Some(crate::tui::subagent_names::pick_name().to_string());
                     child_state.spawned_at = Some(std::time::Instant::now());
@@ -1638,14 +1683,14 @@ impl App {
                     // char-safe truncate (byte slicing panics on multibyte objectives)
                     let obj_short: String = objective.chars().take(40).collect();
                     child_state.session = Some(SessionIndexEntry {
-                        id: session_id.clone(),
+                        id: child_session_id.clone(),
                         title: Some(format!("[{}] {}", agent_type, obj_short)),
                         preview: None,
                         project_dir: None,
                         created_at: now.clone(),
                         last_updated: now,
                     });
-                    self.sessions.insert(session_id.clone(), child_state);
+                    self.sessions.insert(child_session_id.clone(), child_state);
                 }
             }
             AgentMessage::SwarmModeDeactivated => {
@@ -1767,7 +1812,12 @@ impl App {
                 self.push_system_message(msg);
             }
             "/effort" | "/e" => {
-                let msg = self.set_reasoning_effort_for_current_connection(parts.get(1).copied());
+                let msg = match parts.get(1).copied() {
+                    Some(value) if !value.trim().is_empty() => {
+                        self.set_reasoning_effort_for_current_connection(Some(value))
+                    }
+                    _ => self.open_effort_picker(),
+                };
                 self.push_system_message(msg);
             }
             "/provider" | "/p" => {
@@ -2641,10 +2691,7 @@ impl App {
                     self.push_system_message("Uso: /rename <nuevo título>".to_string());
                 } else if let Some(s) = self.active_session_mut() {
                     let session_id = s.id.clone();
-                    let store_dir = std::env::current_dir()
-                        .ok()
-                        .map(|cwd| blazer_core::blazer_sessions_dir_for_project(&cwd))
-                        .unwrap_or_else(|| blazer_core::blazer_sessions_dir_for_project(std::path::Path::new(".")));
+                    let store_dir = Self::local_sessions_dir();
                     match blazer_core::SessionStore::new_in_dir(&store_dir, &session_id) {
                         Ok(mut store) => {
                             if let Err(e) = store.append_locked_title(&new_title) {
@@ -2656,17 +2703,11 @@ impl App {
                                 if let Some(ref mut session) = s.session {
                                     session.title = Some(new_title.clone());
                                 }
-                                self.push_system_message(format!(
-                                    "Título fijado: {}",
-                                    new_title
-                                ));
+                                self.push_system_message(format!("Título fijado: {}", new_title));
                             }
                         }
                         Err(e) => {
-                            self.push_system_message(format!(
-                                "No se pudo abrir la sesión: {}",
-                                e
-                            ));
+                            self.push_system_message(format!("No se pudo abrir la sesión: {}", e));
                         }
                     }
                 }
@@ -2980,10 +3021,18 @@ pub async fn run_app<B: Backend>(
 
     // Resume a previous session if requested via --resume <id>
     if let Some(ref id) = resume_session_id {
-        let sessions_dir = App::local_sessions_dir();
-        if let Ok(entries) = blazer_core::load_session_index_in_dir(&sessions_dir) {
-            if let Some(entry) = entries.into_iter().find(|e| &e.id == id) {
-                let _ = app.load_session_from_picker_entry(&entry);
+        for sessions_dir in App::all_known_session_dirs() {
+            if let Ok(entries) = blazer_core::load_session_index_in_dir(&sessions_dir) {
+                if let Some(entry) = entries.into_iter().find(|e| &e.id == id) {
+                    match app.load_session_from_picker_entry_in_dir(&entry, &sessions_dir) {
+                        Ok(message) => app.push_system_message(message),
+                        Err(error) => app.push_system_message(format!(
+                            "No se pudo reanudar la sesión '{}': {}",
+                            id, error
+                        )),
+                    }
+                    break;
+                }
             }
         }
     }
@@ -3012,7 +3061,7 @@ pub async fn run_app<B: Backend>(
         blazer_core::tools::global_shell_registry().subscribe(),
     );
 
-    let mut last_windows_raw_check = Instant::now();
+    let _last_windows_raw_check = Instant::now();
     let mut last_backend_retry = Instant::now();
 
     loop {
@@ -3240,6 +3289,30 @@ pub async fn run_app<B: Backend>(
                         app.handle_submit().await;
                     }
                 }
+                Ok(blazer_core::tools::SuperShellEvent::WatchPatternMatched {
+                    shell_id,
+                    pattern,
+                    matched_line,
+                }) => {
+                    needs_redraw = true;
+                    app.push_system_message(format!(
+                        "⚡ Shell '{}' matched watch pattern '{}': {}",
+                        shell_id, pattern, matched_line
+                    ));
+                    if matches!(app.status, AppStatus::Ready) {
+                        // Active wake-up: nudge the agent so it reacts to the match.
+                        let trigger = format!(
+                            "[SuperShell '{}' matched watch pattern '{}'. Matched line: '{}'. React as needed (inspect output, respond, or continue).]",
+                            shell_id, pattern, matched_line
+                        );
+                        if let Some(s) = app.active_session_mut() {
+                            if s.input.trim().is_empty() {
+                                s.input = trigger;
+                            }
+                        }
+                        app.handle_submit().await;
+                    }
+                }
                 Ok(blazer_core::tools::SuperShellEvent::Exited {
                     shell_id,
                     exit_code,
@@ -3330,6 +3403,23 @@ pub async fn run_app<B: Backend>(
                                         let trigger = format!(
                                             "[SuperShell '{}' is waiting for input. Prompt: '{}'. Use SuperShellWrite to respond or ask the user.]",
                                             shell_id, prompt_hint
+                                        );
+                                        if let Some(s) = app.active_session_mut() {
+                                            if s.input.trim().is_empty() {
+                                                s.input = trigger;
+                                            }
+                                        }
+                                        app.handle_submit().await;
+                                    }
+                                }
+                                blazer_core::tools::SuperShellEvent::WatchPatternMatched { shell_id, pattern, matched_line } => {
+                                    app.push_system_message(format!(
+                                        "⚡ Shell '{}' matched watch pattern '{}': {}", shell_id, pattern, matched_line
+                                    ));
+                                    if matches!(app.status, AppStatus::Ready) {
+                                        let trigger = format!(
+                                            "[SuperShell '{}' matched watch pattern '{}'. Matched line: '{}'. React as needed (inspect output, respond, or continue).]",
+                                            shell_id, pattern, matched_line
                                         );
                                         if let Some(s) = app.active_session_mut() {
                                             if s.input.trim().is_empty() {
@@ -3676,6 +3766,9 @@ pub async fn run_app<B: Backend>(
                                         if app.confirm_model_picker().await {
                                             continue;
                                         }
+                                        if app.confirm_effort_picker() {
+                                            continue;
+                                        }
                                         if app.confirm_provider_picker().await {
                                             continue;
                                         }
@@ -3851,6 +3944,9 @@ pub async fn run_app<B: Backend>(
                                         if app.update_model_picker_filter(Some(c), false) {
                                             continue;
                                         }
+                                        if app.update_effort_picker_filter(Some(c), false) {
+                                            continue;
+                                        }
                                         if app.update_provider_picker_filter(Some(c), false) {
                                             continue;
                                         }
@@ -4008,6 +4104,9 @@ pub async fn run_app<B: Backend>(
                                     if app.update_model_picker_filter(None, true) {
                                         continue;
                                     }
+                                    if app.update_effort_picker_filter(None, true) {
+                                        continue;
+                                    }
                                     if app.update_provider_picker_filter(None, true) {
                                         continue;
                                     }
@@ -4132,6 +4231,24 @@ pub async fn run_app<B: Backend>(
                                 }
                                 (KeyCode::Left, modifiers)
                                     if app.modal.is_none()
+                                        && app.deny_input.is_some()
+                                        && modifiers.contains(KeyModifiers::CONTROL) =>
+                                {
+                                    if let Some(ref di) = app.deny_input {
+                                        app.deny_input_cursor =
+                                            previous_word_boundary(di, app.deny_input_cursor);
+                                    }
+                                }
+                                (KeyCode::Left, KeyModifiers::NONE)
+                                    if app.modal.is_none() && app.deny_input.is_some() =>
+                                {
+                                    if let Some(ref di) = app.deny_input {
+                                        app.deny_input_cursor =
+                                            prev_char_boundary(di, app.deny_input_cursor);
+                                    }
+                                }
+                                (KeyCode::Left, modifiers)
+                                    if app.modal.is_none()
                                         && app.deny_input.is_none()
                                         && modifiers.contains(KeyModifiers::CONTROL) =>
                                 {
@@ -4170,9 +4287,11 @@ pub async fn run_app<B: Backend>(
                                         app.set_input_cursor(new_cursor, false);
                                     }
                                 }
-                                (KeyCode::Tab, modifiers) => {
+                                (KeyCode::Tab | KeyCode::BackTab, modifiers) => {
+                                    let shift_tab = modifiers.contains(KeyModifiers::SHIFT)
+                                        || matches!(key.code, KeyCode::BackTab);
                                     // Cycle agent form fields if AgentNew modal is open.
-                                    if app.agent_new_cycle_field(modifiers.contains(KeyModifiers::SHIFT)) {
+                                    if app.agent_new_cycle_field(shift_tab) {
                                         continue;
                                     }
                                     // Toggle show/hide API key when in api_key_step
@@ -4180,7 +4299,7 @@ pub async fn run_app<B: Backend>(
                                         continue;
                                     }
                                     if app.move_model_picker_selection(
-                                        if modifiers.contains(KeyModifiers::SHIFT) {
+                                        if shift_tab {
                                             -1
                                         } else {
                                             1
@@ -4188,8 +4307,12 @@ pub async fn run_app<B: Backend>(
                                     ) {
                                         continue;
                                     }
+                                    if app.move_effort_picker_selection(if shift_tab { -1 } else { 1 })
+                                    {
+                                        continue;
+                                    }
                                     if app.move_provider_picker_selection(
-                                        if modifiers.contains(KeyModifiers::SHIFT) {
+                                        if shift_tab {
                                             -1
                                         } else {
                                             1
@@ -4198,7 +4321,7 @@ pub async fn run_app<B: Backend>(
                                         continue;
                                     }
                                     if app.move_session_picker_selection(
-                                        if modifiers.contains(KeyModifiers::SHIFT) {
+                                        if shift_tab {
                                             -1
                                         } else {
                                             1
@@ -4207,7 +4330,7 @@ pub async fn run_app<B: Backend>(
                                         continue;
                                     }
                                     if app.move_revert_picker_selection(
-                                        if modifiers.contains(KeyModifiers::SHIFT) {
+                                        if shift_tab {
                                             -1
                                         } else {
                                             1
@@ -4216,7 +4339,7 @@ pub async fn run_app<B: Backend>(
                                         continue;
                                     }
                                     if app.move_mcp_picker_selection(
-                                        if modifiers.contains(KeyModifiers::SHIFT) {
+                                        if shift_tab {
                                             -1
                                         } else {
                                             1
@@ -4239,7 +4362,7 @@ pub async fn run_app<B: Backend>(
                                     if app.has_subagents() {
                                         match &app.sub_agent_view.clone() {
                                             SubAgentView::SubAgents => {
-                                                if modifiers.contains(KeyModifiers::SHIFT) {
+                                                if shift_tab {
                                                     // Shift+Tab in SubAgents → enter SubAgentFull cycling
                                                     let ids = app.sub_agents_ordered();
                                                     if let Some(first) = ids.into_iter().next() {
@@ -4258,7 +4381,7 @@ pub async fn run_app<B: Backend>(
                                                 }
                                             }
                                             SubAgentView::SubAgentFull(current_id) => {
-                                                if modifiers.contains(KeyModifiers::SHIFT) {
+                                                if shift_tab {
                                                     // Shift+Tab → cycle to next SubAgentFull, or back to SubAgents
                                                     let ids = app.sub_agents_ordered();
                                                     let current_id = current_id.clone();
@@ -4297,6 +4420,24 @@ pub async fn run_app<B: Backend>(
                                                 }
                                             }
                                         }
+                                    }
+                                }
+                                (KeyCode::Right, modifiers)
+                                    if app.modal.is_none()
+                                        && app.deny_input.is_some()
+                                        && modifiers.contains(KeyModifiers::CONTROL) =>
+                                {
+                                    if let Some(ref di) = app.deny_input {
+                                        app.deny_input_cursor =
+                                            next_word_boundary(di, app.deny_input_cursor);
+                                    }
+                                }
+                                (KeyCode::Right, KeyModifiers::NONE)
+                                    if app.modal.is_none() && app.deny_input.is_some() =>
+                                {
+                                    if let Some(ref di) = app.deny_input {
+                                        app.deny_input_cursor =
+                                            next_char_boundary(di, app.deny_input_cursor);
                                     }
                                 }
                                 (KeyCode::Right, modifiers)
@@ -4369,6 +4510,8 @@ pub async fn run_app<B: Backend>(
                                 }
                                 (KeyCode::Up, _) => {
                                     if app.move_model_picker_selection(-1) {
+                                        continue;
+                                    } else if app.move_effort_picker_selection(-1) {
                                         continue;
                                     } else if app.move_provider_picker_selection(-1) {
                                         continue;
@@ -4446,6 +4589,8 @@ pub async fn run_app<B: Backend>(
                                 }
                                 (KeyCode::Down, _) => {
                                     if app.move_model_picker_selection(1) {
+                                        continue;
+                                    } else if app.move_effort_picker_selection(1) {
                                         continue;
                                     } else if app.move_provider_picker_selection(1) {
                                         continue;

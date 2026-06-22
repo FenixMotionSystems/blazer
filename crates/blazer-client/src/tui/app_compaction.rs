@@ -130,11 +130,7 @@ impl App {
 
         let old_session = self.active_session().and_then(|s| s.session.clone());
         let old_store = old_session.as_ref().and_then(|session| {
-            SessionStore::new_for_project(
-                &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-                &session.id,
-            )
-            .ok()
+            SessionStore::new_for_project(&Self::current_workspace_dir(), &session.id).ok()
         });
         let original_jsonl = old_store
             .as_ref()
@@ -197,7 +193,7 @@ impl App {
             id: uuid::Uuid::new_v4().to_string(),
             title: Some(new_session_name),
             preview: None,
-            project_dir: Some(".".into()),
+            project_dir: Some(Self::current_workspace_dir().to_string_lossy().to_string()),
             created_at: now.clone(),
             last_updated: now,
         };
@@ -229,11 +225,9 @@ impl App {
         self.push_system_message("----------- contexto compactado -----------");
         self.push_system_message(summary_message);
 
-        let mut store = SessionStore::new_for_project(
-            &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-            &new_session.id,
-        )
-        .map_err(|error| error.to_string())?;
+        let mut store =
+            SessionStore::new_for_project(&Self::current_workspace_dir(), &new_session.id)
+                .map_err(|error| error.to_string())?;
         store
             .append(&SessionEntry::Compaction {
                 summary: summary.to_system_message(),

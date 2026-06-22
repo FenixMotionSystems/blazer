@@ -36,6 +36,13 @@ pub enum SuperShellEvent {
         shell_id: String,
         prompt_hint: String,
     },
+    /// Fired when a custom watch_pattern matches in the shell output.
+    /// This is an active wake-up — the agent must respond immediately.
+    WatchPatternMatched {
+        shell_id: String,
+        pattern: String,
+        matched_line: String,
+    },
     Exited {
         shell_id: String,
         exit_code: i32,
@@ -57,6 +64,9 @@ pub struct SuperShellHandle {
     pub exec_index: Arc<Mutex<Vec<ExecEntry>>>,
     /// Set when blocking detector fires; cleared when SuperShellWrite is called
     pub waiting_for_input: Arc<AtomicBool>,
+    /// Custom patterns to watch for in output. When matched, triggers an active
+    /// wake-up injection so the agent responds immediately.
+    pub watch_patterns: Arc<Mutex<Vec<String>>>,
     /// Write end of the PTY master
     pub(crate) stdin_writer: Arc<Mutex<Box<dyn Write + Send>>>,
     /// Keep PTY master alive — prevents slave EOF
@@ -163,12 +173,26 @@ fn supershell_log_path(id: &str) -> anyhow::Result<PathBuf> {
     Ok(dir.join(format!("{}.log", id)))
 }
 
-/// Spawn a new interactive bash shell behind a PTY.
+/// Spawn a new interactive shell behind a PTY (cross-platform: bash/pwsh/powershell/cmd).
 /// Returns a `SuperShellHandle` registered in `global_shell_registry()`.
 pub async fn spawn_supershell(
     name: Option<String>,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> anyhow::Result<SuperShellHandle> {
+    spawn_supershell_in_dir(name, injection_tx, None).await
+}
+
+/// Spawn a new interactive bash shell behind a PTY in `cwd` when provided.
+/// Returns a `SuperShellHandle` registered in `global_shell_registry()`.
+///
+/// On Unix spawns `bash --norc --noprofile`.
+/// On Windows detects and spawns pwsh / powershell / cmd via `ShellKind::detect()`.
+pub async fn spawn_supershell_in_dir(
+    name: Option<String>,
+    injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    cwd: Option<&std::path::Path>,
+) -> anyhow::Result<SuperShellHandle> {
+    use blazer_common::sandbox::ShellKind;
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 
     let id = uuid::Uuid::new_v4().to_string();
@@ -183,11 +207,31 @@ pub async fn spawn_supershell(
         pixel_height: 0,
     })?;
 
-    // Spawn bash on the slave
-    let mut cmd = CommandBuilder::new("bash");
-    cmd.args(["--norc", "--noprofile"]);
+    // Detect the platform shell and spawn it on the slave
+    let shell = ShellKind::detect();
+    let mut cmd = match shell {
+        ShellKind::Bash => {
+            let mut c = CommandBuilder::new("bash");
+            c.args(["--norc", "--noprofile"]);
+            c
+        }
+        ShellKind::Pwsh => {
+            let mut c = CommandBuilder::new("pwsh");
+            c.args(["-NoProfile", "-NoLogo", "-NoExit"]);
+            c
+        }
+        ShellKind::PowerShell => {
+            let mut c = CommandBuilder::new("powershell");
+            c.args(["-NoProfile", "-NoLogo", "-NoExit"]);
+            c
+        }
+        ShellKind::Cmd => CommandBuilder::new("cmd"),
+    };
+    if let Some(cwd) = cwd {
+        cmd.cwd(cwd);
+    }
     let child = pair.slave.spawn_command(cmd)?;
-    // Drop slave end — bash now owns it
+    // Drop slave end — shell now owns it
     drop(pair.slave);
 
     // Take write/read ends of master
@@ -204,6 +248,7 @@ pub async fn spawn_supershell(
         started_at: Utc::now(),
         exec_index: Arc::clone(&exec_index),
         waiting_for_input: Arc::clone(&waiting_for_input),
+        watch_patterns: Arc::new(Mutex::new(Vec::new())),
         stdin_writer: Arc::new(Mutex::new(writer)),
         _master: Arc::new(Mutex::new(pair.master)),
         _child: Arc::new(Mutex::new(child)),
@@ -257,12 +302,33 @@ pub async fn spawn_supershell(
 /// Write text to a running shell's stdin.
 /// If text ends with '\n' (i.e., a submitted command), inserts an execution
 /// marker into the log and records it in exec_index. Clears waiting_for_input.
-pub async fn supershell_write(shell_id: &str, text: &str) -> anyhow::Result<String> {
+///
+/// `watch_patterns`: optional list of strings to watch for in the output.
+/// When any pattern is found, an active wake-up injection is sent to the agent
+/// so it responds immediately (e.g., "do you want to continue?", "Proceed?").
+pub async fn supershell_write(
+    shell_id: &str,
+    text: &str,
+    watch_patterns: Option<&[String]>,
+) -> anyhow::Result<String> {
     use std::sync::atomic::Ordering;
 
     let handle = global_shell_registry()
         .get(shell_id)
         .ok_or_else(|| anyhow::anyhow!("SuperShell not found: {}", shell_id))?;
+
+    // Update watch_patterns if provided
+    if let Some(patterns) = watch_patterns {
+        if !patterns.is_empty() {
+            let mut current = handle.watch_patterns.lock().unwrap();
+            // Merge: add new patterns, avoid duplicates
+            for p in patterns {
+                if !current.iter().any(|existing| existing == p) {
+                    current.push(p.clone());
+                }
+            }
+        }
+    }
 
     // Clear waiting_for_input flag (Release so watcher sees it with Acquire)
     handle.waiting_for_input.store(false, Ordering::Release);
@@ -336,8 +402,28 @@ pub async fn supershell_write(shell_id: &str, text: &str) -> anyhow::Result<Stri
     }
 }
 
-const PROMPT_PATTERNS: &[&str] = &[
-    ": ", "? ", "> ", "[y/n]", "[y/n] ", "[Y/n]", "[Y/n] ", "[n/Y]", "[yes/no]", "(y/n)", "(Y/N)",
+// Prompt suffixes that indicate the shell is waiting for user input.
+const PROMPT_SUFFIXES: &[&str] = &[
+    // Confirmation prompts
+    "[y/n]", "[y/n] ", "[Y/n]", "[Y/n] ", "[n/Y]", "[n/Y]",
+    "[yes/no]", "[yes/no] ", "(y/n)", "(Y/N)",
+    "Proceed? ", "Continue? ", "Apply? ",
+    "Are you sure? ", "Do you want to continue? ",
+    "Do you want to proceed? ",
+    // Generic prompt endings
+    ": ", "? ", "> ", "$ ", "# ",
+    // Package manager prompts
+    "hit: ", "skip: ", "no: ",
+];
+
+/// Keywords that strongly indicate a prompt asking for input.
+const PROMPT_KEYWORDS: &[&str] = &[
+    "password", "passphrase", "pin:", "pin code",
+    "enter passphrase", "enter password",
+    "authentication", "sudo password",
+    "press enter", "press return",
+    "hit enter", "hit return",
+    "any key to continue", "press any key",
 ];
 
 /// Strip ANSI/VT100 escape sequences from a string.
@@ -366,16 +452,58 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// Check if a line looks like an interactive prompt waiting for user input.
+///
+/// Uses a multi-signal approach:
+/// 1. Strong keyword match (password, passphrase, etc.) — always true
+/// 2. Suffix match against known prompt patterns
+/// 3. Heuristic: line is short (<80 chars) and ends with common prompt chars
 pub fn looks_like_prompt(line: &str) -> bool {
     let clean = strip_ansi(line);
     if clean.trim().is_empty() {
         return false;
     }
     let lower = clean.to_lowercase();
-    if lower.contains("password") || lower.contains("passphrase") || lower.contains("pin:") {
+    let trimmed = clean.trim();
+
+    // Strong keyword match — these always indicate a prompt
+    if PROMPT_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
         return true;
     }
-    PROMPT_PATTERNS.iter().any(|p| lower.ends_with(*p))
+
+    // Suffix match
+    if PROMPT_SUFFIXES.iter().any(|p| lower.ends_with(p)) {
+        return true;
+    }
+
+    // Heuristic: short line ending with common interactive prompt characters
+    // This catches custom prompts not in our list
+    if trimmed.len() < 100 {
+        let last_char = trimmed.chars().last().unwrap_or(' ');
+        if last_char == ':' || last_char == '?' || last_char == '>' {
+            // But exclude lines that look like log output (contain timestamps, brackets, etc.)
+            let has_timestamp = lower.contains("error") || lower.contains("warn")
+                || lower.contains("info") || lower.contains("debug");
+            if !has_timestamp {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Check if any watch_pattern matches in a line (case-insensitive substring match).
+/// Returns the first matching pattern, if any.
+fn matches_watch_pattern(line: &str, patterns: &[String]) -> Option<String> {
+    let lower = line.to_lowercase();
+    patterns.iter().find_map(|p| {
+        if lower.contains(&p.to_lowercase()) {
+            Some(p.clone())
+        } else {
+            None
+        }
+    })
 }
 
 pub(crate) fn start_blocking_watcher(
@@ -388,6 +516,7 @@ pub(crate) fn start_blocking_watcher(
     tokio::spawn(async move {
         let mut last_size: u64 = 0;
         let mut unchanged_ticks: u32 = 0;
+        let mut last_read_pos: usize = 0; // Track position in log for watch_pattern scanning
         // 3 ticks × 2s = 6s of no change before firing
         let no_change_threshold = 3u32;
 
@@ -395,9 +524,10 @@ pub(crate) fn start_blocking_watcher(
             tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
 
             // If shell no longer in registry, stop watching
-            if global_shell_registry().get(&shell_id).is_none() {
-                break;
-            }
+            let handle = match global_shell_registry().get(&shell_id) {
+                Some(h) => h,
+                None => break,
+            };
 
             // Already waiting — don't re-fire until cleared by SuperShellWrite
             if waiting.load(Ordering::Acquire) {
@@ -409,6 +539,46 @@ pub(crate) fn start_blocking_watcher(
                 .await
                 .map(|m| m.len())
                 .unwrap_or(0);
+
+            // Scan for watch_patterns whenever the log grows (even if not a prompt)
+            if current_size > last_read_pos as u64 {
+                let content = tokio::fs::read_to_string(&log_path)
+                    .await
+                    .unwrap_or_default();
+                let content_bytes = content.len();
+                let new_lines: Vec<&str> = content[last_read_pos..].lines().collect();
+
+                // Get current watch_patterns from handle
+                let patterns = handle.watch_patterns.lock().unwrap().clone();
+
+                if !patterns.is_empty() {
+                    for line in &new_lines {
+                        let stripped = strip_ansi(line);
+                        if let Some(matched_pattern) = matches_watch_pattern(&stripped, &patterns) {
+                            // Fire active wake-up for watch pattern match
+                            let msg = format!(
+                                "[SuperShell '{}' matched watch_pattern '{}'. Output: '{}'. \
+                                This is an active wake-up — respond immediately with SuperShellWrite or ask the user.]",
+                                shell_id,
+                                matched_pattern,
+                                stripped.trim()
+                            );
+
+                            global_shell_registry().broadcast(SuperShellEvent::WatchPatternMatched {
+                                shell_id: shell_id.clone(),
+                                pattern: matched_pattern,
+                                matched_line: stripped.trim().to_string(),
+                            });
+
+                            if let Some(ref tx) = injection_tx {
+                                let _ = tx.send(msg);
+                            }
+                        }
+                    }
+                }
+
+                last_read_pos = content_bytes;
+            }
 
             if current_size == last_size && current_size > 0 {
                 unchanged_ticks += 1;
@@ -465,9 +635,10 @@ pub(crate) fn start_blocking_watcher(
 
 /// Read output from a shell's log.
 ///
-/// `execution`: None or Some(0) = read from absolute `offset`.
+/// `execution`: None = read from absolute `offset` (raw mode).
 ///              Some(-1) = last execution, Some(-2) = second-to-last,
 ///              Some(N) where N>0 = Nth execution (1-based).
+///              Some(0) is treated as raw offset (same as None).
 /// `offset`: line offset within the selected scope (0 = start of scope).
 /// `max_lines`: maximum lines to return.
 pub async fn supershell_read(
@@ -518,22 +689,47 @@ pub async fn supershell_read(
                 one_based - 1
             };
             let exec = &idx[exec_pos];
+
+            // Validate exec.line is within log bounds
+            if exec.line >= total && total > 0 {
+                return Ok(format!(
+                    "[Reading exec #{}: '{}' — log has shrunk since execution was recorded \
+                    (exec at line {}, log has {} lines). Returning last 10 lines.]\n{}",
+                    exec.number,
+                    exec.command,
+                    exec.line,
+                    total,
+                    all_lines[total.saturating_sub(10)..].join("\n")
+                ));
+            }
+
             let header = format!(
                 "[Reading exec #{}: '{}' started at line {}]",
                 exec.number, exec.command, exec.line
             );
             let start = exec.line.saturating_add(offset);
             let end = (start + max_lines).min(total);
-            let lines = all_lines[start.min(total)..end].join("\n");
+
+            if start >= total {
+                return Ok(format!(
+                    "{}\n[Offset {} beyond exec output ({} lines). No more output.]",
+                    header,
+                    offset,
+                    total - exec.line
+                ));
+            }
+
+            let lines = all_lines[start..end].join("\n");
             return Ok(format!("{}\n{}", header, lines));
         }
     };
 
+    let clamped_start = start_line.min(total);
     let end = (start_line + max_lines).min(total);
-    let lines = all_lines[start_line.min(total)..end].join("\n");
+    let lines = all_lines[clamped_start..end].join("\n");
     Ok(format!(
         "[Shell {} — lines {}-{} of {}]\n{}",
-        shell_id, start_line, end, total, lines
+        shell_id, clamped_start, end, total, lines
     ))
 }
 
@@ -687,7 +883,7 @@ mod tests {
         let handle = spawn_supershell(None, None).await.unwrap();
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
-        let result = supershell_write(&handle.id, "echo hello\n").await;
+        let result = supershell_write(&handle.id, "echo hello\n", None).await;
         assert!(result.is_ok(), "write failed: {:?}", result.err());
 
         // Give tee task time to write to log
@@ -705,7 +901,7 @@ mod tests {
         let handle = spawn_supershell(None, None).await.unwrap();
         tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
 
-        supershell_write(&handle.id, "echo test_marker_xyz\n")
+        supershell_write(&handle.id, "echo test_marker_xyz\n", None)
             .await
             .unwrap();
         tokio::time::sleep(tokio::time::Duration::from_millis(400)).await;
@@ -721,8 +917,8 @@ mod tests {
         let handle = spawn_supershell(None, None).await.unwrap();
         tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
 
-        supershell_write(&handle.id, "echo first\n").await.unwrap();
-        supershell_write(&handle.id, "echo second\n").await.unwrap();
+        supershell_write(&handle.id, "echo first\n", None).await.unwrap();
+        supershell_write(&handle.id, "echo second\n", None).await.unwrap();
 
         let result = supershell_list_executions(&handle.id).await.unwrap();
         assert!(result.contains("echo first"), "missing first: {result}");

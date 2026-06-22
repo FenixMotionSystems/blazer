@@ -1423,6 +1423,13 @@ impl Agent {
                     }
                     self.skills_used_this_turn.clear();
 
+                    if self
+                        .wait_for_background_injection(self.has_running_subagents())
+                        .await
+                    {
+                        continue;
+                    }
+
                     let estimated_context_tokens = self.estimated_context_tokens_now(None);
                     let reported_duration_ms = total_duration_ms.max(elapsed_ms_u64(loop_started));
                     let _ = self
@@ -2129,6 +2136,54 @@ impl Agent {
         }
     }
 
+    fn append_injected_message(&mut self, injected: String) {
+        let ts = now_ts();
+        let _ = self.append_session_entry(&SessionEntry::User {
+            content: format!("[Injected] {}", injected),
+            ts,
+        });
+        self.history.push(ChatMessage::text(
+            "user",
+            format!("[Injected mid-session] {}", injected),
+        ));
+        tracing::info!("Injected user message into active agent turn");
+    }
+
+    fn has_running_subagents(&self) -> bool {
+        self.running_subagents
+            .lock()
+            .map(|running| !running.is_empty())
+            .unwrap_or(false)
+    }
+
+    async fn wait_for_background_injection(&mut self, should_wait: bool) -> bool {
+        let mut messages = Vec::new();
+
+        if let Some(ref mut rx) = self.injection_rx {
+            while let Ok(injected) = rx.try_recv() {
+                messages.push(injected);
+            }
+        }
+        if let Some(ref mut rx) = self.tool_injection_rx {
+            while let Ok(injected) = rx.try_recv() {
+                messages.push(injected);
+            }
+            if should_wait && messages.is_empty() {
+                match tokio::time::timeout(std::time::Duration::from_secs(30 * 60), rx.recv()).await
+                {
+                    Ok(Some(injected)) => messages.push(injected),
+                    _ => {}
+                }
+            }
+        }
+
+        let had_messages = !messages.is_empty();
+        for injected in messages {
+            self.append_injected_message(injected);
+        }
+        had_messages
+    }
+
     async fn check_and_trigger_compaction(&mut self) -> anyhow::Result<()> {
         if self.estimated_context_tokens_now(None) < self.compaction_config.trigger_threshold() {
             return Ok(());
@@ -2388,15 +2443,28 @@ impl Agent {
             Err(e) => return format!("sub_agent: failed to build agent: {e}"),
         };
 
+        let _ = self
+            .event_tx
+            .send(AgentMessage::SwarmMemberAdded {
+                session_id: session_id.clone(),
+                agent_type: agent_type.to_string(),
+                objective: task.clone(),
+            })
+            .await;
+
         if mode == "async" {
             {
                 let mut running = self.running_subagents.lock().unwrap();
                 running.insert(session_id.clone(), inject_tx);
             }
             let sid = session_id.clone();
+            let bridge_tx = self.swarm_events_tx.clone();
             let monitor = async move {
                 let mut last_msg = String::new();
                 while let Some(msg) = child_rx.recv().await {
+                    if let Some(tx) = &bridge_tx {
+                        let _ = tx.send((sid.clone(), msg.clone()));
+                    }
                     if let Some(err) = fold_subagent_result(&mut last_msg, &msg) {
                         last_msg = err;
                         break;
@@ -2434,7 +2502,11 @@ impl Agent {
                     .block_on(child.run_autonomous_loop(user_message));
             });
             let mut last_msg = String::new();
+            let bridge_tx = self.swarm_events_tx.clone();
             while let Some(msg) = child_rx.recv().await {
+                if let Some(tx) = &bridge_tx {
+                    let _ = tx.send((session_id.clone(), msg.clone()));
+                }
                 if let Some(err) = fold_subagent_result(&mut last_msg, &msg) {
                     last_msg = err;
                     break;
@@ -3509,7 +3581,8 @@ impl AgentBuilder {
             )
         };
         std::fs::create_dir_all(&plans_dir)?;
-        let session = SessionStore::new_in_dir(&base_dir, &sid)?;
+        let session =
+            SessionStore::new_in_dir_with_project(&base_dir, &sid, workspace_dir.as_deref())?;
         let tool_timeout = config.tool_timeout_seconds;
         let entries = session.load()?;
         let mut history = Vec::new();
@@ -4794,8 +4867,12 @@ mod subagent_result_tests {
     #[test]
     fn error_signals_stop() {
         let mut acc = String::new();
-        let r =
-            fold_subagent_result(&mut acc, &AgentMessage::Error { message: "boom".into() });
+        let r = fold_subagent_result(
+            &mut acc,
+            &AgentMessage::Error {
+                message: "boom".into(),
+            },
+        );
         assert_eq!(r, Some("sub_agent error: boom".to_string()));
     }
 }

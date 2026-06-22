@@ -117,19 +117,32 @@ pub struct SessionStore {
     base_dir: PathBuf,
     session_id: String,
     writer: Option<BufWriter<File>>,
+    project_dir_hint: Option<String>,
 }
 
 impl SessionStore {
     /// Opens (or creates) the session file for a project directory.
     /// If the file is new, writes a `SessionStart` entry as the first line.
     pub fn new_for_project(project_dir: &Path, session_id: &str) -> anyhow::Result<Self> {
-        Self::new_in_dir(blazer_sessions_dir_for_project(project_dir), session_id)
+        Self::new_in_dir_with_project(
+            blazer_sessions_dir_for_project(project_dir),
+            session_id,
+            Some(project_dir),
+        )
     }
 
     /// Opens (or creates) the session file inside the provided base directory.
     /// Layout: `base_dir/<session_id>/conversation.jsonl`
     /// NOTE: Does NOT touch the filesystem until the first `append` or `append_metadata`.
     pub fn new_in_dir(base_dir: impl AsRef<Path>, session_id: &str) -> anyhow::Result<Self> {
+        Self::new_in_dir_with_project(base_dir, session_id, None)
+    }
+
+    pub fn new_in_dir_with_project(
+        base_dir: impl AsRef<Path>,
+        session_id: &str,
+        project_dir: Option<&Path>,
+    ) -> anyhow::Result<Self> {
         // Root guard: session_dir/session_file_path do no sanitization, and ids
         // can reach here from client input (WS messages, HTTP path params). A
         // `../`-laden id would write a transcript outside the sessions dir.
@@ -143,6 +156,7 @@ impl SessionStore {
             base_dir,
             session_id: session_id.to_string(),
             writer: None,
+            project_dir_hint: project_dir.map(|p| p.to_string_lossy().to_string()),
         })
     }
 
@@ -212,8 +226,10 @@ impl SessionStore {
         let mut writer = BufWriter::new(file);
 
         if is_new {
-            let project_dir = find_project_root(std::env::current_dir().ok().as_deref())
-                .map(|p| p.to_string_lossy().to_string());
+            let project_dir = self.project_dir_hint.clone().or_else(|| {
+                find_project_root(std::env::current_dir().ok().as_deref())
+                    .map(|p| p.to_string_lossy().to_string())
+            });
 
             let line = serde_json::to_string(&SessionEntry::SessionStart {
                 session_id: self.session_id.clone(),
@@ -429,13 +445,7 @@ impl SessionStore {
             .parent()
             .and_then(|dir| dir.parent())
             .unwrap_or_else(|| Path::new("."));
-        let _ = update_session_index_in_dir(
-            base_dir,
-            session_id,
-            None,
-            title.as_deref(),
-            None,
-        );
+        let _ = update_session_index_in_dir(base_dir, session_id, None, title.as_deref(), None);
 
         self.append(&SessionEntry::SessionMeta {
             title,

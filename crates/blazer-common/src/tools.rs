@@ -558,12 +558,12 @@ impl ToolType {
             Self::ToolSearch => {
                 "Search available tools by name or keyword and return matching descriptions or schemas"
             }
-            Self::ReadTaskOutput => "Read output of a background task by task_id",
-            Self::WaitTask => "Wait for a background task to complete, returns when done",
-            Self::KillTask => "Kill a background task by task_id",
-            Self::SuperShellSpawn => "Spawn a new interactive PTY-backed bash shell. Returns shell_id and log path.",
-            Self::SuperShellWrite => "Send text or a command to a running shell's stdin. Appends execution marker to log when command ends with newline.",
-            Self::SuperShellRead => "Read output from a shell log. Use execution param to focus on a specific command's output (-1=last, -2=previous, N=Nth).",
+            Self::ReadTaskOutput => "Read output of a background bash/workspace task by task_id. This does not read sub_agent session IDs.",
+            Self::WaitTask => "Wait for a background bash/workspace task to complete, returns when done. This does not wait for sub_agent session IDs.",
+            Self::KillTask => "Kill a background bash/workspace task by task_id. This does not kill sub_agent session IDs.",
+            Self::SuperShellSpawn => "Spawn a new interactive PTY-backed bash shell. Returns shell_id and log path. Call this alone first; do not call write/read until the tool result gives the shell_id.",
+            Self::SuperShellWrite => "Send text or a command to a running shell's stdin. Requires the exact shell_id returned by super_shell_spawn. Appends execution marker to log when command ends with newline. Use watch_patterns to get active wake-ups when specific strings appear in output.",
+            Self::SuperShellRead => "Read output from a shell log. Requires the exact shell_id returned by super_shell_spawn. Use execution param to focus on a specific command's output (-1=last, -2=previous, N=Nth).",
             Self::SuperShellListExecutions => "List all commands sent to a shell with timestamps and log line positions.",
             Self::SuperShellKill => "Terminate a running interactive shell.",
             Self::Screenshot => "Capture a screenshot of the entire screen and return a base64 data URL",
@@ -1033,6 +1033,10 @@ impl ToolType {
                         "type": "boolean",
                         "description": "If true, run the command in the background and return a task_id immediately. Use read_task_output/wait_task to get results later.",
                         "default": false
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Optional working directory. If omitted in the TUI, the current workspace/project root is used."
                     },
                     "timeout_ms": {
                         "type": "integer",
@@ -1794,21 +1798,26 @@ impl ToolType {
             Self::SuperShellSpawn => serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Optional friendly name for the shell" }
+                    "name": { "type": "string", "description": "Optional friendly name for the shell. This tool must be called by itself first; wait for its result before calling super_shell_write/read/list/kill with the returned shell_id." }
                 }
             }),
             Self::SuperShellWrite => serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "shell_id": { "type": "string", "description": "Shell ID from SuperShellSpawn" },
-                    "text": { "type": "string", "description": "Text to write. End with \\n to submit a command." }
+                    "shell_id": { "type": "string", "description": "Exact shell_id returned by a completed super_shell_spawn result. Never invent or reuse a guessed shell_id." },
+                    "text": { "type": "string", "description": "Text to write. End with \\n to submit a command. For interactive prompts, first read the pending prompt, then write the answer, then read again." },
+                    "watch_patterns": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional strings to watch for in the shell output. When any pattern is found (case-insensitive substring match), an active wake-up injection is sent so you respond immediately. Use for: confirmation prompts ('do you want to continue?'), error messages to react to, or any output that needs immediate attention. Patterns persist for the shell's lifetime."
+                    }
                 },
                 "required": ["shell_id", "text"]
             }),
             Self::SuperShellRead => serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "shell_id": { "type": "string", "description": "Shell ID" },
+                    "shell_id": { "type": "string", "description": "Exact shell_id returned by a completed super_shell_spawn result. Never invent or use a sub_agent/task id here." },
                     "execution": { "type": "integer", "description": "-1=last, -2=previous, N=Nth (1-based). Omit for raw offset." },
                     "offset": { "type": "integer", "description": "Line offset within selected scope (default 0)" },
                     "max_lines": { "type": "integer", "description": "Max lines to return (default 50)" }
@@ -2565,7 +2574,7 @@ impl ToolType {
             Self::WaitTask => "task_id: str",
             Self::KillTask => "task_id: str",
             Self::SuperShellSpawn => "name?: str",
-            Self::SuperShellWrite => "shell_id: str, text: str",
+            Self::SuperShellWrite => "shell_id: str, text: str, watch_patterns?: str[]",
             Self::SuperShellRead => "shell_id: str, execution?: int, offset?: int, max_lines?: int",
             Self::SuperShellListExecutions => "shell_id: str",
             Self::SuperShellKill => "shell_id: str",
@@ -2654,7 +2663,7 @@ impl ToolType {
             Self::WaitTask => "task_id: str",
             Self::KillTask => "task_id: str",
             Self::SuperShellSpawn => "name?: str",
-            Self::SuperShellWrite => "shell_id: str, text: str",
+            Self::SuperShellWrite => "shell_id: str, text: str, watch_patterns?: str[]",
             Self::SuperShellRead => "shell_id: str, execution?: int, offset?: int, max_lines?: int",
             Self::SuperShellListExecutions => "shell_id: str",
             Self::SuperShellKill => "shell_id: str",

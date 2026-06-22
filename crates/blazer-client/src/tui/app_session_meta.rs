@@ -94,10 +94,7 @@ impl App {
             tracing::warn!(target: "blazer::naming", session_id = %session_id, "apply: in-memory MISS (no session with this inner id)");
         }
 
-        match SessionStore::new_for_project(
-            &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-            session_id,
-        ) {
+        match SessionStore::new_for_project(&Self::current_workspace_dir(), session_id) {
             Ok(mut store) => {
                 let result = store.append_metadata(title.as_deref(), preview.as_deref(), None);
                 tracing::warn!(target: "blazer::naming", session_id = %session_id, ok = result.is_ok(), "apply: append_metadata to disk");
@@ -207,21 +204,26 @@ impl App {
             return;
         }
 
-        let refresh_due_by_count = std::env::current_dir()
-            .ok()
-            .map(|cwd| blazer_core::blazer_sessions_dir_for_project(&cwd))
-            .is_some_and(|dir| blazer_core::session_metadata_refresh_due(&dir, &session_id));
+        let sessions_dir = Self::local_sessions_dir();
+        if blazer_core::session_has_locked_title(&sessions_dir, &session_id) {
+            tracing::warn!(target: "blazer::naming", session_id = %session_id, "skip: title locked");
+            return;
+        }
+        if blazer_core::session_has_generated_meta(&sessions_dir, &session_id) {
+            tracing::warn!(target: "blazer::naming", session_id = %session_id, "skip: metadata already generated once");
+            return;
+        }
         let needs_refresh = metadata_needs_refresh(
             &session.title.as_deref().unwrap_or(""),
             session.preview.as_deref(),
             &first_user,
         );
-        if !refresh_due_by_count && !needs_refresh {
+        if !needs_refresh {
             tracing::warn!(
                 target: "blazer::naming",
                 session_id = %session_id,
                 title = session.title.as_deref().unwrap_or(""),
-                "skip: not due by count and metadata_needs_refresh=false"
+                "skip: metadata_needs_refresh=false"
             );
             return;
         }
@@ -325,7 +327,7 @@ mod tests {
                 id: inner_id.clone(),
                 title: Some("Blazer Session".into()),
                 preview: None,
-                project_dir: Some(".".into()),
+                project_dir: Some(App::current_workspace_dir().to_string_lossy().to_string()),
                 created_at: now.clone(),
                 last_updated: now,
             });

@@ -32,6 +32,9 @@ pub struct BashArgs {
     /// If true, run in background and return a task_id immediately.
     #[serde(default)]
     pub background: bool,
+    /// Optional working directory. When omitted, the host may provide a workspace default.
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
     /// Human-readable description shown in the UI above this tool card.
     #[serde(default)]
     pub description: Option<String>,
@@ -141,7 +144,14 @@ pub async fn execute_bash_with_log_and_notify(
     }
 
     if args.background {
-        return spawn_background_task(&args.command, log_path, timeout_seconds, injection_tx).await;
+        return spawn_background_task(
+            &args.command,
+            log_path,
+            timeout_seconds,
+            injection_tx,
+            args.cwd.as_deref(),
+        )
+        .await;
     }
 
     let log_path_str = log_path.to_string_lossy();
@@ -168,7 +178,7 @@ pub async fn execute_bash_with_log_and_notify(
 
     // Spawn the child and wait with a timeout. On timeout, kill the child
     // explicitly so it doesn't become an orphan process.
-    match spawn_shell_child(&shell_cmd) {
+    match spawn_shell_child(&shell_cmd, args.cwd.as_deref()) {
         Ok(mut child) => {
             match tokio::time::timeout(
                 tokio::time::Duration::from_secs(timeout_seconds),
@@ -259,7 +269,10 @@ fn shell_escape(s: &str) -> String {
 
 /// Spawns a shell child process for the given command string without waiting.
 /// Returns the `Child` handle so the caller can wait on it (and kill it if needed).
-fn spawn_shell_child(cmd: &str) -> anyhow::Result<tokio::process::Child> {
+fn spawn_shell_child(
+    cmd: &str,
+    cwd: Option<&std::path::Path>,
+) -> anyhow::Result<tokio::process::Child> {
     let mut command = match ShellKind::detect() {
         ShellKind::Bash => {
             let mut c = tokio::process::Command::new("bash");
@@ -284,6 +297,9 @@ fn spawn_shell_child(cmd: &str) -> anyhow::Result<tokio::process::Child> {
     };
     #[cfg(target_os = "windows")]
     command.creation_flags(CREATE_NO_WINDOW);
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
     Ok(command.spawn()?)
 }
 
@@ -300,6 +316,7 @@ async fn spawn_background_task(
     log_path: PathBuf,
     _timeout_seconds: u64,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    cwd: Option<&std::path::Path>,
 ) -> anyhow::Result<String> {
     let task_id = uuid::Uuid::new_v4().to_string();
     let log_path_str = log_path.to_string_lossy().to_string();
@@ -324,7 +341,7 @@ async fn spawn_background_task(
             command, log_path_str
         ),
     };
-    let mut child = spawn_shell_child(&shell_cmd)?;
+    let mut child = spawn_shell_child(&shell_cmd, cwd)?;
 
     let pid = child.id();
     let task = crate::tools::task_registry::BackgroundTask {
@@ -620,6 +637,7 @@ mod tests {
             command: "echo test_output_42".to_string(),
             read_after: None,
             background: false,
+            cwd: None,
             description: None,
         };
         let result = execute_bash_with_log(&args, 30).await.unwrap();
@@ -636,6 +654,7 @@ mod tests {
             command: "printf 'line1\\nERROR line2\\nline3\\n'".to_string(),
             read_after: Some("grep ERROR".to_string()),
             background: false,
+            cwd: None,
             description: None,
         };
         let result = execute_bash_with_log(&args, 30).await.unwrap();
@@ -674,6 +693,7 @@ mod tests {
             command: "sleep 0.1 && echo done".to_string(),
             read_after: None,
             background: true,
+            cwd: None,
             description: None,
         };
         let result = execute_bash_with_log(&args, 30).await.unwrap();

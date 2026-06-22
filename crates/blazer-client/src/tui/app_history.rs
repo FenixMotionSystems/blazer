@@ -32,9 +32,8 @@ impl App {
             .and_then(|content| serde_json::from_str::<SessionMetadata>(&content).ok());
 
         // Step 3: locate the JSONL
-        let workspace_dir =
-            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let sessions_base = blazer_sessions_dir_for_project(&workspace_dir);
+        let workspace_dir = Self::current_workspace_dir();
+        let sessions_base = Self::sessions_dir_for_workspace(&workspace_dir);
         let jsonl_path = session_file_path(&sessions_base, &session_id);
 
         // Step 4: load entries from JSONL and convert to ChatMessages
@@ -127,7 +126,7 @@ impl App {
             last_updated: updated_at.to_rfc3339(),
         };
 
-        let session_for_summary = Session {
+        let _session_for_summary = Session {
             id: session_id.clone(),
             name: title,
             preview: session_entry.preview.clone(),

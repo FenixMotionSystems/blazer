@@ -80,7 +80,7 @@ impl App {
         self.compute_context_usage_text_inner(hash)
     }
 
-    fn compute_context_usage_text_inner(&self, hash: u64) -> String {
+    fn compute_context_usage_text_inner(&self, _hash: u64) -> String {
         let max_ctx = self.resolved_max_context_tokens();
 
         // Use real API token counts when available (like OpenCode).

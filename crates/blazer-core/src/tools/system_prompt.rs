@@ -34,6 +34,10 @@ fn is_browser_tool(tool: &ToolType) -> bool {
     )
 }
 
+fn is_canvas_tool(tool: &ToolType) -> bool {
+    matches!(tool, ToolType::Canvas | ToolType::CanvasEdit)
+}
+
 fn default_prompt_tools(surface: Option<&str>, workload: Option<PromptWorkload>) -> Vec<ToolType> {
     ToolType::all()
         .iter()
@@ -49,6 +53,10 @@ fn should_expose_in_prompt(
     surface: Option<&str>,
     workload: Option<PromptWorkload>,
 ) -> bool {
+    if surface == Some("tui") && is_canvas_tool(tool) {
+        return false;
+    }
+
     if surface == Some("web") && workload.unwrap_or_default() == PromptWorkload::Chat {
         return matches!(
             tool,
@@ -217,15 +225,59 @@ pub fn filter_image_analysis_tool(
 pub fn build_tool_definitions(runtime_hint: Option<&str>, available_tools: &[ToolType]) -> String {
     let env = environment_info();
     let today = chrono::Local::now().format("%Y-%m-%d");
-    let tools = if available_tools.is_empty() {
+    let tool_list = if available_tools.is_empty() {
         default_prompt_tools(None, None)
     } else {
         available_tools.to_vec()
-    }
-    .iter()
-    .map(ToolType::prompt_description)
-    .collect::<Vec<_>>()
-    .join("\n");
+    };
+    let canvas_rules = if tool_list.iter().any(is_canvas_tool) {
+        r#"
+## Canvas (live preview panel)
+Use Canvas tools for any visual output — web pages, dashboards, apps, HTML prototypes, documents, slides.
+
+### Creating a canvas (new artifact)
+Call `canvas` (action=open), then stream the full source between markers:
+```
+:::canvas type=html title="My Page"
+<!DOCTYPE html>
+<html>...</html>
+:::end
+```
+
+### Editing an existing canvas — IMPORTANT
+**When the canvas panel is already open and the user asks to edit, improve, update, change, fix, or add to the existing content → call `canvas_edit`, NOT `canvas`.**
+Using `canvas` again would create a duplicate; use it ONLY for a genuinely different artifact with a new title.
+
+Call `canvas_edit` with the exact `title` and `type` of the target canvas, then stream one or more SEARCH/REPLACE patches:
+```
+:::canvasedit type=html title="My Page"
+<<<<<<< SEARCH
+exact old snippet
+=======
+replacement snippet
+>>>>>>> REPLACE
+:::end
+```
+
+Rules for `canvas_edit`:
+- Multiple SEARCH/REPLACE blocks in one `:::canvasedit` are allowed.
+- If there is no stable snippet to search for, use `@@ insert after "anchor text"` or `@@ insert before "anchor text"` followed by the new text.
+- The SEARCH block must match the canvas content exactly (same whitespace, same line endings).
+
+### General rules
+- `type=html` — web pages, apps, dashboards (default). `type=markdown` — documents. `type=code` — syntax-highlighted snippets.
+- Same title + same type → same canvas. A different title → a new separate canvas.
+- Do not embed a second `<!DOCTYPE html>` document inside an existing canvas.
+- After `:::end`, write a brief chat explanation only — do NOT repeat the source code.
+"#
+    } else {
+        ""
+    };
+    let tools = tool_list
+        .iter()
+        .map(ToolType::prompt_description)
+        .collect::<Vec<_>>()
+        .join("\n");
     let runtime_hint_block = runtime_hint
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -265,44 +317,9 @@ Core starter tools in this runtime:
 - Base your next action on the actual runtime context above (date, shell, environment, available tools).
 - Tools operate in the environment reported by `host_capabilities`. Call it to learn whether you are running locally on the user's machine or inside a server-managed sandbox. Do not assume either without checking.
 - Advanced host features such as artifact publishing, workspace profiles, MCP tools, or specialized server workflows are intentionally discoverable on demand through `host_capabilities` and `tool_search` instead of being exhaustively preloaded here.
-
-## Canvas (live preview panel)
-Use Canvas tools for any visual output — web pages, dashboards, apps, HTML prototypes, documents, slides.
-
-### Creating a canvas (new artifact)
-Call `canvas` (action=open), then stream the full source between markers:
-\`\`\`
-:::canvas type=html title="My Page"
-<!DOCTYPE html>
-<html>...</html>
-:::end
-\`\`\`
-
-### Editing an existing canvas — IMPORTANT
-**When the canvas panel is already open and the user asks to edit, improve, update, change, fix, or add to the existing content → call `canvas_edit`, NOT `canvas`.**
-Using `canvas` again would create a duplicate; use it ONLY for a genuinely different artifact with a new title.
-
-Call `canvas_edit` with the exact `title` and `type` of the target canvas, then stream one or more SEARCH/REPLACE patches:
-\`\`\`
-:::canvasedit type=html title="My Page"
-<<<<<<< SEARCH
-exact old snippet
-=======
-replacement snippet
->>>>>>> REPLACE
-:::end
-\`\`\`
-
-Rules for `canvas_edit`:
-- Multiple SEARCH/REPLACE blocks in one `:::canvasedit` are allowed.
-- If there is no stable snippet to search for, use `@@ insert after "anchor text"` or `@@ insert before "anchor text"` followed by the new text.
-- The SEARCH block must match the canvas content exactly (same whitespace, same line endings).
-
-### General rules
-- `type=html` — web pages, apps, dashboards (default). `type=markdown` — documents. `type=code` — syntax-highlighted snippets.
-- Same title + same type → same canvas. A different title → a new separate canvas.
-- Do not embed a second `<!DOCTYPE html>` document inside an existing canvas.
-- After `:::end`, write a brief chat explanation only — do NOT repeat the source code.
+- SuperShell is strictly sequential. First call `super_shell_spawn` by itself, wait for its result, then use the exact returned `shell_id` for `super_shell_write`, then call `super_shell_read` to observe output before deciding the next write. Never invent a shell_id and never bundle spawn/write/read as one planned block.
+- `read_task_output`, `wait_task`, and `kill_task` operate on background task IDs, not `sub_agent` session IDs. Async sub-agent results arrive as injected notifications or through `sub_agent_inject`; do not poll them with task tools.
+{canvas_rules}
 
 ## Artifact and output rules (server/web surface only)
 - These rules apply when `host_capabilities` confirms a server-managed sandbox (web or blazer-remote surface). Skip them for local surfaces (TUI, FenixPad).
@@ -336,6 +353,13 @@ mod tests {
     fn autonomous_tools_exclude_ask_user() {
         let tools = default_prompt_tools(Some("tui"), Some(PromptWorkload::Autonomous));
         assert!(!tools.contains(&ToolType::AskUser));
+    }
+
+    #[test]
+    fn tui_tools_exclude_canvas() {
+        let tools = default_prompt_tools(Some("tui"), Some(PromptWorkload::Coding));
+        assert!(!tools.contains(&ToolType::Canvas));
+        assert!(!tools.contains(&ToolType::CanvasEdit));
     }
 
     #[test]

@@ -4,7 +4,6 @@ use crate::tui::theme::Theme;
 use crate::tui::tools_ui::ToolModal;
 use crate::tui::utils::*;
 use crate::tui::App;
-use blazer_common::ToolExecution;
 use blazer_core::SessionIndexEntry;
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -19,6 +18,7 @@ use ratatui::{
 pub enum AppModal {
     Tool(ToolModal),
     ModelPicker(ModelPickerModal),
+    EffortPicker(EffortPickerModal),
     ProviderPicker(ProviderPickerModal),
     SessionPicker(SessionPickerModal),
     McpActionPicker(McpActionPickerModal),
@@ -506,6 +506,23 @@ pub struct ModelPickerModal {
 }
 
 #[derive(Clone)]
+pub struct EffortPickerModal {
+    pub title: String,
+    pub subtitle: String,
+    pub options: Vec<EffortPickerOption>,
+    pub filtered_indices: Vec<usize>,
+    pub filter: String,
+    pub selected: usize,
+}
+
+#[derive(Clone)]
+pub struct EffortPickerOption {
+    pub label: String,
+    pub value: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Clone)]
 pub struct SessionPickerModal {
     pub title: String,
     pub subtitle: String,
@@ -712,6 +729,94 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     let mut state = ListState::default().with_selected(Some(modal.selected));
     f.render_stateful_widget(List::new(items), chunks[2], &mut state);
+}
+
+pub fn render_effort_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
+    let area = centered_rect(50, 45, f.size());
+    app.modal_rendered_area = Some(area);
+
+    let modal = match app.modal.as_mut() {
+        Some(AppModal::EffortPicker(m)) => m,
+        _ => return,
+    };
+
+    f.render_widget(Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(format!(" {} ", modal.title))
+        .border_style(Style::default().fg(theme.primary));
+
+    f.render_widget(block, area);
+
+    let inner = area.inner(ratatui::layout::Margin {
+        vertical: 1,
+        horizontal: 1,
+    });
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(3),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    f.render_widget(
+        Paragraph::new(modal.subtitle.clone()).style(Style::default().fg(theme.fg_dim)),
+        chunks[0],
+    );
+
+    f.render_widget(
+        Paragraph::new(modal.filter.clone())
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Filtrar ")
+                    .border_style(Style::default().fg(theme.primary)),
+            )
+            .style(Style::default().fg(theme.fg)),
+        chunks[1],
+    );
+
+    let items: Vec<ListItem> = modal
+        .filtered_indices
+        .iter()
+        .enumerate()
+        .map(|(i, &idx)| {
+            let option = &modal.options[idx];
+            let is_selected = i == modal.selected;
+            let row_style = if is_selected {
+                Style::default().bg(theme.primary).fg(theme.bg)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            let detail_style = if is_selected {
+                Style::default().fg(theme.bg).add_modifier(Modifier::DIM)
+            } else {
+                Style::default().fg(theme.fg_dim)
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    option.label.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  {}", option.detail), detail_style),
+            ]))
+            .style(row_style)
+        })
+        .collect();
+
+    let mut state = ListState::default().with_selected(Some(modal.selected));
+    f.render_stateful_widget(List::new(items), chunks[2], &mut state);
+
+    f.render_widget(
+        Paragraph::new("[Enter] aplicar  [Esc] cancelar").style(Style::default().fg(theme.fg_dim)),
+        chunks[3],
+    );
 }
 
 pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {

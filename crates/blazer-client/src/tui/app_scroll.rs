@@ -28,6 +28,8 @@ impl App {
     pub(super) fn scroll_up_by(&mut self, lines: usize) {
         if matches!(self.modal, Some(AppModal::ModelPicker(_))) {
             self.move_model_picker_selection(-1);
+        } else if matches!(self.modal, Some(AppModal::EffortPicker(_))) {
+            self.move_effort_picker_selection(-1);
         } else if matches!(self.modal, Some(AppModal::ProviderPicker(_))) {
             self.move_provider_picker_selection(-1);
         } else if matches!(self.modal, Some(AppModal::SessionPicker(_))) {
@@ -49,6 +51,8 @@ impl App {
     pub(super) fn scroll_down_by(&mut self, lines: usize) {
         if matches!(self.modal, Some(AppModal::ModelPicker(_))) {
             self.move_model_picker_selection(1);
+        } else if matches!(self.modal, Some(AppModal::EffortPicker(_))) {
+            self.move_effort_picker_selection(1);
         } else if matches!(self.modal, Some(AppModal::ProviderPicker(_))) {
             self.move_provider_picker_selection(1);
         } else if matches!(self.modal, Some(AppModal::SessionPicker(_))) {
