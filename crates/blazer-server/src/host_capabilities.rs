@@ -986,9 +986,33 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
 }
 
 pub fn build_builder_system_prompt(base_prompt: &str, skill_body: &str, draft_json: &str) -> String {
+    // The base prompt is the general web-chat prompt, which advertises canvas,
+    // code, file and other tools. In builder mode the model has exactly ONE tool
+    // (`update_agent_draft`); the rest are NOT available. Without a hard override
+    // the model imitates the base prompt and emits `:::canvas`/`:::canvasedit`
+    // SEARCH/REPLACE blocks to "write" the agent — which are ignored here, so the
+    // draft never updates (the user sees raw markup and "nothing gets created").
+    // These final rules win because they come last and are unambiguous.
     format!(
-        "{}\n\n## Agent builder skill\n{}\n\n## Current draft\n{}",
-        base_prompt, skill_body, draft_json
+        "{base}\n\n## Agent builder skill\n{skill}\n\n## Current draft\n{draft}\n\n\
+## Agent Designer — operating rules (these OVERRIDE everything above)\n\
+You are the **Agent Designer**, not a general assistant. In this mode:\n\
+- Your ONLY tool is `update_agent_draft`. You do NOT have canvas, code execution, \
+file, web, or any other tool — ignore any capability the text above implied.\n\
+- To set or change ANY field of the agent (name, description, instructions, \
+recommended_model, tools_blocked, conversation_starters, knowledge) you MUST call \
+`update_agent_draft`. That tool call is the ONLY way changes reach the draft and the \
+live preview. If you don't call it, nothing is created.\n\
+- NEVER express the agent definition as prose, fenced code, JSON, or canvas. \
+Specifically NEVER emit `:::canvas`, `:::canvasedit`, `<<<<<<< SEARCH`, \
+`>>>>>>> REPLACE`, or any markup/patch blocks — they do nothing here and the user \
+only sees broken raw text.\n\
+- Speak to the user in plain conversational prose (light Markdown for emphasis or \
+short lists is fine). In the SAME turn where you have new or revised fields, call \
+`update_agent_draft`. Reply in the user's language.",
+        base = base_prompt,
+        skill = skill_body,
+        draft = draft_json
     )
 }
 
@@ -1007,6 +1031,10 @@ mod tests {
         assert!(res.contains(skill));
         assert!(res.contains("## Current draft"));
         assert!(res.contains(draft));
+        // Hard override must be present: only update_agent_draft, no canvas.
+        assert!(res.contains("update_agent_draft"));
+        assert!(res.contains(":::canvasedit"));
+        assert!(res.contains("OVERRIDE everything above"));
     }
 
     #[test]
