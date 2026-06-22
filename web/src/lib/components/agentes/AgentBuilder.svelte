@@ -805,51 +805,68 @@
   .chat-msg.assistant .msg-content {
     background: var(--surface-2); border-bottom-left-radius: 4px;
   }
-  /* Rendered markdown inside builder/preview bubbles (content is @html). */
-  .msg-content :global(strong) { font-weight: 700; }
-  .msg-content :global(em) { font-style: italic; }
-  .msg-content :global(h1),
-  .msg-content :global(h2),
-  .msg-content :global(h3) {
-    margin: 8px 0 4px; font-size: 13px; font-weight: 700; line-height: 1.3;
-  }
-  .msg-content :global(ul) { margin: 4px 0; padding-left: 18px; }
-  .msg-content :global(li) { margin: 2px 0; }
-  .msg-content :global(a) { color: var(--accent); text-decoration: underline; }
+  /* Rendered markdown — SAME treatment as the normal chat (mirrors ChatView's
+     .msg-wrap :global(...) rules so Diseñador/Preview look identical to it). */
   .msg-content :global(code) {
-    font-family: var(--font-mono, monospace); font-size: 12px;
-    background: rgba(127, 127, 127, 0.18); padding: 1px 4px; border-radius: 4px;
+    background: rgba(155, 135, 255, 0.1); color: var(--accent);
+    padding: 2px 5px; border-radius: 4px; font-family: var(--font-mono); font-size: 0.88em;
   }
   .msg-content :global(pre) {
-    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
-    padding: 8px 10px; overflow-x: auto; margin: 6px 0;
+    background: var(--bg); border: 1px solid var(--border);
+    border-radius: 0 0 var(--r-sm) var(--r-sm);
+    padding: 12px; font-family: var(--font-mono); font-size: 12.5px;
+    overflow-x: auto; line-height: 1.5;
   }
-  .msg-content :global(pre code) { background: none; padding: 0; }
+  .msg-content :global(pre code) {
+    background: transparent; color: var(--text-2); padding: 0; border-radius: 0;
+  }
   .msg-content :global(.pre-lang) {
-    display: flex; justify-content: space-between; align-items: center;
-    font-size: 10.5px; color: var(--text-3); margin: 6px 0 -2px;
+    background: var(--surface); border: 1px solid var(--border); border-bottom: none;
+    border-radius: var(--r-sm) var(--r-sm) 0 0;
+    padding: 4px 8px 4px 12px; font-size: 11px; font-family: var(--font-mono); color: var(--text-3);
+    text-transform: uppercase; font-weight: 600; letter-spacing: 0.05em;
+    margin-top: 10px; width: 100%;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
   }
+  .msg-content :global(.code-copy) {
+    display: inline-flex; align-items: center; gap: 5px;
+    background: transparent; border: 1px solid var(--border); border-radius: 6px;
+    padding: 2px 8px; cursor: pointer; color: var(--text-3);
+    font-family: var(--font-mono); font-size: 10px; font-weight: 600;
+    text-transform: none; letter-spacing: 0; line-height: 1.4;
+  }
+  .msg-content :global(.code-copy:hover) {
+    color: var(--text); border-color: var(--accent); background: rgba(155, 135, 255, 0.08);
+  }
+  .msg-content :global(.code-copy svg) { flex-shrink: 0; }
+  .msg-content :global(ul), .msg-content :global(ol) { padding-left: 24px; margin: 4px 0; }
+  .msg-content :global(li) { margin-bottom: 3px; line-height: 1.55; }
   .msg-content :global(blockquote) {
-    margin: 4px 0; padding-left: 10px; border-left: 2px solid var(--border);
-    color: var(--text-2);
+    border-left: 3px solid rgba(155, 135, 255, 0.4);
+    padding-left: 12px; margin: 6px 0; color: var(--text-3); font-style: italic;
   }
-  .msg-content :global(hr.md-hr) {
-    border: none; border-top: 1px solid var(--border); margin: 8px 0;
+  .msg-content :global(h1), .msg-content :global(h2), .msg-content :global(h3) {
+    margin: 10px 0 5px; color: var(--text); font-weight: 600;
   }
-  .msg-content :global(table) { border-collapse: collapse; font-size: 12px; margin: 6px 0; }
-  .msg-content :global(th),
-  .msg-content :global(td) {
-    border: 1px solid var(--border); padding: 3px 8px; text-align: left;
+  .msg-content :global(h1) { font-size: 1.25em; }
+  .msg-content :global(h2) { font-size: 1.15em; }
+  .msg-content :global(h3) { font-size: 1.05em; }
+  .msg-content :global(.table-wrap) {
+    overflow-x: auto; margin: 8px 0; border-radius: var(--r-sm); border: 1px solid var(--border);
   }
-  /* User bubble has accent background — keep code/links readable. */
-  .chat-msg.user .msg-content :global(code) { background: rgba(255, 255, 255, 0.2); }
+  .msg-content :global(table) { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .msg-content :global(th), .msg-content :global(td) {
+    padding: 8px 12px; border: 1px solid var(--border); text-align: left;
+  }
+  .msg-content :global(th) { background: var(--surface); font-weight: 600; color: var(--text-2); }
+  .msg-content :global(a) { color: var(--accent); text-decoration: none; }
+  .msg-content :global(a:hover) { text-decoration: underline; }
+  /* User bubble is solid accent → keep inline code/links legible on it. */
+  .chat-msg.user .msg-content :global(code) { background: rgba(255, 255, 255, 0.18); color: #fff; }
   .chat-msg.user .msg-content :global(a) { color: #fff; }
-  /* Thinking bubble also renders markdown now. */
-  .thinking-content :global(strong) { font-weight: 700; font-style: normal; }
-  .thinking-content :global(code) {
-    font-family: var(--font-mono, monospace); font-style: normal;
-    background: rgba(127, 127, 127, 0.18); padding: 1px 4px; border-radius: 4px;
-  }
+  /* Thinking bubble is italic — neutralise italic on code/strong so they read right. */
+  .thinking-content :global(strong) { font-style: normal; }
+  .thinking-content :global(code) { font-style: normal; }
   .typing { color: var(--text-3); font-style: italic; }
 
   .chat-input-wrap {
