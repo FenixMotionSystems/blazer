@@ -122,6 +122,9 @@ pub struct BackendRoutesView {
     pub oracle: BackendRouteView,
     pub ocr: BackendRouteView,
     pub title: BackendRouteView,
+    /// Dedicated embeddings (RAG) route. `None` when no embeddings provider is
+    /// configured — embeddings has no chat fallback, so it can be absent.
+    pub embeddings: Option<BackendRouteView>,
 }
 
 pub fn chat_selectable_providers(
@@ -131,12 +134,17 @@ pub fn chat_selectable_providers(
     for p in &mut providers {
         let is_ocr_only = p.id == routes.ocr.provider_id;
         let is_title_only = p.id == routes.title.provider_id;
+        let is_embeddings_only = routes
+            .embeddings
+            .as_ref()
+            .is_some_and(|e| p.id == e.provider_id);
         let is_used_elsewhere = p.id == routes.agent.provider_id
             || p.id == routes.fim.provider_id
             || p.id == routes.vision.provider_id
             || p.id == routes.oracle.provider_id;
 
-        p.chat_selectable = !((is_ocr_only || is_title_only) && !is_used_elsewhere);
+        p.chat_selectable =
+            !((is_ocr_only || is_title_only || is_embeddings_only) && !is_used_elsewhere);
     }
     providers
 }
@@ -558,8 +566,7 @@ impl BackendManager {
     /// Granite embedder when the route leaves it unset (still configurable).
     pub async fn embeddings_provider_handle(&self) -> Result<BackendProviderHandle> {
         let configured = self.embeddings_provider_id.read().await.clone();
-        let resolved =
-            configured.ok_or_else(|| anyhow!("no embeddings provider configured"))?;
+        let resolved = configured.ok_or_else(|| anyhow!("no embeddings provider configured"))?;
         let model = self
             .embeddings_model
             .read()
@@ -641,6 +648,9 @@ impl BackendManager {
 
         let ocr_handle = self.ocr_provider_handle().await?;
         let title_handle = self.title_provider_handle().await?;
+        // Embeddings has no chat fallback: absent when unconfigured.
+        let configured_embeddings_provider_id = self.embeddings_provider_id.read().await.clone();
+        let embeddings_handle = self.embeddings_provider_handle().await.ok();
 
         let routes_view = BackendRoutesView {
             agent: Self::route_view("agent", None, &routes.agent),
@@ -659,16 +669,11 @@ impl BackendManager {
                 routes.configured_oracle_provider_id.clone(),
                 &routes.oracle,
             ),
-            ocr: Self::route_view(
-                "ocr",
-                configured_ocr_provider_id.clone(),
-                &ocr_handle,
-            ),
-            title: Self::route_view(
-                "title",
-                configured_title_provider_id.clone(),
-                &title_handle,
-            ),
+            ocr: Self::route_view("ocr", configured_ocr_provider_id.clone(), &ocr_handle),
+            title: Self::route_view("title", configured_title_provider_id.clone(), &title_handle),
+            embeddings: embeddings_handle.as_ref().map(|h| {
+                Self::route_view("embeddings", configured_embeddings_provider_id.clone(), h)
+            }),
         };
 
         let views = chat_selectable_providers(views, &routes_view);
@@ -1873,16 +1878,10 @@ mod tests {
         // Routes should survive the restart.
         assert_eq!(view.configured_vision_provider_id.as_deref(), Some("beta"));
         assert_eq!(view.configured_ocr_provider_id.as_deref(), Some("beta"));
-        assert_eq!(
-            view.configured_title_provider_id.as_deref(),
-            Some("alpha")
-        );
+        assert_eq!(view.configured_title_provider_id.as_deref(), Some("alpha"));
         assert_eq!(view.configured_vision_model.as_deref(), Some("glm-4.6v"));
         assert_eq!(view.configured_ocr_model.as_deref(), Some("glm-ocr"));
-        assert_eq!(
-            view.configured_title_model.as_deref(),
-            Some("gemma-title")
-        );
+        assert_eq!(view.configured_title_model.as_deref(), Some("gemma-title"));
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);
@@ -1909,6 +1908,7 @@ mod tests {
             oracle: route_view("oracle-model"),
             ocr: route_view("ocr-only-model"),
             title: route_view("title-only-model"),
+            embeddings: Some(route_view("embeddings-only-model")),
         };
 
         let make_provider = |id: &str| BackendProviderView {
@@ -1934,6 +1934,7 @@ mod tests {
             make_provider("main-agent"),
             make_provider("ocr-only-model"),
             make_provider("title-only-model"),
+            make_provider("embeddings-only-model"),
             make_provider("unused-model"),
         ];
 
@@ -1947,6 +1948,12 @@ mod tests {
 
         let title_only = result.iter().find(|p| p.id == "title-only-model").unwrap();
         assert!(!title_only.chat_selectable);
+
+        let embeddings_only = result
+            .iter()
+            .find(|p| p.id == "embeddings-only-model")
+            .unwrap();
+        assert!(!embeddings_only.chat_selectable);
 
         let unused = result.iter().find(|p| p.id == "unused-model").unwrap();
         assert!(unused.chat_selectable);
