@@ -1306,7 +1306,11 @@ async fn main() -> Result<()> {
         .route(
             "/api/projects/:slug/knowledge",
             get(agentes::list_knowledge_handler)
-                .post(agentes::upload_knowledge_handler),
+                // Knowledge docs (PDF/docx/…) routinely exceed Axum's 2 MB default
+                // body cap, which would silently 413 the upload. Match the 128 MB
+                // used by the attachments route.
+                .post(agentes::upload_knowledge_handler)
+                .layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
         )
         .layer(middleware::from_fn_with_state(
             accounts.clone(),
