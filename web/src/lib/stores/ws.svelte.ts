@@ -1176,15 +1176,22 @@ function handleMessage(msg: Record<string, unknown>): void {
       // (non-bubble) "session compacted" marker into the transcript.
       if (msgSessionId) {
         app.compactingSessions.delete(msgSessionId);
-        const buf = (app.chatMessages[msgSessionId] ??= []);
-        buf.push({
+        const marker = {
           id: crypto.randomUUID(),
           role: 'assistant',
           content: copyFor(app.locale).sessionCompacted,
           timestamp: new Date().toISOString(),
           done: true,
           kind: 'compaction',
-        } as any);
+        };
+        // The foreground session renders from app.messages (a working copy that
+        // is only synced back to chatMessages on save), so push there when it's
+        // active; background sessions read straight from chatMessages.
+        if (isForegroundSession) {
+          app.messages.push(marker as any);
+        } else {
+          (app.chatMessages[msgSessionId] ??= []).push(marker as any);
+        }
       }
       break;
     }
@@ -1198,7 +1205,10 @@ function handleMessage(msg: Record<string, unknown>): void {
 
     case 'error': {
       flushStreamNow();
-      if (msgSessionId) app.generatingSessions.delete(msgSessionId);
+      if (msgSessionId) {
+        app.generatingSessions.delete(msgSessionId);
+        app.compactingSessions.delete(msgSessionId);
+      }
       if (!isActiveSession) break;
       if (isBuilderSession) {
         ws.builderGenerating = false;
