@@ -1228,7 +1228,13 @@ async fn main() -> Result<()> {
         .route("/api/sessions/:id", delete(delete_session_handler))
         .route("/api/sessions/:id/export", get(export_session_handler))
         .route("/api/sessions/:id/rename", post(rename_session_handler))
-        .route("/api/sessions/import", post(import_session_handler))
+        .route(
+            "/api/sessions/import",
+            // Session archives carry attachments and routinely exceed Axum's 2 MB
+            // default (the handler itself allows up to 512 MB unpacked). Without
+            // this the import silently 413'd. Match push_sync.
+            post(import_session_handler).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
+        )
         // Memory API (shared memory as virtual remote folder).
         .route("/api/memory", get(memory_api::index_handler))
         .route(
