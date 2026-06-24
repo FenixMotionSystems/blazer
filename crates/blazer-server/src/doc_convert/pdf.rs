@@ -1,8 +1,15 @@
 use crate::doc_convert::ConvertOutcome;
 
 pub fn pdf_to_text(bytes: &[u8]) -> ConvertOutcome {
-    match pdf_extract::extract_text_from_mem(bytes) {
-        Ok(text) => {
+    // pdf-extract doesn't just return Err on bad input — it PANICS on a fair
+    // number of malformed / edge-case PDFs (unsupported encodings, broken content
+    // streams, …). A plain match would let that unwind out of the upload handler
+    // (500) instead of degrading gracefully. Catch the unwind and fall back to OCR.
+    let extracted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pdf_extract::extract_text_from_mem(bytes)
+    }));
+    match extracted {
+        Ok(Ok(text)) => {
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 ConvertOutcome::NeedsOcr
@@ -10,7 +17,8 @@ pub fn pdf_to_text(bytes: &[u8]) -> ConvertOutcome {
                 ConvertOutcome::Text(trimmed.to_string())
             }
         }
-        Err(_) => ConvertOutcome::NeedsOcr,
+        // Err(_) = pdf-extract returned an error; Outer Err = it panicked.
+        Ok(Err(_)) | Err(_) => ConvertOutcome::NeedsOcr,
     }
 }
 
