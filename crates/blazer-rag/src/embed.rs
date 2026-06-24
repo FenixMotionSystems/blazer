@@ -26,6 +26,10 @@ struct EmbeddingResponse {
 #[derive(serde::Deserialize)]
 struct EmbeddingData {
     embedding: Vec<f32>,
+    /// OpenAI-style providers return `data` sorted by `index`, but not all
+    /// guarantee it — we sort defensively so vectors stay aligned with inputs.
+    #[serde(default)]
+    index: usize,
 }
 
 /// Build the embeddings endpoint URL, mirroring blazer's chat client: `/v1` is
@@ -70,7 +74,34 @@ impl Embedder for HttpEmbedder {
         let response = request.send().await?.error_for_status()?;
         let body: EmbeddingResponse = response.json().await?;
 
-        Ok(body.data.into_iter().map(|d| d.embedding).collect())
+        if body.data.len() != texts.len() {
+            anyhow::bail!(
+                "embeddings provider returned {} vectors for {} inputs",
+                body.data.len(),
+                texts.len()
+            );
+        }
+
+        let mut data = body.data;
+        data.sort_by_key(|d| d.index);
+        let embeddings: Vec<Vec<f32>> = data.into_iter().map(|d| d.embedding).collect();
+
+        // The LanceDB schema is a fixed-size list of `self.dim`. A vector of any
+        // other length fails the Arrow batch build with a cryptic error (or, if it
+        // happens to divide evenly, silently misaligns). Fail loudly at the source.
+        for (i, e) in embeddings.iter().enumerate() {
+            if e.len() != self.dim {
+                anyhow::bail!(
+                    "embeddings provider returned dim {} but the store expects {} \
+                     (vector {}); set the RAG dim to match the embeddings model",
+                    e.len(),
+                    self.dim,
+                    i
+                );
+            }
+        }
+
+        Ok(embeddings)
     }
 
     fn dim(&self) -> usize {
