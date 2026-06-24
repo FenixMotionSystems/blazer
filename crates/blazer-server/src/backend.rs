@@ -483,9 +483,12 @@ impl BackendManager {
         if let Some(model) = fim_model.filter(|m| !m.is_empty()) {
             fim.config.model_name = Some(model);
         }
+        // Vision falls back to the ACTIVE provider (the big LLM), not FIM — a FIM
+        // (code-completion) model has no vision, so routing vision there made no
+        // sense. If the active provider also lacks vision, the agent loop's
+        // capability check simply doesn't expose the vision tool (= "no vision").
         let resolved_vision_id = configured_vision_provider_id
             .clone()
-            .or_else(|| configured_fim_provider_id.clone())
             .unwrap_or_else(|| active_id.clone());
         let mut vision = Self::provider_handle_from_map(&providers, &resolved_vision_id)?;
         if let Some(model) = vision_model.filter(|m| !m.is_empty()) {
