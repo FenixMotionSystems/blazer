@@ -315,10 +315,26 @@ async fn run_coder_job_pipeline(
         .args(["add", "."])
         .status()?;
 
-    Command::new("git")
+    // A4: if the agent made no file changes, `git commit` exits non-zero
+    // ("nothing to commit") — but .status() doesn't fail on non-zero, so the old
+    // code pushed an empty branch and reported a "completed" PR/compare URL with
+    // no diff. Detect a clean staged tree and stop with a clear message instead.
+    let staged_clean = Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["diff", "--cached", "--quiet"])
+        .status()?
+        .success();
+    if staged_clean {
+        anyhow::bail!("The agent made no file changes — nothing to commit or push.");
+    }
+
+    let commit_status = Command::new("git")
         .current_dir(&repo_dir)
         .args(["commit", "-m", &format!("blazer: completed job {}", job_id)])
         .status()?;
+    if !commit_status.success() {
+        anyhow::bail!("git commit failed (no changes staged or commit error).");
+    }
 
     // Push with the same env-injected auth (origin is the token-free URL, so the
     // header must be supplied again here).
