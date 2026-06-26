@@ -147,6 +147,18 @@ pub enum ClientMessage {
     CancelCoderJob {
         session_id: String,
     },
+    /// Send a clarification/pointer to a RUNNING coder job without stopping it.
+    /// Injected as a user turn at the agent's next iteration boundary.
+    SteerCoderJob {
+        session_id: String,
+        text: String,
+    },
+    /// Answer a question the coder agent asked (AskUserQuestion). Delivered to the
+    /// agent as a UserInputResponse so it resumes from where it blocked.
+    AnswerCoderQuestion {
+        session_id: String,
+        answer: String,
+    },
 
     // GitHub OAuth (Device Flow)
     /// Initiate GitHub Device Flow — server returns GithubDeviceCode.

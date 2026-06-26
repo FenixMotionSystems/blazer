@@ -4869,6 +4869,23 @@ async fn handle_client_message(
                                                 .unwrap_or_default(),
                                             ));
                                         }
+                                        Some(coder::CoderJobStatus::Cancelled) => {
+                                            // User stopped it. Terminal but not an
+                                            // error and not a PR — flip the UI out of
+                                            // "running" (the "[stopped]" progress line
+                                            // already explained what happened).
+                                            let _ = tx_fwd.send(WsMessage::Text(
+                                                serde_json::to_string(
+                                                    &ServerMessage::CoderJobDone {
+                                                        session_id: session_id_fwd,
+                                                        job_id: job_id_fwd,
+                                                        pr_url: None,
+                                                        branch: agent_branch,
+                                                    },
+                                                )
+                                                .unwrap_or_default(),
+                                            ));
+                                        }
                                         _ => {}
                                     }
                                     break;
@@ -4893,16 +4910,42 @@ async fn handle_client_message(
         }
 
         ClientMessage::CancelCoderJob { session_id } => {
-            let jobs = state.coder_manager.jobs.read().await;
-            let job_id = jobs
-                .values()
-                .find(|j| j.session_id == session_id)
-                .map(|j| j.id.clone());
-            drop(jobs);
-            if let Some(id) = job_id {
-                let mut jobs = state.coder_manager.jobs.write().await;
-                if let Some(j) = jobs.get_mut(&id) {
+            // Hard stop: actually signal the running agent loop (the old code only
+            // painted the status, leaving the loop running). The pipeline confirms
+            // CoderJobStatus::Cancelled when it observes the cancel and leaves the
+            // worktree on disk (no commit/push).
+            let mut jobs = state.coder_manager.jobs.write().await;
+            if let Some(j) = jobs.values_mut().find(|j| j.session_id == session_id) {
+                if let Some(c) = &j.cancel {
+                    c.cancel();
+                }
+                if let Some(tx) = &j.host_tx {
+                    let _ = tx.send(blazer_core::protocol::HostMessage::Cancel);
+                }
+                if matches!(
+                    j.status,
+                    coder::CoderJobStatus::Running | coder::CoderJobStatus::Cloning
+                ) {
                     j.status = coder::CoderJobStatus::Cancelled;
+                }
+            }
+        }
+        ClientMessage::SteerCoderJob { session_id, text } => {
+            // Clarification while running — injected as a user turn at the agent's
+            // next iteration boundary, without interrupting the current step.
+            let jobs = state.coder_manager.jobs.read().await;
+            if let Some(j) = jobs.values().find(|j| j.session_id == session_id) {
+                if let Some(tx) = &j.injection_tx {
+                    let _ = tx.send(text);
+                }
+            }
+        }
+        ClientMessage::AnswerCoderQuestion { session_id, answer } => {
+            // The user answered the agent's AskUserQuestion → unblock it.
+            let jobs = state.coder_manager.jobs.read().await;
+            if let Some(j) = jobs.values().find(|j| j.session_id == session_id) {
+                if let Some(tx) = &j.host_tx {
+                    let _ = tx.send(blazer_core::protocol::HostMessage::UserInputResponse(answer));
                 }
             }
         }
@@ -5769,7 +5812,19 @@ async fn cancel_coder_job_handler(
 ) -> impl IntoResponse {
     let mut jobs = state.coder_manager.jobs.write().await;
     if let Some(job) = jobs.get_mut(&id) {
-        job.status = coder::CoderJobStatus::Cancelled;
+        // Actually stop the running loop, not just paint the status.
+        if let Some(c) = &job.cancel {
+            c.cancel();
+        }
+        if let Some(tx) = &job.host_tx {
+            let _ = tx.send(blazer_core::protocol::HostMessage::Cancel);
+        }
+        if matches!(
+            job.status,
+            coder::CoderJobStatus::Running | coder::CoderJobStatus::Cloning
+        ) {
+            job.status = coder::CoderJobStatus::Cancelled;
+        }
         StatusCode::OK.into_response()
     } else {
         StatusCode::NOT_FOUND.into_response()

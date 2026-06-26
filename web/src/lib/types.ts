@@ -174,6 +174,9 @@ export interface CoderJob {
   model?: string;
   pr_url?: string;
   agentMessages: string[];
+  /** Set when the agent asked a question (AskUserQuestion) and is waiting for an
+   *  answer. The input switches to "answer" mode; cleared once answered. */
+  pendingQuestion?: string | null;
 }
 
 export type AgentStatus = 'idle' | 'running' | 'paused' | 'error' | 'done';

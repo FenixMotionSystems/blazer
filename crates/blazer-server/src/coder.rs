@@ -7,7 +7,10 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
+
+use blazer_core::protocol::HostMessage;
 
 use blazer_common::{
     build_system_prompt_with_workspace, llm::create_provider, llm::ProviderConfig,
@@ -32,6 +35,17 @@ pub struct CoderJob {
     pub created_at: DateTime<Utc>,
     #[serde(skip)]
     pub progress_tx: Option<broadcast::Sender<String>>,
+    /// Cancels the running agent loop (hard stop — leaves the worktree on disk).
+    #[serde(skip)]
+    pub cancel: Option<CancellationToken>,
+    /// Injects a clarification as a user turn at the next iteration boundary,
+    /// WITHOUT interrupting the agent.
+    #[serde(skip)]
+    pub injection_tx: Option<mpsc::UnboundedSender<String>>,
+    /// Host control channel: delivers Cancel and answers to AskUserQuestion
+    /// (UserInputResponse) to the running agent.
+    #[serde(skip)]
+    pub host_tx: Option<mpsc::UnboundedSender<HostMessage>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -69,6 +83,12 @@ pub async fn launch_coder_job(
     let agent_branch = format!("blazer-auto-{}", job_id.chars().take(8).collect::<String>());
     let (progress_tx, progress_rx) = broadcast::channel::<String>(512);
 
+    // Interactive control handles (Stop / clarify / answer-question). The job
+    // keeps the senders; the receivers are moved into the agent loop.
+    let cancel = CancellationToken::new();
+    let (injection_tx, injection_rx) = mpsc::unbounded_channel::<String>();
+    let (host_tx, host_rx) = mpsc::unbounded_channel::<HostMessage>();
+
     let job = CoderJob {
         id: job_id.clone(),
         session_id: session_id.clone(),
@@ -78,6 +98,9 @@ pub async fn launch_coder_job(
         status: CoderJobStatus::Cloning,
         created_at: Utc::now(),
         progress_tx: Some(progress_tx.clone()),
+        cancel: Some(cancel.clone()),
+        injection_tx: Some(injection_tx),
+        host_tx: Some(host_tx),
     };
 
     state
@@ -109,6 +132,9 @@ pub async fn launch_coder_job(
             token_c,
             provider_override,
             tx_c.clone(),
+            cancel,
+            injection_rx,
+            host_rx,
         )
         .await
         {
@@ -138,6 +164,9 @@ async fn run_coder_job_pipeline(
     token: String,
     provider_override: Option<ProviderConfig>,
     progress_tx: broadcast::Sender<String>,
+    cancel: CancellationToken,
+    injection_rx: mpsc::UnboundedReceiver<String>,
+    host_rx: mpsc::UnboundedReceiver<HostMessage>,
 ) -> Result<()> {
     info!("Starting Coder Job: {} -> {}", repo, agent_branch);
 
@@ -260,7 +289,13 @@ async fn run_coder_job_pipeline(
         .tool_runtime_hint(host_capabilities_prompt_hint)
         .host_capabilities_manifest(host_manifest_str)
         .system_prompt(system_prompt)
-        .with_ask_user_tool_enabled(false)
+        // Interactive controls: Stop (cancel token + host Cancel), clarifications
+        // (injection channel, non-interrupting), and the agent asking the user
+        // (ask tool + host UserInputResponse).
+        .cancel_token(cancel.clone())
+        .injection_receiver(injection_rx)
+        .host_message_receiver(host_rx)
+        .with_ask_user_tool_enabled(true)
         .use_builtin_agent("build")
         .session_id(session_id.clone())
         .exa_api_key(state.backend.resolve_exa_api_key(&state.config.tools))
@@ -344,6 +379,21 @@ async fn run_coder_job_pipeline(
                 flush_text(&mut text_buf, &progress_tx);
                 let _ = progress_tx.send(format!("[tool:{}]", tool_name));
             }
+            blazer_core::AgentMessage::AskUserQuestion {
+                question, options, ..
+            } => {
+                // The agent is now BLOCKED awaiting an answer (delivered as a
+                // UserInputResponse via host_tx). Surface the question to the web so
+                // the user can reply in the input box.
+                flush_think(&mut think_buf, &progress_tx);
+                flush_text(&mut text_buf, &progress_tx);
+                let mut q = question.clone();
+                if !options.is_empty() {
+                    q.push_str("\n\nOpciones: ");
+                    q.push_str(&options.join(" · "));
+                }
+                let _ = progress_tx.send(format!("[ask:{}]", q));
+            }
             blazer_core::AgentMessage::ResponseComplete { .. } => {
                 flush_think(&mut think_buf, &progress_tx);
                 flush_text(&mut text_buf, &progress_tx);
@@ -354,6 +404,28 @@ async fn run_coder_job_pipeline(
             }
             _ => {}
         }
+    }
+
+    // Hard stop: the user pressed Stop. Leave the worktree on disk exactly as the
+    // agent left it (changes preserved for a later resume/redirect) — do NOT
+    // commit, push, or open a PR. Mirrors the TUI: stop in place, work is on "its
+    // disk".
+    if cancel.is_cancelled() {
+        {
+            let mut w = state.coder_manager.jobs.write().await;
+            if let Some(j) = w.get_mut(&job_id) {
+                j.status = CoderJobStatus::Cancelled;
+            }
+        }
+        let _ = progress_tx.send(
+            "[stopped] Parado. Tus cambios quedan en el worktree del server, listos para retomar o redirigir.".to_string(),
+        );
+        info!(
+            "Coder job {} stopped by user; worktree left at {}",
+            job_id,
+            repo_dir.display()
+        );
+        return Ok(());
     }
 
     // Git commit and push

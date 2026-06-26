@@ -1,9 +1,34 @@
 <script lang="ts">
   import type { CoderJob } from '$lib/types';
   import { escHtml } from '$lib/markdown';
+  import { cancelCoderJob, steerCoderJob, answerCoderQuestion } from '$lib/stores/ws.svelte';
 
   interface Props { job: CoderJob }
   let { job }: Props = $props();
+
+  const isRunning = $derived(job.status === 'running' || job.status === 'cloning');
+
+  let draft = $state('');
+  function submit() {
+    const text = draft.trim();
+    if (!text) return;
+    if (job.pendingQuestion) {
+      answerCoderQuestion(job.session_id, text);
+      job.pendingQuestion = null;
+    } else {
+      steerCoderJob(job.session_id, text);
+    }
+    draft = '';
+  }
+  function onKeydown(e: KeyboardEvent) {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      submit();
+    }
+  }
+  function stop() {
+    cancelCoderJob(job.session_id);
+  }
 
   function render(text: string): string {
     // Agent messages are untrusted (they can echo command/web output the agent
@@ -21,10 +46,16 @@
   type Entry =
     | { type: 'tool'; name: string }
     | { type: 'think'; text: string }
+    | { type: 'ask'; text: string }
+    | { type: 'stopped'; text: string }
     | { type: 'text'; text: string };
   function classify(raw: string): Entry {
     const tool = raw.match(/^\[tool:(.+)\]$/);
     if (tool) return { type: 'tool', name: tool[1] };
+    const ask = raw.match(/^\[ask:([\s\S]*)\]$/);
+    if (ask) return { type: 'ask', text: ask[1].trim() };
+    const stopped = raw.match(/^\[stopped\]\s*([\s\S]*)$/);
+    if (stopped) return { type: 'stopped', text: stopped[1].trim() };
     const think = raw.match(/^<think>([\s\S]*)<\/think>$/);
     if (think) return { type: 'think', text: think[1].trim() };
     return { type: 'text', text: raw };
@@ -80,6 +111,15 @@
             </div>
           </div>
         </div>
+      {:else if entry.type === 'ask'}
+        <div class="ask-card">
+          <div class="ask-label">❓ El agente pregunta</div>
+          <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+          <p>{@html render(entry.text)}</p>
+          <div class="ask-hint">Responde abajo para que continúe.</div>
+        </div>
+      {:else if entry.type === 'stopped'}
+        <div class="stopped-card">⏹ {entry.text}</div>
       {:else}
         <div class="amsg">
           <div class="amsg-ava">⚡</div>
@@ -113,6 +153,27 @@
       <div class="error-card">{job.status.message}</div>
     {/if}
   </div>
+
+  {#if isRunning}
+    <div class="log-input" class:asking={!!job.pendingQuestion}>
+      <textarea
+        bind:value={draft}
+        onkeydown={onKeydown}
+        rows="1"
+        placeholder={job.pendingQuestion
+          ? 'Responde a la pregunta del agente…'
+          : 'Mándale una aclaración o redirígelo (sin pararlo)…'}
+      ></textarea>
+      <div class="log-input-actions">
+        <button class="stop-btn" onclick={stop} title="Parar el job (deja los cambios en el server)">
+          ⏹ Parar
+        </button>
+        <button class="send-btn" onclick={submit} disabled={!draft.trim()}>
+          {job.pendingQuestion ? 'Responder' : 'Enviar'}
+        </button>
+      </div>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -240,4 +301,49 @@
   background: rgba(239,68,68,0.06); border: 1px solid rgba(239,68,68,0.2);
   color: #f87171; font-size: 12.5px;
 }
+
+/* Agent asked the user a question. */
+.ask-card {
+  padding: 12px 15px; border-radius: 10px;
+  background: color-mix(in srgb, var(--accent-soft) 70%, transparent);
+  border: 1px solid rgba(124,106,247,0.4);
+  align-self: stretch;
+}
+.ask-label { font-size: 11px; color: var(--accent); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 5px; }
+.ask-card p { margin: 0; font-size: 13px; line-height: 1.55; color: var(--text); white-space: pre-wrap; }
+.ask-hint { margin-top: 6px; font-size: 11.5px; color: var(--text-3); }
+
+/* Job stopped by the user. */
+.stopped-card {
+  padding: 10px 14px; border-radius: 8px;
+  background: color-mix(in srgb, var(--surface-2) 60%, transparent);
+  border: 1px dashed var(--border);
+  color: var(--text-2); font-size: 12.5px; align-self: stretch;
+}
+
+/* Input footer — chat-style steering / answering. */
+.log-input {
+  flex-shrink: 0; border-top: 1px solid var(--border);
+  padding: 10px 14px; display: flex; flex-direction: column; gap: 8px;
+  background: var(--bg);
+}
+.log-input.asking { border-top-color: rgba(124,106,247,0.45); }
+.log-input textarea {
+  width: 100%; resize: none; max-height: 120px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: 8px; padding: 9px 11px;
+  color: var(--text); font-size: 13px; font-family: inherit; line-height: 1.5;
+}
+.log-input textarea:focus { outline: none; border-color: rgba(124,106,247,0.5); }
+.log-input-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.stop-btn, .send-btn {
+  padding: 6px 14px; border-radius: 7px; font-size: 12.5px; font-weight: 500;
+  cursor: pointer; border: 1px solid var(--border); background: transparent;
+  color: var(--text-2); transition: all 0.15s ease;
+}
+.stop-btn { margin-right: auto; color: #f87171; border-color: rgba(239,68,68,0.3); }
+.stop-btn:hover { background: rgba(239,68,68,0.1); }
+.send-btn { background: var(--accent); border-color: var(--accent); color: #fff; }
+.send-btn:hover:not(:disabled) { filter: brightness(1.08); }
+.send-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 </style>

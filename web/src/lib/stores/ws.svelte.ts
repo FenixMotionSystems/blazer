@@ -466,6 +466,25 @@ export function sendRuntimeContext(content: string): void {
   });
 }
 
+// ── Coder job controls (stop / clarify / answer) ───────────────────────────
+
+/** Hard-stop a running coder job. Leaves the worktree on the server as-is. */
+export function cancelCoderJob(sessionId: string): void {
+  sendSocketMessage({ type: 'cancel_coder_job', session_id: sessionId });
+}
+
+/** Send a clarification/pointer to a running job without stopping it. */
+export function steerCoderJob(sessionId: string, text: string): void {
+  if (!text.trim()) return;
+  sendSocketMessage({ type: 'steer_coder_job', session_id: sessionId, text });
+}
+
+/** Answer a question the agent asked (AskUserQuestion). */
+export function answerCoderQuestion(sessionId: string, answer: string): void {
+  if (!answer.trim()) return;
+  sendSocketMessage({ type: 'answer_coder_question', session_id: sessionId, answer });
+}
+
 export function requestSessionList(): void {
   sendSocketMessage({ type: 'list_sessions', surface: 'web' });
 }
@@ -1297,6 +1316,11 @@ function handleMessage(msg: Record<string, unknown>): void {
         // actually watch what the agent does.
         if (text) {
           job.agentMessages = [...job.agentMessages, text];
+          // `[ask:…]` = the agent asked a question and is now blocked. Flip the
+          // input into "answer" mode so the next submit goes back as the answer.
+          if (text.startsWith('[ask:') && text.endsWith(']')) {
+            job.pendingQuestion = text.slice(5, -1);
+          }
         }
         if (job.status === 'cloning') job.status = 'running';
       }
@@ -1307,13 +1331,17 @@ function handleMessage(msg: Record<string, unknown>): void {
       if (job) {
         job.status = { type: 'done', pr_url: msg.pr_url as string | undefined };
         job.pr_url = msg.pr_url as string | undefined;
+        job.pendingQuestion = null;
       }
       if (app.activeJobId === (msg.job_id as string)) app.coderState = 'idle';
       break;
     }
     case 'coder_job_error': {
       const job = app.coderJobs.find(j => j.id === (msg.job_id as string));
-      if (job) job.status = { type: 'error', message: msg.message as string };
+      if (job) {
+        job.status = { type: 'error', message: msg.message as string };
+        job.pendingQuestion = null;
+      }
       if (app.activeJobId === (msg.job_id as string)) app.coderState = 'idle';
       break;
     }
