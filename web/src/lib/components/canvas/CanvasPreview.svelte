@@ -40,15 +40,12 @@
 
   function updateIframe() {
     if (!iframeEl) return;
-    try {
-      const doc = iframeEl.contentDocument;
-      if (doc) {
-        doc.open();
-        doc.write(_htmlContent);
-        doc.close();
-      }
-    } catch {
-      // Fallback to srcdoc if direct write fails
+    // The iframe is sandboxed WITHOUT allow-same-origin, so the parent can't write
+    // into its document. Render via srcdoc: the LLM-generated HTML then runs in an
+    // isolated null origin and cannot reach this page (no session/JWT theft even if
+    // a prompt-injection slips malicious script into the canvas). Guard the
+    // same-value set so the onload→update path doesn't trigger a reload loop.
+    if (iframeEl.srcdoc !== _htmlContent) {
       iframeEl.srcdoc = _htmlContent;
     }
   }
@@ -134,7 +131,7 @@ li{margin:4px 0;line-height:1.6}
     <iframe
       bind:this={iframeEl}
       class="canvas-iframe"
-      sandbox="allow-scripts allow-same-origin"
+      sandbox="allow-scripts"
       title="Canvas Preview"
       onload={onIframeLoad}
     ></iframe>
