@@ -130,6 +130,13 @@ pub struct ServerBackendProviderView {
     pub model_context_sizes: BTreeMap<String, u32>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// True when the provider's ACTIVE model supports vision.
+    #[serde(default)]
+    pub vision_supported: bool,
+    /// True when ANY of the provider's models supports vision — used to filter the
+    /// vision-route provider picker to vision-capable providers only.
+    #[serde(default)]
+    pub vision_capable: bool,
     #[serde(default = "default_true")]
     pub api_key_configured: bool,
     #[serde(default)]

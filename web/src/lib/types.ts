@@ -56,6 +56,8 @@ export interface BackendProvider {
   activeModel?:     string;
   models:           string[];
   visionSupported:  boolean;
+  /** True when ANY of the provider's models supports vision (not just the active one). */
+  visionCapable?:   boolean;
   apiKeyConfigured: boolean;
   apiKeyEnv?:       string;
   configured?:      boolean;

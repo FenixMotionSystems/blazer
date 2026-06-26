@@ -53,6 +53,10 @@
       provider.configured !== false || provider.id === conn.backend?.activeProviderId
     ) ?? []
   );
+  // Vision route: only providers with at least one vision-capable model.
+  const visionCapableProviders = $derived(
+    configuredBackendProviders.filter((p) => p.visionCapable)
+  );
   const selectedBackendModels = $derived(selectedBackendProvider?.models ?? []);
   const backendModelPresetValue = $derived(
     selectedBackendModels.includes(backendModelDraft) ? backendModelDraft : BACKEND_CUSTOM_MODEL
@@ -583,8 +587,8 @@
       <div class="select-wrap">
         <select id="vision-provider-select" class="finput" bind:value={visionProviderDraft}>
           <option value="">{app.locale === 'en' ? '(auto: use agent)' : '(auto: usa el agente)'}</option>
-          {#each configuredBackendProviders as p}
-            <option value={p.id}>{p.label} ({p.id}){p.visionSupported ? '' : ' — OCR only'}</option>
+          {#each visionCapableProviders as p}
+            <option value={p.id}>{p.label} ({p.id})</option>
           {/each}
         </select>
       </div>

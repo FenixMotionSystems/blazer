@@ -230,6 +230,18 @@ impl LlmConfig {
         Self::lookup_model_value(&self.model_vision_support, model).unwrap_or(self.vision_supported)
     }
 
+    /// True when ANY advertised model (or the active one) supports vision. Used to
+    /// filter the VISION-route provider picker — surfaces show only providers that
+    /// can actually do vision, instead of every configured provider.
+    pub fn any_model_supports_vision(&self) -> bool {
+        if self.vision_supported_for_active_model() {
+            return true;
+        }
+        self.advertised_models()
+            .iter()
+            .any(|m| Self::lookup_model_value(&self.model_vision_support, m).unwrap_or(false))
+    }
+
     fn lookup_model_value<T: Copy>(values: &BTreeMap<String, T>, model: &str) -> Option<T> {
         values.get(model).copied().or_else(|| {
             values.iter().find_map(|(known_model, value)| {

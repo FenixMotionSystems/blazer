@@ -91,6 +91,10 @@ pub struct BackendProviderView {
     pub model_context_sizes: BTreeMap<String, u32>,
     pub reasoning_effort: Option<String>,
     pub vision_supported: bool,
+    /// True when ANY of the provider's models supports vision (not just the active
+    /// one). Surfaces filter the vision-route provider picker on this.
+    #[serde(default)]
+    pub vision_capable: bool,
     pub api_key_configured: bool,
     pub api_key_env: Option<String>,
     pub configured: bool,
@@ -632,6 +636,7 @@ impl BackendManager {
                 model_context_sizes: runtime.config.model_context_sizes.clone(),
                 reasoning_effort: runtime.config.reasoning_effort.clone(),
                 vision_supported: runtime.config.vision_supported_for_active_model(),
+                vision_capable: runtime.config.any_model_supports_vision(),
                 api_key_configured: runtime.config.resolved_api_key().is_some(),
                 api_key_env: runtime.config.api_key_env.clone(),
                 configured: configured_ids.contains(id),
@@ -1926,6 +1931,7 @@ mod tests {
             model_context_sizes: std::collections::BTreeMap::new(),
             reasoning_effort: None,
             vision_supported: false,
+            vision_capable: false,
             api_key_configured: false,
             api_key_env: None,
             configured: true,
