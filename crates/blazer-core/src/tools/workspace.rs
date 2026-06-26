@@ -124,12 +124,12 @@ fn parse_workspace_manifest(manifest: Option<&str>) -> Result<WorkspaceManifest>
 /// instead of spawning bwrap locally (which can't create namespaces inside the
 /// server container). The bearer token is read from the environment, never from
 /// the manifest, so it is never exposed to the model.
-struct RunnerRef {
-    base_url: String,
-    workspace_id: String,
+pub(crate) struct RunnerRef {
+    pub(crate) base_url: String,
+    pub(crate) workspace_id: String,
 }
 
-fn parse_runner(manifest: Option<&str>) -> Option<RunnerRef> {
+pub(crate) fn parse_runner(manifest: Option<&str>) -> Option<RunnerRef> {
     let value: Value = serde_json::from_str(manifest?).ok()?;
     let runner = value.get("workspace")?.get("runner")?;
     let base_url = runner
@@ -150,7 +150,7 @@ fn parse_runner(manifest: Option<&str>) -> Option<RunnerRef> {
 
 /// Execute `command` in the runner's jail over HTTP and shape the result like the
 /// local `workspace_exec` record so the agent sees a consistent payload.
-async fn execute_via_runner(
+pub(crate) async fn execute_via_runner(
     runner: &RunnerRef,
     profile: &str,
     command: &str,
