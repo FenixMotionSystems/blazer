@@ -2512,7 +2512,14 @@ impl Agent {
             .use_builtin_agent(agent_type)
             .injection_receiver(inject_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
-            .provider_catalog(self.provider_catalog.clone());
+            .provider_catalog(self.provider_catalog.clone())
+            // Inherit the parent's real context window. Without this the child
+            // fell back to CompactionConfig::default() (32k), so its auto-continue
+            // and compaction tripped a bogus "context near full" at ~29k even when
+            // the model (e.g. qwen) has 262k. Subagents mostly inherit the parent's
+            // model, so the parent's window is the right value (a profile child
+            // with a different model still gets a sane large window, not 32k).
+            .context_window_tokens(self.compaction_config.max_context_tokens);
         if let Some(gen) = profile_gen_override {
             builder = builder.profile_generation_override(gen);
         }
@@ -2965,7 +2972,14 @@ impl Agent {
             .use_builtin_agent(agent_type)
             .injection_receiver(inject_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
-            .provider_catalog(self.provider_catalog.clone());
+            .provider_catalog(self.provider_catalog.clone())
+            // Inherit the parent's real context window. Without this the child
+            // fell back to CompactionConfig::default() (32k), so its auto-continue
+            // and compaction tripped a bogus "context near full" at ~29k even when
+            // the model (e.g. qwen) has 262k. Subagents mostly inherit the parent's
+            // model, so the parent's window is the right value (a profile child
+            // with a different model still gets a sane large window, not 32k).
+            .context_window_tokens(self.compaction_config.max_context_tokens);
         if let Some(gen) = profile_gen_override {
             builder = builder.profile_generation_override(gen);
         }
