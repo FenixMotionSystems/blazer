@@ -132,6 +132,10 @@ pub async fn persist_workspace(
 pub struct CloneReq {
     pub workspace_id: String,
     pub repo_url: String,
+    /// Optional GitHub token for cloning PRIVATE repos. Injected as an HTTP Basic
+    /// `extraHeader` (x-access-token), never embedded in the URL or persisted.
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 pub async fn clone_repo(
@@ -144,16 +148,19 @@ pub async fn clone_repo(
     };
     let store2 = store.clone();
     let id = req.workspace_id.clone();
-    let res =
-        match tokio::task::spawn_blocking(move || clone::clone(&manifest, &req.repo_url)).await {
-            Ok(r) => r,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": format!("clone task failed: {e}")})),
-                )
-            }
-        };
+    let res = match tokio::task::spawn_blocking(move || {
+        clone::clone(&manifest, &req.repo_url, req.token.as_deref())
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("clone task failed: {e}")})),
+            )
+        }
+    };
     let _ = store2.touch(&id);
     match res {
         Ok(name) => (StatusCode::OK, Json(json!({"cloned": name}))),
