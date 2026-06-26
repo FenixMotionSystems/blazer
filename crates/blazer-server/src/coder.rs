@@ -214,7 +214,7 @@ async fn run_coder_job_pipeline(
     };
     let system_prompt = build_system_prompt_with_workspace(&profile, Some(repo_dir.as_path()));
 
-    let host_capabilities_manifest = build_host_capabilities_manifest(
+    let mut host_capabilities_manifest = build_host_capabilities_manifest(
         &state.config,
         &backend_routes,
         surface,
@@ -227,6 +227,22 @@ async fn run_coder_job_pipeline(
         None,
         &[],
     );
+    // The autonomous coder clones into a JOB-scoped dir (storage/coder/<job_id>),
+    // not the session's standard repo worktree (storage/.../sessions/<sid>/repo).
+    // The manifest defaults `repoDir` to the latter, so workspace_exec landed its
+    // git_lab cwd on an empty/non-existent path AND the bubblewrap jail bind-mounts
+    // `repoDir` only if it exists — meaning the agent's sandbox never saw the cloned
+    // code ("repo not accessible through standard paths"). Point repoDir at the
+    // ACTUAL clone path so both the cwd and the bind-mount resolve to the repo.
+    if let Some(ws) = host_capabilities_manifest
+        .get_mut("workspace")
+        .and_then(|w| w.as_object_mut())
+    {
+        ws.insert(
+            "repoDir".to_string(),
+            serde_json::Value::String(repo_dir.display().to_string()),
+        );
+    }
     let host_capabilities_prompt_hint =
         build_host_capabilities_prompt_hint(&host_capabilities_manifest);
     let host_manifest_str = serde_json::to_string_pretty(&host_capabilities_manifest)
@@ -289,19 +305,50 @@ async fn run_coder_job_pipeline(
         }
     });
 
-    // Drain agent events: emit text chunks to the broadcast, wait for completion
+    // Drain agent events and broadcast progress, waiting for completion.
+    //
+    // ResponseChunk/ThinkingChunk arrive ONE TOKEN at a time. Emitting each token
+    // as its own progress event made the web Agent log render every word in its own
+    // bubble. Buffer text and thinking separately and flush a *whole* message at
+    // each boundary: a tool call, a switch between thinking↔answer, or completion.
+    let mut text_buf = String::new();
+    let mut think_buf = String::new();
+    let flush_text = |buf: &mut String, tx: &broadcast::Sender<String>| {
+        let t = buf.trim();
+        if !t.is_empty() {
+            let _ = tx.send(t.to_string());
+        }
+        buf.clear();
+    };
+    let flush_think = |buf: &mut String, tx: &broadcast::Sender<String>| {
+        let t = buf.trim();
+        if !t.is_empty() {
+            let _ = tx.send(format!("<think>{}</think>", t));
+        }
+        buf.clear();
+    };
     while let Some(msg) = agent_rx.recv().await {
         match &msg {
             blazer_core::AgentMessage::ResponseChunk(text) => {
-                let _ = progress_tx.send(text.clone());
+                // Switching from thinking to answer: close the thinking block.
+                flush_think(&mut think_buf, &progress_tx);
+                text_buf.push_str(text);
             }
-            blazer_core::AgentMessage::ThinkingChunk(text) if !text.trim().is_empty() => {
-                let _ = progress_tx.send(format!("<think>{}</think>", text.trim()));
+            blazer_core::AgentMessage::ThinkingChunk(text) => {
+                // Switching from answer to thinking: close the answer block.
+                flush_text(&mut text_buf, &progress_tx);
+                think_buf.push_str(text);
             }
             blazer_core::AgentMessage::ToolRequest { tool_name, .. } => {
+                flush_think(&mut think_buf, &progress_tx);
+                flush_text(&mut text_buf, &progress_tx);
                 let _ = progress_tx.send(format!("[tool:{}]", tool_name));
             }
-            blazer_core::AgentMessage::ResponseComplete { .. } => break,
+            blazer_core::AgentMessage::ResponseComplete { .. } => {
+                flush_think(&mut think_buf, &progress_tx);
+                flush_text(&mut text_buf, &progress_tx);
+                break;
+            }
             blazer_core::AgentMessage::Error { message } => {
                 anyhow::bail!("Agent error: {}", message);
             }

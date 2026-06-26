@@ -1291,7 +1291,11 @@ function handleMessage(msg: Record<string, unknown>): void {
       const job = app.coderJobs.find(j => j.id === (msg.job_id as string));
       if (job) {
         const text = msg.message as string;
-        if (text && !text.startsWith('[tool:')) {
+        // Each message is now a WHOLE unit from the server: a text block, a
+        // <think>…</think> reasoning block, or a [tool:name] marker. Keep tool
+        // markers (the AgentLog renders them as tool-call chips) so the user can
+        // actually watch what the agent does.
+        if (text) {
           job.agentMessages = [...job.agentMessages, text];
         }
         if (job.status === 'cloning') job.status = 'running';

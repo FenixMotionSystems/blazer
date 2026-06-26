@@ -15,6 +15,21 @@
       .replace(/\n/g, '<br>');
   }
 
+  // Each agent message is one of three kinds emitted by the server: a tool-call
+  // marker (`[tool:name]`), a reasoning block (`<think>…</think>`), or plain
+  // answer text. Render each distinctly so the log reads like a transcript.
+  type Entry =
+    | { type: 'tool'; name: string }
+    | { type: 'think'; text: string }
+    | { type: 'text'; text: string };
+  function classify(raw: string): Entry {
+    const tool = raw.match(/^\[tool:(.+)\]$/);
+    if (tool) return { type: 'tool', name: tool[1] };
+    const think = raw.match(/^<think>([\s\S]*)<\/think>$/);
+    if (think) return { type: 'think', text: think[1].trim() };
+    return { type: 'text', text: raw };
+  }
+
   const statusChip = $derived.by(() => {
     if (typeof job.status !== 'string') return null;
     if (job.status !== 'running') return null;
@@ -49,15 +64,33 @@
       <div class="status-chip">{statusChip}</div>
     {/if}
     {#each job.agentMessages as text, i (i)}
-      <div class="amsg">
-        <div class="amsg-ava">⚡</div>
-        <div class="amsg-body">
-          <div class="amsg-bub">
-            <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-            <p>{@html render(text)}</p>
+      {@const entry = classify(text)}
+      {#if entry.type === 'tool'}
+        <div class="tool-row">
+          <span class="tool-ico">⚙</span>
+          <span class="tool-name">{entry.name}</span>
+        </div>
+      {:else if entry.type === 'think'}
+        <div class="amsg">
+          <div class="amsg-ava think-ava">💭</div>
+          <div class="amsg-body">
+            <div class="amsg-bub think-bub">
+              <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+              <p>{@html render(entry.text)}</p>
+            </div>
           </div>
         </div>
-      </div>
+      {:else}
+        <div class="amsg">
+          <div class="amsg-ava">⚡</div>
+          <div class="amsg-body">
+            <div class="amsg-bub">
+              <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+              <p>{@html render(entry.text)}</p>
+            </div>
+          </div>
+        </div>
+      {/if}
     {/each}
 
     {#if job.status === 'running'}
@@ -140,6 +173,29 @@
 }
 :global(.amsg-bub p) { margin: 0; }
 :global(.amsg-bub p + p) { margin-top: 8px; }
+
+/* Reasoning block (<think>…</think>) — muted, secondary to the answer. */
+.think-ava { background: transparent; border-color: var(--border); color: var(--text-3); }
+.think-bub {
+  background: color-mix(in srgb, var(--surface-2) 55%, transparent);
+  border-style: dashed; color: var(--text-3);
+  font-size: 12.5px; font-style: italic;
+}
+
+/* Tool call — a compact inline chip, not a chat bubble. */
+.tool-row {
+  display: inline-flex; align-items: center; gap: 7px;
+  align-self: flex-start;
+  padding: 4px 11px 4px 9px; border-radius: 7px;
+  background: color-mix(in srgb, var(--accent-soft) 60%, transparent);
+  border: 1px solid rgba(124,106,247,0.22);
+  margin-left: 35px;
+}
+.tool-ico { font-size: 11px; color: var(--accent); line-height: 1; }
+.tool-name {
+  font-family: var(--font-mono); font-size: 12px; font-weight: 500;
+  color: var(--text-2);
+}
 
 /* Typing indicator */
 .typing-row { display: flex; gap: 10px; align-items: center; }
