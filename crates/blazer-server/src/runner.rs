@@ -346,6 +346,53 @@ pub async fn create_workspace_with_profile(
         .context("runner create workspace response missing 'id'")
 }
 
+/// Pure assembly of the `/clone` request: the target URL and the JSON body the
+/// runner's `CloneReq` expects. Split out so it can be unit-tested without I/O.
+#[allow(dead_code)] // wired up by the autonomous coder workspace provisioning step.
+fn clone_request_parts(
+    base_url: &str,
+    ws_id: &str,
+    repo_url: &str,
+    token: &str,
+) -> (String, Value) {
+    let url = format!("{base_url}/clone");
+    let body = json!({
+        "workspace_id": ws_id,
+        "repo_url": repo_url,
+        "token": token,
+    });
+    (url, body)
+}
+
+/// Clone `repo_url` into an existing runner workspace via `POST /clone`.
+#[allow(dead_code)] // wired up by the autonomous coder workspace provisioning step.
+pub async fn clone_repo_into_workspace(
+    base_url: &str,
+    ws_id: &str,
+    repo_url: &str,
+    token: &str,
+) -> Result<()> {
+    let (url, body) = clone_request_parts(base_url, ws_id, repo_url, token);
+    let client = reqwest::Client::new();
+    let mut req = client
+        .post(&url)
+        .timeout(Duration::from_secs(120))
+        .json(&body);
+    if let Some(tok) = runner_token() {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("reaching blazer-runner at {base_url}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let detail = resp.text().await.unwrap_or_default();
+        anyhow::bail!("runner clone failed ({status}): {detail}");
+    }
+    Ok(())
+}
+
 /// `(workspaces, busy_ids)` from the runner: the full meta list plus the ids of
 /// workspaces currently executing a command.
 pub async fn list_runner_workspaces(base_url: &str) -> Result<(Vec<Value>, Vec<String>)> {
@@ -649,5 +696,19 @@ mod tests {
         assert_eq!(b.home, "ws-legacy");
         assert_eq!(b.active, "ws-legacy");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clone_request_targets_clone_endpoint_with_token() {
+        let (url, body) = super::clone_request_parts(
+            "http://runner:5100",
+            "ws1",
+            "https://github.com/o/r.git",
+            "ghp_x",
+        );
+        assert_eq!(url, "http://runner:5100/clone");
+        assert_eq!(body["workspace_id"], "ws1");
+        assert_eq!(body["repo_url"], "https://github.com/o/r.git");
+        assert_eq!(body["token"], "ghp_x");
     }
 }
