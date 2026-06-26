@@ -619,7 +619,10 @@ pub struct AgentConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
-            max_iterations: 50,
+            // High per-batch safety net; the context budget is the real governor
+            // (see core's should_auto_continue_after_cap). 50 capped the agent —
+            // and subagents — far too early for capable models.
+            max_iterations: 1000,
             tool_timeout_seconds: 30,
             auto_approve_read_only: true,
             assistant_name: Self::default_assistant_name(),

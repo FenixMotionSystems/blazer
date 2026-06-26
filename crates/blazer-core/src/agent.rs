@@ -323,7 +323,11 @@ pub struct AgentConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
-            max_iterations: 50,
+            // Per-batch iteration cap. The real governor is the context budget
+            // (see should_auto_continue_after_cap), so this is a high safety net,
+            // not a tight leash — capable models iterate over hundreds of tool
+            // calls without losing the thread.
+            max_iterations: 1000,
             tool_timeout_seconds: 30,
             auto_approve_read_only: true,
             ask_user_tool_enabled: true,
@@ -2080,8 +2084,20 @@ impl Agent {
             } // end for _iter
 
             // Inner loop exhausted the per-batch cap — decide whether to auto-continue.
+            // Gate on the CURRENT context size (the last call's input tokens), NOT
+            // the cumulative total across the whole turn. Using the cumulative sum
+            // made this trip after ~1 batch (50 iters), capping the agent — and
+            // subagents — way too early with a bogus "context near full". With the
+            // current-context signal the agent keeps going as long as the window
+            // has room (compaction reclaims it), i.e. effectively until it truly
+            // can't fit, like models that iterate over hundreds of tool calls.
+            let current_context_tokens = if last_call_input_tokens > 0 {
+                last_call_input_tokens as usize
+            } else {
+                self.estimated_context_tokens_now(None)
+            };
             if should_auto_continue_after_cap(
-                total_input_tokens,
+                current_context_tokens,
                 self.compaction_config.max_context_tokens,
             ) {
                 // Auto-continue: reset per-batch state and run another batch.
