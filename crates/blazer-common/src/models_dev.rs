@@ -227,6 +227,38 @@ fn cached_fetched_at() -> u64 {
         .unwrap_or(0)
 }
 
+/// The enriched context window (tokens) for `model`, from the direct-provider
+/// catalog (`model_context_sizes`, from models.dev). Searches the shared cache and
+/// the baked snapshot — pure common data, so EVERY surface (server, and TUI /
+/// FenixPad in direct mode) resolves windows the same way, no server required.
+/// Falls back to a suffix-insensitive match ("vendor/m" ~ "m"). `None` when no
+/// per-model size is known; callers then use a coarser source (e.g. the parent's
+/// window for a subagent).
+pub fn context_window_for_model(model: &str) -> Option<u32> {
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let suffix = |s: &str| s.rsplit_once('/').map(|(_, x)| x).unwrap_or(s).to_string();
+    let q = suffix(model);
+    cached_entries()
+        .into_iter()
+        .chain(baked_snapshot())
+        .find_map(|entry| {
+            entry
+                .model_context_sizes
+                .get(model)
+                .copied()
+                .or_else(|| {
+                    entry
+                        .model_context_sizes
+                        .iter()
+                        .find_map(|(known, size)| (suffix(known) == q).then_some(*size))
+                })
+        })
+        .filter(|&w| w > 0)
+}
+
 /// Fetch models.dev, map it, and write the shared cache. Best-effort; returns the
 /// number of providers written. Safe to call from any surface — the shared file +
 /// TTL gate (`refresh_cache_if_stale`) keeps it to one fetch across TUI/FenixPad/server.
@@ -278,6 +310,23 @@ pub async fn refresh_cache_if_stale() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_window_for_model_resolves_and_handles_edges() {
+        assert_eq!(context_window_for_model(""), None);
+        assert_eq!(context_window_for_model("   "), None);
+        assert_eq!(context_window_for_model("__definitely_not_a_real_model__"), None);
+        // Any model present in the baked catalog must resolve to a positive window.
+        let any = baked_snapshot()
+            .into_iter()
+            .find_map(|e| e.model_context_sizes.keys().next().cloned());
+        if let Some(model) = any {
+            assert!(
+                context_window_for_model(&model).map_or(false, |w| w > 0),
+                "baked model {model} should resolve to a window"
+            );
+        }
+    }
 
     fn sample() -> &'static str {
         include_str!("../tests/fixtures/models_dev_sample.json")

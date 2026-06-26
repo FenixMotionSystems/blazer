@@ -2424,6 +2424,26 @@ impl Agent {
     // SubAgent — spawn a focused child agent session
     // -------------------------------------------------------------------------
 
+    /// Resolve a child agent's context window. When the child runs a DIFFERENT
+    /// model (a profile with its own provider), read THAT model's real window from
+    /// the models.dev catalog (a COMMON lookup — works in server mode and in
+    /// TUI/FenixPad direct mode) instead of the parent's: they can differ by 4x+
+    /// (e.g. a MiMo parent spawning a local qwen). Falls back to the parent's
+    /// window when the child inherits the parent's model or the size is unknown.
+    fn resolve_child_context_window(&self, provider_id: Option<&str>) -> usize {
+        let parent = self.compaction_config.max_context_tokens;
+        let Some(cfg) = provider_id.and_then(|pid| self.provider_catalog.get(pid)) else {
+            return parent;
+        };
+        let Some(model) = cfg.model_name.as_deref() else {
+            return parent;
+        };
+        blazer_common::models_dev::context_window_for_model(model)
+            .map(|w| w as usize)
+            .filter(|&w| w > 0)
+            .unwrap_or(parent)
+    }
+
     async fn handle_subagent_call(&self, args: &serde_json::Value) -> String {
         let profile_name = args.get("profile").and_then(|v| v.as_str());
         let (agent_type_str, child_provider, profile_gen_override): (
@@ -2513,13 +2533,15 @@ impl Agent {
             .injection_receiver(inject_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
             .provider_catalog(self.provider_catalog.clone())
-            // Inherit the parent's real context window. Without this the child
-            // fell back to CompactionConfig::default() (32k), so its auto-continue
-            // and compaction tripped a bogus "context near full" at ~29k even when
-            // the model (e.g. qwen) has 262k. Subagents mostly inherit the parent's
-            // model, so the parent's window is the right value (a profile child
-            // with a different model still gets a sane large window, not 32k).
-            .context_window_tokens(self.compaction_config.max_context_tokens);
+            // Give the child its model's REAL context window (read from the
+            // models.dev catalog when it runs a different model; the parent's
+            // otherwise). Fixes the 32k default that produced a bogus "context near
+            // full" at ~29k and stopped subagents far too early.
+            .context_window_tokens(self.resolve_child_context_window(
+                profile_name
+                    .and_then(|pn| self.user_profiles.get(pn))
+                    .and_then(|p| p.provider.as_deref()),
+            ));
         if let Some(gen) = profile_gen_override {
             builder = builder.profile_generation_override(gen);
         }
@@ -2973,13 +2995,15 @@ impl Agent {
             .injection_receiver(inject_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
             .provider_catalog(self.provider_catalog.clone())
-            // Inherit the parent's real context window. Without this the child
-            // fell back to CompactionConfig::default() (32k), so its auto-continue
-            // and compaction tripped a bogus "context near full" at ~29k even when
-            // the model (e.g. qwen) has 262k. Subagents mostly inherit the parent's
-            // model, so the parent's window is the right value (a profile child
-            // with a different model still gets a sane large window, not 32k).
-            .context_window_tokens(self.compaction_config.max_context_tokens);
+            // Give the child its model's REAL context window (read from the
+            // models.dev catalog when it runs a different model; the parent's
+            // otherwise). Fixes the 32k default that produced a bogus "context near
+            // full" at ~29k and stopped subagents far too early.
+            .context_window_tokens(self.resolve_child_context_window(
+                profile_name
+                    .and_then(|pn| self.user_profiles.get(pn))
+                    .and_then(|p| p.provider.as_deref()),
+            ));
         if let Some(gen) = profile_gen_override {
             builder = builder.profile_generation_override(gen);
         }
