@@ -393,10 +393,20 @@ async fn run_coder_job_pipeline(
 /// GitHub token as an `http.extraHeader` Authorization header, scoped to
 /// github.com. Passed via env (GIT_CONFIG_COUNT/KEY_0/VALUE_0) so the token
 /// never appears in argv or in the worktree's persisted .git/config.
+///
+/// Uses HTTP **Basic** auth (`x-access-token:<token>`), NOT Bearer. GitHub's git
+/// smart-HTTP endpoint rejects `Authorization: Bearer` (that's for the REST API),
+/// so a Bearer header silently failed auth → git fell back to prompting for a
+/// username and clones/pushes of PRIVATE repos died with "could not read
+/// Username". Public repos worked because they need no auth. Basic with
+/// x-access-token is the form GitHub git accepts for OAuth/app tokens.
 fn git_auth_config(token: &str) -> (String, String) {
+    use base64::Engine as _;
+    let basic = base64::engine::general_purpose::STANDARD
+        .encode(format!("x-access-token:{token}"));
     (
         "http.https://github.com/.extraHeader".to_string(),
-        format!("Authorization: Bearer {}", token),
+        format!("Authorization: Basic {basic}"),
     )
 }
 
@@ -406,10 +416,17 @@ mod tests {
 
     #[test]
     fn git_auth_config_scopes_header_to_github_and_carries_token() {
+        use base64::Engine as _;
         let (key, value) = git_auth_config("ghp_secret123");
         assert_eq!(key, "http.https://github.com/.extraHeader");
-        assert_eq!(value, "Authorization: Bearer ghp_secret123");
-        // The token must NOT be a URL-embedded credential form.
+        // GitHub git smart-HTTP wants Basic (x-access-token:<token>), not Bearer.
+        let expected = base64::engine::general_purpose::STANDARD
+            .encode("x-access-token:ghp_secret123");
+        assert_eq!(value, format!("Authorization: Basic {expected}"));
+        assert!(value.starts_with("Authorization: Basic "));
+        // The token must NOT be a URL-embedded credential form, and must not
+        // leak verbatim (it's base64'd inside the Basic blob).
         assert!(!value.contains("@github.com"));
+        assert!(!value.contains("ghp_secret123"));
     }
 }
