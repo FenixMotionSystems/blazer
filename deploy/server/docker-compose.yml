@@ -10,6 +10,10 @@ services:
       - blazer-shadow-git:/opt/blazer/data/shadow-git
       - blazer-worktrees:/opt/blazer/data/worktrees
       - blazer-home:/root/.blazer
+      # Shared with blazer-runner so the server's file tools can read/write a
+      # runner-backed workspace directly (file IO direct + path-confined); only
+      # shell exec is jailed in the runner. Same named volume the runner mounts.
+      - blazer-workspaces:/workspaces
       # Shared PDF staging area. glmocr sees this same host directory at
       # /models/blazer-ocr-tmp and receives file:// URLs pointing there.
       # Host path comes from OCR_TMP_HOST_DIR in the stable dir's .env (not in git).

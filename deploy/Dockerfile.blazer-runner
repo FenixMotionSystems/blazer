@@ -59,6 +59,13 @@ RUN curl -fsSL https://go.dev/dl/go1.23.4.linux-amd64.tar.gz -o /tmp/go.tgz \
 RUN curl -fsSL https://sh.rustup.rs | \
       CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup sh -s -- -y --profile minimal --no-modify-path \
     && for b in cargo rustc rustup; do ln -sf /opt/cargo/bin/$b /usr/local/bin/$b; done
+# gh (github-cli): the autonomous coder runs `gh pr create` from inside the jail
+# to open PRs itself. Binary release (same pattern as typst/go), no apt repo dance.
+RUN GH_VER=$(curl -fsSL https://api.github.com/repos/cli/cli/releases/latest | grep -oP '"tag_name": "v\K[^"]+') \
+    && curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VER}/gh_${GH_VER}_linux_amd64.tar.gz" -o /tmp/gh.tgz \
+    && tar -xzf /tmp/gh.tgz -C /tmp \
+    && mv "/tmp/gh_${GH_VER}_linux_amd64/bin/gh" /usr/local/bin/gh \
+    && rm -rf /tmp/gh*
 # In-jail toolchain env (login shell sources this; /etc is bound, /root is not).
 # cargo's registry/cache fall back to $HOME/.cargo = scratch/.cargo (writable),
 # so RUSTUP_HOME (read-only toolchain in /opt) is all the jail needs. Go's caches

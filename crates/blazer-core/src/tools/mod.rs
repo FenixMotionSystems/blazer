@@ -71,6 +71,23 @@ pub fn internal_server_token() -> Option<String> {
         .filter(|t| !t.is_empty())
 }
 
+/// True when the host capabilities manifest carries a runner-backed workspace.
+/// When this is true, shell-type tools (bash, git) MUST execute inside the
+/// runner's bubblewrap jail over HTTP rather than on the host — they must never
+/// reach the local host execution path. The dispatch itself calls
+/// `workspace::parse_runner` directly so it can use the `RunnerRef`; this boolean
+/// seam exists for tests and external callers that only need the decision.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn shell_should_use_runner(manifest: Option<&str>) -> bool {
+    crate::tools::workspace::parse_runner(manifest).is_some()
+}
+
+/// Single-quote shell-escape a string so it is one safe argument when the
+/// runner executes a reconstructed command string through a shell in its jail.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 // =============================================================================
 // Tool Executor — Routes tool calls to implementations
 // =============================================================================
@@ -100,6 +117,7 @@ pub struct ToolExecutor {
 struct HostPathPolicy {
     surface: Option<String>,
     workspace_root: Option<PathBuf>,
+    repo_dir: Option<PathBuf>,
     attachments_dir: Option<PathBuf>,
     artifacts_dir: Option<PathBuf>,
     scratch_dir: Option<PathBuf>,
@@ -119,6 +137,14 @@ impl HostPathPolicy {
                 .map(str::to_string),
             workspace_root: workspace
                 .get("root")
+                .and_then(|value| value.as_str())
+                .map(PathBuf::from)
+                .filter(|path| !path.as_os_str().is_empty()),
+            // The cloned repo (runner-backed coder). File tools must be allowed to
+            // read AND edit it directly via the shared volume — otherwise the agent
+            // can only reach scratch/artifacts/… and flails trying to copy the repo.
+            repo_dir: workspace
+                .get("repoDir")
                 .and_then(|value| value.as_str())
                 .map(PathBuf::from)
                 .filter(|path| !path.as_os_str().is_empty()),
@@ -151,6 +177,7 @@ impl HostPathPolicy {
 
     fn read_roots(&self) -> Vec<PathBuf> {
         [
+            self.repo_dir.clone(),
             self.attachments_dir.clone(),
             self.artifacts_dir.clone(),
             self.scratch_dir.clone(),
@@ -163,6 +190,7 @@ impl HostPathPolicy {
 
     fn write_roots(&self) -> Vec<PathBuf> {
         [
+            self.repo_dir.clone(),
             self.artifacts_dir.clone(),
             self.scratch_dir.clone(),
             self.logs_dir.clone(),
@@ -638,46 +666,100 @@ impl ToolExecutor {
 
             // Terminal
             ToolType::Bash => {
-                let mut bash_args: bash::BashArgs = serde_json::from_value(args.clone())
-                    .unwrap_or_else(|_| bash::BashArgs {
-                        command: args
-                            .get("command")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        read_after: None,
-                        background: false,
-                        cwd: None,
-                        description: None,
-                    });
-                if bash_args.cwd.is_none() {
-                    bash_args.cwd =
-                        HostPathPolicy::from_manifest(self.host_capabilities_manifest.as_deref())
-                            .and_then(|policy| policy.workspace_root);
+                // Security: when the session is runner-backed, the command MUST run
+                // inside the runner's bubblewrap jail, never on the host. parse_runner
+                // returning Some takes the jail path; otherwise the host path below runs.
+                if let Some(runner) =
+                    workspace::parse_runner(self.host_capabilities_manifest.as_deref())
+                {
+                    let command = args
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let cwd = args.get("cwd").and_then(|v| v.as_str());
+                    workspace::execute_via_runner(
+                        &runner,
+                        "git_lab",
+                        &command,
+                        cwd,
+                        self.timeout_seconds.saturating_mul(1000),
+                    )
+                    .await
+                } else {
+                    let mut bash_args: bash::BashArgs = serde_json::from_value(args.clone())
+                        .unwrap_or_else(|_| bash::BashArgs {
+                            command: args
+                                .get("command")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            read_after: None,
+                            background: false,
+                            cwd: None,
+                            description: None,
+                        });
+                    if bash_args.cwd.is_none() {
+                        bash_args.cwd = HostPathPolicy::from_manifest(
+                            self.host_capabilities_manifest.as_deref(),
+                        )
+                        .and_then(|policy| policy.workspace_root);
+                    }
+                    bash::execute_bash_with_log_and_notify(
+                        &bash_args,
+                        self.timeout_seconds,
+                        self.injection_tx.clone(),
+                    )
+                    .await
                 }
-                bash::execute_bash_with_log_and_notify(
-                    &bash_args,
-                    self.timeout_seconds,
-                    self.injection_tx.clone(),
-                )
-                .await
             }
             ToolType::Git => {
-                let mut git_args = args.clone();
-                if git_args.get("cwd").is_none() {
-                    if let Some(root) =
-                        HostPathPolicy::from_manifest(self.host_capabilities_manifest.as_deref())
-                            .and_then(|policy| policy.workspace_root)
-                    {
-                        if let Some(obj) = git_args.as_object_mut() {
-                            obj.insert(
-                                "cwd".to_string(),
-                                serde_json::Value::String(root.display().to_string()),
-                            );
+                // Security: route git through the jail too when runner-backed.
+                if let Some(runner) =
+                    workspace::parse_runner(self.host_capabilities_manifest.as_deref())
+                {
+                    // Reconstruct the git command the agent intends: `git <subcommand> <args...>`.
+                    // Args are single-quote shell-escaped because the runner executes the
+                    // string through a shell inside the jail.
+                    let subcommand = args
+                        .get("subcommand")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| anyhow::anyhow!("Missing 'subcommand' argument"))?;
+                    let mut git_command = format!("git {}", shell_quote(subcommand));
+                    if let Some(arr) = args.get("args").and_then(|v| v.as_array()) {
+                        for a in arr.iter().filter_map(|v| v.as_str()) {
+                            git_command.push(' ');
+                            git_command.push_str(&shell_quote(a));
                         }
                     }
+                    let cwd = args.get("cwd").and_then(|v| v.as_str());
+                    workspace::execute_via_runner(
+                        &runner,
+                        "git_lab",
+                        &git_command,
+                        cwd,
+                        self.timeout_seconds.saturating_mul(1000),
+                    )
+                    .await
+                } else {
+                    let mut git_args = args.clone();
+                    if git_args.get("cwd").is_none() {
+                        if let Some(root) = HostPathPolicy::from_manifest(
+                            self.host_capabilities_manifest.as_deref(),
+                        )
+                        .and_then(|policy| policy.workspace_root)
+                        {
+                            if let Some(obj) = git_args.as_object_mut() {
+                                obj.insert(
+                                    "cwd".to_string(),
+                                    serde_json::Value::String(root.display().to_string()),
+                                );
+                            }
+                        }
+                    }
+                    bash::execute_git(&git_args, self.timeout_seconds).await
                 }
-                bash::execute_git(&git_args, self.timeout_seconds).await
             }
             ToolType::WorkspaceExec => {
                 workspace::execute(
@@ -1258,5 +1340,18 @@ mod knowledge_search_tests {
         let args = serde_json::json!({"query": "needle"});
         let out = exec.execute_knowledge_search_for_test(&args).await;
         assert!(out.contains("not available"));
+    }
+}
+
+#[cfg(test)]
+mod shell_runner_routing_tests {
+    #[test]
+    fn shell_routes_to_runner_only_when_runner_present() {
+        let m = r#"{"workspace":{"runner":{"baseUrl":"http://r:5100/","workspaceId":"w"}}}"#;
+        assert!(super::shell_should_use_runner(Some(m)));
+        assert!(!super::shell_should_use_runner(Some(
+            r#"{"workspace":{"root":"/x"}}"#
+        )));
+        assert!(!super::shell_should_use_runner(None));
     }
 }

@@ -346,6 +346,96 @@ pub async fn create_workspace_with_profile(
         .context("runner create workspace response missing 'id'")
 }
 
+/// Pure assembly of the `/clone` request: the target URL and the JSON body the
+/// runner's `CloneReq` expects. Split out so it can be unit-tested without I/O.
+fn clone_request_parts(
+    base_url: &str,
+    ws_id: &str,
+    repo_url: &str,
+    token: &str,
+    branch: Option<&str>,
+) -> (String, Value) {
+    let url = format!("{base_url}/clone");
+    let mut body = json!({
+        "workspace_id": ws_id,
+        "repo_url": repo_url,
+        "token": token,
+    });
+    if let Some(b) = branch.map(str::trim).filter(|b| !b.is_empty()) {
+        body["branch"] = Value::String(b.to_string());
+    }
+    (url, body)
+}
+
+/// Clone `repo_url` (optionally a specific `branch`) into an existing runner
+/// workspace via `POST /clone`.
+pub async fn clone_repo_into_workspace(
+    base_url: &str,
+    ws_id: &str,
+    repo_url: &str,
+    token: &str,
+    branch: Option<&str>,
+) -> Result<()> {
+    let (url, body) = clone_request_parts(base_url, ws_id, repo_url, token, branch);
+    let client = reqwest::Client::new();
+    let mut req = client
+        .post(&url)
+        .timeout(Duration::from_secs(120))
+        .json(&body);
+    if let Some(tok) = runner_token() {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("reaching blazer-runner at {base_url}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let detail = resp.text().await.unwrap_or_default();
+        anyhow::bail!("runner clone failed ({status}): {detail}");
+    }
+    Ok(())
+}
+
+/// Run a single command in a runner workspace via `POST /exec` and return stdout.
+/// Bails (with stderr) on a non-2xx response or a non-zero exit code. Used by the
+/// coder pipeline for in-jail setup steps (auth, branch) that the server drives.
+pub async fn exec_in_workspace(
+    base_url: &str,
+    ws_id: &str,
+    profile: &str,
+    command: &str,
+) -> Result<String> {
+    let client = reqwest::Client::new();
+    let mut req = client
+        .post(format!("{base_url}/exec"))
+        .timeout(Duration::from_secs(180))
+        .json(&json!({ "workspace_id": ws_id, "command": command, "profile": profile }));
+    if let Some(tok) = runner_token() {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("reaching blazer-runner at {base_url}"))?;
+    let status = resp.status();
+    let payload: Value = resp
+        .json()
+        .await
+        .context("runner /exec returned non-JSON")?;
+    let stdout = payload
+        .get("stdout")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let stderr = payload.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
+    let exit_code = payload.get("exit_code").and_then(|v| v.as_i64());
+    if !status.is_success() || exit_code != Some(0) {
+        anyhow::bail!("runner exec failed (exit {exit_code:?}): {stderr}");
+    }
+    Ok(stdout)
+}
+
 /// `(workspaces, busy_ids)` from the runner: the full meta list plus the ids of
 /// workspaces currently executing a command.
 pub async fn list_runner_workspaces(base_url: &str) -> Result<(Vec<Value>, Vec<String>)> {
@@ -649,5 +739,24 @@ mod tests {
         assert_eq!(b.home, "ws-legacy");
         assert_eq!(b.active, "ws-legacy");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clone_request_targets_clone_endpoint_with_token() {
+        let (url, body) = super::clone_request_parts(
+            "http://runner:5100",
+            "ws1",
+            "https://github.com/o/r.git",
+            "ghp_x",
+            Some("feature/extras"),
+        );
+        assert_eq!(url, "http://runner:5100/clone");
+        assert_eq!(body["workspace_id"], "ws1");
+        assert_eq!(body["repo_url"], "https://github.com/o/r.git");
+        assert_eq!(body["token"], "ghp_x");
+        assert_eq!(body["branch"], "feature/extras");
+        // No branch → key omitted.
+        let (_, b2) = super::clone_request_parts("u", "w", "r", "t", None);
+        assert!(b2.get("branch").is_none());
     }
 }
