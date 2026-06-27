@@ -393,6 +393,45 @@ pub async fn clone_repo_into_workspace(
     Ok(())
 }
 
+/// Run a single command in a runner workspace via `POST /exec` and return stdout.
+/// Bails (with stderr) on a non-2xx response or a non-zero exit code. Used by the
+/// coder pipeline for in-jail setup steps (auth, branch) that the server drives.
+pub async fn exec_in_workspace(
+    base_url: &str,
+    ws_id: &str,
+    profile: &str,
+    command: &str,
+) -> Result<String> {
+    let client = reqwest::Client::new();
+    let mut req = client
+        .post(format!("{base_url}/exec"))
+        .timeout(Duration::from_secs(180))
+        .json(&json!({ "workspace_id": ws_id, "command": command, "profile": profile }));
+    if let Some(tok) = runner_token() {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("reaching blazer-runner at {base_url}"))?;
+    let status = resp.status();
+    let payload: Value = resp
+        .json()
+        .await
+        .context("runner /exec returned non-JSON")?;
+    let stdout = payload
+        .get("stdout")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let stderr = payload.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
+    let exit_code = payload.get("exit_code").and_then(|v| v.as_i64());
+    if !status.is_success() || exit_code != Some(0) {
+        anyhow::bail!("runner exec failed (exit {exit_code:?}): {stderr}");
+    }
+    Ok(stdout)
+}
+
 /// `(workspaces, busy_ids)` from the runner: the full meta list plus the ids of
 /// workspaces currently executing a command.
 pub async fn list_runner_workspaces(base_url: &str) -> Result<(Vec<Value>, Vec<String>)> {
