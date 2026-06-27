@@ -212,7 +212,9 @@ async fn run_coder_job_pipeline(
     let (_hdr_key, hdr_val) = git_auth_config(&token);
     let sq = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let setup_cmd = format!(
-        "cd {repo} && git config http.https://github.com/.extraHeader {hdr} \
+        "cd {repo} \
+         && git config user.email coder@blazer.local && git config user.name 'Blazer Coder' \
+         && git config http.https://github.com/.extraHeader {hdr} \
          && git checkout -b {branch} \
          && printf 'export GH_TOKEN=%s\\n' {tok} >> \"$HOME/.bash_profile\"",
         repo = sq(&repo_dir.to_string_lossy()),
