@@ -761,20 +761,28 @@ pub fn build_host_capabilities_manifest(
             .get_mut("workspace")
             .and_then(|v| v.as_object_mut())
         {
-            // Drop host-absolute paths from the model-visible manifest — the model
-            // only needs the jail-relative layout. The core uses parse_runner() for
-            // runner-backed workspaces and never reads these absolute paths.
-            for key in [
-                "root",
-                "repoDir",
-                "attachmentsDir",
-                "artifactsDir",
-                "scratchDir",
-                "logsDir",
-                "workspaceRoot",
-            ] {
-                workspace.remove(key);
-            }
+            // The runner workspace is shared into the blazer container at the SAME
+            // path (`/workspaces/<id>`), so the server's FILE tools (read/edit/list/
+            // grep) operate on it DIRECTLY (path-confined) while shell exec
+            // (bash/git/workspace_exec) routes into the jail. Point the absolute
+            // paths at the shared-volume runner workspace.
+            //
+            // (Previously these were removed, forcing exec-only and leaving file
+            // tools + attachments disconnected from the jail — the old
+            // runner-attachments gap. The shared volume + these paths close it.)
+            // `/workspaces` must match the runner's BLAZER_WORKSPACES_DIR and the
+            // `blazer-workspaces:/workspaces` mount on the blazer service.
+            let ws_root = format!("/workspaces/{workspace_id}");
+            workspace.insert("root".into(), json!(ws_root));
+            workspace.insert("workspaceRoot".into(), json!(ws_root));
+            workspace.insert("repoDir".into(), json!(format!("{ws_root}/repo")));
+            workspace.insert(
+                "attachmentsDir".into(),
+                json!(format!("{ws_root}/attachments")),
+            );
+            workspace.insert("artifactsDir".into(), json!(format!("{ws_root}/artifacts")));
+            workspace.insert("scratchDir".into(), json!(format!("{ws_root}/scratch")));
+            workspace.insert("logsDir".into(), json!(format!("{ws_root}/logs")));
             workspace.insert(
                 "attachmentsLayout".into(),
                 json!("attachments/ (files you pull with workspace_put_attachment land here)"),
