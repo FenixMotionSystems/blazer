@@ -338,7 +338,7 @@ async fn run_coder_job_pipeline(
     tokio::spawn(async move {
         match builder.build(agent_tx) {
             Ok(mut agent) => {
-                let context = format!("[Autonomous task on {} branch {}]\n{}\n\nThe repo is already cloned at {} and you are on branch {}. Edit the code with your tools, then FINISH by: commit your changes, `git push -u origin {}`, and open a pull request with `gh pr create` (write a clear title and a detailed body describing what you changed and how you verified it). Auth for git and gh is already set up.", repo_c2, agent_branch_c2, prompt_c2, repo_dir_clone.display(), agent_branch_c2, agent_branch_c2);
+                let context = format!("[Autonomous task on {} branch {}]\n{}\n\nThe repo is already cloned at {repo} and you are on branch {branch}. Read and edit files DIRECTLY with your normal file tools (read_file/edit_file/write_file/list_dir/grep) using paths under {repo} — they work on the repo, do NOT copy it to scratch. Use bash (it runs in the same sandbox) for shell things like running `cargo test` (cd into {repo} first). When done, FINISH by: commit your changes, `git push -u origin {branch}`, and open a pull request with `gh pr create` (clear title + detailed body of what you changed and how you verified it). Auth for git and gh is already set up.", repo_c2, agent_branch_c2, prompt_c2, repo = repo_dir_clone.display(), branch = agent_branch_c2);
                 if let Err(e) = agent.run_autonomous_loop(context).await {
                     warn!("Agent loop failed: {}", e);
                 }

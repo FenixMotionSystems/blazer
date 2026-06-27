@@ -117,6 +117,7 @@ pub struct ToolExecutor {
 struct HostPathPolicy {
     surface: Option<String>,
     workspace_root: Option<PathBuf>,
+    repo_dir: Option<PathBuf>,
     attachments_dir: Option<PathBuf>,
     artifacts_dir: Option<PathBuf>,
     scratch_dir: Option<PathBuf>,
@@ -136,6 +137,14 @@ impl HostPathPolicy {
                 .map(str::to_string),
             workspace_root: workspace
                 .get("root")
+                .and_then(|value| value.as_str())
+                .map(PathBuf::from)
+                .filter(|path| !path.as_os_str().is_empty()),
+            // The cloned repo (runner-backed coder). File tools must be allowed to
+            // read AND edit it directly via the shared volume — otherwise the agent
+            // can only reach scratch/artifacts/… and flails trying to copy the repo.
+            repo_dir: workspace
+                .get("repoDir")
                 .and_then(|value| value.as_str())
                 .map(PathBuf::from)
                 .filter(|path| !path.as_os_str().is_empty()),
@@ -168,6 +177,7 @@ impl HostPathPolicy {
 
     fn read_roots(&self) -> Vec<PathBuf> {
         [
+            self.repo_dir.clone(),
             self.attachments_dir.clone(),
             self.artifacts_dir.clone(),
             self.scratch_dir.clone(),
@@ -180,6 +190,7 @@ impl HostPathPolicy {
 
     fn write_roots(&self) -> Vec<PathBuf> {
         [
+            self.repo_dir.clone(),
             self.artifacts_dir.clone(),
             self.scratch_dir.clone(),
             self.logs_dir.clone(),
