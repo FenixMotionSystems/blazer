@@ -136,6 +136,9 @@ pub struct CloneReq {
     /// `extraHeader` (x-access-token), never embedded in the URL or persisted.
     #[serde(default)]
     pub token: Option<String>,
+    /// Optional branch to clone (shallow `-b <branch>`). None = default branch.
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 pub async fn clone_repo(
@@ -149,7 +152,7 @@ pub async fn clone_repo(
     let store2 = store.clone();
     let id = req.workspace_id.clone();
     let res = match tokio::task::spawn_blocking(move || {
-        clone::clone(&manifest, &req.repo_url, req.token.as_deref())
+        clone::clone(&manifest, &req.repo_url, req.token.as_deref(), req.branch.as_deref())
     })
     .await
     {

@@ -348,31 +348,35 @@ pub async fn create_workspace_with_profile(
 
 /// Pure assembly of the `/clone` request: the target URL and the JSON body the
 /// runner's `CloneReq` expects. Split out so it can be unit-tested without I/O.
-#[allow(dead_code)] // wired up by the autonomous coder workspace provisioning step.
 fn clone_request_parts(
     base_url: &str,
     ws_id: &str,
     repo_url: &str,
     token: &str,
+    branch: Option<&str>,
 ) -> (String, Value) {
     let url = format!("{base_url}/clone");
-    let body = json!({
+    let mut body = json!({
         "workspace_id": ws_id,
         "repo_url": repo_url,
         "token": token,
     });
+    if let Some(b) = branch.map(str::trim).filter(|b| !b.is_empty()) {
+        body["branch"] = Value::String(b.to_string());
+    }
     (url, body)
 }
 
-/// Clone `repo_url` into an existing runner workspace via `POST /clone`.
-#[allow(dead_code)] // wired up by the autonomous coder workspace provisioning step.
+/// Clone `repo_url` (optionally a specific `branch`) into an existing runner
+/// workspace via `POST /clone`.
 pub async fn clone_repo_into_workspace(
     base_url: &str,
     ws_id: &str,
     repo_url: &str,
     token: &str,
+    branch: Option<&str>,
 ) -> Result<()> {
-    let (url, body) = clone_request_parts(base_url, ws_id, repo_url, token);
+    let (url, body) = clone_request_parts(base_url, ws_id, repo_url, token, branch);
     let client = reqwest::Client::new();
     let mut req = client
         .post(&url)
@@ -744,10 +748,15 @@ mod tests {
             "ws1",
             "https://github.com/o/r.git",
             "ghp_x",
+            Some("feature/extras"),
         );
         assert_eq!(url, "http://runner:5100/clone");
         assert_eq!(body["workspace_id"], "ws1");
         assert_eq!(body["repo_url"], "https://github.com/o/r.git");
         assert_eq!(body["token"], "ghp_x");
+        assert_eq!(body["branch"], "feature/extras");
+        // No branch → key omitted.
+        let (_, b2) = super::clone_request_parts("u", "w", "r", "t", None);
+        assert!(b2.get("branch").is_none());
     }
 }

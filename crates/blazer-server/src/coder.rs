@@ -1,8 +1,7 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
@@ -22,7 +21,6 @@ use crate::host_capabilities::{
     build_host_capabilities_manifest, build_host_capabilities_prompt_hint,
 };
 use crate::AppState;
-use crate::{github, mcp_config};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CoderJob {
@@ -170,49 +168,55 @@ async fn run_coder_job_pipeline(
 ) -> Result<()> {
     info!("Starting Coder Job: {} -> {}", repo, agent_branch);
 
-    let storage_root = PathBuf::from(&state.config.storage.worktrees_dir);
-    let repo_dir = storage_root.join("coder").join(&job_id);
-
-    // 1. Clone repository.
-    //
-    // Inject the GitHub token via GIT_CONFIG_* env (an http.extraHeader auth
-    // header) with a TOKEN-FREE URL, instead of embedding it in the clone URL.
-    // Embedding it (https://<token>@github.com/…) leaks the token via
-    // `ps`/`/proc/<pid>/cmdline` to other host users and persists it in the
-    // worktree's .git/config. /proc/<pid>/environ is owner-readable only.
+    // 1. Provision a job-scoped runner workspace and clone the repo INTO its
+    // bubblewrap jail. The coder no longer clones onto the server host — every
+    // shell command the agent runs is jailed (manifest runner block + the
+    // bash/git→runner routing). The repo lives on the shared volume, so the
+    // server's file tools still read/write it directly.
+    let base_url = crate::runner::runner_base_url().context(
+        "BLAZER_RUNNER_URL not set — the autonomous coder requires the runner sidecar",
+    )?;
     let clean_url = format!("https://github.com/{}.git", repo);
-    let Some(repo_dir_str) = repo_dir.to_str() else {
-        anyhow::bail!("worktree path is not valid UTF-8: {}", repo_dir.display());
-    };
-    let (git_cfg_key, git_cfg_val) = git_auth_config(&token);
-    let clone_status = Command::new("git")
-        .env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", &git_cfg_key)
-        .env("GIT_CONFIG_VALUE_0", &git_cfg_val)
-        .args([
-            "clone",
-            "--depth",
-            "1",
-            "-b",
-            &base_branch,
-            &clean_url,
-            repo_dir_str,
-        ])
-        .status()?;
+    let repo_name = repo
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("repo")
+        .trim_end_matches(".git")
+        .to_string();
 
-    if !clone_status.success() {
-        anyhow::bail!("Failed to clone repository. Check branch name or permissions.");
-    }
+    let ws_id = crate::runner::create_workspace_with_profile(&base_url, &job_id, "repo_analysis")
+        .await
+        .context("failed to create the runner workspace")?;
 
-    // 2. Create the working branch
-    let checkout_status = Command::new("git")
-        .current_dir(&repo_dir)
-        .args(["checkout", "-b", &agent_branch])
-        .status()?;
+    // Clone the base branch (auth injected in-jail, transient — see clone.rs).
+    crate::runner::clone_repo_into_workspace(&base_url, &ws_id, &clean_url, &token, Some(&base_branch))
+        .await
+        .context("Failed to clone repository. Check branch name or permissions.")?;
 
-    if !checkout_status.success() {
-        anyhow::bail!("Failed to create agent branch");
-    }
+    // The repo on the SHARED volume (same path in server + runner).
+    let repo_dir = PathBuf::from(format!("/workspaces/{ws_id}/repo/{repo_name}"));
+
+    // 2. Set up auth + the agent's working branch INSIDE the jail (one /exec):
+    //   - git `extraHeader` (Basic) in the repo config so `git push` authenticates,
+    //   - the agent branch (cut from the cloned base branch),
+    //   - `gh auth` so the agent opens its own PR with `gh pr create`.
+    // The token lives in the jail (accepted with the gh-in-image choice) — the
+    // workspace is isolated and ephemeral.
+    let (_hdr_key, hdr_val) = git_auth_config(&token);
+    let sq = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let setup_cmd = format!(
+        "cd {repo} && git config http.https://github.com/.extraHeader {hdr} \
+         && git checkout -b {branch} \
+         && printf %s {tok} | gh auth login --with-token",
+        repo = sq(&repo_dir.to_string_lossy()),
+        hdr = sq(&hdr_val),
+        branch = sq(&agent_branch),
+        tok = sq(&token),
+    );
+    crate::runner::exec_in_workspace(&base_url, &ws_id, "git_lab", &setup_cmd)
+        .await
+        .context("failed to set up auth/branch in the runner workspace")?;
 
     // Mark as running
     {
@@ -249,20 +253,17 @@ async fn run_coder_job_pipeline(
         surface,
         workload,
         Some(&session_id),
-        // Autonomous coder operates on a local repo worktree, not the runner sidecar.
-        None,
+        // Runner-backed: the agent's shell runs in the sidecar's bwrap jail, and
+        // the workspace paths resolve to the shared volume (set by the manifest).
+        Some((base_url.as_str(), ws_id.as_str())),
         None,
         None,
         None,
         &[],
     );
-    // The autonomous coder clones into a JOB-scoped dir (storage/coder/<job_id>),
-    // not the session's standard repo worktree (storage/.../sessions/<sid>/repo).
-    // The manifest defaults `repoDir` to the latter, so workspace_exec landed its
-    // git_lab cwd on an empty/non-existent path AND the bubblewrap jail bind-mounts
-    // `repoDir` only if it exists — meaning the agent's sandbox never saw the cloned
-    // code ("repo not accessible through standard paths"). Point repoDir at the
-    // ACTUAL clone path so both the cwd and the bind-mount resolve to the repo.
+    // The manifest sets repoDir to `/workspaces/<id>/repo` (the parent); the repo
+    // was cloned into `repo/<name>`. Point repoDir at the ACTUAL repo so the agent
+    // works in it.
     if let Some(ws) = host_capabilities_manifest
         .get_mut("workspace")
         .and_then(|w| w.as_object_mut())
@@ -331,7 +332,7 @@ async fn run_coder_job_pipeline(
     tokio::spawn(async move {
         match builder.build(agent_tx) {
             Ok(mut agent) => {
-                let context = format!("[Autonomous task on {} branch {}]\n{}\n\nUse your bash tools to edit code in {} and finish by pushing.", repo_c2, agent_branch_c2, prompt_c2, repo_dir_clone.display());
+                let context = format!("[Autonomous task on {} branch {}]\n{}\n\nThe repo is already cloned at {} and you are on branch {}. Edit the code with your tools, then FINISH by: commit your changes, `git push -u origin {}`, and open a pull request with `gh pr create` (write a clear title and a detailed body describing what you changed and how you verified it). Auth for git and gh is already set up.", repo_c2, agent_branch_c2, prompt_c2, repo_dir_clone.display(), agent_branch_c2, agent_branch_c2);
                 if let Err(e) = agent.run_autonomous_loop(context).await {
                     warn!("Agent loop failed: {}", e);
                 }
@@ -418,92 +419,51 @@ async fn run_coder_job_pipeline(
             }
         }
         let _ = progress_tx.send(
-            "[stopped] Parado. Tus cambios quedan en el worktree del server, listos para retomar o redirigir.".to_string(),
+            "[stopped] Parado. Tus cambios quedan en el workspace del runner, listos para retomar o redirigir.".to_string(),
         );
         info!(
-            "Coder job {} stopped by user; worktree left at {}",
-            job_id,
-            repo_dir.display()
+            "Coder job {} stopped by user; runner workspace {} left intact",
+            job_id, ws_id
         );
         return Ok(());
     }
 
-    // Git commit and push
-    Command::new("git")
-        .current_dir(&repo_dir)
-        .args(["add", "."])
-        .status()?;
-
-    // A4: if the agent made no file changes, `git commit` exits non-zero
-    // ("nothing to commit") — but .status() doesn't fail on non-zero, so the old
-    // code pushed an empty branch and reported a "completed" PR/compare URL with
-    // no diff. Detect a clean staged tree and stop with a clear message instead.
-    let staged_clean = Command::new("git")
-        .current_dir(&repo_dir)
-        .args(["diff", "--cached", "--quiet"])
-        .status()?
-        .success();
-    if staged_clean {
-        anyhow::bail!("The agent made no file changes — nothing to commit or push.");
-    }
-
-    let commit_status = Command::new("git")
-        .current_dir(&repo_dir)
-        .args(["commit", "-m", &format!("blazer: completed job {}", job_id)])
-        .status()?;
-    if !commit_status.success() {
-        anyhow::bail!("git commit failed (no changes staged or commit error).");
-    }
-
-    // Push with the same env-injected auth (origin is the token-free URL, so the
-    // header must be supplied again here).
-    let (git_cfg_key, git_cfg_val) = git_auth_config(&token);
-    let push_status = Command::new("git")
-        .current_dir(&repo_dir)
-        .env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", &git_cfg_key)
-        .env("GIT_CONFIG_VALUE_0", &git_cfg_val)
-        .args(["push", "-u", "origin", &agent_branch])
-        .status()?;
-
-    if !push_status.success() {
-        anyhow::bail!("Failed to push branch to origin.");
-    }
-
-    // Create real Pull Request
-    let pr_title = format!("blazer: completed job {}", job_id);
-    let pr_body = format!(
-        "Autonomous coding job results for session `{}`.\n\nPrompt: `{}`",
-        session_id, prompt
-    );
-
-    let pr_url = github::create_pull_request(
-        &token,
-        &repo,
-        &pr_title,
-        &pr_body,
-        &agent_branch,
-        &base_branch,
+    // The AGENT owns git now: inside the jail it commits, pushes, and opens the PR
+    // itself with `gh pr create` (a richer, agent-authored PR than a templated one).
+    // The pipeline no longer runs git — that double-handling is exactly what produced
+    // the misleading "[ERROR] git commit failed (no changes staged)" on jobs that
+    // actually succeeded (the agent had already committed). Just detect the PR the
+    // agent opened (if any) and report it.
+    let sq = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let pr_url = crate::runner::exec_in_workspace(
+        &base_url,
+        &ws_id,
+        "git_lab",
+        &format!(
+            "cd {} && gh pr view --json url --jq .url 2>/dev/null || true",
+            sq(&repo_dir.to_string_lossy())
+        ),
     )
     .await
-    .unwrap_or_else(|e| {
-        warn!(
-            "Failed to create real PR: {}. Falling back to compare URL.",
-            e
-        );
-        format!(
-            "https://github.com/{}/compare/{}...{}",
-            repo, base_branch, agent_branch
-        )
-    });
+    .ok()
+    .map(|s| s.trim().to_string())
+    .filter(|s| s.starts_with("http"));
 
     {
         let mut w = state.coder_manager.jobs.write().await;
         if let Some(j) = w.get_mut(&job_id) {
             j.status = CoderJobStatus::Done {
-                pr_url: Some(pr_url),
+                pr_url: pr_url.clone(),
             };
         }
+    }
+    if let Some(url) = &pr_url {
+        let _ = progress_tx.send(format!("[pr] {url}"));
+    } else {
+        let _ = progress_tx.send(
+            "[done] El agente terminó. (No detecté una PR abierta — revisa el log o el workspace.)"
+                .to_string(),
+        );
     }
     Ok(())
 }

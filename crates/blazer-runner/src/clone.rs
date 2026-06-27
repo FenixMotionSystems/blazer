@@ -28,6 +28,7 @@ pub fn clone(
     manifest: &WorkspaceManifest,
     repo_url: &str,
     token: Option<&str>,
+    branch: Option<&str>,
 ) -> Result<String> {
     if !(repo_url.starts_with("https://")
         || repo_url.starts_with("http://")
@@ -46,22 +47,22 @@ pub fn clone(
         .next()
         .unwrap_or("repo")
         .trim_end_matches(".git");
-    let cmd = match token {
-        Some(t) => format!(
-            "git -c {} clone --depth 1 {} {}",
+    // Build: git [-c http.…extraHeader=Basic …] clone --depth 1 [-b <branch>] <url> <name>
+    let mut cmd = String::from("git");
+    if let Some(t) = token {
+        cmd.push_str(&format!(
+            " -c {}",
             shell_quote(&format!(
                 "http.https://github.com/.extraHeader={}",
                 basic_auth_header(t)
-            )),
-            shell_quote(repo_url),
-            shell_quote(name)
-        ),
-        None => format!(
-            "git clone --depth 1 {} {}",
-            shell_quote(repo_url),
-            shell_quote(name)
-        ),
-    };
+            ))
+        ));
+    }
+    cmd.push_str(" clone --depth 1");
+    if let Some(b) = branch.map(str::trim).filter(|b| !b.is_empty()) {
+        cmd.push_str(&format!(" -b {}", shell_quote(b)));
+    }
+    cmd.push_str(&format!(" {} {}", shell_quote(repo_url), shell_quote(name)));
     let out = exec::run(manifest, "git_lab", &cmd, &repo)?;
     if out.exit_code != Some(0) {
         bail!("git clone failed: {}", out.stderr.trim());
