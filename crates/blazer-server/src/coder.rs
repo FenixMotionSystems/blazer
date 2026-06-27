@@ -200,15 +200,21 @@ async fn run_coder_job_pipeline(
     // 2. Set up auth + the agent's working branch INSIDE the jail (one /exec):
     //   - git `extraHeader` (Basic) in the repo config so `git push` authenticates,
     //   - the agent branch (cut from the cloned base branch),
-    //   - `gh auth` so the agent opens its own PR with `gh pr create`.
-    // The token lives in the jail (accepted with the gh-in-image choice) — the
-    // workspace is isolated and ephemeral.
+    //   - GH_TOKEN exported in the jail's login profile so the agent's `gh pr
+    //     create` is authenticated.
+    // NOTE: we deliberately do NOT use `gh auth login --with-token` — it validates
+    // the token and REQUIRES the `read:org` scope, which our `repo read:user`
+    // device-flow token lacks (that was the "failed to set up auth/branch" error).
+    // `GH_TOKEN` in the environment is used by gh directly with no scope check. The
+    // jail runs `bash -lc` (login shell, $HOME=scratch), so ~/.bash_profile is
+    // sourced by every later command the agent runs. The token lives in the jail
+    // (accepted with the gh-in-image choice) — the workspace is isolated/ephemeral.
     let (_hdr_key, hdr_val) = git_auth_config(&token);
     let sq = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let setup_cmd = format!(
         "cd {repo} && git config http.https://github.com/.extraHeader {hdr} \
          && git checkout -b {branch} \
-         && printf %s {tok} | gh auth login --with-token",
+         && printf 'export GH_TOKEN=%s\\n' {tok} >> \"$HOME/.bash_profile\"",
         repo = sq(&repo_dir.to_string_lossy()),
         hdr = sq(&hdr_val),
         branch = sq(&agent_branch),
