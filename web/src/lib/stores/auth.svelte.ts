@@ -26,6 +26,8 @@ export const auth = $state({
   error: '',
   /** Username of the signed-in account, for display once authed. */
   username: '',
+  /** Role of the signed-in account. */
+  role: '',
 });
 
 function serverBase(): string {
@@ -76,8 +78,9 @@ export async function refreshAuthGate(): Promise<void> {
     });
     if (me.ok) {
       try {
-        const body = (await me.json()) as { username?: string };
+        const body = (await me.json()) as { username?: string; role?: string };
         auth.username = body.username ?? '';
+        auth.role = body.role ?? '';
       } catch { /* username is cosmetic */ }
       auth.gate = 'authed';
 
@@ -174,6 +177,7 @@ export function logout(): void {
   conn.config.apiToken = '';
   persistConfig();
   auth.username = '';
+  auth.role = '';
   auth.gate = 'login';
 }
 
