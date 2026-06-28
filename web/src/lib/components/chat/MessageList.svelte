@@ -201,11 +201,22 @@
           </div>
         {/if}
 
-        {#if displayContent(msg)}
-          <div class="bubble">
+        {#if msg.kind === 'ask'}
+          <div class="ask-card">
+            <div class="ask-label">❓ {app.locale === 'en' ? 'The agent asks' : 'El agente pregunta'}</div>
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-            {@html renderContent(displayContent(msg))}
+            <p>{@html renderContent(msg.content)}</p>
+            <div class="ask-hint">{app.locale === 'en' ? 'Answer below to continue.' : 'Responde abajo para que continúe.'}</div>
           </div>
+        {:else if msg.kind === 'stopped'}
+          <div class="stopped-card">⏹ {msg.content}</div>
+        {:else}
+          {#if displayContent(msg)}
+            <div class="bubble">
+              <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+              {@html renderContent(displayContent(msg))}
+            </div>
+          {/if}
         {/if}
 
         {#if msg.errorText}
@@ -764,4 +775,25 @@
 }
 .msg-wrap :global(a) { color: var(--accent); text-decoration: none; }
 .msg-wrap :global(a:hover) { text-decoration: underline; }
+
+/* Agent asked the user a question. */
+.ask-card {
+  padding: 12px 15px; border-radius: 10px;
+  background: color-mix(in srgb, var(--accent-soft) 70%, transparent);
+  border: 1px solid rgba(124,106,247,0.4);
+  align-self: stretch;
+  margin-top: 10px;
+}
+.ask-label { font-size: 11px; color: var(--accent); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 5px; }
+.ask-card :global(p) { margin: 0; font-size: 13px; line-height: 1.55; color: var(--text); white-space: pre-wrap; }
+.ask-hint { margin-top: 6px; font-size: 11.5px; color: var(--text-3); }
+
+/* Job stopped by the user. */
+.stopped-card {
+  padding: 10px 14px; border-radius: 8px;
+  background: color-mix(in srgb, var(--surface-2) 60%, transparent);
+  border: 1px dashed var(--border);
+  color: var(--text-2); font-size: 12.5px; align-self: stretch;
+  margin-top: 10px;
+}
 </style>
