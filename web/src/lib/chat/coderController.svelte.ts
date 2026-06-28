@@ -1,0 +1,44 @@
+import type { ChatController } from './types';
+import type { CoderJob, Attachment, ChatMessage } from '$lib/types';
+import { cancelCoderJob, steerCoderJob, answerCoderQuestion } from '$lib/stores/ws.svelte';
+
+/** Map a coder job's progress strings into renderable ChatMessages.
+ *  Each raw entry is one whole unit emitted by the server:
+ *    "<think>…</think>" reasoning, "[tool:NAME]" tool marker,
+ *    "[ask:Q]" question, "[stopped] …", or plain assistant text. */
+export function coderMessagesToChat(raw: string[]): ChatMessage[] {
+  return raw.map((text, i): ChatMessage => {
+    const id = `coder-${i}`;
+    const tool = text.match(/^\[tool:(.+)\]$/);
+    if (tool) return { id, role: 'assistant', content: '', kind: 'tool',
+      toolCalls: [{ id, name: tool[1], args: '', status: 'done' } as any] };
+    const ask = text.match(/^\[ask:([\s\S]*)\]$/);
+    if (ask) return { id, role: 'assistant', content: ask[1].trim(), kind: 'ask' };
+    const stopped = text.match(/^\[stopped\]\s*([\s\S]*)$/);
+    if (stopped) return { id, role: 'system', content: stopped[1].trim(), kind: 'stopped' };
+    const think = text.match(/^<think>([\s\S]*)<\/think>$/);
+    if (think) return { id, role: 'assistant', content: '', isThinking: true,
+      thinkingContent: think[1].trim() };
+    return { id, role: 'assistant', content: text, kind: 'normal' };
+  });
+}
+
+export function createCoderJobController(job: CoderJob): ChatController {
+  return {
+    get messages() { return coderMessagesToChat(job.agentMessages); },
+    get status() {
+      const s = job.status;
+      if (s === 'cloning' || s === 'running') return 'running';
+      if (typeof s === 'object' && s.type === 'error') return 'error';
+      return 'done';
+    },
+    mode: 'observe',
+    get canSend() { return job.status === 'running' || job.status === 'cloning'; },
+    get pendingQuestion() { return job.pendingQuestion ?? null; },
+    send(text: string, _a: Attachment[] = []) {
+      if (job.pendingQuestion) answerCoderQuestion(job.session_id, text);
+      else steerCoderJob(job.session_id, text);
+    },
+    stop() { cancelCoderJob(job.session_id); },
+  };
+}
