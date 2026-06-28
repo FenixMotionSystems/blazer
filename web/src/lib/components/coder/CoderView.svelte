@@ -4,12 +4,15 @@
   import ModelSelector from '$lib/components/ModelSelector.svelte';
   import JobForm    from './JobForm.svelte';
   import Pipeline   from './Pipeline.svelte';
-  import AgentLog   from './AgentLog.svelte';
+  import ChatPane   from '$lib/components/chat/ChatPane.svelte';
+  import { createCoderJobController } from '$lib/chat/coderController.svelte';
   import GithubModal from './GithubModal.svelte';
 
   const activeJob = $derived(
     app.coderJobs.find(j => j.id === app.activeJobId) ?? null
   );
+
+  const coderController = $derived(activeJob ? createCoderJobController(activeJob) : null);
 
   const coderHint = $derived.by(() => {
     if (isServerConnectionMode(conn.config)) {
@@ -52,7 +55,9 @@
   {:else}
     <div class="running-wrap">
       <Pipeline job={activeJob} />
-      <AgentLog job={activeJob} />
+      {#if coderController}
+        <ChatPane controller={coderController} showAttachments={false} />
+      {/if}
     </div>
   {/if}
 
