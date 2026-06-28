@@ -1,0 +1,23 @@
+import type { ChatMessage, Attachment } from '$lib/types';
+export type { ChatMessage };
+
+export type ChatPaneMode = 'interactive' | 'observe';
+
+/** The single seam every surface implements. The ChatPane talks ONLY to this. */
+export interface ChatController {
+  /** Reactive list the pane renders. */
+  readonly messages: ChatMessage[];
+  readonly status: 'idle' | 'running' | 'done' | 'error';
+  /** interactive = the user initiates turns (chat, builder-designer).
+   *  observe = an autonomous agent drives; the user can steer (coder). */
+  readonly mode: ChatPaneMode;
+  /** Whether the input can submit right now. */
+  readonly canSend: boolean;
+  /** A question the agent is waiting on (AskUserQuestion); else null. */
+  readonly pendingQuestion: string | null;
+  /** interactive: start a new turn. observe: steer/inject (or answer a
+   *  pendingQuestion if one is set). */
+  send(text: string, attachments?: Attachment[]): void;
+  /** Cancel/stop the running turn or job. */
+  stop(): void;
+}

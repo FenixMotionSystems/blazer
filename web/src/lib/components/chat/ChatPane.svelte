@@ -1,0 +1,98 @@
+<script lang="ts">
+  import { app } from '$lib/stores/app.svelte';
+  import type { ChatController } from '$lib/chat/types';
+  import type { ChatMessage } from '$lib/types';
+  import MessageList from './MessageList.svelte';
+  import ChatInput from './ChatInput.svelte';
+  
+  let {
+    controller,
+    showAttachments = true,
+    compacting = false,
+    onapprove,
+    onreject,
+    oncanvasopen
+  }: {
+    controller: ChatController;
+    showAttachments?: boolean;
+    compacting?: boolean;
+    onapprove?: (id: string) => void;
+    onreject?: (id: string) => void;
+    oncanvasopen?: (m: ChatMessage) => void;
+  } = $props();
+
+  let msgsContainer = $state<HTMLElement | null>(null);
+
+  // Auto-scroll logic for messages log container
+  $effect(() => {
+    if (!msgsContainer) return;
+    let autoScroll = true;
+
+    function onScroll() {
+      if (!msgsContainer) return;
+      const { scrollTop, scrollHeight, clientHeight } = msgsContainer;
+      autoScroll = scrollHeight - scrollTop - clientHeight < 50;
+    }
+
+    msgsContainer.addEventListener('scroll', onScroll);
+
+    const observer = new MutationObserver(() => {
+      if (autoScroll && msgsContainer) {
+        msgsContainer.scrollTop = msgsContainer.scrollHeight;
+      }
+    });
+    observer.observe(msgsContainer, { childList: true, subtree: true, characterData: true });
+
+    return () => {
+      msgsContainer?.removeEventListener('scroll', onScroll);
+      observer.disconnect();
+    };
+  });
+
+  // Code blocks are injected via {@html}, so their copy buttons can't use Svelte
+  // handlers — delegate the click from the messages container instead.
+  function handleMsgsClick(e: MouseEvent) {
+    const btn = (e.target as HTMLElement)?.closest?.('.code-copy') as HTMLElement | null;
+    if (!btn) return;
+    const pre = btn.closest('.pre-lang')?.nextElementSibling as HTMLElement | null;
+    const text = pre?.innerText ?? '';
+    navigator.clipboard.writeText(text).then(() => {
+      const prev = btn.textContent;
+      const label = btn.querySelector('.copy-txt');
+      if (label) label.textContent = app.locale === 'en' ? 'Copied' : 'Copiado';
+      btn.classList.add('copied');
+      setTimeout(() => {
+        if (label) label.textContent = prev;
+        btn.classList.remove('copied');
+      }, 1200);
+    }).catch(() => {});
+  }
+</script>
+
+<div class="chat-pane">
+  <div class="pane-msgs msgs" bind:this={msgsContainer} onclick={handleMsgsClick}>
+    <slot name="header" />
+    <MessageList
+      messages={controller.messages}
+      generating={controller.status === 'running'}
+      compacting={compacting}
+      onapprove={onapprove}
+      onreject={onreject}
+      oncanvasopen={oncanvasopen}
+    />
+    <slot name="aside" />
+  </div>
+  <ChatInput
+    showAttachments={showAttachments}
+    showStop={controller.mode === 'observe' || controller.status === 'running'}
+    placeholder={controller.pendingQuestion
+      ? 'Answer the agent…'
+      : controller.mode === 'observe' ? 'Send a clarification (without stopping)…' : undefined}
+    onsend={(t, a) => controller.send(t, a)}
+    onstop={() => controller.stop()} />
+</div>
+
+<style>
+  .chat-pane { display:flex; flex-direction:column; height:100%; min-height:0; }
+  .pane-msgs { flex:1; overflow-y:auto; min-height:0; }
+</style>

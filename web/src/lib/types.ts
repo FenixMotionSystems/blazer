@@ -115,11 +115,18 @@ export interface ToolCall {
   risk_warning?: string; // risk warning to display on approval prompt
 }
 
+export type ChatMessageKind =
+  | 'normal'
+  | 'compaction'   // existing: session-compaction marker (non-bubble)
+  | 'ask'          // agent asked the user a question (AskUserQuestion)
+  | 'stopped'      // job stopped by the user
+  | 'tool';        // a standalone tool-call marker (coder)
+
 export interface ChatMessage {
   id: string;
-  role: 'user' | 'assistant';
+  role: 'user' | 'assistant' | 'system';
   content: string;
-  timestamp: string;
+  timestamp?: string;
   attachments?: Attachment[];
   toolCalls?: ToolCall[];
   isThinking?: boolean;
@@ -127,6 +134,7 @@ export interface ChatMessage {
   thinkingContent?: string;
   done?: boolean; // streaming complete
   errorText?: string; // raw upstream/server error to surface in the bubble
+  kind?: ChatMessageKind;
 }
 
 export interface ChatSession {
