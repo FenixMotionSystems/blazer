@@ -3,6 +3,8 @@
   import { app, fetchProjects, enterProject } from '$lib/stores/app.svelte';
   import { serverFetch } from '$lib/stores/connection.svelte';
   import { ws, sendBuilderChatMessage } from '$lib/stores/ws.svelte';
+  import ChatPane from '$lib/components/chat/ChatPane.svelte';
+  import { createBuilderDesignerController, createBuilderPreviewController } from '$lib/chat/builderController.svelte';
   import { renderMarkdown } from '$lib/markdown';
 
   interface AgentDef {
@@ -330,6 +332,21 @@
     }
   }
 
+  const designerController = createBuilderDesignerController(() => $state.snapshot(form));
+
+  const previewController = createBuilderPreviewController({
+    getMessages: () => testMessages.map((m, idx) => ({
+      id: `preview-${idx}`,
+      role: m.role,
+      content: m.content
+    })),
+    getStatus: () => testGenerating ? 'running' : 'idle',
+    send: (text) => {
+      testInput = text;
+      sendTestMessage();
+    }
+  });
+
   async function handleKnowledgeUpload(e: Event) {
     const input = e.target as HTMLInputElement;
     const files = input.files;
@@ -401,74 +418,7 @@
         <h3>Crear Agente</h3>
         <span class="chat-subtitle">Conversa con el diseñador para autoconfigurar tu agente</span>
       </div>
-
-      <div class="chat-messages" id="builder-chat-messages">
-        {#if ws.builderMessages.length === 0}
-          <div class="chat-empty">
-            Iniciando conversación con el diseñador de agentes...
-          </div>
-        {/if}
-        {#each ws.builderMessages as msg}
-          <div class="chat-msg" class:user={msg.role === 'user'} class:assistant={msg.role === 'assistant'}>
-            <div class="msg-role">{msg.role === 'user' ? 'Tú' : 'Diseñador'}</div>
-            
-            {#if msg.role === 'assistant'}
-              {#if msg.thinkingContent}
-                <div class="thinking-box">
-                  <div class="thinking-header">
-                    <span class="thinking-icon">🧠</span> Pensamiento del diseñador
-                  </div>
-                  <div class="thinking-content">{@html renderMarkdown(msg.thinkingContent)}</div>
-                </div>
-              {/if}
-
-              {#if msg.toolCalls && msg.toolCalls.length > 0}
-                <div class="tool-calls-box">
-                  {#each msg.toolCalls as tc}
-                    <div class="tool-call-status" class:running={tc.status === 'running'} class:done={tc.status === 'done'}>
-                      <span class="tool-icon">🛠️</span>
-                      {#if tc.name === 'update_agent_draft'}
-                        Actualizando borrador...
-                      {:else}
-                        Ejecutando {tc.name}...
-                      {/if}
-                    </div>
-                  {/each}
-                </div>
-              {/if}
-            {/if}
-
-            {#if msg.content}
-              <div class="msg-content">{@html renderMarkdown(msg.content)}</div>
-            {/if}
-            {#if msg.errorText}
-              <div class="msg-content error">{msg.errorText}</div>
-            {/if}
-          </div>
-        {/each}
-        {#if ws.builderGenerating && !ws.builderMessages.some(m => m.role === 'assistant' && !m.done)}
-          <div class="chat-msg assistant">
-            <div class="msg-role">Diseñador</div>
-            <div class="msg-content typing">Pensando…</div>
-          </div>
-        {/if}
-      </div>
-
-      <div class="chat-input-wrap">
-        <textarea
-          rows="1"
-          autocomplete="off"
-          autocapitalize="sentences"
-          spellcheck="true"
-          bind:value={builderInput}
-          placeholder="Habla con el diseñador…"
-          onkeydown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendBuilderMessage(); } }}
-          disabled={ws.builderGenerating}
-        ></textarea>
-        <button onclick={sendBuilderMessage} disabled={ws.builderGenerating || !builderInput.trim()}>
-          <svg viewBox="0 0 16 16" fill="currentColor"><path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11z"/></svg>
-        </button>
-      </div>
+      <ChatPane controller={designerController} showAttachments={false} />
     </div>
   </div>
 
@@ -617,40 +567,15 @@
       <h3>Preview</h3>
       <span class="preview-badge">Sin ejecución de herramientas</span>
     </div>
-    <div class="chat-messages">
-      {#if testMessages.length === 0}
-        <div class="chat-empty">
-          Envía un mensaje para probar cómo responde tu agente (sin ejecutar herramientas).
-        </div>
-      {/if}
-      {#each testMessages as msg}
-        <div class="chat-msg" class:user={msg.role === 'user'} class:assistant={msg.role === 'assistant'}>
-          <div class="msg-role">{msg.role === 'user' ? 'Tú' : (form.name || 'Agente')}</div>
-          <div class="msg-content">{@html renderMarkdown(msg.content)}</div>
-        </div>
-      {/each}
-      {#if testGenerating}
-        <div class="chat-msg assistant">
-          <div class="msg-role">{form.name || 'Agente'}</div>
-          <div class="msg-content typing">Pensando…</div>
-        </div>
-      {/if}
-    </div>
-    <div class="chat-input-wrap">
-      <textarea
-        rows="1"
-        autocomplete="off"
-        autocapitalize="sentences"
-        spellcheck="true"
-        bind:value={testInput}
-        placeholder="Probar el agente…"
-        onkeydown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendTestMessage(); } }}
-        disabled={testGenerating}
-      ></textarea>
-      <button onclick={sendTestMessage} disabled={testGenerating || !testInput.trim()}>
-        <svg viewBox="0 0 16 16" fill="currentColor"><path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11z"/></svg>
-      </button>
-    </div>
+    <ChatPane controller={previewController} showAttachments={false}>
+      <div slot="header">
+        {#if testMessages.length === 0}
+          <div class="chat-empty">
+            Envía un mensaje para probar cómo responde tu agente (sin ejecutar herramientas).
+          </div>
+        {/if}
+      </div>
+    </ChatPane>
   </div>
 </div>
 
