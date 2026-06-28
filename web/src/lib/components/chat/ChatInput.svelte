@@ -7,6 +7,22 @@
   import { conn, serverAssetUrl, serverFetch, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import type { AttachType, Attachment } from '$lib/types';
 
+  let {
+    placeholder,
+    sendLabel,
+    showStop = false,
+    showAttachments = true,
+    onsend,
+    onstop
+  }: {
+    placeholder?: string;
+    sendLabel?: string;
+    showStop?: boolean;
+    showAttachments?: boolean;
+    onsend?: (text: string, attachments: Attachment[]) => void;
+    onstop?: () => void;
+  } = $props();
+
   let text = $state('');
   let pending: Attachment[] = $state([]);
   let taEl = $state<HTMLTextAreaElement | null>(null);
@@ -106,6 +122,7 @@
   }
 
   async function onPaste(e: ClipboardEvent) {
+    if (!showAttachments) return;
     const items = e.clipboardData?.items;
     if (!items) return;
 
@@ -126,6 +143,7 @@
   let isDragOver = $state(false);
 
   function onDragOver(e: DragEvent) {
+    if (!showAttachments) return;
     if (!e.dataTransfer?.types?.includes('Files')) return;
     e.preventDefault();
     isDragOver = true;
@@ -137,6 +155,7 @@
   }
 
   async function onDrop(e: DragEvent) {
+    if (!showAttachments) return;
     const files = e.dataTransfer?.files;
     if (!files || files.length === 0) return;
     e.preventDefault();
@@ -195,7 +214,11 @@
       if (taEl) taEl.style.height = 'auto';
       return;
     }
-    sendChatMessage(text.trim(), pending);
+    if (onsend) {
+      onsend(text.trim(), pending);
+    } else {
+      sendChatMessage(text.trim(), pending);
+    }
     text = '';
     pending = [];
     if (taEl) taEl.style.height = 'auto';
@@ -232,7 +255,9 @@
     {/if}
     <!-- Toolbar -->
     <div class="toolbar">
-      <AttachPopover onAttach={addAttachment} />
+      {#if showAttachments}
+        <AttachPopover onAttach={addAttachment} />
+      {/if}
       <button
         type="button"
         class="canvas-btn"
@@ -300,20 +325,24 @@
         oninput={autoGrow}
         onkeydown={onKeydown}
         onpaste={onPaste}
-        placeholder={copy.askAnything}
+        placeholder={placeholder ?? copy.askAnything}
         rows={1}
       ></textarea>
-      {#if app.isGenerating}
-        <button class="send-btn stop" aria-label="Stop" onclick={() => stopGeneration()}>
+      {#if showStop || app.isGenerating}
+        <button class="send-btn stop" aria-label="Stop" onclick={() => { if (onstop) onstop(); else stopGeneration(); }}>
           <svg viewBox="0 0 16 16" fill="white">
             <rect x="4" y="4" width="8" height="8" rx="1" />
           </svg>
         </button>
       {:else}
         <button class="send-btn" aria-label="Send" onclick={send} disabled={!text.trim() && !pending.length}>
-          <svg viewBox="0 0 16 16" fill="white">
-            <path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11"/>
-          </svg>
+          {#if sendLabel}
+            {sendLabel}
+          {:else}
+            <svg viewBox="0 0 16 16" fill="white">
+              <path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11"/>
+            </svg>
+          {/if}
         </button>
       {/if}
     </div>
