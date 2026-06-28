@@ -415,13 +415,13 @@
             {emptyCapabilitiesCopy}
           </p>
           <div class="suggestion-chips">
-            <button class="suggestion-chip" onclick={() => { const el = document.querySelector('.input-zone textarea'); if (el) { el.focus(); } }}>
+            <button class="suggestion-chip" onclick={() => { const el = document.querySelector<HTMLTextAreaElement>('.input-zone textarea'); if (el) { el.focus(); } }}>
               {app.locale === 'en' ? '💡 Brainstorm ideas' : '💡 Lluvia de ideas'}
             </button>
-            <button class="suggestion-chip" onclick={() => { const el = document.querySelector('.input-zone textarea'); if (el) { el.focus(); } }}>
+            <button class="suggestion-chip" onclick={() => { const el = document.querySelector<HTMLTextAreaElement>('.input-zone textarea'); if (el) { el.focus(); } }}>
               {app.locale === 'en' ? '📝 Summarize a document' : '📝 Resume un documento'}
             </button>
-            <button class="suggestion-chip" onclick={() => { const el = document.querySelector('.input-zone textarea'); if (el) { el.focus(); } }}>
+            <button class="suggestion-chip" onclick={() => { const el = document.querySelector<HTMLTextAreaElement>('.input-zone textarea'); if (el) { el.focus(); } }}>
               {app.locale === 'en' ? '🔍 Research a topic' : '🔍 Investiga un tema'}
             </button>
           </div>

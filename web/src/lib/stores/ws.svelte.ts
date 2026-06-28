@@ -304,8 +304,9 @@ function windowedHistory(messages: ChatMessage[], assistantIdToExclude?: string)
 
   for (const message of conversation) {
     if (!included.has(message.id)) continue;
+    // conversation is pre-filtered to user/assistant above, so the role narrows.
     result.push({
-      role: message.role,
+      role: message.role as 'user' | 'assistant',
       content: message.content,
     });
   }
@@ -975,7 +976,7 @@ function handleMessage(msg: Record<string, unknown>): void {
         if (shouldSplitAssistant && last) {
           last.done = true;
         }
-        if (shouldSplitAssistant) {
+        if (shouldSplitAssistant || !last) {
           last = addAssistantMessage();
         }
         (last.toolCalls ??= []).push({
@@ -1042,7 +1043,7 @@ function handleMessage(msg: Record<string, unknown>): void {
       if (shouldSplitAssistant && last) {
         last.done = true;
       }
-      if (shouldSplitAssistant) {
+      if (shouldSplitAssistant || !last) {
         last = addAssistantMessage();
       }
       (last.toolCalls ??= []).push({
