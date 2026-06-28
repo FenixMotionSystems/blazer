@@ -6,8 +6,8 @@
   import { ws, connectWs, disconnectWs, approveTool, rejectTool, sendRuntimeContext, stopGeneration, toggleIncognitoSessionPersistence } from '$lib/stores/ws.svelte';
   import { conn, isServerMode as isServerConnectionMode, probeServer, serverAssetUrl, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import 'katex/dist/katex.min.css';
-  import MessageList         from './MessageList.svelte';
-  import ChatInput           from './ChatInput.svelte';
+  import ChatPane            from './ChatPane.svelte';
+  import { createSessionController } from '$lib/chat/sessionController.svelte';
   import ModelSelector       from '$lib/components/ModelSelector.svelte';
   import CanvasPanel         from '$lib/components/canvas/CanvasPanel.svelte';
   import type { Attachment, CanvasSnapshot, CanvasType } from '$lib/types';
@@ -21,34 +21,7 @@
     }
   });
 
-  let msgsContainer = $state<HTMLElement | null>(null);
-
-  $effect(() => {
-    if (!msgsContainer) return;
-    
-    let autoScroll = true;
-
-    function onScroll() {
-      if (!msgsContainer) return;
-      const { scrollTop, scrollHeight, clientHeight } = msgsContainer;
-      autoScroll = scrollHeight - scrollTop - clientHeight < 25;
-    }
-
-    msgsContainer.addEventListener('scroll', onScroll);
-
-    const observer = new MutationObserver(() => {
-      if (autoScroll && msgsContainer) {
-        msgsContainer.scrollTop = msgsContainer.scrollHeight;
-      }
-    });
-
-    observer.observe(msgsContainer, { childList: true, subtree: true, characterData: true });
-
-    return () => {
-      msgsContainer?.removeEventListener('scroll', onScroll);
-      observer.disconnect();
-    };
-  });
+  const session = createSessionController();
 
   // Auto-probe server for capabilities once WS connects (populates model pill)
   $effect(() => {
@@ -125,25 +98,7 @@
 
   let showFilesHistory = $state(false);
 
-  // Code blocks are injected via {@html}, so their copy buttons can't use Svelte
-  // handlers — delegate the click from the messages container instead.
-  function handleMsgsClick(e: MouseEvent) {
-    const btn = (e.target as HTMLElement)?.closest?.('.code-copy') as HTMLElement | null;
-    if (!btn) return;
-    const pre = btn.closest('.pre-lang')?.nextElementSibling as HTMLElement | null;
-    const text = pre?.innerText ?? '';
-    if (!text) return;
-    navigator.clipboard?.writeText(text).then(() => {
-      const label = btn.querySelector('.code-copy-label');
-      const prev = label?.textContent ?? '';
-      if (label) label.textContent = app.locale === 'en' ? 'Copied' : 'Copiado';
-      btn.classList.add('copied');
-      setTimeout(() => {
-        if (label) label.textContent = prev;
-        btn.classList.remove('copied');
-      }, 1200);
-    }).catch(() => {});
-  }
+
 
   const copy = $derived(copyFor(app.locale));
   const isActiveCompacting = $derived(
@@ -430,55 +385,50 @@
     </div>
   {/if}
 
-  <!-- Messages -->
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="msgs" bind:this={msgsContainer} onclick={handleMsgsClick}>
-    {#if app.messages.length === 0}
-      <div class="empty-chat">
-        {#if app.incognito}
-          <div class="incognito-watermark">
-            <svg viewBox="0 0 16 16" fill="currentColor" width="160" height="160">
-              <path d="M7.5 1A5.5 5.5 0 0 0 2 6.5C2 9.5 4.5 12 7.5 12s5.5-2.5 5.5-5.5A5.5 5.5 0 0 0 7.5 1zm3.7.8a4.5 4.5 0 1 1-7.4 0 4.5 4.5 0 0 1 7.4 0zM8 8.5a.5.5 0 0 1-1 0V4a.5.5 0 0 1 1 0v4.5zM7.5 10a.5.5 0 1 1 0-1 .5.5 0 0 1 0 1z"/>
-            </svg>
-          </div>
-        {/if}
-        <div class="empty-glow"></div>
-        <div class="empty-logo"><img src="/favicon.png" alt="Blazer" style="width:100%;height:100%;object-fit:contain;" /></div>
-        <h2 class="empty-h">blazer</h2>
-        <p class="empty-sub">
-          {#if app.locale === 'en'}
-            Ask anything or describe a task.
-          {:else}
-            Pregunta cualquier cosa o describe una tarea.
+  <ChatPane
+    controller={session}
+    compacting={isActiveCompacting}
+    onapprove={approveTool}
+    onreject={rejectTool}
+    oncanvasopen={openCanvasFromChatMessage}
+  >
+    <div slot="header">
+      {#if app.messages.length === 0}
+        <div class="empty-chat">
+          {#if app.incognito}
+            <div class="incognito-watermark">
+              <svg viewBox="0 0 16 16" fill="currentColor" width="160" height="160">
+                <path d="M7.5 1A5.5 5.5 0 0 0 2 6.5C2 9.5 4.5 12 7.5 12s5.5-2.5 5.5-5.5A5.5 5.5 0 0 0 7.5 1zm3.7.8a4.5 4.5 0 1 1-7.4 0 4.5 4.5 0 0 1 7.4 0zM8 8.5a.5.5 0 0 1-1 0V4a.5.5 0 0 1 1 0v4.5zM7.5 10a.5.5 0 1 1 0-1 .5.5 0 0 1 0 1z"/>
+              </svg>
+            </div>
           {/if}
-          <br />
-          {emptyCapabilitiesCopy}
-        </p>
-        <div class="suggestion-chips">
-          <button class="suggestion-chip" onclick={() => { const el = document.querySelector('.input-zone textarea'); if (el) { el.focus(); } }}>
-            {app.locale === 'en' ? '💡 Brainstorm ideas' : '💡 Lluvia de ideas'}
-          </button>
-          <button class="suggestion-chip" onclick={() => { const el = document.querySelector('.input-zone textarea'); if (el) { el.focus(); } }}>
-            {app.locale === 'en' ? '📝 Summarize a document' : '📝 Resume un documento'}
-          </button>
-          <button class="suggestion-chip" onclick={() => { const el = document.querySelector('.input-zone textarea'); if (el) { el.focus(); } }}>
-            {app.locale === 'en' ? '🔍 Research a topic' : '🔍 Investiga un tema'}
-          </button>
+          <div class="empty-glow"></div>
+          <div class="empty-logo"><img src="/favicon.png" alt="Blazer" style="width:100%;height:100%;object-fit:contain;" /></div>
+          <h2 class="empty-h">blazer</h2>
+          <p class="empty-sub">
+            {#if app.locale === 'en'}
+              Ask anything or describe a task.
+            {:else}
+              Pregunta cualquier cosa o describe una tarea.
+            {/if}
+            <br />
+            {emptyCapabilitiesCopy}
+          </p>
+          <div class="suggestion-chips">
+            <button class="suggestion-chip" onclick={() => { const el = document.querySelector('.input-zone textarea'); if (el) { el.focus(); } }}>
+              {app.locale === 'en' ? '💡 Brainstorm ideas' : '💡 Lluvia de ideas'}
+            </button>
+            <button class="suggestion-chip" onclick={() => { const el = document.querySelector('.input-zone textarea'); if (el) { el.focus(); } }}>
+              {app.locale === 'en' ? '📝 Summarize a document' : '📝 Resume un documento'}
+            </button>
+            <button class="suggestion-chip" onclick={() => { const el = document.querySelector('.input-zone textarea'); if (el) { el.focus(); } }}>
+              {app.locale === 'en' ? '🔍 Research a topic' : '🔍 Investiga un tema'}
+            </button>
+          </div>
         </div>
-      </div>
-    {/if}
-    <MessageList
-      messages={app.messages}
-      generating={app.isGenerating}
-      compacting={isActiveCompacting}
-      onapprove={approveTool}
-      onreject={rejectTool}
-      oncanvasopen={openCanvasFromChatMessage}
-    />
-  </div>
-
-  <ChatInput />
+      {/if}
+    </div>
+  </ChatPane>
     </div><!-- .chat-column -->
 
     {#if app.canvas?.active}
