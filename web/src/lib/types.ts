@@ -62,6 +62,9 @@ export interface BackendProvider {
   apiKeyEnv?:       string;
   configured?:      boolean;
   chatSelectable?:  boolean;
+  /** Per-model context window overrides (model id → tokens), as configured on the
+   *  server's routing. Optional: absent when the server does not expose it. */
+  modelContextSizes?: Record<string, number>;
 }
 
 export interface BackendState {
@@ -89,8 +92,6 @@ export type CoderJobStatus =
   | { type: 'done'; pr_url?: string }
   | { type: 'error'; message: string }
   | 'cancelled';
-
-export type StepStatus = 'done' | 'running' | 'pending';
 
 export type AttachType = 'img' | 'pdf' | 'aud' | 'doc' | 'xls' | 'ppt' | 'code' | 'md';
 
@@ -151,24 +152,6 @@ export interface GitHubAccount {
   avatar_url?: string;
 }
 
-export interface PipelineStep {
-  id: number;
-  name: string;
-  status: StepStatus;
-  duration?: string;
-  detail?: string;
-  diffs?: { file: string; add: number; del: number }[];
-  log?: string[];
-}
-
-export interface CoderMessage {
-  id: string;
-  stepId?: number;
-  timestamp: string;
-  content: string;
-  isWarning?: boolean;
-}
-
 export interface CoderJob {
   id: string;
   session_id: string;
@@ -207,6 +190,9 @@ export interface CanvasState {
   canvases: CanvasSnapshot[];   // all canvases in this session
   activeCanvasId: string | null; // currently viewing
   viewMode: 'code' | 'preview';
+  /** True once the user explicitly closed the canvas panel; suppresses auto-reopen
+   *  until a new canvas arrives. */
+  userClosed?: boolean;
 }
 
 export function createEmptyCanvas(): CanvasState {
@@ -215,6 +201,7 @@ export function createEmptyCanvas(): CanvasState {
     canvases: [],
     activeCanvasId: null,
     viewMode: 'preview',
+    userClosed: false,
   };
 }
 

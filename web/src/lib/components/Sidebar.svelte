@@ -211,7 +211,7 @@
           </svg>
         {/if}
       </button>
-      {#if APP_HOST === 'app'}
+      {#if APP_HOST === 'tauri'}
         <button
           class="mode-tab"
           class:active={app.mode === 'agent'}
@@ -282,7 +282,7 @@
       </div>
 
       <div class="sessions-list">
-        {#snippet sessionRow(sess)}
+        {#snippet sessionRow(sess: import('$lib/types').ChatSession)}
           <!-- svelte-ignore a11y_click_events_have_key_events -->
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div

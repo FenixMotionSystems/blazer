@@ -568,21 +568,9 @@ export async function probeServer(): Promise<void> {
   conn.status    = 'connecting';
   conn.statusMsg = '';
 
-  const url = conn.config.mode === 'direct'
-    ? null
-    : `${effectiveServerUrl()}/api/capabilities`;
-
-  if (!url) {
-    // direct provider — assume full chat capability, no server features
-    conn.caps = {
-      chat: true, coder: false, fim: false,
-      vision: false, webSearch: false, oracleCall: false,
-      agentModel: conn.config.model ?? '—',
-    };
-    conn.backend = null;
-    conn.status = 'connected';
-    return;
-  }
+  // By here the direct-mode branch above has already returned, so the mode is
+  // always 'server' and the capabilities endpoint is the only target.
+  const url = `${effectiveServerUrl()}/api/capabilities`;
 
   try {
     const res = await serverFetch(url, { signal: AbortSignal.timeout(5000) });
