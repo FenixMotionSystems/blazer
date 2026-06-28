@@ -211,18 +211,16 @@
           </svg>
         {/if}
       </button>
-      {#if APP_HOST === 'tauri'}
-        <button
-          class="mode-tab"
-          class:active={app.mode === 'agent'}
-          onclick={() => { app.mode = 'agent'; if (typeof window !== 'undefined' && window.innerWidth < 768) app.sidebarOpen = false; }}
-        >
-          <svg viewBox="0 0 16 16" fill="currentColor">
-            <path d="M6 13c0 1.1-.9 2-2 2s-2-.9-2-2 .9-2 2-2 2 .9 2 2zm7-2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm-1.8-3.3c.5-.6.8-1.4.8-2.2 0-2.2-1.8-4-4-4S4 3.3 4 5.5c0 .8.3 1.6.8 2.2L2.3 11c-.2-.4-.3-.9-.3-1.5 0-2.8 2.2-5 5-5s5 2.2 5 5c0 .5-.1 1.1-.3 1.5l-2.5-3.3z"/>
-          </svg>
-          Agent
-        </button>
-      {/if}
+      <button
+        class="mode-tab"
+        class:active={app.mode === 'agent'}
+        onclick={() => { app.mode = 'agent'; if (typeof window !== 'undefined' && window.innerWidth < 768) app.sidebarOpen = false; }}
+      >
+        <svg viewBox="0 0 16 16" fill="currentColor">
+          <path d="M6 13c0 1.1-.9 2-2 2s-2-.9-2-2 .9-2 2-2 2 .9 2 2zm7-2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm-1.8-3.3c.5-.6.8-1.4.8-2.2 0-2.2-1.8-4-4-4S4 3.3 4 5.5c0 .8.3 1.6.8 2.2L2.3 11c-.2-.4-.3-.9-.3-1.5 0-2.8 2.2-5 5-5s5 2.2 5 5c0 .5-.1 1.1-.3 1.5l-2.5-3.3z"/>
+        </svg>
+        {copy.agent}
+      </button>
     </div>
   </div>
 

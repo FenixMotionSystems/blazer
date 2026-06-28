@@ -4,6 +4,7 @@ export const I18N = {
   es: {
     chat: 'Chat',
     coder: 'Coder',
+    agent: 'Agente',
     docs: 'Docs',
     compactingNote: 'Compactando para poder seguir charlando…',
     sessionCompacted: 'Sesión compactada',
@@ -124,6 +125,7 @@ export const I18N = {
   en: {
     chat: 'Chat',
     coder: 'Coder',
+    agent: 'Agent',
     docs: 'Docs',
     compactingNote: 'Compacting so you can keep chatting…',
     sessionCompacted: 'Session compacted',
