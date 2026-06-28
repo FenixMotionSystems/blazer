@@ -6,7 +6,7 @@
   import { ws, connectWs, disconnectWs, approveTool, rejectTool, sendRuntimeContext, stopGeneration, toggleIncognitoSessionPersistence } from '$lib/stores/ws.svelte';
   import { conn, isServerMode as isServerConnectionMode, probeServer, serverAssetUrl, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import 'katex/dist/katex.min.css';
-  import { renderMarkdown as renderContent, escHtml } from '$lib/markdown';
+  import MessageList         from './MessageList.svelte';
   import ChatInput           from './ChatInput.svelte';
   import ModelSelector       from '$lib/components/ModelSelector.svelte';
   import CanvasPanel         from '$lib/components/canvas/CanvasPanel.svelte';
@@ -68,13 +68,7 @@
     xls: '📊', ppt: '📋', code: '💻', md: '📋',
   };
 
-  // ThinkingChunk — track which messages have thinking expanded (default: collapsed)
-  let expandedThinking = $state(new Set<string>());
-  function toggleThinking(id: string) {
-    const s = new Set(expandedThinking);
-    s.has(id) ? s.delete(id) : s.add(id);
-    expandedThinking = s;
-  }
+
 
   function serverBaseUrl() {
     return effectiveServerUrl();
@@ -305,17 +299,7 @@
     }, 650);
   }
 
-  /** Strip canvas artifacts from message content for chat display */
-  function displayContent(msg: { role: string; content: string }): string {
-    let c = msg.content;
-    // Strip canvas context hint from user messages
-    if (msg.role === 'user') {
-      c = c.replace(/^\[CANVAS_ACTIVE\]\s*/, '');
-    }
-    // Strip canvas blocks from assistant messages (markers + HTML content between them, both complete and incomplete)
-    c = c.replace(/:::(?:canvas|canvasedit)[^\n]*\n[\s\S]*?(?::::end|$)/g, '');
-    return c.trim();
-  }
+
   function onKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape' && app.isGenerating) {
       e.preventDefault();
@@ -484,167 +468,14 @@
         </div>
       </div>
     {/if}
-    {#each app.messages as msg (msg.id)}
-      {#if msg.kind === 'compaction'}
-        <!-- Distinct, non-bubble marker overlaid on the background. -->
-        <div class="compaction-marker">
-          <span class="compaction-rule"></span>
-          <span class="compaction-text">⟲ {msg.content}</span>
-          <span class="compaction-rule"></span>
-        </div>
-      {:else}
-      <div class="msg-wrap" class:user={msg.role === 'user'}>
-        <div class="msg-ava" class:ai={msg.role === 'assistant'} class:hu={msg.role === 'user'}>
-          {#if msg.role === 'assistant'}<img src="/favicon.png" alt="AI" style="width:100%;height:100%;object-fit:contain;" />{:else}J{/if}
-        </div>
-
-        <div class="msg-body">
-          <div class="msg-meta">{msg.role === 'user' ? 'You' : 'Blazer'} · {msg.timestamp}</div>
-
-          {#if msg.role === 'user' && msg.attachments?.length}
-            <div class="att-row">
-              {#each msg.attachments as att}
-                <button
-                  class="att-chip {CHIP_COLOR[att.type] ?? 'chip-accent'}"
-                  onclick={() => clickAtt(att)}
-                  title={att.name}
-                >
-                  {CHIP_ICON[att.type] ?? '📎'}
-                  <span class="att-name-txt">{att.name}</span>
-                  {#if att.type !== 'img' && att.type !== 'pdf' && att.type !== 'aud'}
-                    <svg class="dl-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 11.854a.5.5 0 0 0 .708 0l3-3a.5.5 0 0 0-.708-.708L8.5 10.293V1.5a.5.5 0 0 0-1 0v8.793L5.354 8.146a.5.5 0 1 0-.708.708l3 3z"/></svg>
-                  {/if}
-                </button>
-              {/each}
-            </div>
-          {/if}
-
-          {#if msg.isThinking && msg.thinkingContent}
-            <div class="think-block" class:pulse={!msg.done && !msg.isThinkingDone}>
-              <button
-                class="think-toggle"
-                onclick={() => toggleThinking(msg.id)}
-              >
-                <span class="think-icon">✦</span>
-                <span class="think-lbl">{expandedThinking.has(msg.id) ? 'Hide' : 'Thinking'}</span>
-                {#if !msg.done && !msg.isThinkingDone}
-                  <span class="think-spinner"></span>
-                {/if}
-                <svg class="think-arr" class:open={expandedThinking.has(msg.id)} viewBox="0 0 16 16" fill="currentColor">
-                  <path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/>
-                </svg>
-              </button>
-              {#if expandedThinking.has(msg.id)}
-                <div class="think-content" transition:slide={{axis: 'y', duration: 250}}>
-                  <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                  {@html renderContent(msg.thinkingContent)}
-                </div>
-              {/if}
-            </div>
-          {/if}
-
-          {#if msg.role === 'assistant' && msg.attachments?.length}
-            <div class="att-row side-artifacts">
-              {#each msg.attachments as att}
-                <button
-                  class="artifact-card {CHIP_COLOR[att.type] ?? 'card-accent'}"
-                  onclick={() => clickAtt(att)}
-                >
-                  <div class="art-icon">{CHIP_ICON[att.type] ?? '📦'}</div>
-                  <div class="art-body">
-                    <div class="art-name">{att.name}</div>
-                    <div class="art-meta">{att.type.toUpperCase()} • Click to view</div>
-                  </div>
-                  <div class="art-dl">
-                    <svg viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 11.854a.5.5 0 0 0 .708 0l3-3a.5.5 0 0 0-.708-.708L8.5 10.293V1.5a.5.5 0 0 0-1 0v8.793L5.354 8.146a.5.5 0 1 0-.708.708l3 3z"/></svg>
-                  </div>
-                </button>
-              {/each}
-            </div>
-          {/if}
-
-          {#if displayContent(msg)}
-            <div class="bubble">
-              <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html renderContent(displayContent(msg))}
-            </div>
-          {/if}
-
-          {#if msg.errorText}
-            <div class="error-bubble">
-              <div class="error-bubble-head">
-                <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                  <path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM7.25 4.5a.75.75 0 0 1 1.5 0v4a.75.75 0 0 1-1.5 0v-4zM8 11.75a.9.9 0 1 1 0-1.8.9.9 0 0 1 0 1.8z"/>
-                </svg>
-                <span>{app.locale === 'en' ? 'Provider error' : 'Error del provider'}</span>
-              </div>
-              <div class="error-bubble-body">{msg.errorText}</div>
-            </div>
-          {/if}
-
-          {#if canvasCardInfo(msg)}
-            <button class="canvas-artifact-card" onclick={() => openCanvasFromChatMessage(msg)}>
-              <span class="canvas-art-icon" aria-hidden="true">
-                <svg viewBox="0 0 16 16" fill="currentColor">
-                  <rect x="2" y="2" width="5" height="5" rx="1" />
-                  <rect x="9" y="2" width="5" height="5" rx="1" />
-                  <rect x="2" y="9" width="5" height="5" rx="1" />
-                  <rect x="9" y="9" width="5" height="5" rx="1" />
-                </svg>
-              </span>
-              <span class="canvas-art-body">
-                <span class="canvas-art-name">{canvasCardInfo(msg)?.title}</span>
-                <span class="canvas-art-meta">{(canvasCardInfo(msg)?.language || canvasCardInfo(msg)?.type || 'html').toUpperCase()} · Canvas</span>
-              </span>
-              <span class="canvas-art-open">Abrir</span>
-            </button>
-          {/if}
-
-          {#if msg.toolCalls?.length}
-            {#each msg.toolCalls as tc}
-              <div class="tool-row" class:awaiting={tc.requires_approval && tc.status === 'running'}>
-                <span class="tool-name">{tc.name}</span>
-                <span class="tool-args">{tc.args}</span>
-                {#if tc.requires_approval && tc.status === 'running'}
-                  <div class="tool-approval">
-                    {#if tc.risk_warning}
-                      <div class="risk-warning">{tc.risk_warning}</div>
-                    {/if}
-                    <button class="btn-allow" onclick={() => approveTool(tc.id ?? '')}>✓ Allow</button>
-                    <button class="btn-deny"  onclick={() => rejectTool(tc.id ?? '')}>✕ Deny</button>
-                  </div>
-                {:else}
-                  <span class="tool-ok">
-                    {tc.status === 'done' ? '✓ done' : tc.status === 'error' ? '✕ error' : '…'}
-                  </span>
-                {/if}
-              </div>
-            {/each}
-          {/if}
-        </div>
-      </div>
-      {/if}
-    {/each}
-
-    {#if app.isGenerating || isActiveCompacting}
-      <div class="msg-wrap typing-indicator-wrap">
-        <div class="msg-ava ai"><img src="/favicon.png" alt="AI" style="width:100%;height:100%;object-fit:contain;padding:4px" /></div>
-        <div class="msg-body">
-          {#if isActiveCompacting}
-            <div class="compacting-note">
-              <span class="compacting-spinner"></span>
-              <span>{copy.compactingNote}</span>
-            </div>
-          {:else}
-            <div class="typing-indicator">
-              <span class="typing-dot"></span>
-              <span class="typing-dot"></span>
-              <span class="typing-dot"></span>
-            </div>
-          {/if}
-        </div>
-      </div>
-    {/if}
+    <MessageList
+      messages={app.messages}
+      generating={app.isGenerating}
+      compacting={isActiveCompacting}
+      onapprove={approveTool}
+      onreject={rejectTool}
+      oncanvasopen={openCanvasFromChatMessage}
+    />
   </div>
 
   <ChatInput />

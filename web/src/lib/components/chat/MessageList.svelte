@@ -1,0 +1,767 @@
+<script lang="ts">
+  import { slide } from 'svelte/transition';
+  import { copyFor } from '$lib/i18n';
+  import { app } from '$lib/stores/app.svelte';
+  import { conn, isServerMode as isServerConnectionMode, serverAssetUrl, effectiveServerUrl } from '$lib/stores/connection.svelte';
+  import type { ChatMessage, Attachment, CanvasType } from '$lib/types';
+  import { renderMarkdown as renderContent, escHtml } from '$lib/markdown';
+  import 'katex/dist/katex.min.css';
+
+  let {
+    messages,
+    generating = false,
+    compacting = false,
+    onapprove,
+    onreject,
+    oncanvasopen
+  }: {
+    messages: ChatMessage[];
+    generating?: boolean;
+    compacting?: boolean;
+    onapprove?: (id: string) => void;
+    onreject?: (id: string) => void;
+    oncanvasopen?: (m: ChatMessage) => void;
+  } = $props();
+
+  const copy = $derived(copyFor(app.locale));
+
+  const CHIP_COLOR: Record<string, string> = {
+    img:  'chip-green', pdf:  'chip-yellow',
+    aud:  'chip-blue',  doc:  'chip-blue',
+    xls:  'chip-green', ppt:  'chip-red',
+    code: 'chip-accent', md: 'chip-dim',
+  };
+  const CHIP_ICON: Record<string, string> = {
+    img: '🖼', pdf: '📄', aud: '🎤', doc: '📝',
+    xls: '📊', ppt: '📋', code: '💻', md: '📋',
+  };
+
+  let expandedThinking = $state(new Set<string>());
+  function toggleThinking(id: string) {
+    const s = new Set(expandedThinking);
+    s.has(id) ? s.delete(id) : s.add(id);
+    expandedThinking = s;
+  }
+
+  function serverBaseUrl() {
+    return effectiveServerUrl();
+  }
+
+  function getAttachmentUrl(att: Attachment) {
+    if (att.previewUrl) return serverAssetUrl(att.previewUrl);
+    if (isServerConnectionMode(conn.config)) {
+      const isArtifact = !!att.relativePath && att.relativePath.includes('/artifacts/');
+      if (isArtifact) {
+        return serverAssetUrl(`${serverBaseUrl()}/api/artifacts/download/${app.activeChatId}/${att.id}`);
+      } else {
+        return serverAssetUrl(`${serverBaseUrl()}/api/files/download/${app.activeChatId}/${att.id}`);
+      }
+    }
+    return '#';
+  }
+
+  function clickAtt(att: Attachment) {
+    if (att.type === 'img' || att.type === 'pdf' || att.type === 'aud') {
+      const url = getAttachmentUrl(att);
+      app.modal = { type: att.type, name: att.name, url: url !== '#' ? url : undefined };
+    } else {
+      const url = getAttachmentUrl(att);
+      if (url !== '#') {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = att.name;
+        a.click();
+      }
+    }
+  }
+
+  type CanvasCardInfo = {
+    title: string;
+    type: CanvasType;
+    language?: string;
+    content: string;
+  };
+
+  function parseCanvasAttrs(raw: string): Record<string, string> {
+    const attrs: Record<string, string> = {};
+    const re = /([a-zA-Z0-9_-]+)=(?:"([^"]*)"|'([^']*)'|([^\s]+))/g;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(raw)) !== null) {
+      attrs[match[1]] = match[2] ?? match[3] ?? match[4] ?? '';
+    }
+    return attrs;
+  }
+
+  function normalizeCanvasType(value?: string): CanvasType {
+    if (value === 'markdown' || value === 'code' || value === 'slides') return value;
+    return 'html';
+  }
+
+  function canvasCardInfo(msg: { role: string; content: string }): CanvasCardInfo | null {
+    if (msg.role !== 'assistant') return null;
+    const match = msg.content.match(/:::canvas([^\n]*)\n([\s\S]*?):::end/);
+    if (!match) return null;
+    const attrs = parseCanvasAttrs(match[1] ?? '');
+    const type = normalizeCanvasType(attrs.type);
+    const language = attrs.language || attrs.lang || (type === 'html' ? 'html' : type);
+    return {
+      title: attrs.title || (type === 'html' ? 'HTML Canvas' : 'Canvas'),
+      type,
+      language,
+      content: (match[2] ?? '').trim(),
+    };
+  }
+
+  function displayContent(msg: { role: string; content: string }): string {
+    let c = msg.content;
+    if (msg.role === 'user') {
+      c = c.replace(/^\[CANVAS_ACTIVE\]\s*/, '');
+    }
+    c = c.replace(/:::(?:canvas|canvasedit)[^\n]*\n[\s\S]*?(?::::end|$)/g, '');
+    return c.trim();
+  }
+</script>
+
+{#each messages as msg (msg.id)}
+  {#if msg.kind === 'compaction'}
+    <!-- Distinct, non-bubble marker overlaid on the background. -->
+    <div class="compaction-marker">
+      <span class="compaction-rule"></span>
+      <span class="compaction-text">⟲ {msg.content}</span>
+      <span class="compaction-rule"></span>
+    </div>
+  {:else}
+    <div class="msg-wrap" class:user={msg.role === 'user'}>
+      <div class="msg-ava" class:ai={msg.role === 'assistant'} class:hu={msg.role === 'user'}>
+        {#if msg.role === 'assistant'}<img src="/favicon.png" alt="AI" style="width:100%;height:100%;object-fit:contain;" />{:else}J{/if}
+      </div>
+
+      <div class="msg-body">
+        <div class="msg-meta">{msg.role === 'user' ? 'You' : 'Blazer'} · {msg.timestamp || ''}</div>
+
+        {#if msg.role === 'user' && msg.attachments?.length}
+          <div class="att-row">
+            {#each msg.attachments as att}
+              <button
+                class="att-chip {CHIP_COLOR[att.type] ?? 'chip-accent'}"
+                onclick={() => clickAtt(att)}
+                title={att.name}
+              >
+                {CHIP_ICON[att.type] ?? '📎'}
+                <span class="att-name-txt">{att.name}</span>
+                {#if att.type !== 'img' && att.type !== 'pdf' && att.type !== 'aud'}
+                  <svg class="dl-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 11.854a.5.5 0 0 0 .708 0l3-3a.5.5 0 0 0-.708-.708L8.5 10.293V1.5a.5.5 0 0 0-1 0v8.793L5.354 8.146a.5.5 0 1 0-.708.708l3 3z"/></svg>
+                {/if}
+              </button>
+            {/each}
+          </div>
+        {/if}
+
+        {#if msg.isThinking && msg.thinkingContent}
+          <div class="think-block" class:pulse={!msg.done && !msg.isThinkingDone}>
+            <button
+              class="think-toggle"
+              onclick={() => toggleThinking(msg.id)}
+            >
+              <span class="think-icon">✦</span>
+              <span class="think-lbl">{expandedThinking.has(msg.id) ? 'Hide' : 'Thinking'}</span>
+              {#if !msg.done && !msg.isThinkingDone}
+                <span class="think-spinner"></span>
+              {/if}
+              <svg class="think-arr" class:open={expandedThinking.has(msg.id)} viewBox="0 0 16 16" fill="currentColor">
+                <path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/>
+              </svg>
+            </button>
+            {#if expandedThinking.has(msg.id)}
+              <div class="think-content" transition:slide={{axis: 'y', duration: 250}}>
+                <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                {@html renderContent(msg.thinkingContent)}
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        {#if msg.role === 'assistant' && msg.attachments?.length}
+          <div class="att-row side-artifacts">
+            {#each msg.attachments as att}
+              <button
+                class="artifact-card {CHIP_COLOR[att.type] ?? 'card-accent'}"
+                onclick={() => clickAtt(att)}
+              >
+                <div class="art-icon">{CHIP_ICON[att.type] ?? '📦'}</div>
+                <div class="art-body">
+                  <div class="art-name">{att.name}</div>
+                  <div class="art-meta">{att.type.toUpperCase()} • Click to view</div>
+                </div>
+                <div class="art-dl">
+                  <svg viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 11.854a.5.5 0 0 0 .708 0l3-3a.5.5 0 0 0-.708-.708L8.5 10.293V1.5a.5.5 0 0 0-1 0v8.793L5.354 8.146a.5.5 0 1 0-.708.708l3 3z"/></svg>
+                </div>
+              </button>
+            {/each}
+          </div>
+        {/if}
+
+        {#if displayContent(msg)}
+          <div class="bubble">
+            <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+            {@html renderContent(displayContent(msg))}
+          </div>
+        {/if}
+
+        {#if msg.errorText}
+          <div class="error-bubble">
+            <div class="error-bubble-head">
+              <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                <path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM7.25 4.5a.75.75 0 0 1 1.5 0v4a.75.75 0 0 1-1.5 0v-4zM8 11.75a.9.9 0 1 1 0-1.8.9.9 0 0 1 0 1.8z"/>
+              </svg>
+              <span>{app.locale === 'en' ? 'Provider error' : 'Error del provider'}</span>
+            </div>
+            <div class="error-bubble-body">{msg.errorText}</div>
+          </div>
+        {/if}
+
+        {#if canvasCardInfo(msg)}
+          <button class="canvas-artifact-card" onclick={() => oncanvasopen?.(msg)}>
+            <span class="canvas-art-icon" aria-hidden="true">
+              <svg viewBox="0 0 16 16" fill="currentColor">
+                <rect x="2" y="2" width="5" height="5" rx="1" />
+                <rect x="9" y="2" width="5" height="5" rx="1" />
+                <rect x="2" y="9" width="5" height="5" rx="1" />
+                <rect x="9" y="9" width="5" height="5" rx="1" />
+              </svg>
+            </span>
+            <span class="canvas-art-body">
+              <span class="canvas-art-name">{canvasCardInfo(msg)?.title}</span>
+              <span class="canvas-art-meta">{(canvasCardInfo(msg)?.language || canvasCardInfo(msg)?.type || 'html').toUpperCase()} · Canvas</span>
+            </span>
+            <span class="canvas-art-open">Abrir</span>
+          </button>
+        {/if}
+
+        {#if msg.toolCalls?.length}
+          {#each msg.toolCalls as tc}
+            <div class="tool-row" class:awaiting={tc.requires_approval && tc.status === 'running'}>
+              <span class="tool-name">{tc.name}</span>
+              <span class="tool-args">{tc.args}</span>
+              {#if tc.requires_approval && tc.status === 'running'}
+                <div class="tool-approval">
+                  {#if tc.risk_warning}
+                    <div class="risk-warning">{tc.risk_warning}</div>
+                  {/if}
+                  <button class="btn-allow" onclick={() => onapprove?.(tc.id ?? '')}>✓ Allow</button>
+                  <button class="btn-deny"  onclick={() => onreject?.(tc.id ?? '')}>✕ Deny</button>
+                </div>
+              {:else}
+                <span class="tool-ok">
+                  {tc.status === 'done' ? '✓ done' : tc.status === 'error' ? '✕ error' : '…'}
+                </span>
+              {/if}
+            </div>
+          {/each}
+        {/if}
+      </div>
+    </div>
+  {/if}
+{/each}
+
+{#if generating || compacting}
+  <div class="msg-wrap typing-indicator-wrap">
+    <div class="msg-ava ai"><img src="/favicon.png" alt="AI" style="width:100%;height:100%;object-fit:contain;padding:4px" /></div>
+    <div class="msg-body">
+      {#if compacting}
+        <div class="compacting-note">
+          <span class="compacting-spinner"></span>
+          <span>{copy.compactingNote}</span>
+        </div>
+      {:else}
+        <div class="typing-indicator">
+          <span class="typing-dot"></span>
+          <span class="typing-dot"></span>
+          <span class="typing-dot"></span>
+        </div>
+      {/if}
+    </div>
+  </div>
+{/if}
+
+<style>
+.msg-wrap {
+  display: flex; gap: 16px;
+  padding: 8px 40px;
+  max-width: 920px; width: 100%; align-self: center;
+  animation: msg-enter 0.35s ease-out both;
+}
+.msg-wrap.user { flex-direction: row-reverse; }
+
+.msg-ava {
+  width: 28px; height: 28px; border-radius: 50%;
+  flex-shrink: 0; margin-top: 2px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 12px;
+  transition: transform 0.2s ease;
+}
+.msg-wrap:hover .msg-ava { transform: scale(1.05); }
+.msg-ava.ai {
+  background: linear-gradient(135deg, rgba(155,135,255,0.28), rgba(167,139,250,0.15));
+  border: 1px solid rgba(155,135,255,0.35); color: var(--accent);
+  box-shadow: 0 2px 8px rgba(155,135,255,0.12);
+}
+.msg-ava.hu {
+  background: var(--surface-3); border: 1px solid var(--border-2);
+  color: var(--text-2); font-weight: 600;
+}
+
+.msg-body { flex: 1; min-width: 0; }
+.msg-meta {
+  font-size: 11px; color: var(--text-3); margin-bottom: 6px;
+  letter-spacing: 0.01em;
+}
+.msg-wrap.user .msg-meta { text-align: right; }
+
+/* Typing indicator */
+.typing-indicator-wrap {
+  animation: fade-in 0.3s ease;
+}
+.typing-indicator {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 10px 16px; border-radius: 12px;
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+.typing-dot {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: var(--accent);
+  animation: typing-bounce 1.4s ease-in-out infinite;
+}
+.typing-dot:nth-child(2) { animation-delay: 0.16s; }
+.typing-dot:nth-child(3) { animation-delay: 0.32s; }
+
+/* Compaction — transient "compacting…" affordance (replaces the dots). */
+.compacting-note {
+  display: inline-flex; align-items: center; gap: 9px;
+  padding: 9px 15px; border-radius: 12px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  font-size: 12.5px; color: var(--text-2); font-style: italic;
+}
+.compacting-spinner {
+  width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0;
+  border: 2px solid var(--border); border-top-color: var(--accent);
+  animation: compacting-spin 0.7s linear infinite;
+}
+@keyframes compacting-spin { to { transform: rotate(360deg); } }
+
+/* Compaction marker — distinct, overlaid on the background (NOT a chat bubble). */
+.compaction-marker {
+  display: flex; align-items: center; gap: 10px;
+  margin: 16px 6px; user-select: none;
+}
+.compaction-rule {
+  flex: 1; height: 1px;
+  background: linear-gradient(to right, transparent, var(--border) 40%, var(--border) 60%, transparent);
+}
+.compaction-text {
+  font-size: 11px; font-weight: 600; letter-spacing: 0.05em;
+  text-transform: uppercase; white-space: nowrap;
+  color: var(--text-3);
+}
+
+/* Attachment chips */
+.att-row { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; }
+.msg-wrap.user .att-row { justify-content: flex-end; }
+
+.att-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 12px; border-radius: 20px;
+  font-size: 12.5px; font-weight: 500; cursor: pointer;
+  background: transparent; font-family: inherit;
+  transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+  border: 1.5px solid transparent;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+}
+.att-chip:hover { filter: brightness(1.15); transform: translateY(-2px); }
+.chip-green  { background: rgba(74,222,128,0.08);  border-color: rgba(74,222,128,0.25);  color: var(--green);  }
+.chip-yellow { background: rgba(251,191,36,0.08);  border-color: rgba(251,191,36,0.25);  color: var(--yellow); }
+.chip-blue   { background: rgba(96,165,250,0.08);  border-color: rgba(96,165,250,0.25);  color: var(--blue);   }
+.chip-red    { background: rgba(248,113,113,0.08); border-color: rgba(248,113,113,0.25); color: var(--red);    }
+.chip-accent { background: rgba(155,135,255,0.08); border-color: rgba(155,135,255,0.25); color: var(--accent); }
+.chip-dim    { background: rgba(255,255,255,0.04); border-color: rgba(255,255,255,0.1);  color: var(--text-2); }
+
+.att-name-txt {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dl-icon {
+  width: 10px; height: 10px;
+  margin-left: 2px;
+  opacity: 0.6;
+  transition: opacity 0.2s;
+}
+.att-chip:hover .dl-icon { opacity: 1; }
+
+/* Artifact Cards (Model Outputs) */
+.side-artifacts {
+  margin-top: 10px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.canvas-artifact-card {
+  width: min(420px, 100%);
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 13px;
+  border: 1px solid rgba(155, 135, 255, 0.28);
+  border-radius: 8px;
+  background:
+    linear-gradient(135deg, rgba(41, 51, 118, 0.92), rgba(72, 51, 132, 0.78)),
+    var(--surface-2);
+  color: #f4f2ff;
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24);
+  transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+}
+.canvas-artifact-card:hover {
+  transform: translateY(-2px);
+  border-color: rgba(185, 172, 255, 0.56);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.32), 0 0 22px rgba(155, 135, 255, 0.13);
+}
+.canvas-art-icon {
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.12);
+  color: #d9d2ff;
+  flex-shrink: 0;
+}
+.canvas-art-icon svg {
+  width: 15px;
+  height: 15px;
+}
+.canvas-art-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+.canvas-art-name {
+  font-size: 13px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.canvas-art-meta {
+  margin-top: 3px;
+  font-size: 10px;
+  color: rgba(244, 242, 255, 0.68);
+  letter-spacing: 0.05em;
+}
+.canvas-art-open {
+  padding: 5px 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.artifact-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  cursor: pointer;
+  transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+  text-align: left;
+  font-family: inherit;
+  position: relative;
+  overflow: hidden;
+}
+
+.artifact-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle at top right, rgba(155,135,255,0.08), transparent 70%);
+  opacity: 0;
+  transition: opacity 0.3s;
+}
+
+.artifact-card:hover {
+  border-color: rgba(155,135,255,0.4);
+  transform: translateY(-3px) scale(1.01);
+  box-shadow: 0 8px 24px rgba(0,0,0,0.25), 0 0 20px rgba(155,135,255,0.1);
+  background: var(--surface-3);
+}
+
+.artifact-card:hover::before {
+  opacity: 1;
+}
+
+.art-icon {
+  width: 40px;
+  height: 40px;
+  background: rgba(155,135,255,0.12);
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 20px;
+  flex-shrink: 0;
+  border: 1px solid rgba(155,135,255,0.2);
+  transition: transform 0.3s;
+}
+
+.artifact-card:hover .art-icon {
+  transform: scale(1.1) rotate(5deg);
+  background: rgba(155,135,255,0.2);
+}
+
+.art-body { flex: 1; min-width: 0; }
+
+.art-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-bottom: 2px;
+}
+
+.art-meta {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-3);
+  font-weight: 700;
+}
+
+.art-dl {
+  width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+  opacity: 0.4;
+  transition: all 0.2s;
+}
+.art-dl svg { width: 14px; height: 14px; }
+.artifact-card:hover .art-dl { opacity: 1; color: var(--accent); transform: scale(1.1); }
+
+/* Tool calls */
+.tool-row {
+  display: flex; align-items: center; gap: 8px;
+  background: var(--bg); border: 1px solid var(--border);
+  border-radius: var(--r-sm); padding: 7px 12px; margin: 3px 0;
+  font-size: 12px; font-family: var(--font-mono);
+  transition: all 0.2s ease;
+  animation: scale-pop 0.25s ease-out;
+}
+.tool-row:hover {
+  border-color: var(--border-2);
+  background: var(--surface);
+}
+.tool-row.awaiting {
+  border-color: rgba(155,135,255,0.45);
+  background: rgba(155,135,255,0.04);
+  animation: glow-pulse 2s ease-in-out infinite;
+}
+
+.tool-approval { display: flex; gap: 5px; margin-left: auto; flex-shrink: 0; flex-wrap: wrap; }
+.risk-warning { width: 100%; color: #ef4444; font-weight: bold; font-size: 0.85em; padding: 2px 0; }
+.btn-allow, .btn-deny {
+  padding: 4px 12px; border-radius: 6px;
+  font-size: 11px; font-weight: 600; cursor: pointer;
+  font-family: inherit; border: 1px solid; transition: all 0.15s;
+}
+.btn-allow {
+  background: rgba(74,222,128,0.1); border-color: rgba(74,222,128,0.35);
+  color: var(--green);
+}
+.btn-allow:hover { background: rgba(74,222,128,0.2); transform: translateY(-1px); }
+.btn-deny {
+  background: rgba(248,113,113,0.1); border-color: rgba(248,113,113,0.3);
+  color: var(--red);
+}
+.btn-deny:hover { background: rgba(248,113,113,0.2); transform: translateY(-1px); }
+.tool-name { color: #a78bfa; font-weight: 600; }
+.tool-args { color: var(--text-3); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-ok   { color: var(--green); font-size: 11px; margin-left: auto; white-space: nowrap; }
+
+:global(.md-hr) {
+  border: none;
+  border-top: 1px solid var(--border-2);
+  margin: 16px 0;
+}
+
+/* Thinking block */
+.think-block {
+  margin-bottom: 5px;
+  border: 1px solid rgba(155,135,255,0.2);
+  border-radius: var(--r-sm);
+  background: rgba(155,135,255,0.03);
+  transition: all 0.3s;
+}
+.think-block.pulse {
+  border-color: rgba(155,135,255,0.4);
+  box-shadow: 0 0 12px rgba(155,135,255,0.1);
+}
+.think-toggle {
+  display: flex; align-items: center; gap: 6px;
+  width: 100%; padding: 7px 10px;
+  background: transparent; border: none; cursor: pointer;
+  color: var(--text-3); font-size: 11.5px; font-family: inherit;
+  text-align: left; transition: color 0.15s;
+}
+.think-toggle:hover { color: var(--accent); }
+.think-icon { color: var(--accent); font-size: 10px; }
+.think-lbl { flex-shrink: 0; }
+.think-spinner {
+  width: 12px; height: 12px; border-radius: 50%;
+  border: 2px solid rgba(155,135,255,0.2);
+  border-top-color: var(--accent);
+  animation: spin 0.8s linear infinite;
+  margin-left: 4px;
+}
+.think-arr {
+  width: 9px; height: 9px; margin-left: auto; flex-shrink: 0;
+  transition: transform 0.2s ease;
+  transform: rotate(-90deg);
+}
+.think-arr.open { transform: rotate(0deg); }
+.think-content {
+  padding: 8px 12px 10px;
+  font-size: 12px; color: var(--text-3); line-height: 1.55;
+  border-top: 1px solid rgba(155,135,255,0.12);
+  font-style: italic;
+  overflow: hidden;
+}
+
+/* Bubble */
+.bubble {
+  padding: 12px 16px; border-radius: 14px;
+  line-height: 1.6; font-size: 14.5px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  transition: border-color 0.2s;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.msg-wrap:hover .bubble {
+  border-color: var(--border-2);
+}
+.msg-wrap.user .bubble {
+  background: linear-gradient(135deg, rgba(155,135,255,0.14), rgba(155,135,255,0.08));
+  border-color: rgba(155,135,255,0.28);
+}
+
+/* Inside bubble: code blocks rendered via @html */
+:global(.bubble code) {
+  font-family: var(--font-mono); font-size: 12.5px;
+  background: rgba(255,255,255,0.06); padding: 1px 5px; border-radius: 4px;
+}
+:global(.bubble pre) {
+  font-family: var(--font-mono); font-size: 12px; line-height: 1.6;
+  background: var(--bg); border: 1px solid var(--border);
+  border-radius: var(--r-sm); padding: 10px 13px; margin-top: 8px;
+  overflow-x: auto; white-space: pre;
+}
+.msg-wrap :global(pre) {
+  background: var(--bg); border: 1px solid var(--border);
+  border-radius: 0 0 var(--r-sm) var(--r-sm);
+  padding: 12px; font-family: var(--font-mono); font-size: 12.5px;
+  overflow-x: auto; margin-top: 0; line-height: 1.5;
+}
+.msg-wrap :global(.pre-lang) {
+  background: var(--surface); border: 1px solid var(--border); border-bottom: none;
+  border-radius: var(--r-sm) var(--r-sm) 0 0;
+  padding: 4px 8px 4px 12px; font-size: 11px; font-family: var(--font-mono); color: var(--text-3);
+  text-transform: uppercase; font-weight: 600; letter-spacing: 0.05em;
+  margin-top: 10px;
+  width: 100%; border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.msg-wrap :global(.code-copy) {
+  display: inline-flex; align-items: center; gap: 5px;
+  background: transparent; border: 1px solid var(--border); border-radius: 6px;
+  padding: 2px 8px; cursor: pointer; color: var(--text-3);
+  font-family: var(--font-mono); font-size: 10px; font-weight: 600;
+  text-transform: none; letter-spacing: 0; line-height: 1.4;
+  transition: color .12s ease, border-color .12s ease, background .12s ease;
+}
+.msg-wrap :global(.code-copy:hover) {
+  color: var(--text); border-color: var(--accent); background: rgba(155,135,255,0.08);
+}
+.msg-wrap :global(.code-copy.copied) {
+  color: var(--accent); border-color: var(--accent);
+}
+.msg-wrap :global(.code-copy svg) { flex-shrink: 0; }
+.msg-wrap :global(code) {
+  background: rgba(155,135,255,0.1); color: var(--accent);
+  padding: 2px 5px; border-radius: 4px; font-family: var(--font-mono); font-size: 0.88em;
+}
+.msg-wrap :global(pre code) {
+  background: transparent; color: var(--text-2); padding: 0; border-radius: 0;
+}
+.msg-wrap :global(ul), .msg-wrap :global(ol) {
+  padding-left: 24px; margin: 4px 0;
+}
+.msg-wrap :global(li) {
+  margin-bottom: 3px; line-height: 1.55;
+}
+.msg-wrap :global(blockquote) {
+  border-left: 3px solid rgba(155,135,255,0.4);
+  padding-left: 12px; margin: 6px 0;
+  color: var(--text-3); font-style: italic;
+}
+.msg-wrap :global(h1), .msg-wrap :global(h2), .msg-wrap :global(h3) {
+  margin: 10px 0 5px; color: var(--text); font-weight: 600;
+}
+.msg-wrap :global(h1) { font-size: 1.25em; }
+.msg-wrap :global(h2) { font-size: 1.15em; }
+.msg-wrap :global(h3) { font-size: 1.05em; }
+
+/* Tables */
+.msg-wrap :global(.table-wrap) {
+  overflow-x: auto;
+  margin: 8px 0;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+}
+.msg-wrap :global(table) {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.msg-wrap :global(th), .msg-wrap :global(td) {
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  text-align: left;
+}
+.msg-wrap :global(th) {
+  background: var(--surface);
+  font-weight: 600;
+  color: var(--text-2);
+}
+.msg-wrap :global(tr:nth-child(even)) {
+  background: rgba(0, 0, 0, 0.02);
+}
+.msg-wrap.assistant :global(tr:nth-child(even)) {
+  background: rgba(255, 255, 255, 0.02);
+}
+.msg-wrap :global(a) { color: var(--accent); text-decoration: none; }
+.msg-wrap :global(a:hover) { text-decoration: underline; }
+</style>
