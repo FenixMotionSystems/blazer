@@ -94,5 +94,9 @@
 
 <style>
   .chat-pane { display:flex; flex-direction:column; height:100%; min-height:0; }
-  .pane-msgs { flex:1; overflow-y:auto; min-height:0; }
+  /* Flex column so children center on the cross axis: `.msg-wrap` uses
+     `align-self:center` (max-width 920px reading column) and the empty-state
+     uses `flex:1` to fill + center. Dropping this in the chat-primitive refactor
+     left messages stuck to the left edge. */
+  .pane-msgs { flex:1; overflow-y:auto; min-height:0; display:flex; flex-direction:column; }
 </style>
