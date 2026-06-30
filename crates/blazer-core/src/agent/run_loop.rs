@@ -1,4 +1,7 @@
 use super::*;
+use super::skill_reflection::{
+    run_skill_reflection, skill_reflection_should_run, SkillReflectionInput,
+};
 
 impl Agent {
     pub(crate) async fn run_loop_from_history(&mut self, user_input: &str) -> anyhow::Result<()> {
