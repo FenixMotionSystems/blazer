@@ -36,6 +36,10 @@ pub enum ClientMessage {
         mode: String,
         #[serde(default)]
         surface: Option<ClientSurface>,
+        /// Project slug to bind this session to (encapsulates it under the
+        /// project + makes it project-agent/knowledge aware). None = global chat.
+        #[serde(default)]
+        project: Option<String>,
     },
     LoadSession {
         id: String,
@@ -91,6 +95,11 @@ pub enum ClientMessage {
         builder_mode: bool,
         #[serde(default)]
         agent_draft: Option<serde_json::Value>,
+        /// Project slug this turn belongs to (project-agent chats). Resolves the
+        /// knowledge manifest + scopes `knowledge_search` to this project.
+        /// None = global chat (no project knowledge), unchanged behaviour.
+        #[serde(default)]
+        project: Option<String>,
     },
 
     /// Inject a user message into an already-running agent session.

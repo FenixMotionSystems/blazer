@@ -17,7 +17,7 @@ use crate::doc_convert;
 use crate::sync::{is_safe_slug, list_slug_sessions, slug_dir};
 
 /// Root directory for projects: `<worktrees_dir>/projects`.
-fn projects_root(state: &crate::AppState) -> PathBuf {
+pub fn projects_root(state: &crate::AppState) -> PathBuf {
     PathBuf::from(&state.config.storage.worktrees_dir).join("projects")
 }
 

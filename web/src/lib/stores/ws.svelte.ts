@@ -751,6 +751,9 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
     client_context: clientContext(),
     provider_id: conn.config.serverProviderId?.trim() || undefined,
     model:       conn.config.serverModel?.trim() || undefined,
+    // Bind the turn to its project so the server injects the knowledge manifest
+    // and scopes knowledge_search to it (project-agent chats). Omitted = global.
+    project:     app.activeProjectSlug ?? undefined,
   }));
   app.isGenerating = true;
 }
