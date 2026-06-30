@@ -1780,6 +1780,16 @@ pub async fn run_app<B: Backend>(
                         Event::FocusLost => {
                             app.terminal_focused = false;
                         }
+                        Event::Resize(_, _) => {
+                            // Terminal::draw() calls autoresize() internally (re-reads the
+                            // backend size and adjusts its buffers), so nothing else is
+                            // needed here — but without this arm, Resize fell into the
+                            // catch-all below and never triggered a redraw. The next frame
+                            // then rendered with the PREVIOUS frame's layout/cached widths
+                            // (e.g. last_input_available_width), corrupting the UI until
+                            // some unrelated event happened to force a redraw.
+                            needs_redraw = true;
+                        }
                         _ => {}
                     }
                 }
