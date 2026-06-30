@@ -300,9 +300,20 @@
   }
 
   // --- Test chat (right pane) ---
-  let testMessages = $state<Array<{ role: 'user' | 'assistant'; content: string }>>([]);
+  let testMessages = $state<Array<{ role: 'user' | 'assistant'; content: string; thinkingContent?: string }>>([]);
   let testInput = $state('');
   let testGenerating = $state(false);
+
+  // /api/backend/complete returns the whole response in one shot (no streaming),
+  // so a leading <think>...</think> block (qwen-style reasoning) arrives glued
+  // onto the visible answer instead of going through ws.svelte.ts's streaming
+  // parser that normally splits it into thinkingContent. Split it the same way
+  // here so the preview collapses "Thinking" instead of showing the raw tags.
+  function splitThinkBlock(raw: string): { content: string; thinkingContent?: string } {
+    const match = raw.match(/^\s*<think>([\s\S]*?)<\/think>\s*([\s\S]*)$/);
+    if (!match) return { content: raw };
+    return { thinkingContent: match[1].trim(), content: match[2].trim() };
+  }
 
   async function sendTestMessage() {
     const text = testInput.trim();
@@ -323,7 +334,7 @@
       });
       if (res.ok) {
         const data = await res.json();
-        testMessages = [...testMessages, { role: 'assistant', content: data.content ?? '' }];
+        testMessages = [...testMessages, { role: 'assistant', ...splitThinkBlock(data.content ?? '') }];
       }
     } catch {
       testMessages = [...testMessages, { role: 'assistant', content: '[Error connecting to backend]' }];
@@ -338,7 +349,11 @@
     getMessages: () => testMessages.map((m, idx) => ({
       id: `preview-${idx}`,
       role: m.role,
-      content: m.content
+      content: m.content,
+      thinkingContent: m.thinkingContent,
+      isThinking: Boolean(m.thinkingContent),
+      isThinkingDone: true,
+      done: true,
     })),
     getStatus: () => testGenerating ? 'running' : 'idle',
     send: (text) => {
