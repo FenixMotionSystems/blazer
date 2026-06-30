@@ -56,12 +56,24 @@
       sessions = sessions.filter(s => projectSessionIds.has(s.id));
     }
 
-    if (!query) return sessions;
+    if (query) {
+      const regex = parseSessionRegex(query);
+      sessions = sessions.filter((session) => {
+        const haystack = `${session.title}\n${session.preview ?? ''}`.toLowerCase();
+        return regex ? regex.test(haystack) : haystack.includes(query.toLowerCase());
+      });
+    }
 
-    const regex = parseSessionRegex(query);
-    return sessions.filter((session) => {
-      const haystack = `${session.title}\n${session.preview ?? ''}`.toLowerCase();
-      return regex ? regex.test(haystack) : haystack.includes(query.toLowerCase());
+    // Order by actual last-message time, not by which mutation last touched the
+    // underlying array (selecting a session re-sorts its OWN summary to the
+    // front on the way out, a server refresh keeps server order, ephemeral
+    // sessions get spliced back in at whatever index they last had — none of
+    // that tracks real recency). Invalid/missing lastAt sinks to the bottom
+    // instead of sorting unpredictably.
+    return [...sessions].sort((a, b) => {
+      const at = Date.parse(a.lastAt) || 0;
+      const bt = Date.parse(b.lastAt) || 0;
+      return bt - at;
     });
   });
 
