@@ -86,8 +86,10 @@
     showAttachments={showAttachments}
     showStop={controller.mode === 'observe' || controller.status === 'running'}
     placeholder={controller.pendingQuestion
-      ? 'Answer the agent…'
-      : controller.mode === 'observe' ? 'Send a clarification (without stopping)…' : undefined}
+      ? (app.locale === 'en' ? 'Answer the agent…' : 'Responde al agente…')
+      : controller.mode === 'observe'
+        ? (app.locale === 'en' ? 'Send a clarification (without stopping)…' : 'Envía una aclaración (sin detener)…')
+        : undefined}
     onsend={(t, a) => controller.send(t, a)}
     onstop={() => controller.stop()} />
 </div>
