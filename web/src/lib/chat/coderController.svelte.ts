@@ -5,9 +5,16 @@ import { cancelCoderJob, steerCoderJob, answerCoderQuestion } from '$lib/stores/
 /** Map a coder job's progress strings into renderable ChatMessages.
  *  Each raw entry is one whole unit emitted by the server:
  *    "<think>…</think>" reasoning, "[tool:NAME]" tool marker,
- *    "[ask:Q]" question, "[stopped] …", "[pr] <url>", or plain assistant text. */
-export function coderMessagesToChat(raw: string[]): ChatMessage[] {
-  return raw.map((text, i): ChatMessage => {
+ *    "[ask:Q]" question, "[stopped] …", "[pr] <url>", or plain assistant text.
+ *  `task` (the job's original instruction, shown elsewhere only in the sidebar
+ *  panel) is prepended as the first user turn so the conversation reads like a
+ *  normal chat — what was asked, then what the agent did — instead of opening
+ *  straight into the agent's own messages with no visible prompt. */
+export function coderMessagesToChat(raw: string[], task?: string): ChatMessage[] {
+  const taskMessage: ChatMessage[] = task?.trim()
+    ? [{ id: 'coder-task', role: 'user', content: task.trim() }]
+    : [];
+  return taskMessage.concat(raw.map((text, i): ChatMessage => {
     const id = `coder-${i}`;
     const tool = text.match(/^\[tool:(.+)\]$/);
     if (tool) return { id, role: 'assistant', content: '', kind: 'tool',
@@ -22,12 +29,12 @@ export function coderMessagesToChat(raw: string[]): ChatMessage[] {
     if (think) return { id, role: 'assistant', content: '', isThinking: true,
       thinkingContent: think[1].trim() };
     return { id, role: 'assistant', content: text, kind: 'normal' };
-  });
+  }));
 }
 
 export function createCoderJobController(job: CoderJob): ChatController {
   return {
-    get messages() { return coderMessagesToChat(job.agentMessages); },
+    get messages() { return coderMessagesToChat(job.agentMessages, job.task); },
     get status() {
       const s = job.status;
       if (s === 'cloning' || s === 'running') return 'running';
