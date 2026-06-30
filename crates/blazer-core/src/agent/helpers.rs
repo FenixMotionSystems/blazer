@@ -1,0 +1,404 @@
+use crate::protocol::AgentMessage;
+use blazer_common::llm::ImageAttachment;
+use std::collections::BTreeMap;
+
+// =============================================================================
+// JSON helpers
+// =============================================================================
+
+pub(super) fn parse_json_string_value(value: &serde_json::Value) -> serde_json::Value {
+    value
+        .as_str()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.trim()).ok())
+        .unwrap_or_else(|| value.clone())
+}
+
+pub(super) fn string_field(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    let object = value.as_object()?;
+    keys.iter().find_map(|key| {
+        object
+            .get(*key)
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+    })
+}
+
+pub(super) fn tool_name_field(value: &serde_json::Value) -> Option<String> {
+    string_field(value, &["tool_name", "toolName", "tool"])
+        .or_else(|| string_field(value, &["name"]).filter(|name| name != "mcp_call"))
+}
+
+// =============================================================================
+// MCP helpers
+// =============================================================================
+
+pub(super) fn split_mcp_tool_reference(reference: &str) -> (Option<String>, String) {
+    if let Some((server, tool)) = reference.split_once('/') {
+        let server = server.trim();
+        let tool = tool.trim();
+        if !server.is_empty() && !tool.is_empty() {
+            return (Some(server.to_string()), tool.to_string());
+        }
+    }
+
+    (None, reference.trim().to_string())
+}
+
+pub(super) fn mcp_arguments_without_transport_fields(
+    value: &serde_json::Value,
+    nested_arguments: Option<serde_json::Value>,
+) -> serde_json::Value {
+    if let Some(arguments) = nested_arguments {
+        return parse_json_string_value(&arguments);
+    }
+
+    let Some(object) = value.as_object() else {
+        return serde_json::Value::Object(serde_json::Map::new());
+    };
+
+    let mut args = object.clone();
+    for key in [
+        "server_name",
+        "serverName",
+        "server",
+        "tool_name",
+        "toolName",
+        "tool",
+        "name",
+    ] {
+        args.remove(key);
+    }
+
+    serde_json::Value::Object(args)
+}
+
+// =============================================================================
+// Content processing helpers
+// =============================================================================
+
+/// Scan a tool-results block for screenshot output lines of the form:
+///   path: /some/file.png
+///   data:image/...;base64,...
+///
+/// Each such pair is turned into an `ImageAttachment`; the `data:image/` line is
+/// stripped from the returned text so the model doesn't receive redundant raw
+/// base64 as text (saves tokens and avoids confusing non-vision models).
+pub(super) fn extract_tool_result_images(block: &str) -> (String, Vec<ImageAttachment>) {
+    let mut images: Vec<ImageAttachment> = Vec::new();
+    let mut cleaned_lines: Vec<&str> = Vec::new();
+    let mut skip_next = false;
+
+    let lines: Vec<&str> = block.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        if skip_next {
+            skip_next = false;
+            i += 1;
+            continue;
+        }
+        let line = lines[i];
+        // Standalone data URL (e.g. browser_screenshot output): lift as image attachment
+        // and strip the base64 blob from the text so it isn't tokenised as a string.
+        if line.starts_with("data:image/") {
+            let mime = line
+                .strip_prefix("data:")
+                .and_then(|s| s.split(';').next())
+                .unwrap_or("image/png")
+                .to_string();
+            images.push(ImageAttachment {
+                path: line.to_string(),
+                mime_type: mime,
+            });
+            i += 1;
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("path: ") {
+            let path = path.trim();
+            // Peek ahead: if the next line is a data URL, consume it as an image
+            if let Some(next) = lines.get(i + 1) {
+                if next.starts_with("data:image/") {
+                    images.push(ImageAttachment::from_path(path));
+                    cleaned_lines.push(line); // keep the "path: ..." hint for context
+                    skip_next = true;
+                    i += 1;
+                    continue;
+                }
+            }
+            if looks_like_image_path(path) {
+                images.push(ImageAttachment::from_path(path));
+            }
+        }
+        cleaned_lines.push(line);
+        i += 1;
+    }
+
+    (cleaned_lines.join("\n"), images)
+}
+
+pub(super) fn looks_like_image_path(path: &str) -> bool {
+    matches!(
+        path.rsplit('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+    )
+}
+
+pub(super) fn strip_model_internal_blocks(content: &str) -> String {
+    let mut out = content.to_string();
+    for tag in ["think", "thinking", "tool_call", "tool_action"] {
+        out = strip_named_tag_blocks(&out, tag);
+    }
+    out
+}
+
+pub(super) fn is_model_internal_only_response(visible_response: &str) -> bool {
+    let normalized = visible_response
+        .trim()
+        .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']'))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+
+    normalized.is_empty()
+        || normalized == "no response needed"
+        || normalized == "no response needed for internal thought"
+}
+
+pub(super) fn strip_named_tag_blocks(content: &str, tag: &str) -> String {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let mut output = content.to_string();
+
+    loop {
+        let Some(start) = output.find(&open) else {
+            break;
+        };
+        let search_from = start + open.len();
+        let Some(end_rel) = output[search_from..].find(&close) else {
+            output.truncate(start);
+            break;
+        };
+        let end = search_from + end_rel + close.len();
+        output.replace_range(start..end, "");
+    }
+
+    output
+}
+
+// =============================================================================
+// Utility helpers
+// =============================================================================
+
+pub(super) fn elapsed_ms_u64(started: std::time::Instant) -> u64 {
+    let elapsed = started.elapsed().as_millis();
+    elapsed.min(u64::MAX as u128) as u64
+}
+
+/// Truncate `s` to at most `n` bytes at a char boundary (used in skill reflection prompts).
+pub(super) fn skill_truncate(s: &str, n: usize) -> String {
+    if s.len() <= n {
+        s.to_string()
+    } else {
+        format!("{}…", crate::char_safe_prefix(s, n))
+    }
+}
+
+/// Extract the content of a single `<TAG>…</TAG>` pair from `s`.
+pub(super) fn extract_xml_tag(s: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = s.find(&open)? + open.len();
+    let end = s[start..].find(&close)? + start;
+    Some(s[start..end].trim().to_string())
+}
+
+pub(super) fn build_profile_listing(profiles: &BTreeMap<String, crate::UserAgentProfile>) -> String {
+    if profiles.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec!["\n\n---\nAvailable agent profiles (from user config):".to_string()];
+    for (name, profile) in profiles {
+        let provider_str = profile.provider.as_deref().unwrap_or("default provider");
+        lines.push(format!(
+            "- {} (base: {}, provider: {})",
+            name, profile.base, provider_str
+        ));
+    }
+    lines.push("\nUse the `profile` field in sub_agent or swarm_spawn to select a profile. Omit to use the default provider.".to_string());
+    lines.join("\n")
+}
+
+// =============================================================================
+// Injection parsing helpers
+// =============================================================================
+
+/// Fold one sub-agent event into the running result accumulator.
+///
+/// Streamed `ResponseChunk`s are ACCUMULATED. The previous code did
+/// `last_msg = text` per chunk, so the captured result was only the LAST streamed
+/// token — usually the final "." — which is why blocking/async/swarm sub-agents
+/// all came back as ".". A tool call resets the accumulator, so the captured
+/// result is the sub-agent's final answer (the text after its last tool), not the
+/// whole transcript. Returns `Some(err)` when the caller should stop.
+pub(super) fn fold_subagent_result(acc: &mut String, msg: &AgentMessage) -> Option<String> {
+    match msg {
+        AgentMessage::ResponseChunk(text) => {
+            acc.push_str(text);
+            None
+        }
+        AgentMessage::ToolRequest { .. } => {
+            // Text before a tool call is interim reasoning; the final answer is
+            // whatever the agent says after its last tool. Reset to keep that.
+            acc.clear();
+            None
+        }
+        AgentMessage::Error { message } => Some(format!("sub_agent error: {message}")),
+        _ => None,
+    }
+}
+
+pub(super) struct InjectedCompletion {
+    pub(super) tool_name: &'static str,
+    pub(super) description: &'static str,
+    pub(super) session_id: String,
+    pub(super) output: String,
+}
+
+pub(super) fn parse_completion_injection_with_prefix(
+    injected: &str,
+    prefix: &str,
+    tool_name: &'static str,
+    description: &'static str,
+) -> Option<InjectedCompletion> {
+    let rest = injected.strip_prefix(prefix)?;
+    let (session_id, output) = rest.split_once(" completed]\n")?;
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return None;
+    }
+    Some(InjectedCompletion {
+        tool_name,
+        description,
+        session_id: session_id.to_string(),
+        output: output.to_string(),
+    })
+}
+
+pub(super) fn parse_agent_completion_injection(injected: &str) -> Option<InjectedCompletion> {
+    parse_completion_injection_with_prefix(
+        injected,
+        "[subagent ",
+        "sub_agent_result",
+        "Async sub-agent completed",
+    )
+    .or_else(|| {
+        parse_completion_injection_with_prefix(
+            injected,
+            "[swarm member ",
+            "swarm_member_result",
+            "Swarm member completed",
+        )
+    })
+}
+
+pub(super) fn parse_swarm_message_injection(injected: &str) -> Option<(String, String, String)> {
+    let rest = injected.strip_prefix("[swarm_message: ")?;
+    let (route, description) = rest.split_once("]\n")?;
+    let (sender_id, target_session_id) = route.split_once(" → ")?;
+    let sender_id = sender_id.trim();
+    let target_session_id = target_session_id.trim();
+    if sender_id.is_empty() || target_session_id.is_empty() {
+        return None;
+    }
+    Some((
+        sender_id.to_string(),
+        target_session_id.to_string(),
+        description.to_string(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_only_image_result_becomes_image_attachment() {
+        let (clean, images) = extract_tool_result_images(
+            "[Tool: browser_screenshot]\npath: /tmp/blazer-browser-screenshot-1.jpg\nsize_bytes: 123\n",
+        );
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].path, "/tmp/blazer-browser-screenshot-1.jpg");
+        assert!(clean.contains("path: /tmp/blazer-browser-screenshot-1.jpg"));
+    }
+
+    #[test]
+    fn strips_thinking_only_visible_content() {
+        let visible = strip_model_internal_blocks("<think>Let's do it.</think>");
+        assert!(visible.trim().is_empty());
+    }
+
+    #[test]
+    fn profile_listing_appended_to_system_prompt() {
+        let mut profiles: BTreeMap<String, crate::UserAgentProfile> = BTreeMap::new();
+        profiles.insert(
+            "fast-explore".into(),
+            crate::UserAgentProfile {
+                base: "explore".into(),
+                provider: Some("deepseek".into()),
+                ..Default::default()
+            },
+        );
+        profiles.insert(
+            "local-exec".into(),
+            crate::UserAgentProfile {
+                base: "execute".into(),
+                provider: None,
+                ..Default::default()
+            },
+        );
+        let listing = build_profile_listing(&profiles);
+        assert!(
+            listing.contains("fast-explore"),
+            "listing must include 'fast-explore'"
+        );
+        assert!(
+            listing.contains("explore"),
+            "listing must include base type"
+        );
+        assert!(
+            listing.contains("deepseek"),
+            "listing must include provider id"
+        );
+        assert!(
+            listing.contains("local-exec"),
+            "listing must include 'local-exec'"
+        );
+        assert!(
+            listing.contains("default provider"),
+            "listing must note default provider"
+        );
+    }
+
+    #[test]
+    fn switch_mode_notification_format() {
+        let sender_id = "abc12345";
+        let target_id = "def67890";
+        let description = "Sending API schema to unblock frontend";
+        let notification = format!(
+            "[swarm_message: {} → {}]\n{}",
+            &sender_id[..sender_id.len().min(8)],
+            &target_id[..target_id.len().min(8)],
+            description
+        );
+        assert!(notification.contains("swarm_message:"));
+        assert!(notification.contains("abc12345"));
+        assert!(notification.contains("def67890"));
+        assert!(notification.contains("Sending API schema"));
+    }
+}

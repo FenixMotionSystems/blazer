@@ -1,0 +1,1790 @@
+use super::*;
+
+pub async fn run_app<B: Backend>(
+    terminal: &mut Terminal<B>,
+    resume_session_id: Option<String>,
+) -> Result<Option<String>> {
+    let mut app = App::new();
+
+    // Resume a previous session if requested via --resume <id>
+    if let Some(ref id) = resume_session_id {
+        for sessions_dir in App::all_known_session_dirs() {
+            if let Ok(entries) = blazer_core::load_session_index_in_dir(&sessions_dir) {
+                if let Some(entry) = entries.into_iter().find(|e| &e.id == id) {
+                    match app.load_session_from_picker_entry_in_dir(&entry, &sessions_dir) {
+                        Ok(message) => app.push_system_message(message),
+                        Err(error) => app.push_system_message(format!(
+                            "No se pudo reanudar la sesión '{}': {}",
+                            id, error
+                        )),
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    let start_time = Instant::now();
+    let mut last_draw_time = Instant::now();
+    let mut last_modal_was_image_preview = false;
+    // Persists across iterations: set by events/state changes, cleared after draw.
+    let mut needs_redraw = true; // draw on first frame
+    let (backend_refresh_tx, mut backend_refresh_rx) = tokio::sync::mpsc::unbounded_channel::<
+        std::result::Result<ServerBackendStateView, String>,
+    >();
+    app.backend_refresh_tx = Some(backend_refresh_tx);
+
+    let mut reader = crossterm::event::EventStream::new();
+
+    let mut session_events_rx: tokio::sync::mpsc::UnboundedReceiver<(
+        String,
+        blazer_core::protocol::AgentMessage,
+    )> = std::mem::replace(
+        &mut app.session_events_rx,
+        tokio::sync::mpsc::unbounded_channel().1,
+    );
+    let mut supershell_event_rx = std::mem::replace(
+        &mut app.supershell_event_rx,
+        blazer_core::tools::global_shell_registry().subscribe(),
+    );
+
+    let _last_windows_raw_check = Instant::now();
+    let mut last_backend_retry = Instant::now();
+
+    loop {
+        // Windows: ENABLE_PROCESSED_INPUT is a console-global flag, not per-process.
+        // Spawning children (llama.cpp/SuperShell, bash, git, clipboard helpers) can
+        // re-set it, which makes Ctrl+C revert to a CTRL_C_EVENT signal instead of
+        // reaching our key handler. crossterm clears it in enable_raw_mode(), so we
+        // just re-assert raw mode whenever it gets flipped back. Cheap (one
+        // GetConsoleMode per tick) and a no-op on other platforms.
+        #[cfg(windows)]
+        {
+            if last_windows_raw_check.elapsed() >= Duration::from_secs(1) {
+                last_windows_raw_check = Instant::now();
+                if !crossterm::terminal::is_raw_mode_enabled().unwrap_or(true) {
+                    let _ = crossterm::terminal::enable_raw_mode();
+                }
+            }
+        }
+
+        let is_currently_image_preview = matches!(app.modal, Some(AppModal::ImagePreview(_)));
+        if !is_currently_image_preview && last_modal_was_image_preview {
+            let mut stdout = std::io::stdout();
+            let _ =
+                <std::io::Stdout as std::io::Write>::write_all(&mut stdout, b"\x1b_Ga=d,d=a\x1b\\");
+            let _ = <std::io::Stdout as std::io::Write>::flush(&mut stdout);
+            last_modal_was_image_preview = false;
+            needs_redraw = true;
+        }
+        if is_currently_image_preview {
+            last_modal_was_image_preview = true;
+        }
+
+        app.frame_count = app.frame_count.wrapping_add(1);
+
+        // Clear expired exit prompt
+        if app.exit_prompt_until.map_or(false, |t| Instant::now() >= t) {
+            app.exit_prompt_until = None;
+            needs_redraw = true;
+        }
+
+        if !app.startup_complete {
+            needs_redraw = true; // animation always needs to render
+                                 // Wait until animation is fully done AND a minimum time has elapsed.
+                                 // Hard cap at 3 s so slow machines don't get stuck.
+            let elapsed = start_time.elapsed();
+            let anim_done = app.frame_count >= SPLASH_DONE_FRAME;
+            if elapsed > Duration::from_millis(3000)
+                || (elapsed > Duration::from_millis(1500) && anim_done)
+            {
+                app.startup_complete = true;
+                if app.active_session().map_or(true, |s| s.messages.is_empty()) {
+                    app.add_welcome_message();
+                } else {
+                    app.status = match App::resolved_connection_mode().as_str() {
+                        "server" => match app.refresh_server_backend_state() {
+                            Ok(_) => {
+                                app.refresh_sync_folders().await;
+                                app.fetch_memory_index().await;
+                                AppStatus::Ready
+                            }
+                            Err(error) => AppStatus::Error(format!(
+                                "No se pudo conectar al server: {}",
+                                error
+                            )),
+                        },
+                        "offline" => AppStatus::Ready,
+                        _ => {
+                            if App::llm_from_env().is_ok() {
+                                AppStatus::Ready
+                            } else {
+                                AppStatus::Error(
+                                    "Crea blazer-client.toml, ~/.blazer/client.toml o blazer-server.toml"
+                                        .to_string(),
+                                )
+                            }
+                        }
+                    };
+                }
+            } else {
+                app.startup_frame = (elapsed.as_millis() / 100) as usize;
+            }
+        }
+
+        // Drain unified session events channel (all running agents)
+        {
+            let mut tagged: Vec<(String, AgentMessage)> = Vec::new();
+            while let Ok(pair) = session_events_rx.try_recv() {
+                tagged.push(pair);
+            }
+            if !tagged.is_empty() {
+                needs_redraw = true;
+            }
+            for (session_id, msg) in tagged {
+                app.handle_session_agent_message(&session_id, msg);
+            }
+        }
+
+        // Process approval option clicked via mouse
+        if app.pending_approval_click.is_some() || app.pending_modal_click.is_some() {
+            needs_redraw = true;
+        }
+        if let Some(opt) = app.pending_approval_click.take() {
+            app.approval_selected = opt;
+            match opt {
+                0 => {
+                    app.approve_pending_tool();
+                }
+                1 => {
+                    if let Some(s) = app.active_session() {
+                        if let Some(a) = s.pending_approvals.first() {
+                            let tool_name = a.tool_name.clone();
+                            drop(s);
+                            if let Some(sess) = app.active_session_mut() {
+                                sess.session_approved.insert(tool_name);
+                            }
+                        }
+                    }
+                    app.approve_pending_tool();
+                }
+                _ => {
+                    app.deny_input = Some(String::new());
+                    app.deny_input_cursor = 0;
+                }
+            }
+        }
+
+        if let Some(action) = app.pending_modal_click.take() {
+            match action {
+                ClickAction::SelectModelEntry(_) => {
+                    let _ = app.confirm_model_picker().await;
+                }
+                ClickAction::SelectProviderEntry(_) => {
+                    let _ = app.confirm_provider_picker().await;
+                }
+                ClickAction::SelectSessionEntry(_) => {
+                    let _ = app.confirm_session_picker().await;
+                }
+                _ => {}
+            }
+        }
+
+        let queue_len_before = app.command_queue.len();
+        app.process_next_queued_command().await;
+        if app.command_queue.len() != queue_len_before {
+            needs_redraw = true;
+        }
+
+        // Periodically retry backend state when disconnected (fixes 16k default context).
+        if app.server_backend_state.is_none()
+            && matches!(app.status, AppStatus::Ready | AppStatus::Error(_))
+            && last_backend_retry.elapsed() >= Duration::from_secs(5)
+            && App::resolved_connection_mode() == "server"
+        {
+            last_backend_retry = Instant::now();
+            if let Ok(state) = app.refresh_server_backend_state() {
+                app.push_system_message(format!(
+                    "✓ Conectado al server — provider: {}, modelo: {}",
+                    state.active_provider_label,
+                    state.active_model.as_deref().unwrap_or("—"),
+                ));
+                needs_redraw = true;
+            }
+        }
+
+        // Streaming: throttle to 100ms to avoid flicker on fast token streams.
+        // Idle: only redraw when something changed (input, agent msg, etc.) or
+        //       once per second to keep the status-bar clock current.
+        let is_streaming = app
+            .active_session()
+            .and_then(|s| s.streaming_response.as_ref())
+            .is_some();
+        // Cursor blink: toggle phase on a ~530ms wall-clock cadence (independent of
+        // redraw rate). When idle, force a redraw on each phase flip so the input
+        // cursor actually blinks instead of sitting as a static block.
+        let blink_on = (start_time.elapsed().as_millis() / 530) % 2 == 0;
+        if blink_on != app.cursor_blink_on {
+            app.cursor_blink_on = blink_on;
+            if !is_streaming {
+                needs_redraw = true;
+            }
+        }
+        let should_draw = if is_streaming {
+            last_draw_time.elapsed() >= Duration::from_millis(100)
+        } else {
+            needs_redraw || last_draw_time.elapsed() >= Duration::from_millis(1000)
+        };
+        if should_draw {
+            app.update_context_caches();
+            terminal.draw(|f| render::ui(f, &mut app))?;
+            last_draw_time = Instant::now();
+            needs_redraw = false;
+        }
+
+        if app.pending_selection_copy {
+            if !app.selection_text.trim().is_empty() {
+                let _ = try_copy_to_clipboard(&app.selection_text);
+            }
+            app.pending_selection_copy = false;
+        }
+
+        // Poll SuperShell events — auto-wake agent when a shell is blocking and we're idle
+        loop {
+            match supershell_event_rx.try_recv() {
+                Ok(blazer_core::tools::SuperShellEvent::StdinBlocking {
+                    shell_id,
+                    prompt_hint,
+                }) => {
+                    needs_redraw = true;
+                    app.push_system_message(format!(
+                        "⚡ Shell '{}' waiting for input: {}",
+                        shell_id, prompt_hint
+                    ));
+                    if matches!(app.status, AppStatus::Ready) {
+                        // Set a non-empty trigger so handle_submit doesn't early-return.
+                        // The agent will also see the injection from tool_injection_rx.
+                        let trigger = format!(
+                            "[SuperShell '{}' is waiting for input. Prompt: '{}'. Use SuperShellWrite to respond or ask the user.]",
+                            shell_id, prompt_hint
+                        );
+                        if let Some(s) = app.active_session_mut() {
+                            if s.input.trim().is_empty() {
+                                s.input = trigger;
+                            }
+                        }
+                        app.handle_submit().await;
+                    }
+                }
+                Ok(blazer_core::tools::SuperShellEvent::WatchPatternMatched {
+                    shell_id,
+                    pattern,
+                    matched_line,
+                }) => {
+                    needs_redraw = true;
+                    app.push_system_message(format!(
+                        "⚡ Shell '{}' matched watch pattern '{}': {}",
+                        shell_id, pattern, matched_line
+                    ));
+                    if matches!(app.status, AppStatus::Ready) {
+                        // Active wake-up: nudge the agent so it reacts to the match.
+                        let trigger = format!(
+                            "[SuperShell '{}' matched watch pattern '{}'. Matched line: '{}'. React as needed (inspect output, respond, or continue).]",
+                            shell_id, pattern, matched_line
+                        );
+                        if let Some(s) = app.active_session_mut() {
+                            if s.input.trim().is_empty() {
+                                s.input = trigger;
+                            }
+                        }
+                        app.handle_submit().await;
+                    }
+                }
+                Ok(blazer_core::tools::SuperShellEvent::Exited {
+                    shell_id,
+                    exit_code,
+                }) => {
+                    app.push_system_message(format!(
+                        "Shell '{}' exited (code {}).",
+                        shell_id, exit_code
+                    ));
+                }
+                Ok(blazer_core::tools::SuperShellEvent::Spawned { .. }) => {
+                    // No TUI action needed on shell spawn; handled by the agent internally.
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
+                    app.push_system_message(format!("SuperShell: {} events dropped (lagged)", n));
+                    break;
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+
+        let is_streaming = app
+            .active_session()
+            .and_then(|s| s.streaming_response.as_ref())
+            .is_some();
+
+        let timeout_duration = if !app.startup_complete {
+            Duration::from_millis(100)
+        } else if is_streaming {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(250)
+        };
+
+        tokio::select! {
+                    res = backend_refresh_rx.recv() => {
+                        if let Some(result) = res {
+                            app.refreshing_backend = false;
+                            match result {
+                                Ok(state) => {
+                                    let provider_changed = app.server_backend_state.as_ref()
+                                        .map_or(true, |s| s.active_provider_id != state.active_provider_id || s.active_model != state.active_model);
+                                    if provider_changed {
+                                        app.push_system_message(format!(
+                                            "✓ Conectado al server — provider: {}, modelo: {}",
+                                            state.active_provider_label,
+                                            state.active_model.as_deref().unwrap_or("—"),
+                                        ));
+                                    }
+                                    app.update_server_backend_cache(state.clone());
+                                    let _ = app.remember_server_backend_selection(
+                                        &state.active_provider_id,
+                                        state.active_model.as_deref(),
+                                    );
+                                    if matches!(app.status, AppStatus::Connecting | AppStatus::Starting | AppStatus::Error(_)) {
+                                        app.status = AppStatus::Ready;
+                                    }
+                                    needs_redraw = true;
+                                }
+                                Err(error) => {
+                                    if app.server_backend_state.is_none() {
+                                        app.status = AppStatus::Error(format!(
+                                            "No se pudo conectar al server: {}",
+                                            error
+                                        ));
+                                        needs_redraw = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    res = session_events_rx.recv() => {
+                        if let Some((session_id, msg)) = res {
+                            app.handle_session_agent_message(&session_id, msg);
+                            needs_redraw = true;
+                        }
+                    }
+                    res = supershell_event_rx.recv() => {
+                        if let Ok(evt) = res {
+                            needs_redraw = true;
+                            match evt {
+                                blazer_core::tools::SuperShellEvent::StdinBlocking { shell_id, prompt_hint } => {
+                                    app.push_system_message(format!(
+                                        "⚡ Shell '{}' waiting for input: {}",
+                                        shell_id, prompt_hint
+                                    ));
+                                    if matches!(app.status, AppStatus::Ready) {
+                                        let trigger = format!(
+                                            "[SuperShell '{}' is waiting for input. Prompt: '{}'. Use SuperShellWrite to respond or ask the user.]",
+                                            shell_id, prompt_hint
+                                        );
+                                        if let Some(s) = app.active_session_mut() {
+                                            if s.input.trim().is_empty() {
+                                                s.input = trigger;
+                                            }
+                                        }
+                                        app.handle_submit().await;
+                                    }
+                                }
+                                blazer_core::tools::SuperShellEvent::WatchPatternMatched { shell_id, pattern, matched_line } => {
+                                    app.push_system_message(format!(
+                                        "⚡ Shell '{}' matched watch pattern '{}': {}", shell_id, pattern, matched_line
+                                    ));
+                                    if matches!(app.status, AppStatus::Ready) {
+                                        let trigger = format!(
+                                            "[SuperShell '{}' matched watch pattern '{}'. Matched line: '{}'. React as needed (inspect output, respond, or continue).]",
+                                            shell_id, pattern, matched_line
+                                        );
+                                        if let Some(s) = app.active_session_mut() {
+                                            if s.input.trim().is_empty() {
+                                                s.input = trigger;
+                                            }
+                                        }
+                                        app.handle_submit().await;
+                                    }
+                                }
+                                blazer_core::tools::SuperShellEvent::Exited { shell_id, exit_code } => {
+                                    app.push_system_message(format!(
+                                        "Shell '{}' exited (code {}).", shell_id, exit_code
+                                    ));
+                                }
+                                blazer_core::tools::SuperShellEvent::Spawned { .. } => {}
+                            }
+                        }
+                    }
+                    maybe_evt = reader.next() => {
+                        if let Some(Ok(evt)) = maybe_evt {
+                            needs_redraw = true;
+                            match evt {
+                        Event::Key(key) if key.kind == KeyEventKind::Press => {
+                            let is_copy_shortcut = key.code == KeyCode::Char('c')
+                                && key.modifiers.contains(KeyModifiers::CONTROL);
+                            if !is_copy_shortcut && app.selection_anchor.is_some() {
+                                app.clear_selection();
+                            }
+                            match (key.code, key.modifiers) {
+                                (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                                    if let Some(selected_input) = app.input_selection_text() {
+                                        if !selected_input.trim().is_empty() {
+                                            let _ = try_copy_to_clipboard(&selected_input);
+                                            continue;
+                                        }
+                                    }
+                                    if !app.selection_text.trim().is_empty() {
+                                        let _ = try_copy_to_clipboard(&app.selection_text);
+                                        app.pending_selection_copy = false;
+                                        app.clear_selection();
+                                        continue;
+                                    }
+                                    if app.exit_prompt_until.map_or(false, |t| Instant::now() < t) {
+                                        let last_session_id = app
+                                            .active_session()
+                                            .and_then(|s| s.session.as_ref())
+                                            .map(|s| s.id.clone());
+                                        return Ok(last_session_id); // second Ctrl+C within window → exit
+                                    }
+                                    // First Ctrl+C → open 2-second confirmation window
+                                    app.exit_prompt_until = Some(Instant::now() + Duration::from_secs(2));
+                                }
+                                (KeyCode::Char('x'), modifiers)
+                                    if modifiers.contains(KeyModifiers::CONTROL) && app.modal.is_none() =>
+                                {
+                                    if let Some(sel) = app.input_selection_text() {
+                                        if !sel.is_empty() {
+                                            let _ = try_copy_to_clipboard(&sel);
+                                            app.push_undo();
+                                            app.delete_input_selection();
+                                        }
+                                    }
+                                }
+                                (KeyCode::Char('v'), modifiers)
+                                    if modifiers.contains(KeyModifiers::CONTROL)
+                                        && !modifiers.contains(KeyModifiers::SHIFT) =>
+                                {
+                                    // Route to provider picker API key step if active
+                                    let in_api_key_step = matches!(
+                                        app.modal.as_ref(),
+                                        Some(AppModal::ProviderPicker(m)) if m.api_key_step.is_some()
+                                    );
+                                    if in_api_key_step {
+                                        if let Some(text) = try_paste_from_clipboard() {
+                                            if let Some(AppModal::ProviderPicker(modal)) =
+                                                app.modal.as_mut()
+                                            {
+                                                if let Some(ref mut step) = modal.api_key_step {
+                                                    step.input.insert_str(step.cursor, &text);
+                                                    step.cursor += text.len();
+                                                }
+                                            }
+                                        }
+                                    } else if app.modal.is_none() {
+                                        // Smart paste: attach image if clipboard has image data, else paste text
+                                        if clipboard_has_image() {
+                                            if let Ok(path) = attach_image(None) {
+                                                if let Some(s) = app.active_session_mut() {
+                                                    s.pending_images.push(
+                                                        blazer_common::llm::ImageAttachment::from_path(path),
+                                                    );
+                                                }
+                                            }
+                                        } else if let Some(text) = try_paste_from_clipboard() {
+                                            app.push_undo();
+                                            app.insert_text_at_cursor(&text);
+                                        }
+                                    }
+                                }
+                                (KeyCode::Char('z'), modifiers)
+                                    if modifiers.contains(KeyModifiers::CONTROL) && app.modal.is_none() =>
+                                {
+                                    if modifiers.contains(KeyModifiers::SHIFT) {
+                                        app.redo_input();
+                                    } else {
+                                        app.undo_input();
+                                    }
+                                }
+                                (KeyCode::Char('y'), modifiers)
+                                    if modifiers.contains(KeyModifiers::CONTROL) && app.modal.is_none() =>
+                                {
+                                    app.redo_input();
+                                }
+                                (KeyCode::Char('m'), modifiers)
+                                    if modifiers.contains(KeyModifiers::CONTROL) && app.modal.is_none() =>
+                                {
+                                    app.open_mode_picker();
+                                }
+                                (KeyCode::Char('a'), modifiers)
+                                    if modifiers.contains(KeyModifiers::CONTROL)
+                                        && app.modal.is_none()
+                                        && app.deny_input.is_none() =>
+                                {
+                                    if let Some(s) = app.active_session() {
+                                        if !s.input.is_empty() {
+                                            app.input_selection_anchor = Some(0);
+                                            if let Some(sess) = app.active_session_mut() {
+                                                sess.input_cursor = sess.input.len();
+                                            }
+                                        }
+                                    }
+                                }
+                                (KeyCode::Char('t'), modifiers)
+                                    if modifiers.contains(KeyModifiers::CONTROL)
+                                        && modifiers.contains(KeyModifiers::SHIFT)
+                                        && app.modal.is_none() =>
+                                {
+                                    if !app.command_queue.is_empty() {
+                                        app.command_queue.clear();
+                                        app.push_system_message("Cola vaciada.");
+                                    }
+                                }
+                                (KeyCode::Char('t'), modifiers)
+                                    if modifiers.contains(KeyModifiers::CONTROL) && app.modal.is_none() =>
+                                {
+                                    if app.queue_next_command_into_input() {
+                                        app.push_system_message(
+                                            "Primer elemento de la cola recuperado en el input para editarlo.",
+                                        );
+                                    }
+                                }
+                                (KeyCode::Esc, _) => {
+                                    if app.modal.is_some() {
+                                        // Check if ProviderPicker has api_key_step open (dismiss step only)
+                                        let was_api_step =
+                                            if let Some(AppModal::ProviderPicker(m)) = app.modal.as_mut() {
+                                                m.api_key_step.take().is_some()
+                                            } else {
+                                                false
+                                            };
+                                        if was_api_step {
+                                            // Step closed, modal stays open
+                                        } else if app.cancel_revert_picker() {
+                                            // Revert picker handled Esc (back out of confirm or close)
+                                        } else if let Some(AppModal::SwarmSpawnApproval(m)) = app.modal.clone() {
+                                            let tool_id = m.tool_id.clone();
+                                            let session_id = m.session_id.clone();
+                                            app.modal = None;
+                                            if let Some(s) = app.sessions.get(&session_id) {
+                                                if let Some(tx) = &s.agent_host_tx {
+                                                    let _ = tx.send(HostMessage::RejectTool { tool_id });
+                                                }
+                                            }
+                                        } else if app.agent_delete_cancel() {
+                                            // delete-confirm Esc → back to list, modal stays open
+                                        } else {
+                                            app.close_modal();
+                                        }
+                                        continue;
+                                    }
+
+                                    let is_running = app
+                                        .active_session()
+                                        .map_or(false, |s| s.agent_host_tx.is_some() || s.is_agent_running)
+                                        || app.status == AppStatus::Generating
+                                        || app.status == AppStatus::WaitingApproval
+                                        || app.status == AppStatus::WaitingUserInput;
+                                    if is_running {
+                                        // In server mode, tell the server to stop generating
+                                        // (local HostMessage::Cancel only stops a local agent).
+                                        if crate::tui::utils::esc_should_send_ws_stop(
+                                            &App::resolved_connection_mode(),
+                                            true,
+                                        ) {
+                                            if let Some(ws_tx) = app.server_ws_tx.clone() {
+                                                if let Ok(json) =
+                                                    serde_json::to_string(&ClientMessage::StopGeneration)
+                                                {
+                                                    let _ = ws_tx.send(WsMessage::Text(json.into()));
+                                                }
+                                            }
+                                        }
+                                        if let Some(s) = app.active_session_mut() {
+                                            if let Some(tx) = &s.agent_host_tx {
+                                                let _ = tx.send(HostMessage::Cancel);
+                                            }
+                                            s.agent_host_tx = None;
+                                            if let Some(f) = s.agent_run_active.take() {
+                                                f.store(false, std::sync::atomic::Ordering::Relaxed);
+                                            }
+                                            s.pending_approvals.clear();
+                                            s.pending_user_question = None;
+                                            s.suppress_next_empty_stream_warning = true;
+                                            s.streaming_response = None;
+                                        }
+                                        app.status = AppStatus::Ready;
+                                        app.deny_input = None;
+                                        app.push_system_message("Generación cancelada por el usuario.");
+                                    } else {
+                                        if app.mention_popup_selected.is_some() {
+                                            app.mention_popup_selected = None;
+                                        } else if app.command_menu_selected.is_some() {
+                                            app.command_menu_selected = None;
+                                            if let Some(s) = app.active_session_mut() {
+                                                s.input.clear();
+                                                s.input_cursor = 0;
+                                            }
+                                        } else if app.mode_menu_selected.is_some() {
+                                            app.mode_menu_selected = None;
+                                        } else if app
+                                            .active_session()
+                                            .map_or(false, |s| !s.pending_images.is_empty())
+                                        {
+                                            if let Some(s) = app.active_session_mut() {
+                                                s.pending_images.pop(); // LIFO
+                                            }
+                                        } else {
+                                            if let Some(s) = app.active_session_mut() {
+                                                s.input.clear();
+                                                s.input_cursor = 0;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                (KeyCode::Enter, modifiers)
+                                    if modifiers == KeyModifiers::CONTROL
+                                        && app.modal.is_none()
+                                        && app.startup_complete =>
+                                {
+                                    let text = app
+                                        .active_session()
+                                        .map(|s| s.input.trim().to_string())
+                                        .unwrap_or_default();
+                                    if text.is_empty() {
+                                        continue;
+                                    }
+                                    let is_busy = app.status == AppStatus::Generating
+                                        || app.status == AppStatus::WaitingApproval;
+                                    let clean = strip_type_prefix(&text);
+                                    if is_busy {
+                                        if let Some(s) = app.active_session() {
+                                            if let Some(tx) = &s.agent_host_tx {
+                                                let _ = tx.send(HostMessage::Reminder { text: clean });
+                                            }
+                                        }
+                                    } else {
+                                        if let Some(s) = app.active_session_mut() {
+                                            s.input = clean;
+                                            s.input_cursor = s.input.len();
+                                        }
+                                        app.handle_submit().await;
+                                    }
+                                    if let Some(s) = app.active_session_mut() {
+                                        s.input.clear();
+                                        s.input_cursor = 0;
+                                    }
+                                }
+                                (KeyCode::Enter, modifiers)
+                                    if modifiers.contains(KeyModifiers::CONTROL)
+                                        && modifiers.contains(KeyModifiers::SHIFT)
+                                        && app.modal.is_none()
+                                        && app.startup_complete =>
+                                {
+                                    let text = app
+                                        .active_session()
+                                        .map(|s| s.input.trim().to_string())
+                                        .unwrap_or_default();
+                                    if text.is_empty() {
+                                        continue;
+                                    }
+                                    let clean = strip_type_prefix(&text);
+                                    let steer_msg = format!(
+                                        "[User has steered the task. This is a direction change, not an error.\n\
+                                         Stop the current approach. New instruction follows.]\n{}",
+                                        clean
+                                    );
+                                    let is_busy = app.status == AppStatus::Generating
+                                        || app.status == AppStatus::WaitingApproval;
+                                    if is_busy {
+                                        if let Some(s) = app.active_session_mut() {
+                                            if let Some(tx) = &s.agent_host_tx {
+                                                let _ = tx.send(HostMessage::Cancel);
+                                            }
+                                            s.agent_host_tx = None;
+                                            if let Some(f) = s.agent_run_active.take() {
+                                                f.store(false, std::sync::atomic::Ordering::Relaxed);
+                                            }
+                                            s.streaming_response = None;
+                                            s.pending_approvals.clear();
+                                            s.suppress_next_empty_stream_warning = true;
+                                        }
+                                        app.status = AppStatus::Ready;
+                                        app.command_queue.push(
+                                            QueuedCommand::UserMessage(steer_msg),
+                                            CommandPriority::Interrupt,
+                                        );
+                                    } else {
+                                        if let Some(s) = app.active_session_mut() {
+                                            s.input = steer_msg;
+                                            s.input_cursor = s.input.len();
+                                        }
+                                        app.handle_submit().await;
+                                    }
+                                    if let Some(s) = app.active_session_mut() {
+                                        s.input.clear();
+                                        s.input_cursor = 0;
+                                    }
+                                }
+                                (KeyCode::Enter, KeyModifiers::SHIFT) => {
+                                    if app.modal.is_none() && app.startup_complete {
+                                        if let Some(s) = app.active_session_mut() {
+                                            s.input.insert(s.input_cursor, '\n');
+                                            s.input_cursor += 1;
+                                        }
+                                    }
+                                }
+                                (KeyCode::Enter, KeyModifiers::NONE) => {
+                                    if app.modal.is_some() && app.startup_complete {
+                                        if let Some(AppModal::ImagePreview(ref path)) = app.modal.clone() {
+                                            open_image_externally(path);
+                                            continue;
+                                        }
+                                        if app.confirm_model_picker().await {
+                                            continue;
+                                        }
+                                        if app.confirm_effort_picker() {
+                                            continue;
+                                        }
+                                        if app.confirm_provider_picker().await {
+                                            continue;
+                                        }
+                                        if app.confirm_session_picker().await {
+                                            continue;
+                                        }
+                                        if app.confirm_mcp_action_picker().await {
+                                            continue;
+                                        }
+                                        if app.confirm_mcp_registry_picker().await {
+                                            continue;
+                                        }
+                                        if app.confirm_revert_picker() {
+                                            continue;
+                                        }
+                                        if matches!(app.modal.as_ref(), Some(AppModal::AgentDeleteConfirm { .. })) {
+                                            app.agent_delete_confirm();
+                                            continue;
+                                        }
+                                        if matches!(app.modal.as_ref(), Some(AppModal::AgentNew(_))) {
+                                            app.agent_new_save();
+                                            continue;
+                                        }
+                                        if matches!(app.modal.as_ref(), Some(AppModal::AgentsList(_))) {
+                                            // Enter on a selected profile is a no-op for now (edit
+                                            // not yet implemented). Show the status hint.
+                                            if let Some(AppModal::AgentsList(modal)) = app.modal.as_mut() {
+                                                modal.status = Some(
+                                                    "edit not implemented yet — use external editor".into(),
+                                                );
+                                            }
+                                            continue;
+                                        }
+                                        if let Some(AppModal::SwarmSpawnApproval(m)) = app.modal.clone() {
+                                            let tool_id = m.tool_id.clone();
+                                            let session_id = m.session_id.clone();
+                                            app.modal = None;
+                                            if let Some(s) = app.sessions.get(&session_id) {
+                                                if let Some(tx) = &s.agent_host_tx {
+                                                    let _ = tx.send(HostMessage::ApproveTool { tool_id });
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                    } else if app.startup_complete {
+                                        if app.mention_popup_selected.is_some() {
+                                            app.accept_mention();
+                                        } else if let Some(selected) = app.command_menu_selected {
+                                            let filtered = app.filtered_commands();
+                                            if let Some(&cmd_idx) = filtered.get(selected) {
+                                                let cmd_name = COMMANDS[cmd_idx].0;
+                                                app.execute_or_queue_command(format!("/{}", cmd_name));
+                                            }
+                                            if let Some(s) = app.active_session_mut() {
+                                                s.input.clear();
+                                                s.input_cursor = 0;
+                                            }
+                                            app.command_menu_selected = None;
+                                        } else if let Some(selected) = app.mode_menu_selected {
+                                            app.apply_mode_selection(selected);
+                                        } else if app
+                                            .active_session()
+                                            .map_or(false, |s| s.pending_user_question.is_some())
+                                        {
+                                            app.submit_pending_user_answer();
+                                        } else if app
+                                            .active_session()
+                                            .map_or(false, |s| !s.pending_approvals.is_empty())
+                                        {
+                                            if app.deny_input.is_some() {
+                                                // Submit deny with optional reason
+                                                let reason = app.deny_input.take().unwrap_or_default();
+                                                app.deny_input_cursor = 0;
+                                                app.deny_pending_tool().await;
+                                                if !reason.is_empty() {
+                                                    app.command_queue.push(
+                                                        QueuedCommand::UserMessage(format!(
+                                                            "No uses esa herramienta. {}",
+                                                            reason
+                                                        )),
+                                                        CommandPriority::High,
+                                                    );
+                                                }
+
+                                                // Abort current generation immediately so the queued rejection takes effect!
+                                                if let Some(s) = app.active_session_mut() {
+                                                    if let Some(tx) = &s.agent_host_tx {
+                                                        let _ = tx.send(HostMessage::Cancel);
+                                                    }
+                                                    s.agent_host_tx = None;
+                                                    if let Some(f) = s.agent_run_active.take() {
+                                                        f.store(false, std::sync::atomic::Ordering::Relaxed);
+                                                    }
+                                                    s.streaming_response = None;
+                                                    s.pending_approvals.clear();
+                                                    s.suppress_next_empty_stream_warning = true;
+                                                }
+                                                app.status = AppStatus::Ready;
+                                                app.push_system_message("Generación detenida por rechazo de herramienta. Redirigiendo orden...");
+                                            } else {
+                                                match app.approval_selected {
+                                                    0 => {
+                                                        app.approve_pending_tool();
+                                                    }
+                                                    1 => {
+                                                        let tool_name =
+                                                            app.active_session().and_then(|s| {
+                                                                s.pending_approvals
+                                                                    .first()
+                                                                    .map(|a| a.tool_name.clone())
+                                                            });
+                                                        if let Some(tn) = tool_name {
+                                                            if let Some(sess) = app.active_session_mut() {
+                                                                sess.session_approved.insert(tn);
+                                                            }
+                                                        }
+                                                        app.approve_pending_tool();
+                                                    }
+                                                    _ => {
+                                                        // Open deny-with-reason input box
+                                                        app.deny_input = Some(String::new());
+                                                        app.deny_input_cursor = 0;
+                                                    }
+                                                }
+                                            }
+                                        } else if app
+                                            .active_session()
+                                            .map_or(true, |s| s.pending_approvals.is_empty())
+                                        {
+                                            let input_preview = app
+                                                .active_session()
+                                                .map(|s| s.input.chars().take(60).collect::<String>())
+                                                .unwrap_or_default();
+                                            tracing::info!(input = %input_preview, "Enter pressed → handle_submit");
+                                            app.handle_submit().await;
+                                        }
+                                    }
+                                }
+                                (KeyCode::Delete, KeyModifiers::NONE) => {
+                                    if app.disconnect_current_provider_picker_entry().await {
+                                        continue;
+                                    }
+                                }
+                                (KeyCode::Char('k' | 'K'), KeyModifiers::CONTROL) => {
+                                    // Ctrl+K edits the API key of the selected provider.
+                                    // Uses a modifier so bare letters stay free for the
+                                    // filter field (every keystroke types into the filter).
+                                    if app.begin_provider_picker_api_key_edit() {
+                                        continue;
+                                    }
+                                }
+                                (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                                    if app.startup_complete {
+                                        if let Some(AppModal::ImagePreview(ref path)) = app.modal.clone() {
+                                            if c == 'o' || c == 'O' {
+                                                open_image_externally(path);
+                                            }
+                                            continue;
+                                        }
+                                        // /revert confirmation step: 'y'/'Y' confirms, anything else
+                                        // (besides Esc handled above) is swallowed so it doesn't leak
+                                        // into the input field.
+                                        let in_revert_confirm = matches!(
+                                            app.modal.as_ref(),
+                                            Some(AppModal::RevertPicker(m)) if m.confirming.is_some()
+                                        );
+                                        if in_revert_confirm {
+                                            if c == 'y' || c == 'Y' {
+                                                app.confirm_revert_picker();
+                                            }
+                                            continue;
+                                        }
+                                        if app.update_model_picker_filter(Some(c), false) {
+                                            continue;
+                                        }
+                                        if app.update_effort_picker_filter(Some(c), false) {
+                                            continue;
+                                        }
+                                        if app.update_provider_picker_filter(Some(c), false) {
+                                            continue;
+                                        }
+                                        if app.update_session_picker_filter(Some(c), false) {
+                                            continue;
+                                        }
+                                        if app.update_mcp_picker_filter(Some(c), false) {
+                                            continue;
+                                        }
+                                        // Swallow stray chars when revert picker (list) is open.
+                                        if matches!(app.modal.as_ref(), Some(AppModal::RevertPicker(_))) {
+                                            continue;
+                                        }
+                                        // Agents delete confirmation: Y/y confirm, anything else
+                                        // (Esc handled separately) cancels back to the list.
+                                        if matches!(
+                                            app.modal.as_ref(),
+                                            Some(AppModal::AgentDeleteConfirm { .. })
+                                        ) {
+                                            if c == 'y' || c == 'Y' {
+                                                app.agent_delete_confirm();
+                                            } else if c == 'n' || c == 'N' {
+                                                app.agent_delete_cancel();
+                                            }
+                                            continue;
+                                        }
+                                        // Agents list: route action keys.
+                                        if matches!(app.modal.as_ref(), Some(AppModal::AgentsList(_))) {
+                                            app.agents_list_action(c);
+                                            continue;
+                                        }
+                                        // Agents new: route chars into the focused field.
+                                        if matches!(app.modal.as_ref(), Some(AppModal::AgentNew(_))) {
+                                            app.agent_new_type_char(c);
+                                            continue;
+                                        }
+                                    }
+                                    if app.modal.is_none() && app.startup_complete {
+                                        // Route characters to deny input box when active
+                                        if app.deny_input.is_some() {
+                                            if let Some(ref mut di) = app.deny_input {
+                                                di.insert(app.deny_input_cursor, c);
+                                                app.deny_input_cursor += c.len_utf8();
+                                            }
+                                            continue;
+                                        }
+                                        if let Some(question) = app
+                                            .active_session_mut()
+                                            .and_then(|s| s.pending_user_question.as_mut())
+                                        {
+                                            let freeform_idx = question.options.len(); // virtual index
+                                            let total =
+                                                freeform_idx + if question.allow_freeform { 1 } else { 0 };
+                                            let is_freeform_sel = question.allow_freeform
+                                                && question.selected_option == Some(freeform_idx);
+                                            if is_freeform_sel {
+                                                // Type into the dedicated freeform buffer
+                                                question.freeform_input.insert(question.freeform_cursor, c);
+                                                question.freeform_cursor += c.len_utf8();
+                                            } else if let Some(n) = c.to_digit(10).map(|n| n as usize) {
+                                                // 1-9 shortcut to jump to an option
+                                                if n >= 1 && n <= total {
+                                                    question.selected_option = Some(n - 1);
+                                                }
+                                            }
+                                            // Always consume — never let keystrokes leak to main input
+                                            continue;
+                                        }
+                                        // While an approval is pending, block ALL chars from
+                                        // reaching the main input — deny_input routing is already
+                                        // handled above, so we only arrive here for non-deny chars.
+                                        if app
+                                            .active_session()
+                                            .map_or(false, |s| !s.pending_approvals.is_empty())
+                                        {
+                                            match c {
+                                                '1' => {
+                                                    app.approval_selected = 0;
+                                                    app.approve_pending_tool();
+                                                }
+                                                '2' => {
+                                                    app.approval_selected = 1;
+                                                    let tool_name = app.active_session().and_then(|s| {
+                                                        s.pending_approvals
+                                                            .first()
+                                                            .map(|a| a.tool_name.clone())
+                                                    });
+                                                    if let Some(tn) = tool_name {
+                                                        if let Some(sess) = app.active_session_mut() {
+                                                            sess.session_approved.insert(tn);
+                                                        }
+                                                    }
+                                                    app.approve_pending_tool();
+                                                }
+                                                '3' => {
+                                                    app.approval_selected = 2;
+                                                    app.deny_input = Some(String::new());
+                                                    app.deny_input_cursor = 0;
+                                                }
+                                                _ => {}
+                                            }
+                                            continue; // never fall through to main input
+                                        }
+                                        app.delete_input_selection();
+                                        if let Some(s) = app.active_session_mut() {
+                                            s.input.insert(s.input_cursor, c);
+                                            s.input_cursor += c.len_utf8();
+                                        }
+                                        app.refresh_command_menu();
+                                        // Open / update @ mention popup
+                                        if c == '@' && app.command_menu_selected.is_none() {
+                                            app.build_file_index();
+                                            let mentions = app.filtered_mentions();
+                                            app.mention_popup_selected =
+                                                if mentions.is_empty() { None } else { Some(0) };
+                                        } else if app.mention_popup_selected.is_some() {
+                                            let input = app
+                                                .active_session()
+                                                .map_or(String::new(), |s| s.input.clone());
+                                            if !input.contains('@') {
+                                                app.mention_popup_selected = None;
+                                            } else {
+                                                let mentions = app.filtered_mentions();
+                                                if mentions.is_empty() {
+                                                    app.mention_popup_selected = None;
+                                                } else {
+                                                    let sel = app.mention_popup_selected.unwrap();
+                                                    if sel >= mentions.len() {
+                                                        app.mention_popup_selected =
+                                                            Some(mentions.len() - 1);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // Ctrl+Backspace — most terminals send \x08 as KeyCode::Char('h')+CONTROL
+                                // Match both forms to handle all terminals correctly.
+                                (KeyCode::Backspace, modifiers)
+                                    if modifiers.contains(KeyModifiers::CONTROL) =>
+                                {
+                                    word_delete_left(&mut app);
+                                }
+                                (KeyCode::Char('h'), modifiers)
+                                    if modifiers.contains(KeyModifiers::CONTROL)
+                                        && !modifiers.contains(KeyModifiers::SHIFT)
+                                        && app.modal.is_none() =>
+                                {
+                                    word_delete_left(&mut app);
+                                }
+                                (KeyCode::Backspace, _) => {
+                                    if app.agent_new_backspace() {
+                                        continue;
+                                    }
+                                    if app.update_model_picker_filter(None, true) {
+                                        continue;
+                                    }
+                                    if app.update_effort_picker_filter(None, true) {
+                                        continue;
+                                    }
+                                    if app.update_provider_picker_filter(None, true) {
+                                        continue;
+                                    }
+                                    if app.update_session_picker_filter(None, true) {
+                                        continue;
+                                    }
+                                    if app.update_mcp_picker_filter(None, true) {
+                                        continue;
+                                    }
+                                    if app.modal.is_none() && app.deny_input.is_some() {
+                                        if app.deny_input_cursor > 0 {
+                                            if let Some(ref mut di) = app.deny_input {
+                                                let new_cur = prev_char_boundary(di, app.deny_input_cursor);
+                                                di.remove(new_cur);
+                                                app.deny_input_cursor = new_cur;
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    // Backspace inside ask_user freeform field
+                                    if app.modal.is_none() {
+                                        if let Some(question) = app
+                                            .active_session_mut()
+                                            .and_then(|s| s.pending_user_question.as_mut())
+                                        {
+                                            let freeform_idx = question.options.len();
+                                            let is_freeform_sel = question.allow_freeform
+                                                && question.selected_option == Some(freeform_idx);
+                                            if is_freeform_sel && question.freeform_cursor > 0 {
+                                                let new_cur = prev_char_boundary(
+                                                    &question.freeform_input,
+                                                    question.freeform_cursor,
+                                                );
+                                                question.freeform_input.remove(new_cur);
+                                                question.freeform_cursor = new_cur;
+                                            }
+                                            continue; // block s.input backspace while question is active
+                                        }
+                                    }
+                                    if app.modal.is_none() && app.delete_input_selection() {
+                                        continue;
+                                    }
+                                    let modal_none = app.modal.is_none();
+                                    if let Some(s) = app.active_session_mut() {
+                                        if modal_none && s.input_cursor > 0 {
+                                            let new_cur = prev_char_boundary(&s.input, s.input_cursor);
+                                            s.input.remove(new_cur);
+                                            s.input_cursor = new_cur;
+                                        }
+                                    }
+                                    if modal_none {
+                                        app.refresh_command_menu();
+                                        // Update mention popup on backspace
+                                        if app.mention_popup_selected.is_some() {
+                                            let input = app
+                                                .active_session()
+                                                .map_or(String::new(), |s| s.input.clone());
+                                            if !input.contains('@') || app.filtered_mentions().is_empty() {
+                                                app.mention_popup_selected = None;
+                                            }
+                                        }
+                                    }
+                                }
+                                (KeyCode::Delete, modifiers)
+                                    if modifiers.contains(KeyModifiers::CONTROL) && app.modal.is_none() =>
+                                {
+                                    if app.deny_input.is_some() {
+                                        if let Some(ref mut di) = app.deny_input {
+                                            let end = next_word_boundary(di, app.deny_input_cursor);
+                                            delete_range(di, app.deny_input_cursor, end);
+                                        }
+                                        continue;
+                                    }
+                                    if app.delete_input_selection() {
+                                        continue;
+                                    }
+                                    if let Some(s) = app.active_session_mut() {
+                                        if s.input_cursor < s.input.len() {
+                                            let end = next_word_boundary(&s.input, s.input_cursor);
+                                            delete_range(&mut s.input, s.input_cursor, end);
+                                        }
+                                    }
+                                    app.push_undo();
+                                    app.refresh_command_menu();
+                                }
+                                (KeyCode::Delete, _) if app.modal.is_none() => {
+                                    if app.deny_input.is_some() {
+                                        if let Some(ref mut di) = app.deny_input {
+                                            if app.deny_input_cursor < di.len() {
+                                                let end = next_char_boundary(di, app.deny_input_cursor);
+                                                di.drain(app.deny_input_cursor..end);
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    let modal_none = app.modal.is_none();
+                                    if let Some(s) = app.active_session_mut() {
+                                        if modal_none && s.input_cursor < s.input.len() {
+                                            let end = next_char_boundary(&s.input, s.input_cursor);
+                                            s.input.drain(s.input_cursor..end);
+                                        }
+                                    }
+                                    if modal_none {
+                                        app.refresh_command_menu();
+                                    }
+                                }
+                                (KeyCode::Char('w'), modifiers)
+                                    if modifiers.contains(KeyModifiers::CONTROL) && app.modal.is_none() =>
+                                {
+                                    if app.delete_input_selection() {
+                                        continue;
+                                    }
+                                    if let Some(s) = app.active_session_mut() {
+                                        if s.input_cursor > 0 {
+                                            let start = previous_word_boundary(&s.input, s.input_cursor);
+                                            delete_range(&mut s.input, start, s.input_cursor);
+                                            s.input_cursor = start;
+                                        }
+                                    }
+                                    app.push_undo();
+                                    app.refresh_command_menu();
+                                }
+                                (KeyCode::Left, modifiers)
+                                    if app.modal.is_none()
+                                        && app.deny_input.is_some()
+                                        && modifiers.contains(KeyModifiers::CONTROL) =>
+                                {
+                                    if let Some(ref di) = app.deny_input {
+                                        app.deny_input_cursor =
+                                            previous_word_boundary(di, app.deny_input_cursor);
+                                    }
+                                }
+                                (KeyCode::Left, KeyModifiers::NONE)
+                                    if app.modal.is_none() && app.deny_input.is_some() =>
+                                {
+                                    if let Some(ref di) = app.deny_input {
+                                        app.deny_input_cursor =
+                                            prev_char_boundary(di, app.deny_input_cursor);
+                                    }
+                                }
+                                (KeyCode::Left, modifiers)
+                                    if app.modal.is_none()
+                                        && app.deny_input.is_none()
+                                        && modifiers.contains(KeyModifiers::CONTROL) =>
+                                {
+                                    let input = app
+                                        .active_session()
+                                        .map_or(String::new(), |s| s.input.clone());
+                                    let cursor = app.active_session().map_or(0, |s| s.input_cursor);
+                                    let new_cursor = previous_word_boundary(&input, cursor);
+                                    app.set_input_cursor(
+                                        new_cursor,
+                                        modifiers.contains(KeyModifiers::SHIFT),
+                                    );
+                                }
+                                (KeyCode::Left, modifiers)
+                                    if app.modal.is_none()
+                                        && app.deny_input.is_none()
+                                        && modifiers.contains(KeyModifiers::SHIFT) =>
+                                {
+                                    let input = app
+                                        .active_session()
+                                        .map_or(String::new(), |s| s.input.clone());
+                                    let cursor = app.active_session().map_or(0, |s| s.input_cursor);
+                                    let new_cursor = prev_char_boundary(&input, cursor);
+                                    app.set_input_cursor(new_cursor, true);
+                                }
+                                (KeyCode::Left, KeyModifiers::NONE) => {
+                                    if app.agent_new_cycle_dropdown(-1) {
+                                        continue;
+                                    }
+                                    if app.modal.is_none() {
+                                        let input = app
+                                            .active_session()
+                                            .map_or(String::new(), |s| s.input.clone());
+                                        let cursor = app.active_session().map_or(0, |s| s.input_cursor);
+                                        let new_cursor = prev_char_boundary(&input, cursor);
+                                        app.set_input_cursor(new_cursor, false);
+                                    }
+                                }
+                                (KeyCode::Tab | KeyCode::BackTab, modifiers) => {
+                                    let shift_tab = modifiers.contains(KeyModifiers::SHIFT)
+                                        || matches!(key.code, KeyCode::BackTab);
+                                    // Cycle agent form fields if AgentNew modal is open.
+                                    if app.agent_new_cycle_field(shift_tab) {
+                                        continue;
+                                    }
+                                    // Toggle show/hide API key when in api_key_step
+                                    if app.toggle_api_key_visibility() {
+                                        continue;
+                                    }
+                                    if app.move_model_picker_selection(
+                                        if shift_tab {
+                                            -1
+                                        } else {
+                                            1
+                                        },
+                                    ) {
+                                        continue;
+                                    }
+                                    if app.move_effort_picker_selection(if shift_tab { -1 } else { 1 })
+                                    {
+                                        continue;
+                                    }
+                                    if app.move_provider_picker_selection(
+                                        if shift_tab {
+                                            -1
+                                        } else {
+                                            1
+                                        },
+                                    ) {
+                                        continue;
+                                    }
+                                    if app.move_session_picker_selection(
+                                        if shift_tab {
+                                            -1
+                                        } else {
+                                            1
+                                        },
+                                    ) {
+                                        continue;
+                                    }
+                                    if app.move_revert_picker_selection(
+                                        if shift_tab {
+                                            -1
+                                        } else {
+                                            1
+                                        },
+                                    ) {
+                                        continue;
+                                    }
+                                    if app.move_mcp_picker_selection(
+                                        if shift_tab {
+                                            -1
+                                        } else {
+                                            1
+                                        },
+                                    ) {
+                                        continue;
+                                    }
+                                    // Complete selected slash command into the input field (keeps args editable)
+                                    if let Some(sel) = app.command_menu_selected {
+                                        let filtered = app.filtered_commands();
+                                        if let Some(&cmd_idx) = filtered.get(sel) {
+                                            let cmd_name = COMMANDS[cmd_idx].0;
+                                            if let Some(s) = app.active_session_mut() {
+                                                s.input = format!("/{} ", cmd_name);
+                                                s.input_cursor = s.input.len();
+                                            }
+                                            app.command_menu_selected = None;
+                                        }
+                                    }
+                                    if app.has_subagents() {
+                                        match &app.sub_agent_view.clone() {
+                                            SubAgentView::SubAgents => {
+                                                if shift_tab {
+                                                    // Shift+Tab in SubAgents → enter SubAgentFull cycling
+                                                    let ids = app.sub_agents_ordered();
+                                                    if let Some(first) = ids.into_iter().next() {
+                                                        app.sub_agent_focus = Some(first.clone());
+                                                        app.active_session_id = Some(first.clone());
+                                                        app.sub_agent_view = SubAgentView::SubAgentFull(first);
+                                                    }
+                                                } else {
+                                                    // Tab → move focus to next panel in grid
+                                                    let ids = app.sub_agents_ordered();
+                                                    if !ids.is_empty() {
+                                                        let current = app.sub_agent_focus.as_deref().unwrap_or("");
+                                                        let pos = ids.iter().position(|id| id == current).unwrap_or(0);
+                                                        let next = (pos + 1) % ids.len();
+                                                        app.sub_agent_focus = ids.get(next).cloned();
+                                                        app.active_session_id = ids.get(next).cloned();
+                                                    }
+                                                }
+                                            }
+                                            SubAgentView::SubAgentFull(current_id) => {
+                                                if shift_tab {
+                                                    // Shift+Tab → cycle to next SubAgentFull, or back to SubAgents
+                                                    let ids = app.sub_agents_ordered();
+                                                    let current_id = current_id.clone();
+                                                    let pos = ids.iter().position(|id| *id == current_id).unwrap_or(0);
+                                                    let next = pos + 1;
+                                                    if next >= ids.len() {
+                                                        // wrapped past end → back to grid
+                                                        app.sub_agent_focus = Some(current_id);
+                                                        app.sub_agent_view = SubAgentView::SubAgents;
+                                                    } else {
+                                                        let next_id = ids[next].clone();
+                                                        app.sub_agent_focus = Some(next_id.clone());
+                                                        app.active_session_id = Some(next_id.clone());
+                                                        app.sub_agent_view = SubAgentView::SubAgentFull(next_id);
+                                                    }
+                                                }
+                                                // Tab without shift does nothing in SubAgentFull
+                                            }
+                                            SubAgentView::Coordinator => {
+                                                // Legacy swarm Tab behavior
+                                                let all_ids: Vec<String> = {
+                                                    let mut ids: Vec<String> = vec![];
+                                                    if let Some(ref coord) = app.swarm_coordinator_id {
+                                                        ids.push(coord.clone());
+                                                    }
+                                                    ids.extend(
+                                                        app.sessions
+                                                            .keys()
+                                                            .filter(|id| Some(*id) != app.swarm_coordinator_id.as_ref())
+                                                            .cloned(),
+                                                    );
+                                                    ids
+                                                };
+                                                if let Some(active) = &app.active_session_id.clone() {
+                                                    let current_pos = all_ids.iter().position(|id| id == active).unwrap_or(0);
+                                                    let next_pos = (current_pos + 1) % all_ids.len();
+                                                    app.active_session_id = all_ids.get(next_pos).cloned();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                (KeyCode::Right, modifiers)
+                                    if app.modal.is_none()
+                                        && app.deny_input.is_some()
+                                        && modifiers.contains(KeyModifiers::CONTROL) =>
+                                {
+                                    if let Some(ref di) = app.deny_input {
+                                        app.deny_input_cursor =
+                                            next_word_boundary(di, app.deny_input_cursor);
+                                    }
+                                }
+                                (KeyCode::Right, KeyModifiers::NONE)
+                                    if app.modal.is_none() && app.deny_input.is_some() =>
+                                {
+                                    if let Some(ref di) = app.deny_input {
+                                        app.deny_input_cursor =
+                                            next_char_boundary(di, app.deny_input_cursor);
+                                    }
+                                }
+                                (KeyCode::Right, modifiers)
+                                    if app.modal.is_none()
+                                        && app.deny_input.is_none()
+                                        && modifiers.contains(KeyModifiers::CONTROL) =>
+                                {
+                                    let input = app
+                                        .active_session()
+                                        .map_or(String::new(), |s| s.input.clone());
+                                    let cursor = app.active_session().map_or(0, |s| s.input_cursor);
+                                    let new_cursor = next_word_boundary(&input, cursor);
+                                    app.set_input_cursor(
+                                        new_cursor,
+                                        modifiers.contains(KeyModifiers::SHIFT),
+                                    );
+                                }
+                                (KeyCode::Right, modifiers)
+                                    if app.modal.is_none()
+                                        && app.deny_input.is_none()
+                                        && modifiers.contains(KeyModifiers::SHIFT) =>
+                                {
+                                    let input = app
+                                        .active_session()
+                                        .map_or(String::new(), |s| s.input.clone());
+                                    let cursor = app.active_session().map_or(0, |s| s.input_cursor);
+                                    let new_cursor = next_char_boundary(&input, cursor);
+                                    app.set_input_cursor(new_cursor, true);
+                                }
+                                (KeyCode::Right, KeyModifiers::NONE) => {
+                                    if app.agent_new_cycle_dropdown(1) {
+                                        continue;
+                                    }
+                                    if app.modal.is_none() {
+                                        let input = app
+                                            .active_session()
+                                            .map_or(String::new(), |s| s.input.clone());
+                                        let cursor = app.active_session().map_or(0, |s| s.input_cursor);
+                                        // If command menu open and cursor is already at end → autocomplete (like Tab)
+                                        if app.command_menu_selected.is_some() && cursor == input.len() {
+                                            let filtered = app.filtered_commands();
+                                            let sel = app.command_menu_selected.unwrap_or(0);
+                                            if let Some(&cmd_idx) = filtered.get(sel) {
+                                                let cmd_name = COMMANDS[cmd_idx].0;
+                                                if let Some(s) = app.active_session_mut() {
+                                                    s.input = format!("/{} ", cmd_name);
+                                                    s.input_cursor = s.input.len();
+                                                }
+                                                app.command_menu_selected = None;
+                                            }
+                                        } else {
+                                            let new_cursor = next_char_boundary(&input, cursor);
+                                            app.set_input_cursor(new_cursor, false);
+                                        }
+                                    }
+                                }
+                                (KeyCode::Home, modifiers)
+                                    if app.modal.is_none() && app.deny_input.is_none() =>
+                                {
+                                    app.set_input_cursor(0, modifiers.contains(KeyModifiers::SHIFT));
+                                }
+                                (KeyCode::End, modifiers)
+                                    if app.modal.is_none() && app.deny_input.is_none() =>
+                                {
+                                    let input_len = app.active_session().map_or(0, |s| s.input.len());
+                                    app.set_input_cursor(
+                                        input_len,
+                                        modifiers.contains(KeyModifiers::SHIFT),
+                                    );
+                                }
+                                (KeyCode::Up, _) => {
+                                    if app.move_model_picker_selection(-1) {
+                                        continue;
+                                    } else if app.move_effort_picker_selection(-1) {
+                                        continue;
+                                    } else if app.move_provider_picker_selection(-1) {
+                                        continue;
+                                    } else if app.move_session_picker_selection(-1) {
+                                        continue;
+                                    } else if app.move_mcp_picker_selection(-1) {
+                                        continue;
+                                    } else if app.move_revert_picker_selection(-1) {
+                                        continue;
+                                    } else if app.move_agents_list_selection(-1) {
+                                        continue;
+                                    } else if app.mention_popup_selected.is_some() {
+                                        let mentions = app.filtered_mentions();
+                                        if !mentions.is_empty() {
+                                            let cur = app.mention_popup_selected.unwrap_or(0);
+                                            app.mention_popup_selected = Some(if cur == 0 {
+                                                mentions.len() - 1
+                                            } else {
+                                                cur - 1
+                                            });
+                                        }
+                                    } else if app.command_menu_selected.is_some() {
+                                        let filtered = app.filtered_commands();
+                                        if !filtered.is_empty() {
+                                            let cur = app.command_menu_selected.unwrap_or(0);
+                                            app.command_menu_selected = Some(if cur == 0 {
+                                                filtered.len() - 1
+                                            } else {
+                                                cur - 1
+                                            });
+                                        }
+                                    } else if app.mode_menu_selected.is_some() {
+                                        let cur = app.mode_menu_selected.unwrap_or(0);
+                                        let mode_count = 5;
+                                        app.mode_menu_selected =
+                                            Some(if cur == 0 { mode_count - 1 } else { cur - 1 });
+                                    } else if let Some(question) = app
+                                        .active_session_mut()
+                                        .and_then(|s| s.pending_user_question.as_mut())
+                                    {
+                                        let total = question.options.len()
+                                            + if question.allow_freeform { 1 } else { 0 };
+                                        if total > 0 {
+                                            let cur = question.selected_option.unwrap_or(0);
+                                            question.selected_option =
+                                                Some(if cur == 0 { total - 1 } else { cur - 1 });
+                                        }
+                                    } else if app
+                                        .active_session()
+                                        .map_or(false, |s| !s.pending_approvals.is_empty())
+                                        && app.deny_input.is_none()
+                                    {
+                                        // Navigate approval options
+                                        app.approval_selected = if app.approval_selected == 0 {
+                                            2
+                                        } else {
+                                            app.approval_selected - 1
+                                        };
+                                    } else if app.move_input_cursor_vertical(-1) {
+                                        app.scroll_to_bottom();
+                                    } else {
+                                        let at_start =
+                                            app.active_session().map_or(false, |s| s.input_cursor == 0);
+                                        if !at_start || !app.history_prev() {
+                                            app.scroll_up();
+                                        }
+                                    }
+                                }
+                                (KeyCode::PageUp, _) => {
+                                    app.scroll_up_by(if app.modal.is_some() {
+                                        app.modal_scroll_step().saturating_mul(2)
+                                    } else {
+                                        app.page_scroll_step()
+                                    });
+                                }
+                                (KeyCode::Down, _) => {
+                                    if app.move_model_picker_selection(1) {
+                                        continue;
+                                    } else if app.move_effort_picker_selection(1) {
+                                        continue;
+                                    } else if app.move_provider_picker_selection(1) {
+                                        continue;
+                                    } else if app.move_session_picker_selection(1) {
+                                        continue;
+                                    } else if app.move_mcp_picker_selection(1) {
+                                        continue;
+                                    } else if app.move_revert_picker_selection(1) {
+                                        continue;
+                                    } else if app.move_agents_list_selection(1) {
+                                        continue;
+                                    } else if app.mention_popup_selected.is_some() {
+                                        let mentions = app.filtered_mentions();
+                                        if !mentions.is_empty() {
+                                            let cur = app.mention_popup_selected.unwrap_or(0);
+                                            app.mention_popup_selected = Some((cur + 1) % mentions.len());
+                                        }
+                                    } else if app.command_menu_selected.is_some() {
+                                        let filtered = app.filtered_commands();
+                                        if !filtered.is_empty() {
+                                            let cur = app.command_menu_selected.unwrap_or(0);
+                                            app.command_menu_selected = Some((cur + 1) % filtered.len());
+                                        }
+                                    } else if app.mode_menu_selected.is_some() {
+                                        let cur = app.mode_menu_selected.unwrap_or(0);
+                                        let mode_count = 5;
+                                        app.mode_menu_selected = Some((cur + 1) % mode_count);
+                                    } else if let Some(question) = app
+                                        .active_session_mut()
+                                        .and_then(|s| s.pending_user_question.as_mut())
+                                    {
+                                        let total = question.options.len()
+                                            + if question.allow_freeform { 1 } else { 0 };
+                                        if total > 0 {
+                                            let cur = question.selected_option.unwrap_or(0);
+                                            question.selected_option = Some((cur + 1) % total);
+                                        }
+                                    } else if app
+                                        .active_session()
+                                        .map_or(false, |s| !s.pending_approvals.is_empty())
+                                        && app.deny_input.is_none()
+                                    {
+                                        // Navigate approval options
+                                        app.approval_selected = (app.approval_selected + 1) % 3;
+                                    } else if app.move_input_cursor_vertical(1) {
+                                        app.scroll_to_bottom();
+                                    } else {
+                                        let at_end = app
+                                            .active_session()
+                                            .map_or(false, |s| s.input_cursor == s.input.len());
+                                        if !at_end || !app.history_next() {
+                                            app.scroll_down();
+                                        }
+                                    }
+                                }
+                                (KeyCode::PageDown, _) => {
+                                    app.scroll_down_by(if app.modal.is_some() {
+                                        app.modal_scroll_step().saturating_mul(2)
+                                    } else {
+                                        app.page_scroll_step()
+                                    });
+                                }
+                                // Ctrl+Shift+N = new session
+                                (KeyCode::Char('N'), modifiers)
+                                    if modifiers.contains(KeyModifiers::CONTROL)
+                                        && modifiers.contains(KeyModifiers::SHIFT)
+                                        && app.modal.is_none() =>
+                                {
+                                    app.new_session();
+                                }
+                                // Alt+1 through Alt+9 = switch to session N (0-indexed)
+                                (KeyCode::Char(c), modifiers)
+                                    if modifiers.contains(KeyModifiers::ALT)
+                                        && c.is_ascii_digit()
+                                        && app.modal.is_none() =>
+                                {
+                                    if let Some(n) = c.to_digit(10) {
+                                        app.switch_to_session((n as usize).saturating_sub(1));
+                                    }
+                                }
+                                // Alt+W — toggle between Coordinator and SubAgents view
+                                (KeyCode::Char('w'), modifiers)
+                                    if modifiers.contains(KeyModifiers::ALT)
+                                        && app.modal.is_none()
+                                        && app.has_subagents() =>
+                                {
+                                    app.sub_agent_view = match &app.sub_agent_view {
+                                        SubAgentView::Coordinator => {
+                                            // Focus first sub-agent when entering grid
+                                            let first = app.sub_agents_ordered().into_iter().next();
+                                            app.sub_agent_focus = first.clone();
+                                            if let Some(first) = first {
+                                                app.active_session_id = Some(first);
+                                            }
+                                            SubAgentView::SubAgents
+                                        }
+                                        _ => {
+                                            app.return_to_sub_agent_parent();
+                                            SubAgentView::Coordinator
+                                        }
+                                    };
+                                }
+                                _ => {}
+                            }
+                        }
+                        Event::Paste(text) => {
+                            if app.startup_complete {
+                                let in_api_key_step = matches!(
+                                    app.modal.as_ref(),
+                                    Some(AppModal::ProviderPicker(m)) if m.api_key_step.is_some()
+                                );
+                                if in_api_key_step {
+                                    if let Some(AppModal::ProviderPicker(modal)) = app.modal.as_mut() {
+                                        if let Some(ref mut step) = modal.api_key_step {
+                                            step.input.insert_str(step.cursor, &text);
+                                            step.cursor += text.len();
+                                        }
+                                    }
+                                } else if app.modal.is_none() {
+                                    // Check clipboard for image first — if found, attach it and
+                                    // discard the text (which would be binary garbage from the terminal)
+                                    if let Ok(path) = attach_image(None) {
+                                        if let Some(s) = app.active_session_mut() {
+                                            s.pending_images
+                                                .push(blazer_common::llm::ImageAttachment::from_path(path));
+                                        }
+                                    } else {
+                                        app.push_undo();
+                                        app.insert_text_at_cursor(&text);
+                                    }
+                                }
+                            }
+                        }
+                        Event::Mouse(mouse) => match mouse.kind {
+                            MouseEventKind::ScrollUp => app.scroll_up(),
+                            MouseEventKind::ScrollDown => app.scroll_down(),
+                            MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+                                if app.modal.is_none() {
+                                    app.mouse_dragged = false;
+                                    if app.selectable_chat_area.map_or(false, |area| {
+                                        mouse.column >= area.x
+                                            && mouse.column < area.x + area.width
+                                            && mouse.row >= area.y
+                                            && mouse.row < area.y + area.height
+                                    }) {
+                                        app.selection_anchor = Some((mouse.column, mouse.row));
+                                        app.selection_focus = Some((mouse.column, mouse.row));
+                                        app.selection_text.clear();
+                                    } else {
+                                        app.clear_selection();
+                                    }
+                                }
+                            }
+                            MouseEventKind::Drag(crossterm::event::MouseButton::Left) => {
+                                if let Some(area) = app.selectable_chat_area {
+                                    if app.selection_anchor.is_some() && area.width > 0 && area.height > 0 {
+                                        let clamped_col = mouse
+                                            .column
+                                            .clamp(area.x, area.x + area.width.saturating_sub(1));
+                                        let clamped_row = mouse
+                                            .row
+                                            .clamp(area.y, area.y + area.height.saturating_sub(1));
+                                        app.selection_focus = Some((clamped_col, clamped_row));
+                                        app.mouse_dragged = true;
+
+                                        // Edge-scroll: if dragging near top/bottom of chat area, scroll
+                                        const EDGE_ROWS: u16 = 3;
+                                        if mouse.row <= area.y + EDGE_ROWS {
+                                            app.scroll_up_by(1);
+                                        } else if mouse.row
+                                            >= area.y + area.height.saturating_sub(EDGE_ROWS + 1)
+                                        {
+                                            app.scroll_down_by(1);
+                                        }
+                                    }
+                                }
+                            }
+                            MouseEventKind::Up(crossterm::event::MouseButton::Left) => {
+                                if app.mouse_dragged {
+                                    if app.selection_anchor != app.selection_focus {
+                                        app.pending_selection_copy = true;
+                                    } else {
+                                        app.clear_selection();
+                                    }
+                                } else {
+                                    app.clear_selection();
+                                    app.handle_click(mouse.column, mouse.row);
+                                }
+                                app.mouse_dragged = false;
+                            }
+                            _ => {}
+                        },
+                        Event::FocusGained => {
+                            app.terminal_focused = true;
+                        }
+                        Event::FocusLost => {
+                            app.terminal_focused = false;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ = tokio::time::sleep(timeout_duration) => {}
+        }
+    }
+}

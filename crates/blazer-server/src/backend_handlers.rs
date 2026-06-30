@@ -1,0 +1,713 @@
+use std::sync::Arc;
+
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::IntoResponse,
+    Json,
+};
+use blazer_common::llm::{create_provider, load_direct_provider_catalog, ChatInput, ChatMessage as LlmChatMessage, StreamEvent};
+use blazer_common::ToolType;
+use tokio_util::sync::CancellationToken;
+
+use crate::backend;
+use crate::AppState;
+
+use super::util::fallback_session_title;
+use super::mcp_handlers::active_mcp_manager;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackendCompleteRequest {
+    system: String,
+    prompt: String,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    temperature: Option<f32>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackendCompleteResponse {
+    content: String,
+    provider_id: String,
+    model: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackendTitleRequest {
+    message: String,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct RemoveProviderRequest {
+    id: String,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct SetExaKeyRequest {
+    #[serde(rename = "apiKey", default)]
+    api_key: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SetModelContextRequest {
+    provider_id: String,
+    model: String,
+    #[serde(default)]
+    context_tokens: Option<u32>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ToolSchemaQuery {
+    provider: Option<String>,
+    model: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ToolCatalogItemView {
+    id: String,
+    description: String,
+    parameters: serde_json::Value,
+    guidance: serde_json::Value,
+    read_only: bool,
+    destructive: bool,
+    network: bool,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkloadCapability {
+    pub(crate) provider_id: String,
+    pub(crate) active_model: Option<String>,
+    pub(crate) models: Vec<String>,
+    pub(crate) vision_supported: bool,
+    pub(crate) context_size: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) candidate_models: Option<Vec<CandidateModel>>,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct CandidateModel {
+    pub(crate) id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) vision: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) context: Option<u32>,
+}
+
+impl WorkloadCapability {
+    pub(crate) fn from_handle(handle: &backend::BackendProviderHandle) -> Self {
+        WorkloadCapability {
+            provider_id: handle.id.clone(),
+            active_model: handle.config.model_name.clone(),
+            models: handle.config.advertised_models(),
+            vision_supported: handle.config.vision_supported_for_active_model(),
+            context_size: handle.config.context_size_for_active_model(),
+            candidate_models: None,
+        }
+    }
+
+    pub(crate) fn with_candidate_models(mut self, models: Vec<CandidateModel>) -> Self {
+        if !models.is_empty() {
+            self.candidate_models = Some(models);
+        }
+        self
+    }
+}
+
+pub(crate) fn build_candidate_models(
+    provider_id: &str,
+    base_url: &str,
+    vision_only: bool,
+) -> Vec<CandidateModel> {
+    let candidates: Vec<blazer_common::llm::DirectProviderCatalogEntry> =
+        blazer_common::models_dev::cached_entries()
+            .into_iter()
+            .chain(blazer_common::models_dev::baked_snapshot())
+            .collect();
+    let Some(entry) = backend::select_catalog_enrichment(provider_id, base_url, &candidates) else {
+        return Vec::new();
+    };
+    entry
+        .models
+        .iter()
+        .filter(|model| {
+            if vision_only {
+                *entry.model_vision_support.get(*model).unwrap_or(&false)
+            } else {
+                true
+            }
+        })
+        .map(|model| CandidateModel {
+            id: model.clone(),
+            vision: entry.model_vision_support.get(model).copied(),
+            context: entry.model_context_sizes.get(model).copied(),
+        })
+        .collect()
+}
+
+pub(crate) async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let active = match state.backend.active_provider_handle().await {
+        Ok(active) => active,
+        Err(e) => {
+            return axum::Json(serde_json::json!({
+                "status": "error",
+                "error": e.to_string(),
+                "version": env!("CARGO_PKG_VERSION"),
+            }));
+        }
+    };
+
+    match active.client.health().await {
+        Ok(h) => axum::Json(serde_json::json!({
+            "status": "ok",
+            "providerId": active.id,
+            "provider": active.config.provider,
+            "model": active.config.model_name,
+            "llm": { "status": h.status, "slots_idle": h.slots_idle, "slots_processing": h.slots_processing },
+            "version": env!("CARGO_PKG_VERSION"),
+        })),
+        Err(e) => axum::Json(serde_json::json!({
+            "status": "degraded",
+            "providerId": active.id,
+            "provider": active.config.provider,
+            "model": active.config.model_name,
+            "error": e.to_string(),
+            "version": env!("CARGO_PKG_VERSION"),
+        })),
+    }
+}
+
+pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let routes = match state.backend.route_handles().await {
+        Ok(routes) => routes,
+        Err(e) => {
+            return axum::Json(serde_json::json!({
+                "chat": false,
+                "coder": false,
+                "fim": false,
+                "vision": false,
+                "webSearch": false,
+                "oracleCall": false,
+                "agentModel": "Unavailable",
+                "error": e.to_string(),
+                "version": env!("CARGO_PKG_VERSION"),
+            }));
+        }
+    };
+    let active = routes.agent;
+    let fim = routes.fim;
+    let vision = routes.vision;
+    let oracle = routes.oracle;
+    let has_oracle = routes.configured_oracle_provider_id.is_some();
+
+    let agent_model = active
+        .config
+        .model_name
+        .clone()
+        .unwrap_or_else(|| active.config.provider.clone());
+    let fim_model = fim
+        .config
+        .model_name
+        .clone()
+        .unwrap_or_else(|| fim.config.provider.clone());
+    let vision_model = vision
+        .config
+        .model_name
+        .clone()
+        .unwrap_or_else(|| vision.config.provider.clone());
+    let oracle_model = oracle.config.model_name.clone();
+
+    let ocr_handle = state.backend.ocr_provider_handle().await.ok();
+    let title_handle = state.backend.title_provider_handle().await.ok();
+    let ocr_model = ocr_handle.as_ref().and_then(|h| h.config.model_name.clone());
+    let title_model = title_handle.as_ref().and_then(|h| h.config.model_name.clone());
+
+    let mut workloads = serde_json::Map::new();
+    workloads.insert(
+        "llm".into(),
+        serde_json::to_value(
+            WorkloadCapability::from_handle(&active)
+                .with_candidate_models(build_candidate_models(
+                    &active.id, &active.config.base_url, false,
+                )),
+        )
+        .unwrap(),
+    );
+    workloads.insert(
+        "fim".into(),
+        serde_json::to_value(
+            WorkloadCapability::from_handle(&fim)
+                .with_candidate_models(build_candidate_models(
+                    &fim.id, &fim.config.base_url, false,
+                )),
+        )
+        .unwrap(),
+    );
+    workloads.insert(
+        "vision".into(),
+        serde_json::to_value(
+            WorkloadCapability::from_handle(&vision)
+                .with_candidate_models(build_candidate_models(
+                    &vision.id, &vision.config.base_url, true,
+                )),
+        )
+        .unwrap(),
+    );
+    if let Ok(ocr) = state.backend.ocr_provider_handle().await {
+        workloads.insert(
+            "ocr".into(),
+            serde_json::to_value(
+                WorkloadCapability::from_handle(&ocr)
+                    .with_candidate_models(build_candidate_models(
+                        &ocr.id, &ocr.config.base_url, false,
+                    )),
+            )
+            .unwrap(),
+        );
+    }
+    if let Ok(title) = state.backend.title_provider_handle().await {
+        workloads.insert(
+            "title".into(),
+            serde_json::to_value(
+                WorkloadCapability::from_handle(&title)
+                    .with_candidate_models(build_candidate_models(
+                        &title.id, &title.config.base_url, false,
+                    )),
+            )
+            .unwrap(),
+        );
+    }
+
+    axum::Json(serde_json::json!({
+        "chat":        true,
+        "coder":       true,
+        "fim":         true,
+        "vision":      vision.config.vision_supported_for_active_model(),
+        "webSearch":   state.backend.allow_outbound_api()
+            && state.backend.exa_api_key_configured(&state.config.tools),
+        "oracleCall":  has_oracle,
+        "agentModel":  agent_model,
+        "fimModel":    fim_model,
+        "visionModel": vision_model,
+        "oracleModel": oracle_model,
+        "ocrModel": ocr_model,
+        "titleModel": title_model,
+        "ocrProviderId": ocr_handle.as_ref().map(|h| h.id.clone()),
+        "ocrProviderLabel": ocr_handle.as_ref().map(|h| h.config.display_name(&h.id)),
+        "titleProviderId": title_handle.as_ref().map(|h| h.id.clone()),
+        "titleProviderLabel": title_handle.as_ref().map(|h| h.config.display_name(&h.id)),
+        "providerId":  active.id,
+        "providerLabel": active.config.display_name(&active.id),
+        "fimProviderId": fim.id,
+        "fimProviderLabel": fim.config.display_name(&fim.id),
+        "visionProviderId": vision.id,
+        "visionProviderLabel": vision.config.display_name(&vision.id),
+        "oracleProviderId": if has_oracle { serde_json::Value::String(oracle.id.clone()) } else { serde_json::Value::Null },
+        "oracleProviderLabel": if has_oracle { serde_json::Value::String(oracle.config.display_name(&oracle.id)) } else { serde_json::Value::Null },
+        "assistantName": state.config.agent.assistant_name,
+        "defaultSurface": state.config.agent.default_surface.as_str(),
+        "defaultWorkload": state.config.agent.default_workload.as_str(),
+        "hostToolDiscovery": true,
+        "serverToolFamilies": ["workspace", "attachments", "artifacts", "execution", "memory", "policy"],
+        "attachments": {
+            "image": vision.config.vision_supported_for_active_model(),
+            "audio": false,
+            "video": false,
+            "document": true,
+            "code": true,
+        },
+        "artifacts": {
+            "list": true,
+            "publish": true,
+            "download": true,
+        },
+        "workloads": workloads,
+        "version":     env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+pub(crate) async fn provider_catalog_handler() -> impl IntoResponse {
+    let anchor = std::env::current_dir().ok();
+    let providers = load_direct_provider_catalog(anchor.as_deref());
+    axum::Json(serde_json::json!({ "providers": providers }))
+}
+
+pub(crate) async fn provider_models_handler(
+    State(state): State<Arc<AppState>>,
+    Path(provider_id): Path<String>,
+) -> impl IntoResponse {
+    let handle = match state.backend.provider_handle_for(&provider_id, None).await {
+        Ok(h) => h,
+        Err(e) => {
+            return axum::Json(serde_json::json!({
+                "models": [],
+                "error": e.to_string(),
+            }));
+        }
+    };
+
+    let url = match blazer_common::llm::openai_compat_models_url(&handle.config.base_url) {
+        Ok(u) => u,
+        Err(e) => {
+            return axum::Json(serde_json::json!({
+                "models": [],
+                "error": e.to_string(),
+            }));
+        }
+    };
+
+    let http = reqwest::Client::new();
+    let mut req = http.get(&url);
+    if let Some(key) = handle
+        .config
+        .api_key
+        .as_ref()
+        .filter(|k| !k.trim().is_empty())
+    {
+        req = req.bearer_auth(key);
+    }
+
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return axum::Json(serde_json::json!({
+                    "models": [],
+                    "error": format!("HTTP {}", status.as_u16()),
+                }));
+            }
+            match serde_json::from_str::<blazer_common::llm::OpenAiCompatModelsResponse>(&body) {
+                Ok(parsed) => {
+                    let models: Vec<String> = parsed
+                        .data
+                        .into_iter()
+                        .map(|e| e.id)
+                        .filter(|id| !id.is_empty())
+                        .collect();
+                    axum::Json(serde_json::json!({ "models": models }))
+                }
+                Err(e) => axum::Json(serde_json::json!({
+                    "models": [],
+                    "error": e.to_string(),
+                })),
+            }
+        }
+        Err(e) => axum::Json(serde_json::json!({
+            "models": [],
+            "error": e.to_string(),
+        })),
+    }
+}
+
+pub(crate) async fn available_server_tools(state: &AppState) -> Vec<ToolType> {
+    let routes = state.backend.route_handles().await.ok();
+    let dedicated_vision = routes
+        .as_ref()
+        .map(|r| r.configured_vision_provider_id.is_some())
+        .unwrap_or(false);
+    let agent_has_native_vision = routes
+        .as_ref()
+        .map(|r| r.agent.config.vision_supported_for_active_model())
+        .unwrap_or(false);
+    let vision_supported = routes
+        .as_ref()
+        .map(|r| r.vision.config.vision_supported_for_active_model())
+        .unwrap_or(false);
+    let image_analysis_available =
+        vision_supported && (dedicated_vision || !agent_has_native_vision);
+    let allow_outbound_api = state.backend.allow_outbound_api();
+    let has_mcp = active_mcp_manager(state)
+        .await
+        .map(|manager| !manager.server_names().is_empty())
+        .unwrap_or(false);
+
+    [
+        ToolType::ReadFile,
+        ToolType::WriteFile,
+        ToolType::EditFile,
+        ToolType::ListDir,
+        ToolType::MoveFile,
+        ToolType::CopyFile,
+        ToolType::Grep,
+        ToolType::Glob,
+        ToolType::Bash,
+        ToolType::Git,
+        ToolType::WorkspaceExec,
+        ToolType::WorkspacePutAttachment,
+        ToolType::ArtifactList,
+        ToolType::ArtifactRead,
+        ToolType::ArtifactPublish,
+        ToolType::Canvas,
+        ToolType::CanvasEdit,
+        ToolType::WebFetch,
+        ToolType::WebSearch,
+        ToolType::ImageAnalysis,
+        ToolType::HostCapabilities,
+        ToolType::ToolSearch,
+        ToolType::AskUser,
+        ToolType::McpCall,
+        ToolType::KnowledgeSearch,
+    ]
+    .iter()
+    .filter(|tool| match *tool {
+        ToolType::ImageAnalysis => image_analysis_available,
+        ToolType::WebFetch | ToolType::WebSearch => allow_outbound_api,
+        ToolType::McpCall => has_mcp,
+        _ => true,
+    })
+    .cloned()
+    .collect()
+}
+
+pub(crate) async fn tools_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let tools = available_server_tools(&state).await;
+    axum::Json(serde_json::json!({
+        "tools": tools.iter().map(ToolType::name).collect::<Vec<_>>()
+    }))
+}
+
+pub(crate) async fn tool_schema_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ToolSchemaQuery>,
+) -> impl IntoResponse {
+    let tools = available_server_tools(&state).await;
+    let active = state.backend.active_provider_handle().await.ok();
+    let provider = query
+        .provider
+        .or_else(|| active.as_ref().map(|value| value.id.clone()));
+    let model = query.model.or_else(|| {
+        active
+            .as_ref()
+            .and_then(|value| value.config.model_name.clone())
+    });
+
+    let items = tools
+        .into_iter()
+        .map(|tool| ToolCatalogItemView {
+            id: tool.name().to_string(),
+            description: tool.description().to_string(),
+            parameters: tool.parameters_schema(),
+            guidance: tool.guidance(),
+            read_only: tool.is_read_only(),
+            destructive: tool.is_destructive(),
+            network: tool.is_network(),
+        })
+        .collect::<Vec<_>>();
+
+    axum::Json(serde_json::json!({
+        "provider": provider,
+        "model": model,
+        "tools": items,
+    }))
+}
+
+pub(crate) async fn backend_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.backend.snapshot().await {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+pub(crate) async fn select_backend_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<backend::SelectBackendRequest>,
+) -> impl IntoResponse {
+    match state.backend.select_backend(request).await {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+pub(crate) async fn refresh_models_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<backend::RefreshModelsRequest>,
+) -> impl IntoResponse {
+    let _ = blazer_common::models_dev::refresh_cache().await;
+    match state.backend.refresh_models(request).await {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+pub(crate) async fn add_provider_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<backend::AddProviderRequest>,
+) -> impl IntoResponse {
+    match state.backend.add_provider(request).await {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+pub(crate) async fn remove_provider_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<RemoveProviderRequest>,
+) -> impl IntoResponse {
+    match state.backend.remove_provider(&request.id).await {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+pub(crate) async fn set_model_context_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SetModelContextRequest>,
+) -> impl IntoResponse {
+    match state
+        .backend
+        .set_model_context(&req.provider_id, &req.model, req.context_tokens)
+        .await
+    {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+pub(crate) async fn get_exa_key_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    axum::Json(serde_json::json!({
+        "configured": state.backend.exa_api_key_configured(&state.config.tools),
+    }))
+}
+
+pub(crate) async fn set_exa_key_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<SetExaKeyRequest>,
+) -> impl IntoResponse {
+    let key = request.api_key.trim();
+    if key.is_empty() {
+        return axum::Json(serde_json::json!({ "error": "apiKey is required" }));
+    }
+    match state.backend.set_exa_api_key(key) {
+        Ok(()) => axum::Json(serde_json::json!({ "configured": true })),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+pub(crate) async fn delete_exa_key_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.backend.clear_exa_api_key() {
+        Ok(()) => axum::Json(serde_json::json!({ "configured": false })),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+pub(crate) async fn update_backend_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<backend::UpdateBackendRequest>,
+) -> impl IntoResponse {
+    match state.backend.update_backend(request).await {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+pub(crate) async fn update_backend_routes_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<backend::UpdateBackendRoutesRequest>,
+) -> impl IntoResponse {
+    match state.backend.update_routes(request).await {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+pub(crate) async fn backend_complete_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<BackendCompleteRequest>,
+) -> impl IntoResponse {
+    if request.prompt.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "prompt cannot be empty" })),
+        );
+    }
+
+    let active = match state.backend.active_provider_handle().await {
+        Ok(active) => active,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": e.to_string() })),
+            );
+        }
+    };
+
+    let mut config = active.config.to_provider_config_for(&active.id);
+    if let Some(max_tokens) = request.max_tokens.filter(|value| *value > 0) {
+        config.max_tokens = max_tokens;
+    }
+    if let Some(temperature) = request.temperature {
+        config.temperature = temperature;
+    }
+
+    let provider = create_provider(config);
+    let provider_id = active.id.clone();
+    let model = active.config.model_name.clone();
+    let input = ChatInput {
+        system: request.system,
+        messages: vec![LlmChatMessage::text("user", request.prompt)],
+        ..Default::default()
+    };
+    let cancel = CancellationToken::new();
+    let mut rx = provider.stream_completion(input, cancel);
+    let mut content = String::new();
+
+    while let Some(event) = rx.recv().await {
+        match event {
+            StreamEvent::Token { content: chunk } => content.push_str(&chunk),
+            StreamEvent::Done { .. } => {
+                return (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!(BackendCompleteResponse {
+                        content,
+                        provider_id: provider_id.clone(),
+                        model: model.clone(),
+                    })),
+                );
+            }
+            StreamEvent::Error { message } => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    axum::Json(serde_json::json!({ "error": message })),
+                );
+            }
+        }
+    }
+
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!(BackendCompleteResponse {
+            content,
+            provider_id,
+            model,
+        })),
+    )
+}
+
+pub(crate) async fn backend_title_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<BackendTitleRequest>,
+) -> impl IntoResponse {
+    let message = request.message.trim();
+    if message.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "message cannot be empty" })),
+        );
+    }
+    let title = match super::generate_title(state.clone(), message).await {
+        Some(t) => t,
+        None => fallback_session_title(message),
+    };
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!({ "title": title })),
+    )
+}

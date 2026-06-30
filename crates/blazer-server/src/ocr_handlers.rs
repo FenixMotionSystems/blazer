@@ -1,0 +1,902 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::IntoResponse,
+    Json,
+};
+use tokio_util::sync::CancellationToken;
+use tracing::warn;
+
+use crate::AppState;
+
+use super::{
+    ChatInput, FimInfillRequest, ImageAttachment, LlmChatMessage, OcrPageOut, OcrRequest,
+    OcrResponse, RemoteToolExecuteRequest, RemoteToolExecuteResponse, StreamEvent, ToolType,
+};
+use super::util::infill_url_from_base;
+
+pub(crate) fn glmocr_base_url() -> String {
+    std::env::var("BLAZER_OCR_FULL_URL").unwrap_or_else(|_| "http://glmocr:5002".to_string())
+}
+
+pub(crate) fn ocr_tmp_dir() -> String {
+    std::env::var("BLAZER_OCR_TMP_DIR").unwrap_or_else(|_| "/ocr-tmp".to_string())
+}
+
+pub(crate) fn ocr_glmocr_url_prefix() -> String {
+    std::env::var("BLAZER_OCR_GLMOCR_URL_PREFIX")
+        .unwrap_or_else(|_| "file:///models/blazer-ocr-tmp".to_string())
+}
+
+pub(crate) fn glmocr_timeout() -> std::time::Duration {
+    let seconds = std::env::var("BLAZER_OCR_FULL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1800);
+    std::time::Duration::from_secs(seconds)
+}
+
+pub(crate) fn is_pdf_data_url(s: &str) -> bool {
+    s.trim_start().starts_with("data:application/pdf")
+}
+
+pub(crate) fn decode_data_url(s: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let comma = s.find(',')?;
+    base64::engine::general_purpose::STANDARD
+        .decode(s[comma + 1..].trim())
+        .ok()
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct GlmOcrResponse {
+    #[serde(default)]
+    pub(crate) markdown_result: String,
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+}
+
+pub(crate) async fn glmocr_parse(image_urls: Vec<String>) -> Result<GlmOcrResponse, String> {
+    let client = reqwest::Client::builder()
+        .timeout(glmocr_timeout())
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .post(format!("{}/glmocr/parse", glmocr_base_url()))
+        .json(&serde_json::json!({ "images": image_urls }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.json::<GlmOcrResponse>()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) async fn stage_pdf_for_glmocr(bytes: &[u8]) -> Result<(PathBuf, String), String> {
+    if !bytes.starts_with(b"%PDF-") {
+        return Err("invalid PDF payload".to_string());
+    }
+
+    let dir = PathBuf::from(ocr_tmp_dir());
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| format!("cannot create OCR staging directory {}: {e}", dir.display()))?;
+
+    let file_name = format!("{}.pdf", uuid::Uuid::new_v4());
+    let path = dir.join(&file_name);
+    tokio::fs::write(&path, bytes)
+        .await
+        .map_err(|e| format!("cannot stage PDF for glmocr: {e}"))?;
+
+    let url = format!(
+        "{}/{}",
+        ocr_glmocr_url_prefix().trim_end_matches('/'),
+        file_name
+    );
+    Ok((path, url))
+}
+
+pub(crate) fn ocr_image_mime(data_url: &str) -> String {
+    if data_url.starts_with("data:image/jpeg") || data_url.starts_with("data:image/jpg") {
+        "image/jpeg".to_string()
+    } else if data_url.starts_with("data:image/webp") {
+        "image/webp".to_string()
+    } else if data_url.starts_with("data:image/gif") {
+        "image/gif".to_string()
+    } else {
+        "image/png".to_string()
+    }
+}
+
+pub(crate) async fn ocr_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<OcrRequest>,
+) -> impl IntoResponse {
+    let mut images = request.images;
+    if let Some(img) = request.image {
+        images.push(img);
+    }
+    if images.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "no images provided" })),
+        );
+    }
+
+    if images.iter().any(|s| is_pdf_data_url(s)) {
+        let mut glm_inputs = Vec::with_capacity(images.len());
+        let mut staged_paths = Vec::new();
+        for inp in &images {
+            if is_pdf_data_url(inp) {
+                let Some(bytes) = decode_data_url(inp) else {
+                    for path in &staged_paths {
+                        let _ = tokio::fs::remove_file(path).await;
+                    }
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(serde_json::json!({ "error": "invalid PDF data URL" })),
+                    );
+                };
+                match stage_pdf_for_glmocr(&bytes).await {
+                    Ok((path, url)) => {
+                        staged_paths.push(path);
+                        glm_inputs.push(url);
+                    }
+                    Err(e) => {
+                        for path in &staged_paths {
+                            let _ = tokio::fs::remove_file(path).await;
+                        }
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(serde_json::json!({ "error": e })),
+                        );
+                    }
+                }
+            } else {
+                glm_inputs.push(inp.clone());
+            }
+        }
+        let result = glmocr_parse(glm_inputs).await;
+        for path in &staged_paths {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        return match result {
+            Ok(r) => {
+                let text = r.markdown_result.trim().to_string();
+                if text.is_empty() {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        axum::Json(serde_json::json!({
+                            "error": "glmocr returned an empty result"
+                        })),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    axum::Json(serde_json::json!(OcrResponse {
+                        pages: vec![OcrPageOut { text: text.clone() }],
+                        text,
+                        provider_id: "glmocr".to_string(),
+                        model: r.model,
+                    })),
+                )
+            }
+
+            Err(e) => (
+                StatusCode::BAD_GATEWAY,
+                axum::Json(serde_json::json!({ "error": format!("glmocr failed: {e}") })),
+            ),
+        };
+    }
+
+    let handle = match state.backend.ocr_provider_handle().await {
+        Ok(handle) => handle,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": format!("ocr backend unavailable: {e}") })),
+            );
+        }
+    };
+
+    let provider = handle.client;
+    let provider_id = handle.id.clone();
+    let model = handle.config.model_name.clone();
+    let temperature = request.temperature.unwrap_or(0.1);
+    let user_prompt = request
+        .prompt
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| OCR_USER_PROMPT.to_string());
+
+    let mut pages = Vec::with_capacity(images.len());
+    for data_url in &images {
+        let input = ChatInput {
+            system: String::new(),
+            messages: vec![LlmChatMessage::with_images(
+                "user",
+                user_prompt.clone(),
+                vec![ImageAttachment {
+                    path: data_url.clone(),
+                    mime_type: ocr_image_mime(data_url),
+                }],
+            )],
+            temperature: Some(temperature),
+            ..Default::default()
+        };
+
+        let mut rx = provider.stream_completion(input, CancellationToken::new());
+        let mut text = String::new();
+        loop {
+            match rx.recv().await {
+                Some(StreamEvent::Token { content }) => text.push_str(&content),
+                Some(StreamEvent::Done { .. }) | None => break,
+                Some(StreamEvent::Error { message }) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        axum::Json(
+                            serde_json::json!({ "error": format!("ocr failed: {message}") }),
+                        ),
+                    );
+                }
+            }
+        }
+        pages.push(OcrPageOut {
+            text: text.trim().to_string(),
+        });
+    }
+
+    let combined = pages
+        .iter()
+        .map(|p| p.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!(OcrResponse {
+            text: combined,
+            pages,
+            provider_id,
+            model,
+        })),
+    )
+}
+
+pub(crate) async fn handle_put_attachment_tool(
+    state: &AppState,
+    request: &RemoteToolExecuteRequest,
+) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+    let args = &request.args;
+    let session_id = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let attachment_id = args
+        .get("attachment_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let runner_base_url = args
+        .get("runner_base_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let runner_workspace_id = args
+        .get("runner_workspace_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    if session_id.is_empty() || attachment_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(
+                    "workspace_put_attachment needs session_id and attachment_id".to_string(),
+                ),
+            }),
+        );
+    }
+
+    let ws = crate::runner::RunnerWorkspace {
+        base_url: runner_base_url.to_string(),
+        workspace_id: runner_workspace_id.to_string(),
+    };
+
+    let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+    match crate::files::load_session_file(&worktrees_dir, session_id, attachment_id).await {
+        Ok(record) => {
+            match crate::runner::put_attachment(
+                &ws,
+                std::path::Path::new(&record.absolute_path),
+                &record.original_name,
+            )
+            .await
+            {
+                Ok(name) => (
+                    StatusCode::OK,
+                    axum::Json(RemoteToolExecuteResponse {
+                        success: true,
+                        output: format!("Copied '{name}' into the workspace at attachments/{name}"),
+                        error: None,
+                    }),
+                ),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(RemoteToolExecuteResponse {
+                        success: false,
+                        output: String::new(),
+                        error: Some(format!("put_attachment failed: {e}")),
+                    }),
+                ),
+            }
+        }
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(format!("attachment not found: {e}")),
+            }),
+        ),
+    }
+}
+
+pub(crate) async fn handle_runner_artifact_tool(
+    state: &AppState,
+    tool_type: super::ToolType,
+    request: &RemoteToolExecuteRequest,
+) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+    fn fail(
+        status: StatusCode,
+        msg: impl Into<String>,
+    ) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+        (
+            status,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(msg.into()),
+            }),
+        )
+    }
+
+    let args = &request.args;
+    let session_id = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if session_id.is_empty() {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "artifact runner tool needs session_id",
+        );
+    }
+    let runner_base_url = args
+        .get("runner_base_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let runner_workspace_id = args
+        .get("runner_workspace_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let base = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+
+    let result: anyhow::Result<String> = match tool_type {
+        ToolType::ArtifactPublish => {
+            if runner_base_url.is_empty() || runner_workspace_id.is_empty() {
+                Err(anyhow::anyhow!(
+                    "artifact_publish (runner) needs runner_base_url and runner_workspace_id"
+                ))
+            } else {
+                let source_path = args
+                    .get("source_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let label = args
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                match source_path {
+                    None => Err(anyhow::anyhow!("Missing 'source_path' argument")),
+                    Some(source_path) => {
+                        let ws = crate::runner::RunnerWorkspace {
+                            base_url: runner_base_url.to_string(),
+                            workspace_id: runner_workspace_id.to_string(),
+                        };
+                        match crate::runner::get_file(&ws, &source_path).await {
+                            Ok(bytes) => {
+                                match crate::files::publish_artifact_from_bytes(
+                                    &base,
+                                    session_id,
+                                    &source_path,
+                                    &bytes,
+                                    label.as_deref(),
+                                )
+                                .await
+                                {
+                                    Ok(record) => serde_json::to_string_pretty(&record)
+                                        .map_err(anyhow::Error::from),
+                                    Err(e) => Err(e),
+                                }
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+            }
+        }
+        ToolType::ArtifactList => {
+            match crate::files::list_session_artifacts(&base, session_id).await {
+                Ok(artifacts) => {
+                    let dir = crate::files::artifacts_dir(&base, session_id);
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "count": artifacts.len(),
+                        "artifactsDir": dir.display().to_string(),
+                        "artifacts": artifacts,
+                    }))
+                    .map_err(anyhow::Error::from)
+                }
+                Err(e) => Err(e),
+            }
+        }
+        ToolType::ArtifactRead => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
+            crate::files::read_artifact_text(&base, session_id, path, offset, limit).await
+                .map_err(anyhow::Error::from)
+        }
+        _ => Err(anyhow::anyhow!("unsupported artifact tool")),
+    };
+
+    match result {
+        Ok(output) => (
+            StatusCode::OK,
+            axum::Json(RemoteToolExecuteResponse {
+                success: true,
+                output,
+                error: None,
+            }),
+        ),
+        Err(e) => fail(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+pub(crate) async fn handle_workspace_manage_tool(
+    state: &AppState,
+    request: &RemoteToolExecuteRequest,
+) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+    fn ok(output: String) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+        (
+            StatusCode::OK,
+            axum::Json(RemoteToolExecuteResponse {
+                success: true,
+                output,
+                error: None,
+            }),
+        )
+    }
+    fn fail(
+        status: StatusCode,
+        msg: impl Into<String>,
+    ) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+        (
+            status,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(msg.into()),
+            }),
+        )
+    }
+
+    let args = &request.args;
+    let session_id = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let base_url = args
+        .get("runner_base_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let my_active = args
+        .get("runner_workspace_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("list");
+    if session_id.is_empty() || base_url.is_empty() {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "workspace_manage needs session_id and runner_base_url",
+        );
+    }
+    let dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+
+    match action {
+        "list" => {
+            let (workspaces, busy) = match crate::runner::list_runner_workspaces(base_url).await {
+                Ok(pair) => pair,
+                Err(e) => return fail(StatusCode::BAD_GATEWAY, e.to_string()),
+            };
+            let (profiles, recipes) = crate::runner::list_runner_templates(base_url).await;
+            let users = crate::runner::active_users(&dir);
+
+            let attachable: Vec<serde_json::Value> = workspaces
+                .iter()
+                .filter(|ws| ws.get("kind").and_then(|k| k.as_str()) == Some("persistent"))
+                .map(|ws| {
+                    let id = ws.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let others: Vec<String> = users
+                        .get(id)
+                        .map(|sessions| {
+                            sessions
+                                .iter()
+                                .filter(|s| s.as_str() != session_id)
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let status = if busy.iter().any(|b| b == id) {
+                        "executing"
+                    } else if !others.is_empty() {
+                        "in_use"
+                    } else {
+                        "idle"
+                    };
+                    serde_json::json!({
+                        "id": id,
+                        "name": ws.get("name"),
+                        "profile": ws.get("profile"),
+                        "status": status,
+                        "inUseByOthers": others.len(),
+                        "current": id == my_active,
+                    })
+                })
+                .collect();
+
+            let output = serde_json::json!({
+                "current": my_active,
+                "attachable": attachable,
+                "templates": {
+                    "profiles": profiles,
+                    "recipes": recipes,
+                },
+                "hint": "attach with action=attach + template=<profile id> (new cooked workspace) or workspace_id=<id> (existing). action=reset returns to the session's basic workspace. Changes take effect next turn. Promote the current one with workspace_persist so others can see/attach it.",
+            });
+            ok(serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".into()))
+        }
+        "attach" => {
+            let template = args
+                .get("template")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let workspace_id = args
+                .get("workspace_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(template) = template {
+                let name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(session_id);
+                match crate::runner::create_workspace_with_profile(base_url, name, template).await {
+                    Ok(new_id) => {
+                        crate::runner::attach_session(&dir, session_id, &new_id);
+                        ok(format!(
+                            "Created a '{template}' workspace ({new_id}) and attached the session to it. It becomes active on your next turn. Promote it with workspace_persist if you want to keep/share it."
+                        ))
+                    }
+                    Err(e) => fail(
+                        StatusCode::BAD_GATEWAY,
+                        format!("could not create '{template}' workspace: {e}"),
+                    ),
+                }
+            } else if let Some(workspace_id) = workspace_id {
+                if !crate::runner::workspace_is_live(base_url, workspace_id).await {
+                    return fail(
+                        StatusCode::NOT_FOUND,
+                        format!("workspace '{workspace_id}' was not found on the runner"),
+                    );
+                }
+                let others: usize = crate::runner::active_users(&dir)
+                    .get(workspace_id)
+                    .map(|s| s.iter().filter(|x| x.as_str() != session_id).count())
+                    .unwrap_or(0);
+                crate::runner::attach_session(&dir, session_id, workspace_id);
+                let note = if others > 0 {
+                    format!("  Heads up: {others} other session(s) are also using this workspace right now.")
+                } else {
+                    String::new()
+                };
+                ok(format!(
+                    "Attached the session to workspace {workspace_id} (active next turn).{note}"
+                ))
+            } else {
+                fail(
+                    StatusCode::BAD_REQUEST,
+                    "attach needs either 'template' or 'workspace_id'",
+                )
+            }
+        }
+        "reset" => {
+            let home = crate::runner::get_binding(&dir, session_id)
+                .map(|b| b.home)
+                .filter(|h| !h.is_empty());
+            match home {
+                Some(home) if crate::runner::workspace_is_live(base_url, &home).await => {
+                    crate::runner::attach_session(&dir, session_id, &home);
+                    ok(format!(
+                        "Reset to the session's basic workspace ({home}); active next turn."
+                    ))
+                }
+                _ => match crate::runner::create_workspace_with_profile(
+                    base_url,
+                    session_id,
+                    "repo_analysis",
+                )
+                .await
+                {
+                    Ok(new_id) => {
+                        crate::runner::rebind_home(&dir, session_id, &new_id);
+                        ok(format!("The basic workspace was gone; created a fresh one ({new_id}); active next turn."))
+                    }
+                    Err(e) => fail(
+                        StatusCode::BAD_GATEWAY,
+                        format!("could not recreate the basic workspace: {e}"),
+                    ),
+                },
+            }
+        }
+        other => fail(
+            StatusCode::BAD_REQUEST,
+            format!("unknown workspace_manage action '{other}'"),
+        ),
+    }
+}
+
+pub(crate) async fn remote_tool_execute_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<RemoteToolExecuteRequest>,
+) -> impl IntoResponse {
+    let Some(tool_type) = ToolType::from_name(&request.tool_name) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(format!("Unknown tool '{}'", request.tool_name)),
+            }),
+        );
+    };
+
+    if tool_type == ToolType::WorkspacePutAttachment {
+        return handle_put_attachment_tool(&state, &request).await;
+    }
+
+    if tool_type == ToolType::KnowledgeSearch {
+        return handle_knowledge_search_tool(&state, &request).await;
+    }
+
+    if matches!(
+        tool_type,
+        ToolType::ArtifactPublish | ToolType::ArtifactList | ToolType::ArtifactRead
+    ) {
+        return handle_runner_artifact_tool(&state, tool_type, &request).await;
+    }
+
+    if tool_type == ToolType::WorkspaceManage {
+        return handle_workspace_manage_tool(&state, &request).await;
+    }
+
+    if !tool_type.is_server_side() {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(format!(
+                    "Tool '{}' is not eligible for remote server-side execution",
+                    tool_type.name()
+                )),
+            }),
+        );
+    }
+
+    if !state.config.backend.allow_outbound_api {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(
+                    "Remote server-side network tools are disabled because backend.allow_outbound_api is false"
+                        .to_string(),
+                ),
+            }),
+        );
+    }
+
+    let executor = blazer_core::ToolExecutor::new(state.config.agent.tool_timeout_seconds);
+    executor.set_exa_api_key(state.backend.resolve_exa_api_key(&state.config.tools));
+
+    match executor.execute(tool_type, request.args).await {
+        Ok(result) => (
+            StatusCode::OK,
+            axum::Json(RemoteToolExecuteResponse {
+                success: result.success,
+                output: result.output,
+                error: result.error,
+            }),
+        ),
+        Err(error) => (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(error.to_string()),
+            }),
+        ),
+    }
+}
+
+async fn handle_knowledge_search_tool(
+    state: &AppState,
+    request: &RemoteToolExecuteRequest,
+) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+    let query = request
+        .args
+        .get("query")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let top_k = request
+        .args
+        .get("top_k")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(5) as usize;
+
+    if query.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some("query parameter is required".to_string()),
+            }),
+        );
+    }
+
+    let project_slug = request
+        .project
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+
+    match crate::agentes::rag_engine_for(state).await {
+        Some(engine) => match engine.search(project_slug, query, top_k).await {
+            Ok(results) => {
+                if results.is_empty() {
+                    return (
+                        StatusCode::OK,
+                        axum::Json(RemoteToolExecuteResponse {
+                            success: true,
+                            output: "No relevant knowledge found for this query.".to_string(),
+                            error: None,
+                        }),
+                    );
+                }
+                let mut output = String::new();
+                for chunk in &results {
+                    output.push_str(&format!(
+                        "### {} (score: {:.2})\n{}\n\n",
+                        chunk.source, chunk.score, chunk.text
+                    ));
+                }
+                (
+                    StatusCode::OK,
+                    axum::Json(RemoteToolExecuteResponse {
+                        success: true,
+                        output,
+                        error: None,
+                    }),
+                )
+            }
+            Err(e) => (
+                StatusCode::OK,
+                axum::Json(RemoteToolExecuteResponse {
+                    success: true,
+                    output: format!(
+                        "Knowledge search is temporarily unavailable: {}. You can read the knowledge files directly using the read_file tool.",
+                        e
+                    ),
+                    error: None,
+                }),
+            ),
+        },
+        None => (
+            StatusCode::OK,
+            axum::Json(RemoteToolExecuteResponse {
+                success: true,
+                output: "Knowledge search is not configured. No embeddings route is available. You can read knowledge files directly using the read_file tool.".to_string(),
+                error: None,
+            }),
+        ),
+    }
+}
+
+pub(crate) async fn fim_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<FimInfillRequest>,
+) -> impl IntoResponse {
+    if request.input_prefix.trim().is_empty() && request.input_suffix.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "input_prefix or input_suffix required" })),
+        );
+    }
+    let handle = match state.backend.fim_provider_handle().await {
+        Ok(h) => h,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": e.to_string() })),
+            );
+        }
+    };
+    let url = infill_url_from_base(&handle.config.base_url);
+    let mut body = serde_json::json!({
+        "input_prefix": request.input_prefix,
+        "input_suffix": request.input_suffix,
+        "n_predict": request.n_predict.unwrap_or(64),
+        "temperature": request.temperature.unwrap_or(0.1),
+    });
+    if let Some(model) = handle.config.model_name.clone() {
+        body["model"] = serde_json::Value::String(model);
+    }
+
+    let client = reqwest::Client::new();
+    let mut req = client.post(&url).json(&body);
+    if let Some(key) = handle.config.resolved_api_key() {
+        req = req.bearer_auth(key);
+    }
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            match resp.json::<serde_json::Value>().await {
+                Ok(json) => (
+                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK),
+                    axum::Json(json),
+                ),
+                Err(e) => (
+                    StatusCode::BAD_GATEWAY,
+                    axum::Json(serde_json::json!({ "error": format!("fim upstream decode: {e}") })),
+                ),
+            }
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({ "error": format!("fim upstream: {e}") })),
+        ),
+    }
+}
+
+const OCR_USER_PROMPT: &str = "Transcribe all text in this image exactly as it appears, preserving reading order and layout. Output only the transcribed text — no commentary, no markdown fences.";

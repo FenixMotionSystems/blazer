@@ -1,0 +1,746 @@
+use super::*;
+
+impl App {
+    pub(crate) fn handle_session_agent_message(&mut self, session_id: &str, msg: AgentMessage) {
+        if !self.sessions.contains_key(session_id) {
+            tracing::warn!(session_id = %session_id, "received agent event for unknown session, dropping");
+            return;
+        }
+        let is_active = self.active_session_id.as_deref() == Some(session_id);
+        tracing::debug!(session_id = %session_id, is_active, msg_type = agent_message_kind(&msg), "agent event received");
+
+        match msg {
+            AgentMessage::ThinkingChunk(content) => {
+                let should_roll = self
+                    .sessions
+                    .get(session_id)
+                    .and_then(|s| s.streaming_response.as_ref())
+                    .is_some_and(|stream| {
+                        !stream.tool_results.is_empty()
+                            && stream.thinking.trim().is_empty()
+                            && stream.content.trim().is_empty()
+                    });
+                if should_roll {
+                    if is_active {
+                        self.finalize_streaming_message();
+                    } else {
+                        let stream = self
+                            .sessions
+                            .get_mut(session_id)
+                            .and_then(|s| s.streaming_response.take());
+                        if let Some(stream) = stream {
+                            if let Some(s) = self.sessions.get_mut(session_id) {
+                                let id = uuid::Uuid::new_v4().to_string();
+                                s.collapsed_thinking.insert(id.clone());
+                                for tool in &stream.tool_results {
+                                    if !matches!(tool.status, ToolStatus::AwaitingApproval) {
+                                        s.collapsed_tools.insert(tool.id.clone());
+                                    }
+                                }
+                                s.messages.push(ChatMessage {
+                                    id,
+                                    role: MessageRole::Assistant,
+                                    content: stream.content,
+                                    thinking: if stream.thinking.is_empty() {
+                                        None
+                                    } else {
+                                        Some(stream.thinking)
+                                    },
+                                    tools: stream.tool_results,
+                                    attachments: vec![],
+                                    timestamp: chrono::Local::now().into(),
+                                });
+                                s.active_tool_catalog.clear();
+                                s.tool_start_times.clear();
+                            }
+                        }
+                    }
+                }
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    if s.streaming_response.is_none() {
+                        s.streaming_response = Some(StreamingResponse {
+                            thinking: String::new(),
+                            content: String::new(),
+                            tool_results: vec![],
+                            partial_tool: None,
+                        });
+                    }
+                    if let Some(ref mut stream) = s.streaming_response {
+                        stream.thinking.push_str(&content);
+                    }
+                }
+            }
+            AgentMessage::ResponseChunk(content) => {
+                let should_roll = self
+                    .sessions
+                    .get(session_id)
+                    .and_then(|s| s.streaming_response.as_ref())
+                    .is_some_and(|stream| {
+                        !stream.tool_results.is_empty()
+                            && stream.thinking.trim().is_empty()
+                            && stream.content.trim().is_empty()
+                    });
+                if should_roll {
+                    if is_active {
+                        self.finalize_streaming_message();
+                    } else {
+                        let stream = self
+                            .sessions
+                            .get_mut(session_id)
+                            .and_then(|s| s.streaming_response.take());
+                        if let Some(stream) = stream {
+                            if let Some(s) = self.sessions.get_mut(session_id) {
+                                let id = uuid::Uuid::new_v4().to_string();
+                                s.collapsed_thinking.insert(id.clone());
+                                for tool in &stream.tool_results {
+                                    if !matches!(tool.status, ToolStatus::AwaitingApproval) {
+                                        s.collapsed_tools.insert(tool.id.clone());
+                                    }
+                                }
+                                s.messages.push(ChatMessage {
+                                    id,
+                                    role: MessageRole::Assistant,
+                                    content: stream.content,
+                                    thinking: if stream.thinking.is_empty() {
+                                        None
+                                    } else {
+                                        Some(stream.thinking)
+                                    },
+                                    tools: stream.tool_results,
+                                    attachments: vec![],
+                                    timestamp: chrono::Local::now().into(),
+                                });
+                                s.active_tool_catalog.clear();
+                                s.tool_start_times.clear();
+                            }
+                        }
+                    }
+                }
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    if s.streaming_response.is_none() {
+                        s.streaming_response = Some(StreamingResponse {
+                            thinking: String::new(),
+                            content: String::new(),
+                            tool_results: vec![],
+                            partial_tool: None,
+                        });
+                    }
+                    if let Some(ref mut stream) = s.streaming_response {
+                        stream.content.push_str(&content);
+                    }
+                }
+            }
+            AgentMessage::ToolRequest {
+                tool_id,
+                tool_name,
+                args,
+                requires_approval,
+                risk_warning,
+            } => {
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    if s.is_subagent {
+                        let verb = tool_verb(&tool_name);
+                        let hint = args
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| args.get("path").and_then(|v| v.as_str()))
+                            .or_else(|| args.get("command").and_then(|v| v.as_str()))
+                            .unwrap_or("")
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(50)
+                            .collect::<String>();
+                        s.current_tool_activity = Some(if hint.is_empty() {
+                            verb.to_string()
+                        } else {
+                            format!("{} {}", verb, hint)
+                        });
+                    }
+                }
+
+                let (mode, session_approved_contains) = {
+                    let s = match self.sessions.get(session_id) {
+                        Some(s) => s,
+                        None => return,
+                    };
+                    (
+                        Self::normalize_mode_value(&s.mode),
+                        s.session_approved.contains(&tool_name),
+                    )
+                };
+                tracing::debug!(
+                    tool = %tool_name,
+                    id = %tool_id,
+                    requires_approval,
+                    mode = %mode,
+                    "ToolRequest received"
+                );
+                let tt = ToolType::from_name(&tool_name).unwrap_or(ToolType::Bash);
+                let is_chat_mode = matches!(mode.as_str(), "chat" | "question");
+                let needs_approval = match mode.as_str() {
+                    _ if matches!(tt, ToolType::Bash) => requires_approval,
+                    "ask" => !matches!(tt, ToolType::AskUser),
+                    "auto" => false,
+                    "edit" => {
+                        if session_approved_contains {
+                            false
+                        } else {
+                            !matches!(
+                                tt,
+                                ToolType::ReadFile
+                                    | ToolType::ListDir
+                                    | ToolType::Grep
+                                    | ToolType::Glob
+                                    | ToolType::Search
+                                    | ToolType::Lsp
+                                    | ToolType::ToolSearch
+                                    | ToolType::HostCapabilities
+                                    | ToolType::ArtifactList
+                                    | ToolType::ArtifactRead
+                                    | ToolType::TodoRead
+                                    | ToolType::WriteFile
+                                    | ToolType::EditFile
+                                    | ToolType::MoveFile
+                                    | ToolType::CopyFile
+                            )
+                        }
+                    }
+                    "plan" => !matches!(
+                        tt,
+                        ToolType::ReadFile
+                            | ToolType::ListDir
+                            | ToolType::Grep
+                            | ToolType::Glob
+                            | ToolType::Search
+                            | ToolType::Lsp
+                            | ToolType::ToolSearch
+                            | ToolType::HostCapabilities
+                            | ToolType::ArtifactList
+                            | ToolType::ArtifactRead
+                            | ToolType::TodoRead
+                            | ToolType::AskUser
+                    ),
+                    _ if session_approved_contains => false,
+                    _ if is_chat_mode => {
+                        if tt.is_read_only() {
+                            false
+                        } else if let Some(perms) = &self.permissions {
+                            perms.should_approve(&tt, &args)
+                        } else {
+                            requires_approval
+                        }
+                    }
+                    _ => requires_approval,
+                };
+
+                let should_roll = self
+                    .sessions
+                    .get(session_id)
+                    .and_then(|s| s.streaming_response.as_ref())
+                    .is_some_and(|stream| {
+                        !stream.thinking.trim().is_empty() || !stream.content.trim().is_empty()
+                    });
+                if should_roll {
+                    if is_active {
+                        self.finalize_streaming_message();
+                        self.begin_streaming_segment();
+                    } else {
+                        let stream = self
+                            .sessions
+                            .get_mut(session_id)
+                            .and_then(|s| s.streaming_response.take());
+                        if let Some(stream) = stream {
+                            if let Some(s) = self.sessions.get_mut(session_id) {
+                                let id = uuid::Uuid::new_v4().to_string();
+                                s.collapsed_thinking.insert(id.clone());
+                                for tool in &stream.tool_results {
+                                    if !matches!(tool.status, ToolStatus::AwaitingApproval) {
+                                        s.collapsed_tools.insert(tool.id.clone());
+                                    }
+                                }
+                                s.messages.push(ChatMessage {
+                                    id,
+                                    role: MessageRole::Assistant,
+                                    content: stream.content,
+                                    thinking: if stream.thinking.is_empty() {
+                                        None
+                                    } else {
+                                        Some(stream.thinking)
+                                    },
+                                    tools: stream.tool_results,
+                                    attachments: vec![],
+                                    timestamp: chrono::Local::now().into(),
+                                });
+                                s.active_tool_catalog.clear();
+                                s.tool_start_times.clear();
+                                s.streaming_response = Some(StreamingResponse {
+                                    thinking: String::new(),
+                                    content: String::new(),
+                                    tool_results: vec![],
+                                    partial_tool: None,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    s.active_tool_catalog.insert(
+                        tool_id.clone(),
+                        ToolStub {
+                            tool_name: tool_name.clone(),
+                            args: args.clone(),
+                        },
+                    );
+                    s.tool_start_times.insert(tool_id.clone(), Instant::now());
+
+                    if let Some(ref mut stream) = s.streaming_response {
+                        let tool =
+                            Self::ensure_tool_entry(stream, &tool_id, &tool_name, args.clone());
+                        tool.status = if needs_approval {
+                            ToolStatus::AwaitingApproval
+                        } else {
+                            ToolStatus::Running {
+                                percent: 0,
+                                elapsed_ms: 0,
+                            }
+                        };
+                    }
+
+                    tracing::debug!(
+                        tool = %tool_name,
+                        needs_approval,
+                        is_chat_mode,
+                        "ToolRequest needs_approval decision"
+                    );
+                    if needs_approval {
+                        if is_active {
+                            s.scroll_offset = usize::MAX;
+                        }
+                        if tool_name == "swarm_spawn" {
+                            let agent_type = args
+                                .get("agent_type")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("execute")
+                                .to_string();
+                            let objective = args
+                                .get("objective")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let workspace = args
+                                .get("workspace")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let description = args
+                                .get("description")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            self.modal =
+                                Some(AppModal::SwarmSpawnApproval(SwarmSpawnApprovalModal {
+                                    tool_id: tool_id.clone(),
+                                    agent_type,
+                                    objective,
+                                    workspace,
+                                    description,
+                                    session_id: session_id.to_string(),
+                                }));
+                            return;
+                        }
+                        s.pending_approvals.push(PendingApproval {
+                            id: tool_id,
+                            tool_name,
+                            args,
+                            risk_warning,
+                        });
+                    } else {
+                        let tool_id2 = tool_id.clone();
+                        let tool_name2 = tool_name.clone();
+                        let args2 = args.clone();
+                        drop(s);
+                        self.auto_execute_or_approve_tool(
+                            tool_id2,
+                            tool_name2,
+                            args2,
+                            requires_approval,
+                        );
+                    }
+                }
+                if is_active {
+                    self.status = if needs_approval {
+                        AppStatus::WaitingApproval
+                    } else {
+                        AppStatus::Generating
+                    };
+                }
+                self.approval_selected = 0;
+                self.deny_input = None;
+                self.deny_input_cursor = 0;
+            }
+            AgentMessage::ToolProgress {
+                tool_id, percent, ..
+            } => {
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    if let Some(ref mut stream) = s.streaming_response {
+                        let fallback = s.active_tool_catalog.get(&tool_id).cloned();
+                        let tool = Self::ensure_tool_entry_from_stub(stream, &tool_id, fallback);
+                        let elapsed = match &tool.status {
+                            ToolStatus::Running { elapsed_ms, .. } => *elapsed_ms,
+                            _ => 0,
+                        };
+                        tool.status = ToolStatus::Running {
+                            percent,
+                            elapsed_ms: elapsed,
+                        };
+                    }
+                }
+            }
+            AgentMessage::ToolCompleted { tool_id, result } => {
+                if tool_id.starts_with("auto-read-") {
+                    return;
+                }
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    if s.denied_tool_ids.contains(&tool_id) {
+                        s.active_tool_catalog.remove(&tool_id);
+                        s.tool_start_times.remove(&tool_id);
+                        return;
+                    }
+                    let duration_ms = s
+                        .tool_start_times
+                        .remove(&tool_id)
+                        .map(|t| {
+                            let elapsed = t.elapsed();
+                            let millis = elapsed.as_millis() as u64;
+                            if millis == 0 && elapsed.as_nanos() > 0 {
+                                1
+                            } else {
+                                millis
+                            }
+                        })
+                        .unwrap_or(0);
+                    let status = if result.success {
+                        ToolStatus::Success { duration_ms }
+                    } else {
+                        ToolStatus::Error {
+                            message: result.error.clone().unwrap_or_default(),
+                        }
+                    };
+                    if let Some(ref mut stream) = s.streaming_response {
+                        let fallback = s.active_tool_catalog.get(&tool_id).cloned();
+                        let tool = Self::ensure_tool_entry_from_stub(stream, &tool_id, fallback);
+                        tool.status = status;
+                        tool.result = Some(ToolExecutionResult {
+                            success: result.success,
+                            output: result.output,
+                            error: result.error,
+                            metadata: ToolMetadata {
+                                duration_ms,
+                                bytes_read: None,
+                                bytes_written: None,
+                                files_affected: vec![],
+                            },
+                        });
+                    }
+                    s.active_tool_catalog.remove(&tool_id);
+                }
+            }
+            AgentMessage::SubAgentResult {
+                session_id: child_session_id,
+                output,
+                status,
+                tool_name,
+            } => {
+                let success = status != "error";
+                let tool_name = tool_name.unwrap_or_else(|| "sub_agent_result".to_string());
+                let description = if tool_name == "swarm_member_result" {
+                    "Swarm member result"
+                } else {
+                    "Async sub-agent result"
+                };
+                let tool_id = format!("{}-{}", tool_name.replace('_', "-"), child_session_id);
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    let tool = ToolExecution {
+                        id: tool_id.clone(),
+                        tool_name,
+                        args: serde_json::json!({
+                            "session_id": child_session_id,
+                            "description": description,
+                            "status": status,
+                        }),
+                        status: if success {
+                            ToolStatus::Success { duration_ms: 0 }
+                        } else {
+                            ToolStatus::Error {
+                                message: "sub-agent failed".to_string(),
+                            }
+                        },
+                        result: Some(ToolExecutionResult {
+                            success,
+                            output,
+                            error: if success {
+                                None
+                            } else {
+                                Some("sub-agent failed".to_string())
+                            },
+                            metadata: ToolMetadata {
+                                duration_ms: 0,
+                                bytes_read: None,
+                                bytes_written: None,
+                                files_affected: vec![],
+                            },
+                        }),
+                    };
+                    s.collapsed_tools.insert(tool_id);
+                    s.messages.push(ChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::Assistant,
+                        content: String::new(),
+                        thinking: None,
+                        tools: vec![tool],
+                        attachments: vec![],
+                        timestamp: chrono::Local::now().into(),
+                    });
+                    s.scroll_offset = usize::MAX;
+                }
+            }
+            AgentMessage::SwarmNotification {
+                sender_id,
+                target_session_id,
+                description,
+            } => {
+                let tool_id = format!("swarm-message-{}-{}", sender_id, target_session_id);
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    let tool = ToolExecution {
+                        id: tool_id.clone(),
+                        tool_name: "swarm_message".to_string(),
+                        args: serde_json::json!({
+                            "sender_id": sender_id.clone(),
+                            "target_session_id": target_session_id.clone(),
+                            "description": description.clone(),
+                        }),
+                        status: ToolStatus::Success { duration_ms: 0 },
+                        result: Some(ToolExecutionResult {
+                            success: true,
+                            output: description,
+                            error: None,
+                            metadata: ToolMetadata {
+                                duration_ms: 0,
+                                bytes_read: None,
+                                bytes_written: None,
+                                files_affected: vec![],
+                            },
+                        }),
+                    };
+                    s.collapsed_tools.insert(tool_id);
+                    s.messages.push(ChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::Assistant,
+                        content: String::new(),
+                        thinking: None,
+                        tools: vec![tool],
+                        attachments: vec![],
+                        timestamp: chrono::Local::now().into(),
+                    });
+                    s.scroll_offset = usize::MAX;
+                }
+            }
+            AgentMessage::AskUserQuestion {
+                question,
+                options,
+                allow_freeform,
+            } => {
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    let max_pred = if allow_freeform { 7 } else { 8 };
+                    let options: Vec<String> = options.into_iter().take(max_pred).collect();
+                    let initial_selected = Some(0);
+                    s.pending_user_question = Some(PendingUserQuestion {
+                        question,
+                        selected_option: initial_selected,
+                        options,
+                        allow_freeform,
+                        freeform_input: String::new(),
+                        freeform_cursor: 0,
+                    });
+                    s.input.clear();
+                    s.input_cursor = 0;
+                }
+                self.clear_input_selection();
+                self.command_menu_selected = None;
+                self.mention_popup_selected = None;
+                if is_active {
+                    self.status = AppStatus::WaitingUserInput;
+                }
+            }
+            AgentMessage::ResponseComplete {
+                tokens_used,
+                last_input_tokens,
+                last_output_tokens,
+                ..
+            } => {
+                self.last_response_tokens_used = tokens_used;
+                if last_input_tokens > 0 {
+                    self.last_input_tokens = last_input_tokens;
+                    self.last_output_tokens = last_output_tokens;
+                }
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    s.agent_host_tx = None;
+                    s.pending_user_question = None;
+                    s.is_agent_running = false;
+                    s.current_tool_activity = None;
+                    s.completed_at = Some(std::time::Instant::now());
+                }
+                let parent_id = self.sub_agent_parent_session_id();
+                let all_done = self
+                    .sessions
+                    .values()
+                    .filter(|s| {
+                        s.is_subagent && s.parent_session_id.as_deref() == parent_id.as_deref()
+                    })
+                    .all(|s| !s.is_agent_running && s.streaming_response.is_none());
+                if all_done && !matches!(self.sub_agent_view, SubAgentView::Coordinator) {
+                    self.return_to_sub_agent_parent();
+                    self.sub_agent_view = SubAgentView::Coordinator;
+                }
+                if is_active {
+                    self.finalize_streaming_message();
+                    self.status = AppStatus::Ready;
+                } else {
+                    let stream = self
+                        .sessions
+                        .get_mut(session_id)
+                        .and_then(|s| s.streaming_response.take());
+                    if let Some(mut stream) = stream {
+                        if stream.content.trim().is_empty() && !stream.tool_results.is_empty() {
+                            stream.content = Self::summarize_tool_activity(&stream.tool_results);
+                        }
+                        let has_visible_payload = !stream.content.trim().is_empty()
+                            || stream.thinking.chars().any(|ch| !ch.is_whitespace())
+                            || !stream.tool_results.is_empty();
+                        if has_visible_payload {
+                            if let Some(s) = self.sessions.get_mut(session_id) {
+                                let id = uuid::Uuid::new_v4().to_string();
+                                s.collapsed_thinking.insert(id.clone());
+                                for tool in &stream.tool_results {
+                                    if !matches!(tool.status, ToolStatus::AwaitingApproval) {
+                                        s.collapsed_tools.insert(tool.id.clone());
+                                    }
+                                }
+                                s.messages.push(ChatMessage {
+                                    id,
+                                    role: MessageRole::Assistant,
+                                    content: stream.content,
+                                    thinking: if stream.thinking.is_empty() {
+                                        None
+                                    } else {
+                                        Some(stream.thinking)
+                                    },
+                                    tools: stream.tool_results,
+                                    attachments: vec![],
+                                    timestamp: chrono::Local::now().into(),
+                                });
+                                s.active_tool_catalog.clear();
+                                s.tool_start_times.clear();
+                            }
+                        }
+                    }
+                }
+            }
+            AgentMessage::Error { message } => {
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    s.agent_host_tx = None;
+                    s.pending_user_question = None;
+                    s.is_agent_running = false;
+                    s.current_tool_activity = None;
+                    s.completed_at = Some(std::time::Instant::now());
+                    if s.is_subagent {
+                        s.agent_errored = true;
+                    }
+                }
+                let parent_id = self.sub_agent_parent_session_id();
+                let all_done = self
+                    .sessions
+                    .values()
+                    .filter(|s| {
+                        s.is_subagent && s.parent_session_id.as_deref() == parent_id.as_deref()
+                    })
+                    .all(|s| !s.is_agent_running && s.streaming_response.is_none());
+                if all_done && !matches!(self.sub_agent_view, SubAgentView::Coordinator) {
+                    self.return_to_sub_agent_parent();
+                    self.sub_agent_view = SubAgentView::Coordinator;
+                }
+                if is_active {
+                    self.finalize_streaming_message();
+                    self.status = AppStatus::Error(message);
+                } else {
+                    if let Some(s) = self.sessions.get_mut(session_id) {
+                        s.streaming_response = None;
+                        s.active_tool_catalog.clear();
+                        s.tool_start_times.clear();
+                    }
+                }
+            }
+            AgentMessage::SessionMetadataUpdated {
+                session_id: meta_session_id,
+                name,
+                preview,
+            } => {
+                self.session_metadata_inflight.remove(&meta_session_id);
+                if self.apply_session_metadata(&meta_session_id, Some(name), preview)
+                    && self
+                        .active_session()
+                        .and_then(|s| s.session.as_ref())
+                        .map_or(false, |sess| sess.id == meta_session_id)
+                {
+                    self.save_history();
+                }
+            }
+            AgentMessage::SkillNotice { text } => {
+                self.push_system_message(text);
+            }
+            AgentMessage::Compacting => {}
+            AgentMessage::Compacted { .. } => {}
+            AgentMessage::SwarmModeActivated {
+                coordinator_session_id,
+            } => {
+                self.swarm_mode = true;
+                self.swarm_coordinator_id = Some(coordinator_session_id);
+            }
+            AgentMessage::SwarmMemberAdded {
+                session_id: child_session_id,
+                agent_type,
+                objective,
+            } => {
+                if !self.sessions.contains_key(&child_session_id) {
+                    let mut child_state =
+                        session_state::TuiSessionState::new(child_session_id.clone());
+                    child_state.mode = agent_type.clone();
+                    child_state.is_subagent = true;
+                    child_state.parent_session_id = Some(session_id.to_string());
+                    child_state.sub_agent_name =
+                        Some(crate::tui::subagent_names::pick_name().to_string());
+                    child_state.spawned_at = Some(std::time::Instant::now());
+                    child_state.agent_type_name = Some(agent_type.clone());
+                    let now = chrono::Utc::now().to_rfc3339();
+                    let obj_short: String = objective.chars().take(40).collect();
+                    child_state.session = Some(SessionIndexEntry {
+                        id: child_session_id.clone(),
+                        title: Some(format!("[{}] {}", agent_type, obj_short)),
+                        preview: None,
+                        project_dir: None,
+                        created_at: now.clone(),
+                        last_updated: now,
+                    });
+                    self.sessions.insert(child_session_id.clone(), child_state);
+                }
+            }
+            AgentMessage::SwarmModeDeactivated => {
+                self.swarm_mode = false;
+                self.swarm_coordinator_id = None;
+            }
+        }
+    }
+}
