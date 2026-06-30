@@ -5,7 +5,7 @@ import { cancelCoderJob, steerCoderJob, answerCoderQuestion } from '$lib/stores/
 /** Map a coder job's progress strings into renderable ChatMessages.
  *  Each raw entry is one whole unit emitted by the server:
  *    "<think>…</think>" reasoning, "[tool:NAME]" tool marker,
- *    "[ask:Q]" question, "[stopped] …", or plain assistant text. */
+ *    "[ask:Q]" question, "[stopped] …", "[pr] <url>", or plain assistant text. */
 export function coderMessagesToChat(raw: string[]): ChatMessage[] {
   return raw.map((text, i): ChatMessage => {
     const id = `coder-${i}`;
@@ -16,6 +16,8 @@ export function coderMessagesToChat(raw: string[]): ChatMessage[] {
     if (ask) return { id, role: 'assistant', content: ask[1].trim(), kind: 'ask' };
     const stopped = text.match(/^\[stopped\]\s*([\s\S]*)$/);
     if (stopped) return { id, role: 'system', content: stopped[1].trim(), kind: 'stopped' };
+    const pr = text.match(/^\[pr\]\s*(\S+)$/);
+    if (pr) return { id, role: 'system', content: pr[1].trim(), kind: 'pr' };
     const think = text.match(/^<think>([\s\S]*)<\/think>$/);
     if (think) return { id, role: 'assistant', content: '', isThinking: true,
       thinkingContent: think[1].trim() };

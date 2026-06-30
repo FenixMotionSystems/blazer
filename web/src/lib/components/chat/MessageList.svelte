@@ -210,6 +210,13 @@
           </div>
         {:else if msg.kind === 'stopped'}
           <div class="stopped-card">⏹ {msg.content}</div>
+        {:else if msg.kind === 'pr'}
+          <div class="pr-card">
+            <div class="pr-title">✓ {app.locale === 'en' ? 'Pull Request opened' : 'Pull Request abierta'}</div>
+            <a href={msg.content} target="_blank" rel="noopener" class="pr-link">
+              🔗 {app.locale === 'en' ? 'View PR on GitHub' : 'Ver PR en GitHub'}
+            </a>
+          </div>
         {:else}
           {#if displayContent(msg)}
             <div class="bubble">
@@ -796,4 +803,23 @@
   color: var(--text-2); font-size: 12.5px; align-self: stretch;
   margin-top: 10px;
 }
+
+/* Coder job opened a PR — mirrors coder/Pipeline.svelte's .pr-card. */
+.pr-card {
+  padding: 14px 16px; border-radius: 12px;
+  background: rgba(74, 222, 128, 0.04);
+  border: 1px solid rgba(74, 222, 128, 0.15);
+  display: flex; flex-direction: column; gap: 9px;
+  align-self: stretch; margin-top: 10px;
+}
+.pr-title { font-size: 13px; font-weight: 600; color: var(--green); }
+.pr-link {
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 7px 12px; border-radius: 8px; width: fit-content;
+  background: color-mix(in srgb, var(--green) 15%, transparent);
+  color: var(--green); font-size: 12.5px; font-weight: 500;
+  text-decoration: none; transition: all 0.2s ease;
+  border: 1px solid rgba(74, 222, 128, 0.2);
+}
+.pr-link:hover { background: var(--green); color: black; }
 </style>

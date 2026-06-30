@@ -121,7 +121,8 @@ export type ChatMessageKind =
   | 'compaction'   // existing: session-compaction marker (non-bubble)
   | 'ask'          // agent asked the user a question (AskUserQuestion)
   | 'stopped'      // job stopped by the user
-  | 'tool';        // a standalone tool-call marker (coder)
+  | 'tool'         // a standalone tool-call marker (coder)
+  | 'pr';          // coder job opened a pull request (content = the PR URL)
 
 export interface ChatMessage {
   id: string;
