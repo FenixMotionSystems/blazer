@@ -599,6 +599,18 @@ fn current_project_root() -> Option<PathBuf> {
     find_project_root(Some(&cwd))
 }
 
+/// Resolve a chat turn's project root from its slug (`agentes-phase3-knowledge-rag`:
+/// knowledge_search resolves from "the session's current project"). Returns the
+/// project dir under `projects_root` when the slug is safe and the dir exists,
+/// else None. Pure (no `AppState`) so it is unit-testable.
+fn project_root_for_slug(projects_root: &std::path::Path, project: Option<&str>) -> Option<PathBuf> {
+    project
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && crate::sync::is_safe_slug(s))
+        .map(|slug| projects_root.join(slug))
+        .filter(|p| p.is_dir())
+}
+
 fn is_git_repo(path: &std::path::Path) -> bool {
     run_git(path, &["rev-parse", "--is-inside-work-tree"]).is_ok()
 }
@@ -4283,6 +4295,7 @@ async fn handle_client_message(
             name,
             mode,
             surface,
+            project,
         } => {
             let dir = sessions_dir_for_surface(&state.config, surface);
             let session_id = uuid::Uuid::new_v4().to_string();
@@ -4294,6 +4307,22 @@ async fn handle_client_message(
                 None,
                 (!normalized_mode.is_empty()).then_some(normalized_mode),
             );
+            // Bind the session to its project so it is encapsulated under that
+            // project (grouped in the sidebar) instead of the global list.
+            let project_slug = project
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && crate::sync::is_safe_slug(s))
+                .filter(|s| agentes::project_dir(&state, s).is_dir());
+            if let Some(slug) = project_slug {
+                let _ = blazer_core::update_session_index_in_dir(
+                    &dir,
+                    &session_id,
+                    Some(slug),
+                    (!normalized_name.is_empty()).then_some(normalized_name),
+                    None,
+                );
+            }
             if let Some((session, _messages)) = load_protocol_session(&dir, &session_id)? {
                 let _ = tx.send(WsMessage::Text(serde_json::to_string(
                     &ServerMessage::SessionCreated { session },
@@ -4964,6 +4993,7 @@ async fn handle_client_message(
             model,
             builder_mode,
             agent_draft,
+            project,
         } => {
             let resolved_surface = surface.unwrap_or(state.config.agent.default_surface);
             let resolved_workload = workload.unwrap_or(state.config.agent.default_workload);
@@ -4972,7 +5002,13 @@ async fn handle_client_message(
             let (agent_tx, mut agent_rx) = mpsc::channel::<AgentMessage>(64);
             let backend_routes = state.backend.route_handles().await?;
 
-            let current_project_root = current_project_root();
+            // Project for THIS chat turn: the session's project slug (server is
+            // per-session — `agentes-phase3-knowledge-rag.md`: knowledge_search
+            // resolves from "the session's current project"). Falls back to the
+            // CWD project only for the local/standalone TUI path.
+            let current_project_root =
+                project_root_for_slug(&agentes::projects_root(&state), project.as_deref())
+                    .or_else(current_project_root);
             let project_agent = current_project_root
                 .as_ref()
                 .and_then(|p| agentes::load_project_agent(p));
@@ -5033,6 +5069,26 @@ async fn handle_client_message(
                 };
                 let mut store = SessionStore::new_in_dir(&session_store_dir, &generated)?;
                 let _ = store.append_metadata(None, None, Some(session_mode));
+                // Encapsulate a new non-ephemeral chat under its project so the
+                // sidebar groups it there instead of the global list. Creating the
+                // index entry now with the project makes it stick; later
+                // title/preview updates preserve project_dir (see session.rs:518).
+                if !ephemeral {
+                    if let Some(slug) = project
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && crate::sync::is_safe_slug(s))
+                        .filter(|s| agentes::project_dir(&state, s).is_dir())
+                    {
+                        let _ = blazer_core::update_session_index_in_dir(
+                            &session_store_dir,
+                            &generated,
+                            Some(slug),
+                            None,
+                            None,
+                        );
+                    }
+                }
                 if ephemeral {
                     let _ = store.append_ephemeral_metadata(true);
                     let _ = blazer_core::remove_from_session_index_in_dir(
@@ -5828,6 +5884,41 @@ async fn cancel_coder_job_handler(
         StatusCode::OK.into_response()
     } else {
         StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+#[cfg(test)]
+mod project_root_tests {
+    use super::project_root_for_slug;
+
+    #[test]
+    fn resolves_existing_project_slug() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("zorro")).unwrap();
+        // A real, safe slug whose dir exists resolves to that dir.
+        assert_eq!(
+            project_root_for_slug(root.path(), Some("zorro")),
+            Some(root.path().join("zorro"))
+        );
+        // Whitespace is trimmed.
+        assert_eq!(
+            project_root_for_slug(root.path(), Some("  zorro  ")),
+            Some(root.path().join("zorro"))
+        );
+    }
+
+    #[test]
+    fn rejects_missing_unsafe_or_empty() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("zorro")).unwrap();
+        // None / empty / whitespace -> global chat (None).
+        assert_eq!(project_root_for_slug(root.path(), None), None);
+        assert_eq!(project_root_for_slug(root.path(), Some("")), None);
+        assert_eq!(project_root_for_slug(root.path(), Some("   ")), None);
+        // Slug whose dir does not exist -> None (no fabrication).
+        assert_eq!(project_root_for_slug(root.path(), Some("nope")), None);
+        // Unsafe slug (path traversal) -> None even if the path would resolve.
+        assert_eq!(project_root_for_slug(root.path(), Some("../etc")), None);
     }
 }
 
