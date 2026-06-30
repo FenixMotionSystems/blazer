@@ -956,6 +956,52 @@ impl App {
 }
 
 #[cfg(test)]
+mod tool_rejection_queue_drain_tests {
+    use crate::tui::App;
+    use blazer_core::command_queue::{CommandPriority, QueuedCommand};
+
+    // Regression check for a long-standing reported bug (blazer_pending_fixes,
+    // 2026-06-04): rejecting a tool queues the redirect text as a HIGH-priority
+    // QueuedCommand::UserMessage and sets status back to Ready, but the user
+    // observed the agent staying parked — needing a second manual message to
+    // "wake it up". Reading the current code: process_next_queued_command()
+    // only requires status == Ready (set synchronously by the rejection
+    // handler) and is called unconditionally at the top of every run-loop
+    // iteration — nothing here looked broken. This test exercises the REAL
+    // drain path end-to-end (not just the gating logic in isolation) to
+    // confirm rather than assume.
+    #[tokio::test]
+    async fn queued_user_message_drains_and_reaches_handle_submit() {
+        let mut app = App::default();
+        app.status = crate::tui::AppStatus::Ready;
+        app.command_queue.push(
+            QueuedCommand::UserMessage("No uses esa herramienta. test reason".into()),
+            CommandPriority::High,
+        );
+
+        app.process_next_queued_command().await;
+
+        assert!(
+            app.command_queue.is_empty(),
+            "the queued rejection-redirect message was never drained"
+        );
+        let reached_handle_submit = app
+            .active_session()
+            .map(|s| {
+                s.messages
+                    .iter()
+                    .any(|m| m.content.contains("No uses esa herramienta"))
+            })
+            .unwrap_or(false);
+        assert!(
+            reached_handle_submit,
+            "the queued message never reached handle_submit (pushed as a chat turn) \
+             — the agent would stay parked exactly as the user reported"
+        );
+    }
+}
+
+#[cfg(test)]
 mod routing_tests {
     use super::command_needs_async;
 
