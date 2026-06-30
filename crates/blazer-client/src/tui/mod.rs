@@ -564,6 +564,17 @@ impl App {
             } else {
                 AppStatus::Ready
             };
+            // These token counters are App-global (not per-session — there is no
+            // per-session backing store), so on switch we don't have the real
+            // count for the session we just switched to. Reset them like
+            // new_session() does: showing "unknown yet" (0, until this session's
+            // next turn) is honest; leaving the PREVIOUS session's stale count
+            // displayed (the bug — header froze at one session's token count
+            // while another ran far past it) is misleading.
+            self.last_input_tokens = 0;
+            self.last_output_tokens = 0;
+            self.last_response_tokens_used = 0;
+            self.update_context_caches();
         }
     }
 
@@ -1407,6 +1418,40 @@ fn open_image_externally(path: &str) {
         cmd.arg(path);
     }
     let _ = cmd.spawn();
+}
+
+#[cfg(test)]
+mod session_switch_token_counter_tests {
+    use super::{session_state, App};
+
+    // Regression for the frozen "ctx est" header bug: switching sessions left the
+    // PREVIOUS session's token counters on screen (they're App-global, not
+    // per-session), so a long-running session's count kept showing after
+    // switching to a different, idle/fresh session. new_session() already
+    // reset these; switch_to_session() didn't.
+    #[test]
+    fn switch_to_session_resets_global_token_counters() {
+        let mut app = App::default();
+        let other_id = "zzzz-other-session".to_string();
+        app.sessions.insert(
+            other_id.clone(),
+            session_state::TuiSessionState::new(other_id.clone()),
+        );
+
+        // Simulate session A having run a long turn.
+        app.last_input_tokens = 67_000;
+        app.last_output_tokens = 2_500;
+        app.last_response_tokens_used = 69_500;
+
+        // Sessions are sorted by id; the freshly-inserted "zzzz-..." id sorts
+        // after the uuid created by App::default(), so index 1 is the other one.
+        app.switch_to_session(1);
+
+        assert_eq!(app.active_session_id.as_deref(), Some(other_id.as_str()));
+        assert_eq!(app.last_input_tokens, 0, "stale input-token count from the previous session leaked into the header");
+        assert_eq!(app.last_output_tokens, 0, "stale output-token count from the previous session leaked into the header");
+        assert_eq!(app.last_response_tokens_used, 0, "stale response-token count from the previous session leaked into the header");
+    }
 }
 
 #[cfg(test)]
