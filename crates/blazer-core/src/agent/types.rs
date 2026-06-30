@@ -1,0 +1,122 @@
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+use crate::protocol::ToolResult;
+use crate::todo::TodoItem;
+use crate::tools::ToolExecution;
+use crate::PermissionMode;
+
+/// Decision returned by `wait_for_tool_approval`.
+pub(crate) enum ToolApprovalDecision {
+    /// User (or policy) approved — server should execute the tool.
+    Approved,
+    /// Client executed the tool locally and is providing the result.
+    ApprovedWithResult {
+        result: String,
+        is_error: bool,
+        approval_origin: Option<String>,
+    },
+    /// User rejected the tool.
+    Rejected,
+}
+
+#[async_trait]
+pub trait McpToolExecutor: Send + Sync {
+    async fn call_mcp_tool(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> anyhow::Result<String>;
+}
+
+// =============================================================================
+// State machine
+// =============================================================================
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentState {
+    Idle,
+    Processing,
+    AwaitingToolApproval { tool_id: String },
+    ExecutingTool { tool_id: String },
+    AwaitingUserInput,
+    Error { message: String },
+}
+
+// =============================================================================
+// Config
+// =============================================================================
+
+#[derive(Clone, Debug)]
+pub struct AgentConfig {
+    pub max_iterations: usize,
+    pub tool_timeout_seconds: u64,
+    pub auto_approve_read_only: bool,
+    pub ask_user_tool_enabled: bool,
+    pub permission_mode: PermissionMode,
+    /// Number of oracle consultations after which an escalation prompt is generated.
+    /// 0 = never escalate automatically.
+    pub oracle_escalation_threshold: u32,
+    pub skills_enabled: bool,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            // Per-batch iteration cap. The real governor is the context budget
+            // (see should_auto_continue_after_cap), so this is a high safety net,
+            // not a tight leash — capable models iterate over hundreds of tool
+            // calls without losing the thread.
+            max_iterations: 1000,
+            tool_timeout_seconds: 30,
+            auto_approve_read_only: true,
+            ask_user_tool_enabled: true,
+            permission_mode: PermissionMode::Default,
+            oracle_escalation_threshold: 3,
+            skills_enabled: true,
+        }
+    }
+}
+
+// =============================================================================
+// Misc types
+// =============================================================================
+
+#[derive(Debug, Clone)]
+pub enum AgentEvent {
+    StateChanged(AgentState),
+    ToolExecutionStarted(ToolExecution),
+    ToolExecutionCompleted {
+        tool_id: String,
+        result: ToolResult,
+    },
+    ToolApprovalRequested {
+        tool_id: String,
+        tool_name: String,
+    },
+    MessageGenerated(String),
+    Error(String),
+    PlanningStarted,
+    PlanReady {
+        plan: String,
+    },
+    PlanExecutionStarted,
+    SubAgentCompleted {
+        summary: String,
+        status: String,
+    },
+    AskUserQuestion {
+        question: String,
+        options: Vec<String>,
+        allow_freeform: bool,
+    },
+    TodoListUpdated(Vec<TodoItem>),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AskUserResponse {
+    pub question: String,
+    pub answer: String,
+    pub selected_option: Option<usize>,
+}

@@ -142,6 +142,11 @@ pub async fn launch_coder_job(
                 j.status = CoderJobStatus::Error {
                     message: e.to_string(),
                 };
+                // Drop the job's own sender so the broadcast channel actually
+                // closes once this scope ends — the WS forwarder only flips the
+                // UI out of "running" (CoderJobDone) on RecvError::Closed, and a
+                // sender kept alive in the job forever prevented that.
+                j.progress_tx = None;
             }
             // Signal completion to any subscriber
             let _ = tx_c.send(format!("[ERROR] {}", e));
@@ -424,6 +429,7 @@ async fn run_coder_job_pipeline(
             let mut w = state.coder_manager.jobs.write().await;
             if let Some(j) = w.get_mut(&job_id) {
                 j.status = CoderJobStatus::Cancelled;
+                j.progress_tx = None;
             }
         }
         let _ = progress_tx.send(
@@ -463,6 +469,7 @@ async fn run_coder_job_pipeline(
             j.status = CoderJobStatus::Done {
                 pr_url: pr_url.clone(),
             };
+            j.progress_tx = None;
         }
     }
     if let Some(url) = &pr_url {
@@ -500,6 +507,75 @@ fn git_auth_config(token: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_job(tx: broadcast::Sender<String>) -> CoderJob {
+        CoderJob {
+            id: "job-1".into(),
+            session_id: "sess-1".into(),
+            repo: "owner/repo".into(),
+            base_branch: "main".into(),
+            agent_branch: "blazer-auto-x".into(),
+            status: CoderJobStatus::Running,
+            created_at: Utc::now(),
+            progress_tx: Some(tx),
+            cancel: None,
+            injection_tx: None,
+            host_tx: None,
+        }
+    }
+
+    // Regression for the "stuck on running forever" bug: the WS forwarder
+    // (main.rs) only flips the UI out of "running" via CoderJobDone when the
+    // progress broadcast channel reports RecvError::Closed, i.e. every sender
+    // clone is gone. A clone kept alive in CoderJob.progress_tx forever (as it
+    // was before this fix) meant the channel never closed.
+    #[tokio::test]
+    async fn clearing_job_progress_tx_closes_the_channel_once_other_clones_drop() {
+        let (tx, mut rx) = broadcast::channel::<String>(8);
+        let mut job = sample_job(tx.clone());
+        // Simulate the pipeline's own short-lived clone (tx_c / the function-local
+        // `progress_tx` parameter) still being alive at this instant.
+        let pipeline_clone = tx.clone();
+        drop(tx); // the original, already dropped by the time the job map holds it
+
+        // Terminal transition: set status + clear the job's own sender, as the
+        // fix does at every CoderJobStatus::{Done,Error,Cancelled} call site.
+        job.status = CoderJobStatus::Done { pr_url: None };
+        job.progress_tx = None;
+
+        // The pipeline's transient clone is still alive -> channel not closed yet.
+        drop(job); // job.progress_tx already None; dropping the job is a no-op here
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+
+        // Once that last clone drops too (end of the pipeline/spawn scopes), the
+        // channel closes and a pending recv resolves to Closed.
+        drop(pipeline_clone);
+        let result = rx.recv().await;
+        assert!(matches!(
+            result,
+            Err(tokio::sync::broadcast::error::RecvError::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn leaving_job_progress_tx_set_keeps_the_channel_open_forever() {
+        // Sanity check that documents the bug this fix closes: if the job's own
+        // sender clone is NEVER cleared, recv() never sees Closed even after every
+        // other clone is gone — the symptom the user saw (coder/builder stuck on
+        // "running" after the agent actually finished).
+        let (tx, mut rx) = broadcast::channel::<String>(8);
+        let _job = sample_job(tx.clone());
+        drop(tx);
+        // `_job` (and its progress_tx clone) is still alive in this scope — the
+        // bug: nothing ever clears it, so a sender always remains.
+        let result = tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await;
+        // Times out: recv() would block forever, never observing Closed, because
+        // `job` (and its progress_tx clone) is still alive in this scope.
+        assert!(result.is_err(), "recv() should still be pending");
+    }
 
     #[test]
     fn git_auth_config_scopes_header_to_github_and_carries_token() {

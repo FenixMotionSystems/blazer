@@ -1,0 +1,984 @@
+use super::*;
+
+impl App {
+    pub(crate) fn handle_command(&mut self, cmd: &str) {
+        let parts: Vec<&str> = cmd.split_whitespace().collect();
+        let command = parts.first().copied().unwrap_or("");
+
+        match command {
+            "/clear" | "/c" => {
+                if let Some(s) = self.active_session_mut() {
+                    s.messages.clear();
+                    s.streaming_response = None;
+                }
+                self.last_response_tokens_used = 0;
+                self.push_system_message("Buffer visual limpiado. El agente conserva su contexto.");
+            }
+            "/new" | "/n" => {
+                self.start_new_session(Some("Sesión nueva lista."));
+            }
+            "/compact" | "/cmp" => {
+                self.command_queue.push(
+                    QueuedCommand::SlashCommand(cmd.to_string()),
+                    CommandPriority::High,
+                );
+            }
+            "/mode" | "/m" => {
+                let msg = match parts.get(1) {
+                    Some(&"ask") | Some(&"plan") | Some(&"auto") | Some(&"edit")
+                    | Some(&"question") | Some(&"chat") => {
+                        let icons = [
+                            ("chat", "💬 chat con autoaprobación según tool_permissions"),
+                            ("ask", "✋ pide confirmación UI para cada tool"),
+                            (
+                                "edit",
+                                "✍ lecturas y ediciones automáticas; bash/git con revisión UI",
+                            ),
+                            ("auto", "⚡ bypass permissions"),
+                            ("plan", "📋 solo lectura y planificación"),
+                        ];
+                        let new_mode = if parts[1] == "question" {
+                            "chat"
+                        } else {
+                            parts[1]
+                        };
+                        if let Some(s) = self.active_session_mut() {
+                            s.mode = new_mode.to_string();
+                        }
+                        let desc = icons
+                            .iter()
+                            .find(|(n, _)| *n == new_mode)
+                            .map(|(_, d)| *d)
+                            .unwrap_or("");
+                        format!("Modo activado: {}  —  {}", self.display_mode_name(), desc)
+                    }
+                    Some(other) => format!(
+                        "Modo '{}' inválido. Opciones: chat | ask | edit | auto | plan",
+                        other
+                    ),
+                    None => {
+                        self.open_mode_picker();
+                        String::new()
+                    }
+                };
+                if !msg.trim().is_empty() {
+                    if let Some(s) = self.active_session_mut() {
+                        s.messages.push(ChatMessage {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            role: MessageRole::System,
+                            content: msg,
+                            thinking: None,
+                            tools: vec![],
+                            attachments: vec![],
+                            timestamp: chrono::Local::now().into(),
+                        });
+                    }
+                }
+            }
+            "/model" | "/lm" => {
+                let msg = match parts.get(1) {
+                    Some(model) if !model.trim().is_empty() => {
+                        self.set_model_for_current_connection(model.trim())
+                    }
+                    _ => self.open_model_picker(),
+                };
+                self.push_system_message(msg);
+            }
+            "/effort" | "/e" => {
+                let msg = match parts.get(1).copied() {
+                    Some(value) if !value.trim().is_empty() => {
+                        self.set_reasoning_effort_for_current_connection(Some(value))
+                    }
+                    _ => self.open_effort_picker(),
+                };
+                self.push_system_message(msg);
+            }
+            "/provider" | "/p" => {
+                let connection_mode = Self::resolved_connection_mode();
+                let msg = match (connection_mode.as_str(), parts.get(1).copied()) {
+                    ("server", None) => self.open_provider_picker(),
+                    ("server", Some("models")) => {
+                        let server_url = Self::resolved_server_url();
+                        let active_provider_id = self
+                            .server_backend_state
+                            .as_ref()
+                            .map(|state| state.active_provider_id.clone())
+                            .or_else(|| {
+                                self.refresh_server_backend_state()
+                                    .ok()
+                                    .map(|state| state.active_provider_id)
+                            });
+                        match active_provider_id
+                            .ok_or_else(|| {
+                                "No se pudo resolver el provider activo del server.".to_string()
+                            })
+                            .and_then(|provider_id| {
+                                Self::refresh_server_backend_models(&server_url, &provider_id)
+                                    .or_else(|_| Self::fetch_server_backend_state(&server_url))
+                            }) {
+                            Ok(state) => {
+                                self.update_server_backend_cache(state.clone());
+                                if let Some(provider) = state
+                                    .providers
+                                    .iter()
+                                    .find(|provider| provider.id == state.active_provider_id)
+                                {
+                                    let preview = provider
+                                        .models
+                                        .iter()
+                                        .take(30)
+                                        .map(|model| format!("  - {}", model))
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    let suffix = if provider.models.len() > 30 {
+                                        format!("\n  … y {} más", provider.models.len() - 30)
+                                    } else {
+                                        String::new()
+                                    };
+                                    format!(
+                                        "Modelos anunciados por {}\nBase URL: {}\n{}{}\n\nUsa /model <id> para activar uno.",
+                                        provider_kind_label(&provider.provider),
+                                        provider.base_url,
+                                        preview,
+                                        suffix
+                                    )
+                                } else {
+                                    "No se encontró el provider activo en la respuesta del server."
+                                        .into()
+                                }
+                            }
+                            Err(error) => {
+                                format!("No se pudieron leer los modelos del server: {}", error)
+                            }
+                        }
+                    }
+                    ("server", Some("oracle")) => {
+                        let server_url = Self::resolved_server_url();
+                        let oracle_id = parts.get(2).copied();
+                        let current = self
+                            .server_backend_state
+                            .as_ref()
+                            .and_then(|s| s.configured_oracle_provider_id.clone());
+                        let available = self
+                            .server_backend_state
+                            .as_ref()
+                            .map(|s| {
+                                s.providers
+                                    .iter()
+                                    .map(|p| format!("  • {} ({})", p.label, p.id))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                            .unwrap_or_default();
+                        match oracle_id {
+                            None => {
+                                let status = match current {
+                                    Some(ref id) => format!("Oracle provider: {}", id),
+                                    None => {
+                                        "Oracle provider: no configurado (deshabilitado)".into()
+                                    }
+                                };
+                                if available.is_empty() {
+                                    status
+                                } else {
+                                    format!(
+                                        "{}\n\nProviders disponibles:\n{}\n\n/provider oracle <id>  — activar\n/provider oracle clear — deshabilitar",
+                                        status, available
+                                    )
+                                }
+                            }
+                            Some("clear") | Some("none") | Some("disable") => {
+                                match Self::update_server_backend_routes(&server_url, None) {
+                                    Ok(updated) => {
+                                        self.update_server_backend_cache(updated);
+                                        "Oracle provider deshabilitado.".into()
+                                    }
+                                    Err(error) => {
+                                        format!("No se pudo deshabilitar el oracle: {}", error)
+                                    }
+                                }
+                            }
+                            Some(id) if !id.trim().is_empty() => {
+                                match Self::update_server_backend_routes(
+                                    &server_url,
+                                    Some(id.trim()),
+                                ) {
+                                    Ok(updated) => {
+                                        self.update_server_backend_cache(updated.clone());
+                                        let configured = updated
+                                            .configured_oracle_provider_id
+                                            .as_deref()
+                                            .unwrap_or(id.trim());
+                                        format!("Oracle provider configurado: {}", configured)
+                                    }
+                                    Err(error) => {
+                                        format!("No se pudo configurar el oracle: {}", error)
+                                    }
+                                }
+                            }
+                            _ => {
+                                "Usa /provider oracle <provider_id> o /provider oracle clear".into()
+                            }
+                        }
+                    }
+                    ("server", Some("api-key")) => {
+                        let api_key = parts.iter().skip(2).copied().collect::<Vec<_>>().join(" ");
+                        if api_key.trim().is_empty() {
+                            "Usa /provider api-key <token|clear>".to_string()
+                        } else {
+                            let server_url = Self::resolved_server_url();
+                            let provider_id = self
+                                .server_backend_state
+                                .as_ref()
+                                .map(|state| state.active_provider_id.clone())
+                                .or_else(|| {
+                                    self.refresh_server_backend_state()
+                                        .ok()
+                                        .map(|state| state.active_provider_id)
+                                });
+                            match provider_id {
+                                Some(provider_id) => {
+                                    let key = if matches!(
+                                        api_key.trim().to_lowercase().as_str(),
+                                        "clear" | "none" | "remove"
+                                    ) {
+                                        ""
+                                    } else {
+                                        api_key.trim()
+                                    };
+                                    match Self::update_server_backend_api_key(
+                                        &server_url,
+                                        &provider_id,
+                                        key,
+                                    ) {
+                                        Ok(()) => {
+                                            if let Ok(updated) = self.refresh_server_backend_state()
+                                            {
+                                                self.update_server_backend_cache(updated);
+                                            }
+                                            if key.is_empty() {
+                                                format!(
+                                                    "API key eliminada del provider '{}'.",
+                                                    provider_id
+                                                )
+                                            } else {
+                                                format!(
+                                                    "API key actualizada para el provider '{}'.",
+                                                    provider_id
+                                                )
+                                            }
+                                        }
+                                        Err(error) => {
+                                            format!("No se pudo actualizar la API key: {}", error)
+                                        }
+                                    }
+                                }
+                                None => "No se pudo resolver el provider activo del server.".into(),
+                            }
+                        }
+                    }
+                    ("server", Some("disconnect" | "remove")) => {
+                        let server_url = Self::resolved_server_url();
+                        let provider_id = parts
+                            .get(2)
+                            .map(|value| value.trim().to_string())
+                            .filter(|value| !value.is_empty())
+                            .or_else(|| {
+                                self.server_backend_state
+                                    .as_ref()
+                                    .map(|state| state.active_provider_id.clone())
+                            })
+                            .or_else(|| {
+                                self.refresh_server_backend_state()
+                                    .ok()
+                                    .map(|state| state.active_provider_id)
+                            });
+                        match provider_id {
+                            Some(provider_id) => {
+                                match Self::remove_server_provider(&server_url, &provider_id) {
+                                    Ok(updated) => {
+                                        self.update_server_backend_cache(updated);
+                                        format!(
+                                            "Provider '{}' desconectado del server.",
+                                            provider_id
+                                        )
+                                    }
+                                    Err(error) => {
+                                        format!(
+                                            "No se pudo desconectar '{}': {}",
+                                            provider_id, error
+                                        )
+                                    }
+                                }
+                            }
+                            None => "No se pudo resolver el provider a desconectar.".into(),
+                        }
+                    }
+                    ("server", Some(provider_id)) if !provider_id.trim().is_empty() => {
+                        let server_url = Self::resolved_server_url();
+                        match Self::select_server_backend(&server_url, provider_id.trim(), None) {
+                            Ok(updated) => {
+                                self.update_server_backend_cache(updated.clone());
+                                let _ = self.remember_server_backend_selection(
+                                    &updated.active_provider_id,
+                                    updated.active_model.as_deref(),
+                                );
+                                format!(
+                                    "Provider activo en server: {}\nModelo: {}",
+                                    Self::server_provider_display_name(&updated),
+                                    updated.active_model.unwrap_or_else(|| "—".into())
+                                )
+                            }
+                            Err(error) => {
+                                format!("No se pudo cambiar el provider del server: {}", error)
+                            }
+                        }
+                    }
+                    (_, None) => self.open_provider_picker(),
+                    (_, Some("models")) => match Self::active_provider_config() {
+                        Ok(provider_config) => {
+                            match tokio::task::block_in_place(|| {
+                                tokio::runtime::Handle::current()
+                                    .block_on(fetch_openai_compat_models(&provider_config))
+                            }) {
+                                Ok(models) => {
+                                    let preview = models
+                                        .iter()
+                                        .take(20)
+                                        .map(|model| format!("  - {}", model))
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    let suffix = if models.len() > 20 {
+                                        format!("\n  … y {} más", models.len() - 20)
+                                    } else {
+                                        String::new()
+                                    };
+                                    format!(
+                                        "Modelos disponibles en {}:\n{}{}\n\nUsa /model <id> para cambiar.",
+                                        provider_config.base_url,
+                                        preview,
+                                        suffix
+                                    )
+                                }
+                                Err(error) => {
+                                    format!("No se pudieron consultar modelos: {}", error)
+                                }
+                            }
+                        }
+                        Err(error) => format!("Configura primero el provider: {}", error),
+                    },
+                    (_, Some("endpoint")) | (_, Some("base-url")) => {
+                        let endpoint = parts.iter().skip(2).copied().collect::<Vec<_>>().join(" ");
+                        if endpoint.trim().is_empty() {
+                            "Usa /provider endpoint <url>".to_string()
+                        } else {
+                            match self.update_client_connection(|connection| {
+                                connection.mode = Some("direct".into());
+                                connection.base_url = Some(endpoint.trim().to_string());
+                            }) {
+                                Ok(path) => {
+                                    format!(
+                                        "Endpoint directo guardado en {}: {}",
+                                        path,
+                                        endpoint.trim()
+                                    )
+                                }
+                                Err(error) => {
+                                    format!("No se pudo guardar el endpoint: {}", error)
+                                }
+                            }
+                        }
+                    }
+                    (_, Some("api-key")) => {
+                        let api_key = parts.iter().skip(2).copied().collect::<Vec<_>>().join(" ");
+                        if api_key.trim().is_empty() {
+                            "Usa /provider api-key <token>".to_string()
+                        } else {
+                            match Self::current_client_connection() {
+                                Err(error) => {
+                                    format!("No se pudo leer la config actual: {}", error)
+                                }
+                                Ok(connection) => {
+                                    if let Some(provider_id) = connection
+                                        .provider
+                                        .clone()
+                                        .filter(|value| !value.trim().is_empty())
+                                    {
+                                        let auth_namespace = connection
+                                            .auth_namespace
+                                            .clone()
+                                            .unwrap_or_else(|| "tui".into());
+                                        let result = if matches!(
+                                            api_key.trim().to_lowercase().as_str(),
+                                            "clear" | "none" | "remove"
+                                        ) {
+                                            remove_provider_credential(
+                                                &auth_namespace,
+                                                &provider_id,
+                                            )
+                                        } else {
+                                            store_provider_api_key(
+                                                &auth_namespace,
+                                                &provider_id,
+                                                api_key.trim(),
+                                            )
+                                        };
+
+                                        match result {
+                                            Ok(auth_path) => {
+                                                match self.update_client_connection(|connection| {
+                                                    connection.mode = Some("direct".into());
+                                                    connection.api_key = None;
+                                                    connection.api_key_env = None;
+                                                }) {
+                                                    Ok(config_path) => {
+                                                        if matches!(
+                                                            api_key.trim().to_lowercase().as_str(),
+                                                            "clear" | "none" | "remove"
+                                                        ) {
+                                                            format!(
+                                                        "Credencial eliminada de {} para {}. Config actualizada en {}",
+                                                        auth_path.display(),
+                                                        provider_id,
+                                                        config_path
+                                                    )
+                                                        } else {
+                                                            format!(
+                                                        "API key guardada en {} bajo {}:{} y activada desde {}",
+                                                        auth_path.display(),
+                                                        auth_namespace,
+                                                        provider_id,
+                                                        config_path
+                                                    )
+                                                        }
+                                                    }
+                                                    Err(error) => {
+                                                        format!("La credencial se guardó en {}, pero no se pudo actualizar la config: {}", auth_path.display(), error)
+                                                    }
+                                                }
+                                            }
+                                            Err(error) => {
+                                                format!("No se pudo guardar la API key: {}", error)
+                                            }
+                                        }
+                                    } else {
+                                        "Configura primero /provider <id> antes de guardar la API key."
+                                            .to_string()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (_, Some("api-key-env")) => match parts.get(2) {
+                        Some(var_name) if !var_name.trim().is_empty() => {
+                            match self.update_client_connection(|connection| {
+                                connection.mode = Some("direct".into());
+                                connection.api_key = None;
+                                connection.api_key_env = Some(var_name.trim().to_string());
+                            }) {
+                                Ok(path) => format!(
+                                    "API key via env var {} guardada en {}",
+                                    var_name.trim(),
+                                    path
+                                ),
+                                Err(error) => {
+                                    format!("No se pudo guardar api_key_env: {}", error)
+                                }
+                            }
+                        }
+                        _ => "Usa /provider api-key-env <ENV_VAR>".to_string(),
+                    },
+                    (_, Some("remote")) => match (parts.get(2), parts.get(3)) {
+                        (Some(provider), Some(api_key))
+                            if !provider.trim().is_empty() && !api_key.trim().is_empty() =>
+                        {
+                            let provider_trimmed = provider.trim().to_string();
+                            let catalog = std::env::current_dir().ok().and_then(|cwd| {
+                                resolve_direct_provider(Some(&cwd), &provider_trimmed)
+                            });
+                            let auth_namespace = Self::current_client_connection()
+                                .ok()
+                                .and_then(|connection| connection.auth_namespace)
+                                .unwrap_or_else(|| "tui".into());
+                            match store_provider_api_key(&auth_namespace, &provider_trimmed, api_key.trim()) {
+                                Ok(auth_path) => match self.update_client_connection(|connection| {
+                                    connection.mode = Some("direct".into());
+                                    connection.provider = Some(provider_trimmed.clone());
+                                    connection.api_key = None;
+                                    connection.api_key_env = None;
+                                    if let Some(entry) = catalog {
+                                        connection.base_url = Some(entry.base_url);
+                                        if connection
+                                            .model
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|value| !value.is_empty())
+                                            .is_none()
+                                        {
+                                            connection.model = entry.default_model;
+                                            connection.model_name = None;
+                                        }
+                                    }
+                                }) {
+                                    Ok(config_path) => format!(
+                                        "Provider remoto {} guardado en {} y credencial almacenada en {} bajo {}:{}",
+                                        provider.trim(),
+                                        config_path,
+                                        auth_path.display(),
+                                        auth_namespace,
+                                        provider_trimmed
+                                    ),
+                                    Err(error) => {
+                                        format!("La credencial se guardó en {}, pero no se pudo actualizar la config: {}", auth_path.display(), error)
+                                    }
+                                },
+                                Err(error) => {
+                                    format!("No se pudo guardar provider remoto: {}", error)
+                                }
+                            }
+                        }
+                        _ => "Usa /provider remote <provider> <api-key>".to_string(),
+                    },
+                    (_, Some("local")) => match parts.get(2) {
+                        Some(provider) if !provider.trim().is_empty() => {
+                            let provider_trimmed = provider.trim().to_string();
+                            let catalog = std::env::current_dir().ok().and_then(|cwd| {
+                                resolve_direct_provider(Some(&cwd), &provider_trimmed)
+                            });
+                            match self.update_client_connection(|connection| {
+                                connection.mode = Some("direct".into());
+                                connection.provider = Some(provider_trimmed.clone());
+                                connection.api_key = None;
+                                if let Some(entry) = catalog {
+                                    connection.base_url = Some(entry.base_url);
+                                    if connection
+                                        .model
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|value| !value.is_empty())
+                                        .is_none()
+                                    {
+                                        connection.model = entry.default_model;
+                                        connection.model_name = None;
+                                    }
+                                }
+                            }) {
+                                Ok(path) => format!(
+                                    "Provider local {} guardado en {}",
+                                    provider.trim(),
+                                    path
+                                ),
+                                Err(error) => {
+                                    format!("No se pudo guardar provider local: {}", error)
+                                }
+                            }
+                        }
+                        _ => "Usa /provider local <provider>".to_string(),
+                    },
+                    (_, Some(provider_name)) => {
+                        let provider_trimmed = provider_name.trim().to_string();
+                        let catalog = std::env::current_dir()
+                            .ok()
+                            .and_then(|cwd| resolve_direct_provider(Some(&cwd), &provider_trimmed));
+                        match self.update_client_connection(|connection| {
+                            connection.mode = Some("direct".into());
+                            connection.provider = Some(provider_trimmed.clone());
+                            if let Some(entry) = catalog {
+                                connection.base_url = Some(entry.base_url);
+                                if connection
+                                    .api_key
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|value| !value.is_empty())
+                                    .is_none()
+                                    && connection
+                                        .api_key_env
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|value| !value.is_empty())
+                                        .is_none()
+                                {
+                                    connection.api_key_env = entry.api_key_env;
+                                }
+                                if connection
+                                    .model
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|value| !value.is_empty())
+                                    .is_none()
+                                {
+                                    connection.model = entry.default_model;
+                                    connection.model_name = None;
+                                }
+                            }
+                        }) {
+                            Ok(path) => format!(
+                                "Provider activo: {}  —  guardado en {}",
+                                provider_name.trim(),
+                                path
+                            ),
+                            Err(error) => format!("No se pudo guardar el provider: {}", error),
+                        }
+                    }
+                };
+                if let Some(s) = self.active_session_mut() {
+                    s.messages.push(ChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::System,
+                        content: msg,
+                        thinking: None,
+                        tools: vec![],
+                        attachments: vec![],
+                        timestamp: chrono::Local::now().into(),
+                    });
+                }
+            }
+            "/apiformat" | "/af" => {
+                let msg = match parts.get(1).copied() {
+                    Some(fmt) if matches!(fmt.to_lowercase().as_str(), "openai" | "anthropic") => {
+                        let fmt_lower = fmt.to_lowercase();
+                        match self.update_client_connection(|connection| {
+                            connection.api_format = Some(fmt_lower.clone());
+                        }) {
+                            Ok(path) => {
+                                format!("Formato de API: {}  —  guardado en {}", fmt_lower, path)
+                            }
+                            Err(error) => format!("No se pudo guardar el formato: {}", error),
+                        }
+                    }
+                    Some(other) => format!(
+                        "Formato '{}' desconocido. Opciones: openai | anthropic",
+                        other
+                    ),
+                    None => {
+                        let current = Self::resolved_api_format();
+                        format!(
+                            "Formato actual: {}  —  Usa /apiformat openai o /apiformat anthropic",
+                            current
+                        )
+                    }
+                };
+                self.push_system_message(msg);
+            }
+            "/server" | "/srv" => {
+                let msg = match parts.get(1).copied() {
+                    Some("direct") | Some("off") | Some("disable") => {
+                        match self.update_client_connection(|connection| {
+                            connection.mode = Some("direct".into());
+                        }) {
+                            Ok(path) => {
+                                self.clear_server_backend_cache();
+                                self.status = if Self::llm_from_env().is_ok() {
+                                    AppStatus::Ready
+                                } else {
+                                    AppStatus::Error(
+                                        "Crea blazer-client.toml, ~/.blazer/client.toml o blazer-server.toml"
+                                            .to_string(),
+                                    )
+                                };
+                                format!("Modo directo activado  —  guardado en {}", path)
+                            }
+                            Err(error) => format!("No se pudo cambiar a modo directo: {}", error),
+                        }
+                    }
+                    Some(url) if !url.trim().is_empty() => {
+                        match self.update_client_connection(|connection| {
+                            connection.mode = Some("server".into());
+                            connection.server_url = Some(url.trim().to_string());
+                        }) {
+                            Ok(path) => {
+                                let refresh_note = match self.refresh_server_backend_state() {
+                                    Ok(state) => {
+                                        format!(
+                                            "\nBackend: {}\nModelo: {}",
+                                            Self::server_provider_display_name(&state),
+                                            state.active_model.unwrap_or_else(|| "—".into())
+                                        )
+                                    }
+                                    Err(error) => {
+                                        self.clear_server_backend_cache();
+                                        format!(
+                                            "\nNo se pudo leer el backend ahora mismo: {}",
+                                            error
+                                        )
+                                    }
+                                };
+                                format!(
+                                    "Modo server activado\nserver_url: {}\nconfig: {}\nWS chat: {}{}",
+                                    url.trim(),
+                                    path,
+                                    Self::server_chat_ws_url(url.trim()),
+                                    refresh_note
+                                )
+                            }
+                            Err(error) => format!("No se pudo guardar server_url: {}", error),
+                        }
+                    }
+                    _ => match Self::load_client_toml_for_write() {
+                        Ok((path, config)) => {
+                            let connection = config.connection.unwrap_or_default();
+                            let server_url = connection
+                                .server_url
+                                .unwrap_or_else(|| "http://localhost:8080".into());
+                            let mode = connection.mode.unwrap_or_else(|| "direct".into());
+                            format!(
+                                "Modo de conexion: {}\nserver_url: {}\nws: {}\nfile: {}\nUsa /server <http://host:8080> para ir por server o /server direct para volver a directo.",
+                                mode,
+                                server_url,
+                                Self::server_chat_ws_url(&server_url),
+                                path.display()
+                            )
+                        }
+                        Err(error) => format!("No se pudo leer server_url: {}", error),
+                    },
+                };
+                if let Some(s) = self.active_session_mut() {
+                    s.messages.push(ChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::System,
+                        content: msg,
+                        thinking: None,
+                        tools: vec![],
+                        attachments: vec![],
+                        timestamp: chrono::Local::now().into(),
+                    });
+                }
+            }
+            "/thinking" | "/t" => {
+                if let Some(s) = self.active_session_mut() {
+                    s.show_thinking = !s.show_thinking;
+                }
+            }
+            "/attach" | "/att" => {
+                let path_arg = parts.get(1).copied();
+                match attach_image(path_arg) {
+                    Ok(path) => {
+                        if let Some(s) = self.active_session_mut() {
+                            s.pending_images
+                                .push(blazer_common::llm::ImageAttachment::from_path(path));
+                        }
+                    }
+                    Err(e) => self.push_system_message(e),
+                }
+            }
+            "/sessions" | "/ls" => {
+                let message = self.open_session_picker();
+                if !message.trim().is_empty() {
+                    self.push_system_message(message);
+                }
+            }
+            "/revert" | "/rv" => {
+                if let Err(error) = self.open_revert_picker() {
+                    self.push_system_message(error);
+                }
+            }
+            "/agents" | "/ag" => {
+                match (parts.get(1).copied(), parts.get(2).copied()) {
+                    (Some("new"), _) => {
+                        self.open_agents_list();
+                        self.open_agent_new_from_list();
+                    }
+                    (Some("delete"), Some(name)) => {
+                        let name = name.to_string();
+                        let path = crate::tui::agents_config_io::config_path();
+                        match crate::tui::agents_config_io::remove_profile_from_path(&path, &name) {
+                            Ok(()) => self.push_system_message(format!(
+                                "Profile '{}' deleted from {}",
+                                name,
+                                path.display()
+                            )),
+                            Err(e) => self.push_system_message(format!("/agents delete: {}", e)),
+                        }
+                    }
+                    _ => self.open_agents_list(),
+                }
+            }
+            "/ask" | "/a" => {
+                match parse_ask_command(cmd) {
+                    Ok((profile, question)) => {
+                        let message = build_ask_message(&profile, &question);
+                        let priority = if matches!(
+                            self.status,
+                            AppStatus::Generating | AppStatus::WaitingApproval
+                        ) {
+                            CommandPriority::Normal
+                        } else {
+                            CommandPriority::High
+                        };
+                        self.command_queue
+                            .push(QueuedCommand::UserMessage(message), priority);
+                    }
+                    Err(error) => self.push_system_message(error),
+                }
+            }
+            "/computer-use" | "/cu" => {
+                if blazer_core::tools::computer_use::is_computer_use_enabled() {
+                    blazer_core::tools::computer_use::disable_computer_use();
+                    self.push_system_message(
+                        "Computer-use tools DISABLED (screenshot, mouse, keyboard).".to_string(),
+                    );
+                } else {
+                    blazer_core::tools::computer_use::enable_computer_use();
+                    self.push_system_message(
+                        "Computer-use tools ENABLED (screenshot, mouse, keyboard).".to_string(),
+                    );
+                }
+            }
+            "/browser" | "/br" => {
+                if blazer_core::tools::browser::is_browser_enabled() {
+                    blazer_core::tools::browser::disable_browser();
+                    self.push_system_message("Browser tools DISABLED.".to_string());
+                } else {
+                    blazer_core::tools::browser::enable_browser();
+                    self.push_system_message(
+                        "Browser tools ENABLED (browser_open, browser_screenshot, browser_click, …).".to_string(),
+                    );
+                }
+            }
+            "/exa" => {
+                use crate::tui::utils::{mask_secret, parse_exa_command, ExaCommand};
+                let namespace = Self::current_client_connection()
+                    .ok()
+                    .and_then(|connection| connection.auth_namespace)
+                    .unwrap_or_else(|| "tui".to_string());
+                match parse_exa_command(cmd) {
+                    ExaCommand::Set(key) => {
+                        match blazer_common::store_provider_api_key(
+                            &namespace,
+                            blazer_common::EXA_PROVIDER_ID,
+                            key.trim(),
+                        ) {
+                            Ok(_) => self.push_system_message(format!(
+                                "Exa key guardada ({}). Aplica en el próximo turno.",
+                                mask_secret(&key)
+                            )),
+                            Err(e) => self.push_system_message(format!(
+                                "No se pudo guardar la Exa key: {}",
+                                e
+                            )),
+                        }
+                    }
+                    ExaCommand::Clear => {
+                        match blazer_common::remove_provider_credential(
+                            &namespace,
+                            blazer_common::EXA_PROVIDER_ID,
+                        ) {
+                            Ok(_) => self.push_system_message("Exa key borrada.".to_string()),
+                            Err(e) => self.push_system_message(format!(
+                                "No se pudo borrar la Exa key: {}",
+                                e
+                            )),
+                        }
+                    }
+                    ExaCommand::Status => {
+                        let namespaces =
+                            blazer_common::auth_lookup_namespaces(Some(namespace.as_str()));
+                        let configured = blazer_common::resolve_provider_api_key(
+                            &namespaces,
+                            blazer_common::EXA_PROVIDER_ID,
+                        )
+                        .is_some()
+                            || std::env::var("EXA_API_KEY")
+                                .ok()
+                                .filter(|v| !v.trim().is_empty())
+                                .is_some();
+                        let status = if configured {
+                            "configurada"
+                        } else {
+                            "sin configurar"
+                        };
+                        self.push_system_message(format!(
+                            "Exa: {}.  Uso: /exa <api-key>  |  /exa clear",
+                            status
+                        ));
+                    }
+                }
+            }
+            "/help" | "/h" | "/?" => {
+                let mode_name = {
+                    let n = self.display_mode_name();
+                    n
+                };
+                let content = format!(
+                        "Comandos:\n\
+                        /clear /c      — Limpiar buffer visual (el agente conserva su contexto)\n\
+                        /new /n        — Crear una sesión nueva (pide confirmación si hay mensajes)\n\
+                         /sessions /ls  — Abrir selector de sesiones guardadas\n\
+                         /compact /cmp  — Compactar historial y saltar de sesión\n\
+                         /mcp ...       — Hub MCP con picker, registry y acciones del server\n\
+                         /mode [modo]   — Cambiar modo o abrir el picker (actual: {})\n\
+                          /model <id>    — Cambiar modelo LLM en caliente\n\
+                          /effort [nivel] — Ver/cambiar thinking effort (auto|minimal|low|medium|high|max)\n\
+                          /provider      — Abrir selector de providers\n\
+                         /provider ...  — Configurar provider / credenciales\n\
+                         /provider models — Listar modelos del provider activo\n\
+                         /provider api-key <token|clear> — Cambiar la key del provider activo\n\
+                         /provider disconnect [id] — Desconectar un provider del server\n\
+                         /provider oracle [id|clear] — Ver/cambiar oracle provider (server mode)\n\
+                         /server <url>  — Guardar URL del blazer-server\n\
+                         /login <user> <pass> — Iniciar sesión en el blazer-server (guarda el JWT)\n\
+                         /link [slug]   — Vincular el proyecto a un slug remoto (sin arg: lista slugs; /link clear desvincula)\n\
+                         /sync ...      — list | pull <ids|all> | push <ids|all> de sesiones con el slug vinculado\n\
+                         /thinking /t   — Toggle pensamiento\n\
+                         /attach /att   — Adjuntar imagen del portapapeles\n\
+                         /attach <ruta> — Adjuntar imagen desde ruta de archivo\n\
+                         /revert /rv    — Restaurar archivos a un snapshot anterior\n\
+                         /ask /a <profile> <pregunta> — Consultar a un oráculo (subagente) sin escribir la tool call\n\
+                         /computer-use /cu — Toggle computer-use tools (screenshot, mouse, keyboard); también --computer-use al lanzar\n\
+                         /browser /br      — Toggle browser tools (headed Chromium automation); también --browser al lanzar\n\
+                         /help /h /?    — Este mensaje\n\
+                         /rename <title> — Renombrar la sesión actual (fijo, no se sobreescribe)\n\n\
+                         Modos:\n\
+                         chat           — Según tool_permissions.json\n\
+                         ask            — Pide confirmación UI para cada herramienta\n\
+                         edit           — Lecturas y ediciones automáticas; bash/git con revisión UI\n\
+                         auto           — Bypass permissions\n\
+                         plan           — Solo lectura y planificación\n\n\
+                         Atajos:\n\
+                         Ctrl+C         — Salir\n\
+                         Esc            — Cerrar modal / menu / cancelar approval\n\
+                         ↑↓             — Navegar menu\n\
+                         1/2/3          — Aprobar / Aprobar sesión / Denegar tool\n\
+                         Alt+W          — Vista de sub-agentes (grid) / volver\n\
+                         Shift+Tab      — Ciclar entre paneles de sub-agentes",
+                         mode_name
+                      );
+                self.push_system_message(content);
+            }
+            "/rename" | "/rn" => {
+                let new_title = if parts.len() > 1 {
+                    parts[1..].join(" ")
+                } else {
+                    String::new()
+                };
+                let new_title = new_title.trim().to_string();
+                if new_title.is_empty() {
+                    self.push_system_message("Uso: /rename <nuevo título>".to_string());
+                } else if let Some(s) = self.active_session_mut() {
+                    let session_id = s.id.clone();
+                    let store_dir = Self::local_sessions_dir();
+                    match blazer_core::SessionStore::new_in_dir(&store_dir, &session_id) {
+                        Ok(mut store) => {
+                            if let Err(e) = store.append_locked_title(&new_title) {
+                                self.push_system_message(format!(
+                                    "No se pudo guardar el título: {}",
+                                    e
+                                ));
+                            } else {
+                                if let Some(ref mut session) = s.session {
+                                    session.title = Some(new_title.clone());
+                                }
+                                self.push_system_message(format!("Título fijado: {}", new_title));
+                            }
+                        }
+                        Err(e) => {
+                            self.push_system_message(format!("No se pudo abrir la sesión: {}", e));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.save_history();
+    }
+}

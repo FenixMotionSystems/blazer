@@ -1,0 +1,613 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use blazer_common::llm::{ChatMessage, LlmProvider};
+
+use crate::agent_profile::PermissionMode;
+use crate::compaction::CompactionConfig;
+use crate::context_metrics::estimate_context_window_tokens;
+use crate::hooks::AgentHook;
+use crate::protocol::{AgentMessage, HostMessage};
+use crate::session::{SessionEntry, SessionStore};
+use crate::tools::search::McpToolEntry;
+use crate::tools::system_prompt::{build_tool_definitions, prompt_tools_from_host_manifest};
+use crate::todo::TodoList;
+use crate::tools::ToolExecutor;
+use crate::tools::ToolType;
+use crate::{AgentDefinition, GenerationConfig, UserAgentGenerationConfig};
+
+use super::helpers::build_profile_listing;
+use super::types::*;
+use super::Agent;
+
+pub struct AgentBuilder {
+    config: AgentConfig,
+    main_provider: Option<Arc<dyn LlmProvider>>,
+    oracle_provider: Option<Arc<dyn LlmProvider>>,
+    system_prompt: String,
+    tool_runtime_hint: Option<String>,
+    workspace_dir: Option<PathBuf>,
+    host_capabilities_manifest: Option<String>,
+    image_analysis_runtime: Option<crate::tools::image::ImageAnalysisRuntime>,
+    session_id: Option<String>,
+    session_store_dir: Option<PathBuf>,
+    workspace_root: Option<PathBuf>,
+    compaction_config: CompactionConfig,
+    hooks: Vec<Arc<dyn AgentHook>>,
+    mcp_executor: Option<Arc<dyn super::McpToolExecutor>>,
+    mcp_tools: Vec<McpToolEntry>,
+    mcp_summary_hint: Option<String>,
+    is_subagent: bool,
+    agent_definition: Option<AgentDefinition>,
+    host_rx: Option<mpsc::UnboundedReceiver<HostMessage>>,
+    injection_rx: Option<mpsc::UnboundedReceiver<String>>,
+    injection_tx: Option<mpsc::UnboundedSender<String>>,
+    cancel_token: Option<CancellationToken>,
+    model_name: Option<String>,
+    provider_id: Option<String>,
+    native_vision_supported: Option<bool>,
+    user_generation: Option<UserAgentGenerationConfig>,
+    exa_api_key: Option<String>,
+    server_tool_base_url: Option<String>,
+    knowledge_search: Option<Arc<dyn crate::KnowledgeSearch>>,
+    project_slug: Option<String>,
+    swarm_events_tx: Option<mpsc::UnboundedSender<(String, AgentMessage)>>,
+    provider_catalog: std::collections::HashMap<String, blazer_common::llm::ProviderConfig>,
+    profile_generation_override: Option<GenerationConfig>,
+}
+
+impl AgentBuilder {
+    pub fn new() -> Self {
+        Self {
+            config: AgentConfig::default(),
+            main_provider: None,
+            oracle_provider: None,
+            system_prompt: "You are a helpful coding assistant.".into(),
+            tool_runtime_hint: None,
+            workspace_dir: None,
+            host_capabilities_manifest: None,
+            image_analysis_runtime: None,
+            session_id: None,
+            session_store_dir: None,
+            workspace_root: None,
+            compaction_config: CompactionConfig::default(),
+            hooks: Vec::new(),
+            mcp_executor: None,
+            mcp_tools: Vec::new(),
+            mcp_summary_hint: None,
+            is_subagent: false,
+            agent_definition: None,
+            host_rx: None,
+            injection_rx: None,
+            injection_tx: None,
+            cancel_token: None,
+            model_name: None,
+            provider_id: None,
+            native_vision_supported: None,
+            user_generation: None,
+            exa_api_key: None,
+            server_tool_base_url: None,
+            knowledge_search: None,
+            project_slug: None,
+            swarm_events_tx: None,
+            provider_catalog: std::collections::HashMap::new(),
+            profile_generation_override: None,
+        }
+    }
+
+    pub fn model_name(mut self, name: String) -> Self {
+        self.model_name = Some(name);
+        self
+    }
+
+    pub fn provider_id(mut self, id: String) -> Self {
+        self.provider_id = Some(id);
+        self
+    }
+
+    pub fn native_vision_supported(mut self, supported: bool) -> Self {
+        self.native_vision_supported = Some(supported);
+        self
+    }
+
+    pub fn user_generation(mut self, config: UserAgentGenerationConfig) -> Self {
+        self.user_generation = Some(config);
+        self
+    }
+
+    pub fn host_message_receiver(mut self, rx: mpsc::UnboundedReceiver<HostMessage>) -> Self {
+        self.host_rx = Some(rx);
+        self
+    }
+
+    pub fn injection_receiver(mut self, rx: mpsc::UnboundedReceiver<String>) -> Self {
+        self.injection_rx = Some(rx);
+        self
+    }
+
+    pub fn injection_sender(mut self, tx: mpsc::UnboundedSender<String>) -> Self {
+        self.injection_tx = Some(tx);
+        self
+    }
+
+    pub fn cancel_token(mut self, token: CancellationToken) -> Self {
+        self.cancel_token = Some(token);
+        self
+    }
+
+    pub fn main_provider(mut self, p: Arc<dyn LlmProvider>) -> Self {
+        self.main_provider = Some(p);
+        self
+    }
+
+    pub fn oracle_provider(mut self, p: Arc<dyn LlmProvider>) -> Self {
+        self.oracle_provider = Some(p);
+        self
+    }
+
+    pub fn system_prompt(mut self, prompt: String) -> Self {
+        self.system_prompt = prompt;
+        self
+    }
+
+    pub fn tool_runtime_hint(mut self, hint: String) -> Self {
+        self.tool_runtime_hint = Some(hint);
+        self
+    }
+
+    pub fn workspace_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.workspace_dir = Some(dir.into());
+        self
+    }
+
+    pub fn host_capabilities_manifest(mut self, manifest: String) -> Self {
+        self.host_capabilities_manifest = Some(manifest);
+        self
+    }
+
+    pub fn image_analysis_runtime(
+        mut self,
+        runtime: crate::tools::image::ImageAnalysisRuntime,
+    ) -> Self {
+        self.image_analysis_runtime = Some(runtime);
+        self
+    }
+
+    pub fn session_id(mut self, id: String) -> Self {
+        self.session_id = Some(id);
+        self
+    }
+
+    pub fn session_store_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.session_store_dir = Some(dir.into());
+        self
+    }
+
+    pub fn workspace_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.workspace_root = Some(root.into());
+        self
+    }
+
+    pub fn context_window_tokens(mut self, max_context_tokens: usize) -> Self {
+        if max_context_tokens > 0 {
+            self.compaction_config.max_context_tokens = max_context_tokens;
+        }
+        self
+    }
+
+    pub fn with_auto_approve_read_only(mut self, v: bool) -> Self {
+        self.config.auto_approve_read_only = v;
+        self
+    }
+
+    pub fn permission_mode(mut self, mode: PermissionMode) -> Self {
+        self.config.permission_mode = mode;
+        self
+    }
+
+    pub fn with_ask_user_tool_enabled(mut self, enabled: bool) -> Self {
+        self.config.ask_user_tool_enabled = enabled;
+        self
+    }
+
+    pub fn oracle_escalation_threshold(mut self, threshold: u32) -> Self {
+        self.config.oracle_escalation_threshold = threshold;
+        self
+    }
+
+    pub fn skills_enabled(mut self, enabled: bool) -> Self {
+        self.config.skills_enabled = enabled;
+        self
+    }
+
+    pub fn exa_api_key(mut self, key: Option<String>) -> Self {
+        self.exa_api_key = key;
+        self
+    }
+
+    pub fn server_tool_base_url(mut self, url: Option<String>) -> Self {
+        self.server_tool_base_url = url;
+        self
+    }
+
+    pub fn knowledge_search(mut self, ks: Arc<dyn crate::KnowledgeSearch>) -> Self {
+        self.knowledge_search = Some(ks);
+        self
+    }
+
+    pub fn project_slug(mut self, slug: String) -> Self {
+        self.project_slug = Some(slug);
+        self
+    }
+
+    pub fn agent_definition(mut self, definition: AgentDefinition) -> Self {
+        self.config.permission_mode = definition.permission_mode.clone();
+        if let Some(max_iterations) = definition.max_iterations {
+            self.config.max_iterations = max_iterations;
+        }
+        self.agent_definition = Some(definition);
+        self
+    }
+
+    pub fn use_builtin_agent(mut self, name: &str) -> Self {
+        if let Some(definition) = super::builtin_agent_definition(name) {
+            self = self.agent_definition(definition);
+        }
+        self
+    }
+
+    pub fn with_hook(mut self, hook: Arc<dyn AgentHook>) -> Self {
+        self.hooks.push(hook);
+        self
+    }
+
+    pub fn mcp_executor(mut self, executor: Arc<dyn super::McpToolExecutor>) -> Self {
+        self.mcp_executor = Some(executor);
+        self
+    }
+
+    pub fn mcp_tools(mut self, tools: Vec<McpToolEntry>) -> Self {
+        self.mcp_tools = tools;
+        self
+    }
+
+    pub fn mcp_summary_hint(mut self, hint: String) -> Self {
+        self.mcp_summary_hint = Some(hint);
+        self
+    }
+
+    pub fn is_subagent(mut self, val: bool) -> Self {
+        self.is_subagent = val;
+        self
+    }
+
+    pub fn swarm_events_tx(
+        mut self,
+        tx: mpsc::UnboundedSender<(String, AgentMessage)>,
+    ) -> Self {
+        self.swarm_events_tx = Some(tx);
+        self
+    }
+
+    pub fn provider_catalog(
+        mut self,
+        catalog: std::collections::HashMap<String, blazer_common::llm::ProviderConfig>,
+    ) -> Self {
+        self.provider_catalog = catalog;
+        self
+    }
+
+    pub fn profile_generation_override(mut self, gen: GenerationConfig) -> Self {
+        self.profile_generation_override = Some(gen);
+        self
+    }
+
+    pub fn build(self, event_tx: mpsc::Sender<AgentMessage>) -> anyhow::Result<Agent> {
+        let AgentBuilder {
+            config,
+            main_provider,
+            oracle_provider,
+            system_prompt,
+            tool_runtime_hint,
+            workspace_dir,
+            host_capabilities_manifest,
+            image_analysis_runtime,
+            session_id,
+            session_store_dir,
+            workspace_root,
+            compaction_config,
+            hooks,
+            mcp_executor,
+            mcp_tools,
+            mcp_summary_hint,
+            is_subagent,
+            agent_definition,
+            host_rx,
+            injection_rx,
+            injection_tx: _injection_tx,
+            cancel_token,
+            model_name,
+            provider_id,
+            native_vision_supported,
+            user_generation,
+            exa_api_key,
+            server_tool_base_url,
+            knowledge_search,
+            project_slug,
+            swarm_events_tx,
+            provider_catalog,
+            profile_generation_override,
+        } = self;
+        let main_provider =
+            main_provider.ok_or_else(|| anyhow::anyhow!("main_provider is required"))?;
+
+        let sid = session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+        let base_dir = match session_store_dir {
+            Some(dir) => dir,
+            None => {
+                return Err(anyhow::anyhow!(
+                    "session_store_dir is required (use workspace session dir)"
+                ))
+            }
+        };
+        let (todo_path, plans_dir) = if let Some(ref ws_root) = workspace_root {
+            (super::workspace_todos_path(ws_root), super::workspace_plans_dir(ws_root))
+        } else {
+            (
+                super::session_todos_path(&base_dir, &sid),
+                super::session_plans_dir(&base_dir, &sid),
+            )
+        };
+        std::fs::create_dir_all(&plans_dir)?;
+        let session =
+            SessionStore::new_in_dir_with_project(&base_dir, &sid, workspace_dir.as_deref())?;
+        let tool_timeout = config.tool_timeout_seconds;
+        let entries = session.load()?;
+        let mut history = Vec::new();
+        for entry in &entries {
+            match entry {
+                SessionEntry::User { content, .. } => {
+                    history.push(ChatMessage::text(
+                        "user",
+                        crate::session::sanitize_user_content(content),
+                    ));
+                }
+                SessionEntry::Assistant { content, .. } => {
+                    history.push(ChatMessage::text("assistant", content.clone()));
+                }
+                SessionEntry::ToolCall { name, result, .. } => {
+                    history.push(ChatMessage::text(
+                        "user",
+                        format!("[Tool: {}]\n{}\n\n", name, result),
+                    ));
+                }
+                SessionEntry::Compaction { summary, .. } => {
+                    history.push(ChatMessage::text(
+                        "user",
+                        format!("[Session summary]\n{}", summary),
+                    ));
+                }
+                SessionEntry::Attachment { .. }
+                | SessionEntry::Artifact { .. }
+                | SessionEntry::SessionStart { .. }
+                | SessionEntry::SessionMeta { .. }
+                | SessionEntry::CompactionLink { .. } => {}
+            }
+        }
+        let persisted_entries = session.load()?;
+        let todo_list = TodoList::load_from_path(&todo_path).unwrap_or_default();
+        let permission_mode = agent_definition
+            .as_ref()
+            .map(|definition| definition.permission_mode.clone())
+            .unwrap_or_else(|| config.permission_mode.clone());
+        let mode_block = Agent::permission_mode_system_prompt(&permission_mode);
+        let system_prompt = match &agent_definition {
+            Some(definition) if !definition.system_prompt.trim().is_empty() => {
+                format!(
+                    "{}\n\n{}\n\n{}",
+                    definition.system_prompt.trim(),
+                    mode_block,
+                    system_prompt
+                )
+            }
+            _ => format!("{}\n\n{}", mode_block, system_prompt),
+        };
+
+        // Inject profile listing into coordinator system prompt (not for sub-agents)
+        let system_prompt = if !is_subagent {
+            if let Some(ref ucfg) = user_generation {
+                if !ucfg.profiles.is_empty() {
+                    format!("{}{}", system_prompt, build_profile_listing(&ucfg.profiles))
+                } else {
+                    system_prompt
+                }
+            } else {
+                system_prompt
+            }
+        } else {
+            system_prompt
+        };
+
+        let mut prompt_tools =
+            prompt_tools_from_host_manifest(host_capabilities_manifest.as_deref());
+        if mcp_summary_hint.is_some() && !prompt_tools.contains(&ToolType::McpCall) {
+            prompt_tools.push(ToolType::McpCall);
+        }
+
+        if !config.skills_enabled {
+            prompt_tools.retain(|t| {
+                !matches!(
+                    t,
+                    ToolType::SkillIndex
+                        | ToolType::SkillRead
+                        | ToolType::SkillWrite
+                        | ToolType::SkillRefine
+                )
+            });
+        }
+
+        if is_subagent {
+            prompt_tools.retain(|t| {
+                !matches!(
+                    t,
+                    ToolType::SubAgent
+                        | ToolType::SubAgentInject
+                        | ToolType::AskUser
+                        | ToolType::OracleCall
+                        | ToolType::SwarmSpawn
+                        | ToolType::SwitchMode
+                )
+            });
+        }
+        // Gate image_analysis: only expose when a vision binding is configured
+        // AND the model lacks native vision (delegation scenario). When the model
+        // can see images natively, images go straight to the model as content
+        // blocks — no need for a separate tool.
+        let model_has_vision = native_vision_supported.unwrap_or_else(|| {
+            provider_id
+                .as_deref()
+                .and_then(|pid| provider_catalog.get(pid))
+                .map(|cfg| cfg.vision_supported)
+                .unwrap_or(false)
+        });
+        let vision_configured = image_analysis_runtime.is_some();
+        crate::tools::system_prompt::filter_image_analysis_tool(
+            &mut prompt_tools,
+            vision_configured,
+            model_has_vision,
+        );
+
+        let system_prompt = if config.skills_enabled {
+            if let Some(skills_prompt) =
+                crate::tools::skills::build_skills_prompt(host_capabilities_manifest.as_deref())
+            {
+                format!("{}\n\n{}", system_prompt, skills_prompt)
+            } else {
+                system_prompt
+            }
+        } else {
+            system_prompt
+        };
+
+        let full_system_prompt = format!(
+            "{}\n\n{}",
+            build_tool_definitions(tool_runtime_hint.as_deref(), &prompt_tools),
+            system_prompt
+        );
+        let current_tokens = estimate_context_window_tokens(
+            &persisted_entries,
+            None,
+            Some(full_system_prompt.as_str()),
+        );
+
+        // Create internal channel for tool-generated notifications (background task completions).
+        // The builder's external injection_tx (if any) is kept separate for other use cases.
+        let (tool_tx, tool_rx) = mpsc::unbounded_channel::<String>();
+        let parent_injection_tx = tool_tx.clone();
+
+        // Four-layer merge: builtin → user defaults → user per-type → profile override
+        let generation = {
+            let builtin = agent_definition
+                .as_ref()
+                .map(|d| d.generation.clone())
+                .unwrap_or_default();
+            let agent_name = agent_definition
+                .as_ref()
+                .map(|d| d.name.as_str())
+                .unwrap_or("");
+            let merged = if let Some(ref ucfg) = user_generation {
+                let with_defaults = builtin.merge(ucfg.defaults.clone());
+                with_defaults.merge(ucfg.per_type.get(agent_name).cloned().unwrap_or_default())
+            } else {
+                builtin
+            };
+            if let Some(profile_gen) = profile_generation_override {
+                merged.merge(profile_gen)
+            } else {
+                merged
+            }
+        };
+        let agent_mcp_tools = mcp_tools.clone();
+
+        Ok(Agent {
+            config,
+            state: AgentState::Idle,
+            main_provider,
+            oracle_provider,
+            mcp_summary_hint,
+            mcp_tools: agent_mcp_tools,
+            host_capabilities_manifest: host_capabilities_manifest.clone(),
+            tool_executor: {
+                let mut te = ToolExecutor::new_with_host_capabilities(
+                    tool_timeout,
+                    host_capabilities_manifest,
+                    image_analysis_runtime,
+                );
+                te.injection_tx = Some(tool_tx);
+                te.set_exa_api_key(exa_api_key);
+                te.set_server_tool_base_url(server_tool_base_url);
+                te.set_knowledge_search(knowledge_search);
+                te.set_project_slug(project_slug);
+                te.set_mcp_tools(mcp_tools);
+                te
+            },
+            mcp_executor,
+            event_tx,
+            host_rx,
+            pending_user_response: None,
+            history,
+            system_prompt,
+            tool_runtime_hint,
+            prompt_tools,
+            workspace_dir,
+            session,
+            permission_mode,
+            agent_definition,
+            todo_list,
+            todo_path,
+            plans_dir,
+            compaction_config,
+            current_tokens,
+            hooks,
+            pending_system_reminders: Vec::new(),
+            steer_pending: None,
+            cancel: cancel_token.unwrap_or_else(CancellationToken::new),
+            injection_rx,
+            tool_injection_rx: Some(tool_rx),
+            files_read_this_session: std::collections::HashSet::new(),
+            oracle_call_count: 0,
+            rewind_store: crate::tools::rewind::RewindStore::new(),
+            parent_injection_tx: Some(parent_injection_tx),
+            running_subagents: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            swarm_events_tx,
+            swarm_context: None,
+            model_name,
+            provider_id,
+            native_vision_supported,
+            generation,
+            user_profiles: user_generation
+                .as_ref()
+                .map(|ucfg| ucfg.profiles.clone())
+                .unwrap_or_default(),
+            provider_catalog,
+            cached_context_token_estimate: current_tokens,
+            recent_toolcall_signatures: std::collections::VecDeque::with_capacity(3),
+            skills_used_this_turn: Vec::new(),
+            workspace_exec_used_this_turn: false,
+            workspace_keep_proposed: false,
+            oracle_used_this_turn: false,
+        })
+    }
+}
+
+impl Default for AgentBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
