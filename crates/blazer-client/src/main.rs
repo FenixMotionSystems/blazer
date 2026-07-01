@@ -8,10 +8,14 @@ use anyhow::Result;
 use crossterm::{
     event::{
         DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-        EnableFocusChange, EnableMouseCapture,
+        EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{
+        disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, EnterAlternateScreen,
+        LeaveAlternateScreen,
+    },
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io::{self, BufWriter};
@@ -92,6 +96,22 @@ async fn main() -> Result<()> {
         EnableBracketedPaste,
         EnableFocusChange,
     )?;
+    // Without this, Ctrl+Enter/Ctrl+Shift+Enter are indistinguishable from plain
+    // Enter over legacy terminal encoding (both are CR/0x0D — there's no separate
+    // "Ctrl+Enter" byte sequence, unlike e.g. Ctrl+Backspace which legacy-maps to
+    // Ctrl+H). Reported live 2026-07-01: Reminder/Steer messages sent via
+    // Ctrl+Enter were silently falling through to the plain-Enter handler and
+    // queuing as a normal message instead of injecting via HostMessage::Reminder.
+    // Kitty (and other modern terminals) support disambiguating this, but only if
+    // the app opts in via this escape sequence — kitty's own protocol support
+    // doesn't help unless we ask for it.
+    let keyboard_enhancement_supported = supports_keyboard_enhancement().unwrap_or(false);
+    if keyboard_enhancement_supported {
+        execute!(
+            stdout,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+    }
     // Wrap stdout in a large BufWriter so a whole frame is written in a single
     // syscall. On Windows the console (ConPTY) is extremely slow with many small
     // writes — ratatui queues one write per cell/style change, so without buffering
@@ -117,6 +137,9 @@ async fn main() -> Result<()> {
 
     // Restore terminal
     disable_raw_mode()?;
+    if keyboard_enhancement_supported {
+        execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags)?;
+    }
     execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
