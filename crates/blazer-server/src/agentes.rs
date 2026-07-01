@@ -14,7 +14,7 @@ use serde_json::json;
 use tracing::{info, warn};
 
 use crate::doc_convert;
-use crate::sync::{is_safe_slug, list_slug_sessions, slug_dir};
+use crate::sync::is_safe_slug;
 
 /// Root directory for projects: `<worktrees_dir>/projects`.
 pub fn projects_root(state: &crate::AppState) -> PathBuf {
@@ -256,12 +256,55 @@ pub struct ProjectInfo {
     pub sessions: Vec<ProjectSessionInfo>,
 }
 
+/// Sessions from `index` tagged with `project_dir == Some(slug)`, newest first.
+/// Pure — unit-tested directly since `list_projects_handler` needs a full `AppState`.
+fn sessions_for_slug(
+    index: &[blazer_core::SessionIndexEntry],
+    slug: &str,
+) -> Vec<ProjectSessionInfo> {
+    let mut matching: Vec<_> = index
+        .iter()
+        .filter(|s| s.project_dir.as_deref() == Some(slug))
+        .collect();
+    matching.sort_by(|a, b| b.last_updated.cmp(&a.last_updated));
+    matching
+        .into_iter()
+        .map(|s| ProjectSessionInfo {
+            id: s.id.clone(),
+            title: s.title.clone(),
+        })
+        .collect()
+}
+
 /// `GET /api/projects` — enumerate projects, their agents, and sessions.
+///
+/// Session membership comes from the REAL session index (`SessionIndexEntry.project_dir`,
+/// set at creation time in `main.rs` — see "Encapsulate a new non-ephemeral chat under its
+/// project"), not from `sync.rs`'s session-sync holding area: that's an unrelated feature
+/// (explicit cross-machine push/pull), and reading from it left every project showing 0
+/// sessions since a session is never pushed there just by chatting inside a project.
+/// Reported live 2026-07-01: "zorro" project showed "Aún no hay conversaciones" while a
+/// live conversation was open in it, and that conversation surfaced in the top-level
+/// "Recientes" list instead.
 pub async fn list_projects_handler(
     State(state): State<Arc<crate::AppState>>,
 ) -> Json<Vec<ProjectInfo>> {
     let root = projects_root(&state);
     let mut projects: Vec<ProjectInfo> = Vec::new();
+
+    let sessions_dir = crate::sessions_dir(&state.config);
+    let mut session_index =
+        blazer_core::load_session_index_in_dir(&sessions_dir).unwrap_or_default();
+    // Same hygiene as the global /api/sessions listing: the on-disk index predates
+    // ephemeral sessions and can contain stale incognito entries; protocol loading
+    // is authoritative and deliberately excludes ephemeral sessions.
+    if let Ok(visible_sessions) = blazer_core::load_protocol_sessions(&sessions_dir) {
+        let visible_ids = visible_sessions
+            .into_iter()
+            .map(|session| session.id)
+            .collect::<std::collections::HashSet<_>>();
+        session_index.retain(|entry| visible_ids.contains(&entry.id));
+    }
 
     if let Ok(entries) = std::fs::read_dir(&root) {
         for entry in entries.flatten() {
@@ -280,15 +323,7 @@ pub async fn list_projects_handler(
             let has_agent = agent.is_some();
             let agent_name = agent.map(|a| a.name);
 
-            let sync_sessions = slug_dir(&state, slug);
-            let sessions = list_slug_sessions(&sync_sessions)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|s| ProjectSessionInfo {
-                    id: s.id,
-                    title: s.title,
-                })
-                .collect();
+            let sessions = sessions_for_slug(&session_index, slug);
 
             // Derive a human-friendly name from the slug
             let name = slug.replace('-', " ");
@@ -554,6 +589,42 @@ mod tests {
     use super::*;
     use blazer_core::{to_agent_md, GenerationConfig, PermissionMode};
     use tempfile::tempdir;
+
+    fn index_entry(
+        id: &str,
+        project_dir: Option<&str>,
+        last_updated: &str,
+    ) -> blazer_core::SessionIndexEntry {
+        blazer_core::SessionIndexEntry {
+            id: id.to_string(),
+            title: Some(format!("title-{id}")),
+            preview: None,
+            project_dir: project_dir.map(str::to_string),
+            created_at: last_updated.to_string(),
+            last_updated: last_updated.to_string(),
+        }
+    }
+
+    #[test]
+    fn sessions_for_slug_filters_by_project_dir_newest_first() {
+        let index = vec![
+            index_entry("a", Some("zorro"), "2026-07-01T08:00:00Z"),
+            index_entry("b", Some("other-project"), "2026-07-01T09:00:00Z"),
+            index_entry("c", Some("zorro"), "2026-07-01T10:00:00Z"),
+            index_entry("d", None, "2026-07-01T11:00:00Z"),
+        ];
+        let sessions = sessions_for_slug(&index, "zorro");
+        assert_eq!(
+            sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["c", "a"]
+        );
+    }
+
+    #[test]
+    fn sessions_for_slug_empty_when_no_match() {
+        let index = vec![index_entry("a", Some("other-project"), "2026-07-01T08:00:00Z")];
+        assert!(sessions_for_slug(&index, "zorro").is_empty());
+    }
 
     #[test]
     fn hides_derived_md_sidecars() {
