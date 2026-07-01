@@ -668,11 +668,22 @@ pub async fn run_app<B: Backend>(
                                         || app.status == AppStatus::WaitingApproval;
                                     let clean = strip_type_prefix(&text);
                                     if is_busy {
+                                        let mut sent = false;
                                         if let Some(s) = app.active_session() {
                                             if let Some(tx) = &s.agent_host_tx {
-                                                let _ = tx.send(HostMessage::Reminder { text: clean });
+                                                sent = tx.send(HostMessage::Reminder { text: clean }).is_ok();
                                             }
                                         }
+                                        // Silent otherwise: the reminder folds into the NEXT loop
+                                        // iteration's system prompt (drain_host_reminders, non-
+                                        // interrupting by design), never a chat bubble — with no
+                                        // feedback at all it looked "stuck" to the user, since Enter
+                                        // just cleared the input and nothing else visibly happened.
+                                        app.push_system_message(if sent {
+                                            "📌 Recordatorio guardado — se aplicará en el siguiente paso del agente (no interrumpe lo que está haciendo ahora)."
+                                        } else {
+                                            "No se pudo enviar el recordatorio (el agente no está activo)."
+                                        });
                                     } else {
                                         if let Some(s) = app.active_session_mut() {
                                             s.input = clean;
