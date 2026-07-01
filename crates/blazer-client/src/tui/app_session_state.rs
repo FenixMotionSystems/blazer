@@ -498,6 +498,10 @@ impl App {
                 timestamp: chrono::Local::now().into(),
             });
         }
+        // Same fix as push_user_message: force-follow to bottom rather than
+        // relying on the render-time "was already at the old max_scroll"
+        // heuristic, which can silently stop following.
+        self.scroll_to_bottom();
     }
 
     pub(super) fn push_user_message(&mut self, content: impl Into<String>) {
@@ -512,6 +516,13 @@ impl App {
                 timestamp: chrono::Local::now().into(),
             });
         }
+        // Reported live 2026-07-01: a long message's tail rendered off-screen
+        // right after sending, with no manual scrolling — the chat pane's only
+        // "follow to bottom" mechanism compares the current scroll to LAST
+        // FRAME's max_scroll (render/chat.rs), which silently stops following
+        // if that ever falls even one line short. Explicit like app_history.rs
+        // does when loading a session, instead of relying on that heuristic.
+        self.scroll_to_bottom();
     }
 
     pub(super) fn inject_away_summary_if_needed(&mut self) {
@@ -993,6 +1004,39 @@ mod tool_rejection_queue_drain_tests {
             "the queued message never reached handle_submit (pushed as a chat turn) \
              — the agent would stay parked exactly as the user reported"
         );
+    }
+}
+
+#[cfg(test)]
+mod push_message_scroll_tests {
+    use crate::tui::App;
+
+    // Reported live 2026-07-01: a long user message's tail rendered off-screen
+    // right after sending, with no manual scrolling involved — the chat pane's
+    // only "follow to bottom" mechanism (render/chat.rs) compares the current
+    // scroll to LAST FRAME's max_scroll and silently stops following if that
+    // ever falls even one line short. push_user_message/push_system_message
+    // now force scroll_offset to the usize::MAX sentinel (same one
+    // app_history.rs uses when loading a session), so the next render always
+    // shows the new content regardless of prior scroll state.
+    #[test]
+    fn push_user_message_forces_scroll_to_bottom() {
+        let mut app = App::default();
+        if let Some(s) = app.active_session_mut() {
+            s.scroll_offset = 3; // simulate having scrolled up
+        }
+        app.push_user_message("hola");
+        assert_eq!(app.active_session().unwrap().scroll_offset, usize::MAX);
+    }
+
+    #[test]
+    fn push_system_message_forces_scroll_to_bottom() {
+        let mut app = App::default();
+        if let Some(s) = app.active_session_mut() {
+            s.scroll_offset = 3;
+        }
+        app.push_system_message("aviso");
+        assert_eq!(app.active_session().unwrap().scroll_offset, usize::MAX);
     }
 }
 
