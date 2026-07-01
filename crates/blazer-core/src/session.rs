@@ -523,6 +523,9 @@ pub fn update_session_index_in_dir(
         if preview.is_some() {
             existing.preview = preview;
         }
+        if project_dir.is_some() {
+            existing.project_dir = project_dir.map(|s| s.to_string());
+        }
     } else {
         entries.push(SessionIndexEntry {
             id: session_id.to_string(),
@@ -1852,6 +1855,39 @@ mod asset_dir_tests {
         assert!(
             !index_path.with_extension("json.tmp").exists(),
             "atomic write must not leave a .tmp file behind"
+        );
+    }
+
+    // Reported live 2026-07-01: a web chat session created inside project
+    // "zorro" never showed up under that project's session list — it stayed
+    // in the flat top-level list forever, even after main.rs's own
+    // "encapsulate under project" call explicitly passed project_dir=Some("zorro").
+    // Root cause: this function only set project_dir when CREATING a fresh
+    // entry — an update to an EXISTING entry silently dropped whatever
+    // project_dir was passed, unlike title/preview which do update. Any
+    // earlier write (e.g. the ephemeral→permanent promotion path, which uses
+    // project_dir for an unrelated purpose — the session's own workspace
+    // path) created the entry first, permanently locking out the real slug.
+    #[test]
+    fn updating_an_existing_entry_still_applies_a_new_project_dir() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = dir.path();
+
+        // First write (e.g. ephemeral→permanent promotion) creates the entry
+        // with an unrelated project_dir value.
+        update_session_index_in_dir(base, "sess-zorro", Some("/some/workspace/path"), None, None)
+            .unwrap();
+
+        // Later write (e.g. "encapsulate under project") tries to set the
+        // real project slug on the SAME, already-existing entry.
+        update_session_index_in_dir(base, "sess-zorro", Some("zorro"), None, None).unwrap();
+
+        let entries = load_session_index_in_dir(base).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].project_dir.as_deref(),
+            Some("zorro"),
+            "project_dir must be updatable on an existing entry, not just set at creation"
         );
     }
 }
