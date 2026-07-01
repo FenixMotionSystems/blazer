@@ -385,7 +385,10 @@ function mapWireSession(session: WireSession) {
     id: session.id,
     title: session.name,
     preview: session.preview ?? '',
-    lastAt: session.updated_at || now(),
+    // lastAt must stay a parseable date (Sidebar sorts via Date.parse) — this
+    // file's now() intentionally returns display text ("23:24") for chat
+    // bubbles, so it can't be reused here if updated_at is missing.
+    lastAt: session.updated_at || new Date().toISOString(),
     ephemeral: session.ephemeral ?? false,
   };
 }

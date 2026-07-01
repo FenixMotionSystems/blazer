@@ -321,9 +321,23 @@ function buildSessionSummary(id: string, messages: ChatMessage[], existing?: Cha
     || cleanFirstUserContent.slice(0, 120)
     || existing?.preview
     || '';
-  const lastAt = lastMeaningful?.timestamp || existing?.lastAt || now();
+  // message.timestamp is always pre-formatted display text (e.g. "23:24"), never
+  // a parseable date — see addUserMessage/mapWireMessages in ws.svelte.ts. It
+  // can't be used for lastAt (Sidebar sorts by Date.parse(lastAt)). Only bump
+  // lastAt to now() when new messages actually arrived since the last summary;
+  // otherwise keep the existing value so merely viewing an old session doesn't
+  // reorder it to the top.
+  const hasNewActivity = !existing || existing.messageCount !== messages.length;
+  const lastAt = hasNewActivity ? now() : (existing?.lastAt ?? now());
 
-  return { id, title, preview, lastAt, ephemeral: app.incognito || existing?.ephemeral };
+  return {
+    id,
+    title,
+    preview,
+    lastAt,
+    messageCount: messages.length,
+    ephemeral: app.incognito || existing?.ephemeral,
+  };
 }
 
 export function updateActiveChatSession(): void {

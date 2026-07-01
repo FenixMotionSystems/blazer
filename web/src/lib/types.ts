@@ -146,6 +146,10 @@ export interface ChatSession {
   preview?: string;
   mode?: string;
   ephemeral?: boolean;
+  // Tracks how many messages buildSessionSummary() last saw, so it can tell
+  // genuine new activity (bump lastAt) apart from merely re-viewing an
+  // unchanged session (keep lastAt) — see buildSessionSummary in app.svelte.ts.
+  messageCount?: number;
 }
 
 export interface GitHubAccount {
