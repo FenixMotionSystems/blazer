@@ -696,10 +696,12 @@ impl App {
                 || lower == "!reminder"
             {
                 let clean = strip_type_prefix(&raw);
-                let is_busy = matches!(
-                    self.status,
-                    AppStatus::Generating | AppStatus::WaitingApproval
-                );
+                // Same 3-way check as handle_submit()'s own busy-gate (mod.rs:765) and
+                // the Ctrl+Enter keybind (run_loop.rs) — missing WaitingUserInput here
+                // let a "!reminder ..." message fall through to normal submit while an
+                // AskUserQuestion was pending, silently queuing it instead of sending it
+                // as a non-interrupting HostMessage::Reminder.
+                let is_busy = self.is_agent_busy();
                 if is_busy {
                     if let Some(s) = self.active_session() {
                         if let Some(tx) = &s.agent_host_tx {
@@ -760,10 +762,7 @@ impl App {
         }
 
         // If the model is busy, queue the message and return
-        if matches!(
-            self.status,
-            AppStatus::Generating | AppStatus::WaitingApproval | AppStatus::WaitingUserInput
-        ) {
+        if self.is_agent_busy() {
             self.command_queue.push(
                 QueuedCommand::UserMessage(user_input),
                 CommandPriority::Normal,
@@ -1418,6 +1417,44 @@ fn open_image_externally(path: &str) {
         cmd.arg(path);
     }
     let _ = cmd.spawn();
+}
+
+#[cfg(test)]
+mod is_agent_busy_tests {
+    use super::{App, AppStatus};
+
+    // Regression: is_agent_busy() is the single source of truth for "busy" now
+    // (Ctrl+Enter, Ctrl+Shift+Enter, the "!reminder" prefix, /ask priority,
+    // compaction, and handle_submit's own gate all route through it) —
+    // specifically because ad hoc 2-of-3 re-typings of this check kept dropping
+    // WaitingUserInput, letting reminders/steers silently fall through to being
+    // queued as plain messages instead of reaching the running agent.
+    #[test]
+    fn busy_for_generating_waiting_approval_and_waiting_user_input() {
+        let mut app = App::default();
+        for status in [
+            AppStatus::Generating,
+            AppStatus::WaitingApproval,
+            AppStatus::WaitingUserInput,
+        ] {
+            app.status = status;
+            assert!(app.is_agent_busy(), "expected busy for {:?}", app.status);
+        }
+    }
+
+    #[test]
+    fn not_busy_for_ready_or_other_statuses() {
+        let mut app = App::default();
+        for status in [
+            AppStatus::Ready,
+            AppStatus::Starting,
+            AppStatus::Connecting,
+            AppStatus::Connected,
+        ] {
+            app.status = status;
+            assert!(!app.is_agent_busy(), "expected NOT busy for {:?}", app.status);
+        }
+    }
 }
 
 #[cfg(test)]

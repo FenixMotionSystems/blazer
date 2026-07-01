@@ -664,8 +664,17 @@ pub async fn run_app<B: Backend>(
                                     if text.is_empty() {
                                         continue;
                                     }
-                                    let is_busy = app.status == AppStatus::Generating
-                                        || app.status == AppStatus::WaitingApproval;
+                                    // Must match handle_submit()'s own busy-check (mod.rs) — a
+                                    // 2-of-3 check here let AppStatus::WaitingUserInput fall
+                                    // through to the `else` branch below, which calls
+                                    // handle_submit() directly; ITS internal check (that DOES
+                                    // include WaitingUserInput) then silently queued the
+                                    // "reminder" as a plain QueuedCommand::UserMessage instead
+                                    // of sending HostMessage::Reminder — so it never reached
+                                    // pending_system_reminders/the model at all, just sat in
+                                    // command_queue until the turn fully ended. Reported live
+                                    // 2026-07-01: the model, asked to confirm receipt, never saw it.
+                                    let is_busy = app.is_agent_busy();
                                     let clean = strip_type_prefix(&text);
                                     if is_busy {
                                         let mut sent = false;
@@ -715,8 +724,13 @@ pub async fn run_app<B: Backend>(
                                          Stop the current approach. New instruction follows.]\n{}",
                                         clean
                                     );
-                                    let is_busy = app.status == AppStatus::Generating
-                                        || app.status == AppStatus::WaitingApproval;
+                                    // Same fix as the Reminder handler above: must match
+                                    // handle_submit()'s 3-way busy-check, or steering while
+                                    // WaitingUserInput (e.g. an AskUserQuestion pending) fell
+                                    // through to handle_submit(), which queued the whole
+                                    // "[User has steered...]" wrapper as a plain chat message
+                                    // instead of actually cancelling+redirecting.
+                                    let is_busy = app.is_agent_busy();
                                     if is_busy {
                                         if let Some(s) = app.active_session_mut() {
                                             if let Some(tx) = &s.agent_host_tx {

@@ -116,10 +116,7 @@ impl App {
         }
         // Auto-compact falls through to the existing LLM-based path below.
 
-        if matches!(
-            self.status,
-            AppStatus::Generating | AppStatus::WaitingApproval | AppStatus::WaitingUserInput
-        ) {
+        if self.is_agent_busy() {
             return Err("No se puede compactar mientras hay una respuesta en curso.".into());
         }
 

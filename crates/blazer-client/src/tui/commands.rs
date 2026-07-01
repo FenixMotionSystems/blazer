@@ -797,10 +797,7 @@ impl App {
                 match parse_ask_command(cmd) {
                     Ok((profile, question)) => {
                         let message = build_ask_message(&profile, &question);
-                        let priority = if matches!(
-                            self.status,
-                            AppStatus::Generating | AppStatus::WaitingApproval
-                        ) {
+                        let priority = if self.is_agent_busy() {
                             CommandPriority::Normal
                         } else {
                             CommandPriority::High

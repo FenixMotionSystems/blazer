@@ -14,6 +14,23 @@ impl App {
             .map_or(false, |s| matches!(s.mode.as_str(), "chat" | "question"))
     }
 
+    /// Single source of truth for "the agent is busy" (submitting now would need
+    /// to queue/interrupt instead of running immediately). Historically this
+    /// 3-way check got re-typed ad hoc at each call site, and some of them
+    /// silently dropped `WaitingUserInput` (an AskUserQuestion pending) —
+    /// letting Ctrl+Enter/Ctrl+Shift+Enter/the `!reminder` prefix fall through
+    /// to handle_submit()'s OWN busy-check instead of their intended
+    /// HostMessage::Reminder/Cancel+redirect path, so the message silently sat
+    /// in command_queue until the whole turn ended instead of reaching the
+    /// model. Route every "is busy" decision through this one function so it
+    /// can't drift again.
+    pub(super) fn is_agent_busy(&self) -> bool {
+        matches!(
+            self.status,
+            AppStatus::Generating | AppStatus::WaitingApproval | AppStatus::WaitingUserInput
+        )
+    }
+
     pub(super) fn display_mode_name(&self) -> &str {
         if self.is_chat_mode() {
             "chat"

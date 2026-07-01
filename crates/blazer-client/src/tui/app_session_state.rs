@@ -869,12 +869,7 @@ impl App {
                 | "/h"
                 | "/?"
         );
-        if matches!(
-            self.status,
-            AppStatus::Generating | AppStatus::WaitingApproval | AppStatus::WaitingUserInput
-        ) && !immediate_while_busy
-            || command_needs_async(command)
-        {
+        if self.is_agent_busy() && !immediate_while_busy || command_needs_async(command) {
             let priority = if matches!(command, "/compact" | "/cmp") {
                 CommandPriority::High
             } else {
