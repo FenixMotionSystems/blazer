@@ -869,11 +869,13 @@ impl Agent {
     /// HostMessage::Steer → steer_pending.
     pub(crate) fn drain_host_reminders(&mut self) {
         let Some(ref mut hrx) = self.host_rx else {
+            tracing::debug!(target: "blazer::reminders", "drain_host_reminders: host_rx is None, nothing to drain");
             return;
         };
         while let Ok(msg) = hrx.try_recv() {
             match msg {
                 HostMessage::Reminder { text } => {
+                    tracing::info!(target: "blazer::reminders", text = %text, "received HostMessage::Reminder, queuing into pending_system_reminders");
                     self.pending_system_reminders.push(format!(
                         "[User annotation while agent was running]: {}",
                         text

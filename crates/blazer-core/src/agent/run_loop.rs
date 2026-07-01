@@ -80,6 +80,12 @@ impl Agent {
                 // 2. Build ChatInput
                 let mut system = self.combined_system_prompt();
                 if !dynamic_reminders.is_empty() {
+                    tracing::info!(
+                        target: "blazer::reminders",
+                        count = dynamic_reminders.len(),
+                        reminders = ?dynamic_reminders,
+                        "injecting <system_reminders> into this iteration's system prompt"
+                    );
                     system.push_str("\n\n<system_reminders>\n");
                     for rem in dynamic_reminders {
                         system.push_str(&rem);
