@@ -1939,6 +1939,11 @@ impl ToolType {
                         "type": "string",
                         "enum": ["html", "text"],
                         "description": "Return raw HTML or stripped text (default: text)"
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Maximum number of characters to return (default 10000, max 100000). Raw page content has no natural size limit — always capped to avoid flooding the context.",
+                        "default": 10000
                     }
                 },
                 "required": []
@@ -2482,12 +2487,12 @@ impl ToolType {
                 ]
             }),
             Self::BrowserContent => serde_json::json!({
-                "summary": "Return the current page HTML or stripped text content.",
+                "summary": "Return the current page HTML or stripped text content (truncated to max_chars, default 10000).",
                 "whenToUse": ["Extracting page text for processing, reading rendered HTML structure."],
                 "avoidWhen": ["No browser open."],
                 "examples": [
                     { "format": "text" },
-                    { "format": "html" }
+                    { "format": "html", "max_chars": 2000 }
                 ]
             }),
             Self::BrowserResize => serde_json::json!({
@@ -2589,7 +2594,7 @@ impl ToolType {
             Self::BrowserClick => "selector?: str, x?: int, y?: int",
             Self::BrowserType => "text: str, selector?: str",
             Self::BrowserEvaluate => "script: str",
-            Self::BrowserContent => "format?: str",
+            Self::BrowserContent => "format?: str, max_chars?: int",
             Self::BrowserResize => "preset?: str, width?: int, height?: int",
             Self::BrowserConsole => "level?: str",
             Self::BrowserClose => "(no params)",
@@ -2678,7 +2683,7 @@ impl ToolType {
             Self::BrowserClick => "selector?: str, x?: int, y?: int",
             Self::BrowserType => "text: str, selector?: str",
             Self::BrowserEvaluate => "script: str",
-            Self::BrowserContent => "format?: str",
+            Self::BrowserContent => "format?: str, max_chars?: int",
             Self::BrowserResize => "preset?: str, width?: int, height?: int",
             Self::BrowserConsole => "level?: str",
             Self::BrowserClose => "(no params)",

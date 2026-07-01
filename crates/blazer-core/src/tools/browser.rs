@@ -81,6 +81,8 @@ pub struct BrowserEvaluateArgs {
 pub struct BrowserContentArgs {
     #[serde(default)]
     pub format: Option<String>,
+    #[serde(default)]
+    pub max_chars: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -237,6 +239,18 @@ mod tests {
         let args: BrowserOpenArgs =
             serde_json::from_str(r#"{"url":"https://example.com"}"#).unwrap();
         assert_eq!(args.url.as_deref(), Some("https://example.com"));
+    }
+
+    // Reported live 2026-07-01: browser_content dumped a whole page's stripped
+    // text into the prompt with no cap, jumping a turn from ~4k to 46k+ tokens
+    // (confirmed in llama.cpp's own prompt-eval logs). Fixed by capping with the
+    // same convention as web_fetch (web.rs): default 10_000, clamp 512..100_000.
+    #[test]
+    fn browser_content_args_max_chars_defaults_and_parses() {
+        let args: BrowserContentArgs = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(args.max_chars.is_none());
+        let args: BrowserContentArgs = serde_json::from_str(r#"{"max_chars":2000}"#).unwrap();
+        assert_eq!(args.max_chars, Some(2000));
     }
 
     #[test]
@@ -696,10 +710,14 @@ pub async fn browser_content(
         .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
     let args: BrowserContentArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_content args: {}", e))?;
+    // Same cap+default convention as web_fetch (web.rs) — an uncapped page dump
+    // was observed live blowing a single turn from ~4k to 46k+ prompt tokens on
+    // an ordinary page, because raw HTML/stripped text has no natural size limit.
+    let max_chars = args.max_chars.unwrap_or(10_000).clamp(512, 100_000);
 
     let html = sess.page.content().await?;
     if args.format.as_deref() == Some("html") {
-        return Ok(html);
+        return Ok(super::web::truncate_chars(html, max_chars));
     }
     // Strip tags for text format
     let text = html
@@ -716,7 +734,7 @@ pub async fn browser_content(
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-    Ok(collapsed)
+    Ok(super::web::truncate_chars(collapsed, max_chars))
 }
 
 #[cfg(feature = "browser")]

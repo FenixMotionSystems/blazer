@@ -96,7 +96,7 @@ fn extract_title(html: &str) -> Option<String> {
     )
 }
 
-fn truncate_chars(value: String, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(value: String, max_chars: usize) -> String {
     if max_chars == 0 {
         return value;
     }
@@ -501,5 +501,21 @@ mod tests {
     #[test]
     fn allowed_ip_public_v6() {
         assert!(!is_blocked_host_ip("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[test]
+    fn truncate_chars_leaves_short_values_untouched() {
+        assert_eq!(truncate_chars("hello".to_string(), 10), "hello");
+    }
+
+    #[test]
+    fn truncate_chars_caps_long_values_with_ellipsis() {
+        let result = truncate_chars("abcdefghij".to_string(), 4);
+        assert_eq!(result, "abcd…");
+    }
+
+    #[test]
+    fn truncate_chars_zero_means_unlimited() {
+        assert_eq!(truncate_chars("abcdefghij".to_string(), 0), "abcdefghij");
     }
 }
