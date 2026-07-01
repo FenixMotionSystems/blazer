@@ -246,6 +246,23 @@ impl App {
         self.session_metadata_inflight.insert(session_id.clone());
         tracing::warn!(target: "blazer::naming", session_id = %session_id, "spawning metadata task");
 
+        // Routing key for session_events_tx: handle_session_agent_message() gates
+        // delivery on `self.sessions.contains_key(routing_id)` — the OUTER map key
+        // (TuiSessionState.id), same convention every other event producer uses
+        // (mod.rs's regular agent-event forwarder tags with `active_session_id`).
+        // `session_id` above is the INNER SessionIndexEntry.id (`ensure_session`
+        // mints it independently — T4), which apply_session_metadata/
+        // update_session_metadata_in_memory correctly search by, and must stay
+        // that way in the AgentMessage payload below. But tagging the OUTER
+        // tuple/routing slot with that same inner id made the dispatcher's
+        // contains_key() check fail whenever the two ids differ (routine for
+        // "main" sessions) -> "received agent event for unknown session,
+        // dropping" -> apply_session_metadata never runs -> session_metadata_
+        // inflight never clears -> the session is stuck with no title forever.
+        // Confirmed live in ~/.blazer/tui.log 2026-06-29: a session sat in
+        // "skip: already inflight" for 6 minutes straight after exactly this drop.
+        let routing_id = self.active_session_id.clone().unwrap_or_default();
+
         tokio::spawn(async move {
             let backend_result = Self::backend_complete(system, prompt, 512).await;
             match &backend_result {
@@ -276,7 +293,7 @@ impl App {
                 .unwrap_or_else(|| truncate_inline(&last_assistant, 90));
 
             let _ = tx.send((
-                session_id.clone(),
+                routing_id,
                 AgentMessage::SessionMetadataUpdated {
                     session_id,
                     name: title,
