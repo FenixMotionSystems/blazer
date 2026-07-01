@@ -744,3 +744,81 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+mod routing_id_tests {
+    use super::*;
+
+    // Regression for the "session never gets an auto-title" bug (a year-plus
+    // old, confirmed live via ~/.blazer/tui.log: a session stuck in "skip:
+    // already inflight" for 6 minutes straight). handle_session_agent_message
+    // gates delivery on `self.sessions.contains_key(session_id)` — the OUTER
+    // map key (TuiSessionState.id) — same convention the regular agent-event
+    // forwarder uses (mod.rs tags with `active_session_id`). The naming
+    // pipeline (app_session_meta.rs) instead tagged its event with the INNER
+    // SessionIndexEntry.id (`ensure_session` mints it independently of the map
+    // key — T4), so contains_key() failed whenever the two ids differ (routine
+    // for "main" sessions) and the event was silently dropped before
+    // apply_session_metadata ever ran.
+    #[test]
+    fn routing_by_outer_map_key_is_delivered_even_when_inner_session_id_differs() {
+        let mut app = App::default();
+        let outer_key = "outer-map-key".to_string();
+        let mut state = session_state::TuiSessionState::new(outer_key.clone());
+        state.session = Some(blazer_core::SessionIndexEntry {
+            id: "inner-session-index-id".to_string(), // deliberately different
+            title: None,
+            preview: None,
+            project_dir: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            last_updated: "2026-01-01T00:00:00Z".into(),
+        });
+        app.sessions.insert(outer_key.clone(), state);
+        app.active_session_id = Some(outer_key.clone());
+
+        // Routed by the outer map key (the fix): delivered.
+        app.handle_session_agent_message(
+            &outer_key,
+            AgentMessage::SkillNotice { text: "hi".into() },
+        );
+        let delivered = app
+            .active_session()
+            .is_some_and(|s| s.messages.iter().any(|m| m.content == "hi"));
+        assert!(
+            delivered,
+            "routing by the outer map key must be delivered, not dropped"
+        );
+    }
+
+    #[test]
+    fn routing_by_inner_session_id_is_dropped_documenting_the_bug() {
+        // Same setup, but routed by the INNER id (what the bug did) — this
+        // documents exactly why it broke: contains_key() on the outer map
+        // never matches an inner SessionIndexEntry.id.
+        let mut app = App::default();
+        let outer_key = "outer-map-key-2".to_string();
+        let mut state = session_state::TuiSessionState::new(outer_key.clone());
+        state.session = Some(blazer_core::SessionIndexEntry {
+            id: "inner-session-index-id-2".to_string(),
+            title: None,
+            preview: None,
+            project_dir: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            last_updated: "2026-01-01T00:00:00Z".into(),
+        });
+        app.sessions.insert(outer_key.clone(), state);
+        app.active_session_id = Some(outer_key);
+
+        app.handle_session_agent_message(
+            "inner-session-index-id-2",
+            AgentMessage::SkillNotice { text: "hi".into() },
+        );
+        let delivered = app
+            .active_session()
+            .is_some_and(|s| s.messages.iter().any(|m| m.content == "hi"));
+        assert!(
+            !delivered,
+            "sanity: routing by the inner id is the exact mismatch that caused the bug"
+        );
+    }
+}
