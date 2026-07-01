@@ -178,6 +178,7 @@ fn available_host_tools_json(
             ToolType::SkillRead,
             ToolType::SkillWrite,
             ToolType::SkillRefine,
+            ToolType::KnowledgeSearch,
         ]
     } else {
         let is_tui_or_fenixpad = matches!(surface, ClientSurface::Tui | ClientSurface::FenixPad);
@@ -209,6 +210,7 @@ fn available_host_tools_json(
             ToolType::SkillRead,
             ToolType::SkillWrite,
             ToolType::SkillRefine,
+            ToolType::KnowledgeSearch,
         ];
         // Artifact tools only make sense for web surface (they require an artifact panel to display)
         if !is_tui_or_fenixpad {
@@ -1063,5 +1065,52 @@ mod tests {
             assert_ne!(id, "web_fetch");
             assert_ne!(id, "bash");
         }
+    }
+
+    // Reported live 2026-07-01: a project-scoped web chat session had knowledge
+    // correctly ingested (LanceDB populated) and the embeddings route fully
+    // healthy, yet every knowledge_search call was rejected at execution time
+    // with "Tool 'knowledge_search' is not exposed in this runtime" — because
+    // ToolExecutor::execute() cross-checks each call against this manifest's
+    // "available" tool list, and knowledge_search was never added to it (the
+    // Fase 3 RAG work wired the executor + the prompt-hint text, but not this
+    // allowlist). Web chat is the surface the bug was reported on; TUI/FenixPad
+    // server-mode share the same code path, so both must carry the tool too.
+    #[test]
+    fn knowledge_search_is_available_for_web_chat() {
+        let tools = available_host_tools_json(
+            ClientSurface::Web,
+            PromptWorkload::Chat,
+            true,
+            false,
+            false,
+            false,
+            &[],
+        );
+        assert!(
+            tools
+                .iter()
+                .any(|t| t.get("id").and_then(|v| v.as_str()) == Some("knowledge_search")),
+            "knowledge_search missing from web chat host capabilities manifest"
+        );
+    }
+
+    #[test]
+    fn knowledge_search_is_available_for_non_restricted_surfaces() {
+        let tools = available_host_tools_json(
+            ClientSurface::Tui,
+            PromptWorkload::Autonomous,
+            true,
+            false,
+            false,
+            false,
+            &[],
+        );
+        assert!(
+            tools
+                .iter()
+                .any(|t| t.get("id").and_then(|v| v.as_str()) == Some("knowledge_search")),
+            "knowledge_search missing from non-restricted host capabilities manifest"
+        );
     }
 }
