@@ -64,6 +64,24 @@ impl App {
 
     /// Open modal for a tool execution
     pub(super) fn open_tool_modal(&mut self, tool: &ToolExecution) {
+        // Reported live 2026-07-01: an expanded tool card (e.g. browser_screenshot)
+        // shows a real inline image preview via a dedicated "🖼 [click para
+        // previsualizar]" chip (render/chat.rs, using detect_result_image_path),
+        // but the collapsed card's "[diff]" button always opened this generic
+        // text/diff modal instead — showing just the path/mime/size metadata
+        // text, never the image. Same detector, applied here too, so any tool
+        // whose output references an image (browser screenshots, a python
+        // script that saves a plot, computer_use captures, …) opens the real
+        // image viewer regardless of which render path the click came from.
+        if let Some(result) = &tool.result {
+            if let Some(img_path) = crate::tui::text_utils::detect_result_image_path(&result.output)
+            {
+                self.modal = Some(AppModal::ImagePreview(img_path));
+                self.modal_scroll = 0;
+                return;
+            }
+        }
+
         let file_path = tool
             .args
             .get("path")
@@ -167,6 +185,22 @@ impl App {
             is_creation,
         }));
         self.modal_scroll = 0;
+    }
+
+    #[cfg(test)]
+    fn tool_execution_with_output(tool_name: &str, output: &str) -> ToolExecution {
+        ToolExecution {
+            id: "t1".into(),
+            tool_name: tool_name.into(),
+            args: serde_json::json!({}),
+            status: ToolStatus::Success { duration_ms: 148 },
+            result: Some(ToolExecutionResult {
+                success: true,
+                output: output.into(),
+                error: None,
+                metadata: ToolMetadata::default(),
+            }),
+        }
     }
 
     pub(super) fn close_modal(&mut self) {
@@ -390,5 +424,48 @@ impl App {
         self.clear_input_selection();
         self.status = AppStatus::Generating;
         self.save_history();
+    }
+}
+
+#[cfg(test)]
+mod open_tool_modal_tests {
+    use super::*;
+
+    #[test]
+    fn opens_image_preview_when_result_references_an_image() {
+        let mut app = App::default();
+        let tool = App::tool_execution_with_output(
+            "browser_screenshot",
+            "path: /tmp/blazer-browser-screenshot-abc.png\nmime_type: image/png\nsize_bytes: 186625\ndimensions: 800x600\nImage captured. Use the path above for preview or vision.",
+        );
+        app.open_tool_modal(&tool);
+        match app.modal {
+            Some(AppModal::ImagePreview(ref path)) => {
+                assert_eq!(path, "/tmp/blazer-browser-screenshot-abc.png")
+            }
+            _ => panic!("expected ImagePreview modal"),
+        }
+    }
+
+    #[test]
+    fn opens_image_preview_regardless_of_tool_name() {
+        // Same detector as the expanded-card image chip (render/chat.rs) — any
+        // tool whose output has a "path: *.png/.jpg/..." line qualifies, e.g. a
+        // python script or computer_use capture, not just browser_screenshot.
+        let mut app = App::default();
+        let tool = App::tool_execution_with_output(
+            "workspace_exec",
+            "path: /tmp/plot.png\nGenerated chart.",
+        );
+        app.open_tool_modal(&tool);
+        assert!(matches!(app.modal, Some(AppModal::ImagePreview(_))));
+    }
+
+    #[test]
+    fn falls_back_to_generic_tool_modal_when_no_image_referenced() {
+        let mut app = App::default();
+        let tool = App::tool_execution_with_output("read_file", "fn main() {}\n");
+        app.open_tool_modal(&tool);
+        assert!(matches!(app.modal, Some(AppModal::Tool(_))));
     }
 }
