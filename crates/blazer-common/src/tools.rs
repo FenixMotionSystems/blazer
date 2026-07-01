@@ -1968,6 +1968,11 @@ impl ToolType {
                         "type": "string",
                         "enum": ["error", "warn", "log", "all"],
                         "description": "Filter by log level (default: all)"
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Maximum number of characters to return (default 10000, max 100000)",
+                        "default": 10000
                     }
                 },
                 "required": []
@@ -1979,7 +1984,13 @@ impl ToolType {
             }),
             Self::BrowserSnapshot => serde_json::json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Maximum number of characters to return (default 10000, max 100000). A complex page's full tree has no natural size limit — always capped.",
+                        "default": 10000
+                    }
+                },
                 "required": []
             }),
             Self::BrowserClickAx => serde_json::json!({
@@ -2596,9 +2607,9 @@ impl ToolType {
             Self::BrowserEvaluate => "script: str",
             Self::BrowserContent => "format?: str, max_chars?: int",
             Self::BrowserResize => "preset?: str, width?: int, height?: int",
-            Self::BrowserConsole => "level?: str",
+            Self::BrowserConsole => "level?: str, max_chars?: int",
             Self::BrowserClose => "(no params)",
-            Self::BrowserSnapshot => "(no params)",
+            Self::BrowserSnapshot => "max_chars?: int",
             Self::BrowserClickAx => "ref: int (backend_dom_node_id)",
             Self::BrowserWaitFor => "selector?: str, navigation?: bool, network_idle?: bool, timeout_ms?: int",
             Self::BrowserNetwork => "filter?: str",
@@ -2685,9 +2696,9 @@ impl ToolType {
             Self::BrowserEvaluate => "script: str",
             Self::BrowserContent => "format?: str, max_chars?: int",
             Self::BrowserResize => "preset?: str, width?: int, height?: int",
-            Self::BrowserConsole => "level?: str",
+            Self::BrowserConsole => "level?: str, max_chars?: int",
             Self::BrowserClose => "(no params)",
-            Self::BrowserSnapshot => "(no params)",
+            Self::BrowserSnapshot => "max_chars?: int",
             Self::BrowserClickAx => "ref: int (backend_dom_node_id from browser_snapshot)",
             Self::BrowserWaitFor => "selector?: str, navigation?: bool, network_idle?: bool, timeout_ms?: int",
             Self::BrowserNetwork => "filter?: str",

@@ -99,6 +99,14 @@ pub struct BrowserResizeArgs {
 pub struct BrowserConsoleArgs {
     #[serde(default)]
     pub level: Option<String>,
+    #[serde(default)]
+    pub max_chars: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct BrowserSnapshotArgs {
+    #[serde(default)]
+    pub max_chars: Option<usize>,
 }
 
 // ─── Viewport helper (used in both impl and tests) ────────────────────────────
@@ -253,6 +261,26 @@ mod tests {
         assert_eq!(args.max_chars, Some(2000));
     }
 
+    // Same class of bug as browser_content: browser_console joined every
+    // buffered message with no cap, and browser_snapshot ignored its args
+    // entirely (no way to bound the accessibility tree's overall size, even
+    // though individual node names were already truncated).
+    #[test]
+    fn browser_console_args_max_chars_defaults_and_parses() {
+        let args: BrowserConsoleArgs = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(args.max_chars.is_none());
+        let args: BrowserConsoleArgs = serde_json::from_str(r#"{"max_chars":3000}"#).unwrap();
+        assert_eq!(args.max_chars, Some(3000));
+    }
+
+    #[test]
+    fn browser_snapshot_args_max_chars_defaults_and_parses() {
+        let args: BrowserSnapshotArgs = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(args.max_chars.is_none());
+        let args: BrowserSnapshotArgs = serde_json::from_str(r#"{"max_chars":5000}"#).unwrap();
+        assert_eq!(args.max_chars, Some(5000));
+    }
+
     #[test]
     fn browser_resize_args_preset_overrides_custom() {
         let args: BrowserResizeArgs = serde_json::from_str(r#"{"preset":"mobile"}"#).unwrap();
@@ -288,6 +316,48 @@ pub mod session {
         pub text: String,
     }
 
+    /// Pure decision: is there a URL worth retrying a reconnect against?
+    /// Extracted out of BrowserSlotState::reconnect_url so it's unit-testable
+    /// without constructing a real BrowserSession (needs a live browser).
+    /// None means either a session is already active (nothing to do) or none
+    /// was ever connect()-ed (a launch()-based session has no debug URL to
+    /// retry — its Chrome process is what died, not just the CDP link).
+    fn reconnect_url_decision<'a>(
+        has_session: bool,
+        last_connect_url: Option<&'a str>,
+    ) -> Option<&'a str> {
+        if has_session {
+            None
+        } else {
+            last_connect_url
+        }
+    }
+
+    #[cfg(test)]
+    mod slot_state_tests {
+        use super::*;
+
+        #[test]
+        fn no_reconnect_needed_when_session_active() {
+            assert_eq!(reconnect_url_decision(true, Some("http://localhost:9222")), None);
+        }
+
+        #[test]
+        fn reconnect_with_remembered_url_when_session_gone() {
+            assert_eq!(
+                reconnect_url_decision(false, Some("http://localhost:9222")),
+                Some("http://localhost:9222")
+            );
+        }
+
+        #[test]
+        fn no_reconnect_possible_without_a_remembered_url() {
+            // e.g. a launch()-based session — its Chrome process died, not just
+            // the CDP link, so there's genuinely nothing to reconnect to.
+            assert_eq!(reconnect_url_decision(false, None), None);
+        }
+    }
+
     pub struct BrowserSession {
         pub browser: Browser,
         pub page: chromiumoxide::Page,
@@ -299,11 +369,32 @@ pub mod session {
         _console_task: tokio::task::JoinHandle<()>,
     }
 
+    /// What every browser_* tool call shares: the session itself plus enough
+    /// context (connect_url, injection_tx) to reconnect on-demand if the debug
+    /// connection drops — in the CALLING tool's own async context, not a
+    /// background task (chromiumoxide's Browser::connect() future isn't Send,
+    /// so it can't be awaited inside a fresh tokio::spawn — tried and reverted
+    /// 2026-07-01). The agent never sees a dropped-connection error for this:
+    /// the first tool call after a drop transparently reconnects before doing
+    /// what it was asked, same window/tab, no explicit action needed.
+    #[derive(Default)]
+    pub struct BrowserSlotState {
+        pub session: Option<BrowserSession>,
+        pub last_connect_url: Option<String>,
+        pub injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    }
+
+    impl BrowserSlotState {
+        pub fn reconnect_url(&self) -> Option<&str> {
+            reconnect_url_decision(self.session.is_some(), self.last_connect_url.as_deref())
+        }
+    }
+
     impl BrowserSession {
         pub async fn launch(
             url: Option<&str>,
             injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-            session_slot: Arc<Mutex<Option<BrowserSession>>>,
+            session_slot: Arc<Mutex<BrowserSlotState>>,
             headless: bool,
         ) -> anyhow::Result<BrowserSession> {
             let chrome_path = find_chromium_binary().ok_or_else(|| {
@@ -357,15 +448,25 @@ pub mod session {
             // Drive CDP handler and detect browser close
             let handler_task = tokio::spawn(async move {
                 while handler.next().await.is_some() {}
-                // Handler ended → browser disconnected
+                // Handler ended → browser disconnected. No connect_url on record
+                // for a launch()-based session (it's blazer's own child process
+                // that died, not just a debug socket) — nothing to reconnect to,
+                // so this just clears the session and tells the agent, same as
+                // before.
                 if !closing_clone.load(Ordering::Relaxed) {
                     // Not a voluntary close by browser_close tool
                     let mut slot = session_slot.lock().await;
-                    let had_session = slot.take().is_some();
+                    let had_session = slot.session.take().is_some();
                     drop(slot);
                     if had_session {
                         if let Some(tx) = injection_tx {
-                            let _ = tx.send("[Browser] The user closed the browser.".to_string());
+                            // Same overclaim as the connect() path above: the CDP handler
+                            // stream ending doesn't prove the user closed anything — a
+                            // crashed renderer or a dropped debug socket looks identical.
+                            let _ = tx.send(
+                                "[Browser] Lost the debug connection to the browser (this can happen after heavy page activity, not just from the window closing). Use browser_open to start a new session if needed."
+                                    .to_string(),
+                            );
                         }
                     }
                 }
@@ -418,7 +519,7 @@ pub mod session {
         pub async fn connect(
             connect_url: &str,
             injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-            session_slot: Arc<Mutex<Option<BrowserSession>>>,
+            session_slot: Arc<Mutex<BrowserSlotState>>,
         ) -> anyhow::Result<BrowserSession> {
             let (browser, mut handler) = Browser::connect(connect_url).await?;
 
@@ -428,15 +529,30 @@ pub mod session {
             // Drive CDP handler and detect browser close
             let handler_task = tokio::spawn(async move {
                 while handler.next().await.is_some() {}
-                // Handler ended → browser disconnected
+                // Handler ended → the debug connection dropped. Not proof the
+                // window closed (a local network hiccup or a page under heavy
+                // anti-automation pressure — e.g. a reCAPTCHA challenge — can
+                // drop it too, reported live with the window still visibly open
+                // in the foreground).
+                //
+                // Only clear `session` here, NOT `last_connect_url`/`injection_tx`
+                // — those are exactly what ensure_connected() needs to silently
+                // reconnect on the next tool call. Tried reconnecting right here
+                // instead (2026-07-01) — blocked by a real architectural
+                // constraint, not a typo: chromiumoxide's Browser::connect()
+                // future isn't Send, so it can't be awaited inside a freshly
+                // tokio::spawn'd task (only works from a normal, non-spawned
+                // async context — which is exactly what a tool call already is).
                 if !closing_clone.load(Ordering::Relaxed) {
                     let mut slot = session_slot.lock().await;
-                    let had_session = slot.take().is_some();
+                    let had_session = slot.session.take().is_some();
                     drop(slot);
                     if had_session {
-                        if let Some(tx) = injection_tx {
-                            let _ =
-                                tx.send("[Browser] The connected browser was closed.".to_string());
+                        if let Some(tx) = &injection_tx {
+                            let _ = tx.send(
+                                "[Browser] Lost the debug connection to the browser (the window may still be open — this can happen after heavy page activity, not just from closing it). Will reconnect automatically on the next browser action."
+                                    .to_string(),
+                            );
                         }
                     }
                 }
@@ -505,32 +621,74 @@ pub mod session {
             }
         }
     }
+
+    /// Called at the top of every browser_* tool before it touches the session.
+    /// If one's already active, does nothing. If it dropped but a connect_url
+    /// was remembered, silently reconnects (same window/tab) before returning —
+    /// the calling tool then proceeds with whatever it was asked to do, no
+    /// error surfaced to the agent for the drop itself. Only errors when
+    /// there's truly nothing to reconnect to, or the reconnect attempt itself
+    /// fails (e.g. the window really is gone).
+    pub async fn ensure_connected(slot_arc: &Arc<Mutex<BrowserSlotState>>) -> anyhow::Result<()> {
+        let (connect_url, injection_tx) = {
+            let slot = slot_arc.lock().await;
+            match slot.reconnect_url() {
+                None if slot.session.is_some() => return Ok(()),
+                None => {
+                    return Err(anyhow::anyhow!("No browser open. Use browser_open first."))
+                }
+                Some(url) => (url.to_string(), slot.injection_tx.clone()),
+            }
+        };
+
+        let new_session =
+            BrowserSession::connect(&connect_url, injection_tx.clone(), Arc::clone(slot_arc))
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Lost the debug connection and reconnecting also failed ({e}). \
+                         Use browser_open to start a new session."
+                    )
+                })?;
+
+        let mut slot = slot_arc.lock().await;
+        slot.session = Some(new_session);
+        drop(slot);
+        if let Some(tx) = &injection_tx {
+            let _ = tx.send(
+                "[Browser] Reconnected automatically after a dropped debug connection — continuing with the same window."
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(feature = "browser")]
 pub async fn browser_open(
     args: serde_json::Value,
-    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+    session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> anyhow::Result<String> {
     let mut slot = session_arc.lock().await;
-    if slot.is_some() {
+    if slot.session.is_some() {
         return Err(anyhow::anyhow!(
             "Browser already open. Use browser_close first or navigate with browser_navigate."
         ));
     }
     let args: BrowserOpenArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_open args: {}", e))?;
+    drop(slot);
 
     let sess = if let Some(ref connect_url) = args.connect_url {
         // Connect to an existing Chrome instance
-        session::BrowserSession::connect(connect_url, injection_tx, Arc::clone(&session_arc))
+        session::BrowserSession::connect(connect_url, injection_tx.clone(), Arc::clone(&session_arc))
             .await?
     } else {
         // Launch a new browser instance
         session::BrowserSession::launch(
             args.url.as_deref(),
-            injection_tx,
+            injection_tx.clone(),
             Arc::clone(&session_arc),
             args.headless.unwrap_or(false),
         )
@@ -544,19 +702,26 @@ pub async fn browser_open(
     } else {
         "Opened"
     };
-    *slot = Some(sess);
+    let mut slot = session_arc.lock().await;
+    slot.session = Some(sess);
+    // Remembered so ensure_connected() can silently reconnect later — only
+    // for connect_url sessions: a launch()-based session's Chrome process
+    // dying means there's nothing at that URL to reconnect to (there IS no
+    // URL; launch() never had one).
+    slot.last_connect_url = args.connect_url.clone();
+    slot.injection_tx = injection_tx;
+    drop(slot);
     Ok(format!("{} browser.\nTitle: {}\nURL: {}", mode, title, url))
 }
 
 #[cfg(feature = "browser")]
 pub async fn browser_navigate(
     args: serde_json::Value,
-    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+    session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
+    session::ensure_connected(&session_arc).await?;
     let slot = session_arc.lock().await;
-    let sess = slot
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserNavigateArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_navigate args: {}", e))?;
 
@@ -569,13 +734,12 @@ pub async fn browser_navigate(
 #[cfg(feature = "browser")]
 pub async fn browser_screenshot(
     args: serde_json::Value,
-    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+    session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
     use chromiumoxide::cdp::browser_protocol::page::CaptureScreenshotFormat;
+    session::ensure_connected(&session_arc).await?;
     let slot = session_arc.lock().await;
-    let sess = slot
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserScreenshotArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_screenshot args: {}", e))?;
 
@@ -628,13 +792,12 @@ pub async fn browser_screenshot(
 #[cfg(feature = "browser")]
 pub async fn browser_click(
     args: serde_json::Value,
-    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+    session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
     use chromiumoxide::layout::Point;
+    session::ensure_connected(&session_arc).await?;
     let slot = session_arc.lock().await;
-    let sess = slot
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserClickArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_click args: {}", e))?;
 
@@ -657,12 +820,11 @@ pub async fn browser_click(
 #[cfg(feature = "browser")]
 pub async fn browser_type(
     args: serde_json::Value,
-    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+    session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
+    session::ensure_connected(&session_arc).await?;
     let slot = session_arc.lock().await;
-    let sess = slot
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserTypeArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_type args: {}", e))?;
 
@@ -685,12 +847,11 @@ pub async fn browser_type(
 #[cfg(feature = "browser")]
 pub async fn browser_evaluate(
     args: serde_json::Value,
-    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+    session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
+    session::ensure_connected(&session_arc).await?;
     let slot = session_arc.lock().await;
-    let sess = slot
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserEvaluateArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_evaluate args: {}", e))?;
 
@@ -702,12 +863,11 @@ pub async fn browser_evaluate(
 #[cfg(feature = "browser")]
 pub async fn browser_content(
     args: serde_json::Value,
-    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+    session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
+    session::ensure_connected(&session_arc).await?;
     let slot = session_arc.lock().await;
-    let sess = slot
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserContentArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_content args: {}", e))?;
     // Same cap+default convention as web_fetch (web.rs) — an uncapped page dump
@@ -740,12 +900,11 @@ pub async fn browser_content(
 #[cfg(feature = "browser")]
 pub async fn browser_resize(
     args: serde_json::Value,
-    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+    session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
+    session::ensure_connected(&session_arc).await?;
     let slot = session_arc.lock().await;
-    let sess = slot
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserResizeArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_resize args: {}", e))?;
 
@@ -788,14 +947,17 @@ pub async fn browser_resize(
 #[cfg(feature = "browser")]
 pub async fn browser_console(
     args: serde_json::Value,
-    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+    session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
+    session::ensure_connected(&session_arc).await?;
     let slot = session_arc.lock().await;
-    let sess = slot
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserConsoleArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_console args: {}", e))?;
+    // Same cap+default convention as web_fetch/browser_content — a chatty page
+    // (e.g. a dev build with verbose logging) can accumulate thousands of
+    // console lines with nothing else bounding this output.
+    let max_chars = args.max_chars.unwrap_or(10_000).clamp(512, 100_000);
 
     let level_filter = args.level.as_deref().unwrap_or("all");
     let log = sess.console_log.lock().await;
@@ -808,18 +970,17 @@ pub async fn browser_console(
     if messages.is_empty() {
         Ok("No console messages.".to_string())
     } else {
-        Ok(messages.join("\n"))
+        Ok(super::web::truncate_chars(messages.join("\n"), max_chars))
     }
 }
 
 #[cfg(feature = "browser")]
 pub async fn browser_close(
-    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+    session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
+    session::ensure_connected(&session_arc).await?;
     let mut slot = session_arc.lock().await;
-    let mut sess = slot
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let mut sess = slot.session.take().unwrap(); // ensure_connected guarantees Some or returns Err
     // Set closing flag before drop so handler task doesn't inject "user closed" message
     sess.closing.store(true, Ordering::Relaxed);
     sess.browser.close().await?;
@@ -831,15 +992,22 @@ pub async fn browser_close(
 
 #[cfg(feature = "browser")]
 pub async fn browser_snapshot(
-    _args: serde_json::Value,
-    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+    args: serde_json::Value,
+    session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
     use chromiumoxide::cdp::browser_protocol::accessibility::GetFullAxTreeParams;
 
+    let args: BrowserSnapshotArgs = serde_json::from_value(args)
+        .map_err(|e| anyhow::anyhow!("Bad browser_snapshot args: {}", e))?;
+    // Same cap+default convention as browser_content/browser_console — a complex
+    // modern page's full accessibility tree can run to thousands of nodes; each
+    // node's own name is already truncated to 80 chars (extract_text below), but
+    // nothing bounded the tree's OVERALL size.
+    let max_chars = args.max_chars.unwrap_or(10_000).clamp(512, 100_000);
+
+    session::ensure_connected(&session_arc).await?;
     let slot = session_arc.lock().await;
-    let sess = slot
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
 
     let resp = sess
         .page
@@ -941,7 +1109,7 @@ pub async fn browser_snapshot(
     if output.is_empty() {
         Ok("Accessibility tree is empty.".to_string())
     } else {
-        Ok(output)
+        Ok(super::web::truncate_chars(output, max_chars))
     }
 }
 
@@ -956,16 +1124,15 @@ pub struct BrowserClickAxArgs {
 #[cfg(feature = "browser")]
 pub async fn browser_click_ax(
     args: serde_json::Value,
-    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+    session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
     use chromiumoxide::cdp::browser_protocol::dom::BackendNodeId;
     use chromiumoxide::cdp::browser_protocol::dom::ResolveNodeParams;
     use chromiumoxide::cdp::js_protocol::runtime::CallFunctionOnParams;
 
+    session::ensure_connected(&session_arc).await?;
     let slot = session_arc.lock().await;
-    let sess = slot
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserClickAxArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_click_ax args: {}", e))?;
 
@@ -1016,12 +1183,11 @@ pub struct BrowserWaitForArgs {
 #[cfg(feature = "browser")]
 pub async fn browser_wait_for(
     args: serde_json::Value,
-    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+    session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
+    session::ensure_connected(&session_arc).await?;
     let slot = session_arc.lock().await;
-    let sess = slot
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserWaitForArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_wait_for args: {}", e))?;
 
@@ -1105,12 +1271,11 @@ pub struct BrowserNetworkArgs {
 #[cfg(feature = "browser")]
 pub async fn browser_network(
     args: serde_json::Value,
-    session_arc: Arc<tokio::sync::Mutex<Option<session::BrowserSession>>>,
+    session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
 ) -> anyhow::Result<String> {
+    session::ensure_connected(&session_arc).await?;
     let slot = session_arc.lock().await;
-    let sess = slot
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("No browser open. Use browser_open first."))?;
+    let sess = slot.session.as_ref().unwrap(); // ensure_connected guarantees Some or returns Err
     let args: BrowserNetworkArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_network args: {}", e))?;
 

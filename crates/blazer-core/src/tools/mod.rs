@@ -93,7 +93,7 @@ fn shell_quote(s: &str) -> String {
 // =============================================================================
 
 #[cfg(feature = "browser")]
-type BrowserSlot = std::sync::Arc<tokio::sync::Mutex<Option<browser::session::BrowserSession>>>;
+type BrowserSlot = std::sync::Arc<tokio::sync::Mutex<browser::session::BrowserSlotState>>;
 #[cfg(not(feature = "browser"))]
 type BrowserSlot = std::sync::Arc<tokio::sync::Mutex<Option<()>>>;
 
@@ -448,7 +448,7 @@ impl ToolExecutor {
             knowledge_search: std::sync::Mutex::new(None),
             project_slug: std::sync::Mutex::new(None),
             mcp_tools: Vec::new(),
-            browser_session: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            browser_session: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
         }
     }
 
@@ -468,7 +468,7 @@ impl ToolExecutor {
             knowledge_search: std::sync::Mutex::new(None),
             project_slug: std::sync::Mutex::new(None),
             mcp_tools: Vec::new(),
-            browser_session: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            browser_session: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
         }
     }
 
