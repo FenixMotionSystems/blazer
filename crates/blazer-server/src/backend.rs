@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::RwLock;
 
 use blazer_common::llm::{
@@ -215,7 +215,7 @@ pub struct AddProviderRequest {
     pub label: Option<String>,
     #[serde(default)]
     pub provider: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_provider_source_hint")]
     pub source: Option<ProviderSource>,
     #[serde(default)]
     pub base_url: Option<String>,
@@ -225,6 +225,16 @@ pub struct AddProviderRequest {
     pub api_key: Option<String>,
     #[serde(default)]
     pub api_key_env: Option<String>,
+}
+
+fn deserialize_provider_source_hint<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<ProviderSource>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value.as_deref().and_then(ProviderSource::from_hint))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1448,6 +1458,19 @@ mod tests {
             models: vec![model.into()],
             ..LlmConfig::default()
         }
+    }
+
+    #[test]
+    fn add_provider_request_accepts_catalog_source_hint() {
+        let request: AddProviderRequest = serde_json::from_value(serde_json::json!({
+            "id": "opencode-go",
+            "source": "models.dev",
+            "baseUrl": "https://opencode.ai/zen/go/v1",
+            "modelName": "deepseek-v4-flash"
+        }))
+        .unwrap();
+
+        assert_eq!(request.source, None);
     }
 
     fn catalog_entry(

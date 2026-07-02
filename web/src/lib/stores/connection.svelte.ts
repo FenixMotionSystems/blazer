@@ -210,6 +210,27 @@ function normalizeOpenAiCompatBaseUrl(value: string): string {
     .replace(/\/models$/, '');
 }
 
+function normalizeProviderSource(value: unknown, baseUrl: string): DirectProviderPreset['source'] {
+  const source = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (source === 'local' || source === 'lan' || source === 'cloud') return source;
+  const normalized = baseUrl.trim().toLowerCase();
+  if (
+    normalized.includes('://localhost') ||
+    normalized.includes('://127.') ||
+    normalized.includes('://[::1]')
+  ) {
+    return 'local';
+  }
+  if (
+    normalized.includes('://10.') ||
+    normalized.includes('://192.168.') ||
+    /:\/\/172\.(1[6-9]|2\d|3[0-1])\./.test(normalized)
+  ) {
+    return 'lan';
+  }
+  return 'cloud';
+}
+
 function directPresetById(providerKind?: string): DirectProviderPreset | undefined {
   return DIRECT_PROVIDER_PRESETS.find((preset) => preset.id === providerKind?.trim().toLowerCase());
 }
@@ -225,10 +246,23 @@ function normalizeCatalogPreset(input: Partial<DirectProviderPreset> & { default
     label: input.label?.trim() || id,
     baseUrl,
     defaultModel,
-    source: input.source,
+    source: normalizeProviderSource(input.source, baseUrl),
     provider: input.provider?.trim() || 'openai_compat',
     apiKeyEnv: (input.apiKeyEnv ?? input.api_key_env)?.trim() || undefined,
   };
+}
+
+async function httpErrorMessage(res: Response): Promise<string> {
+  const fallback = `HTTP ${res.status}`;
+  const text = await res.text().catch(() => '');
+  if (!text.trim()) return fallback;
+  try {
+    const parsed = JSON.parse(text) as { error?: string; message?: string; detail?: string };
+    const detail = parsed.error ?? parsed.message ?? parsed.detail;
+    return detail ? `${fallback}: ${detail}` : fallback;
+  } catch {
+    return `${fallback}: ${text.slice(0, 240)}`;
+  }
 }
 
 export async function refreshProviderCatalog(baseUrl = serverBaseUrl()): Promise<void> {
@@ -465,7 +499,7 @@ export async function addBackendProvider(input: {
     signal: AbortSignal.timeout(10000),
   });
 
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok) throw new Error(await httpErrorMessage(res));
   const data = await res.json() as BackendState & { error?: string };
   if (data.error) throw new Error(data.error);
   conn.backend = data;

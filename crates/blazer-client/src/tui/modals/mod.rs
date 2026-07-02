@@ -1055,11 +1055,18 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
         let mut state = ListState::default().with_selected(Some(modal.selected));
         f.render_stateful_widget(List::new(items), chunks[2], &mut state);
 
+        let selected_is_addable = modal
+            .filtered_indices
+            .get(modal.selected)
+            .and_then(|idx| modal.entries.get(*idx))
+            .is_some_and(|entry| entry.source == ProviderPickerSource::ServerAddable);
+        let help = if selected_is_addable {
+            "[Enter] Añadir/configurar  [Ctrl+K] API key  [Esc] Cerrar"
+        } else {
+            "[Enter] Activar  [Ctrl+K] Cambiar API key  [Del] Desconectar  [Esc] Cerrar"
+        };
         f.render_widget(
-            Paragraph::new(
-                "[Enter] Activar  [Ctrl+K] Cambiar API key  [Del] Desconectar  [Esc] Cerrar",
-            )
-            .style(Style::default().fg(theme.fg_dim)),
+            Paragraph::new(help).style(Style::default().fg(theme.fg_dim)),
             chunks[3],
         );
     }

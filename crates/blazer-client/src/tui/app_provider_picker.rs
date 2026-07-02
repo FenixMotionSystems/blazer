@@ -166,9 +166,6 @@ impl App {
         let Some(entry) = self.current_provider_picker_entry() else {
             return false;
         };
-        if entry.source == ProviderPickerSource::ServerAddable {
-            return false;
-        }
         if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() {
             modal.api_key_step = Some(ApiKeyStep {
                 provider_id: entry.provider_id,

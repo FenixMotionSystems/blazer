@@ -149,7 +149,7 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             api_key_env: p.env.first().cloned(),
             api_key: None,
             provider: Some(provider_kind),
-            source: Some("models.dev".to_string()),
+            source: Some("cloud".to_string()),
             context_size,
             model_context_sizes,
             temperature: None,
@@ -342,7 +342,7 @@ mod tests {
 
         assert_eq!(anthropic.base_url, "https://api.anthropic.com/v1");
         assert_eq!(anthropic.api_key_env.as_deref(), Some("ANTHROPIC_API_KEY"));
-        assert_eq!(anthropic.source.as_deref(), Some("models.dev"));
+        assert_eq!(anthropic.source.as_deref(), Some("cloud"));
 
         // both models present
         assert!(anthropic.models.contains(&"claude-sonnet-4".to_string()));
