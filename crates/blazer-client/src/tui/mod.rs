@@ -1452,7 +1452,11 @@ mod is_agent_busy_tests {
             AppStatus::Connected,
         ] {
             app.status = status;
-            assert!(!app.is_agent_busy(), "expected NOT busy for {:?}", app.status);
+            assert!(
+                !app.is_agent_busy(),
+                "expected NOT busy for {:?}",
+                app.status
+            );
         }
     }
 }
@@ -1485,9 +1489,18 @@ mod session_switch_token_counter_tests {
         app.switch_to_session(1);
 
         assert_eq!(app.active_session_id.as_deref(), Some(other_id.as_str()));
-        assert_eq!(app.last_input_tokens, 0, "stale input-token count from the previous session leaked into the header");
-        assert_eq!(app.last_output_tokens, 0, "stale output-token count from the previous session leaked into the header");
-        assert_eq!(app.last_response_tokens_used, 0, "stale response-token count from the previous session leaked into the header");
+        assert_eq!(
+            app.last_input_tokens, 0,
+            "stale input-token count from the previous session leaked into the header"
+        );
+        assert_eq!(
+            app.last_output_tokens, 0,
+            "stale output-token count from the previous session leaked into the header"
+        );
+        assert_eq!(
+            app.last_response_tokens_used, 0,
+            "stale response-token count from the previous session leaked into the header"
+        );
     }
 }
 

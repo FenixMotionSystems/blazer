@@ -862,42 +862,38 @@ impl App {
                     self.push_system_message(error);
                 }
             }
-            "/agents" | "/ag" => {
-                match (parts.get(1).copied(), parts.get(2).copied()) {
-                    (Some("new"), _) => {
-                        self.open_agents_list();
-                        self.open_agent_new_from_list();
-                    }
-                    (Some("delete"), Some(name)) => {
-                        let name = name.to_string();
-                        let path = crate::tui::agents_config_io::config_path();
-                        match crate::tui::agents_config_io::remove_profile_from_path(&path, &name) {
-                            Ok(()) => self.push_system_message(format!(
-                                "Profile '{}' deleted from {}",
-                                name,
-                                path.display()
-                            )),
-                            Err(e) => self.push_system_message(format!("/agents delete: {}", e)),
-                        }
-                    }
-                    _ => self.open_agents_list(),
+            "/agents" | "/ag" => match (parts.get(1).copied(), parts.get(2).copied()) {
+                (Some("new"), _) => {
+                    self.open_agents_list();
+                    self.open_agent_new_from_list();
                 }
-            }
-            "/ask" | "/a" => {
-                match parse_ask_command(cmd) {
-                    Ok((profile, question)) => {
-                        let message = build_ask_message(&profile, &question);
-                        let priority = if self.is_agent_busy() {
-                            CommandPriority::Normal
-                        } else {
-                            CommandPriority::High
-                        };
-                        self.command_queue
-                            .push(QueuedCommand::UserMessage(message), priority);
+                (Some("delete"), Some(name)) => {
+                    let name = name.to_string();
+                    let path = crate::tui::agents_config_io::config_path();
+                    match crate::tui::agents_config_io::remove_profile_from_path(&path, &name) {
+                        Ok(()) => self.push_system_message(format!(
+                            "Profile '{}' deleted from {}",
+                            name,
+                            path.display()
+                        )),
+                        Err(e) => self.push_system_message(format!("/agents delete: {}", e)),
                     }
-                    Err(error) => self.push_system_message(error),
                 }
-            }
+                _ => self.open_agents_list(),
+            },
+            "/ask" | "/a" => match parse_ask_command(cmd) {
+                Ok((profile, question)) => {
+                    let message = build_ask_message(&profile, &question);
+                    let priority = if self.is_agent_busy() {
+                        CommandPriority::Normal
+                    } else {
+                        CommandPriority::High
+                    };
+                    self.command_queue
+                        .push(QueuedCommand::UserMessage(message), priority);
+                }
+                Err(error) => self.push_system_message(error),
+            },
             "/computer-use" | "/cu" => {
                 if blazer_core::tools::computer_use::is_computer_use_enabled() {
                     blazer_core::tools::computer_use::disable_computer_use();
