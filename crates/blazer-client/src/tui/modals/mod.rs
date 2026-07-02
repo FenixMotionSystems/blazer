@@ -593,6 +593,9 @@ pub struct ApiKeyStep {
     pub provider_id: String,
     pub label: String,
     pub api_key_env: Option<String>,
+    pub provider_kind: Option<String>,
+    pub base_url: Option<String>,
+    pub model_name: Option<String>,
     pub source: ProviderPickerSource,
     pub input: String,
     pub cursor: usize,
@@ -611,6 +614,9 @@ pub struct ProviderPickerEntry {
     pub api_key_configured: bool,
     /// Env var name that holds the API key, shown as hint during key entry.
     pub api_key_env: Option<String>,
+    pub provider_kind: Option<String>,
+    pub base_url: Option<String>,
+    pub model_name: Option<String>,
     /// Whether this provider is configured in the user's providers.json file.
     pub configured: bool,
 }

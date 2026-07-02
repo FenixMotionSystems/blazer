@@ -152,6 +152,10 @@ impl App {
             return false;
         };
 
+        if entry.source == ProviderPickerSource::ServerAddable {
+            return self.begin_provider_picker_api_key_edit();
+        }
+
         if entry.requires_api_key() && !entry.api_key_configured {
             // Provider needs a key — switch to API key input step instead of confirming.
             return self.begin_provider_picker_api_key_edit();
@@ -171,6 +175,9 @@ impl App {
                 provider_id: entry.provider_id,
                 label: entry.label,
                 api_key_env: entry.api_key_env,
+                provider_kind: entry.provider_kind,
+                base_url: entry.base_url,
+                model_name: entry.model_name,
                 source: entry.source,
                 input: String::new(),
                 cursor: 0,
@@ -257,7 +264,7 @@ impl App {
         let provider_id = step.provider_id.clone();
         let api_key = step.input.trim().to_string();
 
-        if api_key.is_empty() {
+        if api_key.is_empty() && step.source != ProviderPickerSource::ServerAddable {
             // User pressed Enter on empty input — cancel, go back to list.
             return true;
         }
@@ -316,7 +323,7 @@ impl App {
             }
             ProviderPickerSource::ServerAddable => {
                 let server_url = Self::resolved_server_url();
-                match Self::add_server_provider(&server_url, &provider_id, &api_key) {
+                match Self::add_server_provider(&server_url, &step, &api_key) {
                     Ok(()) => {
                         self.close_modal();
                         // Refrescar el estado del server con el nuevo provider
@@ -411,24 +418,45 @@ impl App {
         })
     }
 
-    /// Añade un preset conocido al server enviando su API key vía `/api/backend/add-provider`.
+    /// Añade un provider conocido al server enviando su configuración de catálogo.
     pub(super) fn add_server_provider(
         server_url: &str,
-        provider_id: &str,
+        step: &ApiKeyStep,
         api_key: &str,
     ) -> std::result::Result<(), String> {
         let base = Self::server_http_base_url(server_url);
-        let provider_id = provider_id.trim().to_string();
+        let provider_id = step.provider_id.trim().to_string();
         let api_key = api_key.trim().to_string();
+        let label = step.label.trim().to_string();
+        let provider_kind = step.provider_kind.as_deref().unwrap_or("").trim().to_string();
+        let base_url = step.base_url.as_deref().unwrap_or("").trim().to_string();
+        let model_name = step.model_name.as_deref().unwrap_or("").trim().to_string();
+        let api_key_env = step.api_key_env.as_deref().unwrap_or("").trim().to_string();
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async move {
-                let payload = serde_json::json!({
-                    "id": provider_id,
-                    "apiKey": api_key,
-                });
+                let mut payload = serde_json::Map::new();
+                payload.insert("id".into(), serde_json::Value::String(provider_id));
+                if !label.is_empty() {
+                    payload.insert("label".into(), serde_json::Value::String(label));
+                }
+                if !provider_kind.is_empty() {
+                    payload.insert("provider".into(), serde_json::Value::String(provider_kind));
+                }
+                if !base_url.is_empty() {
+                    payload.insert("baseUrl".into(), serde_json::Value::String(base_url));
+                }
+                if !model_name.is_empty() {
+                    payload.insert("modelName".into(), serde_json::Value::String(model_name));
+                }
+                if !api_key.is_empty() {
+                    payload.insert("apiKey".into(), serde_json::Value::String(api_key));
+                }
+                if !api_key_env.is_empty() {
+                    payload.insert("apiKeyEnv".into(), serde_json::Value::String(api_key_env));
+                }
                 let res = Self::server_http_client()
                     .post(format!("{}/api/backend/add-provider", base))
-                    .json(&payload)
+                    .json(&serde_json::Value::Object(payload))
                     .send()
                     .await
                     .map_err(|e| e.to_string())?;
@@ -499,6 +527,9 @@ impl App {
                                 source: ProviderPickerSource::Server,
                                 api_key_configured: provider.api_key_configured,
                                 api_key_env: provider.api_key_env.clone(),
+                                provider_kind: Some(provider.provider.clone()),
+                                base_url: Some(provider.base_url.clone()),
+                                model_name: provider.active_model.clone(),
                                 configured: provider.configured,
                             })
                             .collect();
@@ -520,6 +551,9 @@ impl App {
                                 source: ProviderPickerSource::ServerAddable,
                                 api_key_configured: provider.api_key_configured,
                                 api_key_env: provider.api_key_env.clone(),
+                                provider_kind: Some(provider.provider.clone()),
+                                base_url: Some(provider.base_url.clone()),
+                                model_name: provider.active_model.clone(),
                                 configured: false,
                             });
                         }
@@ -576,6 +610,9 @@ impl App {
                             ),
                             current: current_provider.as_deref() == Some(entry.id.as_str()),
                             api_key_env: entry.api_key_env.clone(),
+                            provider_kind: entry.provider.clone(),
+                            base_url: Some(entry.base_url.clone()),
+                            model_name: entry.default_model.clone(),
                             provider_id: entry.id,
                             source: ProviderPickerSource::Direct,
                             api_key_configured,
