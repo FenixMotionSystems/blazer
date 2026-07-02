@@ -41,7 +41,22 @@ pub fn resolve_project_memory_dir(state: &crate::AppState, slug: &str) -> std::i
     let own = project_memory_dir(state, slug);
     let marker = own.join(".bound-to");
     match std::fs::read_to_string(&marker) {
-        Ok(target_slug) => Ok(project_memory_dir(state, target_slug.trim())),
+        Ok(target_slug) => {
+            let target_slug = target_slug.trim();
+            if is_safe_slug(target_slug) {
+                Ok(project_memory_dir(state, target_slug))
+            } else {
+                // Corrupted/malicious marker (e.g. a traversal payload like
+                // "../../escape"). Don't hard-fail memory access over a bad
+                // marker — treat it like "not bound" and use the workspace's
+                // own memory dir.
+                warn!(
+                    "Ignoring invalid .bound-to marker for '{}': {:?} is not a safe slug",
+                    slug, target_slug
+                );
+                Ok(own)
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(own),
         Err(e) => Err(e),
     }
@@ -924,6 +939,28 @@ mod tests {
         // The owner resolves to itself (no marker).
         let owner_resolved = resolve_project_memory_dir(&state, "d-adios-chao").unwrap();
         assert_eq!(owner_resolved, owner_memory);
+    }
+
+    #[test]
+    fn resolve_project_memory_dir_rejects_path_traversal_in_marker() {
+        let worktrees = tempdir().unwrap();
+        let projects_root = worktrees.path().join("projects");
+        std::fs::create_dir_all(&projects_root).unwrap();
+
+        // "victim" has a corrupted/malicious `.bound-to` marker pointing outside
+        // the projects root via a traversal sequence.
+        let victim_memory = projects_root.join("victim").join("memory");
+        std::fs::create_dir_all(&victim_memory).unwrap();
+        std::fs::write(victim_memory.join(".bound-to"), "../../escape").unwrap();
+
+        let state = test_state_with_worktrees_dir(worktrees.path());
+
+        let resolved = resolve_project_memory_dir(&state, "victim").unwrap();
+
+        // Must NOT follow the traversal payload; must fall back to the
+        // workspace's own memory dir instead of erroring or escaping.
+        assert_eq!(resolved, victim_memory);
+        assert!(!resolved.to_string_lossy().contains(".."));
     }
 
     #[test]
