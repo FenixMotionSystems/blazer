@@ -14,6 +14,7 @@ use serde_json::json;
 use tracing::{info, warn};
 
 use crate::doc_convert;
+use crate::memory_api::MemoryContent;
 use crate::sync::is_safe_slug;
 
 /// Root directory for projects: `<worktrees_dir>/projects`.
@@ -60,6 +61,44 @@ pub fn resolve_project_memory_dir(state: &crate::AppState, slug: &str) -> std::i
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(own),
         Err(e) => Err(e),
     }
+}
+
+/// GET /api/projects/:slug/memory — read this project's memory (follows binding).
+pub async fn get_project_memory_handler(
+    State(state): State<Arc<crate::AppState>>,
+    AxumPath(slug): AxumPath<String>,
+) -> Result<impl IntoResponse, StatusCode> {
+    if !is_safe_slug(&slug) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let dir =
+        resolve_project_memory_dir(&state, &slug).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let path = dir.join("MEMORY.md");
+    match std::fs::read_to_string(&path) {
+        Ok(content) => Ok(Json(json!({ "content": content }))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Json(json!({ "content": "" }))),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+/// PUT /api/projects/:slug/memory — write this project's memory (follows binding,
+/// so writing to a BOUND project transparently writes the owner's file).
+pub async fn put_project_memory_handler(
+    State(state): State<Arc<crate::AppState>>,
+    AxumPath(slug): AxumPath<String>,
+    Json(payload): Json<MemoryContent>,
+) -> Result<impl IntoResponse, StatusCode> {
+    if !is_safe_slug(&slug) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let dir =
+        resolve_project_memory_dir(&state, &slug).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    std::fs::create_dir_all(&dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let path = dir.join("MEMORY.md");
+    let temp_path = dir.join("MEMORY.md.tmp");
+    std::fs::write(&temp_path, &payload.content).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    std::fs::rename(&temp_path, &path).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::OK)
 }
 
 /// Load the project agent definition from `<project>/.blazer/agent.md`.
@@ -675,6 +714,7 @@ fn visible_knowledge_files(names: Vec<String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::to_bytes;
     use blazer_core::{to_agent_md, GenerationConfig, PermissionMode};
     use tempfile::tempdir;
 
@@ -961,6 +1001,42 @@ mod tests {
         // workspace's own memory dir instead of erroring or escaping.
         assert_eq!(resolved, victim_memory);
         assert!(!resolved.to_string_lossy().contains(".."));
+    }
+
+    #[tokio::test]
+    async fn project_memory_put_then_get_roundtrips_through_binding() {
+        let worktrees = tempdir().unwrap();
+        let projects_root = worktrees.path().join("projects");
+        std::fs::create_dir_all(&projects_root).unwrap();
+        let state = std::sync::Arc::new(test_state_with_worktrees_dir(worktrees.path()));
+
+        // Write to "d-adios-chao" directly.
+        let put = put_project_memory_handler(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("d-adios-chao".to_string()),
+            axum::Json(MemoryContent {
+                content: "# Hola\ncontenido".to_string(),
+            }),
+        )
+        .await;
+        assert!(put.into_response().status().is_success());
+
+        // Bind "proyecto-ultrasecreto" to it.
+        let bound_memory_dir = projects_root.join("proyecto-ultrasecreto").join("memory");
+        std::fs::create_dir_all(&bound_memory_dir).unwrap();
+        std::fs::write(bound_memory_dir.join(".bound-to"), "d-adios-chao").unwrap();
+
+        // Reading the BOUND project returns the OWNER's content.
+        let get = get_project_memory_handler(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("proyecto-ultrasecreto".to_string()),
+        )
+        .await
+        .into_response();
+        assert!(get.status().is_success());
+        let body = to_bytes(get.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["content"], "# Hola\ncontenido");
     }
 
     #[test]

@@ -1011,6 +1011,10 @@ async fn main() -> Result<()> {
                 .post(agentes::upload_knowledge_handler)
                 .layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
         )
+        .route(
+            "/api/projects/:slug/memory",
+            get(agentes::get_project_memory_handler).put(agentes::put_project_memory_handler),
+        )
         .layer(middleware::from_fn_with_state(
             accounts.clone(),
             api_auth::require_token,
