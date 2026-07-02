@@ -274,6 +274,45 @@ impl App {
         }
     }
 
+    pub(super) fn handle_modal_hover(&mut self, x: u16, y: u16) -> bool {
+        let Some(action) = self.modal_click_action(x, y) else {
+            return false;
+        };
+
+        match action {
+            ClickAction::SelectProviderEntry(idx) => {
+                if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() {
+                    let next = idx.min(modal.filtered_indices.len().saturating_sub(1));
+                    if modal.selected != next {
+                        modal.selected = next;
+                        return true;
+                    }
+                }
+            }
+            ClickAction::SelectModelEntry(idx) => {
+                if let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() {
+                    let next = idx.min(modal.filtered_indices.len().saturating_sub(1));
+                    if modal.selected != next {
+                        modal.selected = next;
+                        return true;
+                    }
+                }
+            }
+            ClickAction::SelectSessionEntry(idx) => {
+                if let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() {
+                    let next = idx.min(modal.filtered_indices.len().saturating_sub(1));
+                    if modal.selected != next {
+                        modal.selected = next;
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        false
+    }
+
     pub(super) fn modal_click_action(&self, x: u16, y: u16) -> Option<ClickAction> {
         let area = self.modal_rendered_area?;
         if x < area.x || x >= area.x + area.width || y < area.y || y >= area.y + area.height {
@@ -304,29 +343,10 @@ impl App {
                 if modal.api_key_step.is_some() {
                     return None;
                 }
-                let first_addable_pos = modal
-                    .filtered_indices
-                    .iter()
-                    .enumerate()
-                    .find(|(_, &idx)| {
-                        modal.entries[idx].source == ProviderPickerSource::ServerAddable
-                    })
-                    .map(|(pos, _)| pos);
-
-                let mut row = list_y;
-                for (visual_idx, _) in modal.filtered_indices.iter().enumerate() {
-                    if Some(visual_idx) == first_addable_pos {
-                        if y == row {
-                            return None;
-                        }
-                        row = row.saturating_add(1);
-                    }
-                    if y >= row && y < row.saturating_add(2) {
-                        return Some(ClickAction::SelectProviderEntry(visual_idx));
-                    }
-                    row = row.saturating_add(2);
-                }
-                None
+                let row = y.saturating_sub(list_y) as usize;
+                modal
+                    .visual_index_at_list_row(row)
+                    .map(ClickAction::SelectProviderEntry)
             }
             _ => None,
         }

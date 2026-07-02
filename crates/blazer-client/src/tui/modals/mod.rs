@@ -630,6 +630,102 @@ impl ProviderPickerEntry {
     }
 }
 
+impl ProviderPickerModal {
+    pub fn first_addable_pos(&self) -> Option<usize> {
+        self.filtered_indices
+            .iter()
+            .enumerate()
+            .find(|(_, &idx)| self.entries[idx].source == ProviderPickerSource::ServerAddable)
+            .map(|(pos, _)| pos)
+    }
+
+    pub fn rendered_item_index_for_visual(&self, visual_idx: usize) -> Option<usize> {
+        if visual_idx >= self.filtered_indices.len() {
+            return None;
+        }
+        Some(
+            visual_idx
+                + self
+                    .first_addable_pos()
+                    .filter(|pos| visual_idx >= *pos)
+                    .map(|_| 1)
+                    .unwrap_or(0),
+        )
+    }
+
+    fn rendered_item_heights(&self) -> Vec<usize> {
+        let first_addable_pos = self.first_addable_pos();
+        let mut heights = Vec::with_capacity(
+            self.filtered_indices.len() + usize::from(first_addable_pos.is_some()),
+        );
+        for visual_idx in 0..self.filtered_indices.len() {
+            if Some(visual_idx) == first_addable_pos {
+                heights.push(1);
+            }
+            heights.push(2);
+        }
+        heights
+    }
+
+    pub fn clamp_list_scroll(&mut self, list_height: u16) -> usize {
+        let selected_item = self
+            .rendered_item_index_for_visual(self.selected)
+            .unwrap_or_default();
+        let heights = self.rendered_item_heights();
+        if heights.is_empty() || list_height == 0 {
+            self.scroll = 0;
+            return 0;
+        }
+
+        let viewport_height = list_height as usize;
+        let mut offset = self.scroll.min(selected_item).min(heights.len() - 1);
+
+        if selected_item < offset {
+            offset = selected_item;
+        }
+
+        loop {
+            let selected_top: usize = heights[offset..selected_item].iter().sum();
+            let selected_bottom = selected_top + heights[selected_item];
+            if selected_bottom <= viewport_height || offset >= selected_item {
+                break;
+            }
+            offset += 1;
+        }
+
+        self.scroll = offset;
+        offset
+    }
+
+    pub fn visual_index_at_list_row(&self, row: usize) -> Option<usize> {
+        let first_addable_pos = self.first_addable_pos();
+        let mut rendered_idx = 0usize;
+        let mut current_row = 0usize;
+
+        for visual_idx in 0..self.filtered_indices.len() {
+            if Some(visual_idx) == first_addable_pos {
+                if rendered_idx >= self.scroll {
+                    if row == current_row {
+                        return None;
+                    }
+                    current_row += 1;
+                }
+                rendered_idx += 1;
+            }
+
+            if rendered_idx >= self.scroll {
+                if row >= current_row && row < current_row + 2 {
+                    return Some(visual_idx);
+                }
+                current_row += 2;
+            }
+            rendered_idx += 1;
+        }
+
+        None
+    }
+}
+
 #[derive(Clone)]
 pub struct SwarmSpawnApprovalModal {
     pub tool_id: String,
@@ -936,13 +1032,8 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
             chunks[1],
         );
 
-        // Determinar si hay algún entry ServerAddable para insertar separador
-        let first_addable_pos = modal
-            .filtered_indices
-            .iter()
-            .enumerate()
-            .find(|(_, &idx)| modal.entries[idx].source == ProviderPickerSource::ServerAddable)
-            .map(|(pos, _)| pos);
+        // Determinar si hay algún entry ServerAddable para insertar separador.
+        let first_addable_pos = modal.first_addable_pos();
 
         let items: Vec<ListItem> = modal
             .filtered_indices
@@ -1058,7 +1149,11 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
             })
             .collect();
 
-        let mut state = ListState::default().with_selected(Some(modal.selected));
+        let selected_item = modal.rendered_item_index_for_visual(modal.selected);
+        let offset = modal.clamp_list_scroll(chunks[2].height);
+        let mut state = ListState::default()
+            .with_selected(selected_item)
+            .with_offset(offset);
         f.render_stateful_widget(List::new(items), chunks[2], &mut state);
 
         let selected_is_addable = modal

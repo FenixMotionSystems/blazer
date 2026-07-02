@@ -6,6 +6,25 @@ use blazer_common::{auth_lookup_namespaces, resolve_provider_api_key, store_prov
 use regex::RegexBuilder;
 
 impl App {
+    fn server_response_error(status: reqwest::StatusCode, body: &str) -> String {
+        let body = body.trim();
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+            if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+                return format!("HTTP {}: {}", status.as_u16(), error);
+            }
+            if let Some(message) = value.get("message").and_then(|v| v.as_str()) {
+                return format!("HTTP {}: {}", status.as_u16(), message);
+            }
+        }
+
+        if body.is_empty() {
+            format!("HTTP {}", status.as_u16())
+        } else {
+            let preview: String = body.chars().take(240).collect();
+            format!("HTTP {}: {}", status.as_u16(), preview)
+        }
+    }
+
     pub(super) fn open_provider_picker_modal(
         &mut self,
         title: impl Into<String>,
@@ -371,13 +390,13 @@ impl App {
                     .send()
                     .await
                     .map_err(|e| e.to_string())?;
-                if !res.status().is_success() {
-                    return Err(format!("HTTP {}", res.status()));
+                let status = res.status();
+                let text = res.text().await.map_err(|e| e.to_string())?;
+                if !status.is_success() {
+                    return Err(Self::server_response_error(status, &text));
                 }
-                let value = res
-                    .json::<serde_json::Value>()
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let value =
+                    serde_json::from_str::<serde_json::Value>(&text).map_err(|e| e.to_string())?;
                 if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
                     return Err(error.to_string());
                 }
@@ -403,13 +422,13 @@ impl App {
                     .send()
                     .await
                     .map_err(|e| e.to_string())?;
-                if !res.status().is_success() {
-                    return Err(format!("HTTP {}", res.status()));
+                let status = res.status();
+                let text = res.text().await.map_err(|e| e.to_string())?;
+                if !status.is_success() {
+                    return Err(Self::server_response_error(status, &text));
                 }
-                let value = res
-                    .json::<serde_json::Value>()
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let value =
+                    serde_json::from_str::<serde_json::Value>(&text).map_err(|e| e.to_string())?;
                 if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
                     return Err(error.to_string());
                 }
@@ -460,13 +479,13 @@ impl App {
                     .send()
                     .await
                     .map_err(|e| e.to_string())?;
-                if !res.status().is_success() {
-                    return Err(format!("HTTP {}", res.status()));
+                let status = res.status();
+                let text = res.text().await.map_err(|e| e.to_string())?;
+                if !status.is_success() {
+                    return Err(Self::server_response_error(status, &text));
                 }
-                let value = res
-                    .json::<serde_json::Value>()
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let value =
+                    serde_json::from_str::<serde_json::Value>(&text).map_err(|e| e.to_string())?;
                 if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
                     return Err(error.to_string());
                 }

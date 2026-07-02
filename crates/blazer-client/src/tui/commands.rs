@@ -314,6 +314,96 @@ impl App {
                             None => "No se pudo resolver el provider a desconectar.".into(),
                         }
                     }
+                    ("server", Some("add" | "custom")) => {
+                        let provider_id = parts.get(2).map(|value| value.trim()).unwrap_or("");
+                        let base_url = parts.get(3).map(|value| value.trim()).unwrap_or("");
+                        let model = parts.get(4).map(|value| value.trim()).unwrap_or("");
+                        if provider_id.is_empty() || base_url.is_empty() || model.is_empty() {
+                            "Usa /provider add <id> <base_url> <model> [label] [--api-key TOKEN | --api-key-env ENV] [--provider openai_compat|anthropic_compat]".into()
+                        } else {
+                            let mut label_parts = Vec::new();
+                            let mut api_key: Option<String> = None;
+                            let mut api_key_env: Option<String> = None;
+                            let mut provider_kind = "openai_compat".to_string();
+                            let mut i = 5usize;
+                            while i < parts.len() {
+                                match parts[i] {
+                                    "--api-key" => {
+                                        if let Some(value) = parts.get(i + 1) {
+                                            api_key = Some((*value).to_string());
+                                            i += 2;
+                                        } else {
+                                            label_parts.push(parts[i]);
+                                            i += 1;
+                                        }
+                                    }
+                                    "--api-key-env" => {
+                                        if let Some(value) = parts.get(i + 1) {
+                                            api_key_env = Some((*value).to_string());
+                                            i += 2;
+                                        } else {
+                                            label_parts.push(parts[i]);
+                                            i += 1;
+                                        }
+                                    }
+                                    "--provider" | "--format" => {
+                                        if let Some(value) = parts.get(i + 1) {
+                                            provider_kind = (*value).to_string();
+                                            i += 2;
+                                        } else {
+                                            label_parts.push(parts[i]);
+                                            i += 1;
+                                        }
+                                    }
+                                    value => {
+                                        label_parts.push(value);
+                                        i += 1;
+                                    }
+                                }
+                            }
+
+                            let label = if label_parts.is_empty() {
+                                provider_id.to_string()
+                            } else {
+                                label_parts.join(" ")
+                            };
+                            let step = ApiKeyStep {
+                                provider_id: provider_id.to_string(),
+                                label,
+                                api_key_env,
+                                provider_kind: Some(provider_kind),
+                                base_url: Some(base_url.trim_end_matches('/').to_string()),
+                                model_name: Some(model.to_string()),
+                                source: ProviderPickerSource::ServerAddable,
+                                input: String::new(),
+                                cursor: 0,
+                                show_key: false,
+                            };
+                            let server_url = Self::resolved_server_url();
+                            match Self::add_server_provider(
+                                &server_url,
+                                &step,
+                                api_key.as_deref().unwrap_or(""),
+                            ) {
+                                Ok(()) => {
+                                    if let Ok(updated) = self.refresh_server_backend_state() {
+                                        self.update_server_backend_cache(updated.clone());
+                                        let _ = self.remember_server_backend_selection(
+                                            &updated.active_provider_id,
+                                            updated.active_model.as_deref(),
+                                        );
+                                    }
+                                    format!(
+                                        "Provider '{}' añadido al server: {} ({})",
+                                        provider_id, base_url, model
+                                    )
+                                }
+                                Err(error) => {
+                                    format!("No se pudo añadir el provider al server: {}", error)
+                                }
+                            }
+                        }
+                    }
                     ("server", Some(provider_id)) if !provider_id.trim().is_empty() => {
                         let server_url = Self::resolved_server_url();
                         match Self::select_server_backend(&server_url, provider_id.trim(), None) {

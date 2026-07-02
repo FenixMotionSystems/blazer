@@ -1784,6 +1784,13 @@ pub async fn run_app<B: Backend>(
                                     }
                                 }
                             }
+                            MouseEventKind::Moved => {
+                                if app.modal.is_some()
+                                    && app.handle_modal_hover(mouse.column, mouse.row)
+                                {
+                                    needs_redraw = true;
+                                }
+                            }
                             MouseEventKind::Up(crossterm::event::MouseButton::Left) => {
                                 if app.mouse_dragged {
                                     if app.selection_anchor != app.selection_focus {
