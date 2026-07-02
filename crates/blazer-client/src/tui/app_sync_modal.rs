@@ -218,49 +218,12 @@ impl super::App {
 
         let url = Self::resolved_server_url();
 
-        if matches!(category, SyncCategory::Memory | SyncCategory::Both) {
-            self.sync_modal_transfer_memory(&url, &slug, action).await;
-        }
         if matches!(category, SyncCategory::Sessions | SyncCategory::Both) {
             self.sync_modal_transfer_sessions(&url, &slug, action, &selected)
                 .await;
         }
 
         self.modal = None;
-    }
-
-    async fn sync_modal_transfer_memory(&mut self, url: &str, slug: &str, action: SyncAction) {
-        let base = Self::server_http_base_url(url);
-        let client = Self::server_http_client();
-        match action {
-            SyncAction::Push => {
-                let local_path = Self::local_memory_dir().join(slug).join("MEMORY.md");
-                let content = std::fs::read_to_string(&local_path).unwrap_or_default();
-                let res = client
-                    .put(format!("{base}/api/projects/{slug}/memory"))
-                    .json(&serde_json::json!({ "content": content }))
-                    .send()
-                    .await;
-                if res.is_err() {
-                    self.push_system_message(format!("Push de memoria a '{slug}' falló."));
-                }
-            }
-            SyncAction::Pull => {
-                let res = client
-                    .get(format!("{base}/api/projects/{slug}/memory"))
-                    .send()
-                    .await;
-                if let Ok(res) = res {
-                    if let Ok(json) = res.json::<serde_json::Value>().await {
-                        if let Some(content) = json.get("content").and_then(|v| v.as_str()) {
-                            let local_dir = Self::local_memory_dir().join(slug);
-                            let _ = std::fs::create_dir_all(&local_dir);
-                            let _ = std::fs::write(local_dir.join("MEMORY.md"), content);
-                        }
-                    }
-                }
-            }
-        }
     }
 
     async fn sync_modal_transfer_sessions(
@@ -410,6 +373,56 @@ impl super::App {
         modal.backspace();
         true
     }
+}
+
+/// Diffs local memory filenames+mtimes against remote ones, same tagging
+/// rule as diff_sessions (Nuevo/Editado/Eliminado/SinCambios), reusing that
+/// exact enum rather than duplicating it — memory and sessions diff the
+/// same way, just against a different pair of lists.
+pub fn diff_memory_entries(
+    local: &[(String, String)],
+    remote: &[(String, String)],
+    action: SyncAction,
+) -> Vec<(String, SessionDiffTag)> {
+    use std::collections::HashMap;
+
+    let local_by_name: HashMap<&str, &str> = local
+        .iter()
+        .map(|(name, mtime)| (name.as_str(), mtime.as_str()))
+        .collect();
+    let remote_by_name: HashMap<&str, &str> = remote
+        .iter()
+        .map(|(name, mtime)| (name.as_str(), mtime.as_str()))
+        .collect();
+
+    let mut all_names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    all_names.extend(local_by_name.keys());
+    all_names.extend(remote_by_name.keys());
+
+    all_names
+        .into_iter()
+        .map(|name| {
+            let l = local_by_name.get(name).copied();
+            let r = remote_by_name.get(name).copied();
+            let tag = match action {
+                SyncAction::Push => match (l, r) {
+                    (Some(_), None) => SessionDiffTag::Nuevo,
+                    (None, Some(_)) => SessionDiffTag::Eliminado,
+                    (Some(lt), Some(rt)) if lt > rt => SessionDiffTag::Editado,
+                    (Some(_), Some(_)) => SessionDiffTag::SinCambios,
+                    (None, None) => unreachable!("name came from one of the two maps"),
+                },
+                SyncAction::Pull => match (l, r) {
+                    (None, Some(_)) => SessionDiffTag::Nuevo,
+                    (Some(_), None) => SessionDiffTag::Eliminado,
+                    (Some(lt), Some(rt)) if rt > lt => SessionDiffTag::Editado,
+                    (Some(_), Some(_)) => SessionDiffTag::SinCambios,
+                    (None, None) => unreachable!("name came from one of the two maps"),
+                },
+            };
+            (name.to_string(), tag)
+        })
+        .collect()
 }
 
 /// Diffs a LOCAL session list against a REMOTE one, relative to a single
@@ -656,6 +669,30 @@ mod tests {
         assert!(
             saw_graceful_message,
             "expected a graceful 'No hay slug seleccionado.' system message instead of a panic"
+        );
+    }
+
+    #[test]
+    fn diff_memory_entries_push_tags_local_only_as_nuevo_newer_local_as_editado() {
+        let local = vec![
+            ("architecture.md".to_string(), "2026-07-02T10:00:00Z".to_string()),
+            ("decisions.md".to_string(), "2026-07-02T12:00:00Z".to_string()),
+        ];
+        let remote = vec![
+            ("decisions.md".to_string(), "2026-07-02T09:00:00Z".to_string()),
+            ("old-notes.md".to_string(), "2026-07-02T07:00:00Z".to_string()),
+        ];
+
+        let mut diff = diff_memory_entries(&local, &remote, SyncAction::Push);
+        diff.sort_by(|a, b| a.0.cmp(&b.0));
+
+        assert_eq!(
+            diff,
+            vec![
+                ("architecture.md".to_string(), SessionDiffTag::Nuevo),
+                ("decisions.md".to_string(), SessionDiffTag::Editado),
+                ("old-notes.md".to_string(), SessionDiffTag::Eliminado),
+            ]
         );
     }
 
