@@ -1015,6 +1015,14 @@ async fn main() -> Result<()> {
             "/api/projects/:slug/memory",
             get(agentes::get_project_memory_handler).put(agentes::put_project_memory_handler),
         )
+        .route(
+            "/api/projects/:slug/memory/bind",
+            post(agentes::bind_project_memory_handler),
+        )
+        .route(
+            "/api/projects/memory-targets",
+            get(agentes::list_memory_targets_handler),
+        )
         .layer(middleware::from_fn_with_state(
             accounts.clone(),
             api_auth::require_token,

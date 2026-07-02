@@ -101,6 +101,68 @@ pub async fn put_project_memory_handler(
     Ok(StatusCode::OK)
 }
 
+/// Pure logic behind the bind endpoint — unit-testable without an HTTP layer.
+fn bind_project_memory(
+    state: &crate::AppState,
+    slug: &str,
+    target_slug: &str,
+) -> Result<(), String> {
+    if slug == target_slug {
+        return Err("cannot bind a project to itself".into());
+    }
+    let target_marker = project_memory_dir(state, target_slug).join(".bound-to");
+    if target_marker.exists() {
+        return Err(format!(
+            "'{target_slug}' is itself bound elsewhere — bind to a project that owns its memory"
+        ));
+    }
+    let own_dir = project_memory_dir(state, slug);
+    std::fs::create_dir_all(&own_dir).map_err(|e| e.to_string())?;
+    std::fs::write(own_dir.join(".bound-to"), target_slug).map_err(|e| e.to_string())
+}
+
+#[derive(serde::Deserialize)]
+pub struct BindMemoryRequest {
+    pub target: String,
+}
+
+/// POST /api/projects/:slug/memory/bind
+pub async fn bind_project_memory_handler(
+    State(state): State<Arc<crate::AppState>>,
+    AxumPath(slug): AxumPath<String>,
+    Json(payload): Json<BindMemoryRequest>,
+) -> Result<impl IntoResponse, Response> {
+    if !is_safe_slug(&slug) || !is_safe_slug(&payload.target) {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid slug"}))).into_response());
+    }
+    bind_project_memory(&state, &slug, &payload.target)
+        .map(|_| StatusCode::OK)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response())
+}
+
+/// GET /api/projects/memory-targets — projects that own their memory (not
+/// themselves bound elsewhere), for the "bind to existing" picker.
+pub async fn list_memory_targets_handler(
+    State(state): State<Arc<crate::AppState>>,
+) -> Json<Vec<String>> {
+    let root = projects_root(&state);
+    let mut targets = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(slug) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            if !path.is_dir() || !is_safe_slug(slug) {
+                continue;
+            }
+            if !path.join("memory").join(".bound-to").exists() {
+                targets.push(slug.to_string());
+            }
+        }
+    }
+    targets.sort();
+    Json(targets)
+}
+
 /// Load the project agent definition from `<project>/.blazer/agent.md`.
 pub fn load_project_agent(workspace_root: &Path) -> Option<AgentDefinition> {
     let agent_md_path = workspace_root.join(".blazer").join("agent.md");
@@ -1037,6 +1099,27 @@ mod tests {
         let body = to_bytes(get.into_body(), usize::MAX).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["content"], "# Hola\ncontenido");
+    }
+
+    #[test]
+    fn bind_writes_marker_and_rejects_binding_to_a_bound_project() {
+        let worktrees = tempdir().unwrap();
+        let projects_root = worktrees.path().join("projects");
+        std::fs::create_dir_all(&projects_root).unwrap();
+        let state = test_state_with_worktrees_dir(worktrees.path());
+
+        std::fs::create_dir_all(project_memory_dir(&state, "d-adios-chao")).unwrap();
+        std::fs::create_dir_all(project_memory_dir(&state, "proyecto-ultrasecreto")).unwrap();
+
+        // Bind ultrasecreto -> d-adios-chao: succeeds.
+        assert!(bind_project_memory(&state, "proyecto-ultrasecreto", "d-adios-chao").is_ok());
+        let marker = project_memory_dir(&state, "proyecto-ultrasecreto").join(".bound-to");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "d-adios-chao");
+
+        // Binding chains are rejected: a third project can't bind to an
+        // already-bound one, only to a "root" owner.
+        std::fs::create_dir_all(project_memory_dir(&state, "tercero")).unwrap();
+        assert!(bind_project_memory(&state, "tercero", "proyecto-ultrasecreto").is_err());
     }
 
     #[test]
