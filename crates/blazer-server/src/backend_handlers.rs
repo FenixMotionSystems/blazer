@@ -6,15 +6,18 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use blazer_common::llm::{create_provider, load_direct_provider_catalog, ChatInput, ChatMessage as LlmChatMessage, StreamEvent};
+use blazer_common::llm::{
+    create_provider, load_direct_provider_catalog, ChatInput, ChatMessage as LlmChatMessage,
+    StreamEvent,
+};
 use blazer_common::ToolType;
 use tokio_util::sync::CancellationToken;
 
 use crate::backend;
 use crate::AppState;
 
-use super::util::fallback_session_title;
 use super::mcp_handlers::active_mcp_manager;
+use super::util::fallback_session_title;
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -226,49 +229,53 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
 
     let ocr_handle = state.backend.ocr_provider_handle().await.ok();
     let title_handle = state.backend.title_provider_handle().await.ok();
-    let ocr_model = ocr_handle.as_ref().and_then(|h| h.config.model_name.clone());
-    let title_model = title_handle.as_ref().and_then(|h| h.config.model_name.clone());
+    let ocr_model = ocr_handle
+        .as_ref()
+        .and_then(|h| h.config.model_name.clone());
+    let title_model = title_handle
+        .as_ref()
+        .and_then(|h| h.config.model_name.clone());
 
     let mut workloads = serde_json::Map::new();
     workloads.insert(
         "llm".into(),
         serde_json::to_value(
-            WorkloadCapability::from_handle(&active)
-                .with_candidate_models(build_candidate_models(
-                    &active.id, &active.config.base_url, false,
-                )),
+            WorkloadCapability::from_handle(&active).with_candidate_models(build_candidate_models(
+                &active.id,
+                &active.config.base_url,
+                false,
+            )),
         )
         .unwrap(),
     );
     workloads.insert(
         "fim".into(),
         serde_json::to_value(
-            WorkloadCapability::from_handle(&fim)
-                .with_candidate_models(build_candidate_models(
-                    &fim.id, &fim.config.base_url, false,
-                )),
+            WorkloadCapability::from_handle(&fim).with_candidate_models(build_candidate_models(
+                &fim.id,
+                &fim.config.base_url,
+                false,
+            )),
         )
         .unwrap(),
     );
     workloads.insert(
         "vision".into(),
         serde_json::to_value(
-            WorkloadCapability::from_handle(&vision)
-                .with_candidate_models(build_candidate_models(
-                    &vision.id, &vision.config.base_url, true,
-                )),
+            WorkloadCapability::from_handle(&vision).with_candidate_models(build_candidate_models(
+                &vision.id,
+                &vision.config.base_url,
+                true,
+            )),
         )
         .unwrap(),
     );
     if let Ok(ocr) = state.backend.ocr_provider_handle().await {
         workloads.insert(
             "ocr".into(),
-            serde_json::to_value(
-                WorkloadCapability::from_handle(&ocr)
-                    .with_candidate_models(build_candidate_models(
-                        &ocr.id, &ocr.config.base_url, false,
-                    )),
-            )
+            serde_json::to_value(WorkloadCapability::from_handle(&ocr).with_candidate_models(
+                build_candidate_models(&ocr.id, &ocr.config.base_url, false),
+            ))
             .unwrap(),
         );
     }
@@ -276,10 +283,9 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
         workloads.insert(
             "title".into(),
             serde_json::to_value(
-                WorkloadCapability::from_handle(&title)
-                    .with_candidate_models(build_candidate_models(
-                        &title.id, &title.config.base_url, false,
-                    )),
+                WorkloadCapability::from_handle(&title).with_candidate_models(
+                    build_candidate_models(&title.id, &title.config.base_url, false),
+                ),
             )
             .unwrap(),
         );
@@ -591,7 +597,9 @@ pub(crate) async fn set_exa_key_handler(
     }
 }
 
-pub(crate) async fn delete_exa_key_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub(crate) async fn delete_exa_key_handler(
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
     match state.backend.clear_exa_api_key() {
         Ok(()) => axum::Json(serde_json::json!({ "configured": false })),
         Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
@@ -603,6 +611,16 @@ pub(crate) async fn update_backend_handler(
     Json(request): Json<backend::UpdateBackendRequest>,
 ) -> impl IntoResponse {
     match state.backend.update_backend(request).await {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+pub(crate) async fn remove_model_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<backend::RemoveModelRequest>,
+) -> impl IntoResponse {
+    match state.backend.remove_model(request).await {
         Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
         Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
     }

@@ -209,6 +209,13 @@ pub struct UpdateBackendRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RemoveModelRequest {
+    pub provider_id: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AddProviderRequest {
     pub id: String,
     #[serde(default)]
@@ -884,6 +891,39 @@ impl BackendManager {
             .insert(provider_id.clone());
 
         *self.active_provider_id.write().await = provider_id;
+        self.snapshot().await
+    }
+
+    /// Removes one model from a provider's known-models list — the inverse of
+    /// `update_backend`'s "type a custom model and apply it" path, which has no
+    /// other way to undo itself. Refuses to remove the provider's currently
+    /// active model: switch to another model first, then remove this one.
+    pub async fn remove_model(&self, request: RemoveModelRequest) -> Result<BackendStateView> {
+        let provider_id = request.provider_id.trim().to_string();
+        let model = request.model.trim().to_string();
+        if provider_id.is_empty() || model.is_empty() {
+            return Err(anyhow!("provider_id and model cannot be empty"));
+        }
+
+        let updated_config = {
+            let mut providers = self.providers.write().await;
+            let runtime = providers
+                .get_mut(&provider_id)
+                .ok_or_else(|| anyhow!("provider '{}' is not configured", provider_id))?;
+
+            if runtime.config.model_name.as_deref() == Some(model.as_str()) {
+                return Err(anyhow!(
+                    "'{}' is the active model for '{}' — switch to another model before removing it",
+                    model,
+                    provider_id
+                ));
+            }
+
+            runtime.config.models.retain(|value| value != &model);
+            runtime.config.clone()
+        };
+
+        persist_provider_config(&provider_id, &updated_config)?;
         self.snapshot().await
     }
 
@@ -1989,5 +2029,110 @@ mod tests {
 
         let unused = result.iter().find(|p| p.id == "unused-model").unwrap();
         assert!(unused.chat_selectable);
+    }
+
+    // Bug: typing a custom model into the web routing UI permanently adds it to
+    // the provider's known-models list (update_backend, see above) with no way
+    // to remove it afterward — no endpoint existed at all.
+    #[tokio::test]
+    async fn remove_model_removes_from_list_and_persists() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-remove-model.json");
+        let auth_path = unique_temp_path("auth-remove-model.json");
+        let routes_path = unique_temp_path("routes-remove-model.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _codex_providers_env = EnvOverride::set("CODEX_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _codex_auth_env = EnvOverride::set("CODEX_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        let manager = BackendManager::new(&config).unwrap();
+
+        // Simulate typing a custom model in the routing UI and applying it —
+        // this is how "asnife" got added to alpha's models list.
+        manager
+            .update_backend(UpdateBackendRequest {
+                provider_id: "alpha".into(),
+                provider: None,
+                base_url: None,
+                model_name: Some("asnife".into()),
+                api_key: None,
+                api_key_env: None,
+                reasoning_effort: None,
+            })
+            .await
+            .unwrap();
+        // Switch back to alpha-model so "asnife" is no longer the active model.
+        manager
+            .update_backend(UpdateBackendRequest {
+                provider_id: "alpha".into(),
+                provider: None,
+                base_url: None,
+                model_name: Some("alpha-model".into()),
+                api_key: None,
+                api_key_env: None,
+                reasoning_effort: None,
+            })
+            .await
+            .unwrap();
+
+        let view = manager.snapshot().await.unwrap();
+        let alpha = view.providers.iter().find(|p| p.id == "alpha").unwrap();
+        assert!(alpha.models.contains(&"asnife".to_string()));
+
+        manager
+            .remove_model(RemoveModelRequest {
+                provider_id: "alpha".into(),
+                model: "asnife".into(),
+            })
+            .await
+            .unwrap();
+
+        let view = manager.snapshot().await.unwrap();
+        let alpha = view.providers.iter().find(|p| p.id == "alpha").unwrap();
+        assert!(!alpha.models.contains(&"asnife".to_string()));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn remove_model_rejects_removing_the_currently_active_model() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-remove-active-model.json");
+        let auth_path = unique_temp_path("auth-remove-active-model.json");
+        let routes_path = unique_temp_path("routes-remove-active-model.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _codex_providers_env = EnvOverride::set("CODEX_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _codex_auth_env = EnvOverride::set("CODEX_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        let manager = BackendManager::new(&config).unwrap();
+
+        let result = manager
+            .remove_model(RemoveModelRequest {
+                provider_id: "alpha".into(),
+                model: "alpha-model".into(),
+            })
+            .await;
+        assert!(result.is_err());
+
+        let view = manager.snapshot().await.unwrap();
+        let alpha = view.providers.iter().find(|p| p.id == "alpha").unwrap();
+        assert!(alpha.models.contains(&"alpha-model".to_string()));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
     }
 }

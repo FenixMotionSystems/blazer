@@ -99,7 +99,7 @@ use ocr_handlers::{
 use backend_handlers::{
     health_handler, capabilities_handler, provider_catalog_handler, provider_models_handler,
     tools_handler, tool_schema_handler, backend_handler, select_backend_handler,
-    refresh_models_handler, add_provider_handler, remove_provider_handler,
+    refresh_models_handler, add_provider_handler, remove_provider_handler, remove_model_handler,
     set_model_context_handler, get_exa_key_handler, set_exa_key_handler, delete_exa_key_handler,
     update_backend_handler, update_backend_routes_handler, backend_complete_handler,
     backend_title_handler, build_candidate_models, WorkloadCapability,
@@ -908,6 +908,7 @@ async fn main() -> Result<()> {
             "/api/backend/remove-provider",
             post(remove_provider_handler),
         )
+        .route("/api/backend/remove-model", post(remove_model_handler))
         .route(
             "/api/backend/set-model-context",
             post(set_model_context_handler),
