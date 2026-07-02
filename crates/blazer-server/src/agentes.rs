@@ -37,10 +37,7 @@ pub fn project_memory_dir(state: &crate::AppState, slug: &str) -> PathBuf {
 /// No symlinks (must work on Windows local machines) — a plain marker file,
 /// checked first. Binding is not transitive: the target's own `.bound-to` (if
 /// any) is NOT followed further, to avoid binding chains/cycles.
-pub fn resolve_project_memory_dir(
-    state: &crate::AppState,
-    slug: &str,
-) -> std::io::Result<PathBuf> {
+pub fn resolve_project_memory_dir(state: &crate::AppState, slug: &str) -> std::io::Result<PathBuf> {
     let own = project_memory_dir(state, slug);
     let marker = own.join(".bound-to");
     match std::fs::read_to_string(&marker) {
@@ -122,12 +119,20 @@ pub async fn get_agent_handler(
     AxumPath(slug): AxumPath<String>,
 ) -> Result<Json<AgentDefinition>, Response> {
     if !is_safe_slug(&slug) {
-        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid slug"}))).into_response());
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid slug"})),
+        )
+            .into_response());
     }
     let dir = project_dir(&state, &slug);
     match load_project_agent(&dir) {
         Some(def) => Ok(Json(def)),
-        None => Err((StatusCode::NOT_FOUND, Json(json!({"error": "no agent found"}))).into_response()),
+        None => Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "no agent found"})),
+        )
+            .into_response()),
     }
 }
 
@@ -138,12 +143,20 @@ pub async fn put_agent_handler(
     Json(def): Json<AgentDefinition>,
 ) -> Result<Json<serde_json::Value>, Response> {
     if !is_safe_slug(&slug) {
-        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid slug"}))).into_response());
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid slug"})),
+        )
+            .into_response());
     }
     let dir = project_dir(&state, &slug);
     match save_project_agent(&dir, &def) {
         Ok(()) => Ok(Json(json!({"ok": true, "name": def.name}))),
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response()),
     }
 }
 
@@ -153,12 +166,20 @@ pub async fn delete_agent_handler(
     AxumPath(slug): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, Response> {
     if !is_safe_slug(&slug) {
-        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid slug"}))).into_response());
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid slug"})),
+        )
+            .into_response());
     }
     let dir = project_dir(&state, &slug);
     match delete_project_agent(&dir) {
         Ok(deleted) => Ok(Json(json!({"ok": true, "deleted": deleted}))),
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response()),
     }
 }
 
@@ -423,18 +444,15 @@ pub fn knowledge_manifest(project_dir: &Path) -> Option<String> {
                     let summary = std::fs::read_to_string(&path)
                         .ok()
                         .and_then(|content| {
-                            content
-                                .lines()
-                                .find(|l| !l.trim().is_empty())
-                                .map(|l| {
-                                    let trimmed = l.trim_start_matches('#').trim();
-                                    // Truncate to 80 chars
-                                    if trimmed.len() > 80 {
-                                        format!("{}...", blazer_core::char_safe_prefix(trimmed, 77))
-                                    } else {
-                                        trimmed.to_string()
-                                    }
-                                })
+                            content.lines().find(|l| !l.trim().is_empty()).map(|l| {
+                                let trimmed = l.trim_start_matches('#').trim();
+                                // Truncate to 80 chars
+                                if trimmed.len() > 80 {
+                                    format!("{}...", blazer_core::char_safe_prefix(trimmed, 77))
+                                } else {
+                                    trimmed.to_string()
+                                }
+                            })
                         })
                         .unwrap_or_else(|| "no preview".to_string());
 
@@ -453,7 +471,8 @@ pub fn knowledge_manifest(project_dir: &Path) -> Option<String> {
     }
 
     entries.sort();
-    let mut manifest = "The following knowledge files are available for this project:\n".to_string();
+    let mut manifest =
+        "The following knowledge files are available for this project:\n".to_string();
     manifest.push_str(&entries.join("\n"));
     manifest.push_str("\n\nYou can use the `knowledge_search` tool to search within these documents semantically.");
     Some(manifest)
@@ -467,31 +486,51 @@ pub async fn upload_knowledge_handler(
     multipart: axum::extract::Multipart,
 ) -> Result<Json<serde_json::Value>, Response> {
     if !is_safe_slug(&slug) {
-        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid slug"}))).into_response());
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid slug"})),
+        )
+            .into_response());
     }
 
     let dir = project_dir(&state, &slug);
     let kdir = knowledge_dir(&dir);
     std::fs::create_dir_all(&kdir).map_err(|e| {
-        (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response()
     })?;
 
     let mut uploaded = Vec::new();
 
     let mut fields = multipart;
     while let Some(field) = fields.next_field().await.map_err(|e| {
-        (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response()
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response()
     })? {
         let filename = field.file_name().unwrap_or("upload.bin").to_string();
         let safe_name = filename.replace(['/', '\\'], "_");
 
         let data = field.bytes().await.map_err(|e| {
-            (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response()
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response()
         })?;
 
         let path = kdir.join(&safe_name);
         std::fs::write(&path, &data).map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response()
         })?;
 
         // Convert the uploaded file to readable markdown
@@ -499,7 +538,10 @@ pub async fn upload_knowledge_handler(
         match doc_convert::convert(&data, &safe_name) {
             doc_convert::ConvertOutcome::Text(md) => {
                 if let Err(e) = std::fs::write(&md_path, &md) {
-                    warn!("Failed to write converted markdown for {}: {}", safe_name, e);
+                    warn!(
+                        "Failed to write converted markdown for {}: {}",
+                        safe_name, e
+                    );
                 } else {
                     info!("Converted {} to {}", safe_name, md_path.display());
                 }
@@ -535,7 +577,10 @@ pub async fn upload_knowledge_handler(
                 }
             }
             doc_convert::ConvertOutcome::Unsupported => {
-                let note = format!("File '{}' uploaded but could not be converted to text.", safe_name);
+                let note = format!(
+                    "File '{}' uploaded but could not be converted to text.",
+                    safe_name
+                );
                 let _ = std::fs::write(&md_path, &note);
             }
         }
@@ -572,7 +617,11 @@ pub async fn list_knowledge_handler(
     AxumPath(slug): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, Response> {
     if !is_safe_slug(&slug) {
-        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid slug"}))).into_response());
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid slug"})),
+        )
+            .into_response());
     }
 
     let dir = project_dir(&state, &slug);
@@ -646,7 +695,11 @@ mod tests {
 
     #[test]
     fn sessions_for_slug_empty_when_no_match() {
-        let index = vec![index_entry("a", Some("other-project"), "2026-07-01T08:00:00Z")];
+        let index = vec![index_entry(
+            "a",
+            Some("other-project"),
+            "2026-07-01T08:00:00Z",
+        )];
         assert!(sessions_for_slug(&index, "zorro").is_empty());
     }
 
@@ -707,10 +760,7 @@ mod tests {
         assert_eq!(loaded.system_prompt, "Test prompt");
         assert_eq!(loaded.permission_mode, PermissionMode::AcceptEdits);
         assert_eq!(loaded.max_iterations, Some(10));
-        assert_eq!(
-            loaded.recommended_model.as_deref(),
-            Some("test-model")
-        );
+        assert_eq!(loaded.recommended_model.as_deref(), Some("test-model"));
         assert_eq!(loaded.tools_blocked, vec!["web_fetch".to_string()]);
     }
 
@@ -938,7 +988,10 @@ mod tests {
         let manifest = knowledge_manifest(dir.path()).unwrap();
         assert!(manifest.contains("design"), "Should contain design");
         assert!(manifest.contains("api"), "Should contain api");
-        assert!(manifest.contains("Design Document"), "Should contain heading");
+        assert!(
+            manifest.contains("Design Document"),
+            "Should contain heading"
+        );
         assert!(manifest.contains("API Reference"), "Should contain heading");
         assert!(
             manifest.contains("knowledge_search"),
@@ -961,4 +1014,3 @@ mod tests {
         assert!(knowledge_manifest(dir.path()).is_none());
     }
 }
-
