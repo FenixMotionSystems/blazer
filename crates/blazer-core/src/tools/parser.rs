@@ -682,6 +682,16 @@ mod tests {
         let inserted = calls[0].arguments["arguments"]["text"].as_str().unwrap();
         assert_eq!(inserted, "auto s = \"World\";\nstd::cout << s;\n");
     }
+
+    // Bug: two independent is_read_only() classifiers had drifted apart —
+    // blazer_common::ToolType::is_read_only() already listed KnowledgeSearch as
+    // read-only, but this one (the one the web approval-gate actually calls via
+    // allows_tool_without_host_approval_pure) didn't, so a plain vector search
+    // required a host approval prompt like a destructive tool would.
+    #[test]
+    fn knowledge_search_is_read_only() {
+        assert!(is_read_only(&ToolType::KnowledgeSearch));
+    }
 }
 
 /// Returns true if the tool is read-only (safe to auto-approve without user confirmation).
@@ -698,5 +708,6 @@ pub fn is_read_only(tool: &ToolType) -> bool {
             | ToolType::HostCapabilities
             | ToolType::Canvas
             | ToolType::CanvasEdit
+            | ToolType::KnowledgeSearch
     )
 }

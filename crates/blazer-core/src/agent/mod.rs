@@ -1,7 +1,10 @@
 pub mod types;
 pub use types::*;
 mod doom_loop;
-use doom_loop::{batch_signature, is_doom_loop, push_signature, runner_backed, should_auto_continue_after_cap, turn_paused_notice};
+use doom_loop::{
+    batch_signature, is_doom_loop, push_signature, runner_backed, should_auto_continue_after_cap,
+    turn_paused_notice,
+};
 mod thinking_parser;
 use thinking_parser::ThinkingParser;
 mod helpers;
@@ -9,12 +12,12 @@ use helpers::{
     elapsed_ms_u64, extract_tool_result_images, fold_subagent_result,
     is_model_internal_only_response, mcp_arguments_without_transport_fields,
     parse_agent_completion_injection, parse_json_string_value, parse_swarm_message_injection,
-    split_mcp_tool_reference, strip_model_internal_blocks, string_field, tool_name_field,
+    split_mcp_tool_reference, string_field, strip_model_internal_blocks, tool_name_field,
 };
 mod skill_reflection;
 pub(crate) use skill_reflection::{run_skill_reflection, SkillReflectionInput};
-mod run_loop;
 mod builder;
+mod run_loop;
 pub use builder::AgentBuilder;
 
 use std::collections::BTreeMap;
@@ -33,7 +36,7 @@ use crate::compaction::{
 use crate::hooks::AgentHook;
 use crate::protocol::{AgentMessage, HostMessage, ToolResult};
 
-use types::{ToolApprovalDecision, AgentState, AgentConfig};
+use types::{AgentConfig, AgentState, ToolApprovalDecision};
 
 use crate::session::{
     now_ts, session_plans_dir, session_todos_path, workspace_plans_dir, workspace_todos_path,
@@ -41,11 +44,11 @@ use crate::session::{
 };
 use crate::todo::{TodoItem, TodoList, TodoPriority, TodoStatus};
 use crate::tools::{
-    build_tool_definitions, is_read_only, parse_tool_calls,
-    tool_type_from_name, McpToolEntry, ToolExecutor, ToolType,
+    build_tool_definitions, is_read_only, parse_tool_calls, tool_type_from_name, McpToolEntry,
+    ToolExecutor, ToolType,
 };
-use crate::{builtin_agent_definition, AgentDefinition, PermissionMode};
 use crate::GenerationConfig;
+use crate::{builtin_agent_definition, AgentDefinition, PermissionMode};
 
 // =============================================================================
 // Agent
@@ -185,6 +188,95 @@ impl ResolvedMcpCall {
     }
 }
 
+/// Pure decision logic behind `Agent::allows_tool_without_host_approval`, split out
+/// so the approval matrix (which tool needs a host approval prompt under which
+/// permission mode / surface) is unit-testable without constructing a full `Agent`.
+fn allows_tool_without_host_approval_pure(
+    tool_type: &ToolType,
+    permission_mode: &PermissionMode,
+    is_web_surface: bool,
+    auto_approve_read_only: bool,
+) -> bool {
+    // OracleCall ALWAYS requires user approval — it costs money/tokens even in bypass mode
+    if matches!(tool_type, ToolType::OracleCall) {
+        return false;
+    }
+    if matches!(tool_type, ToolType::AskUser) {
+        return true;
+    }
+    // SwitchMode to swarm ALWAYS requires approval regardless of permission mode.
+    // SwarmSpawn also always requires approval unless in bypass mode.
+    if matches!(tool_type, ToolType::SwitchMode | ToolType::SwarmSpawn) {
+        return matches!(permission_mode, PermissionMode::BypassPermissions);
+    }
+
+    match permission_mode {
+        PermissionMode::BypassPermissions => true,
+        PermissionMode::Ask => matches!(tool_type, ToolType::AskUser),
+        PermissionMode::AcceptEdits => matches!(
+            tool_type,
+            ToolType::ReadFile
+                | ToolType::ListDir
+                | ToolType::Grep
+                | ToolType::Glob
+                | ToolType::Search
+                | ToolType::Lsp
+                | ToolType::TodoCreate
+                | ToolType::TodoEdit
+                | ToolType::TodoDelete
+                | ToolType::TodoComplete
+                | ToolType::TodoReorder
+                | ToolType::TodoRead
+                | ToolType::WriteFile
+                | ToolType::EditFile
+                | ToolType::MoveFile
+                | ToolType::CopyFile
+                | ToolType::HostCapabilities
+                | ToolType::ToolSearch
+                | ToolType::Canvas
+        ),
+        PermissionMode::Plan => matches!(
+            tool_type,
+            ToolType::ReadFile
+                | ToolType::ListDir
+                | ToolType::Grep
+                | ToolType::Glob
+                | ToolType::Search
+                | ToolType::Lsp
+                | ToolType::TodoRead
+                | ToolType::HostCapabilities
+                | ToolType::ToolSearch
+                | ToolType::MemoryIndex
+                | ToolType::MemoryRead
+                | ToolType::SkillIndex
+                | ToolType::SkillRead
+                | ToolType::AskUser
+                | ToolType::Canvas
+                | ToolType::PlanList
+                | ToolType::PlanRead
+                | ToolType::PlanWrite
+        ),
+        PermissionMode::Default => {
+            if is_web_surface {
+                matches!(
+                    tool_type,
+                    ToolType::WriteFile
+                        | ToolType::EditFile
+                        | ToolType::MoveFile
+                        | ToolType::CopyFile
+                        | ToolType::WorkspaceExec
+                        | ToolType::ArtifactPublish
+                        | ToolType::Canvas
+                        | ToolType::UpdateAgentDraft
+                ) || (auto_approve_read_only && is_read_only(tool_type))
+            } else {
+                auto_approve_read_only && is_read_only(tool_type)
+            }
+        }
+        PermissionMode::Swarm => true,
+    }
+}
+
 // =============================================================================
 // impl Agent
 // =============================================================================
@@ -245,83 +337,12 @@ impl Agent {
     }
 
     fn allows_tool_without_host_approval(&self, tool_type: &ToolType) -> bool {
-        // OracleCall ALWAYS requires user approval — it costs money/tokens even in bypass mode
-        if matches!(tool_type, ToolType::OracleCall) {
-            return false;
-        }
-        if matches!(tool_type, ToolType::AskUser) {
-            return true;
-        }
-        // SwitchMode to swarm ALWAYS requires approval regardless of permission mode.
-        // SwarmSpawn also always requires approval unless in bypass mode.
-        if matches!(tool_type, ToolType::SwitchMode | ToolType::SwarmSpawn) {
-            return matches!(self.permission_mode, PermissionMode::BypassPermissions);
-        }
-
-        match self.permission_mode {
-            PermissionMode::BypassPermissions => true,
-            PermissionMode::Ask => matches!(tool_type, ToolType::AskUser),
-            PermissionMode::AcceptEdits => matches!(
-                tool_type,
-                ToolType::ReadFile
-                    | ToolType::ListDir
-                    | ToolType::Grep
-                    | ToolType::Glob
-                    | ToolType::Search
-                    | ToolType::Lsp
-                    | ToolType::TodoCreate
-                    | ToolType::TodoEdit
-                    | ToolType::TodoDelete
-                    | ToolType::TodoComplete
-                    | ToolType::TodoReorder
-                    | ToolType::TodoRead
-                    | ToolType::WriteFile
-                    | ToolType::EditFile
-                    | ToolType::MoveFile
-                    | ToolType::CopyFile
-                    | ToolType::HostCapabilities
-                    | ToolType::ToolSearch
-                    | ToolType::Canvas
-            ),
-            PermissionMode::Plan => matches!(
-                tool_type,
-                ToolType::ReadFile
-                    | ToolType::ListDir
-                    | ToolType::Grep
-                    | ToolType::Glob
-                    | ToolType::Search
-                    | ToolType::Lsp
-                    | ToolType::TodoRead
-                    | ToolType::HostCapabilities
-                    | ToolType::ToolSearch
-                    | ToolType::MemoryIndex
-                    | ToolType::MemoryRead
-                    | ToolType::SkillIndex
-                    | ToolType::SkillRead
-                    | ToolType::AskUser
-                    | ToolType::Canvas
-                    | ToolType::PlanList
-                    | ToolType::PlanRead
-                    | ToolType::PlanWrite
-            ),
-            PermissionMode::Default => {
-                if self.tool_executor.is_web_surface() {
-                    matches!(
-                        tool_type,
-                        ToolType::WriteFile
-                            | ToolType::EditFile
-                            | ToolType::MoveFile
-                            | ToolType::CopyFile
-                            | ToolType::WorkspaceExec
-                            | ToolType::ArtifactPublish
-                            | ToolType::Canvas
-                    ) || (self.config.auto_approve_read_only && is_read_only(tool_type))
-                } else {
-                    self.config.auto_approve_read_only && is_read_only(tool_type)
-                }
-            }
-            PermissionMode::Swarm => true,
-        }
+        allows_tool_without_host_approval_pure(
+            tool_type,
+            &self.permission_mode,
+            self.tool_executor.is_web_surface(),
+            self.config.auto_approve_read_only,
+        )
     }
 
     fn blocked_tool_reason(&self, tool_type: &ToolType, tool_name: &str) -> Option<String> {
@@ -1280,11 +1301,13 @@ impl Agent {
             // models.dev catalog when it runs a different model; the parent's
             // otherwise). Fixes the 32k default that produced a bogus "context near
             // full" at ~29k and stopped subagents far too early.
-            .context_window_tokens(self.resolve_child_context_window(
-                profile_name
-                    .and_then(|pn| self.user_profiles.get(pn))
-                    .and_then(|p| p.provider.as_deref()),
-            ));
+            .context_window_tokens(
+                self.resolve_child_context_window(
+                    profile_name
+                        .and_then(|pn| self.user_profiles.get(pn))
+                        .and_then(|p| p.provider.as_deref()),
+                ),
+            );
         if let Some(gen) = profile_gen_override {
             builder = builder.profile_generation_override(gen);
         }
@@ -1742,11 +1765,13 @@ impl Agent {
             // models.dev catalog when it runs a different model; the parent's
             // otherwise). Fixes the 32k default that produced a bogus "context near
             // full" at ~29k and stopped subagents far too early.
-            .context_window_tokens(self.resolve_child_context_window(
-                profile_name
-                    .and_then(|pn| self.user_profiles.get(pn))
-                    .and_then(|p| p.provider.as_deref()),
-            ));
+            .context_window_tokens(
+                self.resolve_child_context_window(
+                    profile_name
+                        .and_then(|pn| self.user_profiles.get(pn))
+                        .and_then(|p| p.provider.as_deref()),
+                ),
+            );
         if let Some(gen) = profile_gen_override {
             builder = builder.profile_generation_override(gen);
         }
@@ -2296,5 +2321,59 @@ mod subagent_result_tests {
         assert_eq!(parsed.0, "abc12345");
         assert_eq!(parsed.1, "def67890");
         assert_eq!(parsed.2, "Schema handed off.");
+    }
+}
+
+#[cfg(test)]
+mod approval_gating_tests {
+    use super::*;
+
+    // Bug: update_agent_draft writes a proposal the model already got conversational
+    // approval for (like plan-mode writes), but was missing from the web-surface
+    // Default-mode allow-list — so every call sat waiting on a host approval that
+    // the Agent Builder chat pane has no way to resolve, looping forever.
+    #[test]
+    fn update_agent_draft_does_not_require_approval_on_web_surface_default_mode() {
+        assert!(allows_tool_without_host_approval_pure(
+            &ToolType::UpdateAgentDraft,
+            &PermissionMode::Default,
+            /* is_web_surface */ true,
+            /* auto_approve_read_only */ false,
+        ));
+    }
+
+    #[test]
+    fn update_agent_draft_still_requires_approval_off_web_surface() {
+        // TUI/native surfaces keep the old behavior — only the web builder pane
+        // has the "already approved conversationally" UX this exemption is for.
+        assert!(!allows_tool_without_host_approval_pure(
+            &ToolType::UpdateAgentDraft,
+            &PermissionMode::Default,
+            /* is_web_surface */ false,
+            /* auto_approve_read_only */ false,
+        ));
+    }
+
+    #[test]
+    fn knowledge_search_still_requires_approval_on_web_surface_default_mode() {
+        // Control case: unrelated tools keep requiring approval, this isn't a
+        // blanket "web surface never approves" change.
+        assert!(!allows_tool_without_host_approval_pure(
+            &ToolType::KnowledgeSearch,
+            &PermissionMode::Default,
+            /* is_web_surface */ true,
+            /* auto_approve_read_only */ false,
+        ));
+    }
+
+    #[test]
+    fn workspace_exec_still_does_not_require_approval_on_web_surface_default_mode() {
+        // Control case: the fix shouldn't disturb the existing WorkspaceExec exemption.
+        assert!(allows_tool_without_host_approval_pure(
+            &ToolType::WorkspaceExec,
+            &PermissionMode::Default,
+            /* is_web_surface */ true,
+            /* auto_approve_read_only */ false,
+        ));
     }
 }
