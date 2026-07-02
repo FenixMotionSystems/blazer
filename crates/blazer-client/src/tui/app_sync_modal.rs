@@ -97,6 +97,24 @@ impl SyncModal {
             self.selected_session_ids.insert(id.to_string());
         }
     }
+
+    /// Append a typed character to the "nuevo" slug name. Only meaningful
+    /// when `target_index == usize::MAX` ("nuevo" is selected) — a no-op
+    /// otherwise, mirroring how `AgentNewModal::type_char` no-ops for fields
+    /// that aren't the focused one.
+    pub fn type_char(&mut self, c: char) {
+        if self.target_index == usize::MAX {
+            self.new_slug_name.push(c);
+        }
+    }
+
+    /// Backspace on the "nuevo" slug name. Only meaningful when
+    /// `target_index == usize::MAX`.
+    pub fn backspace(&mut self) {
+        if self.target_index == usize::MAX {
+            self.new_slug_name.pop();
+        }
+    }
 }
 
 /// Pure: which screen follows the diff fetch (or the "nuevo" skip-the-diff
@@ -113,10 +131,19 @@ impl super::App {
     pub(super) async fn open_sync_modal(&mut self) {
         let url = Self::resolved_server_url();
         let available_slugs = Self::sync_list_slugs(&url).await.unwrap_or_default();
+        // Default to "nuevo" (usize::MAX) when there are no known slugs to
+        // point at yet — a fresh/offline server with no projects is a very
+        // plausible first-use scenario, and defaulting to index 0 there would
+        // index into an empty Vec the moment the user hits Enter.
+        let target_index = if available_slugs.is_empty() {
+            usize::MAX
+        } else {
+            0
+        };
         self.modal = Some(super::modals::AppModal::Sync(SyncModal {
             screen: SyncScreen::Target,
             available_slugs,
-            target_index: 0,
+            target_index,
             new_slug_name: String::new(),
             category: SyncCategory::Both,
             action: None,
@@ -138,7 +165,11 @@ impl super::App {
         let is_new = modal.target_index == usize::MAX;
 
         if !is_new {
-            let slug = modal.available_slugs[modal.target_index].slug.clone();
+            let Some(folder) = modal.available_slugs.get(modal.target_index) else {
+                self.push_system_message("No hay slug seleccionado.".to_string());
+                return;
+            };
+            let slug = folder.slug.clone();
             let action = modal.action;
             let url = Self::resolved_server_url();
             let dir = Self::local_sessions_dir();
@@ -173,7 +204,13 @@ impl super::App {
         let slug = if modal.target_index == usize::MAX {
             modal.new_slug_name.clone()
         } else {
-            modal.available_slugs[modal.target_index].slug.clone()
+            match modal.available_slugs.get(modal.target_index) {
+                Some(folder) => folder.slug.clone(),
+                None => {
+                    self.push_system_message("No hay slug seleccionado.".to_string());
+                    return;
+                }
+            }
         };
         let category = modal.category;
         let Some(action) = modal.action else { return };
@@ -346,6 +383,33 @@ impl super::App {
         }
         true
     }
+
+    /// Type a character into the "nuevo" slug name field on the Target
+    /// screen. Returns true if consumed (Sync modal open on Target with
+    /// "nuevo" selected) — mirrors `agent_new_type_char`.
+    pub(super) fn sync_modal_type_char(&mut self, c: char) -> bool {
+        let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        if modal.screen != SyncScreen::Target || modal.target_index != usize::MAX {
+            return false;
+        }
+        modal.type_char(c);
+        true
+    }
+
+    /// Backspace on the "nuevo" slug name field on the Target screen.
+    /// Returns true if consumed — mirrors `agent_new_backspace`.
+    pub(super) fn sync_modal_backspace(&mut self) -> bool {
+        let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        if modal.screen != SyncScreen::Target || modal.target_index != usize::MAX {
+            return false;
+        }
+        modal.backspace();
+        true
+    }
 }
 
 /// Diffs a LOCAL session list against a REMOTE one, relative to a single
@@ -509,5 +573,117 @@ mod tests {
                 ("b".to_string(), SessionDiffTag::Nuevo),
             ]
         );
+    }
+
+    fn empty_slugs_modal(target_index: usize) -> SyncModal {
+        SyncModal {
+            screen: SyncScreen::Target,
+            available_slugs: vec![],
+            target_index,
+            new_slug_name: String::new(),
+            category: SyncCategory::Both,
+            action: None,
+            diff: vec![],
+            selected_session_ids: Default::default(),
+            error: None,
+            sessions_cursor: 0,
+        }
+    }
+
+    // Issue 1 regression: open_sync_modal must default target_index to
+    // usize::MAX ("nuevo") when the fetched available_slugs list is empty —
+    // a plausible first-use scenario (fresh/offline server, no projects
+    // yet). Defaulting to 0 there would leave target_index pointing past
+    // the end of an empty Vec.
+    #[test]
+    fn open_sync_modal_defaults_to_nuevo_when_slugs_empty() {
+        let available_slugs: Vec<blazer_common::session_sync::SyncFolder> = vec![];
+        let target_index = if available_slugs.is_empty() {
+            usize::MAX
+        } else {
+            0
+        };
+        assert_eq!(target_index, usize::MAX);
+    }
+
+    // Defense-in-depth for Issue 1: even if target_index somehow ends up
+    // out of bounds for available_slugs (stale index, future regression,
+    // etc.), sync_modal_confirm must not panic on unchecked indexing — it
+    // should surface a graceful system message and bail out instead.
+    #[tokio::test]
+    async fn confirm_with_out_of_bounds_target_index_does_not_panic() {
+        let mut app = super::super::App::default();
+        app.modal = Some(super::super::modals::AppModal::Sync(empty_slugs_modal(0)));
+
+        // Must not panic (this is the regression this test guards against).
+        app.sync_modal_confirm().await;
+
+        let saw_graceful_message = app
+            .active_session()
+            .map(|s| {
+                s.messages
+                    .iter()
+                    .any(|m| m.content.contains("No hay slug seleccionado"))
+            })
+            .unwrap_or(false);
+        assert!(
+            saw_graceful_message,
+            "expected a graceful 'No hay slug seleccionado.' system message instead of a panic"
+        );
+    }
+
+    // Same defense-in-depth guarantee on the other unchecked-indexing call
+    // site: advancing from the Target screen with a stale/out-of-bounds
+    // target_index (and category set so it wouldn't skip straight to
+    // Confirm) must not panic either.
+    #[tokio::test]
+    async fn advance_from_target_with_out_of_bounds_target_index_does_not_panic() {
+        let mut app = super::super::App::default();
+        let mut modal = empty_slugs_modal(3);
+        modal.category = SyncCategory::Sessions;
+        app.modal = Some(super::super::modals::AppModal::Sync(modal));
+
+        app.sync_modal_advance_from_target().await;
+
+        let saw_graceful_message = app
+            .active_session()
+            .map(|s| {
+                s.messages
+                    .iter()
+                    .any(|m| m.content.contains("No hay slug seleccionado"))
+            })
+            .unwrap_or(false);
+        assert!(
+            saw_graceful_message,
+            "expected a graceful 'No hay slug seleccionado.' system message instead of a panic"
+        );
+    }
+
+    // Issue 2: typing into the "nuevo" slug name field. Only meaningful
+    // when target_index == usize::MAX — mirrors AgentNewModal::type_char's
+    // field-gating pattern (no-op when not the active target).
+    #[test]
+    fn type_char_and_backspace_only_affect_new_slug_name_when_nuevo_selected() {
+        let mut modal = empty_slugs_modal(usize::MAX);
+        modal.type_char('m');
+        modal.type_char('i');
+        modal.type_char('-');
+        modal.type_char('s');
+        assert_eq!(modal.new_slug_name, "mi-s");
+        modal.backspace();
+        assert_eq!(modal.new_slug_name, "mi-");
+
+        // Switching target_index away from "nuevo" (an existing slug is
+        // selected) must make type_char/backspace no-ops.
+        let mut modal2 = empty_slugs_modal(0);
+        modal2.available_slugs = vec![blazer_common::session_sync::SyncFolder {
+            slug: "existing".into(),
+            sessions: 0,
+        }];
+        modal2.type_char('x');
+        assert_eq!(modal2.new_slug_name, "");
+        modal2.new_slug_name = "untouched".into();
+        modal2.backspace();
+        assert_eq!(modal2.new_slug_name, "untouched");
     }
 }

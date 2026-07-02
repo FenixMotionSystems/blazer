@@ -1033,7 +1033,9 @@ pub async fn run_app<B: Backend>(
                                             continue;
                                         }
                                         // Sync modal: P/p = Push, U/u = Pull, Space = toggle
-                                        // session selection on the Sessions screen.
+                                        // session selection on the Sessions screen. Any other
+                                        // printable char types into the "nuevo" slug name field
+                                        // when it's the selected target (Target screen only).
                                         if matches!(app.modal.as_ref(), Some(AppModal::Sync(_))) {
                                             match c {
                                                 'p' | 'P' => {
@@ -1049,7 +1051,9 @@ pub async fn run_app<B: Backend>(
                                                 ' ' => {
                                                     app.sync_toggle_current_session();
                                                 }
-                                                _ => {}
+                                                _ => {
+                                                    app.sync_modal_type_char(c);
+                                                }
                                             }
                                             continue;
                                         }
@@ -1172,6 +1176,9 @@ pub async fn run_app<B: Backend>(
                                         continue;
                                     }
                                     if app.agent_new_backspace() {
+                                        continue;
+                                    }
+                                    if app.sync_modal_backspace() {
                                         continue;
                                     }
                                     if app.update_model_picker_filter(None, true) {

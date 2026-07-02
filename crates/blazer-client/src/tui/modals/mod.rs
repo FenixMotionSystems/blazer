@@ -2623,9 +2623,14 @@ fn render_sync_target_screen(
 
     let mut items: Vec<ListItem> = Vec::with_capacity(modal.available_slugs.len() + 1);
     let nuevo_selected = modal.target_index == usize::MAX;
+    let nuevo_label = if nuevo_selected {
+        format!("+ nuevo: {}_", modal.new_slug_name)
+    } else {
+        "+ nuevo".to_string()
+    };
     items.push(
         ListItem::new(Line::from(Span::styled(
-            "+ nuevo",
+            nuevo_label,
             if nuevo_selected {
                 Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
             } else {
