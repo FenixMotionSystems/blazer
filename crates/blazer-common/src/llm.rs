@@ -1277,6 +1277,10 @@ impl LlmProvider for OpenAiCompatClient {
                 let mut reasoning_open = false;
                 let mut done = false;
                 let mut finish_reason: Option<String> = None;
+                let mut saw_data_frame = false;
+                let mut saw_visible_delta = false;
+                let mut saw_done_marker = false;
+                let mut last_stream_detail: Option<String> = None;
 
                 loop {
                     tokio::select! {
@@ -1292,15 +1296,24 @@ impl LlmProvider for OpenAiCompatClient {
                                     let line = buf[..nl].trim_end_matches('\r').to_string();
                                     buf = buf[nl + 1..].to_string();
                                     if !line.starts_with("data:") {
+                                        let detail = line.trim();
+                                        if !detail.is_empty() {
+                                            last_stream_detail = Some(detail.chars().take(500).collect());
+                                        }
                                         continue;
                                     }
                                     let data = line["data:".len()..].trim();
                                     if data == "[DONE]" {
+                                        saw_done_marker = true;
                                         done = true;
                                         break;
                                     }
                                     let value: serde_json::Value = match serde_json::from_str(data) {
-                                        Ok(value) => value,
+                                        Ok(value) => {
+                                            saw_data_frame = true;
+                                            last_stream_detail = Some(data.chars().take(500).collect());
+                                            value
+                                        }
                                         Err(_) => continue,
                                     };
                                     if let Some(usage) = value.get("usage") {
@@ -1322,6 +1335,7 @@ impl LlmProvider for OpenAiCompatClient {
                                                 .and_then(|v| v.as_str())
                                                 .filter(|text| !text.is_empty());
                                             if let Some(reasoning) = reasoning {
+                                                saw_visible_delta = true;
                                                 if !reasoning_open {
                                                     let _ = tx.send(StreamEvent::Token { content: "<think>".into() }).await;
                                                     reasoning_open = true;
@@ -1334,6 +1348,7 @@ impl LlmProvider for OpenAiCompatClient {
                                                 .and_then(|v| v.as_str())
                                                 .filter(|text| !text.is_empty());
                                             if let Some(content) = content {
+                                                saw_visible_delta = true;
                                                 if reasoning_open {
                                                     let _ = tx.send(StreamEvent::Token { content: "</think>".into() }).await;
                                                     reasoning_open = false;
@@ -1371,6 +1386,26 @@ impl LlmProvider for OpenAiCompatClient {
                 }
                 if reasoning_open {
                     let _ = tx.send(StreamEvent::Token { content: "</think>".into() }).await;
+                }
+                if !saw_visible_delta && finish_reason.is_none() {
+                    let trailing = buf.trim();
+                    if !trailing.is_empty() {
+                        last_stream_detail = Some(trailing.chars().take(500).collect());
+                    }
+                    let mut message = if saw_data_frame || saw_done_marker {
+                        "provider stream ended without visible deltas or finish_reason".to_string()
+                    } else {
+                        "provider stream ended without SSE data".to_string()
+                    };
+                    if let Some(detail) = last_stream_detail
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    {
+                        message.push_str(": ");
+                        message.push_str(detail);
+                    }
+                    return Err(message);
                 }
                 Ok(finish_reason)
             }
