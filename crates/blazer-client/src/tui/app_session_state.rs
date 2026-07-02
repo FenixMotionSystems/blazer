@@ -20,6 +20,17 @@ pub(super) fn command_needs_async(command: &str) -> bool {
     )
 }
 
+/// Commands allowed to drain out of the queue even while the agent is busy
+/// (`AppStatus` isn't `Ready`). Everything else in `command_needs_async`'s list
+/// interacts with the running agent turn (compaction, sync, mcp...) and
+/// genuinely has to wait. These don't: `/login` only performs a standalone
+/// HTTP request, and `/context` only writes local/server config — neither
+/// touches the active turn, so there's no reason to block them behind it.
+/// Pure — unit-tested.
+pub(super) fn command_bypasses_ready_gate(command: &str) -> bool {
+    matches!(command, "/login" | "/context" | "/ctx")
+}
+
 impl App {
     pub(super) async fn handle_command_async(&mut self, cmd: &str) {
         match cmd.split_whitespace().next().unwrap_or_default() {
@@ -897,18 +908,18 @@ impl App {
         if self.modal.is_some() {
             return;
         }
-        // `/login` is async (so it is always queued) but it performs a
-        // standalone HTTP request and does not need an established connection.
-        // It must be allowed to drain even when the app is not `Ready` —
-        // otherwise a 401 leaves the app stuck in a non-Ready state, the queue
-        // never drains, and `/login` (the very command that clears the 401)
-        // can never run. Chicken-and-egg.
-        let next_runs_offline = matches!(
+        // Most queued commands wait for AppStatus::Ready because they interact
+        // with the active agent turn (e.g. /sync, /compact). A few don't — see
+        // command_bypasses_ready_gate — and must drain even while busy, or they
+        // get popped, re-queued by execute_or_queue_command, and never make
+        // progress: an unbreakable loop for anything driving the TUI without
+        // manually waiting for Ready.
+        let next_bypasses_gate = matches!(
             self.command_queue.peek(),
             Some(QueuedCommand::SlashCommand(cmd))
-                if cmd.split_whitespace().next() == Some("/login")
+                if command_bypasses_ready_gate(cmd.split_whitespace().next().unwrap_or_default())
         );
-        if !matches!(self.status, AppStatus::Ready) && !next_runs_offline {
+        if !matches!(self.status, AppStatus::Ready) && !next_bypasses_gate {
             return;
         }
 
@@ -1042,7 +1053,7 @@ mod push_message_scroll_tests {
 
 #[cfg(test)]
 mod routing_tests {
-    use super::command_needs_async;
+    use super::{command_bypasses_ready_gate, command_needs_async};
 
     #[test]
     fn context_commands_route_to_async_dispatcher() {
@@ -1066,5 +1077,31 @@ mod routing_tests {
         assert!(!command_needs_async("/model"));
         assert!(!command_needs_async("/provider"));
         assert!(!command_needs_async("/help"));
+    }
+
+    #[test]
+    fn context_commands_bypass_the_ready_gate() {
+        // Regression 2026-07-02: /context always queues (command_needs_async is
+        // true for it), and process_next_queued_command only drains the queue
+        // once AppStatus::Ready — except for /login, which was already special-
+        // cased to bypass that gate because it doesn't touch the running agent
+        // turn. /context is the same class of command (pure local/server config
+        // write) and had no such bypass, so re-submitting a queued /context while
+        // the agent was still busy just pushed it back onto the queue forever —
+        // an unbreakable loop for anything driving the TUI without knowing to
+        // wait for AppStatus::Ready.
+        assert!(command_bypasses_ready_gate("/context"));
+        assert!(command_bypasses_ready_gate("/ctx"));
+    }
+
+    #[test]
+    fn login_still_bypasses_the_ready_gate() {
+        assert!(command_bypasses_ready_gate("/login"));
+    }
+
+    #[test]
+    fn agent_interacting_commands_do_not_bypass_the_ready_gate() {
+        assert!(!command_bypasses_ready_gate("/sync"));
+        assert!(!command_bypasses_ready_gate("/compact"));
     }
 }
