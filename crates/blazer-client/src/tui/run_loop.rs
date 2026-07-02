@@ -598,6 +598,8 @@ pub async fn run_app<B: Backend>(
                                             }
                                         } else if app.agent_delete_cancel() {
                                             // delete-confirm Esc → back to list, modal stays open
+                                        } else if app.sync_modal_close_bind_picker() {
+                                            // Bind-memory picker Esc → back to Target screen
                                         } else {
                                             app.close_modal();
                                         }
@@ -1050,6 +1052,9 @@ pub async fn run_app<B: Backend>(
                                                 }
                                                 ' ' => {
                                                     app.sync_toggle_current_session();
+                                                }
+                                                'b' | 'B' => {
+                                                    app.sync_modal_open_bind_picker().await;
                                                 }
                                                 _ => {
                                                     app.sync_modal_type_char(c);

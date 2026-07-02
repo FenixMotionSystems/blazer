@@ -59,6 +59,11 @@ pub struct SyncModal {
     pub memory_bind_targets: Vec<String>,
     /// Cursor into memory_bind_targets (0 = "Ninguno", 1+ = target slug).
     pub memory_bind_cursor: usize,
+    /// When Some(slug), rebind this existing project's memory to the given
+    /// target before any memory push/pull. When None, keep current binding.
+    /// Only meaningful when target_index != usize::MAX and category includes
+    /// Memory.
+    pub memory_bind_choice: Option<String>,
 }
 
 impl SyncModal {
@@ -177,6 +182,7 @@ impl super::App {
             focused_list: ListFocus::Sessions,
             memory_bind_targets: Vec::new(),
             memory_bind_cursor: 0,
+            memory_bind_choice: None,
         }));
     }
 
@@ -296,6 +302,28 @@ impl super::App {
             return; // Exit — BindMemo screen will call sync_modal_confirm_bind next.
         }
 
+        // Rebind for existing slug: call bind before transfer.
+        if !is_new {
+            let bind_target = {
+                let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_ref() else {
+                    return;
+                };
+                modal.memory_bind_choice.clone()
+            };
+            if let Some(target_slug) = bind_target {
+                let base = Self::server_http_base_url(&url);
+                let client = Self::server_http_client();
+                let res = client
+                    .post(format!("{base}/api/projects/{slug}/memory/bind"))
+                    .json(&serde_json::json!({ "target": target_slug }))
+                    .send()
+                    .await;
+                if let Err(e) = res {
+                    self.push_system_message(format!("Error al vincular memoria: {e}"));
+                }
+            }
+        }
+
         // Direct confirm (existing slug or Sessions-only nuevo).
         self.sync_modal_execute_transfer(&slug, category, action).await;
         self.modal = None;
@@ -338,30 +366,41 @@ impl super::App {
     }
 
     /// Called when user presses Enter on the BindMemo screen. cursor=0 means
-    /// "Ninguno" (push own memory), cursor>=1 means bind to that target.
+    /// "Ninguno" (keep/push own), cursor>=1 means bind to that target.
+    /// Handles two modes:
+    ///   - Nuevo (target_index == MAX): bind + push memory/sessions, close modal.
+    ///   - Rebind (existing slug): set memory_bind_choice, return to Target screen.
     pub(super) async fn sync_modal_confirm_bind(&mut self) {
-        let (slug, category, action, cursor, n_targets) = {
+        let (slug, category, action, cursor, n_targets, is_new) = {
             let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_ref() else {
                 return;
             };
-            let slug = modal.new_slug_name.clone();
-            let cursor = modal.memory_bind_cursor;
-            let n_targets = modal.memory_bind_targets.len();
-            (slug, modal.category, modal.action, cursor, n_targets)
-        };
-        let Some(action) = action else {
-            self.modal = None;
-            return;
+            let slug = if modal.target_index == usize::MAX {
+                modal.new_slug_name.clone()
+            } else {
+                modal.available_slugs
+                    .get(modal.target_index)
+                    .map(|f| f.slug.clone())
+                    .unwrap_or_default()
+            };
+            (
+                slug,
+                modal.category,
+                modal.action,
+                modal.memory_bind_cursor,
+                modal.memory_bind_targets.len(),
+                modal.target_index == usize::MAX,
+            )
         };
 
-        if cursor > 0 && cursor <= n_targets {
-            // Bind to an existing project's memory instead of pushing files.
+        let chosen_target = if cursor > 0 && cursor <= n_targets {
             let target_slug = {
                 let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_ref() else {
                     return;
                 };
                 modal.memory_bind_targets[cursor - 1].clone()
             };
+            // Call bind endpoint.
             let base = Self::server_http_base_url(&Self::resolved_server_url());
             let client = Self::server_http_client();
             let res = client
@@ -372,18 +411,33 @@ impl super::App {
             if let Err(e) = res {
                 self.push_system_message(format!("Error al vincular memoria: {e}"));
             }
-            // Push sessions regardless.
-            if matches!(category, SyncCategory::Both) {
+            Some(target_slug)
+        } else {
+            None
+        };
+
+        if is_new {
+            let Some(action) = action else {
+                self.modal = None;
+                return;
+            };
+            if chosen_target.is_some() && matches!(category, SyncCategory::Both) {
+                // Bound to another project's memory — only push sessions.
                 let url = Self::resolved_server_url();
                 self.sync_modal_transfer_sessions(&url, &slug, action, &[])
                     .await;
+            } else {
+                // cursor == 0 or Sessions-only: push own memory and sessions.
+                self.sync_modal_execute_transfer(&slug, category, action).await;
             }
+            self.modal = None;
         } else {
-            // cursor == 0: push own memory and sessions.
-            self.sync_modal_execute_transfer(&slug, category, action).await;
+            // Rebind mode: return to Target screen with the choice stored.
+            if let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() {
+                modal.memory_bind_choice = chosen_target;
+                modal.screen = SyncScreen::Target;
+            }
         }
-
-        self.modal = None;
     }
 
     async fn sync_modal_transfer_memory(
@@ -629,6 +683,56 @@ impl super::App {
         modal.backspace();
         true
     }
+
+    /// Esc on the BindMemo screen: return to Target screen without changing
+    /// the bind choice. Returns true if consumed.
+    pub(super) fn sync_modal_close_bind_picker(&mut self) -> bool {
+        let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        if modal.screen != SyncScreen::BindMemo {
+            return false;
+        }
+        modal.screen = SyncScreen::Target;
+        modal.memory_bind_targets.clear();
+        true
+    }
+
+    /// Opens the bind-memory picker from the Target screen (existing slug only).
+    /// Returns true if consumed.
+    pub(super) async fn sync_modal_open_bind_picker(&mut self) -> bool {
+        let should_open = {
+            let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_ref() else {
+                return false;
+            };
+            modal.screen == SyncScreen::Target
+                && modal.target_index != usize::MAX
+                && matches!(
+                    modal.category,
+                    SyncCategory::Memory | SyncCategory::Both
+                )
+        };
+        if !should_open {
+            return false;
+        }
+        let url = Self::resolved_server_url();
+        let base = Self::server_http_base_url(&url);
+        let client = Self::server_http_client();
+        let targets = match client
+            .get(format!("{base}/api/projects/memory-targets"))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r.json::<Vec<String>>().await.unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        if let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() {
+            modal.memory_bind_targets = targets;
+            modal.memory_bind_cursor = 0;
+            modal.screen = SyncScreen::BindMemo;
+        }
+        true
+    }
 }
 
 /// Fetch the remote memory index from the server — returns (filename, mtime) pairs.
@@ -856,6 +960,7 @@ mod tests {
             focused_list: ListFocus::Sessions,
             memory_bind_targets: vec![],
             memory_bind_cursor: 0,
+            memory_bind_choice: None,
         };
 
         let result = modal.set_action(SyncAction::Pull);
@@ -925,6 +1030,7 @@ mod tests {
             focused_list: ListFocus::Sessions,
             memory_bind_targets: vec![],
             memory_bind_cursor: 0,
+            memory_bind_choice: None,
         }
     }
 

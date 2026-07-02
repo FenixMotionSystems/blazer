@@ -2555,17 +2555,26 @@ fn render_sync_target_screen(
     modal: &crate::tui::app_sync_modal::SyncModal,
     theme: &Theme,
 ) {
+    let show_bind = modal.target_index != usize::MAX
+        && matches!(
+            modal.category,
+            crate::tui::app_sync_modal::SyncCategory::Memory
+                | crate::tui::app_sync_modal::SyncCategory::Both
+        );
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // Categoria
-            Constraint::Length(1), // Acción
-            Constraint::Length(1), // spacer
-            Constraint::Length(1), // "Destino:" label
-            Constraint::Length(1), // spacer
-            Constraint::Min(3),    // Target list
-            Constraint::Length(2), // Error
-            Constraint::Length(1), // Footer
+            Constraint::Length(1),                        // 0: Categoria
+            Constraint::Length(1),                        // 1: Acción
+            Constraint::Length(if show_bind { 1 } else { 0 }), // 2: Vínculo
+            Constraint::Length(if show_bind { 1 } else { 0 }), // 3: Vínculo picker
+            Constraint::Length(1),                        // 4: spacer
+            Constraint::Length(1),                        // 5: "Destino:" label
+            Constraint::Length(1),                        // 6: spacer
+            Constraint::Min(3),                           // 7: Target list
+            Constraint::Length(2),                        // 8: Error
+            Constraint::Length(1),                        // 9: Footer
         ])
         .split(inner);
 
@@ -2618,9 +2627,36 @@ fn render_sync_target_screen(
         chunks[1],
     );
 
+    if show_bind {
+        let bind_text = match modal.memory_bind_choice.as_ref() {
+            Some(target) => format!("→ {target}"),
+            None => "propia".to_string(),
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("Vínculo de memoria: ", Style::default().fg(theme.fg_dim)),
+                Span::styled(
+                    bind_text,
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    "[B] Cambiar",
+                    Style::default().fg(theme.success),
+                ),
+            ])),
+            chunks[2],
+        );
+        if !modal.memory_bind_targets.is_empty() {
+            // The picker is triggered by pressing B; when active, show targets here.
+        }
+    }
+
     f.render_widget(
         Paragraph::new("Destino (↑/↓ para elegir):").style(Style::default().fg(theme.fg_dim)),
-        chunks[3],
+        chunks[5],
     );
 
     let mut items: Vec<ListItem> = Vec::with_capacity(modal.available_slugs.len() + 1);
@@ -2665,19 +2701,19 @@ fn render_sync_target_screen(
             }),
         );
     }
-    f.render_widget(List::new(items), chunks[5]);
+    f.render_widget(List::new(items), chunks[7]);
 
     if let Some(err) = modal.error.as_ref() {
         f.render_widget(
             Paragraph::new(err.clone()).style(Style::default().fg(theme.error)),
-            chunks[6],
+            chunks[8],
         );
     }
 
     f.render_widget(
-        Paragraph::new("[↑/↓] elegir  [Tab] categoría  [P] Push  [U] Pull  [Enter] continuar  [Esc] cerrar")
+        Paragraph::new("[↑/↓] elegir  [Tab] categoría  [P] Push  [U] Pull  [B] Vinculación  [Enter] continuar  [Esc] cerrar")
             .style(Style::default().fg(theme.fg_dim)),
-        chunks[7],
+        chunks[9],
     );
 }
 
