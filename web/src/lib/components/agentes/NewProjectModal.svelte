@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { app, fetchProjects, enterProject } from '$lib/stores/app.svelte';
   import { serverFetch } from '$lib/stores/connection.svelte';
   import { copyFor } from '$lib/i18n';
@@ -8,6 +9,17 @@
   let name = $state('');
   let loading = $state(false);
   let error = $state<string | null>(null);
+  let memoryChoice = $state<'new' | string>('new'); // 'new' or an existing slug
+  let memoryTargets = $state<string[]>([]);
+
+  onMount(async () => {
+    try {
+      const res = await serverFetch('/api/projects/memory-targets');
+      if (res.ok) memoryTargets = await res.json();
+    } catch {
+      memoryTargets = [];
+    }
+  });
 
   async function handleSubmit(e: SubmitEvent) {
     e.preventDefault();
@@ -31,6 +43,15 @@
       }
 
       const data = await res.json();
+
+      if (memoryChoice !== 'new') {
+        await serverFetch(`/api/projects/${data.slug}/memory/bind`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ target: memoryChoice }),
+        });
+      }
+
       fetchProjects();
       enterProject(data.slug);
       app.modal = null; // Close modal
@@ -57,6 +78,16 @@
       disabled={loading}
       autofocus
     />
+  </label>
+
+  <label class="input-label" for="memory-choice">
+    Memoria
+    <select id="memory-choice" bind:value={memoryChoice} disabled={loading}>
+      <option value="new">Nueva memoria</option>
+      {#each memoryTargets as target}
+        <option value={target}>{target}</option>
+      {/each}
+    </select>
   </label>
 
   <div class="form-actions">
