@@ -20,6 +20,7 @@ pub enum AppModal {
     ModelPicker(ModelPickerModal),
     EffortPicker(EffortPickerModal),
     ProviderPicker(ProviderPickerModal),
+    ProviderCustom(ProviderCustomModal),
     SessionPicker(SessionPickerModal),
     McpActionPicker(McpActionPickerModal),
     McpRegistryPicker(McpRegistryPickerModal),
@@ -32,6 +33,96 @@ pub enum AppModal {
         name: String,
         return_to: Box<AgentsListModal>,
     },
+}
+
+/// One field in the custom provider form. Order here defines Tab traversal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderCustomField {
+    Id,
+    Label,
+    BaseUrl,
+    Model,
+    Format,
+    Auth,
+    ApiKey,
+    ApiKeyEnv,
+}
+
+impl ProviderCustomField {
+    pub const ALL: &'static [ProviderCustomField] = &[
+        ProviderCustomField::Id,
+        ProviderCustomField::Label,
+        ProviderCustomField::BaseUrl,
+        ProviderCustomField::Model,
+        ProviderCustomField::Format,
+        ProviderCustomField::Auth,
+        ProviderCustomField::ApiKey,
+        ProviderCustomField::ApiKeyEnv,
+    ];
+
+    pub fn next(self) -> ProviderCustomField {
+        let idx = Self::ALL.iter().position(|f| *f == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> ProviderCustomField {
+        let idx = Self::ALL.iter().position(|f| *f == self).unwrap_or(0);
+        let n = Self::ALL.len();
+        Self::ALL[(idx + n - 1) % n]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderCustomAuth {
+    None,
+    Inline,
+    Env,
+}
+
+impl ProviderCustomAuth {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "sin clave",
+            Self::Inline => "clave inline",
+            Self::Env => "variable de entorno",
+        }
+    }
+
+    pub fn cycle(self, delta: isize) -> Self {
+        let options = [Self::None, Self::Inline, Self::Env];
+        let idx = options.iter().position(|v| *v == self).unwrap_or(0);
+        let n = options.len() as isize;
+        options[(idx as isize + delta).rem_euclid(n) as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderCustomFormat {
+    OpenAiCompat,
+    AnthropicCompat,
+}
+
+impl ProviderCustomFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenAiCompat => "OpenAI-compatible",
+            Self::AnthropicCompat => "Anthropic SDK",
+        }
+    }
+
+    pub fn provider_kind(self) -> &'static str {
+        match self {
+            Self::OpenAiCompat => "openai_compat",
+            Self::AnthropicCompat => "anthropic_compat",
+        }
+    }
+
+    pub fn cycle(self, delta: isize) -> Self {
+        let options = [Self::OpenAiCompat, Self::AnthropicCompat];
+        let idx = options.iter().position(|v| *v == self).unwrap_or(0);
+        let n = options.len() as isize;
+        options[(idx as isize + delta).rem_euclid(n) as usize]
+    }
 }
 
 /// One field in the create-profile form. Order here defines Tab traversal.
@@ -630,6 +721,119 @@ impl ProviderPickerEntry {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ProviderCustomModal {
+    pub focused_field: ProviderCustomField,
+    pub id: String,
+    pub label: String,
+    pub base_url: String,
+    pub model: String,
+    pub format: ProviderCustomFormat,
+    pub auth: ProviderCustomAuth,
+    pub api_key: String,
+    pub api_key_env: String,
+    pub show_key: bool,
+    pub error: Option<String>,
+}
+
+impl ProviderCustomModal {
+    pub fn new() -> Self {
+        Self {
+            focused_field: ProviderCustomField::Id,
+            id: String::new(),
+            label: String::new(),
+            base_url: String::new(),
+            model: String::new(),
+            format: ProviderCustomFormat::OpenAiCompat,
+            auth: ProviderCustomAuth::None,
+            api_key: String::new(),
+            api_key_env: String::new(),
+            show_key: false,
+            error: None,
+        }
+    }
+
+    pub fn focus_next(&mut self) {
+        self.focused_field = self.focused_field.next();
+    }
+
+    pub fn focus_prev(&mut self) {
+        self.focused_field = self.focused_field.prev();
+    }
+
+    pub fn cycle_option(&mut self, delta: isize) -> bool {
+        match self.focused_field {
+            ProviderCustomField::Format => {
+                self.format = self.format.cycle(delta);
+                true
+            }
+            ProviderCustomField::Auth => {
+                self.auth = self.auth.cycle(delta);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn type_char(&mut self, c: char) {
+        match self.focused_field {
+            ProviderCustomField::Id => {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    self.id.push(c.to_ascii_lowercase());
+                }
+            }
+            ProviderCustomField::Label => self.label.push(c),
+            ProviderCustomField::BaseUrl => {
+                if !c.is_whitespace() {
+                    self.base_url.push(c);
+                }
+            }
+            ProviderCustomField::Model => {
+                if !c.is_whitespace() {
+                    self.model.push(c);
+                }
+            }
+            ProviderCustomField::ApiKey => self.api_key.push(c),
+            ProviderCustomField::ApiKeyEnv => {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    self.api_key_env.push(c);
+                }
+            }
+            ProviderCustomField::Format | ProviderCustomField::Auth => {}
+        }
+    }
+
+    pub fn paste_text(&mut self, text: &str) {
+        for c in text.chars() {
+            self.type_char(c);
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        match self.focused_field {
+            ProviderCustomField::Id => {
+                self.id.pop();
+            }
+            ProviderCustomField::Label => {
+                self.label.pop();
+            }
+            ProviderCustomField::BaseUrl => {
+                self.base_url.pop();
+            }
+            ProviderCustomField::Model => {
+                self.model.pop();
+            }
+            ProviderCustomField::ApiKey => {
+                self.api_key.pop();
+            }
+            ProviderCustomField::ApiKeyEnv => {
+                self.api_key_env.pop();
+            }
+            ProviderCustomField::Format | ProviderCustomField::Auth => {}
+        }
+    }
+}
+
 impl ProviderPickerModal {
     pub fn first_addable_pos(&self) -> Option<usize> {
         self.filtered_indices
@@ -740,6 +944,8 @@ pub struct SwarmSpawnApprovalModal {
 pub enum ProviderPickerSource {
     Server,
     Direct,
+    /// Synthetic action row that opens the custom-provider form.
+    Custom,
     /// Preset conocido que aún no está configurado en el server.
     ServerAddable,
 }
@@ -1074,7 +1280,18 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                     ),
                 ];
 
-                if entry.source == ProviderPickerSource::ServerAddable {
+                if entry.source == ProviderPickerSource::Custom {
+                    spans.push(Span::styled(
+                        " [CUSTOM] ",
+                        if is_selected {
+                            Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                                .fg(theme.accent)
+                                .add_modifier(Modifier::BOLD)
+                        },
+                    ));
+                } else if entry.source == ProviderPickerSource::ServerAddable {
                     spans.push(Span::styled(
                         " [+AÑADIR] ",
                         if is_selected {
@@ -1156,12 +1373,14 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
             .with_offset(offset);
         f.render_stateful_widget(List::new(items), chunks[2], &mut state);
 
-        let selected_is_addable = modal
+        let selected_source = modal
             .filtered_indices
             .get(modal.selected)
             .and_then(|idx| modal.entries.get(*idx))
-            .is_some_and(|entry| entry.source == ProviderPickerSource::ServerAddable);
-        let help = if selected_is_addable {
+            .map(|entry| entry.source);
+        let help = if selected_source == Some(ProviderPickerSource::Custom) {
+            "[Enter] Configurar endpoint custom  [Esc] Cerrar"
+        } else if selected_source == Some(ProviderPickerSource::ServerAddable) {
             "[Enter] Añadir/configurar  [Ctrl+K] API key  [Esc] Cerrar"
         } else {
             "[Enter] Activar  [Ctrl+K] Cambiar API key  [Del] Desconectar  [Esc] Cerrar"
@@ -1171,6 +1390,157 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
             chunks[3],
         );
     }
+}
+
+pub fn render_provider_custom_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
+    let area = centered_rect(70, 72, f.size());
+    app.modal_rendered_area = Some(area);
+
+    let modal = match app.modal.as_mut() {
+        Some(AppModal::ProviderCustom(m)) => m,
+        _ => return,
+    };
+
+    f.render_widget(Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(" Custom provider ")
+        .border_style(Style::default().fg(theme.primary));
+    f.render_widget(block, area);
+
+    let inner = area.inner(ratatui::layout::Margin {
+        vertical: 1,
+        horizontal: 2,
+    });
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(2),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    fn field_block<'a>(title: &'a str, focused: bool, theme: &'a Theme) -> Block<'a> {
+        let color = if focused { theme.primary } else { theme.fg_dim };
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .title(format!(" {} ", title))
+            .border_style(Style::default().fg(color))
+    }
+
+    let id_focus = modal.focused_field == ProviderCustomField::Id;
+    f.render_widget(
+        Paragraph::new(modal.id.as_str())
+            .block(field_block("Provider ID (required)", id_focus, theme))
+            .style(Style::default().fg(theme.fg)),
+        chunks[0],
+    );
+
+    let label_focus = modal.focused_field == ProviderCustomField::Label;
+    f.render_widget(
+        Paragraph::new(modal.label.as_str())
+            .block(field_block("Nombre visible (optional)", label_focus, theme))
+            .style(Style::default().fg(theme.fg)),
+        chunks[1],
+    );
+
+    let base_focus = modal.focused_field == ProviderCustomField::BaseUrl;
+    f.render_widget(
+        Paragraph::new(modal.base_url.as_str())
+            .block(field_block("Endpoint base URL (required)", base_focus, theme))
+            .style(Style::default().fg(theme.fg)),
+        chunks[2],
+    );
+
+    let model_focus = modal.focused_field == ProviderCustomField::Model;
+    f.render_widget(
+        Paragraph::new(modal.model.as_str())
+            .block(field_block("Modelo inicial (required)", model_focus, theme))
+            .style(Style::default().fg(theme.fg)),
+        chunks[3],
+    );
+
+    let format_focus = modal.focused_field == ProviderCustomField::Format;
+    f.render_widget(
+        Paragraph::new(format!("< {} >", modal.format.label()))
+            .block(field_block("Formato - <-/-> to cycle", format_focus, theme))
+            .style(Style::default().fg(theme.fg)),
+        chunks[4],
+    );
+
+    let auth_focus = modal.focused_field == ProviderCustomField::Auth;
+    f.render_widget(
+        Paragraph::new(format!("< {} >", modal.auth.label()))
+            .block(field_block("Autenticacion - <-/-> to cycle", auth_focus, theme))
+            .style(Style::default().fg(theme.fg)),
+        chunks[5],
+    );
+
+    let key_focus = modal.focused_field == ProviderCustomField::ApiKey;
+    let key_text = if modal.show_key {
+        modal.api_key.clone()
+    } else {
+        "*".repeat(modal.api_key.chars().count())
+    };
+    let key_title = if modal.auth == ProviderCustomAuth::Inline {
+        "API key inline"
+    } else {
+        "API key inline (inactive)"
+    };
+    let key_style = if modal.auth == ProviderCustomAuth::Inline {
+        theme.fg
+    } else {
+        theme.fg_dim
+    };
+    f.render_widget(
+        Paragraph::new(key_text)
+            .block(field_block(key_title, key_focus, theme))
+            .style(Style::default().fg(key_style)),
+        chunks[6],
+    );
+
+    let env_focus = modal.focused_field == ProviderCustomField::ApiKeyEnv;
+    let env_title = if modal.auth == ProviderCustomAuth::Env {
+        "API key env var"
+    } else {
+        "API key env var (inactive)"
+    };
+    let env_style = if modal.auth == ProviderCustomAuth::Env {
+        theme.fg
+    } else {
+        theme.fg_dim
+    };
+    f.render_widget(
+        Paragraph::new(modal.api_key_env.as_str())
+            .block(field_block(env_title, env_focus, theme))
+            .style(Style::default().fg(env_style)),
+        chunks[7],
+    );
+
+    if let Some(err) = modal.error.as_ref() {
+        f.render_widget(
+            Paragraph::new(err.clone()).style(Style::default().fg(theme.error)),
+            chunks[8],
+        );
+    }
+
+    f.render_widget(
+        Paragraph::new("[Tab] next  [Shift+Tab] prev  [<-] [->] cycle  [Ctrl+K] show key  [Enter] save  [Esc] cancel")
+            .style(Style::default().fg(theme.fg_dim)),
+        chunks[9],
+    );
 }
 
 /// A rotating half-filled circle. Marks in-progress sessions in the picker —

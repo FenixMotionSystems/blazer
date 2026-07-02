@@ -490,6 +490,13 @@ pub async fn run_app<B: Backend>(
                                                 }
                                             }
                                         }
+                                    } else if matches!(
+                                        app.modal.as_ref(),
+                                        Some(AppModal::ProviderCustom(_))
+                                    ) {
+                                        if let Some(text) = try_paste_from_clipboard() {
+                                            app.provider_custom_paste_text(&text);
+                                        }
                                     } else if app.modal.is_none() {
                                         // Smart paste: attach image if clipboard has image data, else paste text
                                         if clipboard_has_image() {
@@ -781,6 +788,13 @@ pub async fn run_app<B: Backend>(
                                         if app.confirm_effort_picker() {
                                             continue;
                                         }
+                                        if matches!(
+                                            app.modal.as_ref(),
+                                            Some(AppModal::ProviderCustom(_))
+                                        ) {
+                                            app.provider_custom_save();
+                                            continue;
+                                        }
                                         if app.confirm_provider_picker().await {
                                             continue;
                                         }
@@ -928,6 +942,9 @@ pub async fn run_app<B: Backend>(
                                     // Ctrl+K edits the API key of the selected provider.
                                     // Uses a modifier so bare letters stay free for the
                                     // filter field (every keystroke types into the filter).
+                                    if app.toggle_api_key_visibility() {
+                                        continue;
+                                    }
                                     if app.begin_provider_picker_api_key_edit() {
                                         continue;
                                     }
@@ -990,7 +1007,14 @@ pub async fn run_app<B: Backend>(
                                             app.agents_list_action(c);
                                             continue;
                                         }
-                                        // Agents new: route chars into the focused field.
+                                        // Custom provider / agents forms: route chars into focused field.
+                                        if matches!(
+                                            app.modal.as_ref(),
+                                            Some(AppModal::ProviderCustom(_))
+                                        ) {
+                                            app.provider_custom_type_char(c);
+                                            continue;
+                                        }
                                         if matches!(app.modal.as_ref(), Some(AppModal::AgentNew(_))) {
                                             app.agent_new_type_char(c);
                                             continue;
@@ -1110,6 +1134,9 @@ pub async fn run_app<B: Backend>(
                                     word_delete_left(&mut app);
                                 }
                                 (KeyCode::Backspace, _) => {
+                                    if app.provider_custom_backspace() {
+                                        continue;
+                                    }
                                     if app.agent_new_backspace() {
                                         continue;
                                     }
@@ -1287,6 +1314,9 @@ pub async fn run_app<B: Backend>(
                                     app.set_input_cursor(new_cursor, true);
                                 }
                                 (KeyCode::Left, KeyModifiers::NONE) => {
+                                    if app.provider_custom_cycle_option(-1) {
+                                        continue;
+                                    }
                                     if app.agent_new_cycle_dropdown(-1) {
                                         continue;
                                     }
@@ -1303,6 +1333,9 @@ pub async fn run_app<B: Backend>(
                                     let shift_tab = modifiers.contains(KeyModifiers::SHIFT)
                                         || matches!(key.code, KeyCode::BackTab);
                                     // Cycle agent form fields if AgentNew modal is open.
+                                    if app.provider_custom_cycle_field(shift_tab) {
+                                        continue;
+                                    }
                                     if app.agent_new_cycle_field(shift_tab) {
                                         continue;
                                     }
@@ -1484,6 +1517,9 @@ pub async fn run_app<B: Backend>(
                                     app.set_input_cursor(new_cursor, true);
                                 }
                                 (KeyCode::Right, KeyModifiers::NONE) => {
+                                    if app.provider_custom_cycle_option(1) {
+                                        continue;
+                                    }
                                     if app.agent_new_cycle_dropdown(1) {
                                         continue;
                                     }
@@ -1725,6 +1761,11 @@ pub async fn run_app<B: Backend>(
                                             step.cursor += text.len();
                                         }
                                     }
+                                } else if matches!(
+                                    app.modal.as_ref(),
+                                    Some(AppModal::ProviderCustom(_))
+                                ) {
+                                    app.provider_custom_paste_text(&text);
                                 } else if app.modal.is_none() {
                                     // Check clipboard for image first — if found, attach it and
                                     // discard the text (which would be binary garbage from the terminal)

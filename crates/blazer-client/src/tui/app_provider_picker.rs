@@ -127,14 +127,20 @@ impl App {
 
     /// Toggle show/hide for the API key input field. Returns true if consumed.
     pub(super) fn toggle_api_key_visibility(&mut self) -> bool {
-        let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() else {
-            return false;
-        };
-        let Some(ref mut step) = modal.api_key_step else {
-            return false;
-        };
-        step.show_key = !step.show_key;
-        true
+        match self.modal.as_mut() {
+            Some(AppModal::ProviderPicker(modal)) => {
+                let Some(ref mut step) = modal.api_key_step else {
+                    return false;
+                };
+                step.show_key = !step.show_key;
+                true
+            }
+            Some(AppModal::ProviderCustom(modal)) => {
+                modal.show_key = !modal.show_key;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn move_provider_picker_selection(&mut self, delta: isize) -> bool {
@@ -171,6 +177,11 @@ impl App {
             return false;
         };
 
+        if entry.source == ProviderPickerSource::Custom {
+            self.open_provider_custom_modal();
+            return true;
+        }
+
         if entry.source == ProviderPickerSource::ServerAddable {
             return self.begin_provider_picker_api_key_edit();
         }
@@ -189,6 +200,10 @@ impl App {
         let Some(entry) = self.current_provider_picker_entry() else {
             return false;
         };
+        if entry.source == ProviderPickerSource::Custom {
+            self.open_provider_custom_modal();
+            return true;
+        }
         if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() {
             modal.api_key_step = Some(ApiKeyStep {
                 provider_id: entry.provider_id,
@@ -210,7 +225,10 @@ impl App {
         let Some(entry) = self.current_provider_picker_entry() else {
             return false;
         };
-        if entry.source == ProviderPickerSource::ServerAddable {
+        if matches!(
+            entry.source,
+            ProviderPickerSource::ServerAddable | ProviderPickerSource::Custom
+        ) {
             return false;
         }
         self.disconnect_provider_from_picker(&entry).await
@@ -265,6 +283,7 @@ impl App {
                 }
             }
             ProviderPickerSource::ServerAddable => "Este provider no está configurado aún.".into(),
+            ProviderPickerSource::Custom => "Abre el formulario custom con Enter.".into(),
         };
 
         self.push_system_message(msg);
@@ -363,9 +382,157 @@ impl App {
                     }
                 }
             }
+            ProviderPickerSource::Custom => {
+                self.close_modal();
+                "Abre el formulario custom con Enter desde el selector.".into()
+            }
         };
 
         self.push_system_message(msg);
+        true
+    }
+
+    pub(super) fn open_provider_custom_modal(&mut self) {
+        self.modal = Some(AppModal::ProviderCustom(ProviderCustomModal::new()));
+        self.modal_scroll = 0;
+    }
+
+    pub(super) fn provider_custom_cycle_field(&mut self, reverse: bool) -> bool {
+        let Some(AppModal::ProviderCustom(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        if reverse {
+            modal.focus_prev();
+        } else {
+            modal.focus_next();
+        }
+        true
+    }
+
+    pub(super) fn provider_custom_cycle_option(&mut self, delta: isize) -> bool {
+        let Some(AppModal::ProviderCustom(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        modal.cycle_option(delta)
+    }
+
+    pub(super) fn provider_custom_type_char(&mut self, c: char) -> bool {
+        let Some(AppModal::ProviderCustom(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        modal.type_char(c);
+        modal.error = None;
+        true
+    }
+
+    pub(super) fn provider_custom_paste_text(&mut self, text: &str) -> bool {
+        let Some(AppModal::ProviderCustom(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        modal.paste_text(text);
+        modal.error = None;
+        true
+    }
+
+    pub(super) fn provider_custom_backspace(&mut self) -> bool {
+        let Some(AppModal::ProviderCustom(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        modal.backspace();
+        modal.error = None;
+        true
+    }
+
+    pub(super) fn provider_custom_save(&mut self) -> bool {
+        let Some(AppModal::ProviderCustom(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+
+        let provider_id = modal.id.trim().to_string();
+        let label = modal.label.trim().to_string();
+        let base_url = modal.base_url.trim().trim_end_matches('/').to_string();
+        let model = modal.model.trim().to_string();
+        let provider_kind = modal.format.provider_kind().to_string();
+        let auth = modal.auth;
+        let api_key = modal.api_key.trim().to_string();
+        let api_key_env = modal.api_key_env.trim().to_string();
+
+        if provider_id.is_empty() {
+            modal.error = Some("Provider ID es obligatorio.".into());
+            return true;
+        }
+        if !provider_id
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_')
+        {
+            modal.error =
+                Some("Provider ID solo admite minusculas, digitos, '-' o '_'.".into());
+            return true;
+        }
+        if base_url.is_empty() {
+            modal.error = Some("Endpoint base URL es obligatorio.".into());
+            return true;
+        }
+        if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+            modal.error = Some("Endpoint debe empezar por http:// o https://.".into());
+            return true;
+        }
+        if model.is_empty() {
+            modal.error = Some("Modelo inicial es obligatorio.".into());
+            return true;
+        }
+        if auth == ProviderCustomAuth::Inline && api_key.is_empty() {
+            modal.error = Some("El modo clave inline necesita una API key.".into());
+            return true;
+        }
+        if auth == ProviderCustomAuth::Env && api_key_env.is_empty() {
+            modal.error = Some("El modo env necesita una variable de entorno.".into());
+            return true;
+        }
+
+        let step = ApiKeyStep {
+            provider_id: provider_id.clone(),
+            label: if label.is_empty() {
+                provider_id.clone()
+            } else {
+                label
+            },
+            api_key_env: (auth == ProviderCustomAuth::Env).then_some(api_key_env),
+            provider_kind: Some(provider_kind),
+            base_url: Some(base_url.clone()),
+            model_name: Some(model.clone()),
+            source: ProviderPickerSource::ServerAddable,
+            input: String::new(),
+            cursor: 0,
+            show_key: false,
+        };
+        let api_key_for_request = if auth == ProviderCustomAuth::Inline {
+            api_key.as_str()
+        } else {
+            ""
+        };
+        let server_url = Self::resolved_server_url();
+        match Self::add_server_provider(&server_url, &step, api_key_for_request) {
+            Ok(()) => {
+                self.close_modal();
+                if let Ok(updated) = self.refresh_server_backend_state() {
+                    self.update_server_backend_cache(updated.clone());
+                    let _ = self.remember_server_backend_selection(
+                        &updated.active_provider_id,
+                        updated.active_model.as_deref(),
+                    );
+                }
+                self.push_system_message(format!(
+                    "Provider custom '{}' añadido y activado: {} ({})",
+                    provider_id, base_url, model
+                ));
+            }
+            Err(error) => {
+                if let Some(AppModal::ProviderCustom(modal)) = self.modal.as_mut() {
+                    modal.error = Some(format!("No se pudo guardar: {}", error));
+                }
+            }
+        }
         true
     }
 
@@ -552,6 +719,20 @@ impl App {
                                 configured: provider.configured,
                             })
                             .collect();
+
+                        entries.push(ProviderPickerEntry {
+                            label: "Custom provider".into(),
+                            detail: "Configurar endpoint, modelo y autenticacion".into(),
+                            provider_id: "custom".into(),
+                            current: false,
+                            source: ProviderPickerSource::Custom,
+                            api_key_configured: true,
+                            api_key_env: None,
+                            provider_kind: None,
+                            base_url: None,
+                            model_name: None,
+                            configured: false,
+                        });
 
                         // El server ya devuelve el catálogo completo de models.dev
                         // (~130 providers). Ofrecer como "añadibles" todos los que

@@ -16,8 +16,8 @@ use crate::tui::modals::AppModal;
 use crate::tui::modals::{
     render_agent_delete_confirm_modal, render_agent_new_modal, render_agents_list_modal,
     render_effort_picker_modal, render_image_preview_modal, render_mcp_action_picker_modal,
-    render_mcp_registry_picker_modal, render_model_picker_modal, render_provider_picker_modal,
-    render_revert_picker_modal, render_session_picker_modal,
+    render_mcp_registry_picker_modal, render_model_picker_modal, render_provider_custom_modal,
+    render_provider_picker_modal, render_revert_picker_modal, render_session_picker_modal,
 };
 use crate::tui::tools_ui::render_tool_modal;
 use crate::tui::{App, SubAgentView};
@@ -218,6 +218,9 @@ fn render_modals(f: &mut Frame, app: &mut App, theme: &crate::tui::theme::Theme)
         }
         Some(AppModal::ProviderPicker(_)) => {
             render_provider_picker_modal(f, app, &theme);
+        }
+        Some(AppModal::ProviderCustom(_)) => {
+            render_provider_custom_modal(f, app, &theme);
         }
         Some(AppModal::SessionPicker(_)) => {
             render_session_picker_modal(f, app, &theme);
