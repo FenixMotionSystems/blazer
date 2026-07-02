@@ -490,6 +490,7 @@ impl App {
             SyncScreen::Confirm => {
                 (row == SYNC_CONFIRM_BUTTON_ROW).then_some(ClickAction::SyncConfirm)
             }
+            SyncScreen::BindMemo => None,
         }
     }
 }

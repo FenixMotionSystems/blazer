@@ -2518,6 +2518,7 @@ pub fn render_sync_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         SyncScreen::Target => " Sync — destino ",
         SyncScreen::Sessions => " Sync — sesiones ",
         SyncScreen::Confirm => " Sync — confirmar ",
+        SyncScreen::BindMemo => " Sync — vincular memoria ",
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -2535,6 +2536,7 @@ pub fn render_sync_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         SyncScreen::Target => render_sync_target_screen(f, inner, &modal, theme),
         SyncScreen::Sessions => render_sync_sessions_screen(f, inner, &modal, theme),
         SyncScreen::Confirm => render_sync_confirm_screen(f, inner, &modal, theme),
+        SyncScreen::BindMemo => render_sync_bind_memo_screen(f, inner, &modal, theme),
     }
 }
 
@@ -2943,6 +2945,70 @@ fn render_sync_confirm_screen(
             .alignment(Alignment::Left)
             .wrap(Wrap { trim: false }),
         inner,
+    );
+}
+
+fn render_sync_bind_memo_screen(
+    f: &mut Frame,
+    inner: Rect,
+    modal: &crate::tui::app_sync_modal::SyncModal,
+    theme: &Theme,
+) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "¿Vincular memoria de un proyecto existente?",
+                Style::default().fg(theme.fg_dim),
+            )),
+        ]),
+        chunks[0],
+    );
+
+    let mut list_lines: Vec<Line> = Vec::with_capacity(modal.memory_bind_targets.len() + 1);
+    let cursor = modal.memory_bind_cursor;
+    list_lines.push(Line::from(Span::styled(
+        if cursor == 0 { " ▸ Ninguno (memoria propia)" } else { "   Ninguno (memoria propia)" },
+        if cursor == 0 {
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        },
+    )));
+    for (i, target) in modal.memory_bind_targets.iter().enumerate() {
+        let selected = cursor == i + 1;
+        list_lines.push(Line::from(Span::styled(
+            if selected { format!(" ▸ {target}") } else { format!("   {target}") },
+            if selected {
+                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.fg)
+            },
+        )));
+    }
+
+    f.render_widget(
+        List::new(list_lines),
+        chunks[1],
+    );
+
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "[Enter] Confirmar   [Esc] Cancelar",
+            Style::default()
+                .fg(theme.success)
+                .add_modifier(Modifier::BOLD),
+        ))),
+        chunks[2],
     );
 }
 

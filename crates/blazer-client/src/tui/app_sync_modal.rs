@@ -6,6 +6,7 @@ pub enum SyncScreen {
     Target,
     Sessions,
     Confirm,
+    BindMemo,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +55,10 @@ pub struct SyncModal {
     pub memory_cursor: usize,
     /// Which list the arrow keys/space control on the Sessions screen.
     pub focused_list: ListFocus,
+    /// Memory targets for bind selection (populated when "nuevo" chosen).
+    pub memory_bind_targets: Vec<String>,
+    /// Cursor into memory_bind_targets (0 = "Ninguno", 1+ = target slug).
+    pub memory_bind_cursor: usize,
 }
 
 impl SyncModal {
@@ -170,6 +175,8 @@ impl super::App {
             sessions_cursor: 0,
             memory_cursor: 0,
             focused_list: ListFocus::Sessions,
+            memory_bind_targets: Vec::new(),
+            memory_bind_cursor: 0,
         }));
     }
 
@@ -242,25 +249,138 @@ impl super::App {
         };
         let category = modal.category;
         let Some(action) = modal.action else { return };
-        let selected: Vec<String> = modal.selected_session_ids.iter().cloned().collect();
-        let selected_memory: Vec<String> = modal.selected_memory_names.iter().cloned().collect();
+        let is_new = modal.target_index == usize::MAX;
 
         let url = Self::resolved_server_url();
 
-        if matches!(category, SyncCategory::Memory | SyncCategory::Both) {
-            let memory_names: Vec<String> = if selected_memory.is_empty() {
-                modal.memory_diff.iter().map(|(n, _)| n.clone()).collect()
-            } else {
-                selected_memory
-            };
+        // For "nuevo" target, create the project first.
+        if is_new && slug.trim().is_empty() {
+            self.push_system_message("El nombre del nuevo proyecto no puede estar vacío.".to_string());
+            return;
+        }
+        if is_new {
             let base = Self::server_http_base_url(&url);
             let client = Self::server_http_client();
-            self.sync_modal_transfer_memory(&base, &client, &slug, action, &memory_names)
+            let res = client
+                .post(format!("{base}/api/projects"))
+                .json(&serde_json::json!({ "name": slug }))
+                .send()
+                .await;
+            match res {
+                Ok(r) if r.status().is_success() => {}
+                Ok(r) => {
+                    let msg = format!("Error al crear proyecto (HTTP {})", r.status());
+                    self.push_system_message(msg);
+                    return;
+                }
+                Err(e) => {
+                    self.push_system_message(format!("Error al crear proyecto: {e}"));
+                    return;
+                }
+            }
+        }
+
+        // If nuevo + Memory/Both, show the bind-memory sub-screen.
+        if is_new && matches!(category, SyncCategory::Memory | SyncCategory::Both) {
+            let base = Self::server_http_base_url(&url);
+            let client = Self::server_http_client();
+            let targets = match client.get(format!("{base}/api/projects/memory-targets")).send().await {
+                Ok(r) if r.status().is_success() => r.json::<Vec<String>>().await.unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            if let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() {
+                modal.memory_bind_targets = targets;
+                modal.memory_bind_cursor = 0;
+                modal.screen = SyncScreen::BindMemo;
+            }
+            return; // Exit — BindMemo screen will call sync_modal_confirm_bind next.
+        }
+
+        // Direct confirm (existing slug or Sessions-only nuevo).
+        self.sync_modal_execute_transfer(&slug, category, action).await;
+        self.modal = None;
+    }
+
+    /// Execute memory and/or session transfer, shared between direct confirm
+    /// and the bind-memo flow.
+    async fn sync_modal_execute_transfer(
+        &mut self,
+        slug: &str,
+        category: SyncCategory,
+        action: SyncAction,
+    ) {
+        let url = Self::resolved_server_url();
+        // Clone selections while modal is still accessible.
+            let (selected, memory_names) = {
+                let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_ref() else {
+                    return;
+                };
+                let selected: Vec<String> = modal.selected_session_ids.iter().cloned().collect();
+                let selected_memory: Vec<String> = modal.selected_memory_names.iter().cloned().collect();
+                let memory_names = if selected_memory.is_empty() {
+                    modal.memory_diff.iter().map(|(n, _)| n.clone()).collect()
+                } else {
+                    selected_memory
+                };
+                (selected, memory_names)
+            };
+
+        if matches!(category, SyncCategory::Memory | SyncCategory::Both) {
+            let base = Self::server_http_base_url(&url);
+            let client = Self::server_http_client();
+            self.sync_modal_transfer_memory(&base, &client, slug, action, &memory_names)
                 .await;
         }
         if matches!(category, SyncCategory::Sessions | SyncCategory::Both) {
-            self.sync_modal_transfer_sessions(&url, &slug, action, &selected)
+            self.sync_modal_transfer_sessions(&url, slug, action, &selected)
                 .await;
+        }
+    }
+
+    /// Called when user presses Enter on the BindMemo screen. cursor=0 means
+    /// "Ninguno" (push own memory), cursor>=1 means bind to that target.
+    pub(super) async fn sync_modal_confirm_bind(&mut self) {
+        let (slug, category, action, cursor, n_targets) = {
+            let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_ref() else {
+                return;
+            };
+            let slug = modal.new_slug_name.clone();
+            let cursor = modal.memory_bind_cursor;
+            let n_targets = modal.memory_bind_targets.len();
+            (slug, modal.category, modal.action, cursor, n_targets)
+        };
+        let Some(action) = action else {
+            self.modal = None;
+            return;
+        };
+
+        if cursor > 0 && cursor <= n_targets {
+            // Bind to an existing project's memory instead of pushing files.
+            let target_slug = {
+                let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_ref() else {
+                    return;
+                };
+                modal.memory_bind_targets[cursor - 1].clone()
+            };
+            let base = Self::server_http_base_url(&Self::resolved_server_url());
+            let client = Self::server_http_client();
+            let res = client
+                .post(format!("{base}/api/projects/{slug}/memory/bind"))
+                .json(&serde_json::json!({ "target": target_slug }))
+                .send()
+                .await;
+            if let Err(e) = res {
+                self.push_system_message(format!("Error al vincular memoria: {e}"));
+            }
+            // Push sessions regardless.
+            if matches!(category, SyncCategory::Both) {
+                let url = Self::resolved_server_url();
+                self.sync_modal_transfer_sessions(&url, &slug, action, &[])
+                    .await;
+            }
+        } else {
+            // cursor == 0: push own memory and sessions.
+            self.sync_modal_execute_transfer(&slug, category, action).await;
         }
 
         self.modal = None;
@@ -382,6 +502,13 @@ impl super::App {
                 }
             },
             SyncScreen::Confirm => {}
+            SyncScreen::BindMemo => {
+                if !modal.memory_bind_targets.is_empty() {
+                    let n = modal.memory_bind_targets.len() as isize + 1; // +1 for "Ninguno"
+                    let next = (modal.memory_bind_cursor as isize + delta).rem_euclid(n);
+                    modal.memory_bind_cursor = next as usize;
+                }
+            }
         }
         true
     }
@@ -468,6 +595,9 @@ impl super::App {
             }
             SyncScreen::Confirm => {
                 self.sync_modal_confirm().await;
+            }
+            SyncScreen::BindMemo => {
+                self.sync_modal_confirm_bind().await;
             }
         }
         true
@@ -724,6 +854,8 @@ mod tests {
             sessions_cursor: 0,
             memory_cursor: 0,
             focused_list: ListFocus::Sessions,
+            memory_bind_targets: vec![],
+            memory_bind_cursor: 0,
         };
 
         let result = modal.set_action(SyncAction::Pull);
@@ -791,6 +923,8 @@ mod tests {
             sessions_cursor: 0,
             memory_cursor: 0,
             focused_list: ListFocus::Sessions,
+            memory_bind_targets: vec![],
+            memory_bind_cursor: 0,
         }
     }
 
