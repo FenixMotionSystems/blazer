@@ -107,6 +107,7 @@ impl MockAgent {
                     compaction_trigger_tokens: 0,
                     last_input_tokens: 0,
                     last_output_tokens: 0,
+                    finish_reason: Some("stop".into()),
                 })
                 .await;
         });

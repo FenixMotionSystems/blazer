@@ -184,6 +184,7 @@ pub enum StreamEvent {
         tokens_predicted: usize,
         tokens_evaluated: usize,
         duration_ms: u64,
+        finish_reason: Option<String>,
     },
     Error {
         message: String,
@@ -1150,7 +1151,7 @@ impl LlmProvider for OpenAiCompatClient {
                 .clone();
             let reasoning_style = crate::reasoning::style_for_openai_compat(&reasoning_caps);
 
-            let res: Result<(), String> = async {
+            let res: Result<Option<String>, String> = async {
                 // vision_flag may be flipped to false mid-session if the backend
                 // rejects an image-bearing request (auto-detection below).
                 let mut vision_active = vision_flag.load(Ordering::Relaxed);
@@ -1206,7 +1207,7 @@ impl LlmProvider for OpenAiCompatClient {
                         }
 
                         if cancel.is_cancelled() {
-                            return Ok(());
+                            return Ok(None);
                         }
 
                         let mut req = http
@@ -1275,6 +1276,7 @@ impl LlmProvider for OpenAiCompatClient {
                 let mut buf = String::new();
                 let mut reasoning_open = false;
                 let mut done = false;
+                let mut finish_reason: Option<String> = None;
 
                 loop {
                     tokio::select! {
@@ -1341,7 +1343,12 @@ impl LlmProvider for OpenAiCompatClient {
                                                 }
                                                 let _ = tx.send(StreamEvent::Token { content: content.to_string() }).await;
                                             }
-                                            if choice.get("finish_reason").is_some_and(|v| !v.is_null()) {
+                                            if let Some(reason) = choice
+                                                .get("finish_reason")
+                                                .and_then(|v| v.as_str())
+                                                .filter(|value| !value.is_empty())
+                                            {
+                                                finish_reason = Some(reason.to_string());
                                                 if reasoning_open {
                                                     let _ = tx.send(StreamEvent::Token { content: "</think>".into() }).await;
                                                     reasoning_open = false;
@@ -1365,18 +1372,19 @@ impl LlmProvider for OpenAiCompatClient {
                 if reasoning_open {
                     let _ = tx.send(StreamEvent::Token { content: "</think>".into() }).await;
                 }
-                Ok(())
+                Ok(finish_reason)
             }
             .await;
 
             let dur = start.elapsed().as_millis() as u64;
             match res {
-                Ok(()) => {
+                Ok(finish_reason) => {
                     let _ = tx
                         .send(StreamEvent::Done {
                             tokens_predicted: tok_pred,
                             tokens_evaluated: tok_eval,
                             duration_ms: dur,
+                            finish_reason,
                         })
                         .await;
                 }
@@ -1661,7 +1669,9 @@ impl LlmProvider for AnthropicCompatClient {
                 Ok(v) => v,
                 Err(e) => {
                     let _ = tx
-                        .send(StreamEvent::Error { message: format!("request serialization error: {e}") })
+                        .send(StreamEvent::Error {
+                            message: format!("request serialization error: {e}"),
+                        })
                         .await;
                     return;
                 }
@@ -1823,6 +1833,7 @@ impl LlmProvider for AnthropicCompatClient {
                         tokens_predicted: tok_out as usize,
                         tokens_evaluated: tok_in as usize,
                         duration_ms: dur,
+                        finish_reason: None,
                     })
                     .await;
                 Ok(())

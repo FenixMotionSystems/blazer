@@ -826,12 +826,7 @@ impl App {
 
         self.status = AppStatus::Generating;
         if let Some(s) = self.active_session_mut() {
-            s.streaming_response = Some(StreamingResponse {
-                thinking: String::new(),
-                content: String::new(),
-                tool_results: vec![],
-                partial_tool: None,
-            });
+            s.streaming_response = Some(StreamingResponse::new());
         }
 
         // Create event channel shared by real agent or mock forwarder

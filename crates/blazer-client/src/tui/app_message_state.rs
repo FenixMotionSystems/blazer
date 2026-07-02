@@ -24,9 +24,7 @@ impl App {
                     suppress
                 });
                 if !suppress_warning {
-                    self.push_system_message(
-                        "El modelo no devolvió texto ni herramientas visibles para este mensaje.",
-                    );
+                    self.push_system_message(Self::empty_stream_diagnostic(&stream));
                 }
                 self.scroll_to_bottom();
                 self.save_history();
@@ -66,15 +64,60 @@ impl App {
         self.save_history();
     }
 
+    fn empty_stream_diagnostic(stream: &StreamingResponse) -> String {
+        let mut lines = vec![
+            "El modelo no devolvió texto ni herramientas visibles para este mensaje.".to_string(),
+        ];
+
+        if let Some(error) = stream
+            .last_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            lines.push(format!("error: {}", error));
+        }
+        if let Some(reason) = stream
+            .finish_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            lines.push(format!("finish_reason: {}", reason));
+        }
+        if stream.last_input_tokens > 0 || stream.last_output_tokens > 0 {
+            lines.push(format!(
+                "tokens: in {} / out {}",
+                stream.last_input_tokens, stream.last_output_tokens
+            ));
+        }
+        if let Some(duration_ms) = stream.duration_ms {
+            lines.push(format!("duración: {} ms", duration_ms));
+        }
+        lines.push(format!(
+            "chunks: texto {} / thinking {} / tools {}",
+            stream.content_chunks,
+            stream.thinking_chunks,
+            stream.tool_results.len()
+        ));
+        if stream.last_error.is_none()
+            && stream.finish_reason.is_none()
+            && stream.last_output_tokens == 0
+            && stream.content_chunks == 0
+            && stream.thinking_chunks == 0
+        {
+            lines.push(
+                "diagnóstico: el stream terminó sin deltas ni error explícito del provider.".into(),
+            );
+        }
+
+        lines.join("\n")
+    }
+
     pub(super) fn begin_streaming_segment(&mut self) {
         if let Some(s) = self.active_session_mut() {
             if s.streaming_response.is_none() {
-                s.streaming_response = Some(StreamingResponse {
-                    thinking: String::new(),
-                    content: String::new(),
-                    tool_results: vec![],
-                    partial_tool: None,
-                });
+                s.streaming_response = Some(StreamingResponse::new());
             }
         }
     }

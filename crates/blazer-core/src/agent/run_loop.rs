@@ -1,7 +1,7 @@
-use super::*;
 use super::skill_reflection::{
     run_skill_reflection, skill_reflection_should_run, SkillReflectionInput,
 };
+use super::*;
 
 impl Agent {
     pub(crate) async fn run_loop_from_history(&mut self, user_input: &str) -> anyhow::Result<()> {
@@ -12,6 +12,7 @@ impl Agent {
         let mut total_duration_ms: u64 = 0;
         let mut last_call_input_tokens: u64 = 0;
         let mut last_call_output_tokens: u64 = 0;
+        let mut last_finish_reason: Option<String> = None;
         let mut thinking_only_retries: usize = 0;
 
         // Reset per-turn skills tracking
@@ -185,6 +186,7 @@ impl Agent {
                             tokens_predicted,
                             tokens_evaluated,
                             duration_ms,
+                            finish_reason,
                         } => {
                             // Flush any buffered content (e.g. partial tag at end of stream)
                             for msg in parser.flush() {
@@ -215,6 +217,7 @@ impl Agent {
                                 total_input_tokens = total_input_tokens.max(estimated);
                             }
                             total_duration_ms += duration_ms;
+                            last_finish_reason = finish_reason;
                             // NOTE: do NOT send ResponseComplete here — the loop may continue
                             // with more tool calls. ResponseComplete is sent only when the
                             // entire agent loop finishes (below).
@@ -281,6 +284,7 @@ impl Agent {
                             compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
                             last_input_tokens: last_call_input_tokens,
                             last_output_tokens: last_call_output_tokens,
+                            finish_reason: last_finish_reason.clone(),
                         })
                         .await;
                     let _ = self.set_state(AgentState::Idle).await;
@@ -401,6 +405,7 @@ impl Agent {
                             compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
                             last_input_tokens: last_call_input_tokens,
                             last_output_tokens: last_call_output_tokens,
+                            finish_reason: last_finish_reason.clone(),
                         })
                         .await;
                     self.set_state(AgentState::Idle).await?;

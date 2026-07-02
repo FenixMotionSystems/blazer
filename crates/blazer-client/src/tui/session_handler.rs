@@ -58,15 +58,11 @@ impl App {
                 }
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     if s.streaming_response.is_none() {
-                        s.streaming_response = Some(StreamingResponse {
-                            thinking: String::new(),
-                            content: String::new(),
-                            tool_results: vec![],
-                            partial_tool: None,
-                        });
+                        s.streaming_response = Some(StreamingResponse::new());
                     }
                     if let Some(ref mut stream) = s.streaming_response {
                         stream.thinking.push_str(&content);
+                        stream.thinking_chunks += 1;
                     }
                 }
             }
@@ -118,15 +114,11 @@ impl App {
                 }
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     if s.streaming_response.is_none() {
-                        s.streaming_response = Some(StreamingResponse {
-                            thinking: String::new(),
-                            content: String::new(),
-                            tool_results: vec![],
-                            partial_tool: None,
-                        });
+                        s.streaming_response = Some(StreamingResponse::new());
                     }
                     if let Some(ref mut stream) = s.streaming_response {
                         stream.content.push_str(&content);
+                        stream.content_chunks += 1;
                     }
                 }
             }
@@ -275,12 +267,7 @@ impl App {
                                 });
                                 s.active_tool_catalog.clear();
                                 s.tool_start_times.clear();
-                                s.streaming_response = Some(StreamingResponse {
-                                    thinking: String::new(),
-                                    content: String::new(),
-                                    tool_results: vec![],
-                                    partial_tool: None,
-                                });
+                                s.streaming_response = Some(StreamingResponse::new());
                             }
                         }
                     }
@@ -577,8 +564,10 @@ impl App {
             }
             AgentMessage::ResponseComplete {
                 tokens_used,
+                duration_ms,
                 last_input_tokens,
                 last_output_tokens,
+                finish_reason,
                 ..
             } => {
                 self.last_response_tokens_used = tokens_used;
@@ -587,6 +576,12 @@ impl App {
                     self.last_output_tokens = last_output_tokens;
                 }
                 if let Some(s) = self.sessions.get_mut(session_id) {
+                    if let Some(stream) = s.streaming_response.as_mut() {
+                        stream.duration_ms = Some(duration_ms);
+                        stream.last_input_tokens = last_input_tokens;
+                        stream.last_output_tokens = last_output_tokens;
+                        stream.finish_reason = finish_reason.clone();
+                    }
                     s.agent_host_tx = None;
                     s.pending_user_question = None;
                     s.is_agent_running = false;
@@ -651,6 +646,9 @@ impl App {
             }
             AgentMessage::Error { message } => {
                 if let Some(s) = self.sessions.get_mut(session_id) {
+                    if let Some(stream) = s.streaming_response.as_mut() {
+                        stream.last_error = Some(message.clone());
+                    }
                     s.agent_host_tx = None;
                     s.pending_user_question = None;
                     s.is_agent_running = false;

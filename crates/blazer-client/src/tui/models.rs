@@ -293,6 +293,31 @@ pub struct StreamingResponse {
     pub tool_results: Vec<ToolExecution>,
     #[allow(dead_code)]
     pub partial_tool: Option<String>,
+    pub last_error: Option<String>,
+    pub finish_reason: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub last_input_tokens: u64,
+    pub last_output_tokens: u64,
+    pub content_chunks: usize,
+    pub thinking_chunks: usize,
+}
+
+impl StreamingResponse {
+    pub fn new() -> Self {
+        Self {
+            thinking: String::new(),
+            content: String::new(),
+            tool_results: vec![],
+            partial_tool: None,
+            last_error: None,
+            finish_reason: None,
+            duration_ms: None,
+            last_input_tokens: 0,
+            last_output_tokens: 0,
+            content_chunks: 0,
+            thinking_chunks: 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

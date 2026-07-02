@@ -129,6 +129,9 @@ pub enum AgentMessage {
         last_input_tokens: u64,
         /// Output tokens of the LAST LLM call.
         last_output_tokens: u64,
+        /// Provider finish reason from the LAST LLM call, when reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finish_reason: Option<String>,
     },
 
     /// Error occurred
