@@ -1,9 +1,9 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
   import { APP_HOST } from '$lib/runtime';
-  import { app, loadChatSession, startNewChat, toggleLocale, removeChatSession, fetchProjects, enterProject, leaveProject }  from '$lib/stores/app.svelte';
-  import { conn, isServerMode as isServerConnectionMode, effectiveServerUrl } from '$lib/stores/connection.svelte';
-  import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte';
+import { app, loadChatSession, startNewChat, toggleLocale, removeChatSession, fetchProjects, enterProject, leaveProject }  from '$lib/stores/app.svelte';
+import { conn, isServerMode as isServerConnectionMode, effectiveServerUrl, serverFetch } from '$lib/stores/connection.svelte';
+import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte';
 
   let searchInput = $state<HTMLInputElement | null>(null);
 
@@ -149,6 +149,47 @@
     leaveProject();
   }
 
+  // Memory bind control
+  let showMemoryPicker = $state(false);
+  let memoryTargets = $state<string[]>([]);
+  let memoryChoice = $state<string>('new');
+  let memoryLoading = $state(false);
+
+  async function toggleMemoryPicker() {
+    if (showMemoryPicker) {
+      showMemoryPicker = false;
+      return;
+    }
+    memoryLoading = true;
+    showMemoryPicker = true;
+    memoryChoice = 'new';
+    try {
+      const res = await serverFetch('/api/projects/memory-targets');
+      memoryTargets = res.ok ? await res.json() : [];
+    } catch {
+      memoryTargets = [];
+    }
+    memoryLoading = false;
+  }
+
+  async function confirmMemoryBind() {
+    if (!activeProject) return;
+    if (memoryChoice === 'new') {
+      showMemoryPicker = false;
+      return;
+    }
+    try {
+      await serverFetch(`/api/projects/${activeProject.slug}/memory/bind`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ target: memoryChoice }),
+      });
+    } catch {
+      // Silently fail — the next server interaction will surface the error
+    }
+    showMemoryPicker = false;
+  }
+
   let isResizing = $state(false);
   let startX = $state(0);
   let startW = $state(0);
@@ -249,6 +290,31 @@
               {copy.projects ?? 'Proyectos'}
             </button>
             <div class="project-title">{activeProject.name}</div>
+            <div class="memory-control">
+              <span class="memory-label">Memoria</span>
+              <button class="memory-btn" onclick={toggleMemoryPicker}>
+                {showMemoryPicker ? 'Cancelar' : 'Configurar'}
+              </button>
+            </div>
+            {#if showMemoryPicker}
+              <div class="memory-picker">
+                {#if memoryLoading}
+                  <span class="memory-loading">Cargando...</span>
+                {:else}
+                  <label class="memory-option">
+                    <input type="radio" bind:group={memoryChoice} value="new" />
+                    Propia
+                  </label>
+                  {#each memoryTargets as target}
+                    <label class="memory-option">
+                      <input type="radio" bind:group={memoryChoice} value={target} />
+                      {target}
+                    </label>
+                  {/each}
+                  <button class="memory-confirm" onclick={confirmMemoryBind}>Aceptar</button>
+                {/if}
+              </div>
+            {/if}
           {/if}
 
           {#if !activeProject}
@@ -727,6 +793,77 @@
 }
 .back-btn:hover { background: var(--surface-2); }
 .back-btn svg { width: 12px; height: 12px; }
+
+.memory-control {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px 6px;
+}
+.memory-label {
+  font-size: 11px;
+  color: var(--text-3);
+  font-weight: 500;
+}
+.memory-btn {
+  font-size: 10.5px;
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--accent);
+  border-radius: 4px;
+  padding: 2px 7px;
+  cursor: pointer;
+  font-family: inherit;
+  transition: all 0.15s;
+}
+.memory-btn:hover {
+  background: var(--surface-2);
+  border-color: var(--accent);
+}
+.memory-picker {
+  padding: 0 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.memory-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-2);
+  cursor: pointer;
+  padding: 3px 6px;
+  border-radius: 4px;
+  transition: background 0.15s;
+}
+.memory-option:hover {
+  background: var(--surface-2);
+}
+.memory-option input {
+  accent-color: var(--accent);
+}
+.memory-confirm {
+  margin-top: 4px;
+  font-size: 11px;
+  background: var(--accent);
+  color: #fff;
+  border: none;
+  border-radius: 4px;
+  padding: 4px 10px;
+  cursor: pointer;
+  font-family: inherit;
+  align-self: flex-start;
+  transition: all 0.15s;
+}
+.memory-confirm:hover {
+  filter: brightness(1.1);
+}
+.memory-loading {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
 .project-title {
   font-size: 13px; font-weight: 600; color: var(--text);
   padding: 2px 6px 6px;
