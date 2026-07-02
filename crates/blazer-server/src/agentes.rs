@@ -14,7 +14,7 @@ use serde_json::json;
 use tracing::{info, warn};
 
 use crate::doc_convert;
-use crate::memory_api::MemoryContent;
+use crate::memory_api::{extract_title, MemoryContent};
 use crate::sync::is_safe_slug;
 
 /// Root directory for projects: `<worktrees_dir>/projects`.
@@ -63,42 +63,121 @@ pub fn resolve_project_memory_dir(state: &crate::AppState, slug: &str) -> std::i
     }
 }
 
-/// GET /api/projects/:slug/memory — read this project's memory (follows binding).
-pub async fn get_project_memory_handler(
+#[derive(Serialize, serde::Deserialize, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectMemoryIndexEntry {
+    pub name: String,
+    pub title: Option<String>,
+    pub updated_at: String,
+}
+
+fn safe_memory_file_name(name: &str) -> Result<&str, StatusCode> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.starts_with('.')
+        || !name.ends_with(".md")
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(name)
+}
+
+/// GET /api/projects/:slug/memory — index of this project's memory files
+/// (follows binding — a bound project's index reflects the owner's files).
+pub async fn list_project_memory_handler(
     State(state): State<Arc<crate::AppState>>,
     AxumPath(slug): AxumPath<String>,
 ) -> Result<impl IntoResponse, StatusCode> {
     if !is_safe_slug(&slug) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let dir =
-        resolve_project_memory_dir(&state, &slug).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let path = dir.join("MEMORY.md");
+    let dir = resolve_project_memory_dir(&state, &slug)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut entries = Vec::new();
+    if let Ok(read_dir) = std::fs::read_dir(&dir) {
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let name = match path.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n.to_string(),
+                None => continue,
+            };
+            let content = std::fs::read_to_string(&path).unwrap_or_default();
+            let title = extract_title(&content);
+            let updated_at = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .map(|t| {
+                    let datetime: chrono::DateTime<chrono::Utc> = t.into();
+                    datetime.to_rfc3339()
+                })
+                .unwrap_or_default();
+            entries.push(ProjectMemoryIndexEntry { name, title, updated_at });
+        }
+    }
+    Ok(Json(entries))
+}
+
+/// GET /api/projects/:slug/memory/:name — read one memory file (follows binding).
+pub async fn get_project_memory_file_handler(
+    State(state): State<Arc<crate::AppState>>,
+    AxumPath((slug, name)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse, StatusCode> {
+    if !is_safe_slug(&slug) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let name = safe_memory_file_name(&name)?;
+    let dir = resolve_project_memory_dir(&state, &slug)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let path = dir.join(name);
     match std::fs::read_to_string(&path) {
         Ok(content) => Ok(Json(json!({ "content": content }))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Json(json!({ "content": "" }))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(StatusCode::NOT_FOUND),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
 
-/// PUT /api/projects/:slug/memory — write this project's memory (follows binding,
-/// so writing to a BOUND project transparently writes the owner's file).
-pub async fn put_project_memory_handler(
+/// PUT /api/projects/:slug/memory/:name — create/update one memory file
+/// (follows binding — writing to a bound project transparently writes the owner's file).
+pub async fn put_project_memory_file_handler(
     State(state): State<Arc<crate::AppState>>,
-    AxumPath(slug): AxumPath<String>,
+    AxumPath((slug, name)): AxumPath<(String, String)>,
     Json(payload): Json<MemoryContent>,
 ) -> Result<impl IntoResponse, StatusCode> {
     if !is_safe_slug(&slug) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let dir =
-        resolve_project_memory_dir(&state, &slug).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let name = safe_memory_file_name(&name)?;
+    let dir = resolve_project_memory_dir(&state, &slug)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     std::fs::create_dir_all(&dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let path = dir.join("MEMORY.md");
-    let temp_path = dir.join("MEMORY.md.tmp");
+    let path = dir.join(name);
+    let temp_path = dir.join(format!("{name}.tmp"));
     std::fs::write(&temp_path, &payload.content).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     std::fs::rename(&temp_path, &path).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(StatusCode::OK)
+}
+
+/// DELETE /api/projects/:slug/memory/:name — delete one memory file.
+pub async fn delete_project_memory_file_handler(
+    State(state): State<Arc<crate::AppState>>,
+    AxumPath((slug, name)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse, StatusCode> {
+    if !is_safe_slug(&slug) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let name = safe_memory_file_name(&name)?;
+    let dir = resolve_project_memory_dir(&state, &slug)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let path = dir.join(name);
+    match std::fs::remove_file(&path) {
+        Ok(_) => Ok(StatusCode::OK),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(StatusCode::NOT_FOUND),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
 }
 
 /// Pure logic behind the bind endpoint — unit-testable without an HTTP layer.
@@ -1066,18 +1145,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn project_memory_put_then_get_roundtrips_through_binding() {
+    async fn project_memory_file_put_then_get_roundtrips_through_binding() {
         let worktrees = tempdir().unwrap();
         let projects_root = worktrees.path().join("projects");
         std::fs::create_dir_all(&projects_root).unwrap();
         let state = std::sync::Arc::new(test_state_with_worktrees_dir(worktrees.path()));
 
         // Write to "d-adios-chao" directly.
-        let put = put_project_memory_handler(
+        let put = put_project_memory_file_handler(
             axum::extract::State(state.clone()),
-            axum::extract::Path("d-adios-chao".to_string()),
+            axum::extract::Path(("d-adios-chao".to_string(), "notes.md".to_string())),
             axum::Json(MemoryContent {
-                content: "# Hola\ncontenido".to_string(),
+                content: "# Notas\ncontenido".to_string(),
             }),
         )
         .await;
@@ -1089,16 +1168,46 @@ mod tests {
         std::fs::write(bound_memory_dir.join(".bound-to"), "d-adios-chao").unwrap();
 
         // Reading the BOUND project returns the OWNER's content.
-        let get = get_project_memory_handler(
+        let get = get_project_memory_file_handler(
             axum::extract::State(state.clone()),
-            axum::extract::Path("proyecto-ultrasecreto".to_string()),
+            axum::extract::Path(("proyecto-ultrasecreto".to_string(), "notes.md".to_string())),
         )
         .await
         .into_response();
         assert!(get.status().is_success());
         let body = to_bytes(get.into_body(), usize::MAX).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["content"], "# Hola\ncontenido");
+        assert_eq!(json["content"], "# Notas\ncontenido");
+    }
+
+    #[tokio::test]
+    async fn project_memory_index_lists_files_with_titles_and_mtimes() {
+        let worktrees = tempdir().unwrap();
+        let projects_root = worktrees.path().join("projects");
+        std::fs::create_dir_all(&projects_root).unwrap();
+        let state = std::sync::Arc::new(test_state_with_worktrees_dir(worktrees.path()));
+
+        let memory_dir = project_memory_dir(&state, "zorro");
+        std::fs::create_dir_all(&memory_dir).unwrap();
+        std::fs::write(memory_dir.join("architecture.md"), "# Architecture\ncontent").unwrap();
+        std::fs::write(memory_dir.join("decisions.md"), "no heading here").unwrap();
+
+        let res = list_project_memory_handler(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("zorro".to_string()),
+        )
+        .await
+        .into_response();
+        assert!(res.status().is_success());
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let entries: Vec<ProjectMemoryIndexEntry> = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(entries.len(), 2);
+        let arch = entries.iter().find(|e| e.name == "architecture.md").unwrap();
+        assert_eq!(arch.title.as_deref(), Some("Architecture"));
+        assert!(!arch.updated_at.is_empty());
+        let dec = entries.iter().find(|e| e.name == "decisions.md").unwrap();
+        assert_eq!(dec.title, None);
     }
 
     #[test]

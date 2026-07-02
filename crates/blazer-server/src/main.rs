@@ -1042,7 +1042,13 @@ async fn main() -> Result<()> {
         )
         .route(
             "/api/projects/:slug/memory",
-            get(agentes::get_project_memory_handler).put(agentes::put_project_memory_handler),
+            get(agentes::list_project_memory_handler),
+        )
+        .route(
+            "/api/projects/:slug/memory/:name",
+            get(agentes::get_project_memory_file_handler)
+                .put(agentes::put_project_memory_file_handler)
+                .delete(agentes::delete_project_memory_file_handler),
         )
         .route(
             "/api/projects/:slug/memory/bind",

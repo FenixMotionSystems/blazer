@@ -57,7 +57,7 @@ fn safe_name(name: &str) -> Result<&str, StatusCode> {
 }
 
 /// Extracts the first heading (H1/H2/H3) from markdown content.
-fn extract_title(content: &str) -> Option<String> {
+pub(crate) fn extract_title(content: &str) -> Option<String> {
     content.lines().find_map(|line| {
         let trimmed = line.trim();
         trimmed
