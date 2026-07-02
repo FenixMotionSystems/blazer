@@ -526,6 +526,24 @@ export async function removeProvider(id: string): Promise<void> {
   await probeServer();
 }
 
+export async function removeBackendModel(providerId: string, model: string): Promise<void> {
+  const baseUrl = serverBaseUrl();
+  if (!baseUrl) return;
+
+  const res = await serverFetch(`${baseUrl}/api/backend/remove-model`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ providerId, model }),
+    signal: AbortSignal.timeout(10000),
+  });
+
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json() as BackendState & { error?: string };
+  if (data.error) throw new Error(data.error);
+  conn.backend = data;
+  persistServerSelectionFromBackend(data);
+}
+
 export async function updateBackendRoutes(patch: {
   activeProviderId?: string;
   fimProviderId?: string;

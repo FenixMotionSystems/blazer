@@ -1,4 +1,4 @@
-import { ws, sendBuilderChatMessage } from '$lib/stores/ws.svelte';
+import { ws, sendBuilderChatMessage, stopGeneration } from '$lib/stores/ws.svelte';
 import type { ChatController } from './types';
 import type { ChatMessage, Attachment } from '$lib/types';
 
@@ -12,7 +12,7 @@ export function createBuilderDesignerController(getDraft: () => any): ChatContro
     send(text: string, _a: Attachment[] = []) {
       sendBuilderChatMessage(text, getDraft());
     },
-    stop() {},
+    stop() { stopGeneration(); },
   };
 }
 

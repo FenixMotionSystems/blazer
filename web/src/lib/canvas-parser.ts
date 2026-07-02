@@ -57,6 +57,7 @@ export class CanvasParser {
   private _editTitle = '';
   private _editLanguage?: string;
   private _completedEdits: ParsedCanvasEditState[] = [];
+  private _completedCanvases: ParsedCanvasState[] = [];
 
   /** Reset for a new streaming turn */
   reset(): void {
@@ -72,6 +73,7 @@ export class CanvasParser {
     this._editTitle = '';
     this._editLanguage = undefined;
     this._completedEdits = [];
+    this._completedCanvases = [];
   }
 
   /** Feed a raw chunk from the stream. Returns chat content to display. */
@@ -121,6 +123,13 @@ export class CanvasParser {
     const edits = this._completedEdits;
     this._completedEdits = [];
     return edits;
+  }
+
+  /** Plain (non-edit) canvas blocks completed this turn, one entry per :::canvas...:::end. */
+  consumeCompletedCanvases(): ParsedCanvasState[] {
+    const canvases = this._completedCanvases;
+    this._completedCanvases = [];
+    return canvases;
   }
 
   private _flush(): string {
@@ -201,6 +210,15 @@ export class CanvasParser {
           type: this._editType,
           content: this._editContent,
           language: this._editLanguage,
+        });
+      } else if (this._block === 'canvas') {
+        this._completedCanvases.push({
+          active: true,
+          title: this._canvasTitle,
+          type: this._canvasType,
+          content: this._canvasContent,
+          language: this._canvasLanguage,
+          viewMode: this._canvasType === 'html' ? 'preview' : 'code',
         });
       }
 

@@ -88,6 +88,9 @@ export function renderMarkdown(rawText: string): string {
 
   // 4. Parse Markdown headers, bold, italics, lists, hr, and links
   html = html
+    .replace(/^###### (.*$)/gim, '<h6>$1</h6>')
+    .replace(/^##### (.*$)/gim, '<h5>$1</h5>')
+    .replace(/^#### (.*$)/gim, '<h4>$1</h4>')
     .replace(/^### (.*$)/gim, '<h3>$1</h3>')
     .replace(/^## (.*$)/gim, '<h2>$1</h2>')
     .replace(/^# (.*$)/gim, '<h1>$1</h1>')
@@ -127,8 +130,9 @@ export function renderMarkdown(rawText: string): string {
     // lists
     .replace(/^\s*[-*+] (.*$)/gim, '<ul><li>$1</li></ul>')
     .replace(/<\/ul>\n<ul>/g, '\n') // fuse consecutive lists
-    // blockquotes
-    .replace(/^\s*> (.*$)/gim, '<blockquote>$1</blockquote>')
+    // blockquotes — the '>' marker was already turned into '&gt;' by the
+    // escHtml pass above (step 3), so match the escaped form here.
+    .replace(/^\s*&gt; (.*$)/gim, '<blockquote>$1</blockquote>')
     .replace(/<\/blockquote>\n<blockquote>/g, '\n')
     // new lines
     .replace(/\n\n/g, '<br><br>')
