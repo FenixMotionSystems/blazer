@@ -26,6 +26,30 @@ pub fn project_dir(state: &crate::AppState, slug: &str) -> PathBuf {
     projects_root(state).join(slug)
 }
 
+/// The workspace's OWN memory dir — unresolved, ignores any `.bound-to` marker.
+/// Callers that need the REAL (possibly-bound) location must use
+/// `resolve_project_memory_dir` instead.
+pub fn project_memory_dir(state: &crate::AppState, slug: &str) -> PathBuf {
+    project_dir(state, slug).join("memory")
+}
+
+/// Resolves a project's memory dir, following a `.bound-to` marker if present.
+/// No symlinks (must work on Windows local machines) — a plain marker file,
+/// checked first. Binding is not transitive: the target's own `.bound-to` (if
+/// any) is NOT followed further, to avoid binding chains/cycles.
+pub fn resolve_project_memory_dir(
+    state: &crate::AppState,
+    slug: &str,
+) -> std::io::Result<PathBuf> {
+    let own = project_memory_dir(state, slug);
+    let marker = own.join(".bound-to");
+    match std::fs::read_to_string(&marker) {
+        Ok(target_slug) => Ok(project_memory_dir(state, target_slug.trim())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(own),
+        Err(e) => Err(e),
+    }
+}
+
 /// Load the project agent definition from `<project>/.blazer/agent.md`.
 pub fn load_project_agent(workspace_root: &Path) -> Option<AgentDefinition> {
     let agent_md_path = workspace_root.join(".blazer").join("agent.md");
@@ -793,6 +817,63 @@ mod tests {
         let sessions = list_slug_sessions(&sync_root.join("my-project")).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, "sess-001");
+    }
+
+    /// Minimal `AppState` for tests that only need `state.config.storage.worktrees_dir`
+    /// to point at a given directory. Everything else is the cheapest valid value
+    /// (empty account store, no MCP connections, a single dummy LLM provider so
+    /// `BackendManager::new` doesn't error on an empty provider map).
+    fn test_state_with_worktrees_dir(worktrees_dir: &std::path::Path) -> crate::AppState {
+        use tokio::sync::RwLock;
+
+        let mut config = crate::config::Config::default();
+        config.storage.worktrees_dir = worktrees_dir.to_string_lossy().into_owned();
+        config
+            .providers
+            .insert("default".into(), crate::config::LlmConfig::default());
+        let config = std::sync::Arc::new(config);
+
+        let backend = std::sync::Arc::new(crate::backend::BackendManager::new(&config).unwrap());
+
+        crate::AppState {
+            config: config.clone(),
+            backend,
+            mcp_manager: std::sync::Arc::new(RwLock::new(None)),
+            github: std::sync::Arc::new(RwLock::new(crate::github::GithubState::new(
+                worktrees_dir.join("github_accounts.json"),
+            ))),
+            coder_manager: std::sync::Arc::new(crate::coder::CoderManager::new()),
+            session_manager: std::sync::Arc::new(crate::session_manager::SessionManager::new()),
+            accounts: std::sync::Arc::new(RwLock::new(
+                blazer_common::accounts::AccountStore::default(),
+            )),
+            accounts_path: std::sync::Arc::new(worktrees_dir.join("accounts.json")),
+        }
+    }
+
+    #[test]
+    fn resolve_project_memory_dir_follows_bound_to_marker() {
+        let worktrees = tempdir().unwrap();
+        let projects_root = worktrees.path().join("projects");
+        std::fs::create_dir_all(&projects_root).unwrap();
+
+        // "d-adios-chao" owns its own memory.
+        let owner_memory = projects_root.join("d-adios-chao").join("memory");
+        std::fs::create_dir_all(&owner_memory).unwrap();
+
+        // "proyecto-ultrasecreto" is bound to it.
+        let bound_memory = projects_root.join("proyecto-ultrasecreto").join("memory");
+        std::fs::create_dir_all(&bound_memory).unwrap();
+        std::fs::write(bound_memory.join(".bound-to"), "d-adios-chao").unwrap();
+
+        let state = test_state_with_worktrees_dir(worktrees.path());
+
+        let resolved = resolve_project_memory_dir(&state, "proyecto-ultrasecreto").unwrap();
+        assert_eq!(resolved, owner_memory);
+
+        // The owner resolves to itself (no marker).
+        let owner_resolved = resolve_project_memory_dir(&state, "d-adios-chao").unwrap();
+        assert_eq!(owner_resolved, owner_memory);
     }
 
     #[test]
