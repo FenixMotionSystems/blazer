@@ -5,6 +5,16 @@ impl App {
         Self::sessions_dir_for_workspace(&Self::current_workspace_dir())
     }
 
+    /// Base dir for the sync modal's local memory staging, mirroring
+    /// `local_sessions_dir()`'s `~/.blazer/workspaces/<ws_id>/...` convention.
+    /// Callers join a remote slug onto this to get a per-slug memory dir
+    /// (e.g. `local_memory_dir().join(slug).join("MEMORY.md")`).
+    pub(super) fn local_memory_dir() -> PathBuf {
+        blazer_core::blazer_workspaces_dir()
+            .join(blazer_core::workspace_id_from_path(&Self::current_workspace_dir()))
+            .join("memory")
+    }
+
     pub(super) async fn confirm_session_picker(&mut self) -> bool {
         let Some(entry) = self.current_session_picker_entry() else {
             return false;

@@ -40,6 +40,8 @@ pub struct SyncModal {
     pub diff: Vec<(String, SessionDiffTag)>,
     pub selected_session_ids: std::collections::HashSet<String>,
     pub error: Option<String>,
+    /// Highlighted row on the Sessions screen (index into `diff`).
+    pub sessions_cursor: usize,
 }
 
 impl SyncModal {
@@ -52,6 +54,58 @@ impl SyncModal {
         }
         self.action = Some(action);
         Ok(())
+    }
+
+    /// Move the target-list selection on screen 1. The list is
+    /// `["nuevo", ...available_slugs]` visually — "nuevo" is always the
+    /// first row (`target_index == usize::MAX`), followed by each known
+    /// slug (`target_index == 0..available_slugs.len()`). Wraps at both ends.
+    pub fn move_target(&mut self, delta: isize) {
+        let n = self.available_slugs.len();
+        // Visual position: 0 = "nuevo", 1..=n = available_slugs[0..n].
+        let visual = if self.target_index == usize::MAX {
+            0isize
+        } else {
+            self.target_index as isize + 1
+        };
+        let total = n as isize + 1;
+        if total <= 0 {
+            return;
+        }
+        let next_visual = (visual + delta).rem_euclid(total);
+        self.target_index = if next_visual == 0 {
+            usize::MAX
+        } else {
+            (next_visual - 1) as usize
+        };
+    }
+
+    /// Cycle the categoria field (Tab). Wraps Memory -> Sessions -> Both -> Memory.
+    pub fn cycle_category(&mut self) {
+        self.category = match self.category {
+            SyncCategory::Memory => SyncCategory::Sessions,
+            SyncCategory::Sessions => SyncCategory::Both,
+            SyncCategory::Both => SyncCategory::Memory,
+        };
+    }
+
+    /// Toggle a session id's inclusion in the push/pull selection (screen 2).
+    /// An empty selection means "all" downstream (see `sync_modal_confirm`),
+    /// so toggling is purely additive/subtractive — no implicit "select all".
+    pub fn toggle_session_selected(&mut self, id: &str) {
+        if !self.selected_session_ids.remove(id) {
+            self.selected_session_ids.insert(id.to_string());
+        }
+    }
+}
+
+/// Pure: which screen follows the diff fetch (or the "nuevo" skip-the-diff
+/// case), given the chosen categoria. Memoria-only never needs the session
+/// picker — straight to confirm.
+pub fn next_screen_after_diff(category: SyncCategory) -> SyncScreen {
+    match category {
+        SyncCategory::Memory => SyncScreen::Confirm,
+        SyncCategory::Sessions | SyncCategory::Both => SyncScreen::Sessions,
     }
 }
 
@@ -69,7 +123,228 @@ impl super::App {
             diff: Vec::new(),
             selected_session_ids: Default::default(),
             error: None,
+            sessions_cursor: 0,
         }));
+    }
+
+    /// Fires when leaving screen 1. If target is an existing slug: fetches
+    /// the diff ("call 2"). If target is "nuevo": nothing to diff against
+    /// (everything is trivially new) — skip straight through.
+    pub(super) async fn sync_modal_advance_from_target(&mut self) {
+        let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() else {
+            return;
+        };
+        let category = modal.category;
+        let is_new = modal.target_index == usize::MAX;
+
+        if !is_new {
+            let slug = modal.available_slugs[modal.target_index].slug.clone();
+            let action = modal.action;
+            let url = Self::resolved_server_url();
+            let dir = Self::local_sessions_dir();
+            let local = blazer_core::load_session_index_in_dir(&dir).unwrap_or_default();
+            let remote_raw = Self::sync_list_request(&url, &slug).await.unwrap_or_default();
+            // sync_list_request returns serde_json::Value today (app_server_backend.rs:42) —
+            // deserialize into SyncSessionInfo here rather than changing that
+            // function's contract, since /sync list (the text form) still
+            // consumes the untyped Value shape.
+            let remote: Vec<blazer_common::session_sync::SyncSessionInfo> = remote_raw
+                .into_iter()
+                .filter_map(|v| serde_json::from_value(v).ok())
+                .collect();
+            if let (Some(action), Some(super::modals::AppModal::Sync(modal))) =
+                (action, self.modal.as_mut())
+            {
+                modal.diff = diff_sessions(&local, &remote, action);
+            }
+        }
+
+        if let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() {
+            modal.screen = next_screen_after_diff(category);
+        }
+    }
+
+    /// Fires on the confirm screen's final confirmation. Handles memory and/or
+    /// sessions depending on `category`, in whichever direction `action` says.
+    pub(super) async fn sync_modal_confirm(&mut self) {
+        let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_ref() else {
+            return;
+        };
+        let slug = if modal.target_index == usize::MAX {
+            modal.new_slug_name.clone()
+        } else {
+            modal.available_slugs[modal.target_index].slug.clone()
+        };
+        let category = modal.category;
+        let Some(action) = modal.action else { return };
+        let selected: Vec<String> = modal.selected_session_ids.iter().cloned().collect();
+
+        let url = Self::resolved_server_url();
+
+        if matches!(category, SyncCategory::Memory | SyncCategory::Both) {
+            self.sync_modal_transfer_memory(&url, &slug, action).await;
+        }
+        if matches!(category, SyncCategory::Sessions | SyncCategory::Both) {
+            self.sync_modal_transfer_sessions(&url, &slug, action, &selected)
+                .await;
+        }
+
+        self.modal = None;
+    }
+
+    async fn sync_modal_transfer_memory(&mut self, url: &str, slug: &str, action: SyncAction) {
+        let base = Self::server_http_base_url(url);
+        let client = Self::server_http_client();
+        match action {
+            SyncAction::Push => {
+                let local_path = Self::local_memory_dir().join(slug).join("MEMORY.md");
+                let content = std::fs::read_to_string(&local_path).unwrap_or_default();
+                let res = client
+                    .put(format!("{base}/api/projects/{slug}/memory"))
+                    .json(&serde_json::json!({ "content": content }))
+                    .send()
+                    .await;
+                if res.is_err() {
+                    self.push_system_message(format!("Push de memoria a '{slug}' falló."));
+                }
+            }
+            SyncAction::Pull => {
+                let res = client
+                    .get(format!("{base}/api/projects/{slug}/memory"))
+                    .send()
+                    .await;
+                if let Ok(res) = res {
+                    if let Ok(json) = res.json::<serde_json::Value>().await {
+                        if let Some(content) = json.get("content").and_then(|v| v.as_str()) {
+                            let local_dir = Self::local_memory_dir().join(slug);
+                            let _ = std::fs::create_dir_all(&local_dir);
+                            let _ = std::fs::write(local_dir.join("MEMORY.md"), content);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn sync_modal_transfer_sessions(
+        &mut self,
+        url: &str,
+        slug: &str,
+        action: SyncAction,
+        selected: &[String],
+    ) {
+        let dir = Self::local_sessions_dir();
+        match action {
+            SyncAction::Push => {
+                let ids: Vec<String> = if selected.is_empty() {
+                    blazer_core::load_session_index_in_dir(&dir)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|e| e.id)
+                        .collect()
+                } else {
+                    selected.to_vec()
+                };
+                if let Ok(bundle) = crate::tui::session_sync::build_bundle(&dir, &ids) {
+                    let _ = Self::sync_push(url, slug, bundle).await;
+                }
+            }
+            SyncAction::Pull => {
+                let ids_opt = if selected.is_empty() {
+                    None
+                } else {
+                    Some(selected)
+                };
+                if let Ok(bytes) = Self::sync_pull(url, slug, ids_opt).await {
+                    if let Ok(ids) = crate::tui::session_sync::extract_bundle(&dir, &bytes) {
+                        for id in &ids {
+                            let _ =
+                                blazer_core::update_session_index_in_dir(&dir, id, None, None, None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Move the current screen's selection (Target's target list, or
+    /// Sessions' diff cursor). Returns true if consumed (Sync modal open).
+    pub(super) fn move_sync_selection(&mut self, delta: isize) -> bool {
+        let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        match modal.screen {
+            SyncScreen::Target => modal.move_target(delta),
+            SyncScreen::Sessions => {
+                if !modal.diff.is_empty() {
+                    let n = modal.diff.len() as isize;
+                    let next = (modal.sessions_cursor as isize + delta).rem_euclid(n);
+                    modal.sessions_cursor = next as usize;
+                }
+            }
+            SyncScreen::Confirm => {}
+        }
+        true
+    }
+
+    /// Tab on the Target screen cycles categoria. Returns true if consumed.
+    pub(super) fn sync_cycle_category(&mut self) -> bool {
+        let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        if modal.screen == SyncScreen::Target {
+            modal.cycle_category();
+        }
+        true
+    }
+
+    /// Space on the Sessions screen toggles the highlighted row's selection.
+    /// Returns true if consumed.
+    pub(super) fn sync_toggle_current_session(&mut self) -> bool {
+        let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        if modal.screen == SyncScreen::Sessions {
+            if let Some((id, _)) = modal.diff.get(modal.sessions_cursor).cloned() {
+                modal.toggle_session_selected(&id);
+            }
+        }
+        true
+    }
+
+    /// Explicit Push/Pull activation (key or click). Surfaces rejection
+    /// (e.g. Pull on "nuevo") via a system message rather than silently
+    /// failing. Returns true if consumed (Sync modal open).
+    pub(super) fn sync_set_action(&mut self, action: SyncAction) -> bool {
+        let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        if let Err(msg) = modal.set_action(action) {
+            self.push_system_message(msg.to_string());
+        }
+        true
+    }
+
+    /// Enter on the Sync modal: advances from Target (fires the diff fetch)
+    /// or executes the confirm screen. Returns true if consumed.
+    pub(super) async fn sync_modal_advance_or_confirm(&mut self) -> bool {
+        let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_ref() else {
+            return false;
+        };
+        match modal.screen {
+            SyncScreen::Target => {
+                self.sync_modal_advance_from_target().await;
+            }
+            SyncScreen::Sessions => {
+                if let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() {
+                    modal.screen = SyncScreen::Confirm;
+                }
+            }
+            SyncScreen::Confirm => {
+                self.sync_modal_confirm().await;
+            }
+        }
+        true
     }
 }
 
@@ -188,6 +463,7 @@ mod tests {
             diff: vec![],
             selected_session_ids: Default::default(),
             error: None,
+            sessions_cursor: 0,
         };
 
         let result = modal.set_action(SyncAction::Pull);
@@ -197,6 +473,22 @@ mod tests {
         let result = modal.set_action(SyncAction::Push);
         assert!(result.is_ok());
         assert_eq!(modal.action, Some(SyncAction::Push)); // still requires the explicit call
+    }
+
+    #[test]
+    fn next_screen_after_target_skips_sessions_when_category_is_memory_only() {
+        assert_eq!(
+            next_screen_after_diff(SyncCategory::Memory),
+            SyncScreen::Confirm
+        );
+        assert_eq!(
+            next_screen_after_diff(SyncCategory::Sessions),
+            SyncScreen::Sessions
+        );
+        assert_eq!(
+            next_screen_after_diff(SyncCategory::Both),
+            SyncScreen::Sessions
+        );
     }
 
     #[test]

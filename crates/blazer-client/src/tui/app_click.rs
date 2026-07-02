@@ -67,6 +67,27 @@ impl App {
                                 idx.min(modal.filtered_indices.len().saturating_sub(1));
                         }
                     }
+                    ClickAction::SyncSelectTarget(idx) => {
+                        if let Some(AppModal::Sync(modal)) = self.modal.as_mut() {
+                            modal.target_index = idx;
+                        }
+                        // Not deferred: picking a target row is a pure
+                        // selection, not an action that needs an async call.
+                        return;
+                    }
+                    ClickAction::SyncToggleSession(visual_idx) => {
+                        if let Some(AppModal::Sync(modal)) = self.modal.as_mut() {
+                            if let Some((id, _)) = modal.diff.get(visual_idx).cloned() {
+                                modal.toggle_session_selected(&id);
+                            }
+                        }
+                        return;
+                    }
+                    ClickAction::SyncSetPush | ClickAction::SyncSetPull | ClickAction::SyncConfirm => {
+                        // Deferred: Push/Pull can be rejected (surfaced via a
+                        // system message) and Confirm needs an async call —
+                        // both handled in run_loop.rs's pending_modal_click drain.
+                    }
                     _ => {}
                 }
                 self.pending_modal_click = Some(action);
@@ -265,8 +286,15 @@ impl App {
                     | ClickAction::PreviewImage(_)
                     | ClickAction::SelectProviderEntry(_)
                     | ClickAction::SelectModelEntry(_)
-                    | ClickAction::SelectSessionEntry(_) => {
+                    | ClickAction::SelectSessionEntry(_)
+                    | ClickAction::SyncSelectTarget(_)
+                    | ClickAction::SyncToggleSession(_)
+                    | ClickAction::SyncSetPush
+                    | ClickAction::SyncSetPull
+                    | ClickAction::SyncConfirm => {
                         // Handled in the global first-pass or their respective popup blocks
+                        // (Sync's variants are never pushed into clickable_regions — they're
+                        // computed geometrically via modal_click_action instead.)
                     }
                 }
                 break;
@@ -319,6 +347,14 @@ impl App {
             return None;
         }
 
+        // Sync modal uses its own margin/layout (horizontal: 2, per-screen
+        // row offsets) — handled separately from the picker-style modals
+        // below, which all share the `vertical:1, horizontal:1` + `+4` list
+        // offset convention.
+        if let Some(AppModal::Sync(modal)) = self.modal.as_ref() {
+            return self.sync_modal_click_action(area, modal, x, y);
+        }
+
         let inner = area.inner(ratatui::layout::Margin {
             vertical: 1,
             horizontal: 1,
@@ -349,6 +385,71 @@ impl App {
                     .map(ClickAction::SelectProviderEntry)
             }
             _ => None,
+        }
+    }
+
+    /// Click hit-testing for the Sync modal, split by `SyncScreen`. Uses the
+    /// same row constants the renderer (`render_sync_modal` and friends in
+    /// `modals/mod.rs`) is built from, so clicks line up with what's drawn.
+    fn sync_modal_click_action(
+        &self,
+        area: ratatui::layout::Rect,
+        modal: &crate::tui::app_sync_modal::SyncModal,
+        x: u16,
+        y: u16,
+    ) -> Option<ClickAction> {
+        use crate::tui::app_sync_modal::SyncScreen;
+        use crate::tui::modals::{
+            SYNC_CONFIRM_BUTTON_ROW, SYNC_SESSIONS_LIST_START_ROW, SYNC_TARGET_ACTION_ROW,
+            SYNC_TARGET_ACTION_SPLIT_PERCENT, SYNC_TARGET_LIST_START_ROW,
+        };
+
+        let inner = area.inner(ratatui::layout::Margin {
+            vertical: 1,
+            horizontal: 2,
+        });
+        if y < inner.y || x < inner.x || x >= inner.x + inner.width {
+            return None;
+        }
+        let row = y - inner.y;
+
+        match modal.screen {
+            SyncScreen::Target => {
+                if row == SYNC_TARGET_ACTION_ROW {
+                    let split_x =
+                        inner.x + (inner.width as u32 * SYNC_TARGET_ACTION_SPLIT_PERCENT as u32 / 100) as u16;
+                    return Some(if x < split_x {
+                        ClickAction::SyncSetPush
+                    } else {
+                        ClickAction::SyncSetPull
+                    });
+                }
+                if row >= SYNC_TARGET_LIST_START_ROW {
+                    let visual_idx = (row - SYNC_TARGET_LIST_START_ROW) as usize;
+                    let total = modal.available_slugs.len() + 1; // +1 for "nuevo"
+                    if visual_idx < total {
+                        let target = if visual_idx == 0 {
+                            usize::MAX
+                        } else {
+                            visual_idx - 1
+                        };
+                        return Some(ClickAction::SyncSelectTarget(target));
+                    }
+                }
+                None
+            }
+            SyncScreen::Sessions => {
+                if row >= SYNC_SESSIONS_LIST_START_ROW {
+                    let visual_idx = (row - SYNC_SESSIONS_LIST_START_ROW) as usize;
+                    (visual_idx < modal.diff.len())
+                        .then_some(ClickAction::SyncToggleSession(visual_idx))
+                } else {
+                    None
+                }
+            }
+            SyncScreen::Confirm => {
+                (row == SYNC_CONFIRM_BUTTON_ROW).then_some(ClickAction::SyncConfirm)
+            }
         }
     }
 }

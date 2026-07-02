@@ -334,6 +334,14 @@ pub enum ClickAction {
     SelectProviderEntry(usize),
     SelectModelEntry(usize),
     SelectSessionEntry(usize),
+    // Sync modal (Target screen: pick a target row; Sessions screen: toggle
+    // a diff row's checkbox; both screens also expose Push/Pull/Confirm as
+    // real buttons per spec).
+    SyncSelectTarget(usize), // usize::MAX = "nuevo"
+    SyncToggleSession(usize),
+    SyncSetPush,
+    SyncSetPull,
+    SyncConfirm,
 }
 
 #[cfg(test)]

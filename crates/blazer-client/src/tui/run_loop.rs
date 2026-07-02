@@ -186,6 +186,15 @@ pub async fn run_app<B: Backend>(
                 ClickAction::SelectSessionEntry(_) => {
                     let _ = app.confirm_session_picker().await;
                 }
+                ClickAction::SyncSetPush => {
+                    app.sync_set_action(crate::tui::app_sync_modal::SyncAction::Push);
+                }
+                ClickAction::SyncSetPull => {
+                    app.sync_set_action(crate::tui::app_sync_modal::SyncAction::Pull);
+                }
+                ClickAction::SyncConfirm => {
+                    app.sync_modal_advance_or_confirm().await;
+                }
                 _ => {}
             }
         }
@@ -818,6 +827,10 @@ pub async fn run_app<B: Backend>(
                                             app.agent_new_save();
                                             continue;
                                         }
+                                        if matches!(app.modal.as_ref(), Some(AppModal::Sync(_))) {
+                                            app.sync_modal_advance_or_confirm().await;
+                                            continue;
+                                        }
                                         if matches!(app.modal.as_ref(), Some(AppModal::AgentsList(_))) {
                                             // Enter on a selected profile is a no-op for now (edit
                                             // not yet implemented). Show the status hint.
@@ -1017,6 +1030,27 @@ pub async fn run_app<B: Backend>(
                                         }
                                         if matches!(app.modal.as_ref(), Some(AppModal::AgentNew(_))) {
                                             app.agent_new_type_char(c);
+                                            continue;
+                                        }
+                                        // Sync modal: P/p = Push, U/u = Pull, Space = toggle
+                                        // session selection on the Sessions screen.
+                                        if matches!(app.modal.as_ref(), Some(AppModal::Sync(_))) {
+                                            match c {
+                                                'p' | 'P' => {
+                                                    app.sync_set_action(
+                                                        crate::tui::app_sync_modal::SyncAction::Push,
+                                                    );
+                                                }
+                                                'u' | 'U' => {
+                                                    app.sync_set_action(
+                                                        crate::tui::app_sync_modal::SyncAction::Pull,
+                                                    );
+                                                }
+                                                ' ' => {
+                                                    app.sync_toggle_current_session();
+                                                }
+                                                _ => {}
+                                            }
                                             continue;
                                         }
                                     }
@@ -1339,6 +1373,9 @@ pub async fn run_app<B: Backend>(
                                     if app.agent_new_cycle_field(shift_tab) {
                                         continue;
                                     }
+                                    if app.sync_cycle_category() {
+                                        continue;
+                                    }
                                     // Toggle show/hide API key when in api_key_step
                                     if app.toggle_api_key_visibility() {
                                         continue;
@@ -1569,6 +1606,8 @@ pub async fn run_app<B: Backend>(
                                         continue;
                                     } else if app.move_session_picker_selection(-1) {
                                         continue;
+                                    } else if app.move_sync_selection(-1) {
+                                        continue;
                                     } else if app.move_mcp_picker_selection(-1) {
                                         continue;
                                     } else if app.move_revert_picker_selection(-1) {
@@ -1647,6 +1686,8 @@ pub async fn run_app<B: Backend>(
                                     } else if app.move_provider_picker_selection(1) {
                                         continue;
                                     } else if app.move_session_picker_selection(1) {
+                                        continue;
+                                    } else if app.move_sync_selection(1) {
                                         continue;
                                     } else if app.move_mcp_picker_selection(1) {
                                         continue;
