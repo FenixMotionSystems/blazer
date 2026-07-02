@@ -83,6 +83,16 @@ impl App {
                         }
                         return;
                     }
+                    ClickAction::SyncToggleMemory(visual_idx) => {
+                        if let Some(AppModal::Sync(modal)) = self.modal.as_mut() {
+                            if let Some((name, _)) = modal.memory_diff.get(visual_idx).cloned() {
+                                if !modal.selected_memory_names.remove(&name) {
+                                    modal.selected_memory_names.insert(name);
+                                }
+                            }
+                        }
+                        return;
+                    }
                     ClickAction::SyncSetPush | ClickAction::SyncSetPull | ClickAction::SyncConfirm => {
                         // Deferred: Push/Pull can be rejected (surfaced via a
                         // system message) and Confirm needs an async call —
@@ -289,6 +299,7 @@ impl App {
                     | ClickAction::SelectSessionEntry(_)
                     | ClickAction::SyncSelectTarget(_)
                     | ClickAction::SyncToggleSession(_)
+                    | ClickAction::SyncToggleMemory(_)
                     | ClickAction::SyncSetPush
                     | ClickAction::SyncSetPull
                     | ClickAction::SyncConfirm => {
@@ -439,10 +450,39 @@ impl App {
                 None
             }
             SyncScreen::Sessions => {
-                if row >= SYNC_SESSIONS_LIST_START_ROW {
-                    let visual_idx = (row - SYNC_SESSIONS_LIST_START_ROW) as usize;
+                let show_sessions = matches!(
+                    modal.category,
+                    crate::tui::app_sync_modal::SyncCategory::Sessions
+                        | crate::tui::app_sync_modal::SyncCategory::Both
+                );
+                let show_memory = matches!(
+                    modal.category,
+                    crate::tui::app_sync_modal::SyncCategory::Memory
+                        | crate::tui::app_sync_modal::SyncCategory::Both
+                );
+                let list_height = if show_sessions && show_memory {
+                    // Two lists share the available height; each gets half the list area.
+                    // The subtitle + spacer take 2 rows, then the list starts.
+                    let total_list_area = area.height.saturating_sub(4);
+                    total_list_area / 2
+                } else {
+                    let total_list_area = area.height.saturating_sub(4);
+                    total_list_area
+                };
+                let sessions_start = SYNC_SESSIONS_LIST_START_ROW;
+                let memory_start = if show_sessions {
+                    sessions_start + list_height
+                } else {
+                    sessions_start
+                };
+                if row >= sessions_start && row < sessions_start + list_height && show_sessions {
+                    let visual_idx = (row - sessions_start) as usize;
                     (visual_idx < modal.diff.len())
                         .then_some(ClickAction::SyncToggleSession(visual_idx))
+                } else if row >= memory_start && row < memory_start + list_height && show_memory {
+                    let visual_idx = (row - memory_start) as usize;
+                    (visual_idx < modal.memory_diff.len())
+                        .then_some(ClickAction::SyncToggleMemory(visual_idx))
                 } else {
                     None
                 }

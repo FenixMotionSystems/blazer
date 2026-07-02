@@ -1383,6 +1383,9 @@ pub async fn run_app<B: Backend>(
                                     if app.sync_cycle_category() {
                                         continue;
                                     }
+                                    if app.sync_toggle_list_focus() {
+                                        continue;
+                                    }
                                     // Toggle show/hide API key when in api_key_step
                                     if app.toggle_api_key_visibility() {
                                         continue;

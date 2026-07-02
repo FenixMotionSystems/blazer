@@ -364,6 +364,7 @@ pub enum ClickAction {
     // real buttons per spec).
     SyncSelectTarget(usize), // usize::MAX = "nuevo"
     SyncToggleSession(usize),
+    SyncToggleMemory(usize),
     SyncSetPush,
     SyncSetPull,
     SyncConfirm,

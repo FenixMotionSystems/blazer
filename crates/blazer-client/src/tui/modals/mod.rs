@@ -2491,7 +2491,7 @@ fn sync_category_label(category: crate::tui::app_sync_modal::SyncCategory) -> &'
 
 fn sync_diff_tag_label(tag: &crate::tui::app_sync_modal::SessionDiffTag) -> (&'static str, bool) {
     // (label, is_warning) — warning-ish tags get the warning color downstream.
-    use crate::tui::app_sync_modal::SessionDiffTag;
+    use crate::tui::app_sync_modal::{SessionDiffTag, SyncCategory};
     match tag {
         SessionDiffTag::Nuevo => ("nuevo", false),
         SessionDiffTag::Editado => ("editado", true),
@@ -2685,82 +2685,172 @@ fn render_sync_sessions_screen(
     modal: &crate::tui::app_sync_modal::SyncModal,
     theme: &Theme,
 ) {
+    use crate::tui::app_sync_modal::ListFocus;
+    let show_sessions = matches!(
+        modal.category,
+        crate::tui::app_sync_modal::SyncCategory::Sessions
+            | crate::tui::app_sync_modal::SyncCategory::Both
+    );
+    let show_memory = matches!(
+        modal.category,
+        crate::tui::app_sync_modal::SyncCategory::Memory
+            | crate::tui::app_sync_modal::SyncCategory::Both
+    );
+
+    let list_count = if show_sessions && show_memory {
+        2
+    } else {
+        1
+    };
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1), // Subtitle
             Constraint::Length(1), // spacer
-            Constraint::Min(3),    // Diff list
+            Constraint::Min(3 * list_count), // Lists
             Constraint::Length(1), // Footer
         ])
         .split(inner);
 
-    let selected_count = modal.selected_session_ids.len();
-    let subtitle = if selected_count == 0 {
-        format!(
-            "{} sesión(es) en el diff — ninguna marcada = se aplican TODAS",
-            modal.diff.len()
-        )
+    let mut y = 2;
+    if show_sessions {
+        let area = Rect::new(chunks[2].x, chunks[2].y, chunks[2].width, chunks[2].height / list_count);
+        let selected_count = modal.selected_session_ids.len();
+        let label = if modal.focused_list == ListFocus::Sessions {
+            "▸ Sesiones"
+        } else {
+            "  Sesiones"
+        };
+        let subtitle = if selected_count == 0 {
+            format!("{} — {} en el diff, ninguna marcada = todas", label, modal.diff.len())
+        } else {
+            format!("{} — {} marcada(s) para {}", label, selected_count, action_label(modal.action))
+        };
+        f.render_widget(
+            Paragraph::new(subtitle).style(Style::default().fg(theme.fg_dim)),
+            Rect::new(chunks[0].x, chunks[0].y, chunks[0].width, chunks[0].height),
+        );
+
+        let items: Vec<ListItem> = modal
+            .diff
+            .iter()
+            .enumerate()
+            .map(|(idx, (id, tag))| {
+                let is_cursor = idx == modal.sessions_cursor && modal.focused_list == ListFocus::Sessions;
+                let is_checked = modal.selected_session_ids.contains(id);
+                let (tag_label, is_warning) = sync_diff_tag_label(tag);
+                let tag_style = if is_cursor {
+                    Style::default().fg(theme.bg)
+                } else if is_warning {
+                    Style::default().fg(theme.warning)
+                } else {
+                    Style::default().fg(theme.success)
+                };
+                let checkbox = if is_checked { "[x]" } else { "[ ]" };
+                let line = Line::from(vec![
+                    Span::styled(
+                        format!("{} ", checkbox),
+                        if is_cursor {
+                            Style::default().fg(theme.bg)
+                        } else {
+                            Style::default().fg(theme.fg_dim)
+                        },
+                    ),
+                    Span::styled(
+                        format!("{:<40}", id),
+                        if is_cursor {
+                            Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme.fg)
+                        },
+                    ),
+                    Span::styled(format!(" [{}]", tag_label), tag_style),
+                ]);
+                ListItem::new(line).style(if is_cursor {
+                    Style::default().bg(theme.primary).fg(theme.bg)
+                } else {
+                    Style::default()
+                })
+            })
+            .collect();
+        let mut state = ListState::default().with_selected(Some(modal.sessions_cursor));
+        f.render_stateful_widget(List::new(items), area, &mut state);
+        y += modal.diff.len() as u16 + 1;
+    }
+
+    if show_memory {
+        let area_y = if show_sessions { chunks[2].y + chunks[2].height / list_count } else { chunks[2].y };
+        let area = Rect::new(chunks[2].x, area_y, chunks[2].width, chunks[2].height / list_count);
+        let label = if modal.focused_list == ListFocus::Memory {
+            "▸ Memoria"
+        } else {
+            "  Memoria"
+        };
+        let mem_selected = modal.selected_memory_names.len();
+        let subtitle = if mem_selected == 0 {
+            format!("{} — {} en el diff, ninguna marcada = todas", label, modal.memory_diff.len())
+        } else {
+            format!("{} — {} marcada(s)", label, mem_selected)
+        };
+        f.render_widget(
+            Paragraph::new(subtitle).style(Style::default().fg(theme.fg_dim)),
+            Rect::new(chunks[0].x, area_y - 1, chunks[0].width, 1),
+        );
+
+        let items: Vec<ListItem> = modal
+            .memory_diff
+            .iter()
+            .enumerate()
+            .map(|(idx, (name, tag))| {
+                let is_cursor = idx == modal.memory_cursor && modal.focused_list == ListFocus::Memory;
+                let is_checked = modal.selected_memory_names.contains(name);
+                let (tag_label, is_warning) = sync_diff_tag_label(tag);
+                let tag_style = if is_cursor {
+                    Style::default().fg(theme.bg)
+                } else if is_warning {
+                    Style::default().fg(theme.warning)
+                } else {
+                    Style::default().fg(theme.success)
+                };
+                let checkbox = if is_checked { "[x]" } else { "[ ]" };
+                let line = Line::from(vec![
+                    Span::styled(
+                        format!("{} ", checkbox),
+                        if is_cursor {
+                            Style::default().fg(theme.bg)
+                        } else {
+                            Style::default().fg(theme.fg_dim)
+                        },
+                    ),
+                    Span::styled(
+                        format!("{:<40}", name),
+                        if is_cursor {
+                            Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme.fg)
+                        },
+                    ),
+                    Span::styled(format!(" [{}]", tag_label), tag_style),
+                ]);
+                ListItem::new(line).style(if is_cursor {
+                    Style::default().bg(theme.primary).fg(theme.bg)
+                } else {
+                    Style::default()
+                })
+            })
+            .collect();
+        let mut state = ListState::default().with_selected(Some(modal.memory_cursor));
+        f.render_stateful_widget(List::new(items), area, &mut state);
+    }
+
+    let focus_hint = if show_sessions && show_memory {
+        "  [Tab] cambiar lista  "
     } else {
-        format!(
-            "{} sesión(es) en el diff — {} marcada(s) para {}",
-            modal.diff.len(),
-            selected_count,
-            action_label(modal.action)
-        )
+        ""
     };
     f.render_widget(
-        Paragraph::new(subtitle).style(Style::default().fg(theme.fg_dim)),
-        chunks[0],
-    );
-
-    let items: Vec<ListItem> = modal
-        .diff
-        .iter()
-        .enumerate()
-        .map(|(idx, (id, tag))| {
-            let is_cursor = idx == modal.sessions_cursor;
-            let is_checked = modal.selected_session_ids.contains(id);
-            let (tag_label, is_warning) = sync_diff_tag_label(tag);
-            let tag_style = if is_cursor {
-                Style::default().fg(theme.bg)
-            } else if is_warning {
-                Style::default().fg(theme.warning)
-            } else {
-                Style::default().fg(theme.success)
-            };
-            let checkbox = if is_checked { "[x]" } else { "[ ]" };
-            let line = Line::from(vec![
-                Span::styled(
-                    format!("{} ", checkbox),
-                    if is_cursor {
-                        Style::default().fg(theme.bg)
-                    } else {
-                        Style::default().fg(theme.fg_dim)
-                    },
-                ),
-                Span::styled(
-                    format!("{:<40}", id),
-                    if is_cursor {
-                        Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(theme.fg)
-                    },
-                ),
-                Span::styled(format!(" [{}]", tag_label), tag_style),
-            ]);
-            ListItem::new(line).style(if is_cursor {
-                Style::default().bg(theme.primary).fg(theme.bg)
-            } else {
-                Style::default()
-            })
-        })
-        .collect();
-    let mut state = ListState::default().with_selected(Some(modal.sessions_cursor));
-    f.render_stateful_widget(List::new(items), chunks[2], &mut state);
-
-    f.render_widget(
-        Paragraph::new("[↑/↓] mover  [Espacio] marcar/desmarcar  [Enter] continuar  [Esc] cerrar")
+        Paragraph::new(format!("[↑/↓] mover  [Espacio] marcar/desmarcar{} [Enter] continuar  [Esc] cerrar", focus_hint))
             .style(Style::default().fg(theme.fg_dim)),
         chunks[3],
     );
@@ -2797,7 +2887,21 @@ fn render_sync_confirm_screen(
             format!("Sesiones: {} marcada(s)", selected_count)
         }
     } else {
-        "Sesiones: (no incluidas — categoría es solo Memoria)".to_string()
+        "Sesiones: (no incluidas)".to_string()
+    };
+    let mem_selected = modal.selected_memory_names.len();
+    let memory_summary = if matches!(
+        modal.category,
+        crate::tui::app_sync_modal::SyncCategory::Memory
+            | crate::tui::app_sync_modal::SyncCategory::Both
+    ) {
+        if mem_selected == 0 {
+            format!("Memoria: TODOS ({} en el diff)", modal.memory_diff.len())
+        } else {
+            format!("Memoria: {} marcado(s)", mem_selected)
+        }
+    } else {
+        "Memoria: (no incluida)".to_string()
     };
 
     let lines = vec![
@@ -2825,6 +2929,7 @@ fn render_sync_confirm_screen(
             ),
         ]),
         Line::from(sessions_summary),
+        Line::from(memory_summary),
         Line::from(""),
         Line::from(Span::styled(
             "[Enter] Confirmar   [Esc] Cancelar",

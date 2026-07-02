@@ -15,6 +15,12 @@ pub enum SyncAction {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListFocus {
+    Sessions,
+    Memory,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncCategory {
     Memory,
     Sessions,
@@ -38,10 +44,16 @@ pub struct SyncModal {
     pub category: SyncCategory,
     pub action: Option<SyncAction>, // None until explicitly chosen; Pull disabled (not auto-set) when "nuevo"
     pub diff: Vec<(String, SessionDiffTag)>,
+    pub memory_diff: Vec<(String, SessionDiffTag)>,
     pub selected_session_ids: std::collections::HashSet<String>,
+    pub selected_memory_names: std::collections::HashSet<String>,
     pub error: Option<String>,
     /// Highlighted row on the Sessions screen (index into `diff`).
     pub sessions_cursor: usize,
+    /// Highlighted row on the memory entries list.
+    pub memory_cursor: usize,
+    /// Which list the arrow keys/space control on the Sessions screen.
+    pub focused_list: ListFocus,
 }
 
 impl SyncModal {
@@ -118,12 +130,15 @@ impl SyncModal {
 }
 
 /// Pure: which screen follows the diff fetch (or the "nuevo" skip-the-diff
-/// case), given the chosen categoria. Memoria-only never needs the session
-/// picker — straight to confirm.
-pub fn next_screen_after_diff(category: SyncCategory) -> SyncScreen {
+/// case), given the chosen categoria and whether the memory index is empty.
+/// `memory_index_empty` — true when the diffed memory has nothing to show
+/// (empty index on both sides). Only Memory-only + an empty index skips
+/// straight to Confirm; otherwise memory entries get their own picker,
+/// same as sessions — selectable, not all-or-nothing.
+pub fn next_screen_after_diff(category: SyncCategory, memory_index_empty: bool) -> SyncScreen {
     match category {
-        SyncCategory::Memory => SyncScreen::Confirm,
-        SyncCategory::Sessions | SyncCategory::Both => SyncScreen::Sessions,
+        SyncCategory::Memory if memory_index_empty => SyncScreen::Confirm,
+        SyncCategory::Memory | SyncCategory::Sessions | SyncCategory::Both => SyncScreen::Sessions,
     }
 }
 
@@ -148,15 +163,19 @@ impl super::App {
             category: SyncCategory::Both,
             action: None,
             diff: Vec::new(),
+            memory_diff: Vec::new(),
             selected_session_ids: Default::default(),
+            selected_memory_names: Default::default(),
             error: None,
             sessions_cursor: 0,
+            memory_cursor: 0,
+            focused_list: ListFocus::Sessions,
         }));
     }
 
     /// Fires when leaving screen 1. If target is an existing slug: fetches
-    /// the diff ("call 2"). If target is "nuevo": nothing to diff against
-    /// (everything is trivially new) — skip straight through.
+    /// the diff ("call 2") for both sessions and memory. If target is "nuevo":
+    /// nothing to diff against (everything is trivially new) — skip straight through.
     pub(super) async fn sync_modal_advance_from_target(&mut self) {
         let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() else {
             return;
@@ -175,10 +194,6 @@ impl super::App {
             let dir = Self::local_sessions_dir();
             let local = blazer_core::load_session_index_in_dir(&dir).unwrap_or_default();
             let remote_raw = Self::sync_list_request(&url, &slug).await.unwrap_or_default();
-            // sync_list_request returns serde_json::Value today (app_server_backend.rs:42) —
-            // deserialize into SyncSessionInfo here rather than changing that
-            // function's contract, since /sync list (the text form) still
-            // consumes the untyped Value shape.
             let remote: Vec<blazer_common::session_sync::SyncSessionInfo> = remote_raw
                 .into_iter()
                 .filter_map(|v| serde_json::from_value(v).ok())
@@ -188,10 +203,23 @@ impl super::App {
             {
                 modal.diff = diff_sessions(&local, &remote, action);
             }
+
+            // Fetch memory diff
+            if matches!(category, SyncCategory::Memory | SyncCategory::Both) {
+                let base = Self::server_http_base_url(&url);
+                let client = Self::server_http_client();
+                let remote_memory = fetch_remote_memory_index(&client, &base, &slug).await;
+                let local_memory = list_local_memory_files(Self::local_memory_dir());
+                if let Some(action) = action {
+                    if let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() {
+                        modal.memory_diff = diff_memory_entries(&local_memory, &remote_memory, action);
+                    }
+                }
+            }
         }
 
         if let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() {
-            modal.screen = next_screen_after_diff(category);
+            modal.screen = next_screen_after_diff(category, modal.memory_diff.is_empty());
         }
     }
 
@@ -215,15 +243,76 @@ impl super::App {
         let category = modal.category;
         let Some(action) = modal.action else { return };
         let selected: Vec<String> = modal.selected_session_ids.iter().cloned().collect();
+        let selected_memory: Vec<String> = modal.selected_memory_names.iter().cloned().collect();
 
         let url = Self::resolved_server_url();
 
+        if matches!(category, SyncCategory::Memory | SyncCategory::Both) {
+            let memory_names: Vec<String> = if selected_memory.is_empty() {
+                modal.memory_diff.iter().map(|(n, _)| n.clone()).collect()
+            } else {
+                selected_memory
+            };
+            let base = Self::server_http_base_url(&url);
+            let client = Self::server_http_client();
+            self.sync_modal_transfer_memory(&base, &client, &slug, action, &memory_names)
+                .await;
+        }
         if matches!(category, SyncCategory::Sessions | SyncCategory::Both) {
             self.sync_modal_transfer_sessions(&url, &slug, action, &selected)
                 .await;
         }
 
         self.modal = None;
+    }
+
+    async fn sync_modal_transfer_memory(
+        &mut self,
+        base: &str,
+        client: &reqwest::Client,
+        slug: &str,
+        action: SyncAction,
+        names: &[String],
+    ) {
+        match action {
+            SyncAction::Push => {
+                for name in names {
+                    let local_path = Self::local_memory_dir().join(name);
+                    let content = match std::fs::read_to_string(&local_path) {
+                        Ok(c) => c,
+                        Err(_) => continue,
+                    };
+                    let res = client
+                        .put(format!("{base}/api/projects/{slug}/memory/{name}"))
+                        .json(&serde_json::json!({ "content": content }))
+                        .send()
+                        .await;
+                    if res.is_err() {
+                        self.push_system_message(format!("Push de '{name}' a '{slug}' falló."));
+                    }
+                }
+            }
+            SyncAction::Pull => {
+                for name in names {
+                    let res = client
+                        .get(format!("{base}/api/projects/{slug}/memory/{name}"))
+                        .send()
+                        .await;
+                    match res {
+                        Ok(res) if res.status().is_success() => {
+                            if let Ok(json) = res.json::<serde_json::Value>().await {
+                                if let Some(content) = json.get("content").and_then(|v| v.as_str()) {
+                                    let local_dir = Self::local_memory_dir();
+                                    let _ = std::fs::create_dir_all(&local_dir);
+                                    let _ = std::fs::write(local_dir.join(name), content);
+                                }
+                            }
+                        }
+                        _ => self.push_system_message(format!("Pull de '{name}' falló.")),
+                    }
+                }
+            }
+        }
     }
 
     async fn sync_modal_transfer_sessions(
@@ -268,21 +357,47 @@ impl super::App {
     }
 
     /// Move the current screen's selection (Target's target list, or
-    /// Sessions' diff cursor). Returns true if consumed (Sync modal open).
+    /// Sessions' diff cursor, or Memory's diff cursor). Returns true if
+    /// consumed (Sync modal open).
     pub(super) fn move_sync_selection(&mut self, delta: isize) -> bool {
         let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() else {
             return false;
         };
         match modal.screen {
             SyncScreen::Target => modal.move_target(delta),
-            SyncScreen::Sessions => {
-                if !modal.diff.is_empty() {
-                    let n = modal.diff.len() as isize;
-                    let next = (modal.sessions_cursor as isize + delta).rem_euclid(n);
-                    modal.sessions_cursor = next as usize;
+            SyncScreen::Sessions => match modal.focused_list {
+                ListFocus::Sessions => {
+                    if !modal.diff.is_empty() {
+                        let n = modal.diff.len() as isize;
+                        let next = (modal.sessions_cursor as isize + delta).rem_euclid(n);
+                        modal.sessions_cursor = next as usize;
+                    }
                 }
-            }
+                ListFocus::Memory => {
+                    if !modal.memory_diff.is_empty() {
+                        let n = modal.memory_diff.len() as isize;
+                        let next = (modal.memory_cursor as isize + delta).rem_euclid(n);
+                        modal.memory_cursor = next as usize;
+                    }
+                }
+            },
             SyncScreen::Confirm => {}
+        }
+        true
+    }
+
+    /// Tab on the Sessions screen toggles which list (Sessions/Memory) the
+    /// arrow keys and Space bar control. Tab on the Target screen still
+    /// cycles categoria (existing behavior). Returns true if consumed.
+    pub(super) fn sync_toggle_list_focus(&mut self) -> bool {
+        let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        if modal.screen == SyncScreen::Sessions {
+            modal.focused_list = match modal.focused_list {
+                ListFocus::Sessions => ListFocus::Memory,
+                ListFocus::Memory => ListFocus::Sessions,
+            };
         }
         true
     }
@@ -298,15 +413,26 @@ impl super::App {
         true
     }
 
-    /// Space on the Sessions screen toggles the highlighted row's selection.
-    /// Returns true if consumed.
+    /// Space on the Sessions screen toggles the highlighted row's selection
+    /// in whichever list is focused. Returns true if consumed.
     pub(super) fn sync_toggle_current_session(&mut self) -> bool {
         let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() else {
             return false;
         };
         if modal.screen == SyncScreen::Sessions {
-            if let Some((id, _)) = modal.diff.get(modal.sessions_cursor).cloned() {
-                modal.toggle_session_selected(&id);
+            match modal.focused_list {
+                ListFocus::Sessions => {
+                    if let Some((id, _)) = modal.diff.get(modal.sessions_cursor).cloned() {
+                        modal.toggle_session_selected(&id);
+                    }
+                }
+                ListFocus::Memory => {
+                    if let Some((name, _)) = modal.memory_diff.get(modal.memory_cursor).cloned() {
+                        if !modal.selected_memory_names.remove(&name) {
+                            modal.selected_memory_names.insert(name);
+                        }
+                    }
+                }
             }
         }
         true
@@ -373,6 +499,59 @@ impl super::App {
         modal.backspace();
         true
     }
+}
+
+/// Fetch the remote memory index from the server — returns (filename, mtime) pairs.
+async fn fetch_remote_memory_index(
+    client: &reqwest::Client,
+    base: &str,
+    slug: &str,
+) -> Vec<(String, String)> {
+    let url = format!("{base}/api/projects/{slug}/memory");
+    match client.get(&url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            match resp.json::<Vec<serde_json::Value>>().await {
+                Ok(entries) => entries
+                    .into_iter()
+                    .filter_map(|v| {
+                        let name = v.get("name")?.as_str()?.to_string();
+                        let mtime = v.get("updatedAt")?.as_str()?.to_string();
+                        Some((name, mtime))
+                    })
+                    .collect(),
+                Err(_) => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// List local .md memory files with their mtimes.
+fn list_local_memory_files(dir: std::path::PathBuf) -> Vec<(String, String)> {
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let mut entries = Vec::new();
+    if let Ok(read_dir) = std::fs::read_dir(&dir) {
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let mtime = path
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(|t| {
+                    let dt: chrono::DateTime<chrono::Utc> = t.into();
+                    dt.to_rfc3339()
+                })
+                .unwrap_or_default();
+            entries.push((name, mtime));
+        }
+    }
+    entries
 }
 
 /// Diffs local memory filenames+mtimes against remote ones, same tagging
@@ -533,14 +712,18 @@ mod tests {
         let mut modal = SyncModal {
             screen: SyncScreen::Target,
             available_slugs: vec![],
-            target_index: usize::MAX, // "nuevo"
+            target_index: usize::MAX,
             new_slug_name: String::new(),
             category: SyncCategory::Both,
             action: None,
             diff: vec![],
+            memory_diff: vec![],
             selected_session_ids: Default::default(),
+            selected_memory_names: Default::default(),
             error: None,
             sessions_cursor: 0,
+            memory_cursor: 0,
+            focused_list: ListFocus::Sessions,
         };
 
         let result = modal.set_action(SyncAction::Pull);
@@ -555,15 +738,19 @@ mod tests {
     #[test]
     fn next_screen_after_target_skips_sessions_when_category_is_memory_only() {
         assert_eq!(
-            next_screen_after_diff(SyncCategory::Memory),
-            SyncScreen::Confirm
-        );
-        assert_eq!(
-            next_screen_after_diff(SyncCategory::Sessions),
+            next_screen_after_diff(SyncCategory::Memory, false),
             SyncScreen::Sessions
         );
         assert_eq!(
-            next_screen_after_diff(SyncCategory::Both),
+            next_screen_after_diff(SyncCategory::Memory, true),
+            SyncScreen::Confirm
+        );
+        assert_eq!(
+            next_screen_after_diff(SyncCategory::Sessions, false),
+            SyncScreen::Sessions
+        );
+        assert_eq!(
+            next_screen_after_diff(SyncCategory::Both, false),
             SyncScreen::Sessions
         );
     }
@@ -597,9 +784,13 @@ mod tests {
             category: SyncCategory::Both,
             action: None,
             diff: vec![],
+            memory_diff: vec![],
             selected_session_ids: Default::default(),
+            selected_memory_names: Default::default(),
             error: None,
             sessions_cursor: 0,
+            memory_cursor: 0,
+            focused_list: ListFocus::Sessions,
         }
     }
 
