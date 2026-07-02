@@ -65,18 +65,19 @@ impl App {
     }
 
     fn empty_stream_diagnostic(stream: &StreamingResponse) -> String {
-        let mut lines = vec![
-            "El modelo no devolvió texto ni herramientas visibles para este mensaje.".to_string(),
-        ];
-
-        if let Some(error) = stream
+        let error = stream
             .last_error
             .as_deref()
             .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            lines.push(format!("error: {}", error));
-        }
+            .filter(|value| !value.is_empty());
+        let mut lines = if let Some(error) = error {
+            vec!["Error del provider".to_string(), error.to_string()]
+        } else {
+            vec![
+                "El modelo no devolvió texto ni herramientas visibles para este mensaje."
+                    .to_string(),
+            ]
+        };
         if let Some(reason) = stream
             .finish_reason
             .as_deref()
