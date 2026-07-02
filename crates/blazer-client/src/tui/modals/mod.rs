@@ -33,6 +33,7 @@ pub enum AppModal {
         name: String,
         return_to: Box<AgentsListModal>,
     },
+    Sync(crate::tui::app_sync_modal::SyncModal),
 }
 
 /// One field in the custom provider form. Order here defines Tab traversal.

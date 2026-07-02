@@ -249,6 +249,8 @@ fn render_modals(f: &mut Frame, app: &mut App, theme: &crate::tui::theme::Theme)
         Some(AppModal::AgentDeleteConfirm { .. }) => {
             render_agent_delete_confirm_modal(f, app, &theme);
         }
+        // Rendering wired up in a later task; state-only for now.
+        Some(AppModal::Sync(_)) => {}
         None => {}
     }
 }

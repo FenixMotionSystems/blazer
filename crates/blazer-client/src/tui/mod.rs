@@ -41,6 +41,7 @@ mod app_server_backend;
 mod app_session_meta;
 mod app_session_picker;
 mod app_session_state;
+mod app_sync_modal;
 mod app_tool_approval;
 mod app_undo_redo;
 pub mod chrome;
