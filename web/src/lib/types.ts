@@ -145,6 +145,7 @@ export interface ChatSession {
   lastAt: string;
   preview?: string;
   mode?: string;
+  projectSlug?: string;
   ephemeral?: boolean;
   // Tracks how many messages buildSessionSummary() last saw, so it can tell
   // genuine new activity (bump lastAt) apart from merely re-viewing an

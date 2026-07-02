@@ -335,6 +335,7 @@ function buildSessionSummary(id: string, messages: ChatMessage[], existing?: Cha
     title,
     preview,
     lastAt,
+    projectSlug: existing?.projectSlug ?? app.activeProjectSlug ?? undefined,
     messageCount: messages.length,
     ephemeral: app.incognito || existing?.ephemeral,
   };
@@ -408,7 +409,24 @@ export function setChatSessionMetadata(
 }
 
 export function replaceChatSessions(sessions: ChatSession[]): void {
-  const visibleSessions = sessions.filter((session) => !session.ephemeral);
+  const projectBySession = new Map<string, string>();
+  for (const project of app.projects) {
+    for (const session of project.sessions) {
+      projectBySession.set(session.id, project.slug);
+    }
+  }
+  const existingById = new Map(app.chatSessions.map((session) => [session.id, session]));
+  const reconciledSessions = sessions.map((session) => ({
+    ...session,
+    projectSlug:
+      session.projectSlug
+      ?? projectBySession.get(session.id)
+      ?? existingById.get(session.id)?.projectSlug,
+  }));
+
+  const visibleSessions = reconciledSessions.filter(
+    (session) => !session.ephemeral && session.mode !== 'coder',
+  );
   // In-memory incognito (ephemeral) sessions never come from the server or
   // persistence, so a session_list refresh must not wipe them — they're listed
   // in the sidebar and stay navigable until a full page reload (F5). Keep them.
@@ -452,6 +470,16 @@ export function removeChatSession(id: string): void {
 }
 
 export function hydrateServerChatSession(session: ChatSession, messages: ChatMessage[]): void {
+  const existing = app.chatSessions.find((entry) => entry.id === session.id);
+  if (!session.projectSlug) {
+    session = {
+      ...session,
+      projectSlug:
+        existing?.projectSlug
+        ?? app.projects.find((project) => project.sessions.some((entry) => entry.id === session.id))?.slug,
+    };
+  }
+
   if (SERVER_BACKED_CHAT_STATE) {
     // Preserve messages of ephemeral (temp/incognito) sessions that are still
     // listed in the sidebar — they aren't persisted server-side, so their only
@@ -562,6 +590,7 @@ export function ensureActiveChatSessionId(): string {
       title,
       preview: '',
       lastAt: now(),
+      projectSlug: app.activeProjectSlug ?? undefined,
     },
     ...app.chatSessions.filter((session) => session.id !== id),
   ];
@@ -608,7 +637,34 @@ export function fetchGithubBranches(login: string, fullName: string): void {
 export function fetchCoderJobs(): void {
   serverFetch('/api/coder/jobs')
     .then(r => r.json())
-    .then(data => { if (data.jobs) app.coderJobs = data.jobs; });
+    .then(data => {
+      if (!Array.isArray(data.jobs)) return;
+      app.coderJobs = data.jobs.map((job: any) => {
+        const rawStatus = job.status;
+        let status: CoderJob['status'] = 'running';
+        if (typeof rawStatus === 'string') {
+          status = rawStatus as CoderJob['status'];
+        } else if (rawStatus?.type === 'cloning') {
+          status = 'cloning';
+        } else if (rawStatus?.type === 'running') {
+          status = 'running';
+        } else if (rawStatus?.type === 'cancelled') {
+          status = 'cancelled';
+        } else if (rawStatus?.type === 'done') {
+          status = { type: 'done', pr_url: rawStatus.pr_url ?? rawStatus.prUrl };
+        } else if (rawStatus?.type === 'error') {
+          status = { type: 'error', message: rawStatus.message ?? 'Coder job failed' };
+        }
+
+        return {
+          ...job,
+          status,
+          task: job.task ?? '',
+          agentMessages: job.agentMessages ?? job.agent_messages ?? [],
+          pr_url: job.pr_url ?? rawStatus?.pr_url ?? rawStatus?.prUrl,
+        } satisfies CoderJob;
+      });
+    });
 }
 
 // ---- Projects (agentes) ----

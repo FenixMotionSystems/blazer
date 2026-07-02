@@ -27,6 +27,9 @@
   let model      = $state('');
   let attachments = $state<Attachment[]>([]);
   let uploading  = $state(false);
+  const draftSessionId =
+    globalThis.crypto?.randomUUID?.()
+    ?? `coder-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
   // Server-configured providers (the real list with full model arrays)
   const backendProviders = $derived(conn.backend?.providers ?? []);
@@ -70,7 +73,6 @@
 
   function launch() {
     if (!prompt.trim()) return;
-    const launchSessionId = app.activeChatId ?? crypto.randomUUID();
     app.pendingCoderForm = {
       repo,
       base_branch: branch,
@@ -80,7 +82,7 @@
     };
     sendSocketMessage({
       type: 'launch_coder_job',
-      session_id: launchSessionId,
+      session_id: draftSessionId,
       repo,
       base_branch: branch,
       prompt,
@@ -173,10 +175,8 @@
         formData.append('file', files[i]);
       }
 
-      const uploadSessionId = app.activeChatId ?? crypto.randomUUID();
-
       try {
-        const res = await serverFetch(`${effectiveServerUrl()}/api/files/upload/${uploadSessionId}`, {
+        const res = await serverFetch(`${effectiveServerUrl()}/api/files/upload/${draftSessionId}`, {
           method: 'POST',
           body: formData
         });

@@ -2,9 +2,11 @@ import type { Attachment, ChatMessage, CanvasState } from '$lib/types';
 import { CanvasParser, type ParsedCanvasEditState } from '$lib/canvas-parser';
 import {
   app,
+  fetchCoderJobs,
   fetchGithubAccounts,
   hydrateServerChatSession,
   ensureCanvasState,
+  fetchProjects,
   replaceChatSessions,
   removeChatSession,
   setChatSessionMetadata,
@@ -381,6 +383,8 @@ function formatClock(timestamp: string): string {
 }
 
 function mapWireSession(session: WireSession) {
+  const workspace = session.workspace?.trim();
+  const projectSlug = app.projects.some((project) => project.slug === workspace) ? workspace : undefined;
   return {
     id: session.id,
     title: session.name,
@@ -389,6 +393,8 @@ function mapWireSession(session: WireSession) {
     // file's now() intentionally returns display text ("23:24") for chat
     // bubbles, so it can't be reused here if updated_at is missing.
     lastAt: session.updated_at || new Date().toISOString(),
+    mode: session.mode,
+    projectSlug,
     ephemeral: session.ephemeral ?? false,
   };
 }
@@ -402,6 +408,11 @@ function mapWireToolStatus(status: WireToolStatus): 'running' | 'done' | 'error'
     return 'running';
   }
   return 'running';
+}
+
+function refreshProjectsForSessionHierarchy(): void {
+  if (!isServerConnectionMode(conn.config) || conn.status !== 'connected') return;
+  fetchProjects();
 }
 
 function mapWireAttachmentKind(kind?: string | null, mimeType?: string | null): Attachment['type'] {
@@ -650,6 +661,7 @@ export function connectWs(): void {
     ws.status = 'connected';
     _pendingInitialSessionLoad = true;
     requestSessionList();
+    fetchCoderJobs();
   };
   _socket.onclose = () => { ws.status = 'closed'; _socket = null; };
   _socket.onerror = (ev) => { console.error('[blazer:ws] error', ev); ws.status = 'error'; };
@@ -998,6 +1010,14 @@ function handleMessage(msg: Record<string, unknown>): void {
           if (args) {
             ws.onUpdateAgentDraft?.(args);
           }
+          sendSocketMessage({
+            type: 'tool_result',
+            id: msg.id,
+            output: 'Agent draft updated.',
+            is_error: false,
+            approval_origin: 'builder',
+            session_id: msgSessionId ?? ws.builderSessionId ?? '',
+          });
         }
         last.done = true;
         _inThinking = false;
@@ -1117,6 +1137,7 @@ function handleMessage(msg: Record<string, unknown>): void {
         }
         updateActiveChatSession();
         void maybeGenerateSessionMetadata(app.activeChatId);
+        refreshProjectsForSessionHierarchy();
       }
       break;
     }
@@ -1153,6 +1174,7 @@ function handleMessage(msg: Record<string, unknown>): void {
         mapWireSession(session),
         ...app.chatSessions.filter((entry) => entry.id !== session.id),
       ]);
+      refreshProjectsForSessionHierarchy();
       break;
     }
 
@@ -1172,6 +1194,7 @@ function handleMessage(msg: Record<string, unknown>): void {
       if (session.id === app.activeChatId && !app.isGenerating) {
         requestLoadSession(session.id);
       }
+      refreshProjectsForSessionHierarchy();
       break;
     }
 
@@ -1225,6 +1248,7 @@ function handleMessage(msg: Record<string, unknown>): void {
     case 'session_deleted': {
       if (typeof msg.id === 'string') {
         removeChatSession(msg.id);
+        refreshProjectsForSessionHierarchy();
       }
       break;
     }

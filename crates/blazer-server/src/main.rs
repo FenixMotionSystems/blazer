@@ -32,7 +32,7 @@ use blazer_core::{
     WorktreeStatus,
 };
 use futures::{SinkExt, StreamExt};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock};
@@ -121,6 +121,35 @@ pub(crate) fn sessions_dir(config: &Config) -> PathBuf {
 pub(crate) fn sessions_dir_for_surface(config: &Config, surface: Option<ClientSurface>) -> PathBuf {
     let surface = surface.unwrap_or(config.agent.default_surface);
     PathBuf::from(&config.storage.sessions_dir).join(surface.as_str())
+}
+
+fn load_protocol_sessions_for_surface_with_index_workspace(
+    config: &Config,
+    surface: Option<ClientSurface>,
+) -> Result<Vec<blazer_common::Session>> {
+    let dir = sessions_dir_for_surface(config, surface);
+    let mut sessions = load_protocol_sessions(&dir)?;
+    let index_by_id: HashMap<String, String> = blazer_core::load_session_index_in_dir(&dir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|entry| entry.project_dir.map(|project| (entry.id, project)))
+        .collect();
+
+    for session in &mut sessions {
+        if let Some(project) = index_by_id.get(&session.id) {
+            session.workspace = project.clone();
+        }
+    }
+
+    Ok(sessions)
+}
+
+fn valid_existing_project_slug(state: &AppState, project: Option<&str>) -> Option<String> {
+    project
+        .map(str::trim)
+        .filter(|slug| !slug.is_empty() && crate::sync::is_safe_slug(slug))
+        .filter(|slug| agentes::project_dir(state, slug).is_dir())
+        .map(ToOwned::to_owned)
 }
 
 /// Old workspace-scoped path (pre-stable-sessions migration). Only used for migration.
@@ -1361,8 +1390,10 @@ async fn handle_client_message(
         }
 
         ClientMessage::ListSessions { surface } => {
-            let sessions =
-                load_protocol_sessions(&sessions_dir_for_surface(&state.config, surface))?;
+            let sessions = load_protocol_sessions_for_surface_with_index_workspace(
+                &state.config,
+                surface,
+            )?;
             let _ = tx.send(WsMessage::Text(serde_json::to_string(
                 &ServerMessage::SessionList { sessions },
             )?));
@@ -1818,6 +1849,20 @@ async fn handle_client_message(
             model,
             ..
         } => {
+            if !blazer_core::is_safe_session_id(&session_id) {
+                let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                    &ServerMessage::Error {
+                        message: format!("Invalid session id '{}'", session_id),
+                        session_id: String::new(),
+                    },
+                )?));
+                return Ok(());
+            }
+
+            let coder_session_dir = sessions_dir_for_surface(&state.config, Some(ClientSurface::Web));
+            let mut coder_store = SessionStore::new_in_dir(&coder_session_dir, &session_id)?;
+            let _ = coder_store.append_metadata(None, None, Some("coder"));
+
             let github = state.github.read().await;
             let token = github
                 .accounts
@@ -2222,6 +2267,18 @@ async fn handle_client_message(
                 let _ =
                     blazer_core::remove_from_session_index_in_dir(&session_store_dir, &session_id);
                 ephemeral_sessions.insert((session_store_dir.clone(), session_id.clone()));
+            } else if let Some(slug) = valid_existing_project_slug(state, project.as_deref()) {
+                // The web client often creates the session UUID before the first
+                // turn, so the server does not enter the "generated session id"
+                // branch above. Bind the resolved session id here as the common
+                // path so F5/reconnect still groups it under the project.
+                let _ = blazer_core::update_session_index_in_dir(
+                    &session_store_dir,
+                    &session_id,
+                    Some(&slug),
+                    None,
+                    None,
+                );
             }
             let session_worktree_dir = worktrees_root.join("sessions").join(&session_id);
             if !session_worktree_dir.exists() {
@@ -2646,6 +2703,7 @@ async fn handle_client_message(
                             compaction_trigger_tokens,
                             last_input_tokens,
                             last_output_tokens,
+                            finish_reason: _,
                         } => {
                             let tps = if duration_ms > 0 {
                                 tokens_used as f32 / (duration_ms as f32 / 1000.0)

@@ -53,7 +53,7 @@
     // If inside a project, filter to only sessions in that project
     if (activeProject) {
       const projectSessionIds = new Set(activeProject.sessions.map(s => s.id));
-      sessions = sessions.filter(s => projectSessionIds.has(s.id));
+      sessions = sessions.filter(s => projectSessionIds.has(s.id) || s.projectSlug === activeProject.slug);
     }
 
     if (query) {
@@ -82,7 +82,7 @@
   // belongs to a project so it isn't duplicated under "Recientes".)
   const looseSessions = $derived.by(() => {
     const inProject = new Set(app.projects.flatMap((p) => p.sessions.map((s) => s.id)));
-    return filteredChatSessions.filter((s) => !inProject.has(s.id));
+    return filteredChatSessions.filter((s) => !inProject.has(s.id) && !s.projectSlug);
   });
 
   $effect(() => {
@@ -876,4 +876,3 @@
 }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
 </style>
-
