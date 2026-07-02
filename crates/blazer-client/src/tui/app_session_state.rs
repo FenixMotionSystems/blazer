@@ -120,7 +120,13 @@ impl App {
                 }
             }
             "/sync" => {
-                self.handle_sync_command(cmd).await;
+                let parts: Vec<&str> = cmd.split_whitespace().collect();
+                if parts.len() > 1 {
+                    // Power-user / scripted form still works: `/sync push all`, `/sync list`, etc.
+                    self.handle_sync_command(cmd).await;
+                } else {
+                    self.open_sync_modal().await;
+                }
             }
             "/link" => {
                 self.handle_link_command(cmd).await;

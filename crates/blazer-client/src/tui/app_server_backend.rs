@@ -68,21 +68,9 @@ impl App {
     /// List the sync slugs available on the server (for `/link` discovery).
     pub(super) async fn sync_list_slugs(
         base_url: &str,
-    ) -> std::result::Result<Vec<serde_json::Value>, String> {
+    ) -> std::result::Result<Vec<blazer_common::session_sync::SyncFolder>, String> {
         let token = Self::server_api_token().ok_or("no API token available")?;
-        let folders = blazer_common::session_sync::list_folders(base_url, &token).await?;
-        Ok(folders
-            .into_iter()
-            .map(|f| {
-                let mut map = serde_json::Map::new();
-                map.insert("slug".into(), serde_json::Value::String(f.slug));
-                map.insert(
-                    "sessions".into(),
-                    serde_json::Value::Number(f.sessions.into()),
-                );
-                serde_json::Value::Object(map)
-            })
-            .collect())
+        blazer_common::session_sync::list_folders(base_url, &token).await
     }
 
     /// Download a `.tar.zst` bundle of the slug's sessions (all, or the given ids).

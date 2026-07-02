@@ -42,6 +42,37 @@ pub struct SyncModal {
     pub error: Option<String>,
 }
 
+impl SyncModal {
+    /// Never auto-selects — the caller (a keypress/click handler) always
+    /// calls this in response to an EXPLICIT Push/Pull button activation,
+    /// never as a side effect of picking "nuevo".
+    pub fn set_action(&mut self, action: SyncAction) -> Result<(), &'static str> {
+        if action == SyncAction::Pull && self.target_index == usize::MAX {
+            return Err("Pull no está disponible: 'nuevo' no tiene nada remoto que traer.");
+        }
+        self.action = Some(action);
+        Ok(())
+    }
+}
+
+impl super::App {
+    pub(super) async fn open_sync_modal(&mut self) {
+        let url = Self::resolved_server_url();
+        let available_slugs = Self::sync_list_slugs(&url).await.unwrap_or_default();
+        self.modal = Some(super::modals::AppModal::Sync(SyncModal {
+            screen: SyncScreen::Target,
+            available_slugs,
+            target_index: 0,
+            new_slug_name: String::new(),
+            category: SyncCategory::Both,
+            action: None,
+            diff: Vec::new(),
+            selected_session_ids: Default::default(),
+            error: None,
+        }));
+    }
+}
+
 /// Diffs a LOCAL session list against a REMOTE one, relative to a single
 /// direction (push or pull) — never both at once, so there's no "modified
 /// here AND there" state to reconcile. "Editado" means the source side's
@@ -143,6 +174,29 @@ mod tests {
                 ("d".to_string(), SessionDiffTag::Eliminado),
             ]
         );
+    }
+
+    #[test]
+    fn set_action_rejects_pull_when_target_is_new() {
+        let mut modal = SyncModal {
+            screen: SyncScreen::Target,
+            available_slugs: vec![],
+            target_index: usize::MAX, // "nuevo"
+            new_slug_name: String::new(),
+            category: SyncCategory::Both,
+            action: None,
+            diff: vec![],
+            selected_session_ids: Default::default(),
+            error: None,
+        };
+
+        let result = modal.set_action(SyncAction::Pull);
+        assert!(result.is_err());
+        assert_eq!(modal.action, None); // never auto-set, stays None on rejection
+
+        let result = modal.set_action(SyncAction::Push);
+        assert!(result.is_ok());
+        assert_eq!(modal.action, Some(SyncAction::Push)); // still requires the explicit call
     }
 
     #[test]
