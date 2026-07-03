@@ -488,6 +488,33 @@ impl Agent {
                         call.arguments.clone()
                     };
 
+                    // TEMP DIAGNOSTIC: the agent builder's "Instrucciones" field
+                    // sometimes stays empty though the model claims it set it.
+                    // Log which keys actually arrived server-side + the parsed
+                    // instructions length so we can tell if the parser dropped it
+                    // (→ server) or the client fails to apply it (→ web). Logged
+                    // at warn so it shows regardless of RUST_LOG level. Remove
+                    // once the root cause is pinned.
+                    if call.name == "update_agent_draft" {
+                        let keys: Vec<String> = tool_request_args
+                            .as_object()
+                            .map(|o| o.keys().cloned().collect())
+                            .unwrap_or_default();
+                        let instructions_len = tool_request_args
+                            .get("instructions")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.len());
+                        // target = "blazer_server" so it shows under the log
+                        // filter that's actually enabled on the deployment
+                        // (blazer_core is filtered out by RUST_LOG).
+                        tracing::warn!(
+                            target: "blazer_server",
+                            keys = ?keys,
+                            instructions_len = ?instructions_len,
+                            "update_agent_draft args received (diagnostic)"
+                        );
+                    }
+
                     // Risk-graded approval for command-running tools. is_auto_approvable
                     // encodes the per-mode policy (Critical never auto-approves in ANY mode).
                     let (risk_based, risk_warning) = match tool_type {
