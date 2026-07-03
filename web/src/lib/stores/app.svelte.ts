@@ -336,7 +336,13 @@ function buildSessionSummary(id: string, messages: ChatMessage[], existing?: Cha
     title,
     preview,
     lastAt,
-    projectSlug: existing?.projectSlug ?? app.activeProjectSlug ?? undefined,
+    // Only inherit the active project for a genuinely NEW session (no prior
+    // summary). A pre-existing session that simply lacks a projectSlug must NOT
+    // be adopted into whatever project happens to be active — that stamped the
+    // previously-open conversation onto the active project when you started a
+    // new chat / edited its draft. Its binding is set at creation (or read back
+    // from the server's `workspace` field), never inferred here.
+    projectSlug: existing ? existing.projectSlug : (app.activeProjectSlug ?? undefined),
     messageCount: messages.length,
     ephemeral: app.incognito || existing?.ephemeral,
   };

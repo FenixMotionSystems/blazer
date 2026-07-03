@@ -15,6 +15,7 @@ import {
 import { conn, directBaseUrl, isServerMode as isServerConnectionMode, openAiCompatUrl, serverFetch, serverWebSocketUrl, effectiveServerUrl } from './connection.svelte';
 import { buildPromptProfile } from '$lib/promptProfiles';
 import { splitThinkingChunk } from '$lib/thinkStream';
+import { projectSlugFromWorkspace } from '$lib/projectBinding';
 import { copyFor } from '$lib/i18n';
 
 export type WsStatus = 'idle' | 'connecting' | 'connected' | 'error' | 'closed';
@@ -409,8 +410,13 @@ function formatClock(timestamp: string): string {
 }
 
 function mapWireSession(session: WireSession) {
-  const workspace = session.workspace?.trim();
-  const projectSlug = app.projects.some((project) => project.slug === workspace) ? workspace : undefined;
+  // The server stamps the project slug into `workspace` (or the "server"
+  // sentinel when the session isn't in a project). Trust that field directly
+  // instead of gating on app.projects being loaded — on F5 the project list is
+  // fetched asynchronously and is usually still empty when session_list
+  // arrives, which used to drop the grouping and dump the session into
+  // "Recientes". See projectSlugFromWorkspace + projectBinding.ts.
+  const projectSlug = projectSlugFromWorkspace(session.workspace);
   return {
     id: session.id,
     title: session.name,
