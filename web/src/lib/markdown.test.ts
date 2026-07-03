@@ -23,3 +23,94 @@ test('renders a blockquote line as <blockquote>', () => {
   const html = renderMarkdown('> a quoted line');
   expect(html).toContain('<blockquote>a quoted line</blockquote>');
 });
+
+// --- Feature 1: task list checkboxes ---
+test('renders an unchecked task item', () => {
+  const html = renderMarkdown('- [ ] pending task');
+  expect(html).toContain('type="checkbox"');
+  expect(html).toContain('disabled');
+  expect(html).not.toContain('checked');
+  expect(html).toContain('pending task');
+});
+
+test('renders a checked task item (lowercase x)', () => {
+  const html = renderMarkdown('- [x] done task');
+  expect(html).toContain('type="checkbox"');
+  expect(html).toContain('checked');
+  expect(html).toContain('done task');
+});
+
+test('renders a checked task item (uppercase X)', () => {
+  const html = renderMarkdown('- [X] done task');
+  expect(html).toContain('checked');
+  expect(html).toContain('done task');
+});
+
+test('a plain bullet stays a normal bullet, not a task item', () => {
+  const html = renderMarkdown('- normal bullet');
+  expect(html).toContain('<li>normal bullet</li>');
+  expect(html).not.toContain('checkbox');
+});
+
+// --- Feature 2: highlight / mark ---
+test('renders ==text== as <mark>', () => {
+  const html = renderMarkdown('this is ==highlighted== text');
+  expect(html).toContain('<mark>highlighted</mark>');
+});
+
+test('does not mark across empty content', () => {
+  const html = renderMarkdown('a==b');
+  expect(html).not.toContain('<mark>');
+});
+
+// --- Feature 3: images ---
+test('renders an image with a normal url', () => {
+  const html = renderMarkdown('![a cat](https://example.com/cat.png)');
+  expect(html).toContain('<img');
+  expect(html).toContain('src="https://example.com/cat.png"');
+  expect(html).toContain('alt="a cat"');
+  expect(html).not.toContain('<a ');
+});
+
+test('neutralizes a javascript: image url via safeUrl', () => {
+  const html = renderMarkdown('![x](javascript:alert(1))');
+  expect(html).not.toContain('javascript:');
+  expect(html).toContain('src="#"');
+});
+
+// --- Feature 4: auto-links ---
+test('linkifies a bare http url in angle brackets', () => {
+  const html = renderMarkdown('visit <https://example.com> now');
+  expect(html).toContain('href="https://example.com"');
+  expect(html).toContain('target="_blank"');
+  expect(html).not.toContain('&lt;https');
+});
+
+test('linkifies an email in angle brackets as mailto', () => {
+  const html = renderMarkdown('mail <user@example.com> please');
+  expect(html).toContain('href="mailto:user@example.com"');
+});
+
+test('does not linkify a bare tag like <div>', () => {
+  const html = renderMarkdown('a <div> tag');
+  expect(html).not.toContain('<a ');
+  expect(html).toContain('&lt;div&gt;');
+});
+
+// --- Feature 5: backslash escapes ---
+test('escapes \\* so it is a literal asterisk, not italic', () => {
+  const html = renderMarkdown('\\*not italic\\*');
+  expect(html).toContain('*not italic*');
+  expect(html).not.toContain('<em>');
+});
+
+test('escapes double backslash to a single literal backslash', () => {
+  const html = renderMarkdown('\\\\');
+  expect(html).toContain('\\');
+});
+
+test('escapes \\# so it is not a heading', () => {
+  const html = renderMarkdown('\\# not a heading');
+  expect(html).toContain('# not a heading');
+  expect(html).not.toContain('<h1>');
+});

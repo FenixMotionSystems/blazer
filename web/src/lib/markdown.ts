@@ -69,6 +69,17 @@ export function renderMarkdown(rawText: string): string {
     } catch (e) { return _; }
   });
 
+  // 0.5 Backslash escapes: replace `\<special>` with a placeholder so the
+  // escaped char is never interpreted as markdown syntax; restored literally at
+  // the very end (step 6.5). Runs AFTER math extraction (step 0) so math's own
+  // backslashes (\[, \() are already pulled out and untouched. `\\` -> literal
+  // backslash. Set matches CommonMark's punctuation escapes.
+  const escapedChars: string[] = [];
+  html = html.replace(/\\([\\`*_{}\[\]()#+\-.!~=>])/g, (_m, ch) => {
+    escapedChars.push(ch);
+    return `%%%ESC_${escapedChars.length - 1}%%%`;
+  });
+
   // 1. Temporarily store Code Blocks
   const codeBlocks: string[] = [];
   html = html.replace(/```(\w+)?\n([\s\S]*?)```/g, (_, lang, code) => {
@@ -98,6 +109,16 @@ export function renderMarkdown(rawText: string): string {
     .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
     .replace(/\*(.*?)\*/g, '<em>$1</em>')
     .replace(/~~(.*?)~~/g, '<del>$1</del>')
+    // Highlight ==text== -> <mark>. Non-greedy, single line, non-empty.
+    .replace(/==(.+?)==/g, '<mark>$1</mark>')
+    // Images: MUST run before the link rule below, since ![alt](url) contains a
+    // [..](..) the link regex would otherwise grab. url through safeUrl, alt
+    // through escHtml (alt is untrusted model text).
+    .replace(
+      /!\[(.*?)\]\((.*?)\)/g,
+      (_m, alt, url) =>
+        `<img src="${escHtml(safeUrl(url))}" alt="${escHtml(alt)}" loading="lazy" style="max-width:100%">`
+    )
     // Links: the URL is untrusted model output — run it through safeUrl so a
     // javascript:/data: target can't execute when the user clicks. The escHtml
     // pass above already neutralised quotes/brackets in the captured text.
@@ -105,6 +126,20 @@ export function renderMarkdown(rawText: string): string {
       /\[(.*?)\]\((.*?)\)/g,
       (_m, text, url) =>
         `<a href="${escHtml(safeUrl(url))}" target="_blank" rel="noopener noreferrer">${text}</a>`
+    )
+    // Auto-links: <https://...> / <http://...>. escHtml (step 3) already turned
+    // the angle brackets into &lt;/&gt;, so match the escaped form (mirrors the
+    // blockquote rule). Only http(s) URLs — never raw tags like <div>.
+    .replace(
+      /&lt;(https?:\/\/[^\s&]+)&gt;/g,
+      (_m, url) =>
+        `<a href="${escHtml(safeUrl(url))}" target="_blank" rel="noopener noreferrer">${url}</a>`
+    )
+    // Auto-links: <user@example.com> -> mailto:. Email-shaped content only.
+    .replace(
+      /&lt;([^\s@&]+@[^\s@&]+\.[^\s@&]+)&gt;/g,
+      (_m, addr) =>
+        `<a href="${escHtml(safeUrl('mailto:' + addr))}" target="_blank" rel="noopener noreferrer">${addr}</a>`
     );
 
   // 4.5 Tables (Find contiguous lines starting and ending with |)
@@ -127,6 +162,13 @@ export function renderMarkdown(rawText: string): string {
 
   // 4.6 Blocks and generic layout
   html = html
+    // task list checkboxes — MUST come before the generic bullet rule so a
+    // `- [ ]`/`- [x]` line wins over the plain `- ` bullet.
+    .replace(
+      /^\s*[-*+] \[( |x|X)\] (.*)$/gim,
+      (_m, mark, label) =>
+        `<ul><li><input type="checkbox" disabled${mark === ' ' ? '' : ' checked'}> ${label}</li></ul>`
+    )
     // lists
     .replace(/^\s*[-*+] (.*$)/gim, '<ul><li>$1</li></ul>')
     .replace(/<\/ul>\n<ul>/g, '\n') // fuse consecutive lists
@@ -159,6 +201,10 @@ export function renderMarkdown(rawText: string): string {
 
   // 6. Restore Math
   html = html.replace(/%%%MATH_(\d+)%%%/g, (_, idx) => mathBlocks[Number(idx)]);
+
+  // 6.5 Restore backslash-escaped literals (as escaped HTML text so a `\<`
+  // can't become a real tag). Done last so parsing never saw the raw char.
+  html = html.replace(/%%%ESC_(\d+)%%%/g, (_, idx) => escHtml(escapedChars[Number(idx)]));
 
   return html;
 }
