@@ -27,6 +27,7 @@
   let backendSecretMode = $state<'keep' | 'inline' | 'env'>('keep');
   let backendSyncedProviderId = $state('');
   let modelContextDraft = $state('');
+  let backendEffortDraft = $state('');
   let oracleProviderDraft = $state('');
   let oracleModelDraft = $state('');
   let oracleRouteBusy = $state(false);
@@ -77,6 +78,7 @@
     const activeModel = conn.backend?.activeModel ?? '';
     const ctxSizes = activeProvider?.modelContextSizes ?? {};
     modelContextDraft = ctxSizes[activeModel] ? String(ctxSizes[activeModel]) : '';
+    backendEffortDraft = activeProvider?.reasoningEffort ?? '';
     backendMsg = '';
     backendMsgKind = 'idle';
     backendSyncedProviderId = activeProviderId;
@@ -93,6 +95,7 @@
     backendApiKeyDraft = '';
     backendApiKeyEnvDraft = provider.apiKeyEnv ?? '';
     backendSecretMode = provider.apiKeyEnv ? 'env' : (provider.apiKeyConfigured ? 'keep' : 'keep');
+    backendEffortDraft = provider.reasoningEffort ?? '';
     backendMsg = '';
     backendMsgKind = 'idle';
     backendSyncedProviderId = provider.id;
@@ -128,6 +131,7 @@
         modelName: backendModelDraft,
         apiKey: backendSecretMode === 'inline' ? backendApiKeyDraft : (backendSecretMode === 'env' ? '' : undefined),
         apiKeyEnv: backendSecretMode === 'env' ? backendApiKeyEnvDraft : (backendSecretMode === 'inline' ? '' : undefined),
+        reasoningEffort: backendEffortDraft,
       });
       backendMsg = 'Backend actualizado';
       backendMsgKind = 'ok';
@@ -417,6 +421,22 @@
       </div>
       <div class="hint-box">
         Tamaño de ventana de contexto para el modelo activo. Vacío = auto (models.dev).
+      </div>
+    </div>
+
+    <div class="field">
+      <label class="flabel" for="backend-effort">Esfuerzo de razonamiento</label>
+      <div class="select-wrap">
+        <select id="backend-effort" class="finput fselect" bind:value={backendEffortDraft}>
+          <option value="">Auto (por defecto del provider)</option>
+          <option value="none">Desactivado</option>
+          <option value="low">Bajo</option>
+          <option value="medium">Medio</option>
+          <option value="high">Alto</option>
+        </select>
+      </div>
+      <div class="hint-box">
+        Cuánto "piensa" el modelo antes de responder. Se traduce por provider. Se aplica con «{copy.applyBackend}».
       </div>
     </div>
 

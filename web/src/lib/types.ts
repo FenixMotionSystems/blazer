@@ -65,6 +65,9 @@ export interface BackendProvider {
   /** Per-model context window overrides (model id → tokens), as configured on the
    *  server's routing. Optional: absent when the server does not expose it. */
   modelContextSizes?: Record<string, number>;
+  /** Abstract reasoning-effort level for this provider (low|medium|high|none),
+   *  translated per provider server-side. Absent when not set. */
+  reasoningEffort?: string;
 }
 
 export interface BackendState {

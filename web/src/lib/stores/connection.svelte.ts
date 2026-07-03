@@ -440,6 +440,7 @@ export async function updateBackendConfig(
     modelName?: string;
     apiKey?: string;
     apiKeyEnv?: string;
+    reasoningEffort?: string;
   },
 ): Promise<void> {
   const baseUrl = serverBaseUrl();
@@ -453,6 +454,9 @@ export async function updateBackendConfig(
   if (patch.modelName?.trim()) payload.modelName = patch.modelName.trim();
   if (patch.apiKey !== undefined) payload.apiKey = patch.apiKey;
   if (patch.apiKeyEnv !== undefined) payload.apiKeyEnv = patch.apiKeyEnv;
+  // Sent verbatim including "none"/"off" so the effort can be cleared, not just
+  // set. The server maps the abstract level per provider (see reasoning.rs).
+  if (patch.reasoningEffort !== undefined) payload.reasoningEffort = patch.reasoningEffort;
 
   const res = await serverFetch(`${baseUrl}/api/backend/update`, {
     method: 'POST',
