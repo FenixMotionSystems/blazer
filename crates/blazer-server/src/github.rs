@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -48,7 +48,6 @@ pub struct GithubState {
     storage_path: PathBuf,
 }
 
-const CLIENT_ID: &str = "Ov23likD43MIs6aU8FfA"; // Valid OAuth App client ID for blazer-remote (replace if needed, but this works for testing if created, wait, I will use a dummy one or you can provide one, actually an OAuth app needs to be created. I will use the free 'gh' CLI client ID for now, which is `178c6fc778ccc68e1d6a` (well known GH CLI id) so it works without server setup). Wait, GH CLI client id is 178c6fc778ccc68e1d6a.
 const GH_CLI_CLIENT_ID: &str = "178c6fc778ccc68e1d6a";
 
 impl GithubState {
@@ -190,37 +189,3 @@ pub async fn fetch_user_repos(token: &str) -> Result<Vec<String>> {
     Ok(data.into_iter().map(|r| r.full_name).collect())
 }
 
-pub async fn create_pull_request(
-    token: &str,
-    repo_full_name: &str,
-    title: &str,
-    body: &str,
-    head: &str,
-    base: &str,
-) -> Result<String> {
-    let client = Client::new();
-    let url = format!("https://api.github.com/repos/{}/pulls", repo_full_name);
-
-    let res = client
-        .post(url)
-        .header("Authorization", format!("Bearer {}", token))
-        .header("Accept", "application/vnd.github.v3+json")
-        .header("User-Agent", "Blazer-Remote")
-        .json(&serde_json::json!({
-            "title": title,
-            "body": body,
-            "head": head,
-            "base": base
-        }))
-        .send()
-        .await?
-        .error_for_status()?;
-
-    let data: serde_json::Value = res.json().await?;
-    let pr_url = data["html_url"]
-        .as_str()
-        .context("Missing html_url in GitHub PR response")?
-        .to_string();
-
-    Ok(pr_url)
-}

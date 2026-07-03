@@ -1431,13 +1431,13 @@ fn dedupe_models(models: Vec<String>) -> Vec<String> {
     unique
 }
 
-// Serializes the env-var mutation below so parallel tests don't race on the
-// shared AuthStore path.
-static EXA_AUTH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Serializes the env-var mutation below so parallel tests don't race on
+    // the shared AuthStore path.
+    static EXA_AUTH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use std::ffi::OsString;
     use std::path::PathBuf;
     use std::sync::{Mutex, OnceLock};
