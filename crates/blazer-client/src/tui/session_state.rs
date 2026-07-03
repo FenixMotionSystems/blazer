@@ -40,10 +40,6 @@ pub struct TuiSessionState {
     pub is_agent_running: bool,
     pub suppress_next_empty_stream_warning: bool,
 
-    /// True while a background tokio task is generating session title/preview.
-    /// Prevents spawning duplicate metadata tasks for the same session.
-    pub metadata_pending: bool,
-
     // Sub-agent tracking
     pub is_subagent: bool,
     /// The session that spawned this sub-agent (V1-a). Sub-agent cards are scoped
@@ -87,7 +83,6 @@ impl TuiSessionState {
             pending_images: vec![],
             is_agent_running: false,
             suppress_next_empty_stream_warning: false,
-            metadata_pending: false,
             is_subagent: false,
             parent_session_id: None,
             sub_agent_name: None,
