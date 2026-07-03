@@ -128,6 +128,24 @@ fn parse_tool_call_json(json_str: &str, context: &'static str) -> Option<serde_j
                         return Some(value);
                     }
 
+                    if let Some(value) = recover_unescaped_quote_text_field(json_str) {
+                        tracing::warn!(
+                            tool_call_context = context,
+                            raw_bytes = json_str.len(),
+                            name = value["name"].as_str().unwrap_or("?"),
+                            recovered_field = value
+                                .get("__recovered_field")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("?"),
+                            "tool_call JSON recovered via unescaped-inner-quote free-text field"
+                        );
+                        let mut value = value;
+                        if let Some(obj) = value.as_object_mut() {
+                            obj.remove("__recovered_field");
+                        }
+                        return Some(value);
+                    }
+
                     log_tool_call_json_failure(
                         context,
                         json_str,
@@ -277,6 +295,259 @@ fn recover_fenixpad_text_mcp_call(raw: &str) -> Option<serde_json::Value> {
             }
         }
     }))
+}
+
+/// General fallback for tool calls whose `arguments` contain ONE dominant
+/// free-text string field with unescaped inner double-quotes (e.g. a system
+/// prompt: `No digas "tú puedes"`). Local models frequently fail to escape
+/// those quotes, which desyncs the `in_string` toggle in `repair_json_strings`
+/// so the whole call fails to parse and the field is silently dropped.
+///
+/// This is a conservative last-resort: it only runs after normal parsing and
+/// `repair_json_strings` have already failed, so well-formed calls are never
+/// touched. It works by locating the offending string value, extracting its
+/// raw content between the opening `"` and the structural terminator (the last
+/// unescaped `"` followed only by `}`/`]`/`,`/whitespace before the next key or
+/// object close), then rebuilding the object with the rest of the fields parsed
+/// normally and the recovered value decoded leniently (inner quotes kept).
+fn recover_unescaped_quote_text_field(raw: &str) -> Option<serde_json::Value> {
+    let name = extract_simple_string_field(raw, "name")?;
+    if name.is_empty() {
+        return None;
+    }
+
+    // Locate the `arguments` object.
+    let args_key = "\"arguments\"";
+    let key_pos = raw.find(args_key)?;
+    let colon_rel = raw[key_pos + args_key.len()..].find(':')?;
+    let mut obj_start = key_pos + args_key.len() + colon_rel + 1;
+    while let Some(ch) = raw[obj_start..].chars().next() {
+        if ch.is_whitespace() {
+            obj_start += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if !raw[obj_start..].starts_with('{') {
+        return None;
+    }
+
+    let args_slice = &raw[obj_start..];
+    let args = recover_object_with_unescaped_quote_field(args_slice)?;
+
+    let recovered_field = args
+        .as_object()
+        .and_then(|obj| obj.keys().next().cloned())
+        .unwrap_or_default();
+
+    Some(serde_json::json!({
+        "name": name,
+        "arguments": args,
+        // internal marker consumed and stripped by the caller for logging
+        "__recovered_field": recovered_field,
+    }))
+}
+
+/// Recovers a JSON object slice (starting at `{`) where exactly one string
+/// field value contains unescaped inner double-quotes. Returns the object with
+/// that field decoded leniently and all other fields parsed normally.
+fn recover_object_with_unescaped_quote_field(obj_slice: &str) -> Option<serde_json::Value> {
+    // Find the candidate free-text field: the one whose value, when scanned as a
+    // normal JSON string, is terminated by an unescaped `"` that is NOT followed
+    // by a structural token (`,` / `}` / `]`). That is the desync point.
+    let (field_key, value_start) = find_unescaped_quote_field(obj_slice)?;
+
+    // The real end of the value: the last unescaped `"` whose trailing content
+    // (up to the enclosing object's close) is only structural characters.
+    let value_end = find_field_value_end(obj_slice, value_start)?;
+
+    let raw_value = &obj_slice[value_start..value_end];
+    let decoded = decode_lenient_json_string(raw_value);
+
+    // Build a clean version of the object: replace the messy value with a safe
+    // placeholder so the surrounding structure parses, then splice the decoded
+    // value back in.
+    let placeholder = "BLAZER_RECOVERED_VALUE_PLACEHOLDER";
+    // Everything up to and including the opening quote of the value.
+    let head = &obj_slice[..value_start];
+    let tail = &obj_slice[value_end..];
+    let candidate = format!("{head}{placeholder}{tail}");
+
+    // The placeholder sits inside the string, so the head's opening quote plus
+    // the tail's closing quote make a valid (empty-ish) string. The tail may
+    // carry extra trailing braces from the enclosing object, so parse the
+    // balanced object prefix rather than the whole candidate.
+    let repaired = repair_json_strings(&candidate);
+    let parsed: serde_json::Value = serde_json::from_str(&repaired)
+        .ok()
+        .or_else(|| {
+            balanced_json_prefix(&repaired)
+                .and_then(|(prefix, _)| serde_json::from_str(prefix).ok())
+        })?;
+    let mut obj = parsed.as_object()?.clone();
+
+    // Replace the placeholder value with the real decoded content.
+    if let Some(slot) = obj.get_mut(&field_key) {
+        if slot.as_str() == Some(placeholder) {
+            *slot = serde_json::Value::String(decoded);
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    }
+
+    Some(serde_json::Value::Object(obj))
+}
+
+/// Scans an object slice and returns the (key, value_start_byte) of the first
+/// string field whose value terminates at an unescaped `"` that is NOT followed
+/// by a valid structural token — i.e. the field whose inner quotes desynced the
+/// parser. Returns `None` if the object appears well-formed.
+fn find_unescaped_quote_field(obj_slice: &str) -> Option<(String, usize)> {
+    let bytes = obj_slice.as_bytes();
+    let mut i = 0;
+    // Enter the object.
+    while i < bytes.len() && bytes[i] != b'{' {
+        i += 1;
+    }
+    i += 1;
+
+    loop {
+        // Skip whitespace / commas.
+        while i < obj_slice.len() {
+            let ch = obj_slice[i..].chars().next()?;
+            if ch.is_whitespace() || ch == ',' {
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if i >= obj_slice.len() {
+            return None;
+        }
+        // Expect a key opening quote or object close.
+        if obj_slice[i..].starts_with('}') {
+            return None;
+        }
+        if !obj_slice[i..].starts_with('"') {
+            return None;
+        }
+        // Read the key.
+        let key_start = i + 1;
+        let key_end = find_next_unescaped_quote(obj_slice, key_start)?;
+        let key = decode_lenient_json_string(&obj_slice[key_start..key_end]);
+        i = key_end + 1;
+        // Skip to colon.
+        while i < obj_slice.len() {
+            let ch = obj_slice[i..].chars().next()?;
+            if ch.is_whitespace() {
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if !obj_slice[i..].starts_with(':') {
+            return None;
+        }
+        i += 1;
+        while i < obj_slice.len() {
+            let ch = obj_slice[i..].chars().next()?;
+            if ch.is_whitespace() {
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if i >= obj_slice.len() {
+            return None;
+        }
+
+        if obj_slice[i..].starts_with('"') {
+            // String value: scan to its (naive) closing unescaped quote.
+            let value_start = i + 1;
+            let value_end = find_next_unescaped_quote(obj_slice, value_start)?;
+            // What follows the closing quote?
+            let after = obj_slice[value_end + 1..].trim_start();
+            let structurally_ok = after.starts_with(',')
+                || after.starts_with('}')
+                || after.starts_with(']')
+                || after.is_empty();
+            if !structurally_ok {
+                // Desync point found: this value has unescaped inner quotes.
+                return Some((key, value_start));
+            }
+            // Well-formed string field; advance past it.
+            i = value_end + 1;
+        } else {
+            // Non-string value (object/array/number/bool/null): skip it using a
+            // balanced scan. If it's malformed we bail (not our case).
+            let end = skip_json_value(obj_slice, i)?;
+            i = end;
+        }
+    }
+}
+
+/// Given a value-string start (byte after the opening `"`), returns the byte
+/// index of the real closing quote: the last unescaped `"` whose trailing
+/// content up to the object close is only structural characters.
+fn find_field_value_end(obj_slice: &str, value_start: usize) -> Option<usize> {
+    find_trailing_string_quote(obj_slice, value_start)
+}
+
+/// Skips a non-string JSON value (object, array, number, bool, null) starting at
+/// `start`, returning the byte index just past it. Strings inside nested
+/// objects/arrays are handled with normal escape rules.
+fn skip_json_value(s: &str, start: usize) -> Option<usize> {
+    let first = s[start..].chars().next()?;
+    match first {
+        '{' | '[' => {
+            let mut stack = Vec::new();
+            let mut in_string = false;
+            let mut escaped = false;
+            for (rel, ch) in s[start..].char_indices() {
+                let idx = start + rel;
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if ch == '\\' && in_string {
+                    escaped = true;
+                    continue;
+                }
+                if ch == '"' {
+                    in_string = !in_string;
+                    continue;
+                }
+                if in_string {
+                    continue;
+                }
+                match ch {
+                    '{' => stack.push('}'),
+                    '[' => stack.push(']'),
+                    '}' | ']' => {
+                        if stack.pop() != Some(ch) {
+                            return None;
+                        }
+                        if stack.is_empty() {
+                            return Some(idx + ch.len_utf8());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        _ => {
+            // Scalar: read until a structural delimiter.
+            for (rel, ch) in s[start..].char_indices() {
+                if matches!(ch, ',' | '}' | ']') {
+                    return Some(start + rel);
+                }
+            }
+            Some(s.len())
+        }
+    }
 }
 
 fn extract_simple_string_field(raw: &str, key: &str) -> Option<String> {
@@ -681,6 +952,60 @@ mod tests {
         assert_eq!(calls.len(), 1);
         let inserted = calls[0].arguments["arguments"]["text"].as_str().unwrap();
         assert_eq!(inserted, "auto s = \"World\";\nstd::cout << s;\n");
+    }
+
+    #[test]
+    fn recover_update_agent_draft_with_unescaped_quotes_in_instructions() {
+        let text = "<tool_call>{\"name\":\"update_agent_draft\",\"arguments\":{\"instructions\":\"Eres SocioDigital.\nLo que NO haces:\nNo digas \"tú puedes\". Di \"esto es lo que hay, y aquí está el siguiente paso\".\"}}</tool_call>";
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1, "expected one recovered call");
+        assert_eq!(calls[0].name, "update_agent_draft");
+        let instructions = calls[0].arguments["instructions"]
+            .as_str()
+            .expect("instructions should be a string");
+        assert!(
+            instructions.contains("No digas \"tú puedes\""),
+            "inner quotes should be preserved: {instructions:?}"
+        );
+        assert!(
+            instructions.contains("Di \"esto es lo que hay"),
+            "second inner quote pair should be preserved: {instructions:?}"
+        );
+        assert!(
+            instructions.contains('\n'),
+            "newlines should be preserved as literal content: {instructions:?}"
+        );
+    }
+
+    #[test]
+    fn update_agent_draft_wellformed_quotes_unchanged() {
+        let text = r#"<tool_call>{"name":"update_agent_draft","arguments":{"name":"SocioDigital","instructions":"Eres SocioDigital.\nNo digas \"tú puedes\". Di \"esto es lo que hay\".","tools":["read_file"]}}</tool_call>"#;
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "update_agent_draft");
+        assert_eq!(calls[0].arguments["name"], "SocioDigital");
+        let instructions = calls[0].arguments["instructions"].as_str().unwrap();
+        assert_eq!(
+            instructions,
+            "Eres SocioDigital.\nNo digas \"tú puedes\". Di \"esto es lo que hay\"."
+        );
+        assert_eq!(calls[0].arguments["tools"][0], "read_file");
+    }
+
+    #[test]
+    fn recover_update_agent_draft_with_apostrophe_and_mixed_content() {
+        let text = "<tool_call>{\"name\":\"update_agent_draft\",\"arguments\":{\"instructions\":\"D'accord, escucha.\nRegla: no uses la palabra \"imposible\".\nEjemplo: it's fine.\"}}</tool_call>";
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "update_agent_draft");
+        let instructions = calls[0].arguments["instructions"].as_str().unwrap();
+        assert!(instructions.contains("D'accord"), "{instructions:?}");
+        assert!(
+            instructions.contains("no uses la palabra \"imposible\""),
+            "{instructions:?}"
+        );
+        assert!(instructions.contains("it's fine."), "{instructions:?}");
+        assert!(instructions.contains('\n'), "{instructions:?}");
     }
 
     // Bug: two independent is_read_only() classifiers had drifted apart —
