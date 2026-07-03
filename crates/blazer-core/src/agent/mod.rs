@@ -258,17 +258,19 @@ fn allows_tool_without_host_approval_pure(
         ),
         PermissionMode::Default => {
             if is_web_surface {
-                matches!(
-                    tool_type,
-                    ToolType::WriteFile
-                        | ToolType::EditFile
-                        | ToolType::MoveFile
-                        | ToolType::CopyFile
-                        | ToolType::WorkspaceExec
-                        | ToolType::ArtifactPublish
-                        | ToolType::Canvas
-                        | ToolType::UpdateAgentDraft
-                ) || (auto_approve_read_only && is_read_only(tool_type))
+                // The web-chat tool list is curated server-side
+                // (host_capabilities.rs `restrict_web_chat`) to exclude the
+                // genuinely dangerous tools — no oracle, sub_agent, swarm, bash,
+                // or raw write_file — and everything executes inside the runner's
+                // bubblewrap sandbox. The most powerful exposed tools
+                // (workspace_exec, artifact_publish) already auto-approved, so
+                // gating the weaker memory/skill read+write tools behind approval
+                // was pure friction with no safety benefit. Auto-approve
+                // everything on web by default. The top-of-function guards still
+                // force approval for the cost-bearing / autonomous ones
+                // (oracle always; swarm/switch bypass-only); sub_agent is gated
+                // here too as defense in depth even though it isn't web-exposed.
+                !matches!(tool_type, ToolType::SubAgent | ToolType::SubAgentInject)
             } else {
                 auto_approve_read_only && is_read_only(tool_type)
             }
@@ -2355,18 +2357,6 @@ mod approval_gating_tests {
     }
 
     #[test]
-    fn knowledge_search_still_requires_approval_on_web_surface_default_mode() {
-        // Control case: unrelated tools keep requiring approval, this isn't a
-        // blanket "web surface never approves" change.
-        assert!(!allows_tool_without_host_approval_pure(
-            &ToolType::KnowledgeSearch,
-            &PermissionMode::Default,
-            /* is_web_surface */ true,
-            /* auto_approve_read_only */ false,
-        ));
-    }
-
-    #[test]
     fn workspace_exec_still_does_not_require_approval_on_web_surface_default_mode() {
         // Control case: the fix shouldn't disturb the existing WorkspaceExec exemption.
         assert!(allows_tool_without_host_approval_pure(
@@ -2374,6 +2364,77 @@ mod approval_gating_tests {
             &PermissionMode::Default,
             /* is_web_surface */ true,
             /* auto_approve_read_only */ false,
+        ));
+    }
+
+    // The web-chat tool list is curated server-side to exclude the genuinely
+    // dangerous tools, and everything runs in the runner's bubblewrap sandbox.
+    // The most powerful exposed tools (workspace_exec, artifact_publish) already
+    // auto-approve, so gating the weaker memory/skill read+write tools behind
+    // approval was pure friction. Web Default now auto-approves everything
+    // exposed; these assert that, including for writes.
+    #[test]
+    fn web_default_auto_approves_memory_read() {
+        assert!(allows_tool_without_host_approval_pure(
+            &ToolType::MemoryRead,
+            &PermissionMode::Default,
+            /* is_web_surface */ true,
+            /* auto_approve_read_only */ false,
+        ));
+    }
+
+    #[test]
+    fn web_default_auto_approves_memory_save_a_write() {
+        assert!(allows_tool_without_host_approval_pure(
+            &ToolType::MemorySave,
+            &PermissionMode::Default,
+            /* is_web_surface */ true,
+            /* auto_approve_read_only */ false,
+        ));
+    }
+
+    #[test]
+    fn web_default_auto_approves_skill_write() {
+        assert!(allows_tool_without_host_approval_pure(
+            &ToolType::SkillWrite,
+            &PermissionMode::Default,
+            /* is_web_surface */ true,
+            /* auto_approve_read_only */ false,
+        ));
+    }
+
+    #[test]
+    fn oracle_call_still_requires_approval_on_web() {
+        // The one genuinely cost-bearing tool still always requires approval,
+        // even under the web blanket-allow (top-of-function guard).
+        assert!(!allows_tool_without_host_approval_pure(
+            &ToolType::OracleCall,
+            &PermissionMode::Default,
+            /* is_web_surface */ true,
+            /* auto_approve_read_only */ false,
+        ));
+    }
+
+    #[test]
+    fn sub_agent_still_requires_approval_on_web() {
+        // Defense in depth: sub_agent isn't in the web-chat tool list, but if it
+        // ever were, spawning an autonomous agent should not silently auto-run.
+        assert!(!allows_tool_without_host_approval_pure(
+            &ToolType::SubAgent,
+            &PermissionMode::Default,
+            /* is_web_surface */ true,
+            /* auto_approve_read_only */ false,
+        ));
+    }
+
+    #[test]
+    fn memory_save_still_requires_approval_off_web() {
+        // TUI/native surfaces are unchanged: the blanket-allow is web-only.
+        assert!(!allows_tool_without_host_approval_pure(
+            &ToolType::MemorySave,
+            &PermissionMode::Default,
+            /* is_web_surface */ false,
+            /* auto_approve_read_only */ true,
         ));
     }
 }
