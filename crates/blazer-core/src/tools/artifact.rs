@@ -114,6 +114,25 @@ fn session_id_from_manifest(manifest: Option<&str>) -> Option<String> {
 /// the server URL comes from `BLAZER_SERVER_URL`; the bearer token is never read
 /// from the manifest. `extra` carries the tool-specific args; session and runner
 /// coordinates are injected here so the server can locate the file and the catalog.
+/// Parse the body of a `/api/tools/execute` response. Split out from
+/// `forward_to_server` so the failure path is unit-testable and, crucially,
+/// surfaces the HTTP status + a body snippet when the body isn't JSON. The old
+/// `resp.json().context("server returned non-JSON")` hid auth/proxy failures
+/// (a 401 from the internal-token middleware, or an HTML error page from a
+/// reverse proxy) behind a message that looked like a JSON-encoding bug.
+fn parse_tool_execute_body(tool_name: &str, status: u16, body: &str) -> Result<Value> {
+    match serde_json::from_str::<Value>(body) {
+        Ok(value) => Ok(value),
+        Err(_) => {
+            let snippet: String = body.trim().chars().take(300).collect();
+            if snippet.is_empty() {
+                bail!("{tool_name} failed: server returned HTTP {status} with an empty, non-JSON body");
+            }
+            bail!("{tool_name} failed: server returned HTTP {status} with non-JSON body: {snippet}");
+        }
+    }
+}
+
 async fn forward_to_server(
     tool_name: &str,
     runner: &RunnerRef,
@@ -160,7 +179,11 @@ async fn forward_to_server(
         .with_context(|| format!("failed to reach server for {tool_name}"))?;
 
     let status = resp.status();
-    let payload: Value = resp.json().await.context("server returned non-JSON")?;
+    let raw = resp
+        .text()
+        .await
+        .with_context(|| format!("failed to read response body for {tool_name}"))?;
+    let payload: Value = parse_tool_execute_body(tool_name, status.as_u16(), &raw)?;
     if !status.is_success()
         || !payload
             .get("success")
@@ -861,5 +884,32 @@ mod tests {
         ))
         .is_none());
         assert!(parse_runner(None).is_none());
+    }
+
+    #[test]
+    fn parse_tool_execute_body_accepts_valid_json() {
+        let v = parse_tool_execute_body("artifact_publish", 200, r#"{"success":true}"#).unwrap();
+        assert_eq!(v.get("success").and_then(|b| b.as_bool()), Some(true));
+    }
+
+    #[test]
+    fn parse_tool_execute_body_surfaces_status_and_snippet_on_non_json() {
+        // A 401 with a plain/HTML body (auth middleware or a proxy error page)
+        // must not be hidden behind a generic "non-JSON" message — the status
+        // code and body are what tell you it's an auth/proxy failure.
+        let err =
+            parse_tool_execute_body("artifact_publish", 401, "Unauthorized").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("401"), "status missing from error: {msg}");
+        assert!(msg.contains("Unauthorized"), "body snippet missing: {msg}");
+        assert!(msg.contains("artifact_publish"), "tool name missing: {msg}");
+    }
+
+    #[test]
+    fn parse_tool_execute_body_handles_empty_body() {
+        let err = parse_tool_execute_body("artifact_publish", 502, "   ").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("502"), "status missing: {msg}");
+        assert!(msg.contains("empty"), "expected 'empty' hint: {msg}");
     }
 }
