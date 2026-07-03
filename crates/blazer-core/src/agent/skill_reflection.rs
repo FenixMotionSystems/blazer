@@ -1,5 +1,5 @@
 use crate::protocol::AgentMessage;
-use crate::tools::skills::{bump_skill_stats, build_skills_prompt, skill_write};
+use crate::tools::skills::{build_skills_prompt, bump_skill_stats, skill_write};
 use crate::PermissionMode;
 use blazer_common::llm::{ChatInput, ChatMessage, LlmProvider, StreamEvent};
 use std::sync::Arc;
@@ -130,17 +130,15 @@ pub(crate) async fn run_skill_reflection(input: SkillReflectionInput) {
         oracle_hint,
     );
 
-    let mut rx = input
-        .provider
-        .stream_completion(
-            ChatInput {
-                system,
-                messages: vec![ChatMessage::text("user", &prompt)],
-                temperature: Some(0.2),
-                ..Default::default()
-            },
-            input.cancel.clone(),
-        );
+    let mut rx = input.provider.stream_completion(
+        ChatInput {
+            system,
+            messages: vec![ChatMessage::text("user", &prompt)],
+            temperature: Some(0.2),
+            ..Default::default()
+        },
+        input.cancel.clone(),
+    );
     let mut out = String::new();
     while let Some(ev) = rx.recv().await {
         match ev {
@@ -209,10 +207,7 @@ pub(crate) async fn run_skill_reflection(input: SkillReflectionInput) {
     let args = serde_json::json!({
         "name": name, "category": category, "description": desc, "body": body, "scope": "global"
     });
-    if skill_write(&args, input.manifest.as_deref())
-        .await
-        .is_ok()
-    {
+    if skill_write(&args, input.manifest.as_deref()).await.is_ok() {
         let _ = input
             .event_tx
             .send(AgentMessage::SkillNotice {

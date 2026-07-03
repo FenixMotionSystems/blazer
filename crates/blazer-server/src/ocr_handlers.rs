@@ -1,22 +1,17 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::{
-    extract::State,
-    http::StatusCode,
-    response::IntoResponse,
-    Json,
-};
+use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::AppState;
 
+use super::util::infill_url_from_base;
 use super::{
     ChatInput, FimInfillRequest, ImageAttachment, LlmChatMessage, OcrPageOut, OcrRequest,
     OcrResponse, RemoteToolExecuteRequest, RemoteToolExecuteResponse, StreamEvent, ToolType,
 };
-use super::util::infill_url_from_base;
 
 pub(crate) fn glmocr_base_url() -> String {
     std::env::var("BLAZER_OCR_FULL_URL").unwrap_or_else(|_| "http://glmocr:5002".to_string())
@@ -456,7 +451,8 @@ pub(crate) async fn handle_runner_artifact_tool(
                 .get("limit")
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize);
-            crate::files::read_artifact_text(&base, session_id, path, offset, limit).await
+            crate::files::read_artifact_text(&base, session_id, path, offset, limit)
+                .await
                 .map_err(anyhow::Error::from)
         }
         _ => Err(anyhow::anyhow!("unsupported artifact tool")),

@@ -11,7 +11,12 @@ use tracing::warn;
 use crate::mcp_config;
 use crate::AppState;
 
-use super::{McpActionResponse, McpConfigPathResponse, McpConfigRemoveRequest, McpConfigUpsertRequest, McpFilterQuery, McpOverviewResponse, McpPromptArgumentView, McpPromptView, McpPromptsResponse, McpRegistryEntryView, McpRegistryQuery, McpRegistryResponse, McpResourceView, McpResourcesResponse, McpServerView};
+use super::{
+    McpActionResponse, McpConfigPathResponse, McpConfigRemoveRequest, McpConfigUpsertRequest,
+    McpFilterQuery, McpOverviewResponse, McpPromptArgumentView, McpPromptView, McpPromptsResponse,
+    McpRegistryEntryView, McpRegistryQuery, McpRegistryResponse, McpResourceView,
+    McpResourcesResponse, McpServerView,
+};
 
 pub(crate) fn build_mcp_server_view(
     name: &str,
@@ -139,9 +144,7 @@ pub(crate) fn mcp_config_path_string() -> Option<String> {
         .map(|path| path.display().to_string())
 }
 
-pub(crate) async fn mcp_overview_handler(
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
+pub(crate) async fn mcp_overview_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let Some(manager) = active_mcp_manager(&state).await else {
         return (
             StatusCode::OK,
@@ -323,9 +326,7 @@ pub(crate) async fn mcp_config_upsert_handler(
     }
 }
 
-pub(crate) async fn mcp_reload_handler(
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
+pub(crate) async fn mcp_reload_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     match reload_mcp_manager_from_disk(&state).await {
         Ok(Some(manager)) => {
             let mut names = manager.server_names();

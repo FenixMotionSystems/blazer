@@ -509,7 +509,14 @@ mod tests {
         let dir = tempdir().unwrap();
         ensure_seed_skill_installed(dir.path()).unwrap();
         // Modify it
-        write_skill_at(dir.path(), "general", "agent-builder", "desc", "modified body").unwrap();
+        write_skill_at(
+            dir.path(),
+            "general",
+            "agent-builder",
+            "desc",
+            "modified body",
+        )
+        .unwrap();
         // Install again
         ensure_seed_skill_installed(dir.path()).unwrap();
         let body = agent_builder_skill_body(dir.path()).unwrap();

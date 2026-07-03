@@ -199,7 +199,7 @@ pub enum ToolType {
 
     // --- Computer Use (desktop control) ---
     /// Capture a screenshot of the entire screen.
-    /// Requires `computer-use` feature. Returns path + base64 data URL.
+    /// Requires `computer-use` feature. Returns a compact PNG file path.
     Screenshot,
 
     /// Move the mouse cursor to absolute screen coordinates.
@@ -566,11 +566,11 @@ impl ToolType {
             Self::SuperShellRead => "Read output from a shell log. Requires the exact shell_id returned by super_shell_spawn. Use execution param to focus on a specific command's output (-1=last, -2=previous, N=Nth).",
             Self::SuperShellListExecutions => "List all commands sent to a shell with timestamps and log line positions.",
             Self::SuperShellKill => "Terminate a running interactive shell.",
-            Self::Screenshot => "Capture a screenshot of the entire screen and return a base64 data URL",
-            Self::MouseMove => "Move the mouse cursor to absolute screen coordinates",
-            Self::MouseClick => "Click the mouse at absolute screen coordinates",
-            Self::KeyPress => "Press a keyboard key or combination (e.g. 'ctrl+c', 'Return', 'Escape')",
-            Self::TypeText => "Type a string of text as keyboard input",
+            Self::Screenshot => "Capture the current screen to a compact PNG file path for visual inspection",
+            Self::MouseMove => "Move the mouse cursor to absolute screen coordinates via the mk backend",
+            Self::MouseClick => "Click the mouse at absolute screen coordinates via the mk backend",
+            Self::KeyPress => "Press a keyboard key or combination via the mk backend (e.g. 'ctrl+c', 'Return', 'Escape')",
+            Self::TypeText => "Type a string of text as keyboard input via the mk backend",
             Self::BrowserOpen => "Open a headed Chromium browser, optionally loading an initial URL",
             Self::BrowserNavigate => "Navigate the open browser to a URL and return the page title",
             Self::BrowserScreenshot => "Capture a compact browser screenshot file path for a page or specific element",
@@ -1840,7 +1840,16 @@ impl ToolType {
             }),
             Self::Screenshot => serde_json::json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "output_path": {
+                        "type": "string",
+                        "description": "Optional explicit PNG path. Usually omit this and let the tool write into the session assets directory."
+                    },
+                    "assets_dir": {
+                        "type": "string",
+                        "description": "Optional session assets root. The tool appends computer_use/ automatically."
+                    }
+                },
                 "required": []
             }),
             Self::MouseMove => serde_json::json!({
@@ -2594,7 +2603,7 @@ impl ToolType {
             Self::SuperShellRead => "shell_id: str, execution?: int, offset?: int, max_lines?: int",
             Self::SuperShellListExecutions => "shell_id: str",
             Self::SuperShellKill => "shell_id: str",
-            Self::Screenshot => "",
+            Self::Screenshot => "output_path?: str, assets_dir?: str",
             Self::MouseMove => "x: int, y: int",
             Self::MouseClick => "x: int, y: int, button?: str",
             Self::KeyPress => "key: str",
@@ -2683,7 +2692,7 @@ impl ToolType {
             Self::SuperShellRead => "shell_id: str, execution?: int, offset?: int, max_lines?: int",
             Self::SuperShellListExecutions => "shell_id: str",
             Self::SuperShellKill => "shell_id: str",
-            Self::Screenshot => "(no params)",
+            Self::Screenshot => "output_path?: str, assets_dir?: str",
             Self::MouseMove => "x: int, y: int",
             Self::MouseClick => "x: int, y: int, button?: str",
             Self::KeyPress => "key: str",

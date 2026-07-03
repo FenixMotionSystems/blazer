@@ -1,14 +1,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow_array::{
-    Array, FixedSizeListArray, Float32Array, RecordBatch, StringArray, UInt32Array,
-};
+use arrow_array::{Array, FixedSizeListArray, Float32Array, RecordBatch, StringArray, UInt32Array};
 use arrow_schema::{DataType, Field, Schema};
 use futures::TryStreamExt;
+use lance_arrow::FixedSizeListArrayExt;
 use lancedb::connection::Connection;
 use lancedb::query::{ExecutableQuery, QueryBase};
-use lance_arrow::FixedSizeListArrayExt;
 
 use crate::Chunk;
 
@@ -47,10 +45,7 @@ fn make_batch(items: &[(Chunk, Vec<f32>)], dim: usize) -> anyhow::Result<RecordB
     let sources: Vec<&str> = items.iter().map(|(c, _)| c.source.as_str()).collect();
     let ordinals: Vec<u32> = items.iter().map(|(c, _)| c.ordinal as u32).collect();
 
-    let values: Vec<f32> = items
-        .iter()
-        .flat_map(|(_, v)| v.iter().copied())
-        .collect();
+    let values: Vec<f32> = items.iter().flat_map(|(_, v)| v.iter().copied()).collect();
     let values_array = Float32Array::from(values);
     let vector_array = FixedSizeListArray::try_new_from_values(values_array, dim as i32)?;
 
@@ -215,10 +210,7 @@ mod tests {
 
         store.upsert("proj", &items, 4).await.unwrap();
 
-        let results = store
-            .query("proj", &[0.9, 0.1, 0.0, 0.0], 1)
-            .await
-            .unwrap();
+        let results = store.query("proj", &[0.9, 0.1, 0.0, 0.0], 1).await.unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].source, "a.md");
     }

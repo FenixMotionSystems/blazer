@@ -107,8 +107,7 @@ pub fn chunk_markdown(
                 // Step forward by max_chars - overlap, snapped to a char boundary,
                 // always making progress past `start`.
                 let step = max_chars.saturating_sub(overlap_chars).max(1);
-                let next =
-                    floor_char_boundary(trimmed, std::cmp::min(start + step, trimmed.len()));
+                let next = floor_char_boundary(trimmed, std::cmp::min(start + step, trimmed.len()));
                 start = if next > start { next } else { end };
             }
         }
@@ -129,12 +128,20 @@ mod tests {
 
         // Chunks should not cross heading boundaries without including the heading
         for chunk in &chunks {
-            assert!(chunk.text.len() <= 120, "Chunk exceeds max_chars: {}", chunk.text.len());
+            assert!(
+                chunk.text.len() <= 120,
+                "Chunk exceeds max_chars: {}",
+                chunk.text.len()
+            );
             assert_eq!(chunk.source, "doc.md");
         }
 
         // Should have multiple chunks
-        assert!(chunks.len() >= 2, "Expected multiple chunks, got {}", chunks.len());
+        assert!(
+            chunks.len() >= 2,
+            "Expected multiple chunks, got {}",
+            chunks.len()
+        );
 
         // Ordinals should increase
         for (i, chunk) in chunks.iter().enumerate() {
@@ -142,15 +149,23 @@ mod tests {
         }
 
         // Check that heading info is preserved in chunks from the same section
-        let first_section_chunks: Vec<_> = chunks.iter()
+        let first_section_chunks: Vec<_> = chunks
+            .iter()
             .filter(|c| c.text.contains("Heading One") || c.text.contains("first section"))
             .collect();
-        assert!(!first_section_chunks.is_empty(), "Should have chunks from section 1");
+        assert!(
+            !first_section_chunks.is_empty(),
+            "Should have chunks from section 1"
+        );
 
-        let second_section_chunks: Vec<_> = chunks.iter()
+        let second_section_chunks: Vec<_> = chunks
+            .iter()
             .filter(|c| c.text.contains("Heading Two") || c.text.contains("second section"))
             .collect();
-        assert!(!second_section_chunks.is_empty(), "Should have chunks from section 2");
+        assert!(
+            !second_section_chunks.is_empty(),
+            "Should have chunks from section 2"
+        );
 
         // Check overlap: consecutive chunks from same section should share text
         // (this is approximate since overlap depends on exact boundaries)

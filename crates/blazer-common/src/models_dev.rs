@@ -245,16 +245,12 @@ pub fn context_window_for_model(model: &str) -> Option<u32> {
         .into_iter()
         .chain(baked_snapshot())
         .find_map(|entry| {
-            entry
-                .model_context_sizes
-                .get(model)
-                .copied()
-                .or_else(|| {
-                    entry
-                        .model_context_sizes
-                        .iter()
-                        .find_map(|(known, size)| (suffix(known) == q).then_some(*size))
-                })
+            entry.model_context_sizes.get(model).copied().or_else(|| {
+                entry
+                    .model_context_sizes
+                    .iter()
+                    .find_map(|(known, size)| (suffix(known) == q).then_some(*size))
+            })
         })
         .filter(|&w| w > 0)
 }
@@ -315,7 +311,10 @@ mod tests {
     fn context_window_for_model_resolves_and_handles_edges() {
         assert_eq!(context_window_for_model(""), None);
         assert_eq!(context_window_for_model("   "), None);
-        assert_eq!(context_window_for_model("__definitely_not_a_real_model__"), None);
+        assert_eq!(
+            context_window_for_model("__definitely_not_a_real_model__"),
+            None
+        );
         // Any model present in the baked catalog must resolve to a positive window.
         let any = baked_snapshot()
             .into_iter()
@@ -398,8 +397,14 @@ mod tests {
             .find(|e| e.id == "anthropic")
             .expect("anthropic entry");
         // The fixture marks claude-sonnet-4 reasoning:true, claude-haiku-4 reasoning:false.
-        assert_eq!(anthropic.model_reasoning_support.get("claude-sonnet-4"), Some(&true));
-        assert_eq!(anthropic.model_reasoning_support.get("claude-haiku-4"), Some(&false));
+        assert_eq!(
+            anthropic.model_reasoning_support.get("claude-sonnet-4"),
+            Some(&true)
+        );
+        assert_eq!(
+            anthropic.model_reasoning_support.get("claude-haiku-4"),
+            Some(&false)
+        );
     }
 
     #[test]

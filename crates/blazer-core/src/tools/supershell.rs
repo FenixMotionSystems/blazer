@@ -405,25 +405,50 @@ pub async fn supershell_write(
 // Prompt suffixes that indicate the shell is waiting for user input.
 const PROMPT_SUFFIXES: &[&str] = &[
     // Confirmation prompts
-    "[y/n]", "[y/n] ", "[Y/n]", "[Y/n] ", "[n/Y]", "[n/Y]",
-    "[yes/no]", "[yes/no] ", "(y/n)", "(Y/N)",
-    "Proceed? ", "Continue? ", "Apply? ",
-    "Are you sure? ", "Do you want to continue? ",
+    "[y/n]",
+    "[y/n] ",
+    "[Y/n]",
+    "[Y/n] ",
+    "[n/Y]",
+    "[n/Y]",
+    "[yes/no]",
+    "[yes/no] ",
+    "(y/n)",
+    "(Y/N)",
+    "Proceed? ",
+    "Continue? ",
+    "Apply? ",
+    "Are you sure? ",
+    "Do you want to continue? ",
     "Do you want to proceed? ",
     // Generic prompt endings
-    ": ", "? ", "> ", "$ ", "# ",
+    ": ",
+    "? ",
+    "> ",
+    "$ ",
+    "# ",
     // Package manager prompts
-    "hit: ", "skip: ", "no: ",
+    "hit: ",
+    "skip: ",
+    "no: ",
 ];
 
 /// Keywords that strongly indicate a prompt asking for input.
 const PROMPT_KEYWORDS: &[&str] = &[
-    "password", "passphrase", "pin:", "pin code",
-    "enter passphrase", "enter password",
-    "authentication", "sudo password",
-    "press enter", "press return",
-    "hit enter", "hit return",
-    "any key to continue", "press any key",
+    "password",
+    "passphrase",
+    "pin:",
+    "pin code",
+    "enter passphrase",
+    "enter password",
+    "authentication",
+    "sudo password",
+    "press enter",
+    "press return",
+    "hit enter",
+    "hit return",
+    "any key to continue",
+    "press any key",
 ];
 
 /// Strip ANSI/VT100 escape sequences from a string.
@@ -482,8 +507,10 @@ pub fn looks_like_prompt(line: &str) -> bool {
         let last_char = trimmed.chars().last().unwrap_or(' ');
         if last_char == ':' || last_char == '?' || last_char == '>' {
             // But exclude lines that look like log output (contain timestamps, brackets, etc.)
-            let has_timestamp = lower.contains("error") || lower.contains("warn")
-                || lower.contains("info") || lower.contains("debug");
+            let has_timestamp = lower.contains("error")
+                || lower.contains("warn")
+                || lower.contains("info")
+                || lower.contains("debug");
             if !has_timestamp {
                 return true;
             }
@@ -517,7 +544,7 @@ pub(crate) fn start_blocking_watcher(
         let mut last_size: u64 = 0;
         let mut unchanged_ticks: u32 = 0;
         let mut last_read_pos: usize = 0; // Track position in log for watch_pattern scanning
-        // 3 ticks × 2s = 6s of no change before firing
+                                          // 3 ticks × 2s = 6s of no change before firing
         let no_change_threshold = 3u32;
 
         loop {
@@ -564,11 +591,13 @@ pub(crate) fn start_blocking_watcher(
                                 stripped.trim()
                             );
 
-                            global_shell_registry().broadcast(SuperShellEvent::WatchPatternMatched {
-                                shell_id: shell_id.clone(),
-                                pattern: matched_pattern,
-                                matched_line: stripped.trim().to_string(),
-                            });
+                            global_shell_registry().broadcast(
+                                SuperShellEvent::WatchPatternMatched {
+                                    shell_id: shell_id.clone(),
+                                    pattern: matched_pattern,
+                                    matched_line: stripped.trim().to_string(),
+                                },
+                            );
 
                             if let Some(ref tx) = injection_tx {
                                 let _ = tx.send(msg);
@@ -917,8 +946,12 @@ mod tests {
         let handle = spawn_supershell(None, None).await.unwrap();
         tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
 
-        supershell_write(&handle.id, "echo first\n", None).await.unwrap();
-        supershell_write(&handle.id, "echo second\n", None).await.unwrap();
+        supershell_write(&handle.id, "echo first\n", None)
+            .await
+            .unwrap();
+        supershell_write(&handle.id, "echo second\n", None)
+            .await
+            .unwrap();
 
         let result = supershell_list_executions(&handle.id).await.unwrap();
         assert!(result.contains("echo first"), "missing first: {result}");

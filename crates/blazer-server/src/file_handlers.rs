@@ -1,15 +1,10 @@
 use std::sync::Arc;
 
-use axum::{
-    extract::State,
-    http::StatusCode,
-    response::IntoResponse,
-    Json,
-};
+use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use blazer_core::SessionStore;
 
-use crate::AppState;
 use super::sessions_dir;
+use crate::AppState;
 
 #[derive(serde::Deserialize)]
 pub(crate) struct PublishArtifactRequest {

@@ -1045,8 +1045,7 @@ base = "execute"
     #[test]
     fn backend_config_model_fields_default_none_and_roundtrip() {
         // Legacy toml with only providers → models default to None (back-compat).
-        let legacy: BackendConfig =
-            toml::from_str(r#"vision_provider = "p1""#).unwrap();
+        let legacy: BackendConfig = toml::from_str(r#"vision_provider = "p1""#).unwrap();
         assert_eq!(legacy.vision_provider.as_deref(), Some("p1"));
         assert_eq!(legacy.vision_model, None);
 

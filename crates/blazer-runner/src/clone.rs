@@ -12,8 +12,7 @@ use blazer_common::sandbox::WorkspaceManifest;
 /// Mirrors `blazer-server`'s `coder::git_auth_config`.
 fn basic_auth_header(token: &str) -> String {
     use base64::Engine as _;
-    let basic =
-        base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
     format!("Authorization: Basic {basic}")
 }
 

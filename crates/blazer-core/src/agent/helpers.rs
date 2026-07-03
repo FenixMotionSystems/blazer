@@ -218,7 +218,9 @@ pub(super) fn extract_xml_tag(s: &str, tag: &str) -> Option<String> {
     Some(s[start..end].trim().to_string())
 }
 
-pub(super) fn build_profile_listing(profiles: &BTreeMap<String, crate::UserAgentProfile>) -> String {
+pub(super) fn build_profile_listing(
+    profiles: &BTreeMap<String, crate::UserAgentProfile>,
+) -> String {
     if profiles.is_empty() {
         return String::new();
     }

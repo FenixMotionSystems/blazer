@@ -249,7 +249,8 @@ mod tests {
         let mut zip = zip::ZipWriter::new(buf);
         let opts = SimpleFileOptions::default();
 
-        zip.start_file("word/_rels/document.xml.rels", opts).unwrap();
+        zip.start_file("word/_rels/document.xml.rels", opts)
+            .unwrap();
         zip.write_all(
             br#"<Relationships><Relationship Id="rId1" Target="https://example.com"/></Relationships>"#,
         )
@@ -278,7 +279,10 @@ mod tests {
         assert!(md.contains("**bold**"), "bold run\n{md}");
         assert!(md.contains("*ital*"), "italic run\n{md}");
         assert!(md.contains("- item"), "list item\n{md}");
-        assert!(md.contains("[link](<https://example.com>)"), "hyperlink\n{md}");
+        assert!(
+            md.contains("[link](<https://example.com>)"),
+            "hyperlink\n{md}"
+        );
         assert!(md.contains("| A | B |"), "table header row\n{md}");
         assert!(md.contains("| --- | --- |"), "table separator\n{md}");
     }

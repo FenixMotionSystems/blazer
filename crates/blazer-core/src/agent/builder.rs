@@ -12,9 +12,9 @@ use crate::context_metrics::estimate_context_window_tokens;
 use crate::hooks::AgentHook;
 use crate::protocol::{AgentMessage, HostMessage};
 use crate::session::{SessionEntry, SessionStore};
+use crate::todo::TodoList;
 use crate::tools::search::McpToolEntry;
 use crate::tools::system_prompt::{build_tool_definitions, prompt_tools_from_host_manifest};
-use crate::todo::TodoList;
 use crate::tools::ToolExecutor;
 use crate::tools::ToolType;
 use crate::{AgentDefinition, GenerationConfig, UserAgentGenerationConfig};
@@ -284,10 +284,7 @@ impl AgentBuilder {
         self
     }
 
-    pub fn swarm_events_tx(
-        mut self,
-        tx: mpsc::UnboundedSender<(String, AgentMessage)>,
-    ) -> Self {
+    pub fn swarm_events_tx(mut self, tx: mpsc::UnboundedSender<(String, AgentMessage)>) -> Self {
         self.swarm_events_tx = Some(tx);
         self
     }
@@ -355,7 +352,10 @@ impl AgentBuilder {
             }
         };
         let (todo_path, plans_dir) = if let Some(ref ws_root) = workspace_root {
-            (super::workspace_todos_path(ws_root), super::workspace_plans_dir(ws_root))
+            (
+                super::workspace_todos_path(ws_root),
+                super::workspace_plans_dir(ws_root),
+            )
         } else {
             (
                 super::session_todos_path(&base_dir, &sid),

@@ -327,11 +327,7 @@ async fn login_request(
         .ok_or_else(|| "el server no devolvió un token".to_string())
 }
 
-async fn create_api_key(
-    base: &str,
-    jwt: &str,
-    label: &str,
-) -> std::result::Result<String, String> {
+async fn create_api_key(base: &str, jwt: &str, label: &str) -> std::result::Result<String, String> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
@@ -363,7 +359,10 @@ mod tests {
     #[test]
     fn normalize_http_base_url_maps_ws_and_strips_ws_chat() {
         assert_eq!(normalize_http_base_url("http://h:8080/"), "http://h:8080");
-        assert_eq!(normalize_http_base_url("ws://h:8080/ws/chat"), "http://h:8080");
+        assert_eq!(
+            normalize_http_base_url("ws://h:8080/ws/chat"),
+            "http://h:8080"
+        );
         assert_eq!(normalize_http_base_url("wss://h/ws/chat"), "https://h");
         assert_eq!(normalize_http_base_url("https://h:8181"), "https://h:8181");
         assert_eq!(normalize_http_base_url("  http://h/  "), "http://h");

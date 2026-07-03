@@ -378,12 +378,9 @@ fn recover_object_with_unescaped_quote_field(obj_slice: &str) -> Option<serde_js
     // carry extra trailing braces from the enclosing object, so parse the
     // balanced object prefix rather than the whole candidate.
     let repaired = repair_json_strings(&candidate);
-    let parsed: serde_json::Value = serde_json::from_str(&repaired)
-        .ok()
-        .or_else(|| {
-            balanced_json_prefix(&repaired)
-                .and_then(|(prefix, _)| serde_json::from_str(prefix).ok())
-        })?;
+    let parsed: serde_json::Value = serde_json::from_str(&repaired).ok().or_else(|| {
+        balanced_json_prefix(&repaired).and_then(|(prefix, _)| serde_json::from_str(prefix).ok())
+    })?;
     let mut obj = parsed.as_object()?.clone();
 
     // Replace the placeholder value with the real decoded content.

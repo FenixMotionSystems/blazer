@@ -47,12 +47,20 @@ startxref
 109
 %%EOF";
         let result = pdf_to_text(minimal_pdf);
-        assert_eq!(result, ConvertOutcome::NeedsOcr, "empty PDF should be NeedsOcr");
+        assert_eq!(
+            result,
+            ConvertOutcome::NeedsOcr,
+            "empty PDF should be NeedsOcr"
+        );
     }
 
     #[test]
     fn invalid_pdf_is_needs_ocr() {
         let result = pdf_to_text(b"not a pdf at all");
-        assert_eq!(result, ConvertOutcome::NeedsOcr, "invalid PDF should be NeedsOcr");
+        assert_eq!(
+            result,
+            ConvertOutcome::NeedsOcr,
+            "invalid PDF should be NeedsOcr"
+        );
     }
 }

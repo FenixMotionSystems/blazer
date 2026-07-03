@@ -1032,7 +1032,9 @@ mod tests {
         let assets = project_assets_dir(base);
         assert_eq!(
             assets,
-            base.join("workspaces").join(current_workspace_id()).join("assets")
+            base.join("workspaces")
+                .join(current_workspace_id())
+                .join("assets")
         );
     }
 
@@ -1048,10 +1050,18 @@ mod tests {
 
         // Upload a file to project_assets_dir
         let bytes = b"hello project asset";
-        let record = save_base64_item(&project_assets_dir(base), session_id, "data:text/plain;name=test.txt;base64,aGVsbG8gcHJvamVjdCBhc3NldA==").await.unwrap();
+        let record = save_base64_item(
+            &project_assets_dir(base),
+            session_id,
+            "data:text/plain;name=test.txt;base64,aGVsbG8gcHJvamVjdCBhc3NldA==",
+        )
+        .await
+        .unwrap();
 
         // Load should find it in project_assets_dir
-        let loaded = load_session_file(base, session_id, &record.id).await.unwrap();
+        let loaded = load_session_file(base, session_id, &record.id)
+            .await
+            .unwrap();
         assert_eq!(loaded.id, record.id);
         assert_eq!(loaded.original_name, "test.txt");
 
@@ -1061,10 +1071,18 @@ mod tests {
         assert_eq!(list[0].id, record.id);
 
         // Create a legacy file directly in session attachments_dir
-        let legacy_record = save_base64_item(&attachments_dir(base, session_id), session_id, "data:text/plain;name=legacy.txt;base64,aGVsbG8gbGVnYWN5").await.unwrap();
+        let legacy_record = save_base64_item(
+            &attachments_dir(base, session_id),
+            session_id,
+            "data:text/plain;name=legacy.txt;base64,aGVsbG8gbGVnYWN5",
+        )
+        .await
+        .unwrap();
 
         // Load should fallback to attachments_dir
-        let loaded_legacy = load_session_file(base, session_id, &legacy_record.id).await.unwrap();
+        let loaded_legacy = load_session_file(base, session_id, &legacy_record.id)
+            .await
+            .unwrap();
         assert_eq!(loaded_legacy.id, legacy_record.id);
 
         // List should include both project-scoped and legacy files

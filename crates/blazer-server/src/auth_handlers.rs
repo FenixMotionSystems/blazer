@@ -41,9 +41,7 @@ async fn authed_username(state: &AppState, headers: &axum::http::HeaderMap) -> O
         .map(|a| a.username)
 }
 
-pub(crate) async fn auth_status_handler(
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
+pub(crate) async fn auth_status_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let setup_required = state.accounts.read().await.setup_required();
     axum::Json(serde_json::json!({ "setupRequired": setup_required }))
 }

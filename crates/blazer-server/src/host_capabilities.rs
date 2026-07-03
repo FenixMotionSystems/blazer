@@ -995,7 +995,11 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
     )
 }
 
-pub fn build_builder_system_prompt(base_prompt: &str, skill_body: &str, draft_json: &str) -> String {
+pub fn build_builder_system_prompt(
+    base_prompt: &str,
+    skill_body: &str,
+    draft_json: &str,
+) -> String {
     // The base prompt is the general web-chat prompt, which advertises canvas,
     // code, file and other tools. In builder mode the model has exactly ONE tool
     // (`update_agent_draft`); the rest are NOT available. Without a hard override
@@ -1009,7 +1013,7 @@ pub fn build_builder_system_prompt(base_prompt: &str, skill_body: &str, draft_js
 You are the **Agent Designer**, not a general assistant. In this mode:\n\
 - Your ONLY tool is `update_agent_draft`. You do NOT have canvas, code execution, \
 file, web, or any other tool — ignore any capability the text above implied.\n\
-- To set or change ANY field of the agent (name, description, instructions, \
+- To set or change ANY field of the agent (name, description, instructions/system_prompt, \
 recommended_model, tools_blocked, conversation_starters, knowledge) you MUST call \
 `update_agent_draft`. That tool call is the ONLY way changes reach the draft and the \
 live preview. If you don't call it, nothing is created.\n\
@@ -1053,8 +1057,8 @@ mod tests {
         let tools = available_host_tools_json(
             ClientSurface::Tui,
             PromptWorkload::Chat,
-            true, // allow_outbound_api
-            true, // vision_supported
+            true,  // allow_outbound_api
+            true,  // vision_supported
             false, // has_mcp
             false, // has_oracle
             &blocked,

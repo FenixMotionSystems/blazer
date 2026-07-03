@@ -1,4 +1,4 @@
-use crate::agent_profile::{AgentDefinition, PermissionMode, GenerationConfig};
+use crate::agent_profile::{AgentDefinition, GenerationConfig, PermissionMode};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,20 +35,25 @@ pub fn parse_agent_md(text: &str) -> anyhow::Result<AgentDefinition> {
         anyhow::bail!("Missing frontmatter start marker '---'");
     }
     let rest = &normalized[4..];
-    let end_idx = rest.find("\n---\n").or_else(|| {
-        if rest.contains("\n---") {
-            rest.find("\n---")
-        } else {
-            None
-        }
-    }).ok_or_else(|| {
-        anyhow::anyhow!("Missing frontmatter end marker '---'")
-    })?;
+    let end_idx = rest
+        .find("\n---\n")
+        .or_else(|| {
+            if rest.contains("\n---") {
+                rest.find("\n---")
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| anyhow::anyhow!("Missing frontmatter end marker '---'"))?;
     let frontmatter_str = &rest[..end_idx];
-    
+
     // Calculate the start of the body. If it matched "\n---\n", body starts end_idx + 5.
     // If it matched "\n---", check if there's a newline after it.
-    let marker_len = if rest[end_idx..].starts_with("\n---\n") { 5 } else { 4 };
+    let marker_len = if rest[end_idx..].starts_with("\n---\n") {
+        5
+    } else {
+        4
+    };
     let body = &rest[end_idx + marker_len..];
 
     let fm: AgentFrontmatter = serde_yaml::from_str(frontmatter_str)
@@ -89,7 +94,11 @@ pub fn to_agent_md(def: &AgentDefinition) -> String {
     if !frontmatter_str.ends_with('\n') {
         frontmatter_str.push('\n');
     }
-    format!("---\n{}---\n\n{}\n", frontmatter_str, def.system_prompt.trim())
+    format!(
+        "---\n{}---\n\n{}\n",
+        frontmatter_str,
+        def.system_prompt.trim()
+    )
 }
 
 #[cfg(test)]
@@ -125,12 +134,18 @@ You are a coding specialist. Always write clean and documented Rust code.
         assert_eq!(def.description, "A specialist coding agent");
         assert_eq!(def.recommended_model.as_deref(), Some("deepseek-coder"));
         assert_eq!(def.tools_blocked, vec!["web_fetch".to_string()]);
-        assert_eq!(def.conversation_starters, vec!["How do I write a fast parser?".to_string()]);
+        assert_eq!(
+            def.conversation_starters,
+            vec!["How do I write a fast parser?".to_string()]
+        );
         assert_eq!(def.permission_mode, PermissionMode::Plan);
         assert_eq!(def.max_iterations, Some(30));
         assert_eq!(def.generation.temperature, Some(0.7));
         assert_eq!(def.generation.enable_thinking, Some(true));
-        assert_eq!(def.system_prompt, "You are a coding specialist. Always write clean and documented Rust code.");
+        assert_eq!(
+            def.system_prompt,
+            "You are a coding specialist. Always write clean and documented Rust code."
+        );
 
         let serialized = to_agent_md(&def);
         let round_tripped = parse_agent_md(&serialized).unwrap();
@@ -138,7 +153,10 @@ You are a coding specialist. Always write clean and documented Rust code.
         assert_eq!(round_tripped.description, def.description);
         assert_eq!(round_tripped.recommended_model, def.recommended_model);
         assert_eq!(round_tripped.tools_blocked, def.tools_blocked);
-        assert_eq!(round_tripped.conversation_starters, def.conversation_starters);
+        assert_eq!(
+            round_tripped.conversation_starters,
+            def.conversation_starters
+        );
         assert_eq!(round_tripped.system_prompt, def.system_prompt);
     }
 }

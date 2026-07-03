@@ -36,10 +36,7 @@ pub fn parse_folders(body: &str) -> Result<Vec<SyncFolder>, String> {
             .and_then(|s| s.as_str())
             .ok_or_else(|| "slug entry missing 'slug' field".to_string())?
             .to_string();
-        let sessions = entry
-            .get("sessions")
-            .and_then(|s| s.as_u64())
-            .unwrap_or(0);
+        let sessions = entry.get("sessions").and_then(|s| s.as_u64()).unwrap_or(0);
         folders.push(SyncFolder { slug, sessions });
     }
     Ok(folders)
@@ -68,10 +65,7 @@ pub fn parse_sessions(body: &str) -> Result<Vec<SyncSessionInfo>, String> {
             .get("updatedAt")
             .and_then(|s| s.as_str())
             .map(str::to_string);
-        let size_bytes = entry
-            .get("sizeBytes")
-            .and_then(|s| s.as_u64())
-            .unwrap_or(0);
+        let size_bytes = entry.get("sizeBytes").and_then(|s| s.as_u64()).unwrap_or(0);
         sessions.push(SyncSessionInfo {
             id,
             title,
@@ -229,7 +223,8 @@ mod tests {
 
     #[test]
     fn parse_folders_parses_server_json() {
-        let json = r#"{"slugs":[{"slug":"my-project","sessions":3},{"slug":"alpha","sessions":0}]}"#;
+        let json =
+            r#"{"slugs":[{"slug":"my-project","sessions":3},{"slug":"alpha","sessions":0}]}"#;
         let folders = parse_folders(json).unwrap();
         assert_eq!(folders.len(), 2);
         assert_eq!(folders[0].slug, "my-project");

@@ -1,6 +1,6 @@
-pub mod xlsx;
 pub mod docx;
 pub mod pdf;
+pub mod xlsx;
 
 /// Outcome of converting a document to text.
 #[derive(Debug, PartialEq)]
@@ -46,11 +46,7 @@ pub fn convert(bytes: &[u8], filename: &str) -> ConvertOutcome {
 /// Convert CSV bytes to a Markdown table (first row = header).
 fn csv_to_markdown_table(bytes: &[u8]) -> anyhow::Result<String> {
     let mut reader = csv::Reader::from_reader(bytes);
-    let headers: Vec<String> = reader
-        .headers()?
-        .iter()
-        .map(|h| h.to_string())
-        .collect();
+    let headers: Vec<String> = reader.headers()?.iter().map(|h| h.to_string()).collect();
 
     let mut rows: Vec<Vec<String>> = Vec::new();
     for result in reader.records() {
@@ -93,9 +89,18 @@ mod tests {
 
     #[test]
     fn md_and_txt_passthrough() {
-        assert_eq!(convert(b"# Hi", "a.md"), ConvertOutcome::Text("# Hi".to_string()));
-        assert_eq!(convert(b"hello", "b.txt"), ConvertOutcome::Text("hello".to_string()));
-        assert_eq!(convert(b"# X", "c.markdown"), ConvertOutcome::Text("# X".to_string()));
+        assert_eq!(
+            convert(b"# Hi", "a.md"),
+            ConvertOutcome::Text("# Hi".to_string())
+        );
+        assert_eq!(
+            convert(b"hello", "b.txt"),
+            ConvertOutcome::Text("hello".to_string())
+        );
+        assert_eq!(
+            convert(b"# X", "c.markdown"),
+            ConvertOutcome::Text("# X".to_string())
+        );
     }
 
     #[test]
