@@ -41,6 +41,15 @@ COPY crates/blazer-client/Cargo.toml   crates/blazer-client/Cargo.toml
 COPY crates/blazer-mcp/Cargo.toml      crates/blazer-mcp/Cargo.toml
 COPY crates/blazer-rag/Cargo.toml      crates/blazer-rag/Cargo.toml
 
+# blazer-core's `computer-use` feature depends on `mk` via a local sibling
+# path (`../../../mk`, the standalone mk CLI repo) for the TUI/desktop build.
+# blazer-server never activates that feature, but Cargo still needs to
+# resolve every dependency's manifest during `cargo fetch` regardless of
+# feature activation — and there's no `mk` sibling inside this build context.
+# Strip the optional dep here, server-build-only, same trick as above.
+RUN sed -i '/^mk = /d' crates/blazer-core/Cargo.toml \
+    && sed -i 's/computer-use = \["mk", "image"\]/computer-use = ["image"]/' crates/blazer-core/Cargo.toml
+
 # Stubs para que cargo fetch funcione sin el código real
 RUN mkdir -p \
     crates/blazer-common/src \
