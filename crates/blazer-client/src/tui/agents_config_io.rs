@@ -189,26 +189,12 @@ fn profiles_from_doc(doc: &DocumentMut) -> Vec<ProfileEntry> {
     out
 }
 
-/// Load profiles from disk. If the file does not exist, returns an empty
-/// list (instead of an error) — this is the common first-run case.
-pub fn load_profiles_from_config() -> Result<Vec<ProfileEntry>, AgentsConfigError> {
-    load_profiles_from_path(&config_path())
-}
-
 pub fn load_profiles_from_path(path: &Path) -> Result<Vec<ProfileEntry>, AgentsConfigError> {
     if !path.exists() {
         return Ok(Vec::new());
     }
     let text = std::fs::read_to_string(path)?;
     parse_profiles_from_str(&text)
-}
-
-/// Append a new `[agents.<name>]` section. If the file doesn't yet exist,
-/// creates the parent directory and writes a fresh document.
-pub fn append_profile_to_config(profile: &NewProfile) -> Result<PathBuf, AgentsConfigError> {
-    let path = config_path();
-    append_profile_to_path(&path, profile)?;
-    Ok(path)
 }
 
 pub fn append_profile_to_path(path: &Path, profile: &NewProfile) -> Result<(), AgentsConfigError> {
@@ -276,12 +262,6 @@ fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
     let tmp = path.with_extension("toml.tmp");
     std::fs::write(&tmp, contents)?;
     std::fs::rename(&tmp, path)
-}
-
-pub fn remove_profile_from_config(name: &str) -> Result<PathBuf, AgentsConfigError> {
-    let path = config_path();
-    remove_profile_from_path(&path, name)?;
-    Ok(path)
 }
 
 pub fn remove_profile_from_path(path: &Path, name: &str) -> Result<(), AgentsConfigError> {

@@ -78,69 +78,6 @@ pub fn try_copy_to_clipboard(text: &str) -> bool {
     false
 }
 
-/// Try to read an image from the clipboard and save it to a temp file.
-pub fn try_paste_image_from_clipboard() -> Option<String> {
-    #[cfg(target_os = "windows")]
-    {
-        // Use Win32 API via arboard — avoids PowerShell subprocess that corrupts raw-mode terminal
-        if let Ok(mut clipboard) = arboard::Clipboard::new() {
-            if let Ok(img_data) = clipboard.get_image() {
-                let temp = std::env::var("TEMP").unwrap_or_else(|_| "C:\\Temp".to_string());
-                let dest = format!("{}\\blazer-paste-{}.png", temp, uuid::Uuid::new_v4());
-                let img = image::RgbaImage::from_raw(
-                    img_data.width as u32,
-                    img_data.height as u32,
-                    img_data.bytes.into_owned(),
-                )?;
-                img.save(&dest).ok()?;
-                return Some(dest);
-            }
-        }
-        return None;
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        for (program, args, ext) in &[
-            ("wl-paste", vec!["--type", "image/png"], "png"),
-            (
-                "xclip",
-                vec!["-selection", "clipboard", "-t", "image/png", "-o"],
-                "png",
-            ),
-        ] {
-            if let Ok(out) = std::process::Command::new(program)
-                .args(args)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .output()
-            {
-                if out.status.success() && !out.stdout.is_empty() {
-                    let path = format!("/tmp/blazer-paste-{}.{}", uuid::Uuid::new_v4(), ext);
-                    if std::fs::write(&path, &out.stdout).is_ok() {
-                        return Some(path);
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let path = format!("/tmp/blazer-paste-{}.png", uuid::Uuid::new_v4());
-        if std::process::Command::new("pngpaste")
-            .arg(&path)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-        {
-            return Some(path);
-        }
-    }
-
-    None
-}
-
 pub fn try_paste_from_clipboard() -> Option<String> {
     #[cfg(target_os = "windows")]
     {

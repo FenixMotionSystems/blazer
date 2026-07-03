@@ -15,22 +15,9 @@ const DEFAULT_UNDECLARED_CONTEXT_FLOOR: usize = 8192;
 /// The declared context for an active model, in precedence order (excluding the
 /// env escape-hatch, which the caller applies first):
 ///   1. user/server per-model map value (`map`)
-///   2. server-provided already-resolved context (`server_ctx`, server mode)
-/// Returns None when nothing declares it → the UI must prompt. Pure.
-pub(crate) fn declared_context_for(
-    server_ctx: Option<usize>,
-    map: &std::collections::BTreeMap<String, u32>,
-    model: &str,
-) -> Option<usize> {
-    if let Some(v) = resolve_context_from_map(map, model) {
-        return Some(v);
-    }
-    server_ctx.filter(|v| *v > 0)
-}
-
-/// Like `declared_context_for`, but the server-provided context only counts when
-/// it is a REAL per-model value, not the generic fallback (`server_is_default`).
-/// User-declared map values always win. Pure — unit-tested.
+///   2. server-provided context — only when it's a REAL per-model value, not
+///      the generic fallback (`server_is_default`)
+/// Returns None when nothing declares it → the UI must prompt. Pure — unit-tested.
 pub(crate) fn declared_context_for_with_default(
     server_ctx: Option<usize>,
     server_is_default: bool,
@@ -375,24 +362,6 @@ mod context_resolution_tests {
         let mut m = BTreeMap::new();
         m.insert("x".to_string(), 0u32);
         assert_eq!(resolve_context_from_map(&m, "x"), None);
-    }
-
-    #[test]
-    fn undeclared_when_no_source_has_model() {
-        assert_eq!(
-            super::declared_context_for(None, &Default::default(), "any-model"),
-            None
-        );
-        let mut m = std::collections::BTreeMap::new();
-        m.insert("any-model".to_string(), 4096u32);
-        assert_eq!(
-            super::declared_context_for(None, &m, "any-model"),
-            Some(4096)
-        );
-        assert_eq!(
-            super::declared_context_for(Some(1_048_576), &Default::default(), "x"),
-            Some(1_048_576)
-        );
     }
 
     #[test]

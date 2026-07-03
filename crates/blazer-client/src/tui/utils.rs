@@ -111,7 +111,6 @@ pub fn build_ask_message(profile: &str, question: &str) -> String {
     )
 }
 
-pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 16_384;
 pub const READ_ONLY_TOOL_PREVIEW_LINES: usize = 32;
 pub const GENERIC_TOOL_PREVIEW_LINES: usize = 8;
 pub const COMPACTION_RESPONSE_MAX_TOKENS: u32 = 1_800;

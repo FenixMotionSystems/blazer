@@ -159,16 +159,6 @@ impl AgentFormField {
         Self::ALL[(idx + n - 1) % n]
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Name => "Name",
-            Self::Base => "Base",
-            Self::Provider => "Provider",
-            Self::Description => "Description",
-            Self::SystemPrompt => "System prompt",
-            Self::MaxIterations => "Max iterations",
-        }
-    }
 }
 
 #[derive(Clone, Debug)]

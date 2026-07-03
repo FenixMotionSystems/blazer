@@ -220,13 +220,6 @@ fn normalize_path(path: &Path) -> anyhow::Result<PathBuf> {
     Ok(normalized)
 }
 
-fn path_is_within(path: &Path, root: &Path) -> bool {
-    match (normalize_path(path), normalize_path(root)) {
-        (Ok(path), Ok(root)) => path.starts_with(root),
-        _ => false,
-    }
-}
-
 fn resolve_policy_path(raw: &str, policy: &HostPathPolicy) -> anyhow::Result<PathBuf> {
     let raw_path = PathBuf::from(raw);
     let path = if raw_path.is_absolute() {

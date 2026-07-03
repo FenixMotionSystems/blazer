@@ -888,24 +888,6 @@ impl OpenAiCompatClient {
         format!("{}/props", self.config.base_url.trim_end_matches('/'))
     }
 
-    /// Probe `/props` once and cache the result. Best-effort: any failure
-    /// (non-llama.cpp endpoint, network error, non-JSON) yields default caps
-    /// (`is_llamacpp = false`), so cloud endpoints fall through to the OpenAI path.
-    async fn reasoning_caps(&self) -> crate::reasoning::ReasoningCaps {
-        self.reasoning_caps
-            .get_or_init(|| async {
-                match self.http.get(self.props_url()).send().await {
-                    Ok(resp) => match resp.text().await {
-                        Ok(body) => crate::reasoning::parse_props_caps(&body),
-                        Err(_) => crate::reasoning::ReasoningCaps::default(),
-                    },
-                    Err(_) => crate::reasoning::ReasoningCaps::default(),
-                }
-            })
-            .await
-            .clone()
-    }
-
     fn reasoning_effort_for_model(&self, model: &str) -> Option<String> {
         // "none" explicitly disables reasoning — don't fall through to model defaults.
         // Empty/absent means "use model defaults".
