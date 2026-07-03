@@ -588,6 +588,29 @@ async fn run_coder_job_pipeline(
     .map(|s| s.trim().to_string())
     .filter(|s| s.starts_with("http"));
 
+    // When no PR was found, tell the two very different cases apart: the agent
+    // genuinely had nothing to propose (no commits ahead of base) vs. it made
+    // real commits but never got as far as opening a PR (auth/push/`gh` failure).
+    // Both used to produce the exact same generic message, which read as
+    // misleading on jobs that had actually done real work.
+    let commits_ahead: Option<usize> = if pr_url.is_none() {
+        crate::runner::exec_in_workspace(
+            &base_url,
+            &ws_id,
+            "git_lab",
+            &format!(
+                "cd {} && git rev-list --count {}..HEAD 2>/dev/null || true",
+                sq(&repo_dir.to_string_lossy()),
+                sq(&base_branch)
+            ),
+        )
+        .await
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    } else {
+        None
+    };
+
     {
         let mut w = state.coder_manager.jobs.write().await;
         if let Some(j) = w.get_mut(&job_id) {
@@ -603,12 +626,26 @@ async fn run_coder_job_pipeline(
     if let Some(url) = &pr_url {
         let _ = progress_tx.send(format!("[pr] {url}"));
     } else {
-        let _ = progress_tx.send(
-            "[done] El agente terminó. (No detecté una PR abierta — revisa el log o el workspace.)"
-                .to_string(),
-        );
+        let _ = progress_tx.send(no_pr_message(commits_ahead));
     }
     Ok(())
+}
+
+/// Message shown when the pipeline found no PR. `commits_ahead` is the number
+/// of commits the agent's branch has over the base branch, when we could
+/// determine it — distinguishing "genuinely nothing to propose" from "made
+/// real commits but didn't get as far as opening a PR" (auth/push/`gh`
+/// failure). `None` means the `git rev-list` check itself failed or didn't
+/// parse — falls back to the old generic message rather than guessing.
+fn no_pr_message(commits_ahead: Option<usize>) -> String {
+    match commits_ahead {
+        Some(0) => "[done] El agente terminó sin proponer cambios (no hay commits nuevos sobre la rama base).".to_string(),
+        Some(n) => format!(
+            "[done] El agente terminó con {n} commit(s) en la rama, pero no detecté una PR abierta — revisa el log o el workspace."
+        ),
+        None => "[done] El agente terminó. (No detecté una PR abierta — revisa el log o el workspace.)"
+            .to_string(),
+    }
 }
 
 /// Build the `(key, value)` for a single `GIT_CONFIG_*` entry that injects a
@@ -763,5 +800,27 @@ mod tests {
         // leak verbatim (it's base64'd inside the Basic blob).
         assert!(!value.contains("@github.com"));
         assert!(!value.contains("ghp_secret123"));
+    }
+
+    // Regression for A4 ("Coder no detecta 'sin cambios'"): a missing PR used to
+    // produce the exact same generic message whether the agent genuinely had
+    // nothing to propose or had made real commits that never became a PR.
+    #[test]
+    fn no_pr_message_distinguishes_no_commits_from_unopened_pr() {
+        assert_eq!(
+            no_pr_message(Some(0)),
+            "[done] El agente terminó sin proponer cambios (no hay commits nuevos sobre la rama base)."
+        );
+        let with_commits = no_pr_message(Some(3));
+        assert!(with_commits.contains("3 commit(s)"), "{with_commits}");
+        assert!(!with_commits.contains("sin proponer cambios"), "{with_commits}");
+    }
+
+    #[test]
+    fn no_pr_message_falls_back_to_generic_when_commit_count_unknown() {
+        assert_eq!(
+            no_pr_message(None),
+            "[done] El agente terminó. (No detecté una PR abierta — revisa el log o el workspace.)"
+        );
     }
 }
