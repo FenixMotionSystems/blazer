@@ -449,7 +449,7 @@ fn format_snapshot_summary(s: &blazer_core::Snapshot, mi: usize) -> String {
 /// Render the `/revert` modal — either the list of snapshots or the
 /// confirmation step when an item has been selected.
 pub fn render_revert_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
-    let area = centered_rect(70, 70, f.size());
+    let area = centered_rect(70, 70, f.area());
     app.modal_rendered_area = Some(area);
 
     let modal = match app.modal.as_ref() {
@@ -954,7 +954,7 @@ pub enum ProviderPickerSource {
 }
 
 pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
-    let area = centered_rect(60, 60, f.size());
+    let area = centered_rect(60, 60, f.area());
     app.modal_rendered_area = Some(area);
 
     let modal = match app.modal.as_mut() {
@@ -1043,7 +1043,7 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 }
 
 pub fn render_effort_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
-    let area = centered_rect(50, 45, f.size());
+    let area = centered_rect(50, 45, f.area());
     app.modal_rendered_area = Some(area);
 
     let modal = match app.modal.as_mut() {
@@ -1131,7 +1131,7 @@ pub fn render_effort_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 }
 
 pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
-    let area = centered_rect(70, 70, f.size());
+    let area = centered_rect(70, 70, f.area());
     app.modal_rendered_area = Some(area);
     let lang = app.lang.clone();
 
@@ -1397,7 +1397,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
 }
 
 pub fn render_provider_custom_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
-    let area = centered_rect(70, 72, f.size());
+    let area = centered_rect(70, 72, f.area());
     app.modal_rendered_area = Some(area);
 
     let modal = match app.modal.as_mut() {
@@ -1562,7 +1562,7 @@ pub fn render_provider_custom_modal(f: &mut Frame, app: &mut App, theme: &Theme)
 const SESSION_SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 
 pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
-    let area = centered_rect(80, 80, f.size());
+    let area = centered_rect(80, 80, f.area());
     app.modal_rendered_area = Some(area);
     let lang = app.lang.clone();
 
@@ -1712,7 +1712,7 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
 }
 
 pub fn render_mcp_action_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
-    let area = centered_rect(60, 50, f.size());
+    let area = centered_rect(60, 50, f.area());
     app.modal_rendered_area = Some(area);
 
     let modal = match app.modal.as_mut() {
@@ -1788,7 +1788,7 @@ pub fn render_mcp_action_picker_modal(f: &mut Frame, app: &mut App, theme: &Them
 }
 
 pub fn render_mcp_registry_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
-    let area = centered_rect(80, 80, f.size());
+    let area = centered_rect(80, 80, f.area());
     app.modal_rendered_area = Some(area);
 
     let modal = match app.modal.as_mut() {
@@ -1901,7 +1901,7 @@ pub fn render_image_preview_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         _ => return,
     };
 
-    let size = f.size();
+    let size = f.area();
 
     // Detect image protocol to determine capabilities.
     // `from_termios()` is Unix-only (queries the tty via rustix); on Windows fall
@@ -2210,7 +2210,7 @@ mod revert_modal_tests {
 }
 
 pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
-    let area = centered_rect(70, 60, f.size());
+    let area = centered_rect(70, 60, f.area());
     app.modal_rendered_area = Some(area);
 
     let modal = match app.modal.as_mut() {
@@ -2297,7 +2297,7 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 }
 
 pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
-    let area = centered_rect(70, 80, f.size());
+    let area = centered_rect(70, 80, f.area());
     app.modal_rendered_area = Some(area);
 
     let modal = match app.modal.as_mut() {
@@ -2433,7 +2433,7 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 }
 
 pub fn render_agent_delete_confirm_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
-    let area = centered_rect(50, 25, f.size());
+    let area = centered_rect(50, 25, f.area());
     app.modal_rendered_area = Some(area);
 
     let name = match app.modal.as_ref() {
@@ -2526,7 +2526,7 @@ fn sync_diff_tag_label(
 pub fn render_sync_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     use crate::tui::app_sync_modal::SyncScreen;
 
-    let area = centered_rect(70, 75, f.size());
+    let area = centered_rect(70, 75, f.area());
     app.modal_rendered_area = Some(area);
 
     let modal = match app.modal.as_ref() {

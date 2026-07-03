@@ -426,10 +426,10 @@ pub fn render_mode_popup(f: &mut Frame, _input_area: Rect, app: &mut App, theme:
     ];
 
     let menu_height = (modes.len() + 2) as u16;
-    let menu_width = 52u16.min(f.size().width);
+    let menu_width = 52u16.min(f.area().width);
 
     // Position it at the bottom left, above the mode indicator in status bar
-    let menu_y = f.size().height.saturating_sub(menu_height + 1);
+    let menu_y = f.area().height.saturating_sub(menu_height + 1);
     let menu_area = Rect::new(0, menu_y, menu_width, menu_height);
 
     f.render_widget(Clear, menu_area);

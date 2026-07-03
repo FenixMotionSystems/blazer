@@ -200,7 +200,7 @@ mod diff_parse_tests {
 
 /// Render tool modal with diff view.
 pub fn render_tool_modal(f: &mut ratatui::Frame, app: &App, modal: &ToolModal, theme: &Theme) {
-    let area = f.size();
+    let area = f.area();
 
     let modal_width = (area.width as f32 * 0.85) as u16;
     let modal_height = (area.height as f32 * 0.8) as u16;

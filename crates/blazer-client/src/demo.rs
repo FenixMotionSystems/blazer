@@ -84,7 +84,7 @@ pub async fn run_demo<B: Backend>(terminal: &mut Terminal<B>) -> Result<()> {
                     Constraint::Length(5), // Input area
                     Constraint::Length(1), // Bottom status
                 ])
-                .split(f.size());
+                .split(f.area());
 
             // Top bar
             let top_text = "CODEX • Demo Mode • Press Ctrl+C to quit";

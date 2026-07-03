@@ -44,7 +44,7 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     }
 
     // -4 = 2 border chars + 2 for the "> " prefix
-    let available_input_width = f.size().width.saturating_sub(4) as usize;
+    let available_input_width = f.area().width.saturating_sub(4) as usize;
     let session_input = app
         .active_session()
         .map_or(String::new(), |s| s.input.clone());
@@ -68,7 +68,7 @@ pub fn ui(f: &mut Frame, app: &mut App) {
             Constraint::Length(input_height),
             Constraint::Length(1),
         ])
-        .split(f.size());
+        .split(f.area());
 
     // For SubAgentFull: show the sub-agent's session info in the standard topbar.
     let original_active = app.active_session_id.clone();
@@ -155,7 +155,7 @@ fn render_swarm_spawn_approval_modal(f: &mut Frame, app: &App, theme: &crate::tu
         _ => return,
     };
 
-    let area = centered_rect(60, 60, f.size());
+    let area = centered_rect(60, 60, f.area());
 
     let block = Block::default()
         .title(" Swarm Spawn Approval ")

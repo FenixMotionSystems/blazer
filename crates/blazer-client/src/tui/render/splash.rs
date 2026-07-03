@@ -11,7 +11,7 @@ use ratatui::{
 };
 
 pub fn render_startup(f: &mut Frame, app: &App, theme: &Theme) {
-    let area = f.size();
+    let area = f.area();
     let bg = theme.bg;
 
     // Matrix rain background
