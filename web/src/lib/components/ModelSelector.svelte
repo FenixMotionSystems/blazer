@@ -363,11 +363,14 @@
           </div>
         </div>
 
-        {#if note}
-          <div class="selector-note" class:note-ok={noteKind === 'ok'} class:note-error={noteKind === 'error'}>
-            {note}
-          </div>
-        {/if}
+        <div
+          class="selector-note"
+          class:is-visible={!!note}
+          class:note-ok={noteKind === 'ok'}
+          class:note-error={noteKind === 'error'}
+        >
+          {note}
+        </div>
       </div>
     </div>
   {/if}
@@ -806,10 +809,25 @@
 }
 
 .selector-note {
+  /* Always in the layout (never conditionally mounted) so it reserves a
+     stable min-height. Otherwise its appearance/disappearance changes the
+     modal's total height, and since the overlay centers the modal via flex,
+     that recenters the whole thing right as `busy` flips back to false and
+     the model buttons re-enable — shifting rows out from under a click that
+     was already in flight. */
+  min-height: 20px;
+  box-sizing: border-box;
   border-radius: 14px;
-  border: 1px solid var(--border);
+  border: 1px solid transparent;
   padding: 10px 12px;
   color: var(--text-2);
+  background: transparent;
+  visibility: hidden;
+}
+
+.selector-note.is-visible {
+  visibility: visible;
+  border-color: var(--border);
   background: rgba(255,255,255,0.02);
 }
 
