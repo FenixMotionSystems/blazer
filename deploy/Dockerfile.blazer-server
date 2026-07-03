@@ -70,6 +70,12 @@ RUN cargo fetch
 
 # Copiar el código fuente real y compilar
 COPY crates/ crates/
+# `COPY crates/ crates/` trae blazer-core/Cargo.toml tal cual está en el repo,
+# pisando el sed de más arriba (ese solo sobrevivía hasta `cargo fetch`). Hay
+# que repetirlo aquí, justo antes del build real, o vuelve a fallar con la
+# misma dependencia `mk` inalcanzable.
+RUN sed -i '/^mk = /d' crates/blazer-core/Cargo.toml \
+    && sed -i 's/computer-use = \["mk", "image"\]/computer-use = ["image"]/' crates/blazer-core/Cargo.toml
 # Los crates `include_str!` recursos desde ../../prompts/
 COPY prompts/ prompts/
 # Paralelismo de compilación configurable. Por defecto 1 (seguro en hosts con
