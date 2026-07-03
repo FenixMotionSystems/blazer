@@ -1,4 +1,4 @@
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
@@ -526,7 +526,7 @@ async fn resolve_cwd(
 }
 
 fn build_workspace_command(command: &str) -> Command {
-    let mut cmd = match ShellKind::detect() {
+    let cmd = match ShellKind::detect() {
         ShellKind::Pwsh => {
             let mut c = Command::new("pwsh");
             c.args(["-NoProfile", "-NonInteractive", "-Command", command]);

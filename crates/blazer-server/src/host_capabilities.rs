@@ -922,11 +922,11 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
         .get("attachmentsDir")
         .and_then(|value| value.as_str())
         .unwrap_or("not yet assigned");
-    let scratch_dir = workspace
+    let _scratch_dir = workspace
         .get("scratchDir")
         .and_then(|value| value.as_str())
         .unwrap_or("not yet assigned");
-    let logs_dir = workspace
+    let _logs_dir = workspace
         .get("logsDir")
         .and_then(|value| value.as_str())
         .unwrap_or("not yet assigned");

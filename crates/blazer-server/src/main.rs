@@ -7,12 +7,12 @@ use anyhow::Result;
 use axum::{
     extract::{
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
-        DefaultBodyLimit, Json, Multipart, Path, Query, State,
+        DefaultBodyLimit, Json, Query, State,
     },
     http::StatusCode,
     middleware,
     response::IntoResponse,
-    routing::{delete, get, post, put},
+    routing::{delete, get, post},
     Router,
 };
 use blazer_common::llm::{
@@ -21,12 +21,12 @@ use blazer_common::llm::{
 };
 use blazer_common::{
     build_memory_prompt_with_roots, build_system_prompt_with_options, ClientContext, ClientMessage,
-    ClientSurface, FimRequest, FimResponse, MemoryRoot, MemoryScope, PromptExecutionMode,
+    ClientSurface, MemoryRoot, MemoryScope, PromptExecutionMode,
     PromptProfile, PromptWorkload, ServerMessage, ToolType,
 };
 use blazer_core::lsp::hook::LspDiagnosticsHook;
 use blazer_core::{
-    find_project_root, load_protocol_session, load_protocol_sessions, run_git,
+    load_protocol_session, load_protocol_sessions, run_git,
     sanitize_session_preview, sanitize_session_title, session_has_locked_title, AgentBuilder,
     AgentMessage, PermissionMode, SessionStore, WorkspaceChangeHook, Worktree, WorktreeManager,
     WorktreeStatus,
@@ -71,17 +71,13 @@ use auth_handlers::{
     auth_login_handler, auth_me_handler, auth_refresh_handler, auth_setup_handler,
     auth_status_handler, create_api_key_handler, delete_api_key_handler, list_api_keys_handler,
 };
-use backend::{
-    AddProviderRequest, BackendManager, RefreshModelsRequest, SelectBackendRequest,
-    UpdateBackendRequest, UpdateBackendRoutesRequest,
-};
+use backend::BackendManager;
 use backend_handlers::{
-    add_provider_handler, backend_complete_handler, backend_handler, backend_title_handler,
-    build_candidate_models, capabilities_handler, delete_exa_key_handler, get_exa_key_handler,
+    add_provider_handler, backend_complete_handler, backend_handler, backend_title_handler, capabilities_handler, delete_exa_key_handler, get_exa_key_handler,
     health_handler, provider_catalog_handler, provider_models_handler, refresh_models_handler,
     remove_model_handler, remove_provider_handler, select_backend_handler, set_exa_key_handler,
     set_model_context_handler, tool_schema_handler, tools_handler, update_backend_handler,
-    update_backend_routes_handler, WorkloadCapability,
+    update_backend_routes_handler,
 };
 use blazer_mcp::McpDetectionHook;
 use config::Config;
@@ -90,9 +86,8 @@ use file_handlers::{
     publish_artifact_handler, upload_files_handler,
 };
 use files::{
-    attachment_context_note, current_workspace_id, ensure_session_workspace, global_memory_dir,
-    list_session_artifacts, list_session_files, load_session_artifact, load_session_file,
-    platform_memory_dir, publish_artifact, repo_worktree_dir, save_base64_uploads, save_uploads,
+    attachment_context_note, current_workspace_id, ensure_session_workspace, global_memory_dir, list_session_files, load_session_file,
+    platform_memory_dir, repo_worktree_dir, save_base64_uploads,
     session_workspace_dir, workspace_memory_dir, workspace_sessions_dir,
 };
 use host_capabilities::{
@@ -100,10 +95,10 @@ use host_capabilities::{
     build_host_capabilities_prompt_hint,
 };
 use mcp_handlers::{
-    active_mcp_manager, build_mcp_server_view, mcp_config_path_handler, mcp_config_path_string,
+    mcp_config_path_handler,
     mcp_config_remove_handler, mcp_config_upsert_handler, mcp_connect_handler,
     mcp_disconnect_handler, mcp_overview_handler, mcp_prompts_handler, mcp_registry_handler,
-    mcp_reload_handler, mcp_resources_handler, mcp_restart_handler, reload_mcp_manager_from_disk,
+    mcp_reload_handler, mcp_resources_handler, mcp_restart_handler,
 };
 use ocr_handlers::{
     fim_handler, glmocr_parse, ocr_handler, remote_tool_execute_handler, stage_pdf_for_glmocr,

@@ -333,7 +333,7 @@ pub async fn memory_index(args: &Value, manifest: Option<&str>) -> Result<String
     };
 
     // Helper to fetch remote index for a scope
-    let fetch_remote_index = |scope: &str| -> Option<serde_json::Value> {
+    let _fetch_remote_index = |scope: &str| -> Option<serde_json::Value> {
         let remote = remote.as_ref()?;
         if !is_remote_scope(scope, &Some(remote.clone())) {
             return None;

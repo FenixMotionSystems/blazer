@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
 
 use crate::AppState;
 

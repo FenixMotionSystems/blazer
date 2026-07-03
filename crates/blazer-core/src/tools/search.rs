@@ -424,7 +424,7 @@ pub async fn tool_search_filtered(
         .and_then(|v| v.as_u64())
         .map(|value| value as usize);
 
-    let include_schema = args
+    let _include_schema = args
         .get("include_schema")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);

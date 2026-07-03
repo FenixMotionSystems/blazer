@@ -29,7 +29,7 @@ struct MdProvider {
 /// Resolve a base_url and wire protocol from the `npm` field when `api` is absent.
 /// models.dev omits `api` for providers that don't use an OpenAI-compatible endpoint
 /// (Anthropic, Google, etc.) — but the `npm` SDK package reveals the protocol.
-fn resolve_from_npm(npm: &str, id: &str) -> Option<(String, String)> {
+fn resolve_from_npm(npm: &str, _id: &str) -> Option<(String, String)> {
     // (base_url, provider_kind)
     let known: &[(&str, &str, &str)] = &[
         (

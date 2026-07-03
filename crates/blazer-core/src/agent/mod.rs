@@ -15,7 +15,6 @@ use helpers::{
     split_mcp_tool_reference, string_field, strip_model_internal_blocks, tool_name_field,
 };
 mod skill_reflection;
-pub(crate) use skill_reflection::{run_skill_reflection, SkillReflectionInput};
 mod builder;
 mod run_loop;
 pub use builder::AgentBuilder;
@@ -1285,7 +1284,7 @@ impl Agent {
             .workspace_dir
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        let main_provider = Arc::clone(&self.main_provider);
+        let _main_provider = Arc::clone(&self.main_provider);
         let running_ref = Arc::clone(&self.running_subagents);
         let parent_tx = self.parent_injection_tx.clone();
 
