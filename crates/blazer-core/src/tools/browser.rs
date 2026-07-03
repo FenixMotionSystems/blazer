@@ -339,7 +339,10 @@ pub mod session {
 
         #[test]
         fn no_reconnect_needed_when_session_active() {
-            assert_eq!(reconnect_url_decision(true, Some("http://localhost:9222")), None);
+            assert_eq!(
+                reconnect_url_decision(true, Some("http://localhost:9222")),
+                None
+            );
         }
 
         #[test]
@@ -634,9 +637,7 @@ pub mod session {
             let slot = slot_arc.lock().await;
             match slot.reconnect_url() {
                 None if slot.session.is_some() => return Ok(()),
-                None => {
-                    return Err(anyhow::anyhow!("No browser open. Use browser_open first."))
-                }
+                None => return Err(anyhow::anyhow!("No browser open. Use browser_open first.")),
                 Some(url) => (url.to_string(), slot.injection_tx.clone()),
             }
         };
@@ -682,8 +683,12 @@ pub async fn browser_open(
 
     let sess = if let Some(ref connect_url) = args.connect_url {
         // Connect to an existing Chrome instance
-        session::BrowserSession::connect(connect_url, injection_tx.clone(), Arc::clone(&session_arc))
-            .await?
+        session::BrowserSession::connect(
+            connect_url,
+            injection_tx.clone(),
+            Arc::clone(&session_arc),
+        )
+        .await?
     } else {
         // Launch a new browser instance
         session::BrowserSession::launch(
@@ -981,7 +986,7 @@ pub async fn browser_close(
     session::ensure_connected(&session_arc).await?;
     let mut slot = session_arc.lock().await;
     let mut sess = slot.session.take().unwrap(); // ensure_connected guarantees Some or returns Err
-    // Set closing flag before drop so handler task doesn't inject "user closed" message
+                                                 // Set closing flag before drop so handler task doesn't inject "user closed" message
     sess.closing.store(true, Ordering::Relaxed);
     sess.browser.close().await?;
     drop(sess);

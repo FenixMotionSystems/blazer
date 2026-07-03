@@ -145,42 +145,30 @@ pub async fn take_screenshot(args: serde_json::Value) -> anyhow::Result<String> 
         tokio::fs::create_dir_all(parent).await?;
     }
 
-    // xcap's `Monitor` holds a raw OS handle (`HMONITOR` on Windows) that is `!Send`,
-    // and the capture + downscale are blocking work. Confine all of it to a blocking
-    // thread; this future captures only `Send` data, so it stays `Send` and can be
-    // `tokio::spawn`ed. Holding a `Monitor` across an `.await` would make the whole
-    // future non-Send and break compilation on Windows.
+    // mk's screen capture is blocking and may hold raw OS handles internally.
+    // Confine capture + downscale to a blocking thread so this future stays Send.
     let capture_path = output_path.clone();
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        use xcap::Monitor;
+        let capture_path = capture_path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("Screenshot path is not valid UTF-8"))?
+            .to_string();
 
-        let monitors =
-            Monitor::all().map_err(|e| anyhow::anyhow!("Failed to list monitors: {}", e))?;
-        let monitor = monitors
-            .into_iter()
-            .find(|m| m.is_primary().unwrap_or(false))
-            .ok_or_else(|| anyhow::anyhow!("No primary monitor found"))?;
-
-        let image = monitor
-            .capture_image()
-            .map_err(|e| anyhow::anyhow!("Screenshot failed: {}", e))?;
-
-        // xcap writes a full-resolution PNG (with its own bundled image version).
-        image.save(&capture_path).map_err(|e| {
-            anyhow::anyhow!("Failed to save screenshot to {:?}: {}", capture_path, e)
-        })?;
+        // Delegate capture to mk so computer_use shares the same desktop-control
+        // stack as the standalone mk CLI.
+        mk::vision::capture_screen(&capture_path)?;
 
         // Cap to the vision pixel budget so we don't ship megapixels the model just
         // downsamples away. Decode with our `image` crate, downscale, overwrite.
         let raw = std::fs::read(&capture_path).map_err(|e| {
-            anyhow::anyhow!("Failed to read screenshot from {:?}: {}", capture_path, e)
+            anyhow::anyhow!("Failed to read screenshot from {}: {}", capture_path, e)
         })?;
         if let Ok((bytes, _, _)) = crate::tools::screenshot_util::downscale_to_pixel_budget(
             &raw,
             crate::tools::screenshot_util::MAX_SCREENSHOT_PIXELS,
         ) {
             std::fs::write(&capture_path, &bytes).map_err(|e| {
-                anyhow::anyhow!("Failed to write screenshot to {:?}: {}", capture_path, e)
+                anyhow::anyhow!("Failed to write screenshot to {}: {}", capture_path, e)
             })?;
         }
         Ok(())
@@ -196,121 +184,82 @@ pub async fn take_screenshot(args: serde_json::Value) -> anyhow::Result<String> 
 
 #[cfg(feature = "computer-use")]
 pub async fn mouse_move(args: serde_json::Value) -> anyhow::Result<String> {
-    use enigo::{Enigo, Mouse, Settings};
-
     let args: MouseMoveArgs =
         serde_json::from_value(args).map_err(|e| anyhow::anyhow!("Bad mouse_move args: {}", e))?;
 
-    let mut enigo = Enigo::new(&Settings::default())
-        .map_err(|e| anyhow::anyhow!("Enigo init failed: {}", e))?;
-    enigo
-        .move_mouse(args.x, args.y, enigo::Coordinate::Abs)
-        .map_err(|e| anyhow::anyhow!("mouse_move failed: {}", e))?;
+    let backend = mk::input::detect_backend()
+        .map_err(|e| anyhow::anyhow!("mk backend detection failed: {}", e))?;
+    let backend_name = backend.display_name().to_string();
+    backend
+        .mouse_move(args.x, args.y, 0)
+        .map_err(|e| anyhow::anyhow!("mk mouse_move via {} failed: {}", backend_name, e))?;
 
-    Ok(format!("Mouse moved to ({}, {})", args.x, args.y))
+    Ok(format!(
+        "Mouse moved to ({}, {}) via {}",
+        args.x, args.y, backend_name
+    ))
 }
 
 #[cfg(feature = "computer-use")]
 pub async fn mouse_click(args: serde_json::Value) -> anyhow::Result<String> {
-    use enigo::{Button, Enigo, Mouse, Settings};
-
     let args: MouseClickArgs =
         serde_json::from_value(args).map_err(|e| anyhow::anyhow!("Bad mouse_click args: {}", e))?;
 
     let button = match args.button.as_str() {
-        "right" => Button::Right,
-        "middle" => Button::Middle,
-        _ => Button::Left,
+        "left" | "right" | "middle" => args.button.as_str(),
+        other => {
+            return Err(anyhow::anyhow!(
+                "Unsupported mouse button '{}'. Expected left, right, or middle.",
+                other
+            ))
+        }
     };
 
-    let mut enigo = Enigo::new(&Settings::default())
-        .map_err(|e| anyhow::anyhow!("Enigo init failed: {}", e))?;
-    enigo
-        .move_mouse(args.x, args.y, enigo::Coordinate::Abs)
-        .map_err(|e| anyhow::anyhow!("mouse_move failed: {}", e))?;
-    enigo
-        .button(button, enigo::Direction::Click)
-        .map_err(|e| anyhow::anyhow!("mouse_click failed: {}", e))?;
+    let backend = mk::input::detect_backend()
+        .map_err(|e| anyhow::anyhow!("mk backend detection failed: {}", e))?;
+    let backend_name = backend.display_name().to_string();
+    backend
+        .mouse_click(args.x, args.y, button, 0)
+        .map_err(|e| anyhow::anyhow!("mk mouse_click via {} failed: {}", backend_name, e))?;
 
     Ok(format!(
-        "Clicked {} at ({}, {})",
-        args.button, args.x, args.y
+        "Clicked {} at ({}, {}) via {}",
+        args.button, args.x, args.y, backend_name
     ))
 }
 
 #[cfg(feature = "computer-use")]
 pub async fn key_press(args: serde_json::Value) -> anyhow::Result<String> {
-    use enigo::{Enigo, Key, Keyboard, Settings};
-
     let args: KeyPressArgs =
         serde_json::from_value(args).map_err(|e| anyhow::anyhow!("Bad key_press args: {}", e))?;
 
-    let mut enigo = Enigo::new(&Settings::default())
-        .map_err(|e| anyhow::anyhow!("Enigo init failed: {}", e))?;
+    let backend = mk::input::detect_backend()
+        .map_err(|e| anyhow::anyhow!("mk backend detection failed: {}", e))?;
+    let backend_name = backend.display_name().to_string();
+    backend
+        .press_key(&args.key)
+        .map_err(|e| anyhow::anyhow!("mk key_press via {} failed: {}", backend_name, e))?;
 
-    let parts: Vec<&str> = args.key.split('+').collect();
-    let mut modifiers: Vec<Key> = Vec::new();
-    for m in &parts[..parts.len().saturating_sub(1)] {
-        match m.to_lowercase().as_str() {
-            "ctrl" | "control" => modifiers.push(Key::Control),
-            "alt" => modifiers.push(Key::Alt),
-            "shift" => modifiers.push(Key::Shift),
-            "meta" | "super" | "win" => modifiers.push(Key::Meta),
-            unknown => return Err(anyhow::anyhow!("Unknown modifier key: '{}'", unknown)),
-        }
-    }
-
-    let main_key = parts.last().copied().unwrap_or("");
-    let key = parse_key(main_key);
-
-    for m in &modifiers {
-        enigo
-            .key(*m, enigo::Direction::Press)
-            .map_err(|e| anyhow::anyhow!("Failed to press modifier key: {}", e))?;
-    }
-    enigo
-        .key(key, enigo::Direction::Click)
-        .map_err(|e| anyhow::anyhow!("Failed to press key '{}': {}", args.key, e))?;
-    for m in modifiers.iter().rev() {
-        enigo
-            .key(*m, enigo::Direction::Release)
-            .map_err(|e| anyhow::anyhow!("Failed to release modifier key: {}", e))?;
-    }
-
-    Ok(format!("Key pressed: {}", args.key))
-}
-
-#[cfg(feature = "computer-use")]
-fn parse_key(s: &str) -> enigo::Key {
-    use enigo::Key;
-    match s.to_lowercase().as_str() {
-// Removed from this history: it came from another project and was rewritten later.
-        "space" => Key::Space,
-// Removed from this history: it came from another project and was rewritten later.
-        "home" => Key::Home,
-        "end" => Key::End,
-        "pageup" => Key::PageUp,
-        "pagedown" => Key::PageDown,
-// Removed from this history: it came from another project and was rewritten later.
-        other if other.len() == 1 => Key::Unicode(other.chars().next().unwrap()),
-        _ => Key::Unicode(s.chars().next().unwrap_or(' ')),
-    }
+    Ok(format!("Key pressed via {}: {}", backend_name, args.key))
 }
 
 #[cfg(feature = "computer-use")]
 pub async fn type_text(args: serde_json::Value) -> anyhow::Result<String> {
-    use enigo::{Enigo, Keyboard, Settings};
-
     let args: TypeTextArgs =
         serde_json::from_value(args).map_err(|e| anyhow::anyhow!("Bad type_text args: {}", e))?;
 
-    let mut enigo = Enigo::new(&Settings::default())
-        .map_err(|e| anyhow::anyhow!("Enigo init failed: {}", e))?;
-    enigo
-        .text(&args.text)
-        .map_err(|e| anyhow::anyhow!("type_text failed: {}", e))?;
+    let backend = mk::input::detect_backend()
+        .map_err(|e| anyhow::anyhow!("mk backend detection failed: {}", e))?;
+    let backend_name = backend.display_name().to_string();
+    backend
+        .type_text(&args.text)
+        .map_err(|e| anyhow::anyhow!("mk type_text via {} failed: {}", backend_name, e))?;
 
-    Ok(format!("Typed {} chars", args.text.len()))
+    Ok(format!(
+        "Typed {} chars via {}",
+        args.text.chars().count(),
+        backend_name
+    ))
 }
 
 // ─── Stubs for when feature is not enabled ───────────────────────────────

@@ -38,6 +38,9 @@ fn is_canvas_tool(tool: &ToolType) -> bool {
     matches!(tool, ToolType::Canvas | ToolType::CanvasEdit)
 }
 
+const COMPUTER_USE_SKILL: &str = include_str!("prompts/computer-use.md");
+const BROWSER_USE_SKILL: &str = include_str!("prompts/browser-use.md");
+
 fn default_prompt_tools(surface: Option<&str>, workload: Option<PromptWorkload>) -> Vec<ToolType> {
     ToolType::all()
         .iter()
@@ -128,6 +131,10 @@ fn should_expose_in_prompt(
             | ToolType::BrowserResize
             | ToolType::BrowserConsole
             | ToolType::BrowserClose
+            | ToolType::BrowserSnapshot
+            | ToolType::BrowserClickAx
+            | ToolType::BrowserWaitFor
+            | ToolType::BrowserNetwork
             | ToolType::Canvas
             | ToolType::CanvasEdit
             | ToolType::UpdateAgentDraft
@@ -273,6 +280,7 @@ Rules for `canvas_edit`:
     } else {
         ""
     };
+    let specialized_tool_guides = specialized_tool_guides(&tool_list);
     let tools = tool_list
         .iter()
         .map(ToolType::prompt_description)
@@ -320,6 +328,7 @@ Core starter tools in this runtime:
 - SuperShell is strictly sequential. First call `super_shell_spawn` by itself, wait for its result, then use the exact returned `shell_id` for `super_shell_write`, then call `super_shell_read` to observe output before deciding the next write. Never invent a shell_id and never bundle spawn/write/read as one planned block.
 - `read_task_output`, `wait_task`, and `kill_task` operate on background task IDs, not `sub_agent` session IDs. Async sub-agent results arrive as injected notifications or through `sub_agent_inject`; do not poll them with task tools.
 {canvas_rules}
+{specialized_tool_guides}
 
 ## Artifact and output rules (server/web surface only)
 - These rules apply when `host_capabilities` confirms a server-managed sandbox (web or blazer-remote surface). Skip them for local surfaces (TUI, FenixPad).
@@ -331,6 +340,22 @@ Core starter tools in this runtime:
 - **Publish clean outputs only.** Fix problems before publishing.
 "#
     )
+}
+
+fn specialized_tool_guides(tool_list: &[ToolType]) -> String {
+    let mut guides = Vec::new();
+    if tool_list.iter().any(is_computer_use_tool) {
+        guides.push(COMPUTER_USE_SKILL.trim());
+    }
+    if tool_list.iter().any(is_browser_tool) {
+        guides.push(BROWSER_USE_SKILL.trim());
+    }
+
+    if guides.is_empty() {
+        String::new()
+    } else {
+        format!("\n## Specialized Tool Guides\n{}\n", guides.join("\n\n"))
+    }
 }
 
 #[cfg(test)]
@@ -400,7 +425,24 @@ mod tests {
         let tools = default_prompt_tools(Some("tui"), None);
         assert!(tools.contains(&ToolType::BrowserOpen));
         assert!(tools.contains(&ToolType::BrowserScreenshot));
+        assert!(tools.contains(&ToolType::BrowserSnapshot));
+        assert!(tools.contains(&ToolType::BrowserClickAx));
         crate::tools::browser::disable_browser();
+    }
+
+    #[test]
+    fn specialized_guides_are_injected_only_for_matching_tool_families() {
+        let base = build_tool_definitions(None, &[ToolType::ReadFile]);
+        assert!(!base.contains("# Computer Use Skill"));
+        assert!(!base.contains("# Browser Use Skill"));
+
+        let computer = build_tool_definitions(None, &[ToolType::Screenshot]);
+        assert!(computer.contains("# Computer Use Skill"));
+        assert!(!computer.contains("# Browser Use Skill"));
+
+        let browser = build_tool_definitions(None, &[ToolType::BrowserSnapshot]);
+        assert!(!browser.contains("# Computer Use Skill"));
+        assert!(browser.contains("# Browser Use Skill"));
     }
 
     #[test]

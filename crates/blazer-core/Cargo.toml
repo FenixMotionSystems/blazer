@@ -23,8 +23,7 @@ tracing = "0.1"
 base64 = "0.22"
 
 # Computer-use optional deps
-xcap = { version = "0.9.4", optional = true }
-enigo = { version = "0.6.1", optional = true }
+mk = { path = "../../../mk", optional = true }
 
 # Browser automation optional deps
 chromiumoxide = { version = "0.9", optional = true }
@@ -66,7 +65,7 @@ async-trait = "0.1"
 [features]
 default = []
 mock = []  # Enable mock agent for testing
-computer-use = ["xcap", "enigo", "image"]
+computer-use = ["mk", "image"]
 browser = ["chromiumoxide", "image"]
 
 [target.'cfg(unix)'.dependencies]
