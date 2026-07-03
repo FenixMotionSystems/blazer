@@ -14,6 +14,7 @@ import {
 } from './app.svelte';
 import { conn, directBaseUrl, isServerMode as isServerConnectionMode, openAiCompatUrl, serverFetch, serverWebSocketUrl, effectiveServerUrl } from './connection.svelte';
 import { buildPromptProfile } from '$lib/promptProfiles';
+import { splitThinkingChunk } from '$lib/thinkStream';
 import { copyFor } from '$lib/i18n';
 
 export type WsStatus = 'idle' | 'connecting' | 'connected' | 'error' | 'closed';
@@ -1494,7 +1495,9 @@ function scheduleStreamFlush(): void {
 
 // ── <think> tag stream parser ──────────────────────────────────────────
 // Routes raw chunk text to msg.content or msg.thinkingContent based on
-// whether we're currently inside a <think>…</think> block.
+// whether we're currently inside a <think>…</think> block. The actual splitting
+// lives in the pure `splitThinkingChunk` helper (see $lib/thinkStream) so it can
+// be unit-tested without the Svelte runtime.
 
 function routeChunk(raw: string): void {
   // Drop chunks only if the user EXPLICITLY switched to a different (non-null)
@@ -1560,63 +1563,38 @@ function routeChunk(raw: string): void {
   // Ensure there's an open assistant message to write into
   let msg = ensureAssistantStreamMessage();
 
-  // Prepend any buffered partial <think>/</ think> tag from previous chunk
-  let rest = _thinkTagBuffer + raw;
-  _thinkTagBuffer = '';
-  while (rest.length > 0) {
-    if (!_inThinking) {
-      const idx = rest.indexOf('<think>');
-      if (idx === -1) {
-        // Check if the tail is a partial prefix of <think> — hold it back
-        const partial = partialTagSuffix(rest, '<think>');
-        const emit = partial > 0 ? rest.slice(0, rest.length - partial) : rest;
-        if (partial > 0) {
-          _thinkTagBuffer = rest.slice(rest.length - partial);
-        }
-        if (emit.length > 0) {
-          let chunk = emit;
-          if (!msg.content) chunk = chunk.replace(/^\s*\n+/, '');
-          if (_hadThinkingInTurn && !msg.isThinkingDone) msg.isThinkingDone = true;
-          msg.content += chunk;
-        }
-        break;
-      }
-      // Content before the tag
-      if (idx > 0) {
-        let prefix = rest.slice(0, idx);
-        if (!msg.content) prefix = prefix.replace(/^\s*\n+/, '');
-        if (_hadThinkingInTurn && !msg.isThinkingDone) msg.isThinkingDone = true;
-        msg.content += prefix;
-      }
-      _inThinking = true;
-      _hadThinkingInTurn = true;
-      msg.isThinking = true;
-      rest = rest.slice(idx + 7); // skip '<think>'
-    } else {
-      const idx = rest.indexOf('</think>');
-      if (idx === -1) {
-        // Check if the tail is a partial prefix of </think> — hold it back
-        const partial = partialTagSuffix(rest, '</think>');
-        const emit = partial > 0 ? rest.slice(0, rest.length - partial) : rest;
-        if (partial > 0) {
-          _thinkTagBuffer = rest.slice(rest.length - partial);
-        }
-        msg.thinkingContent = (msg.thinkingContent ?? '') + emit;
-        break;
-      }
-      msg.thinkingContent = (msg.thinkingContent ?? '') + rest.slice(0, idx);
-      _inThinking = false;
-      rest = rest.slice(idx + 8); // skip '</think>'
-    }
-  }
-}
+  // Split this chunk into visible/thinking parts using per-message signals so a
+  // literal <think> in the answer isn't mistaken for a real reasoning delimiter,
+  // and so leading thinking still works for a fresh message after a tool call.
+  const split = splitThinkingChunk(raw, {
+    inThinking: _inThinking,
+    tagBuffer: _thinkTagBuffer,
+    // "answer started" = this message already has non-whitespace visible content.
+    answerStarted: (msg.content ?? '').trim().length > 0,
+    // "thinking resolved" = a thinking block already closed in this message.
+    thinkingResolved: Boolean(msg.isThinkingDone),
+  });
 
-/** Returns how many chars at the END of `s` form a prefix of `tag`. */
-function partialTagSuffix(s: string, tag: string): number {
-  for (let len = Math.min(tag.length - 1, s.length); len > 0; len--) {
-    if (s.endsWith(tag.slice(0, len))) return len;
+  _inThinking = split.inThinking;
+  _thinkTagBuffer = split.tagBuffer;
+
+  if (split.thinking.length > 0) {
+    msg.isThinking = true;
+    _hadThinkingInTurn = true;
+    msg.thinkingContent = (msg.thinkingContent ?? '') + split.thinking;
   }
-  return 0;
+
+  // A thinking block that closed in this chunk resolves the message: mark done so
+  // any later <think> in the same message is treated as literal content.
+  if (split.thinkingResolved && !msg.isThinkingDone) msg.isThinkingDone = true;
+
+  if (split.visible.length > 0) {
+    let chunk = split.visible;
+    if (!msg.content) chunk = chunk.replace(/^\s*\n+/, '');
+    // First visible content after a thinking block also resolves it.
+    if (_hadThinkingInTurn && !msg.isThinkingDone) msg.isThinkingDone = true;
+    msg.content += chunk;
+  }
 }
 
 // ── Tool approval ──────────────────────────────────────────────────────
