@@ -166,3 +166,24 @@ macro_rules! tr {
         $crate::tui::i18n::t(&_app.lang, $key, &[$( (stringify!($name), &$val) ),+])
     }};
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Regression: app_server_backend.rs calls `t(&lang, "server-http-status",
+    // &[("status", ...)])` at 5 call sites, but the key never made it into
+    // either .ftl file — every HTTP-error path showed the literal fallback
+    // text `{missing: server-http-status}` instead of a real message.
+    #[test]
+    fn server_http_status_key_resolves_in_both_languages() {
+        for lang in [lang_es(), lang_en()] {
+            let msg = t(&lang, "server-http-status", &[("status", &404u16)]);
+            assert!(
+                !msg.starts_with("{missing"),
+                "server-http-status fell through to the missing-key fallback for {lang:?}: {msg}"
+            );
+            assert!(msg.contains("404"), "expected the status code in the message: {msg}");
+        }
+    }
+}

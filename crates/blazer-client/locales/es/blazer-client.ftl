@@ -236,6 +236,7 @@ server-direct-mode-active = modo directo activo
 server-task-panicked = Task panicked: { $error }
 server-loading-state = Cargando estado del servidor...
 server-model-context-error = server returned { $status }
+server-http-status = HTTP { $status }
 
 # ==============================================================================
 # Model picker (app_model_picker.rs)
