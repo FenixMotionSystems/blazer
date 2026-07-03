@@ -251,7 +251,16 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
         class:active={app.mode === 'coder'}
         class:disabled={!coderAvailable}
         disabled={!coderAvailable}
-        onclick={() => { if (coderAvailable) { app.mode = 'coder'; if (typeof window !== 'undefined' && window.innerWidth < 768) app.sidebarOpen = false; } }}
+        onclick={() => {
+          if (coderAvailable) {
+            app.mode = 'coder';
+            if (!app.activeJobId && app.coderJobs.length > 0) {
+              app.activeJobId = app.coderJobs[0].id;
+              app.coderState = 'running';
+            }
+            if (typeof window !== 'undefined' && window.innerWidth < 768) app.sidebarOpen = false;
+          }
+        }}
         title={!coderAvailable ? 'blazer-remote unavailable in current connection mode' : ''}
       >
         <svg viewBox="0 0 16 16" fill="currentColor">

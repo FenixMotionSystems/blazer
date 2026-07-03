@@ -59,16 +59,34 @@
     if (!btn) return;
     const pre = btn.closest('.pre-lang')?.nextElementSibling as HTMLElement | null;
     const text = pre?.innerText ?? '';
-    navigator.clipboard.writeText(text).then(() => {
-      const prev = btn.textContent;
-      const label = btn.querySelector('.copy-txt');
+    const flashCopied = () => {
+      const label = btn.querySelector('.code-copy-label') ?? btn.querySelector('.copy-txt');
+      const prev = label?.textContent ?? btn.textContent;
       if (label) label.textContent = copyFor(app.locale).copied;
       btn.classList.add('copied');
       setTimeout(() => {
         if (label) label.textContent = prev;
         btn.classList.remove('copied');
       }, 1200);
-    }).catch(() => {});
+    };
+    const write = navigator.clipboard?.writeText
+      ? navigator.clipboard.writeText(text)
+      : Promise.reject(new Error('clipboard api unavailable'));
+    write.then(() => {
+      flashCopied();
+    }).catch(() => {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      try {
+        if (document.execCommand('copy')) flashCopied();
+      } catch { /* noop */ }
+      ta.remove();
+    });
   }
 </script>
 

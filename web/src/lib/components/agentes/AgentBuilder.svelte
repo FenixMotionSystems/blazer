@@ -89,8 +89,11 @@
       targetForm.description = args.description;
       updated = true;
     }
-    if (typeof args.instructions === 'string') {
-      targetForm.system_prompt = args.instructions;
+    const instructions = typeof args.instructions === 'string'
+      ? args.instructions
+      : (typeof args.system_prompt === 'string' ? args.system_prompt : null);
+    if (instructions !== null) {
+      targetForm.system_prompt = instructions;
       updated = true;
     }
     if (typeof args.recommended_model === 'string') {
