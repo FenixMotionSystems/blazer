@@ -6,6 +6,7 @@ use super::agents_config_io::{
 };
 use super::modals::{AgentNewModal, AgentsListModal, AppModal};
 use super::App;
+use crate::tui::i18n;
 use blazer_common::llm::load_direct_provider_catalog;
 
 impl App {
@@ -105,7 +106,7 @@ impl App {
             Some(ListAction::EditNotImplemented) => {
                 if let Some(AppModal::AgentsList(modal)) = self.modal.as_mut() {
                     modal.status =
-                        Some("edit not implemented yet — use external editor for now".into());
+                        Some(i18n::t_simple(&self.lang, "agent-edit-not-implemented").to_string());
                 }
                 true
             }
@@ -130,7 +131,8 @@ impl App {
                 // Reload the list to reflect the deletion.
                 let profiles = load_profiles_from_path(&path).unwrap_or_default();
                 let mut list = AgentsListModal::new(profiles);
-                list.status = Some(format!("Profile '{}' deleted", name));
+                list.status =
+                    Some(i18n::t(&self.lang, "agent-deleted", &[("name", &name)]).to_string());
                 // Preserve selection if possible.
                 if list.profiles.is_empty() {
                     list.selected = 0;
@@ -141,7 +143,14 @@ impl App {
             }
             Err(e) => {
                 let mut list = return_to;
-                list.status = Some(format!("Delete failed: {}", e));
+                list.status = Some(
+                    i18n::t(
+                        &self.lang,
+                        "agent-delete-failed",
+                        &[("error", &e.to_string())],
+                    )
+                    .to_string(),
+                );
                 self.modal = Some(AppModal::AgentsList(list));
             }
         }
@@ -187,11 +196,15 @@ impl App {
             match modal.max_iterations.parse::<usize>() {
                 Ok(n) if n > 0 => Some(n),
                 Ok(_) => {
-                    modal.error = Some("Max iterations must be a positive integer".into());
+                    modal.error = Some(
+                        i18n::t_simple(&self.lang, "agent-max-iterations-invalid").to_string(),
+                    );
                     return true;
                 }
                 Err(_) => {
-                    modal.error = Some("Max iterations must be a positive integer".into());
+                    modal.error = Some(
+                        i18n::t_simple(&self.lang, "agent-max-iterations-invalid").to_string(),
+                    );
                     return true;
                 }
             }
@@ -218,7 +231,14 @@ impl App {
                 .map(|e| e.id)
                 .collect();
             if !known.iter().any(|id| id == p) {
-                modal.error = Some(format!("Provider '{}' is not in the catalog", p));
+                modal.error = Some(
+                    i18n::t(
+                        &self.lang,
+                        "agent-error-provider-not-found",
+                        &[("provider", &p)],
+                    )
+                    .to_string(),
+                );
                 return true;
             }
         }
@@ -238,7 +258,14 @@ impl App {
                 let selected = profiles.iter().position(|p| p.name == name).unwrap_or(0);
                 let mut list = AgentsListModal::new(profiles);
                 list.selected = selected;
-                list.status = Some(format!("Profile '{}' created at {}", name, path.display()));
+                list.status = Some(
+                    i18n::t(
+                        &self.lang,
+                        "agent-created",
+                        &[("name", &name), ("path", &path.display().to_string())],
+                    )
+                    .to_string(),
+                );
                 self.modal = Some(AppModal::AgentsList(list));
                 true
             }
@@ -250,7 +277,14 @@ impl App {
             }
             Err(e) => {
                 if let Some(AppModal::AgentNew(modal)) = self.modal.as_mut() {
-                    modal.error = Some(format!("Write failed: {}", e));
+                    modal.error = Some(
+                        i18n::t(
+                            &self.lang,
+                            "agent-write-failed",
+                            &[("error", &e.to_string())],
+                        )
+                        .to_string(),
+                    );
                 }
                 true
             }

@@ -1,3 +1,4 @@
+use super::*;
 use blazer_common::session_sync::SyncSessionInfo;
 use blazer_core::SessionIndexEntry;
 
@@ -40,8 +41,8 @@ pub enum SessionDiffTag {
 pub struct SyncModal {
     pub screen: SyncScreen,
     pub available_slugs: Vec<blazer_common::session_sync::SyncFolder>,
-    pub target_index: usize,      // index into available_slugs; usize::MAX = "nuevo"
-    pub new_slug_name: String,    // only used when target_index == usize::MAX
+    pub target_index: usize, // index into available_slugs; usize::MAX = "nuevo"
+    pub new_slug_name: String, // only used when target_index == usize::MAX
     pub category: SyncCategory,
     pub action: Option<SyncAction>, // None until explicitly chosen; Pull disabled (not auto-set) when "nuevo"
     pub diff: Vec<(String, SessionDiffTag)>,
@@ -70,9 +71,9 @@ impl SyncModal {
     /// Never auto-selects — the caller (a keypress/click handler) always
     /// calls this in response to an EXPLICIT Push/Pull button activation,
     /// never as a side effect of picking "nuevo".
-    pub fn set_action(&mut self, action: SyncAction) -> Result<(), &'static str> {
+    pub fn set_action(&mut self, action: SyncAction) -> Result<(), ()> {
         if action == SyncAction::Pull && self.target_index == usize::MAX {
-            return Err("Pull no está disponible: 'nuevo' no tiene nada remoto que traer.");
+            return Err(());
         }
         self.action = Some(action);
         Ok(())
@@ -198,7 +199,9 @@ impl super::App {
 
         if !is_new {
             let Some(folder) = modal.available_slugs.get(modal.target_index) else {
-                self.push_system_message("No hay slug seleccionado.".to_string());
+                self.push_system_message(
+                    i18n::t_simple(&self.lang, "no-slug-selected").to_string(),
+                );
                 return;
             };
             let slug = folder.slug.clone();
@@ -206,7 +209,9 @@ impl super::App {
             let url = Self::resolved_server_url();
             let dir = Self::local_sessions_dir();
             let local = blazer_core::load_session_index_in_dir(&dir).unwrap_or_default();
-            let remote_raw = Self::sync_list_request(&url, &slug).await.unwrap_or_default();
+            let remote_raw = Self::sync_list_request(&url, &slug)
+                .await
+                .unwrap_or_default();
             let remote: Vec<blazer_common::session_sync::SyncSessionInfo> = remote_raw
                 .into_iter()
                 .filter_map(|v| serde_json::from_value(v).ok())
@@ -225,7 +230,8 @@ impl super::App {
                 let local_memory = list_local_memory_files(Self::local_memory_dir());
                 if let Some(action) = action {
                     if let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() {
-                        modal.memory_diff = diff_memory_entries(&local_memory, &remote_memory, action);
+                        modal.memory_diff =
+                            diff_memory_entries(&local_memory, &remote_memory, action);
                     }
                 }
             }
@@ -248,7 +254,9 @@ impl super::App {
             match modal.available_slugs.get(modal.target_index) {
                 Some(folder) => folder.slug.clone(),
                 None => {
-                    self.push_system_message("No hay slug seleccionado.".to_string());
+                    self.push_system_message(
+                        i18n::t_simple(&self.lang, "no-slug-selected").to_string(),
+                    );
                     return;
                 }
             }
@@ -261,7 +269,9 @@ impl super::App {
 
         // For "nuevo" target, create the project first.
         if is_new && slug.trim().is_empty() {
-            self.push_system_message("El nombre del nuevo proyecto no puede estar vacío.".to_string());
+            self.push_system_message(
+                i18n::t_simple(&self.lang, "new-project-name-empty").to_string(),
+            );
             return;
         }
         if is_new {
@@ -275,12 +285,22 @@ impl super::App {
             match res {
                 Ok(r) if r.status().is_success() => {}
                 Ok(r) => {
-                    let msg = format!("Error al crear proyecto (HTTP {})", r.status());
-                    self.push_system_message(msg);
+                    let error = format!("HTTP {}", r.status());
+                    self.push_system_message(
+                        i18n::t(&self.lang, "error-creating-project", &[("error", &error)])
+                            .to_string(),
+                    );
                     return;
                 }
                 Err(e) => {
-                    self.push_system_message(format!("Error al crear proyecto: {e}"));
+                    self.push_system_message(
+                        i18n::t(
+                            &self.lang,
+                            "error-creating-project",
+                            &[("error", &e.to_string())],
+                        )
+                        .to_string(),
+                    );
                     return;
                 }
             }
@@ -290,8 +310,14 @@ impl super::App {
         if is_new && matches!(category, SyncCategory::Memory | SyncCategory::Both) {
             let base = Self::server_http_base_url(&url);
             let client = Self::server_http_client();
-            let targets = match client.get(format!("{base}/api/projects/memory-targets")).send().await {
-                Ok(r) if r.status().is_success() => r.json::<Vec<String>>().await.unwrap_or_default(),
+            let targets = match client
+                .get(format!("{base}/api/projects/memory-targets"))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    r.json::<Vec<String>>().await.unwrap_or_default()
+                }
                 _ => Vec::new(),
             };
             if let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() {
@@ -319,13 +345,21 @@ impl super::App {
                     .send()
                     .await;
                 if let Err(e) = res {
-                    self.push_system_message(format!("Error al vincular memoria: {e}"));
+                    self.push_system_message(
+                        i18n::t(
+                            &self.lang,
+                            "error-linking-memory",
+                            &[("error", &e.to_string())],
+                        )
+                        .to_string(),
+                    );
                 }
             }
         }
 
         // Direct confirm (existing slug or Sessions-only nuevo).
-        self.sync_modal_execute_transfer(&slug, category, action).await;
+        self.sync_modal_execute_transfer(&slug, category, action)
+            .await;
         self.modal = None;
     }
 
@@ -339,19 +373,20 @@ impl super::App {
     ) {
         let url = Self::resolved_server_url();
         // Clone selections while modal is still accessible.
-            let (selected, memory_names) = {
-                let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_ref() else {
-                    return;
-                };
-                let selected: Vec<String> = modal.selected_session_ids.iter().cloned().collect();
-                let selected_memory: Vec<String> = modal.selected_memory_names.iter().cloned().collect();
-                let memory_names = if selected_memory.is_empty() {
-                    modal.memory_diff.iter().map(|(n, _)| n.clone()).collect()
-                } else {
-                    selected_memory
-                };
-                (selected, memory_names)
+        let (selected, memory_names) = {
+            let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_ref() else {
+                return;
             };
+            let selected: Vec<String> = modal.selected_session_ids.iter().cloned().collect();
+            let selected_memory: Vec<String> =
+                modal.selected_memory_names.iter().cloned().collect();
+            let memory_names = if selected_memory.is_empty() {
+                modal.memory_diff.iter().map(|(n, _)| n.clone()).collect()
+            } else {
+                selected_memory
+            };
+            (selected, memory_names)
+        };
 
         if matches!(category, SyncCategory::Memory | SyncCategory::Both) {
             let base = Self::server_http_base_url(&url);
@@ -378,7 +413,8 @@ impl super::App {
             let slug = if modal.target_index == usize::MAX {
                 modal.new_slug_name.clone()
             } else {
-                modal.available_slugs
+                modal
+                    .available_slugs
                     .get(modal.target_index)
                     .map(|f| f.slug.clone())
                     .unwrap_or_default()
@@ -409,7 +445,14 @@ impl super::App {
                 .send()
                 .await;
             if let Err(e) = res {
-                self.push_system_message(format!("Error al vincular memoria: {e}"));
+                self.push_system_message(
+                    i18n::t(
+                        &self.lang,
+                        "error-linking-memory",
+                        &[("error", &e.to_string())],
+                    )
+                    .to_string(),
+                );
             }
             Some(target_slug)
         } else {
@@ -428,7 +471,8 @@ impl super::App {
                     .await;
             } else {
                 // cursor == 0 or Sessions-only: push own memory and sessions.
-                self.sync_modal_execute_transfer(&slug, category, action).await;
+                self.sync_modal_execute_transfer(&slug, category, action)
+                    .await;
             }
             self.modal = None;
         } else {
@@ -462,7 +506,14 @@ impl super::App {
                         .send()
                         .await;
                     if res.is_err() {
-                        self.push_system_message(format!("Push de '{name}' a '{slug}' falló."));
+                        self.push_system_message(
+                            i18n::t(
+                                &self.lang,
+                                "push-failed",
+                                &[("name", &name), ("slug", &slug)],
+                            )
+                            .to_string(),
+                        );
                     }
                 }
             }
@@ -475,14 +526,17 @@ impl super::App {
                     match res {
                         Ok(res) if res.status().is_success() => {
                             if let Ok(json) = res.json::<serde_json::Value>().await {
-                                if let Some(content) = json.get("content").and_then(|v| v.as_str()) {
+                                if let Some(content) = json.get("content").and_then(|v| v.as_str())
+                                {
                                     let local_dir = Self::local_memory_dir();
                                     let _ = std::fs::create_dir_all(&local_dir);
                                     let _ = std::fs::write(local_dir.join(name), content);
                                 }
                             }
                         }
-                        _ => self.push_system_message(format!("Pull de '{name}' falló.")),
+                        _ => self.push_system_message(
+                            i18n::t(&self.lang, "pull-failed", &[("name", name)]).to_string(),
+                        ),
                     }
                 }
             }
@@ -521,8 +575,9 @@ impl super::App {
                 if let Ok(bytes) = Self::sync_pull(url, slug, ids_opt).await {
                     if let Ok(ids) = crate::tui::session_sync::extract_bundle(&dir, &bytes) {
                         for id in &ids {
-                            let _ =
-                                blazer_core::update_session_index_in_dir(&dir, id, None, None, None);
+                            let _ = blazer_core::update_session_index_in_dir(
+                                &dir, id, None, None, None,
+                            );
                         }
                     }
                 }
@@ -626,8 +681,8 @@ impl super::App {
         let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() else {
             return false;
         };
-        if let Err(msg) = modal.set_action(action) {
-            self.push_system_message(msg.to_string());
+        if modal.set_action(action).is_err() {
+            self.push_system_message(i18n::t_simple(&self.lang, "pull-not-available").to_string());
         }
         true
     }
@@ -707,10 +762,7 @@ impl super::App {
             };
             modal.screen == SyncScreen::Target
                 && modal.target_index != usize::MAX
-                && matches!(
-                    modal.category,
-                    SyncCategory::Memory | SyncCategory::Both
-                )
+                && matches!(modal.category, SyncCategory::Memory | SyncCategory::Both)
         };
         if !should_open {
             return false;
@@ -891,8 +943,8 @@ pub fn diff_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blazer_core::SessionIndexEntry;
     use blazer_common::session_sync::SyncSessionInfo;
+    use blazer_core::SessionIndexEntry;
 
     fn local(id: &str, last_updated: &str) -> SessionIndexEntry {
         SessionIndexEntry {
@@ -1106,12 +1158,24 @@ mod tests {
     #[test]
     fn diff_memory_entries_push_tags_local_only_as_nuevo_newer_local_as_editado() {
         let local = vec![
-            ("architecture.md".to_string(), "2026-07-02T10:00:00Z".to_string()),
-            ("decisions.md".to_string(), "2026-07-02T12:00:00Z".to_string()),
+            (
+                "architecture.md".to_string(),
+                "2026-07-02T10:00:00Z".to_string(),
+            ),
+            (
+                "decisions.md".to_string(),
+                "2026-07-02T12:00:00Z".to_string(),
+            ),
         ];
         let remote = vec![
-            ("decisions.md".to_string(), "2026-07-02T09:00:00Z".to_string()),
-            ("old-notes.md".to_string(), "2026-07-02T07:00:00Z".to_string()),
+            (
+                "decisions.md".to_string(),
+                "2026-07-02T09:00:00Z".to_string(),
+            ),
+            (
+                "old-notes.md".to_string(),
+                "2026-07-02T07:00:00Z".to_string(),
+            ),
         ];
 
         let mut diff = diff_memory_entries(&local, &remote, SyncAction::Push);

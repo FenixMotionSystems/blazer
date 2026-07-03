@@ -7,21 +7,40 @@ use regex::RegexBuilder;
 
 impl App {
     fn server_response_error(status: reqwest::StatusCode, body: &str) -> String {
+        let lang = i18n::resolve_lang();
         let body = body.trim();
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
             if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
-                return format!("HTTP {}: {}", status.as_u16(), error);
+                let status_code = status.as_u16();
+                return i18n::t(
+                    &lang,
+                    "provider-http-error-with-body",
+                    &[("status", &status_code), ("body", &error.to_string())],
+                )
+                .to_string();
             }
             if let Some(message) = value.get("message").and_then(|v| v.as_str()) {
-                return format!("HTTP {}: {}", status.as_u16(), message);
+                let status_code = status.as_u16();
+                return i18n::t(
+                    &lang,
+                    "provider-http-error-with-body",
+                    &[("status", &status_code), ("body", &message.to_string())],
+                )
+                .to_string();
             }
         }
 
+        let status_code = status.as_u16();
         if body.is_empty() {
-            format!("HTTP {}", status.as_u16())
+            i18n::t(&lang, "provider-http-error", &[("status", &status_code)]).to_string()
         } else {
             let preview: String = body.chars().take(240).collect();
-            format!("HTTP {}: {}", status.as_u16(), preview)
+            i18n::t(
+                &lang,
+                "provider-http-error-with-body",
+                &[("status", &status_code), ("body", &preview)],
+            )
+            .to_string()
         }
     }
 
@@ -32,7 +51,7 @@ impl App {
         entries: Vec<ProviderPickerEntry>,
     ) -> String {
         if entries.is_empty() {
-            return "No hay providers disponibles para mostrar.".into();
+            return i18n::t_simple(&self.lang, "provider-picker-no-providers").into();
         }
 
         let selected = entries.iter().position(|entry| entry.current).unwrap_or(0);
@@ -102,7 +121,6 @@ impl App {
             return false;
         };
 
-        // When in API key step, route input to the key field instead of the filter.
         if let Some(ref mut step) = modal.api_key_step {
             if let Some(ch) = push {
                 step.input.insert(step.cursor, ch);
@@ -125,7 +143,6 @@ impl App {
         true
     }
 
-    /// Toggle show/hide for the API key input field. Returns true if consumed.
     pub(super) fn toggle_api_key_visibility(&mut self) -> bool {
         match self.modal.as_mut() {
             Some(AppModal::ProviderPicker(modal)) => {
@@ -166,7 +183,6 @@ impl App {
     }
 
     pub(super) async fn confirm_provider_picker(&mut self) -> bool {
-        // If we're already in the API key step, confirm the key.
         if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_ref() {
             if modal.api_key_step.is_some() {
                 return self.confirm_api_key_step().await;
@@ -187,7 +203,6 @@ impl App {
         }
 
         if entry.requires_api_key() && !entry.api_key_configured {
-            // Provider needs a key — switch to API key input step instead of confirming.
             return self.begin_provider_picker_api_key_edit();
         }
 
@@ -247,9 +262,19 @@ impl App {
                 match Self::remove_server_provider(&server_url, &provider_id) {
                     Ok(updated) => {
                         self.update_server_backend_cache(updated.clone());
-                        format!("Provider '{}' desconectado del server.", label)
+                        i18n::t(
+                            &self.lang,
+                            "provider-disconnected-from-server",
+                            &[("label", &label)],
+                        )
+                        .to_string()
                     }
-                    Err(error) => format!("No se pudo desconectar '{}': {}", label, error),
+                    Err(error) => i18n::t(
+                        &self.lang,
+                        "provider-disconnect-error",
+                        &[("label", &label), ("error", &error)],
+                    )
+                    .to_string(),
                 }
             }
             ProviderPickerSource::Direct => {
@@ -273,17 +298,30 @@ impl App {
                                     connection.api_key_env = None;
                                 });
                             }
-                            format!("Provider '{}' desconectado.", label)
+                            i18n::t(&self.lang, "provider-disconnected", &[("label", &label)])
+                                .to_string()
                         }
-                        Ok(false) => format!("Provider '{}' no estaba configurado.", label),
-                        Err(error) => format!("No se pudo desconectar '{}': {}", label, error),
+                        Ok(false) => {
+                            i18n::t(&self.lang, "provider-not-configured", &[("label", &label)])
+                                .to_string()
+                        }
+                        Err(error) => i18n::t(
+                            &self.lang,
+                            "provider-disconnect-error",
+                            &[("label", &label), ("error", &error)],
+                        )
+                        .to_string(),
                     }
                 } else {
-                    "No se pudo determinar la ruta de providers.json".into()
+                    i18n::t_simple(&self.lang, "provider-path-error").to_string()
                 }
             }
-            ProviderPickerSource::ServerAddable => "Este provider no está configurado aún.".into(),
-            ProviderPickerSource::Custom => "Abre el formulario custom con Enter.".into(),
+            ProviderPickerSource::ServerAddable => {
+                i18n::t_simple(&self.lang, "provider-not-configured-yet").to_string()
+            }
+            ProviderPickerSource::Custom => {
+                i18n::t_simple(&self.lang, "provider-custom-hint").to_string()
+            }
         };
 
         self.push_system_message(msg);
@@ -303,7 +341,6 @@ impl App {
         let api_key = step.input.trim().to_string();
 
         if api_key.is_empty() && step.source != ProviderPickerSource::ServerAddable {
-            // User pressed Enter on empty input — cancel, go back to list.
             return true;
         }
 
@@ -311,34 +348,41 @@ impl App {
             ProviderPickerSource::Server => {
                 let server_url = Self::resolved_server_url();
                 match Self::update_server_backend_api_key(&server_url, &provider_id, &api_key) {
-                    Ok(()) => {
-                        // Now select the provider.
-                        match Self::select_server_backend(&server_url, &provider_id, None) {
-                            Ok(updated) => {
-                                self.update_server_backend_cache(updated.clone());
-                                let _ = self.remember_server_backend_selection(
-                                    &updated.active_provider_id,
-                                    updated.active_model.as_deref(),
-                                );
-                                self.close_modal();
-                                format!(
-                                    "API key guardada y provider activo en server: {}\nModelo: {}",
-                                    Self::server_provider_display_name(&updated),
-                                    updated.active_model.unwrap_or_else(|| "—".into())
-                                )
-                            }
-                            Err(error) => {
-                                self.close_modal();
-                                format!(
-                                    "API key guardada pero no se pudo cambiar el provider: {}",
-                                    error
-                                )
-                            }
+                    Ok(()) => match Self::select_server_backend(&server_url, &provider_id, None) {
+                        Ok(updated) => {
+                            self.update_server_backend_cache(updated.clone());
+                            let _ = self.remember_server_backend_selection(
+                                &updated.active_provider_id,
+                                updated.active_model.as_deref(),
+                            );
+                            self.close_modal();
+                            let display_name = Self::server_provider_display_name(&updated);
+                            let model = updated.active_model.unwrap_or_else(|| "—".into());
+                            i18n::t(
+                                &self.lang,
+                                "provider-api-key-saved-server-with-model",
+                                &[("provider", &display_name), ("model", &model)],
+                            )
+                            .to_string()
                         }
-                    }
+                        Err(error) => {
+                            self.close_modal();
+                            i18n::t(
+                                &self.lang,
+                                "provider-api-key-saved-but-select-error",
+                                &[("error", &error)],
+                            )
+                            .to_string()
+                        }
+                    },
                     Err(error) => {
                         self.close_modal();
-                        format!("No se pudo guardar la API key en el server: {}", error)
+                        i18n::t(
+                            &self.lang,
+                            "provider-api-key-save-error-server",
+                            &[("error", &error)],
+                        )
+                        .to_string()
                     }
                 }
             }
@@ -351,11 +395,21 @@ impl App {
                     Ok(_) => {
                         self.close_modal();
                         self.handle_command(&format!("/provider {}", provider_id));
-                        format!("API key guardada para {} y provider activado.", provider_id)
+                        i18n::t(
+                            &self.lang,
+                            "provider-api-key-saved-direct",
+                            &[("provider", &provider_id)],
+                        )
+                        .to_string()
                     }
                     Err(error) => {
                         self.close_modal();
-                        format!("No se pudo guardar la API key: {}", error)
+                        i18n::t(
+                            &self.lang,
+                            "provider-api-key-save-error-direct",
+                            &[("error", &error)],
+                        )
+                        .to_string()
                     }
                 }
             }
@@ -364,27 +418,33 @@ impl App {
                 match Self::add_server_provider(&server_url, &step, &api_key) {
                     Ok(()) => {
                         self.close_modal();
-                        // Refrescar el estado del server con el nuevo provider
                         if let Ok(updated) = self.refresh_server_backend_state() {
                             let _ = self.remember_server_backend_selection(
                                 &updated.active_provider_id,
                                 updated.active_model.as_deref(),
                             );
                         }
-                        format!(
-                            "Provider '{}' añadido al server y API key guardada.",
-                            provider_id
+                        i18n::t(
+                            &self.lang,
+                            "provider-added-server",
+                            &[("provider", &provider_id)],
                         )
+                        .to_string()
                     }
                     Err(error) => {
                         self.close_modal();
-                        format!("No se pudo añadir el provider al server: {}", error)
+                        i18n::t(
+                            &self.lang,
+                            "provider-add-error-server",
+                            &[("error", &error)],
+                        )
+                        .to_string()
                     }
                 }
             }
             ProviderPickerSource::Custom => {
                 self.close_modal();
-                "Abre el formulario custom con Enter desde el selector.".into()
+                i18n::t_simple(&self.lang, "provider-custom-hint-from-selector").to_string()
             }
         };
 
@@ -458,35 +518,51 @@ impl App {
         let api_key_env = modal.api_key_env.trim().to_string();
 
         if provider_id.is_empty() {
-            modal.error = Some("Provider ID es obligatorio.".into());
+            modal.error = Some(
+                i18n::t_simple(&self.lang, "provider-custom-validation-id-required").to_string(),
+            );
             return true;
         }
         if !provider_id
             .chars()
             .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_')
         {
-            modal.error =
-                Some("Provider ID solo admite minusculas, digitos, '-' o '_'.".into());
+            modal.error = Some(
+                i18n::t_simple(&self.lang, "provider-custom-validation-id-format").to_string(),
+            );
             return true;
         }
         if base_url.is_empty() {
-            modal.error = Some("Endpoint base URL es obligatorio.".into());
+            modal.error = Some(
+                i18n::t_simple(&self.lang, "provider-custom-validation-base-url-required")
+                    .to_string(),
+            );
             return true;
         }
         if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
-            modal.error = Some("Endpoint debe empezar por http:// o https://.".into());
+            modal.error = Some(
+                i18n::t_simple(&self.lang, "provider-custom-validation-base-url-format")
+                    .to_string(),
+            );
             return true;
         }
         if model.is_empty() {
-            modal.error = Some("Modelo inicial es obligatorio.".into());
+            modal.error = Some(
+                i18n::t_simple(&self.lang, "provider-custom-validation-model-required").to_string(),
+            );
             return true;
         }
         if auth == ProviderCustomAuth::Inline && api_key.is_empty() {
-            modal.error = Some("El modo clave inline necesita una API key.".into());
+            modal.error = Some(
+                i18n::t_simple(&self.lang, "provider-custom-validation-inline-key-required")
+                    .to_string(),
+            );
             return true;
         }
         if auth == ProviderCustomAuth::Env && api_key_env.is_empty() {
-            modal.error = Some("El modo env necesita una variable de entorno.".into());
+            modal.error = Some(
+                i18n::t_simple(&self.lang, "provider-custom-validation-env-required").to_string(),
+            );
             return true;
         }
 
@@ -522,14 +598,22 @@ impl App {
                         updated.active_model.as_deref(),
                     );
                 }
-                self.push_system_message(format!(
-                    "Provider custom '{}' añadido y activado: {} ({})",
-                    provider_id, base_url, model
+                self.push_system_message(i18n::t(
+                    &self.lang,
+                    "provider-custom-added-activated",
+                    &[("id", &provider_id), ("url", &base_url), ("model", &model)],
                 ));
             }
             Err(error) => {
                 if let Some(AppModal::ProviderCustom(modal)) = self.modal.as_mut() {
-                    modal.error = Some(format!("No se pudo guardar: {}", error));
+                    modal.error = Some(
+                        i18n::t(
+                            &self.lang,
+                            "provider-custom-save-error",
+                            &[("error", &error)],
+                        )
+                        .to_string(),
+                    );
                 }
             }
         }
@@ -604,7 +688,6 @@ impl App {
         })
     }
 
-    /// Añade un provider conocido al server enviando su configuración de catálogo.
     pub(super) fn add_server_provider(
         server_url: &str,
         step: &ApiKeyStep,
@@ -614,7 +697,12 @@ impl App {
         let provider_id = step.provider_id.trim().to_string();
         let api_key = api_key.trim().to_string();
         let label = step.label.trim().to_string();
-        let provider_kind = step.provider_kind.as_deref().unwrap_or("").trim().to_string();
+        let provider_kind = step
+            .provider_kind
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_string();
         let base_url = step.base_url.as_deref().unwrap_or("").trim().to_string();
         let model_name = step.model_name.as_deref().unwrap_or("").trim().to_string();
         let api_key_env = step.api_key_env.as_deref().unwrap_or("").trim().to_string();
@@ -668,34 +756,28 @@ impl App {
                 match self.refresh_server_backend_state() {
                     Ok(state) => {
                         let active = state.active_provider_id.clone();
-                        // El provider dedicado de OCR (p.ej. glm-ocr) es un
-                        // endpoint de extracción de texto, no un modelo de chat:
-                        // nunca ofrecerlo en el selector salvo que sea el activo.
                         let ocr_id = state.configured_ocr_provider_id.clone();
                         let is_hidden_ocr =
                             |id: &str| ocr_id.as_deref() == Some(id) && id != active.as_str();
-                        // IDs ya configurados en el server
                         let configured_ids: std::collections::HashSet<String> = state
                             .providers
                             .iter()
                             .filter(|provider| {
                                 (provider.configured || provider.id == active)
                                     && !is_hidden_ocr(&provider.id)
-                                    // Hide workload-only endpoints (title/OCR) from the
-                                    // chat-provider list, unless one is the active provider.
                                     && (provider.chat_selectable || provider.id == active)
                             })
                             .map(|provider| provider.id.clone())
                             .collect();
 
+                        let no_model_text =
+                            i18n::t_simple(&self.lang, "provider-no-model").to_string();
                         let mut entries: Vec<ProviderPickerEntry> = state
                             .providers
                             .iter()
                             .filter(|provider| {
                                 (provider.configured || provider.id == active)
                                     && !is_hidden_ocr(&provider.id)
-                                    // Hide workload-only endpoints (title/OCR) from the
-                                    // chat-provider list, unless one is the active provider.
                                     && (provider.chat_selectable || provider.id == active)
                             })
                             .map(|provider| ProviderPickerEntry {
@@ -705,7 +787,7 @@ impl App {
                                     provider
                                         .active_model
                                         .clone()
-                                        .unwrap_or_else(|| "sin modelo".into()),
+                                        .unwrap_or_else(|| no_model_text.clone()),
                                     provider.base_url
                                 ),
                                 provider_id: provider.id.clone(),
@@ -721,8 +803,9 @@ impl App {
                             .collect();
 
                         entries.push(ProviderPickerEntry {
-                            label: "Custom provider".into(),
-                            detail: "Configurar endpoint, modelo y autenticacion".into(),
+                            label: i18n::t_simple(&self.lang, "provider-custom").to_string(),
+                            detail: i18n::t_simple(&self.lang, "provider-custom-description")
+                                .to_string(),
                             provider_id: "custom".into(),
                             current: false,
                             source: ProviderPickerSource::Custom,
@@ -734,10 +817,6 @@ impl App {
                             configured: false,
                         });
 
-                        // El server ya devuelve el catálogo completo de models.dev
-                        // (~130 providers). Ofrecer como "añadibles" todos los que
-                        // no estén configurados, igual que el catálogo de la web,
-                        // en vez de una lista corta hardcodeada.
                         for provider in &state.providers {
                             if configured_ids.contains(&provider.id) || is_hidden_ocr(&provider.id)
                             {
@@ -759,12 +838,21 @@ impl App {
                         }
 
                         self.open_provider_picker_modal(
-                            "Providers",
-                            format!("Server {}", server_url),
+                            i18n::t_simple(&self.lang, "provider-picker-title"),
+                            i18n::t(
+                                &self.lang,
+                                "provider-server-subtitle",
+                                &[("url", &server_url)],
+                            ),
                             entries,
                         )
                     }
-                    Err(error) => format!("No se pudo leer el backend del server: {}", error),
+                    Err(error) => i18n::t(
+                        &self.lang,
+                        "provider-server-backend-read-error",
+                        &[("error", &error)],
+                    )
+                    .to_string(),
                 }
             }
             _ => {
@@ -781,11 +869,11 @@ impl App {
                             .collect::<std::collections::HashSet<_>>()
                     })
                     .unwrap_or_default();
+                let no_default_model =
+                    i18n::t_simple(&self.lang, "provider-no-default-model").to_string();
                 let entries = load_direct_provider_catalog(cwd.as_deref())
                     .into_iter()
                     .map(|entry| {
-                        // Only flag as unconfigured when the catalog entry explicitly declares
-                        // an api_key_env (i.e., it's a cloud provider) but we can't resolve it.
                         let api_key_configured = if let Some(ref k) = entry.api_key {
                             !k.trim().is_empty()
                         } else if let Some(ref env_var) = entry.api_key_env {
@@ -794,7 +882,6 @@ impl App {
                                 .unwrap_or(false)
                                 || resolve_provider_api_key(&auth_namespaces, &entry.id).is_some()
                         } else {
-                            // No key info in catalog — assume local provider, no key needed
                             true
                         };
                         let configured = configured_ids.contains(&entry.id);
@@ -806,7 +893,7 @@ impl App {
                                 entry
                                     .default_model
                                     .clone()
-                                    .unwrap_or_else(|| "sin modelo por defecto".into())
+                                    .unwrap_or_else(|| no_default_model.clone())
                             ),
                             current: current_provider.as_deref() == Some(entry.id.as_str()),
                             api_key_env: entry.api_key_env.clone(),
@@ -820,7 +907,11 @@ impl App {
                         }
                     })
                     .collect::<Vec<_>>();
-                self.open_provider_picker_modal("Providers", "Modo directo", entries)
+                self.open_provider_picker_modal(
+                    i18n::t_simple(&self.lang, "provider-picker-title"),
+                    "Modo directo",
+                    entries,
+                )
             }
         }
     }

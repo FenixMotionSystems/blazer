@@ -11,7 +11,7 @@ impl App {
         };
         if let Some(mut stream) = stream {
             if stream.content.trim().is_empty() && !stream.tool_results.is_empty() {
-                stream.content = Self::summarize_tool_activity(&stream.tool_results);
+                stream.content = Self::summarize_tool_activity(&self.lang, &stream.tool_results);
             }
             let has_visible_payload = !stream.content.trim().is_empty()
                 || stream.thinking.chars().any(|ch| !ch.is_whitespace())
@@ -24,7 +24,7 @@ impl App {
                     suppress
                 });
                 if !suppress_warning {
-                    self.push_system_message(Self::empty_stream_diagnostic(&stream));
+                    self.push_system_message(Self::empty_stream_diagnostic(&self.lang, &stream));
                 }
                 self.scroll_to_bottom();
                 self.save_history();
@@ -64,19 +64,19 @@ impl App {
         self.save_history();
     }
 
-    fn empty_stream_diagnostic(stream: &StreamingResponse) -> String {
+    fn empty_stream_diagnostic(lang: &LanguageIdentifier, stream: &StreamingResponse) -> String {
         let error = stream
             .last_error
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty());
         let mut lines = if let Some(error) = error {
-            vec!["Error del provider".to_string(), error.to_string()]
-        } else {
             vec![
-                "El modelo no devolvió texto ni herramientas visibles para este mensaje."
-                    .to_string(),
+                i18n::t_simple(lang, "empty-stream-provider-error").to_string(),
+                error.to_string(),
             ]
+        } else {
+            vec![i18n::t_simple(lang, "empty-stream-no-output").to_string()]
         };
         if let Some(reason) = stream
             .finish_reason
@@ -93,23 +93,34 @@ impl App {
             ));
         }
         if let Some(duration_ms) = stream.duration_ms {
-            lines.push(format!("duración: {} ms", duration_ms));
+            lines.push(
+                i18n::t(
+                    lang,
+                    "empty-stream-duration",
+                    &[("duration", &duration_ms.to_string())],
+                )
+                .to_string(),
+            );
         }
-        lines.push(format!(
-            "chunks: texto {} / thinking {} / tools {}",
-            stream.content_chunks,
-            stream.thinking_chunks,
-            stream.tool_results.len()
-        ));
+        lines.push(
+            i18n::t(
+                lang,
+                "empty-stream-chunks",
+                &[
+                    ("text", &stream.content_chunks.to_string()),
+                    ("think", &stream.thinking_chunks.to_string()),
+                    ("tools", &stream.tool_results.len().to_string()),
+                ],
+            )
+            .to_string(),
+        );
         if stream.last_error.is_none()
             && stream.finish_reason.is_none()
             && stream.last_output_tokens == 0
             && stream.content_chunks == 0
             && stream.thinking_chunks == 0
         {
-            lines.push(
-                "diagnóstico: el stream terminó sin deltas ni error explícito del provider.".into(),
-            );
+            lines.push(i18n::t_simple(lang, "empty-stream-diagnostic").to_string());
         }
 
         lines.join("\n")
@@ -191,7 +202,10 @@ impl App {
         &mut stream.tool_results[index]
     }
 
-    pub(super) fn summarize_tool_activity(tool_results: &[ToolExecution]) -> String {
+    pub(super) fn summarize_tool_activity(
+        lang: &LanguageIdentifier,
+        tool_results: &[ToolExecution],
+    ) -> String {
         let mut parts = Vec::new();
         for tool in tool_results.iter().take(4) {
             let status = match &tool.status {
@@ -205,10 +219,14 @@ impl App {
             parts.push(format!("{} ({})", tool.tool_name, status));
         }
 
-        let mut summary = String::from("Actividad de herramientas:\n- ");
+        let mut summary = i18n::t_simple(lang, "tool-activity-header").to_string();
         summary.push_str(&parts.join("\n- "));
         if tool_results.len() > 4 {
-            summary.push_str(&format!("\n- … {} más", tool_results.len() - 4));
+            summary.push_str(&i18n::t(
+                lang,
+                "tool-activity-more",
+                &[("count", &(tool_results.len() - 4).to_string())],
+            ));
         }
         summary
     }

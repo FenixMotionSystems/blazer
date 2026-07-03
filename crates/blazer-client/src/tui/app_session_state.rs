@@ -136,9 +136,10 @@ impl App {
             }
             "/login" => {
                 use crate::tui::utils::{mask_secret, parse_login_command, LoginCommand};
+                let lang = self.lang.clone();
                 match parse_login_command(cmd) {
                     LoginCommand::Usage => self.push_system_message(
-                        "Uso: /login <usuario> <contraseña>. Inicia sesión en el blazer-server y guarda el token (JWT) para los siguientes turnos.".to_string(),
+                        crate::tui::i18n::t_simple(&lang, "login-usage").to_string(),
                     ),
                     LoginCommand::Credentials(user, pass) => {
                         let url = Self::resolved_server_url();
@@ -153,9 +154,16 @@ impl App {
                         match blazer_common::login_and_mint_key(&url, &user, &pass, "tui").await {
                             Ok(cred) => {
                                 let kind = match cred.kind {
-                                    blazer_common::SessionCredentialKind::ApiKey => "API key",
+                                    blazer_common::SessionCredentialKind::ApiKey => {
+                                        crate::tui::i18n::t_simple(&lang, "login-cred-api-key")
+                                            .to_string()
+                                    }
                                     blazer_common::SessionCredentialKind::SessionToken => {
-                                        "token de sesión"
+                                        crate::tui::i18n::t_simple(
+                                            &lang,
+                                            "login-cred-session-token",
+                                        )
+                                        .to_string()
                                     }
                                 };
                                 match blazer_common::store_provider_api_key(
@@ -163,19 +171,35 @@ impl App {
                                     blazer_common::BLAZER_SERVER_PROVIDER_ID,
                                     &cred.value,
                                 ) {
-                                    Ok(_) => self.push_system_message(format!(
-                                        "Sesión iniciada como '{}'. {} guardada ({}). Aplica desde el próximo turno.",
-                                        user,
-                                        kind,
-                                        mask_secret(&cred.value)
-                                    )),
-                                    Err(e) => self.push_system_message(format!(
-                                        "Login OK pero no se pudo guardar la credencial: {}",
-                                        e
-                                    )),
+                                    Ok(_) => {
+                                        let mask = mask_secret(&cred.value);
+                                        self.push_system_message(
+                                            crate::tui::i18n::t(
+                                                &lang,
+                                                "login-success",
+                                                &[
+                                                    ("user", &user),
+                                                    ("kind", &kind),
+                                                    ("mask", &mask),
+                                                ],
+                                            )
+                                            .to_string(),
+                                        );
+                                    }
+                                    Err(e) => self.push_system_message(
+                                        crate::tui::i18n::t(
+                                            &lang,
+                                            "login-store-failed",
+                                            &[("error", &e)],
+                                        )
+                                        .to_string(),
+                                    ),
                                 }
                             }
-                            Err(e) => self.push_system_message(format!("Login falló: {}", e)),
+                            Err(e) => self.push_system_message(
+                                crate::tui::i18n::t(&lang, "login-failed", &[("error", &e)])
+                                    .to_string(),
+                            ),
                         }
                     }
                 }
@@ -189,59 +213,80 @@ impl App {
     /// on the server (discovery).
     pub(super) async fn handle_link_command(&mut self, cmd: &str) {
         let parts: Vec<&str> = cmd.split_whitespace().collect();
+        let lang = self.lang.clone();
         match parts.get(1).copied() {
             None => {
                 let current = Self::current_client_connection()
                     .ok()
                     .and_then(|c| c.sync_slug);
                 let mut lines = match &current {
-                    Some(slug) => vec![format!("Vinculado al slug remoto '{}'.", slug)],
-                    None => vec!["Sin vincular.".to_string()],
+                    Some(slug) => {
+                        vec![
+                            crate::tui::i18n::t(&lang, "link-bound-to", &[("slug", slug)])
+                                .to_string(),
+                        ]
+                    }
+                    None => vec![crate::tui::i18n::t_simple(&lang, "link-unbound").to_string()],
                 };
                 match &self.sync_folders {
                     folders if folders.is_empty() => {
-                        lines.push("No hay slugs en el server todavía. Crea uno con /link <slug> y luego /sync push all.".to_string());
+                        lines.push(crate::tui::i18n::t_simple(&lang, "link-no-slugs").to_string());
                     }
                     folders => {
-                        lines.push("Slugs disponibles en el server:".to_string());
+                        lines.push(
+                            crate::tui::i18n::t_simple(&lang, "link-slugs-available").to_string(),
+                        );
                         for f in folders.iter().take(50) {
                             let mark = if Some(f.slug.as_str()) == current.as_deref() {
-                                "  ← actual"
+                                crate::tui::i18n::t_simple(&lang, "link-slug-current-mark")
+                                    .to_string()
                             } else {
-                                ""
+                                String::new()
                             };
-                            lines
-                                .push(format!("  • {}  ({} sesiones){}", f.slug, f.sessions, mark));
+                            lines.push(
+                                crate::tui::i18n::t(
+                                    &lang,
+                                    "link-slug-line",
+                                    &[("slug", &f.slug), ("count", &f.sessions), ("mark", &mark)],
+                                )
+                                .to_string(),
+                            );
                         }
                     }
                 }
-                lines.push(
-                    "Uso: /link <slug> para vincular · /link clear para desvincular.".to_string(),
-                );
+                lines.push(crate::tui::i18n::t_simple(&lang, "link-usage").to_string());
                 self.push_system_message(lines.join("\n"));
             }
             Some("clear") | Some("off") => {
                 let msg =
                     match self.update_client_connection(|connection| connection.sync_slug = None) {
-                        Ok(path) => format!("Vínculo de sync borrado — guardado en {}", path),
-                        Err(error) => format!("No se pudo borrar el vínculo: {}", error),
+                        Ok(path) => crate::tui::i18n::t(&lang, "link-cleared", &[("path", &path)])
+                            .to_string(),
+                        Err(error) => {
+                            crate::tui::i18n::t(&lang, "link-clear-failed", &[("error", &error)])
+                                .to_string()
+                        }
                     };
                 self.push_system_message(msg);
             }
             Some(raw) => {
                 let slug = raw.trim().to_string();
                 let msg = if !blazer_core::is_safe_session_id(&slug) {
-                    "Slug inválido: usa solo letras, números, '-', '_' o '.' (sin '/' ni '..')."
-                        .to_string()
+                    crate::tui::i18n::t_simple(&lang, "link-slug-invalid").to_string()
                 } else {
                     match self.update_client_connection(|connection| {
                         connection.sync_slug = Some(slug.clone());
                     }) {
-                        Ok(path) => format!(
-                            "Proyecto vinculado al slug remoto '{}' — guardado en {}.  Usa /sync para ver/traer sesiones.",
-                            slug, path
-                        ),
-                        Err(error) => format!("No se pudo vincular: {}", error),
+                        Ok(path) => crate::tui::i18n::t(
+                            &lang,
+                            "link-bound-saved",
+                            &[("slug", &slug), ("path", &path)],
+                        )
+                        .to_string(),
+                        Err(error) => {
+                            crate::tui::i18n::t(&lang, "link-bind-failed", &[("error", &error)])
+                                .to_string()
+                        }
                     }
                 };
                 self.push_system_message(msg);

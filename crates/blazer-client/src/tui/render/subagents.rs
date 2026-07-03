@@ -1,3 +1,4 @@
+use crate::tr;
 use crate::tui::App;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -20,8 +21,16 @@ fn render_mini_topbar(
         return;
     };
 
-    let name = s.sub_agent_name.as_deref().unwrap_or("agent");
-    let agent_type = s.agent_type_name.as_deref().unwrap_or("sub");
+    let agent_fallback = tr!(app, "agent-fallback");
+    let sub_fallback = tr!(app, "sub-type-fallback");
+    let name = s
+        .sub_agent_name
+        .as_deref()
+        .unwrap_or(agent_fallback.as_ref());
+    let agent_type = s
+        .agent_type_name
+        .as_deref()
+        .unwrap_or(sub_fallback.as_ref());
     let elapsed = s.elapsed_label();
 
     let (icon, icon_color) = if s.agent_errored {

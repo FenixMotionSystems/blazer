@@ -444,9 +444,9 @@ impl App {
                 let success = status != "error";
                 let tool_name = tool_name.unwrap_or_else(|| "sub_agent_result".to_string());
                 let description = if tool_name == "swarm_member_result" {
-                    "Swarm member result"
+                    i18n::t_simple(&self.lang, "subagent-swarm-member-result").to_string()
                 } else {
-                    "Async sub-agent result"
+                    i18n::t_simple(&self.lang, "subagent-async-result").to_string()
                 };
                 let tool_id = format!("{}-{}", tool_name.replace('_', "-"), child_session_id);
                 if let Some(s) = self.sessions.get_mut(session_id) {
@@ -462,7 +462,7 @@ impl App {
                             ToolStatus::Success { duration_ms: 0 }
                         } else {
                             ToolStatus::Error {
-                                message: "sub-agent failed".to_string(),
+                                message: i18n::t_simple(&self.lang, "subagent-failed").to_string(),
                             }
                         },
                         result: Some(ToolExecutionResult {
@@ -471,7 +471,7 @@ impl App {
                             error: if success {
                                 None
                             } else {
-                                Some("sub-agent failed".to_string())
+                                Some(i18n::t_simple(&self.lang, "subagent-failed").to_string())
                             },
                             metadata: ToolMetadata {
                                 duration_ms: 0,
@@ -610,7 +610,8 @@ impl App {
                         .and_then(|s| s.streaming_response.take());
                     if let Some(mut stream) = stream {
                         if stream.content.trim().is_empty() && !stream.tool_results.is_empty() {
-                            stream.content = Self::summarize_tool_activity(&stream.tool_results);
+                            stream.content =
+                                Self::summarize_tool_activity(&self.lang, &stream.tool_results);
                         }
                         let has_visible_payload = !stream.content.trim().is_empty()
                             || stream.thinking.chars().any(|ch| !ch.is_whitespace())

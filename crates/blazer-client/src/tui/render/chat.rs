@@ -1,3 +1,5 @@
+use crate::tr;
+use crate::tui::i18n;
 use crate::tui::messages::{
     display_width, looks_like_markdown_path, preview_text_block, render_markdown_prefixed,
     visual_height_of,
@@ -74,7 +76,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             MessageRole::User => Line::from(vec![
                 Span::styled("▶ ", Style::default().fg(theme.primary)),
                 Span::styled(
-                    "You",
+                    tr!(app, "you-label"),
                     Style::default()
                         .fg(theme.primary)
                         .add_modifier(Modifier::BOLD),
@@ -87,7 +89,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             MessageRole::Assistant => Line::from(vec![
                 Span::styled("◆ ", Style::default().fg(theme.accent)),
                 Span::styled(
-                    "Blazer",
+                    tr!(app, "blazer-label"),
                     Style::default()
                         .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),
@@ -98,7 +100,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 ),
             ]),
             MessageRole::System => Line::from(vec![Span::styled(
-                format!("· System  {}", timestamp),
+                i18n::t(&app.lang, "system-label", &[("timestamp", &timestamp)]),
                 Style::default().fg(theme.fg_dim),
             )]),
         };
@@ -110,9 +112,9 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             if let Some(thinking) = &msg.thinking {
                 let is_collapsed = collapsed_thinking.contains(&msg.id);
                 let header_text = if is_collapsed {
-                    "▶ Thinking..."
+                    tr!(app, "thinking-collapsed")
                 } else {
-                    "▼ Thinking..."
+                    tr!(app, "thinking-expanded")
                 };
 
                 let scroll_offset = session.map_or(0, |s| s.scroll_offset);
@@ -205,7 +207,10 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     0,
                     Span::styled(format!("{} ", arrow), Style::default().fg(status_color)),
                 );
-                header_spans.push(Span::styled("  [diff]", Style::default().fg(theme.accent)));
+                header_spans.push(Span::styled(
+                    format!("  {}", tr!(app, "diff-label")),
+                    Style::default().fg(theme.accent),
+                ));
             }
 
             // Calculate exact char offset where "[diff]" starts (all spans except the last "  [diff]")
@@ -281,9 +286,13 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                         let hint_line = Line::from(vec![
                             Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
                             Span::styled(
-                                format!(
-                                    "vista previa: {} de {} líneas · click en la herramienta para abrir completo",
-                                    preview.shown_lines, preview.total_lines
+                                i18n::t(
+                                    &app.lang,
+                                    "preview-hint",
+                                    &[
+                                        ("shown", &preview.shown_lines.to_string()),
+                                        ("total", &preview.total_lines.to_string()),
+                                    ],
                                 ),
                                 Style::default()
                                     .fg(theme.fg_dim)
@@ -319,7 +328,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                             let hint_line = Line::from(vec![
                                 Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
                                 Span::styled(
-                                    "click [diff] para ver completo →",
+                                    tr!(app, "click-diff-hint"),
                                     Style::default()
                                         .fg(theme.fg_dim)
                                         .add_modifier(Modifier::ITALIC),
@@ -350,7 +359,11 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                             let summary_line = Line::from(vec![
                                 Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
                                 Span::styled(
-                                    format!("{} cambio(s) propuestos ↓", edits.len()),
+                                    i18n::t(
+                                        &app.lang,
+                                        "edits-proposed",
+                                        &[("count", &edits.len().to_string())],
+                                    ),
                                     Style::default().fg(theme.warning),
                                 ),
                             ]);
@@ -388,7 +401,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     let l = Line::from(vec![
                         Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
                         Span::styled(
-                            "resultado disponible · click [diff] para ver completo",
+                            tr!(app, "subagent-result-hint"),
                             Style::default()
                                 .fg(theme.fg_dim)
                                 .add_modifier(Modifier::ITALIC),
@@ -413,7 +426,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                                 Style::default().fg(theme.accent),
                             ),
                             Span::styled(
-                                "[click para previsualizar]",
+                                tr!(app, "click-preview"),
                                 Style::default()
                                     .fg(theme.primary)
                                     .add_modifier(Modifier::ITALIC),
@@ -448,9 +461,10 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                             let l = Line::from(vec![
                                 Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
                                 Span::styled(
-                                    format!(
-                                        "... {} línea(s) más · click [diff] para ver completo",
-                                        preview.hidden_lines()
+                                    i18n::t(
+                                        &app.lang,
+                                        "more-lines-hint",
+                                        &[("count", &preview.hidden_lines().to_string())],
                                     ),
                                     Style::default()
                                         .fg(theme.fg_dim)
@@ -550,7 +564,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             lines.push(Line::from(vec![
                 Span::styled("◆ ", Style::default().fg(theme.accent)),
                 Span::styled(
-                    "Blazer",
+                    tr!(app, "blazer-label"),
                     Style::default()
                         .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),
@@ -559,11 +573,10 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             current_y += 1;
 
             if session.map_or(false, |s| s.show_thinking) && !stream.thinking.is_empty() {
-                // First line: "▼ Thinking..." header
                 lines.push(Line::from(vec![
                     Span::styled("▌ ", Style::default().fg(theme.accent)),
                     Span::styled(
-                        "▼ Thinking...",
+                        tr!(app, "thinking-expanded"),
                         Style::default()
                             .fg(theme.thinking_text)
                             .add_modifier(Modifier::ITALIC),
@@ -645,7 +658,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                                 Style::default().fg(theme.accent),
                             ),
                             Span::styled(
-                                "[click para previsualizar]",
+                                tr!(app, "click-preview"),
                                 Style::default()
                                     .fg(theme.primary)
                                     .add_modifier(Modifier::ITALIC),
@@ -685,7 +698,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 lines.push(Line::from(vec![
                     Span::styled("▌ ⚙ ", Style::default().fg(theme.warning)),
                     Span::styled(
-                        "Detectando herramienta...",
+                        tr!(app, "detecting-tool"),
                         Style::default()
                             .fg(theme.warning)
                             .add_modifier(Modifier::ITALIC),
@@ -725,7 +738,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         )));
         current_y += 1;
         lines.push(Line::from(vec![Span::styled(
-            "  ⚠ Action Required",
+            format!("  {}", tr!(app, "action-required")),
             Style::default()
                 .fg(theme.warning)
                 .add_modifier(Modifier::BOLD),
@@ -758,10 +771,10 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         }
 
         // The 3 options — highlighted by approval_selected
-        let option_labels: &[(&str, &str)] = &[
-            ("1", "Allow once"),
-            ("2", "Allow this session"),
-            ("3", "No, explain why not"),
+        let option_labels: Vec<(&str, std::borrow::Cow<'static, str>)> = vec![
+            ("1", tr!(app, "allow-once")),
+            ("2", tr!(app, "allow-session")),
+            ("3", tr!(app, "no-explain")),
         ];
         for (i, (num, label)) in option_labels.iter().enumerate() {
             let is_sel = approval_selected == i;
@@ -795,12 +808,15 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             let after = &di[deny_input_cursor..];
             let input_display = format!("{}{}{}", before, cursor_char, after);
             lines.push(Line::from(vec![
-                Span::styled("  ↳ ¿Por qué no? ", Style::default().fg(theme.warning)),
+                Span::styled(
+                    format!("  {} ", tr!(app, "deny-reason-prompt")),
+                    Style::default().fg(theme.warning),
+                ),
                 Span::styled(input_display, Style::default().fg(theme.fg)),
             ]));
             current_y += 1;
             lines.push(Line::from(vec![Span::styled(
-                "    Enter enviar  Esc cancelar",
+                format!("    {}", tr!(app, "enter-send-esc-cancel")),
                 Style::default()
                     .fg(theme.fg_dim)
                     .add_modifier(Modifier::ITALIC),
@@ -809,7 +825,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         }
 
         lines.push(Line::from(vec![Span::styled(
-            "   Esc Cancel             ",
+            format!("   {}             ", tr!(app, "esc-cancel")),
             Style::default().fg(theme.fg_dim),
         )]));
         current_y += 1;
@@ -824,7 +840,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         )));
         current_y += 1;
         lines.push(Line::from(vec![Span::styled(
-            "  ✋ Input Required",
+            format!("  {}", tr!(app, "input-required")),
             Style::default()
                 .fg(theme.warning)
                 .add_modifier(Modifier::BOLD),
@@ -875,9 +891,9 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             let freeform_idx = question.options.len();
             let is_freeform_sel = question.selected_option == Some(freeform_idx);
             let label = if question.options.is_empty() {
-                "Tu respuesta"
+                tr!(app, "your-response")
             } else {
-                "Otra respuesta"
+                tr!(app, "other-response")
             };
 
             let option_line = if is_freeform_sel {
@@ -919,9 +935,9 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
 
         let has_options = !question.options.is_empty() || question.allow_freeform;
         let hint = if has_options {
-            "   ↑↓ o 1..9 para elegir · Enter enviar · Esc cancelar"
+            tr!(app, "user-question-hint-options")
         } else {
-            "   Escribe tu respuesta · Enter enviar · Esc cancelar"
+            tr!(app, "user-question-hint-freeform")
         };
         lines.push(Line::from(vec![Span::styled(
             hint,
@@ -1082,8 +1098,16 @@ pub fn render_subagent_cards(
             continue;
         };
 
-        let name = s.sub_agent_name.as_deref().unwrap_or("agent");
-        let agent_type = s.agent_type_name.as_deref().unwrap_or("sub-agent");
+        let agent_fallback = tr!(app, "agent-fallback");
+        let subagent_fallback = tr!(app, "subagent-type-fallback");
+        let name = s
+            .sub_agent_name
+            .as_deref()
+            .unwrap_or(agent_fallback.as_ref());
+        let agent_type = s
+            .agent_type_name
+            .as_deref()
+            .unwrap_or(subagent_fallback.as_ref());
         let elapsed = s.elapsed_label();
 
         let (status_icon, status_color) = if s.agent_errored {

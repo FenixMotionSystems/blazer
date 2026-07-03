@@ -11,7 +11,7 @@ impl App {
         current_model: Option<String>,
     ) -> String {
         if models.is_empty() {
-            return "El provider actual no anunció modelos para mostrar.".into();
+            return i18n::t_simple(&self.lang, "model-picker-no-models").into();
         }
 
         let selected = current_model
@@ -30,7 +30,7 @@ impl App {
             scroll: 0,
         }));
         self.modal_scroll = 0;
-        "Selector de modelos abierto. Usa ↑↓ y Enter para elegir, escribe para filtrar.".into()
+        i18n::t_simple(&self.lang, "model-picker-opened-hint").into()
     }
 
     pub(super) fn open_model_picker(&mut self) -> String {
@@ -63,32 +63,47 @@ impl App {
                                         .iter()
                                         .find(|provider| provider.id == state.active_provider_id)
                                     {
+                                        let kind =
+                                            provider_kind_label(&provider.provider).to_string();
+                                        let title = i18n::t(
+                                            &self.lang,
+                                            "model-picker-server-models-title",
+                                            &[("provider", &kind)],
+                                        )
+                                        .to_string();
+                                        let subtitle = i18n::t(
+                                            &self.lang,
+                                            "model-picker-server-subtitle-cached",
+                                            &[("url", &server_url), ("provider", &kind)],
+                                        )
+                                        .to_string();
                                         self.open_model_picker_modal(
-                                            format!(
-                                                "Modelos de {}",
-                                                provider_kind_label(&provider.provider)
-                                            ),
-                                            format!(
-                                                "Server {}  │  {}  │  lista cacheada",
-                                                server_url,
-                                                provider_kind_label(&provider.provider)
-                                            ),
+                                            title,
+                                            subtitle,
                                             provider.models.clone(),
                                             state.active_model.clone(),
                                         )
                                     } else {
-                                        "No se encontró el provider activo en la respuesta del server.".into()
+                                        i18n::t_simple(
+                                            &self.lang,
+                                            "model-picker-active-provider-not-found",
+                                        )
+                                        .to_string()
                                     };
-                                    return format!(
-                                        "{}\nNo se pudieron refrescar modelos ahora mismo: {}",
-                                        picker_msg, refresh_error
-                                    );
+                                    return i18n::t(
+                                        &self.lang,
+                                        "model-picker-refresh-error",
+                                        &[("msg", &picker_msg), ("error", &refresh_error)],
+                                    )
+                                    .to_string();
                                 }
                                 Err(snapshot_error) => {
-                                    return format!(
-                                        "No se pudieron leer los modelos del server: {} (refresh también falló: {})",
-                                        snapshot_error, refresh_error
-                                    );
+                                    return i18n::t(
+                                        &self.lang,
+                                        "model-picker-server-read-error",
+                                        &[("error", &snapshot_error), ("error2", &refresh_error)],
+                                    )
+                                    .to_string()
                                 }
                             },
                         };
@@ -98,21 +113,31 @@ impl App {
                             .iter()
                             .find(|provider| provider.id == state.active_provider_id)
                         {
+                            let kind = provider_kind_label(&provider.provider).to_string();
                             self.open_model_picker_modal(
-                                format!("Modelos de {}", provider_kind_label(&provider.provider)),
-                                format!(
-                                    "Server {}  │  {}",
-                                    server_url,
-                                    provider_kind_label(&provider.provider)
-                                ),
+                                i18n::t(
+                                    &self.lang,
+                                    "model-picker-server-models-title",
+                                    &[("provider", &kind)],
+                                )
+                                .to_string(),
+                                i18n::t(
+                                    &self.lang,
+                                    "model-picker-server-subtitle",
+                                    &[("url", &server_url), ("provider", &kind)],
+                                )
+                                .to_string(),
                                 provider.models.clone(),
                                 state.active_model.clone(),
                             )
                         } else {
-                            "No se encontró el provider activo en la respuesta del server.".into()
+                            i18n::t_simple(&self.lang, "model-picker-active-provider-not-found")
+                                .to_string()
                         }
                     }
-                    None => "No se pudo resolver el provider activo del server.".into(),
+                    None => {
+                        i18n::t_simple(&self.lang, "model-picker-no-active-provider").to_string()
+                    }
                 }
             }
             _ => match Self::active_provider_config() {
@@ -121,14 +146,24 @@ impl App {
                         .block_on(fetch_openai_compat_models(&provider_config))
                 }) {
                     Ok(models) => self.open_model_picker_modal(
-                        "Modelos directos",
+                        i18n::t_simple(&self.lang, "model-picker-direct-title").to_string(),
                         provider_config.base_url.clone(),
                         models,
                         provider_config.model_name.clone(),
                     ),
-                    Err(error) => format!("No se pudieron consultar modelos: {}", error),
+                    Err(error) => i18n::t(
+                        &self.lang,
+                        "model-picker-fetch-models-error",
+                        &[("error", &error)],
+                    )
+                    .to_string(),
                 },
-                Err(error) => format!("Configura primero el provider: {}", error),
+                Err(error) => i18n::t(
+                    &self.lang,
+                    "model-picker-configure-provider-first",
+                    &[("error", &error)],
+                )
+                .to_string(),
             },
         }
     }
@@ -149,8 +184,6 @@ impl App {
     }
 
     pub(super) fn update_model_picker_filter_word(&mut self, _backspace: bool) -> bool {
-        // Model picker filter doesn't have word-boundary logic yet — no-op placeholder
-        // so Ctrl+Backspace doesn't fall through to the main input.
         matches!(self.modal, Some(AppModal::ModelPicker(_)))
     }
 
@@ -159,7 +192,10 @@ impl App {
             return false;
         };
         let Some(model) = self.current_model_picker_model() else {
-            self.push_system_message("No hay modelos que coincidan con el filtro actual.");
+            self.push_system_message(i18n::t_simple(
+                &self.lang,
+                "model-picker-no-matching-models",
+            ));
             return true;
         };
 

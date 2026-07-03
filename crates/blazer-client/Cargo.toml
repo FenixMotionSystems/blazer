@@ -54,6 +54,12 @@ zstd = "0.13.3"
 # Base64 encoding for image attachments
 base64.workspace = true
 
+# i18n (Fluent)
+fluent-bundle = "0.15"
+unic-langid = "0.9"
+once_cell = "1"
+sys-locale = "0.3"
+
 # Utilities
 anyhow.workspace = true
 thiserror.workspace = true

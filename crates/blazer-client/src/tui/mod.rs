@@ -13,6 +13,8 @@ pub mod subagent_names;
 
 pub mod render;
 
+pub mod i18n;
+
 mod agents_config_io;
 mod app_agents_modal;
 mod app_click;
@@ -54,6 +56,7 @@ mod text_utils;
 pub mod theme;
 pub mod tools_ui;
 
+use crate::tr;
 use crate::tui::messages::wrap_char_ranges;
 use crate::tui::theme::Theme;
 use crate::tui::tools_ui::{DiffLine, DiffType, ToolModal};
@@ -100,6 +103,7 @@ use text_utils::{
 };
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
+use unic_langid::LanguageIdentifier;
 
 fn tool_verb(tool_name: &str) -> &'static str {
     match tool_name {
@@ -216,6 +220,9 @@ pub struct App {
 
     // Theme
     theme: Theme,
+
+    // Locale (i18n)
+    pub(crate) lang: LanguageIdentifier,
 
     // Animation state
     frame_count: u64,
@@ -416,6 +423,7 @@ impl Default for App {
             mode_menu_selected: None,
             status: AppStatus::Starting,
             theme: Theme::default(),
+            lang: i18n::resolve_lang(),
             frame_count: 0,
             cursor_blink_on: true,
             terminal_focused: true,
@@ -784,7 +792,7 @@ impl App {
         let connection_mode = Self::resolved_connection_mode();
 
         if connection_mode == "offline" {
-            self.status = AppStatus::Error("Modo offline activo".to_string());
+            self.status = AppStatus::Error(tr!(self, "status-offline").to_string());
             return;
         }
 
@@ -794,10 +802,9 @@ impl App {
                 .await
             {
                 Ok(_) => {}
-                Err(error) => self.push_system_message(format!(
-                    "No se pudo compactar automáticamente: {}",
-                    error
-                )),
+                Err(error) => self.push_system_message(
+                    i18n::t(&self.lang, "compact-failed", &[("error", &error)]).to_string(),
+                ),
             }
         }
 
@@ -839,7 +846,9 @@ impl App {
         } {
             Ok(cfg) => cfg,
             Err(err) => {
-                self.status = AppStatus::Error(format!("LLM no configurado: {}", err));
+                self.status = AppStatus::Error(
+                    i18n::t(&self.lang, "llm-not-configured-short", &[("error", &err)]).to_string(),
+                );
                 if let Some(s) = self.active_session_mut() {
                     s.streaming_response = None;
                 }
@@ -859,7 +868,10 @@ impl App {
                     config
                 }
                 Err(err) => {
-                    self.status = AppStatus::Error(format!("LLM no configurado: {}", err));
+                    self.status = AppStatus::Error(
+                        i18n::t(&self.lang, "llm-not-configured-short", &[("error", &err)])
+                            .to_string(),
+                    );
                     if let Some(s) = self.active_session_mut() {
                         s.streaming_response = None;
                     }
@@ -1293,11 +1305,12 @@ fn build_local_host_manifest(
 /// `/attach [path]` — attach from clipboard (no arg) or from a file path.
 /// Returns Ok(tmp_path) or Err(user-facing message).
 fn attach_image(path_arg: Option<&str>) -> Result<String, String> {
+    let lang = i18n::resolve_lang();
     if let Some(path) = path_arg {
         // Explicit file path
         let p = std::path::Path::new(path);
         if !p.exists() {
-            return Err(format!("Archivo no encontrado: {}", path));
+            return Err(i18n::t(&lang, "attach-file-not-found", &[("path", &path)]).to_string());
         }
         return Ok(path.to_string());
     }
@@ -1328,9 +1341,7 @@ fn attach_image(path_arg: Option<&str>) -> Result<String, String> {
                 }
             }
         }
-        return Err(
-            "No hay imagen en el portapapeles. Copia una imagen y vuelve a intentarlo, o usa /attach /ruta/imagen.png".to_string(),
-        );
+        return Err(i18n::t_simple(&lang, "attach-clipboard-no-image-linux").to_string());
     }
     #[cfg(target_os = "macos")]
     {
@@ -1343,7 +1354,7 @@ fn attach_image(path_arg: Option<&str>) -> Result<String, String> {
         {
             return Ok(dest);
         }
-        return Err("No hay imagen en el portapapeles (instala pngpaste con brew).".to_string());
+        return Err(i18n::t_simple(&lang, "attach-clipboard-no-image-macos").to_string());
     }
     #[cfg(target_os = "windows")]
     {
@@ -1372,10 +1383,10 @@ fn attach_image(path_arg: Option<&str>) -> Result<String, String> {
         {
             return Ok(dest);
         }
-        return Err("No hay imagen en el portapapeles o PowerShell no disponible.".to_string());
+        return Err(i18n::t_simple(&lang, "attach-clipboard-no-image-windows").to_string());
     }
     #[allow(unreachable_code)]
-    Err("/attach no está soportado en este sistema operativo.".to_string())
+    Err(i18n::t_simple(&lang, "attach-not-supported").to_string())
 }
 
 /// Strip !reminder or !steer prefix (case-insensitive) from input text.

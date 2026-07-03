@@ -93,7 +93,9 @@ impl App {
                         }
                         return;
                     }
-                    ClickAction::SyncSetPush | ClickAction::SyncSetPull | ClickAction::SyncConfirm => {
+                    ClickAction::SyncSetPush
+                    | ClickAction::SyncSetPull
+                    | ClickAction::SyncConfirm => {
                         // Deferred: Push/Pull can be rejected (surfaced via a
                         // system message) and Confirm needs an async call —
                         // both handled in run_loop.rs's pending_modal_click drain.
@@ -427,8 +429,9 @@ impl App {
         match modal.screen {
             SyncScreen::Target => {
                 if row == SYNC_TARGET_ACTION_ROW {
-                    let split_x =
-                        inner.x + (inner.width as u32 * SYNC_TARGET_ACTION_SPLIT_PERCENT as u32 / 100) as u16;
+                    let split_x = inner.x
+                        + (inner.width as u32 * SYNC_TARGET_ACTION_SPLIT_PERCENT as u32 / 100)
+                            as u16;
                     return Some(if x < split_x {
                         ClickAction::SyncSetPush
                     } else {

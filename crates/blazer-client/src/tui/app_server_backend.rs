@@ -33,17 +33,13 @@ impl App {
             .expect("valid blazer-server HTTP client configuration")
     }
 
-    // The login → mint → store bootstrap now lives in
-    // `blazer_common::login_and_mint_key` (shared by TUI/FenixPad/Nexus). The
-    // `/login` command handler calls it directly; see `app_session_state.rs`.
-
-    /// List the sessions stored under a sync slug on the server.
-    /// Delegates to the shared `blazer_common::session_sync` client.
     pub(super) async fn sync_list_request(
         base_url: &str,
         slug: &str,
     ) -> std::result::Result<Vec<serde_json::Value>, String> {
-        let token = Self::server_api_token().ok_or("no API token available")?;
+        let lang = i18n::resolve_lang();
+        let token = Self::server_api_token()
+            .ok_or_else(|| i18n::t_simple(&lang, "server-no-api-token").to_string())?;
         let sessions = blazer_common::session_sync::list_sessions(base_url, &token, slug).await?;
         Ok(sessions
             .into_iter()
@@ -65,36 +61,37 @@ impl App {
             .collect())
     }
 
-    /// List the sync slugs available on the server (for `/link` discovery).
     pub(super) async fn sync_list_slugs(
         base_url: &str,
     ) -> std::result::Result<Vec<blazer_common::session_sync::SyncFolder>, String> {
-        let token = Self::server_api_token().ok_or("no API token available")?;
+        let lang = i18n::resolve_lang();
+        let token = Self::server_api_token()
+            .ok_or_else(|| i18n::t_simple(&lang, "server-no-api-token").to_string())?;
         blazer_common::session_sync::list_folders(base_url, &token).await
     }
 
-    /// Download a `.tar.zst` bundle of the slug's sessions (all, or the given ids).
     pub(super) async fn sync_pull(
         base_url: &str,
         slug: &str,
         ids: Option<&[String]>,
     ) -> std::result::Result<Vec<u8>, String> {
-        let token = Self::server_api_token().ok_or("no API token available")?;
+        let lang = i18n::resolve_lang();
+        let token = Self::server_api_token()
+            .ok_or_else(|| i18n::t_simple(&lang, "server-no-api-token").to_string())?;
         blazer_common::session_sync::pull(base_url, &token, slug, ids).await
     }
 
-    /// Upload a `.tar.zst` bundle (one or more sessions) to the slug.
     pub(super) async fn sync_push(
         base_url: &str,
         slug: &str,
         bundle: Vec<u8>,
     ) -> std::result::Result<Vec<serde_json::Value>, String> {
-        let token = Self::server_api_token().ok_or("no API token available")?;
+        let lang = i18n::resolve_lang();
+        let token = Self::server_api_token()
+            .ok_or_else(|| i18n::t_simple(&lang, "server-no-api-token").to_string())?;
         blazer_common::session_sync::push(base_url, &token, slug, bundle).await
     }
 
-    /// Fetch the sync folder listing from the server and cache it in app state.
-    /// Non-fatal on error — startup never blocks.
     pub(super) async fn refresh_sync_folders(&mut self) {
         let url = Self::resolved_server_url();
         let token = match Self::server_api_token() {
@@ -107,16 +104,15 @@ impl App {
             }
             Err(e) => {
                 self.sync_folders = Vec::new();
-                self.push_system_message(format!(
-                    "(no se pudieron listar las carpetas de sync: {})",
-                    e
+                self.push_system_message(i18n::t(
+                    &self.lang,
+                    "server-sync-folders-list-error",
+                    &[("error", &e)],
                 ));
             }
         }
     }
 
-    /// Fetch the shared-memory index from the server's `/api/memory` endpoint
-    /// and cache it in app state. Non-fatal on error — startup never blocks.
     pub(super) async fn fetch_memory_index(&mut self) {
         let url = Self::resolved_server_url();
         let _token = match Self::server_api_token() {
@@ -158,10 +154,10 @@ impl App {
         }
     }
 
-    /// List runner workspaces via the server's workspace_manage tool endpoint.
     pub(super) async fn workspace_list(
         base_url: &str,
     ) -> std::result::Result<(Vec<serde_json::Value>, Vec<String>), String> {
+        let lang = i18n::resolve_lang();
         let url = format!("{}/api/tools/execute", base_url.trim_end_matches('/'));
         let body = serde_json::json!({
             "tool_name": "workspace_manage",
@@ -173,18 +169,30 @@ impl App {
             .timeout(std::time::Duration::from_secs(20))
             .send()
             .await
-            .map_err(|e| format!("no se pudo conectar a {url}: {e}"))?;
+            .map_err(|e| {
+                i18n::t(
+                    &lang,
+                    "server-workspace-connect-error",
+                    &[("url", &url), ("error", &e.to_string())],
+                )
+                .to_string()
+            })?;
         let status = resp.status();
-        let payload: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("respuesta no-JSON del server: {e}"))?;
+        let payload: serde_json::Value = resp.json().await.map_err(|e| {
+            i18n::t(
+                &lang,
+                "server-workspace-non-json-response",
+                &[("error", &e.to_string())],
+            )
+            .to_string()
+        })?;
         if !status.is_success() {
             let err = payload
                 .get("error")
                 .and_then(|e| e.as_str())
-                .unwrap_or("error desconocido");
-            return Err(err.to_string());
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| i18n::t_simple(&lang, "server-unknown-error").to_string());
+            return Err(err);
         }
         let output = payload.get("output").and_then(|o| o.as_str()).unwrap_or("");
         let parsed: serde_json::Value =
@@ -206,11 +214,11 @@ impl App {
         Ok((workspaces, busy))
     }
 
-    /// Attach the current session to a runner workspace by id.
     pub(super) async fn workspace_attach(
         base_url: &str,
         workspace_id: &str,
     ) -> std::result::Result<String, String> {
+        let lang = i18n::resolve_lang();
         let url = format!("{}/api/tools/execute", base_url.trim_end_matches('/'));
         let body = serde_json::json!({
             "tool_name": "workspace_manage",
@@ -222,24 +230,36 @@ impl App {
             .timeout(std::time::Duration::from_secs(20))
             .send()
             .await
-            .map_err(|e| format!("no se pudo conectar a {url}: {e}"))?;
+            .map_err(|e| {
+                i18n::t(
+                    &lang,
+                    "server-workspace-connect-error",
+                    &[("url", &url), ("error", &e.to_string())],
+                )
+                .to_string()
+            })?;
         let status = resp.status();
-        let payload: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("respuesta no-JSON del server: {e}"))?;
+        let payload: serde_json::Value = resp.json().await.map_err(|e| {
+            i18n::t(
+                &lang,
+                "server-workspace-non-json-response",
+                &[("error", &e.to_string())],
+            )
+            .to_string()
+        })?;
         if !status.is_success() {
             let err = payload
                 .get("error")
                 .and_then(|e| e.as_str())
-                .unwrap_or("error desconocido");
-            return Err(err.to_string());
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| i18n::t_simple(&lang, "server-unknown-error").to_string());
+            return Err(err);
         }
         Ok(payload
             .get("output")
             .and_then(|o| o.as_str())
-            .unwrap_or("attached")
-            .to_string())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| i18n::t_simple(&lang, "server-workspace-attached").to_string()))
     }
 
     pub(super) fn resolved_server_url() -> String {
@@ -346,6 +366,7 @@ impl App {
     pub(super) fn fetch_server_backend_state(
         server_url: &str,
     ) -> std::result::Result<ServerBackendStateView, String> {
+        let lang = i18n::resolve_lang();
         let base = Self::server_http_base_url(server_url);
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async move {
@@ -355,7 +376,11 @@ impl App {
                     .await
                     .map_err(|e| e.to_string())?;
                 if !res.status().is_success() {
-                    return Err(format!("HTTP {}", res.status()));
+                    let status_code = res.status().as_u16();
+                    return Err(
+                        i18n::t(&lang, "server-http-status", &[("status", &status_code)])
+                            .to_string(),
+                    );
                 }
                 let value = res
                     .json::<serde_json::Value>()
@@ -374,6 +399,7 @@ impl App {
         provider_id: &str,
         model_name: Option<&str>,
     ) -> std::result::Result<ServerBackendStateView, String> {
+        let lang = i18n::resolve_lang();
         let base = Self::server_http_base_url(server_url);
         let provider_id = provider_id.trim().to_string();
         let model_name = model_name
@@ -393,7 +419,11 @@ impl App {
                     .await
                     .map_err(|e| e.to_string())?;
                 if !res.status().is_success() {
-                    return Err(format!("HTTP {}", res.status()));
+                    let status_code = res.status().as_u16();
+                    return Err(
+                        i18n::t(&lang, "server-http-status", &[("status", &status_code)])
+                            .to_string(),
+                    );
                 }
                 let value = res
                     .json::<serde_json::Value>()
@@ -411,6 +441,7 @@ impl App {
         server_url: &str,
         provider_id: &str,
     ) -> std::result::Result<ServerBackendStateView, String> {
+        let lang = i18n::resolve_lang();
         let base = Self::server_http_base_url(server_url);
         let provider_id = provider_id.trim().to_string();
         tokio::task::block_in_place(|| {
@@ -425,7 +456,11 @@ impl App {
                     .await
                     .map_err(|e| e.to_string())?;
                 if !res.status().is_success() {
-                    return Err(format!("HTTP {}", res.status()));
+                    let status_code = res.status().as_u16();
+                    return Err(
+                        i18n::t(&lang, "server-http-status", &[("status", &status_code)])
+                            .to_string(),
+                    );
                 }
                 let value = res
                     .json::<serde_json::Value>()
@@ -443,6 +478,7 @@ impl App {
         server_url: &str,
         oracle_provider_id: Option<&str>,
     ) -> std::result::Result<ServerBackendStateView, String> {
+        let lang = i18n::resolve_lang();
         let base = Self::server_http_base_url(server_url);
         let oracle = oracle_provider_id.map(str::to_string);
         tokio::task::block_in_place(|| {
@@ -466,7 +502,11 @@ impl App {
                     .await
                     .map_err(|e| e.to_string())?;
                 if !res.status().is_success() {
-                    return Err(format!("HTTP {}", res.status()));
+                    let status_code = res.status().as_u16();
+                    return Err(
+                        i18n::t(&lang, "server-http-status", &[("status", &status_code)])
+                            .to_string(),
+                    );
                 }
                 let value = res
                     .json::<serde_json::Value>()
@@ -485,6 +525,7 @@ impl App {
         provider_id: &str,
         reasoning_effort: Option<&str>,
     ) -> std::result::Result<ServerBackendStateView, String> {
+        let lang = i18n::resolve_lang();
         let base = Self::server_http_base_url(server_url);
         let provider_id = provider_id.trim().to_string();
         let reasoning_effort = reasoning_effort
@@ -505,7 +546,11 @@ impl App {
                     .await
                     .map_err(|e| e.to_string())?;
                 if !res.status().is_success() {
-                    return Err(format!("HTTP {}", res.status()));
+                    let status_code = res.status().as_u16();
+                    return Err(
+                        i18n::t(&lang, "server-http-status", &[("status", &status_code)])
+                            .to_string(),
+                    );
                 }
                 let value = res
                     .json::<serde_json::Value>()
@@ -533,7 +578,7 @@ impl App {
     ) -> std::result::Result<ServerBackendStateView, String> {
         if Self::resolved_connection_mode() != "server" {
             self.clear_server_backend_cache();
-            return Err("modo directo activo".into());
+            return Err(i18n::t_simple(&self.lang, "server-direct-mode-active").to_string());
         }
 
         if let Some(ref tx) = self.backend_refresh_tx {
@@ -543,6 +588,7 @@ impl App {
                 let server_url = Self::resolved_server_url();
                 let preferred_provider_id = Self::preferred_server_provider_id();
                 let preferred_model = Self::preferred_server_model();
+                let lang = self.lang.clone();
 
                 tokio::spawn(async move {
                     let res = tokio::task::spawn_blocking(move || {
@@ -578,7 +624,12 @@ impl App {
 
                     let send_res = match res {
                         Ok(inner_res) => inner_res,
-                        Err(e) => Err(format!("Task panicked: {}", e)),
+                        Err(e) => Err(i18n::t(
+                            &lang,
+                            "server-task-panicked",
+                            &[("error", &e.to_string())],
+                        )
+                        .to_string()),
                     };
 
                     let _ = tx.send(send_res);
@@ -589,11 +640,10 @@ impl App {
         if let Some(ref state) = self.server_backend_state {
             Ok(state.clone())
         } else {
-            Err("Cargando estado del servidor...".into())
+            Err(i18n::t_simple(&self.lang, "server-loading-state").to_string())
         }
     }
 
-    /// POST /api/backend/set-model-context, then refresh cached backend state.
     pub(super) async fn set_server_model_context(
         &mut self,
         provider_id: &str,
@@ -614,7 +664,13 @@ impl App {
             .await
             .map_err(|e| e.to_string())?;
         if !res.status().is_success() {
-            return Err(format!("server returned {}", res.status()));
+            let status_code = res.status().as_u16();
+            return Err(i18n::t(
+                &self.lang,
+                "server-model-context-error",
+                &[("status", &status_code)],
+            )
+            .to_string());
         }
         self.clear_server_backend_cache();
         let _ = self.refresh_server_backend_state();

@@ -21,86 +21,35 @@ pub const RAIN_CHARS: &[char] = &[
     '═', '╠', '╣',
 ];
 
-/// Available slash commands: (name, short, description)
+/// Available slash commands: (name, short, description FTL key).
+/// The third field is a Fluent key resolved at render time via `tr!`.
 pub const COMMANDS: &[(&str, &str, &str)] = &[
-    ("clear", "c", "Limpiar el chat"),
-    ("new", "n", "Crear una sesión nueva"),
-    ("sessions", "ls", "Abrir selector de sesiones guardadas"),
-    ("compact", "cmp", "Compactar y saltar a una nueva sesión"),
-    ("mcp", "mcp", "Ver y gestionar MCP del server"),
-    (
-        "mode",
-        "m",
-        "Cambiar modo (chat / ask / edit / auto / plan)",
-    ),
-    ("model", "lm", "Cambiar modelo LLM en caliente"),
-    ("effort", "e", "Cambiar thinking effort del modelo"),
-    (
-        "provider",
-        "p",
-        "Abrir selector de providers y configuración",
-    ),
-    (
-        "apiformat",
-        "af",
-        "Cambiar formato de API (openai / anthropic)",
-    ),
-    ("server", "srv", "Guardar URL del server para apps remotas"),
-    (
-        "login",
-        "login",
-        "Iniciar sesión en el blazer-server y guardar el token",
-    ),
-    (
-        "link",
-        "link",
-        "Vincular este proyecto a un slug remoto (sin arg: lista slugs)",
-    ),
-    (
-        "sync",
-        "sync",
-        "Sincronizar sesiones: list | pull <ids|all> | push <ids|all>",
-    ),
-    (
-        "workspace",
-        "ws",
-        "Listar workspaces del runner + estado, o attach: /workspace [attach <id>]",
-    ),
-    ("thinking", "t", "Toggle bloque de pensamiento"),
-    ("attach", "att", "Adjuntar imagen del portapapeles o ruta"),
-    ("paste", "clip", "Adjuntar imagen del portapapeles"),
-    (
-        "revert",
-        "rv",
-        "Restaurar archivos a un snapshot anterior y truncar mensajes",
-    ),
-    (
-        "ask",
-        "a",
-        "Ask an oracle profile a question without crafting the tool call yourself",
-    ),
-    (
-        "agents",
-        "ag",
-        "Gestionar agent profiles (crear / borrar / listar)",
-    ),
-    (
-        "computer-use",
-        "cu",
-        "Toggle computer-use tools (screenshot, mouse, keyboard)",
-    ),
-    (
-        "browser",
-        "br",
-        "Toggle browser tools (headed Chromium automation)",
-    ),
-    ("exa", "exa", "Configurar la API key de Exa (web search)"),
-    (
-        "context",
-        "ctx",
-        "Ver/declarar el contexto (tokens) del modelo activo",
-    ),
-    ("help", "h", "Mostrar comandos disponibles"),
+    ("clear", "c", "cmddesc-clear"),
+    ("new", "n", "cmddesc-new"),
+    ("sessions", "ls", "cmddesc-sessions"),
+    ("compact", "cmp", "cmddesc-compact"),
+    ("mcp", "mcp", "cmddesc-mcp"),
+    ("mode", "m", "cmddesc-mode"),
+    ("model", "lm", "cmddesc-model"),
+    ("effort", "e", "cmddesc-effort"),
+    ("provider", "p", "cmddesc-provider"),
+    ("apiformat", "af", "cmddesc-apiformat"),
+    ("server", "srv", "cmddesc-server"),
+    ("login", "login", "cmddesc-login"),
+    ("link", "link", "cmddesc-link"),
+    ("sync", "sync", "cmddesc-sync"),
+    ("workspace", "ws", "cmddesc-workspace"),
+    ("thinking", "t", "cmddesc-thinking"),
+    ("attach", "att", "cmddesc-attach"),
+    ("paste", "clip", "cmddesc-paste"),
+    ("revert", "rv", "cmddesc-revert"),
+    ("ask", "a", "cmddesc-ask"),
+    ("agents", "ag", "cmddesc-agents"),
+    ("computer-use", "cu", "cmddesc-computer-use"),
+    ("browser", "br", "cmddesc-browser"),
+    ("exa", "exa", "cmddesc-exa"),
+    ("context", "ctx", "cmddesc-context"),
+    ("help", "h", "cmddesc-help"),
 ];
 
 /// Parse the arguments of `/ask <profile> <question...>`.

@@ -35,7 +35,7 @@ impl App {
                 }
 
                 if entries.is_empty() {
-                    return "No hay sesiones guardadas. Usa /new para crear una.".into();
+                    return i18n::t_simple(&self.lang, "no-saved-sessions").to_string();
                 }
 
                 let selected = self
@@ -45,8 +45,13 @@ impl App {
                     .unwrap_or(0);
 
                 self.modal = Some(AppModal::SessionPicker(SessionPickerModal {
-                    title: "Sesiones".into(),
-                    subtitle: format!("{} guardadas para este proyecto", entries.len()),
+                    title: i18n::t_simple(&self.lang, "session-picker-title").to_string(),
+                    subtitle: i18n::t(
+                        &self.lang,
+                        "session-picker-subtitle",
+                        &[("count", &entries.len().to_string())],
+                    )
+                    .to_string(),
                     filtered_indices: (0..entries.len()).collect(),
                     entries,
                     filter: String::new(),
@@ -57,7 +62,12 @@ impl App {
                 self.modal_scroll = 0;
                 String::new()
             }
-            Err(error) => format!("No se pudieron leer las sesiones: {}", error),
+            Err(error) => i18n::t(
+                &self.lang,
+                "session-picker-read-error",
+                &[("error", &error)],
+            )
+            .to_string(),
         }
     }
 
@@ -179,7 +189,7 @@ impl App {
                         .title
                         .clone()
                         .and_then(|value| blazer_core::sanitize_session_title(&value))
-                        .unwrap_or_else(|| "Sin título".to_string()),
+                        .unwrap_or_else(|| i18n::t_simple(&self.lang, "no-title").to_string()),
                     preview: entry
                         .preview
                         .as_deref()
@@ -206,7 +216,10 @@ impl App {
                 history_messages,
             )
         } else {
-            anyhow::bail!("No se pudo cargar la sesión '{}'", entry.id);
+            anyhow::bail!(
+                "{}",
+                i18n::t(&self.lang, "session-load-failed", &[("id", &entry.id)])
+            );
         };
 
         if let Some(history_messages) = Self::load_session_history_messages(&entry.id) {
@@ -268,7 +281,7 @@ impl App {
             AppStatus::Ready
         };
 
-        Ok(format!("Sesión cargada: {}", loaded_title))
+        Ok(i18n::t(&self.lang, "session-loaded", &[("title", &loaded_title)]).to_string())
     }
 
     pub(super) fn load_session_history_messages(session_id: &str) -> Option<Vec<ChatMessage>> {

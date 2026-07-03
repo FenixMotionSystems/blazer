@@ -8,6 +8,8 @@ use ratatui::{
 };
 
 use super::{truncate_inline, App, AppStatus};
+use crate::tr;
+use crate::tui::i18n;
 use crate::tui::messages::display_width;
 use crate::tui::theme::Theme;
 
@@ -41,24 +43,25 @@ fn fit_path_tail(path: &str, max: usize) -> String {
 }
 
 pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Theme) {
-    let session_name = app
+    let session_name: String = app
         .active_session()
         .and_then(|s| s.session.as_ref())
         .and_then(|s| s.title.as_deref())
         .filter(|t| !t.trim().is_empty())
-        .unwrap_or("Sin sesion");
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| tr!(app, "no-session").to_string());
     let time_str = chrono::Local::now().format("%H:%M").to_string();
 
     let mode = app
         .active_session()
         .map_or("chat".to_string(), |s| s.mode.clone());
-    let mode_label = match mode.as_str() {
-        "ask" => "✋ ask",
-        "edit" => "✍ edit",
-        "auto" => "⚡ auto",
-        "plan" => "📋 plan",
-        "chat" | "question" => "💬 chat",
-        _ => &mode,
+    let mode_label: std::borrow::Cow<'static, str> = match mode.as_str() {
+        "ask" => tr!(app, "mode-ask"),
+        "edit" => tr!(app, "mode-edit"),
+        "auto" => tr!(app, "mode-auto"),
+        "plan" => tr!(app, "mode-plan"),
+        "chat" | "question" => tr!(app, "mode-chat"),
+        _ => std::borrow::Cow::Owned(mode.clone()),
     };
     let mode_color = match mode.as_str() {
         "ask" => theme.warning,
@@ -78,18 +81,19 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &App, them
         .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
         .split(area);
 
+    let title_block = format!(" {} ", tr!(app, "app-title"));
     let mut spans = vec![
         Span::styled(
-            " BLAZER ",
+            title_block.clone(),
             Style::default()
                 .fg(theme.bg)
                 .bg(theme.primary)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw("  "),
-        Span::styled(session_name, Style::default().fg(theme.fg)),
+        Span::styled(session_name.clone(), Style::default().fg(theme.fg)),
         Span::raw("  "),
-        Span::styled(mode_label, Style::default().fg(mode_color)),
+        Span::styled(mode_label.clone(), Style::default().fg(mode_color)),
         Span::raw("  "),
         Span::styled(time_str.clone(), Style::default().fg(theme.fg_dim)),
     ];
@@ -98,11 +102,11 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &App, them
     // agent is operating on. Trimmed to the space left in the left section.
     if !app.project_label.is_empty() {
         let sep = " · ";
-        let used = display_width(" BLAZER ")
+        let used = display_width(&title_block)
             + 2
-            + display_width(session_name)
+            + display_width(&session_name)
             + 2
-            + display_width(mode_label)
+            + display_width(&mode_label)
             + 2
             + display_width(&time_str)
             + display_width(sep);
@@ -140,13 +144,16 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &App, t
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(
-                    " ⚠  Presiona Ctrl+C de nuevo para salir  ⚠ ",
+                    format!(" {} ", tr!(app, "exit-prompt")),
                     Style::default()
                         .fg(theme.bg)
                         .bg(theme.error)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled("  (Esc para cancelar)", Style::default().fg(theme.fg_dim)),
+                Span::styled(
+                    format!("  {}", tr!(app, "cancel-hint")),
+                    Style::default().fg(theme.fg_dim),
+                ),
             ])),
             area,
         );
@@ -155,7 +162,14 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &App, t
 
     let (icon, text, color) = status_summary(app, theme);
     let queue_hint = if !app.command_queue.is_empty() {
-        format!(" · {} en cola", app.command_queue.len())
+        format!(
+            " · {}",
+            i18n::t(
+                &app.lang,
+                "queue-count",
+                &[("count", &app.command_queue.len())]
+            )
+        )
     } else {
         String::new()
     };
@@ -165,11 +179,11 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &App, t
         .active_session()
         .map_or("chat".to_string(), |s| s.mode.clone());
     let mode_label = match mode.as_str() {
-        "ask" => "✋ Ask",
-        "edit" => "✍ Edit",
-        "auto" => "⚡ Auto",
-        "plan" => "📋 Plan",
-        _ => "💬 Chat",
+        "ask" => tr!(app, "mode-ask"),
+        "edit" => tr!(app, "mode-edit"),
+        "auto" => tr!(app, "mode-auto"),
+        "plan" => tr!(app, "mode-plan"),
+        _ => tr!(app, "mode-chat"),
     };
 
     let status = Line::from(vec![
@@ -194,33 +208,41 @@ fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::s
         .active_session()
         .map_or(false, |s| !s.pending_approvals.is_empty())
     {
-        return ("⚠", "Pendiente".to_string(), theme.warning);
+        return ("⚠", tr!(app, "pending").to_string(), theme.warning);
     }
 
     match &app.status {
-        AppStatus::Starting => ("◐", "Starting".to_string(), theme.warning),
-        AppStatus::Ready => ("◉", "Listo".to_string(), theme.success),
-        AppStatus::Connecting => ("◌", "Conectando...".to_string(), theme.warning),
-        AppStatus::Connected => ("◎", "Conectado".to_string(), theme.primary),
+        AppStatus::Starting => ("◐", tr!(app, "status-starting").to_string(), theme.warning),
+        AppStatus::Ready => ("◉", tr!(app, "status-ready").to_string(), theme.success),
+        AppStatus::Connecting => (
+            "◌",
+            tr!(app, "status-connecting").to_string(),
+            theme.warning,
+        ),
+        AppStatus::Connected => ("◎", tr!(app, "status-connected").to_string(), theme.primary),
         AppStatus::Generating => {
             let ctx = if let Some(ref stream) = app
                 .active_session()
                 .and_then(|s| s.streaming_response.as_ref())
             {
                 if let Some(last_tool) = stream.tool_results.last() {
-                    tool_status_label(&last_tool.tool_name)
+                    tool_status_label(&last_tool.tool_name, app)
                 } else if !stream.thinking.is_empty() {
-                    "Razonando..."
+                    tr!(app, "status-reasoning").to_string()
                 } else {
-                    "Generando..."
+                    tr!(app, "status-generating").to_string()
                 }
             } else {
-                "Generando..."
+                tr!(app, "status-generating").to_string()
             };
-            ("◐", ctx.to_string(), theme.primary)
+            ("◐", ctx, theme.primary)
         }
-        AppStatus::WaitingApproval => ("⚠", "Pendiente".to_string(), theme.warning),
-        AppStatus::WaitingUserInput => ("✋", "Pregunta".to_string(), theme.warning),
+        AppStatus::WaitingApproval => ("⚠", tr!(app, "pending").to_string(), theme.warning),
+        AppStatus::WaitingUserInput => (
+            "✋",
+            tr!(app, "status-waiting-user").to_string(),
+            theme.warning,
+        ),
         AppStatus::Error(m) => ("✗", m.clone(), theme.error),
     }
 }
@@ -228,63 +250,62 @@ fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::s
 /// Maps a tool name to a short, human-readable status shown in the footer
 /// while it runs. Filtering by tool name lets the user see roughly what the
 /// agent is doing at each step. Falls back to a generic label for unknown tools.
-fn tool_status_label(tool_name: &str) -> &'static str {
-    match tool_name {
+fn tool_status_label(tool_name: &str, app: &App) -> String {
+    let key = match tool_name {
         // Filesystem
-        "read_file" => "Leyendo archivo...",
-        "write_file" => "Escribiendo archivo...",
-        "edit_file" => "Editando archivo...",
-        "list_dir" => "Listando directorio...",
-        "copy_file" | "move_file" => "Moviendo archivos...",
+        "read_file" => "tool-reading",
+        "write_file" => "tool-writing",
+        "edit_file" => "tool-editing",
+        "list_dir" => "tool-listing",
+        "copy_file" | "move_file" => "tool-moving",
         // Search
-        "grep" | "glob" | "search" | "tool_search" => "Buscando en el proyecto...",
+        "grep" | "glob" | "search" | "tool_search" => "tool-searching",
         // Shell / exec
-        "bash" | "workspace_exec" => "Ejecutando comando...",
-        "super_shell_spawn" => "Lanzando comando...",
+        "bash" | "workspace_exec" => "tool-running",
+        "super_shell_spawn" => "tool-spawning",
         "super_shell_write"
         | "super_shell_read"
         | "super_shell_list_executions"
-        | "super_shell_kill" => "Gestionando terminal...",
-        "git" => "Consultando git...",
+        | "super_shell_kill" => "tool-terminal",
+        "git" => "tool-git",
         // Memory
-        "memory_save" => "Escribiendo memoria...",
-        "memory_read" | "memory_index" => "Consultando memoria...",
+        "memory_save" => "tool-memory-save",
+        "memory_read" | "memory_index" => "tool-memory-read",
         // Skills
-        "skill_write" => "Preparando skill...",
-        "skill_refine" => "Refinando skill...",
-        "skill_read" | "skill_index" => "Consultando skills...",
+        "skill_write" => "tool-skill-write",
+        "skill_refine" => "tool-skill-refine",
+        "skill_read" | "skill_index" => "tool-skill-read",
         // Web
-        "web_search" => "Buscando en la web...",
-        "web_fetch" | "fetch" => "Descargando página...",
+        "web_search" => "tool-web-search",
+        "web_fetch" | "fetch" => "tool-web-fetch",
         // Browser
-        "browser_open" | "browser_navigate" => "Navegando...",
-        "browser_screenshot" | "screenshot" => "Capturando pantalla...",
-        "browser_type" | "type_text" | "key_press" => "Escribiendo en la página...",
-        "browser_click" | "mouse_click" | "mouse_move" => "Interactuando con la página...",
-        "browser_content" | "browser_console" | "browser_evaluate" => "Inspeccionando la página...",
-        "browser_resize" | "browser_close" => "Controlando el navegador...",
+        "browser_open" | "browser_navigate" => "tool-browser-nav",
+        "browser_screenshot" | "screenshot" => "tool-browser-screenshot",
+        "browser_type" | "type_text" | "key_press" => "tool-browser-type",
+        "browser_click" | "mouse_click" | "mouse_move" => "tool-browser-click",
+        "browser_content" | "browser_console" | "browser_evaluate" => "tool-browser-inspect",
+        "browser_resize" | "browser_close" => "tool-browser-control",
         // Vision
-        "image_analysis" | "vision" => "Analizando imagen...",
+        "image_analysis" | "vision" => "tool-vision",
         // Oracle / escalation
-        "oracle_call" => "Consultando al oráculo...",
+        "oracle_call" => "tool-oracle",
         // Planning / todos
-        "plan_write" | "plan_read" | "plan_list" => "Planificando...",
+        "plan_write" | "plan_read" | "plan_list" => "tool-plan",
         "todo" | "todo_create" | "todo_edit" | "todo_complete" | "todo_delete" | "todo_read"
-        | "todo_reorder" => "Actualizando tareas...",
+        | "todo_reorder" => "tool-todos",
         // Canvas / artifacts
-        "canvas" | "canvas_edit" => "Editando canvas...",
-        "artifact_publish" | "artifact_read" | "artifact_list" => "Gestionando artefactos...",
+        "canvas" | "canvas_edit" => "tool-canvas",
+        "artifact_publish" | "artifact_read" | "artifact_list" => "tool-artifact",
         // Sub-agents / swarm
-        "sub_agent" | "sub_agent_inject" | "swarm_spawn" | "swarm_message" => {
-            "Coordinando subagentes..."
-        }
+        "sub_agent" | "sub_agent_inject" | "swarm_spawn" | "swarm_message" => "tool-coordinating",
         // Misc
-        "ask_user" => "Preguntando...",
-        "mcp_call" => "Llamando a herramienta MCP...",
-        "switch_mode" => "Cambiando de modo...",
-        "host_capabilities" => "Inspeccionando el entorno...",
-        _ => "Procesando...",
-    }
+        "ask_user" => "tool-ask-user",
+        "mcp_call" => "tool-mcp",
+        "switch_mode" => "tool-switch-mode",
+        "host_capabilities" => "tool-host-capabilities",
+        _ => "tool-processing",
+    };
+    i18n::t_simple(&app.lang, key).to_string()
 }
 
 fn shortcut_text(app: &App, _width: u16) -> String {
@@ -293,13 +314,17 @@ fn shortcut_text(app: &App, _width: u16) -> String {
             .active_session()
             .map_or(false, |s| !s.pending_approvals.is_empty())
     {
-        "↑↓ navegar · Enter confirmar · 1/2/3 atajo · Esc cancelar".to_string()
+        tr!(app, "approval-hint").to_string()
     } else if matches!(app.status, AppStatus::WaitingUserInput) {
-        "↑↓ opciones · Enter responder · 1..9 · Esc cancelar".to_string()
+        tr!(app, "user-input-hint").to_string()
     } else if !app.command_queue.is_empty() {
         format!(
-            "{} en cola · Ctrl+T editar · Ctrl+Shift+T vaciar",
-            app.command_queue.len()
+            "{} · Ctrl+T editar · Ctrl+Shift+T vaciar",
+            i18n::t(
+                &app.lang,
+                "queue-count",
+                &[("count", &app.command_queue.len())]
+            )
         )
     } else {
         "/help".to_string()

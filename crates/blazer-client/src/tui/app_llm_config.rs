@@ -262,15 +262,7 @@ impl App {
             return Ok(cfg);
         }
 
-        Err(concat!(
-            "LLM no configurado. Opciones:\n",
-            "  • CODEX_LLM_ENDPOINT + CODEX_LLM_MODEL (+ CODEX_LLM_API_KEY)\n",
-            "  • blazer-client.toml o ~/.blazer/client.toml con [connection]\n",
-            "  • ~/.blazer/tui.toml con [llm] o [providers.*]\n",
-            "  • blazer-server.toml en el directorio del proyecto (active_provider + providers)\n",
-            "  • .env.local / .env junto al TOML para secretos y overrides"
-        )
-        .to_string())
+        Err(i18n::t_simple(&i18n::resolve_lang(), "llm-config-hint-detail").to_string())
     }
 
     pub(super) fn llm_for_server_relay(&self) -> std::result::Result<ResolvedLlmConfig, String> {
@@ -281,10 +273,7 @@ impl App {
             .as_ref()
             .and_then(|state| state.active_model.clone())
             .or_else(Self::preferred_server_model)
-            .ok_or_else(|| {
-                "No hay modelo activo del servidor. Selecciona un provider/modelo o configura server_model."
-                    .to_string()
-            })?;
+            .ok_or_else(|| i18n::t_simple(&self.lang, "no-active-server-model").to_string())?;
 
         Ok(ResolvedLlmConfig {
             endpoint,

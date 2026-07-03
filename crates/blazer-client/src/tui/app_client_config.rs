@@ -164,7 +164,10 @@ These extras are additive. Prefer local tools for all file and workspace operati
                         self.clear_server_backend_cache();
                         (
                             format!("[server  {}  sin backend: {}]", server_url, error),
-                            AppStatus::Error(format!("No se pudo conectar al server: {}", error)),
+                            AppStatus::Error(
+                                i18n::t(&self.lang, "server-connect-failed", &[("error", &error)])
+                                    .to_string(),
+                            ),
                         )
                     }
                 }
@@ -176,24 +179,21 @@ These extras are additive. Prefer local tools for all file and workspace operati
                     AppStatus::Ready,
                 ),
                 Err(err) => (
-                    format!("[LLM no configurado: {}]", err),
-                    AppStatus::Error(
-                        "Crea blazer-client.toml, ~/.blazer/client.toml o blazer-server.toml"
-                            .to_string(),
+                    format!(
+                        "[{}]",
+                        i18n::t(&self.lang, "llm-not-configured-short", &[("error", &err)])
                     ),
+                    AppStatus::Error(i18n::t_simple(&self.lang, "create-config-hint").to_string()),
                 ),
             },
         };
+        let ready_msg = i18n::t(&self.lang, "client-ready", &[("hint", &llm_info)]);
+        let welcome_hint = i18n::t_simple(&self.lang, "welcome-hint");
         if let Some(s) = self.active_session_mut() {
             s.messages.push(ChatMessage {
                 id: "welcome".into(),
                 role: MessageRole::System,
-                content: format!(
-                    "Blazer listo.  {}\n\n\
-                    Escribe lo que necesitas en lenguaje natural.\n\
-                    Escribe / para ver los comandos disponibles.",
-                    llm_info
-                ),
+                content: format!("{}\n\n{}", ready_msg, welcome_hint),
                 thinking: None,
                 tools: vec![],
                 attachments: vec![],

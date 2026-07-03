@@ -1,3 +1,4 @@
+use crate::tr;
 use crate::tui::theme::Theme;
 use crate::tui::utils::{BLAZER_LOGO, RAIN_CHARS};
 use crate::tui::App;
@@ -68,7 +69,7 @@ pub fn render_startup(f: &mut Frame, app: &App, theme: &Theme) {
 
     let dots = ".".repeat((app.frame_count as usize / 5) % 4);
     f.render_widget(
-        Paragraph::new(format!("Iniciando motores de antigravedad{}", dots))
+        Paragraph::new(format!("{}{}", tr!(app, "startup-message"), dots))
             .alignment(Alignment::Center)
             .style(Style::default().fg(theme.fg_dim)),
         progress_area,

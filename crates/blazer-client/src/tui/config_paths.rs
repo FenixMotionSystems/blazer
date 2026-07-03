@@ -22,6 +22,7 @@ base_url = "http://localhost:11434/v1"
 model = "llama3"
 
 [ui]
+lang = "es"
 theme = "default"
 mouse = true
 max_scroll_lines = 1000

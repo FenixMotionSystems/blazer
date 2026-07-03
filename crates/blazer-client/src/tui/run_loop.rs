@@ -1,4 +1,5 @@
 use super::*;
+use crate::tr;
 
 pub async fn run_app<B: Backend>(
     terminal: &mut Terminal<B>,
@@ -13,10 +14,14 @@ pub async fn run_app<B: Backend>(
                 if let Some(entry) = entries.into_iter().find(|e| &e.id == id) {
                     match app.load_session_from_picker_entry_in_dir(&entry, &sessions_dir) {
                         Ok(message) => app.push_system_message(message),
-                        Err(error) => app.push_system_message(format!(
-                            "No se pudo reanudar la sesión '{}': {}",
-                            id, error
-                        )),
+                        Err(error) => app.push_system_message(
+                            i18n::t(
+                                &app.lang,
+                                "session-resume-failed",
+                                &[("id", &id), ("error", &error)],
+                            )
+                            .to_string(),
+                        ),
                     }
                     break;
                 }
@@ -109,10 +114,10 @@ pub async fn run_app<B: Backend>(
                                 app.fetch_memory_index().await;
                                 AppStatus::Ready
                             }
-                            Err(error) => AppStatus::Error(format!(
-                                "No se pudo conectar al server: {}",
-                                error
-                            )),
+                            Err(error) => AppStatus::Error(
+                                i18n::t(&app.lang, "server-connect-failed", &[("error", &error)])
+                                    .to_string(),
+                            ),
                         },
                         "offline" => AppStatus::Ready,
                         _ => {
@@ -120,8 +125,7 @@ pub async fn run_app<B: Backend>(
                                 AppStatus::Ready
                             } else {
                                 AppStatus::Error(
-                                    "Crea blazer-client.toml, ~/.blazer/client.toml o blazer-server.toml"
-                                        .to_string(),
+                                    i18n::t_simple(&app.lang, "create-config-hint").to_string(),
                                 )
                             }
                         }
@@ -213,11 +217,17 @@ pub async fn run_app<B: Backend>(
         {
             last_backend_retry = Instant::now();
             if let Ok(state) = app.refresh_server_backend_state() {
-                app.push_system_message(format!(
-                    "✓ Conectado al server — provider: {}, modelo: {}",
-                    state.active_provider_label,
-                    state.active_model.as_deref().unwrap_or("—"),
-                ));
+                app.push_system_message(
+                    i18n::t(
+                        &app.lang,
+                        "connected-to-server",
+                        &[
+                            ("provider", &state.active_provider_label),
+                            ("model", &state.active_model.as_deref().unwrap_or("—")),
+                        ],
+                    )
+                    .to_string(),
+                );
                 needs_redraw = true;
             }
         }
@@ -266,10 +276,14 @@ pub async fn run_app<B: Backend>(
                     prompt_hint,
                 }) => {
                     needs_redraw = true;
-                    app.push_system_message(format!(
-                        "⚡ Shell '{}' waiting for input: {}",
-                        shell_id, prompt_hint
-                    ));
+                    app.push_system_message(
+                        i18n::t(
+                            &app.lang,
+                            "supershell-waiting",
+                            &[("id", &shell_id), ("prompt", &prompt_hint)],
+                        )
+                        .to_string(),
+                    );
                     if matches!(app.status, AppStatus::Ready) {
                         // Set a non-empty trigger so handle_submit doesn't early-return.
                         // The agent will also see the injection from tool_injection_rx.
@@ -291,10 +305,18 @@ pub async fn run_app<B: Backend>(
                     matched_line,
                 }) => {
                     needs_redraw = true;
-                    app.push_system_message(format!(
-                        "⚡ Shell '{}' matched watch pattern '{}': {}",
-                        shell_id, pattern, matched_line
-                    ));
+                    app.push_system_message(
+                        i18n::t(
+                            &app.lang,
+                            "shell-watch-matched",
+                            &[
+                                ("id", &shell_id),
+                                ("pattern", &pattern),
+                                ("line", &matched_line),
+                            ],
+                        )
+                        .to_string(),
+                    );
                     if matches!(app.status, AppStatus::Ready) {
                         // Active wake-up: nudge the agent so it reacts to the match.
                         let trigger = format!(
@@ -313,17 +335,23 @@ pub async fn run_app<B: Backend>(
                     shell_id,
                     exit_code,
                 }) => {
-                    app.push_system_message(format!(
-                        "Shell '{}' exited (code {}).",
-                        shell_id, exit_code
-                    ));
+                    app.push_system_message(
+                        i18n::t(
+                            &app.lang,
+                            "shell-exited",
+                            &[("id", &shell_id), ("code", &exit_code)],
+                        )
+                        .to_string(),
+                    );
                 }
                 Ok(blazer_core::tools::SuperShellEvent::Spawned { .. }) => {
                     // No TUI action needed on shell spawn; handled by the agent internally.
                 }
                 Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
                 Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
-                    app.push_system_message(format!("SuperShell: {} events dropped (lagged)", n));
+                    app.push_system_message(
+                        i18n::t(&app.lang, "supershell-dropped", &[("count", &n)]).to_string(),
+                    );
                     break;
                 }
                 Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
@@ -352,11 +380,10 @@ pub async fn run_app<B: Backend>(
                                     let provider_changed = app.server_backend_state.as_ref()
                                         .map_or(true, |s| s.active_provider_id != state.active_provider_id || s.active_model != state.active_model);
                                     if provider_changed {
-                                        app.push_system_message(format!(
-                                            "✓ Conectado al server — provider: {}, modelo: {}",
-                                            state.active_provider_label,
-                                            state.active_model.as_deref().unwrap_or("—"),
-                                        ));
+                                        app.push_system_message(i18n::t(&app.lang, "connected-to-server", &[
+                                            ("provider", &state.active_provider_label),
+                                            ("model", &state.active_model.as_deref().unwrap_or("—")),
+                                        ]).to_string());
                                     }
                                     app.update_server_backend_cache(state.clone());
                                     let _ = app.remember_server_backend_selection(
@@ -370,10 +397,9 @@ pub async fn run_app<B: Backend>(
                                 }
                                 Err(error) => {
                                     if app.server_backend_state.is_none() {
-                                        app.status = AppStatus::Error(format!(
-                                            "No se pudo conectar al server: {}",
-                                            error
-                                        ));
+                                        app.status = AppStatus::Error(
+                                            i18n::t(&app.lang, "server-connect-failed", &[("error", &error)]).to_string(),
+                                        );
                                         needs_redraw = true;
                                     }
                                 }
@@ -391,10 +417,9 @@ pub async fn run_app<B: Backend>(
                             needs_redraw = true;
                             match evt {
                                 blazer_core::tools::SuperShellEvent::StdinBlocking { shell_id, prompt_hint } => {
-                                    app.push_system_message(format!(
-                                        "⚡ Shell '{}' waiting for input: {}",
-                                        shell_id, prompt_hint
-                                    ));
+                                    app.push_system_message(
+                                        i18n::t(&app.lang, "supershell-waiting", &[("id", &shell_id), ("prompt", &prompt_hint)]).to_string(),
+                                    );
                                     if matches!(app.status, AppStatus::Ready) {
                                         let trigger = format!(
                                             "[SuperShell '{}' is waiting for input. Prompt: '{}'. Use SuperShellWrite to respond or ask the user.]",
@@ -409,9 +434,11 @@ pub async fn run_app<B: Backend>(
                                     }
                                 }
                                 blazer_core::tools::SuperShellEvent::WatchPatternMatched { shell_id, pattern, matched_line } => {
-                                    app.push_system_message(format!(
-                                        "⚡ Shell '{}' matched watch pattern '{}': {}", shell_id, pattern, matched_line
-                                    ));
+                                    app.push_system_message(i18n::t(&app.lang, "shell-watch-matched", &[
+                                        ("id", &shell_id),
+                                        ("pattern", &pattern),
+                                        ("line", &matched_line),
+                                    ]).to_string());
                                     if matches!(app.status, AppStatus::Ready) {
                                         let trigger = format!(
                                             "[SuperShell '{}' matched watch pattern '{}'. Matched line: '{}'. React as needed (inspect output, respond, or continue).]",
@@ -426,9 +453,9 @@ pub async fn run_app<B: Backend>(
                                     }
                                 }
                                 blazer_core::tools::SuperShellEvent::Exited { shell_id, exit_code } => {
-                                    app.push_system_message(format!(
-                                        "Shell '{}' exited (code {}).", shell_id, exit_code
-                                    ));
+                                    app.push_system_message(
+                                        i18n::t(&app.lang, "shell-exited", &[("id", &shell_id), ("code", &exit_code)]).to_string(),
+                                    );
                                 }
                                 blazer_core::tools::SuperShellEvent::Spawned { .. } => {}
                             }
@@ -562,16 +589,14 @@ pub async fn run_app<B: Backend>(
                                 {
                                     if !app.command_queue.is_empty() {
                                         app.command_queue.clear();
-                                        app.push_system_message("Cola vaciada.");
+                                        app.push_system_message(tr!(app, "queue-emptied"));
                                     }
                                 }
                                 (KeyCode::Char('t'), modifiers)
                                     if modifiers.contains(KeyModifiers::CONTROL) && app.modal.is_none() =>
                                 {
                                     if app.queue_next_command_into_input() {
-                                        app.push_system_message(
-                                            "Primer elemento de la cola recuperado en el input para editarlo.",
-                                        );
+                                        app.push_system_message(tr!(app, "queue-recovered"));
                                     }
                                 }
                                 (KeyCode::Esc, _) => {
@@ -642,7 +667,7 @@ pub async fn run_app<B: Backend>(
                                         }
                                         app.status = AppStatus::Ready;
                                         app.deny_input = None;
-                                        app.push_system_message("Generación cancelada por el usuario.");
+                                        app.push_system_message(tr!(app, "generation-cancelled"));
                                     } else {
                                         if app.mention_popup_selected.is_some() {
                                             app.mention_popup_selected = None;
@@ -707,9 +732,9 @@ pub async fn run_app<B: Backend>(
                                         // feedback at all it looked "stuck" to the user, since Enter
                                         // just cleared the input and nothing else visibly happened.
                                         app.push_system_message(if sent {
-                                            "📌 Recordatorio guardado — se aplicará en el siguiente paso del agente (no interrumpe lo que está haciendo ahora)."
+                                            i18n::t_simple(&app.lang, "reminder-saved").to_string()
                                         } else {
-                                            "No se pudo enviar el recordatorio (el agente no está activo)."
+                                            i18n::t(&app.lang, "reminder-failed", &[]).to_string()
                                         });
                                     } else {
                                         if let Some(s) = app.active_session_mut() {
@@ -886,10 +911,9 @@ pub async fn run_app<B: Backend>(
                                                 app.deny_pending_tool().await;
                                                 if !reason.is_empty() {
                                                     app.command_queue.push(
-                                                        QueuedCommand::UserMessage(format!(
-                                                            "No uses esa herramienta. {}",
-                                                            reason
-                                                        )),
+                                                        QueuedCommand::UserMessage(
+                                                            i18n::t(&app.lang, "tool-rejected", &[("reason", &reason)]).to_string(),
+                                                        ),
                                                         CommandPriority::High,
                                                     );
                                                 }
@@ -908,7 +932,7 @@ pub async fn run_app<B: Backend>(
                                                     s.suppress_next_empty_stream_warning = true;
                                                 }
                                                 app.status = AppStatus::Ready;
-                                                app.push_system_message("Generación detenida por rechazo de herramienta. Redirigiendo orden...");
+                                                app.push_system_message(tr!(app, "tool-rejected-stop"));
                                             } else {
                                                 match app.approval_selected {
                                                     0 => {

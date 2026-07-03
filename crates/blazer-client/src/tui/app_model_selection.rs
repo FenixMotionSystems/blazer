@@ -145,11 +145,16 @@ impl App {
                 .unwrap_or_default();
             let (valid, provider_name) = valid_efforts_for_provider(&provider_id, &model);
             if !valid.contains(&effort_str) {
+                let valid_joined = valid.join(" | ");
                 Some(format!(
-                    "  ⚠ '{}' podría no ser válido para {} — valores recomendados: {}",
-                    effort_str,
-                    provider_name,
-                    valid.join(" | ")
+                    "  {}",
+                    tr!(
+                        self,
+                        "effort-not-valid",
+                        effort = effort_str,
+                        provider = provider_name,
+                        valid = valid_joined
+                    )
                 ))
             } else {
                 None
@@ -223,7 +228,7 @@ impl App {
     pub(super) fn set_model_for_current_connection(&mut self, model: &str) -> String {
         let trimmed = model.trim();
         if trimmed.is_empty() {
-            return "Usa /model <model-id>".into();
+            return tr!(self, "model-usage").into_owned();
         }
 
         let msg = match Self::resolved_connection_mode().as_str() {
@@ -253,18 +258,21 @@ impl App {
                                     .active_model
                                     .clone()
                                     .unwrap_or_else(|| trimmed.to_string());
-                                format!(
-                                    "Modelo activo en server: {}  ·  provider: {}",
-                                    active_model,
-                                    Self::server_provider_display_name(&updated)
+                                let provider = Self::server_provider_display_name(&updated);
+                                tr!(
+                                    self,
+                                    "model-active-server",
+                                    model = active_model,
+                                    provider = provider
                                 )
+                                .to_string()
                             }
                             Err(error) => {
-                                format!("No se pudo cambiar el modelo en el server: {}", error)
+                                tr!(self, "model-change-server-failed", error = error).to_string()
                             }
                         }
                     }
-                    None => "No se pudo resolver el provider activo del server.".into(),
+                    None => tr!(self, "model-no-active-provider").into_owned(),
                 }
             }
             _ => match self.update_client_connection(|connection| {
@@ -272,18 +280,17 @@ impl App {
                 connection.model = Some(trimmed.to_string());
                 connection.model_name = None;
             }) {
-                Ok(path) => format!("Modelo activo: {}  —  guardado en {}", trimmed, path),
-                Err(error) => format!("No se pudo guardar el modelo: {}", error),
+                Ok(path) => {
+                    tr!(self, "model-active-saved", model = trimmed, path = path).to_string()
+                }
+                Err(error) => tr!(self, "model-save-failed", error = error).to_string(),
             },
         };
 
         self.invalidate_max_context_cache();
         if !self.context_is_declared() {
             let model_name = self.active_model_name().unwrap_or_default();
-            return format!(
-                "{}\n\nEl contexto de '{}' es desconocido. Decláralo con: /context <tokens>",
-                msg, model_name
-            );
+            return tr!(self, "model-context-unknown", msg = msg, model = model_name).into_owned();
         }
         msg
     }

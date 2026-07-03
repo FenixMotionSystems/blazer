@@ -1,5 +1,4 @@
-use super::modals::{AppModal, RevertPickerModal};
-use super::App;
+use super::*;
 use blazer_core::SnapshotManager;
 
 impl App {
@@ -21,7 +20,7 @@ impl App {
         let (session_id, message_count) = {
             let s = self
                 .active_session()
-                .ok_or("Sin sesión activa".to_string())?;
+                .ok_or(i18n::t_simple(&self.lang, "no-active-session").to_string())?;
             (
                 s.session
                     .as_ref()
@@ -35,7 +34,7 @@ impl App {
             .map_err(|e| e.to_string())?;
 
         if modal.snapshots.is_empty() {
-            return Err("No hay snapshots para esta sesión".into());
+            return Err(i18n::t_simple(&self.lang, "no-snapshots").to_string());
         }
 
         self.modal = Some(AppModal::RevertPicker(modal));
@@ -92,13 +91,22 @@ impl App {
         let manager = match SnapshotManager::new(&workspace) {
             Ok(m) => m,
             Err(e) => {
-                self.push_system_message(format!("No se pudo abrir snapshots: {}", e));
+                self.push_system_message(
+                    i18n::t(
+                        &self.lang,
+                        "snapshot-open-failed",
+                        &[("error", &e.to_string())],
+                    )
+                    .to_string(),
+                );
                 return true;
             }
         };
 
         if let Err(e) = manager.rollback_to(&snapshot_id) {
-            self.push_system_message(format!("Revert falló: {}", e));
+            self.push_system_message(
+                i18n::t(&self.lang, "revert-failed", &[("error", &e.to_string())]).to_string(),
+            );
             return true;
         }
 
@@ -115,15 +123,37 @@ impl App {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let when = if age_secs < 60 {
-            format!("{}s ago", age_secs)
+            i18n::t(
+                &self.lang,
+                "duration-seconds-ago",
+                &[("seconds", &age_secs.to_string())],
+            )
+            .to_string()
         } else if age_secs < 3600 {
-            format!("{}min ago", age_secs / 60)
+            i18n::t(
+                &self.lang,
+                "duration-minutes-ago",
+                &[("minutes", &(age_secs / 60).to_string())],
+            )
+            .to_string()
         } else if age_secs < 86_400 {
-            format!("{}h ago", age_secs / 3600)
+            i18n::t(
+                &self.lang,
+                "duration-hours-ago",
+                &[("hours", &(age_secs / 3600).to_string())],
+            )
+            .to_string()
         } else {
-            format!("{}d ago", age_secs / 86_400)
+            i18n::t(
+                &self.lang,
+                "duration-days-ago",
+                &[("days", &(age_secs / 86_400).to_string())],
+            )
+            .to_string()
         };
-        self.push_system_message(format!("Reverted to snapshot from {}", when));
+        self.push_system_message(
+            i18n::t(&self.lang, "reverted-to", &[("when", &when)]).to_string(),
+        );
         self.save_history();
         true
     }

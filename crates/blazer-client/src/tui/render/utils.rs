@@ -266,7 +266,12 @@ pub fn apply_selection_highlight(frame: &mut Frame, app: &mut App, theme: &Theme
 
 pub fn format_tool_args_summary(args: &serde_json::Value) -> String {
     if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
-        cmd.to_string()
+        match args.get("description").and_then(|v| v.as_str()) {
+            Some(description) if !description.is_empty() => {
+                format!("{} — {}", description, cmd)
+            }
+            _ => cmd.to_string(),
+        }
     } else if let Some(query) = args.get("query").and_then(|v| v.as_str()) {
         let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
         if path.is_empty() {
@@ -313,5 +318,32 @@ pub fn format_tool_args_summary(args: &serde_json::Value) -> String {
         }
     } else {
         String::new()
+    }
+}
+
+#[cfg(test)]
+mod tool_args_summary_tests {
+    use super::*;
+
+    // Bug: workspace_exec/bash calls that carry a human-readable `description`
+    // alongside `command` never surfaced it — the summary line showed only the
+    // raw command, so e.g. "git clone https://... some/very/long/path" hid
+    // any explanation of *why*, while the description sat unused in the args.
+    #[test]
+    fn command_with_description_shows_description_and_command() {
+        let args = serde_json::json!({
+            "command": "git clone https://example.com/repo.git",
+            "description": "Clonando el repo para investigarlo"
+        });
+        assert_eq!(
+            format_tool_args_summary(&args),
+            "Clonando el repo para investigarlo — git clone https://example.com/repo.git"
+        );
+    }
+
+    #[test]
+    fn command_without_description_still_shows_bare_command() {
+        let args = serde_json::json!({ "command": "ls -la" });
+        assert_eq!(format_tool_args_summary(&args), "ls -la");
     }
 }

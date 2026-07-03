@@ -3,6 +3,7 @@ use crate::tui::render::input::render_input_area;
 use crate::tui::session_state::TuiSessionState;
 use crate::tui::theme::Theme;
 use crate::tui::App;
+use crate::tr;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
@@ -11,11 +12,11 @@ use ratatui::{
     Frame,
 };
 
-fn swarm_status_str(state: &TuiSessionState) -> &'static str {
+fn swarm_status(app: &App, state: &TuiSessionState) -> std::borrow::Cow<'static, str> {
     if state.is_agent_running || state.streaming_response.is_some() {
-        "⟳ running"
+        tr!(app, "swarm-running")
     } else {
-        "✓ done"
+        tr!(app, "swarm-done")
     }
 }
 
@@ -31,12 +32,13 @@ pub fn render_swarm_panel(
         .sessions
         .get(session_id)
         .map(|s| {
+            let agent_fallback = tr!(app, "agent-fallback");
             let name = s
                 .sub_agent_name
                 .as_deref()
                 .or_else(|| s.session.as_ref().and_then(|se| se.title.as_deref()))
-                .unwrap_or("agent");
-            let status = swarm_status_str(s);
+                .unwrap_or(agent_fallback.as_ref());
+            let status = swarm_status(app, s);
             format!(" {} — {} ", name, status)
         })
         .unwrap_or_else(|| " agent ".to_string());
@@ -133,14 +135,14 @@ pub fn render_swarm_view(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     if sub_agent_ids.is_empty() {
         // Placeholder when no sub-agents yet
         let placeholder_block = Block::default()
-            .title(" sub-agents ")
+            .title(tr!(app, "sub-agents-title"))
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.bg_alt));
         let placeholder_inner = placeholder_block.inner(right_area);
         f.render_widget(placeholder_block, right_area);
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "no sub-agents spawned yet",
+                tr!(app, "no-sub-agents"),
                 Style::default().fg(theme.fg_dim),
             ))),
             placeholder_inner,

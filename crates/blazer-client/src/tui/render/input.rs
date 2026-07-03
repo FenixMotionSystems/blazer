@@ -1,3 +1,4 @@
+use crate::tr;
 use crate::tui::messages::wrap_char_ranges;
 use crate::tui::models::*;
 use crate::tui::theme::Theme;
@@ -31,11 +32,14 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
         .unwrap_or_default();
     let lower = input_text.trim().to_lowercase();
     let (title_text, title_color) = if lower.starts_with("!reminder") {
-        (" Reminder ", theme.warning)
+        (
+            format!(" {} ", tr!(app, "input-title-reminder")),
+            theme.warning,
+        )
     } else if lower.starts_with("!steer") {
-        (" Steer ", theme.accent)
+        (format!(" {} ", tr!(app, "input-title-steer")), theme.accent)
     } else {
-        (" Mensaje ", theme.primary)
+        (format!(" {} ", tr!(app, "input-title")), theme.primary)
     };
 
     let block = Block::default()
@@ -62,13 +66,13 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     if let Some(queue_area) = queue_area {
         let preview = app
             .queued_command_preview()
-            .unwrap_or_else(|| "cola vacía".into());
+            .unwrap_or_else(|| tr!(app, "queue-empty").into());
         let queue_line = Line::from(vec![
             Span::styled("⏳ ", Style::default().fg(theme.warning)),
-            Span::styled("En cola: ", Style::default().fg(theme.warning)),
+            Span::styled(tr!(app, "in-queue"), Style::default().fg(theme.warning)),
             Span::styled(preview, Style::default().fg(theme.fg)),
             Span::styled(
-                "  ·  Ctrl+T editar  ·  Ctrl+Shift+T vaciar",
+                format!("  {}", tr!(app, "queue-edit-hint")),
                 Style::default().fg(theme.fg_dim),
             ),
         ]);
@@ -211,7 +215,7 @@ pub fn render_image_chips_modal(f: &mut Frame, input_area: Rect, app: &mut App, 
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.accent))
         .title(Span::styled(
-            " Imágenes ",
+            format!(" {} ", tr!(app, "images-title")),
             Style::default().fg(theme.accent),
         ));
     let inner = block.inner(modal_area);
@@ -257,7 +261,7 @@ pub fn render_image_chips_modal(f: &mut Frame, input_area: Rect, app: &mut App, 
         x_offset += x_width;
     }
     spans.push(Span::styled(
-        "  Esc quita último",
+        format!("  {}", tr!(app, "esc-remove-last")),
         Style::default().fg(theme.fg_dim),
     ));
     f.render_widget(Paragraph::new(Line::from(spans)), inner);
@@ -285,7 +289,7 @@ pub fn render_command_menu(f: &mut Frame, input_area: Rect, app: &mut App, theme
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.primary))
         .title(Span::styled(
-            " Comandos ",
+            format!(" {} ", tr!(app, "commands-title")),
             Style::default()
                 .fg(theme.primary)
                 .add_modifier(Modifier::BOLD),
@@ -296,7 +300,7 @@ pub fn render_command_menu(f: &mut Frame, input_area: Rect, app: &mut App, theme
     if filtered.is_empty() {
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                " Sin coincidencias ",
+                format!(" {} ", tr!(app, "no-matches")),
                 Style::default().fg(theme.fg_dim),
             ))),
             inner,
@@ -332,7 +336,10 @@ pub fn render_command_menu(f: &mut Frame, input_area: Rect, app: &mut App, theme
                 style_main.clone().add_modifier(Modifier::BOLD),
             ),
             Span::styled(format!(" /{} ", short), style_dim),
-            Span::styled(desc, style_main),
+            Span::styled(
+                crate::tui::i18n::t_simple(&app.lang, desc).to_string(),
+                style_main,
+            ),
         ]));
 
         // Register clickable region for mouse
@@ -368,7 +375,7 @@ pub fn render_mention_popup(f: &mut Frame, input_area: Rect, app: &mut App, them
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.accent))
         .title(Span::styled(
-            " @ Archivo ",
+            format!(" {} ", tr!(app, "mention-title")),
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
@@ -411,11 +418,11 @@ pub fn render_mode_popup(f: &mut Frame, _input_area: Rect, app: &mut App, theme:
     }
 
     let modes = [
-        ("ask", "✋ Ask     - Confirmación UI para cada tool"),
-        ("edit", "✍ Edit    - Lecturas y ediciones auto"),
-        ("auto", "⚡ Auto    - Ejecución autónoma (sin preguntar)"),
-        ("plan", "📋 Plan    - Solo lectura y exploración"),
-        ("chat", "💬 Chat    - Según tool_permissions"),
+        ("ask", tr!(app, "ask-desc")),
+        ("edit", tr!(app, "edit-desc")),
+        ("auto", tr!(app, "auto-desc")),
+        ("plan", tr!(app, "plan-desc")),
+        ("chat", tr!(app, "chat-desc")),
     ];
 
     let menu_height = (modes.len() + 2) as u16;
@@ -432,7 +439,7 @@ pub fn render_mode_popup(f: &mut Frame, _input_area: Rect, app: &mut App, theme:
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.accent))
         .title(Span::styled(
-            " 🤖 Cambiar Modo ",
+            format!(" {} ", tr!(app, "mode-picker-title")),
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
@@ -443,7 +450,7 @@ pub fn render_mode_popup(f: &mut Frame, _input_area: Rect, app: &mut App, theme:
     let selected = app.mode_menu_selected.unwrap_or(0);
     let mut lines: Vec<Line> = Vec::new();
 
-    for (idx, &(_mode_id, label)) in modes.iter().enumerate() {
+    for (idx, &(_mode_id, ref label)) in modes.iter().enumerate() {
         let is_sel = idx == selected;
 
         let (bullet, style_main) = if is_sel {

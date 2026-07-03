@@ -117,12 +117,12 @@ impl App {
         // Auto-compact falls through to the existing LLM-based path below.
 
         if self.is_agent_busy() {
-            return Err("No se puede compactar mientras hay una respuesta en curso.".into());
+            return Err(tr!(self, "compact-busy").to_string());
         }
 
         let entries = self.session_entries_for_current_context();
         if entries.is_empty() {
-            return Err("No hay historial suficiente para compactar.".into());
+            return Err(tr!(self, "compact-no-history").to_string());
         }
 
         let old_session = self.active_session().and_then(|s| s.session.clone());
@@ -137,7 +137,7 @@ impl App {
         let (prompt, compacted_messages, original_tokens, part) =
             Self::compaction_prompt_payload(&entries, &original_jsonl, max_context_tokens);
         if compacted_messages < 2 {
-            return Err("No hay suficiente conversación acumulada para compactar todavía.".into());
+            return Err(tr!(self, "compact-no-accumulated").to_string());
         }
         let raw_summary = Self::backend_complete(
             COMPACTION_PROMPT.to_string(),
@@ -169,13 +169,15 @@ impl App {
             &original_jsonl,
             None,
         )
-        .map_err(|error| format!("La respuesta de compactación no fue válida: {}", error))?;
+        .map_err(|error| {
+            i18n::t(&self.lang, "compact-invalid-response", &[("error", &error)]).to_string()
+        })?;
 
         let previous_session = old_session
             .as_ref()
             .and_then(|s| s.title.as_ref())
             .cloned()
-            .unwrap_or_else(|| "sesión anterior".into());
+            .unwrap_or_else(|| tr!(self, "compact-previous-session").to_string());
         // #5: the compacted session is a CONTINUATION of the parent — keep the
         // parent's title so they read as one session, not a fresh "Blazer Session
         // HH:MM". Falls back to a timestamped name only if the parent was untitled.
@@ -184,7 +186,14 @@ impl App {
             .and_then(|s| s.title.clone())
             .map(|title| title.trim().to_string())
             .filter(|title| !title.is_empty())
-            .unwrap_or_else(|| format!("Blazer Session {}", chrono::Local::now().format("%H:%M")));
+            .unwrap_or_else(|| {
+                i18n::t(
+                    &self.lang,
+                    "compact-session-title",
+                    &[("time", &chrono::Local::now().format("%H:%M").to_string())],
+                )
+                .to_string()
+            });
         let now = chrono::Utc::now().to_rfc3339();
         let new_session = SessionIndexEntry {
             id: uuid::Uuid::new_v4().to_string(),
@@ -195,22 +204,32 @@ impl App {
             last_updated: now,
         };
         let summary_message = if automatic {
-            format!(
-                "Auto-compactación activada ({}/{} tokens, umbral {}).\nSesión origen: {}\n\n{}",
-                current_tokens.unwrap_or(original_tokens),
-                max_context_tokens,
-                threshold.unwrap_or_else(|| {
-                    ((max_context_tokens as f32) * DEFAULT_AUTO_COMPACT_THRESHOLD_PCT) as usize
-                }),
-                previous_session,
-                summary.to_system_message()
+            let current = current_tokens.unwrap_or(original_tokens);
+            let threshold = threshold.unwrap_or_else(|| {
+                ((max_context_tokens as f32) * DEFAULT_AUTO_COMPACT_THRESHOLD_PCT) as usize
+            });
+            i18n::t(
+                &self.lang,
+                "compact-auto-summary",
+                &[
+                    ("current", &current.to_string()),
+                    ("max", &max_context_tokens.to_string()),
+                    ("threshold", &threshold.to_string()),
+                    ("source", &previous_session),
+                    ("summary", &summary.to_system_message()),
+                ],
             )
+            .to_string()
         } else {
-            format!(
-                "Compactación manual completada.\nSesión origen: {}\n\n{}",
-                previous_session,
-                summary.to_system_message()
+            i18n::t(
+                &self.lang,
+                "compact-manual-summary",
+                &[
+                    ("source", &previous_session),
+                    ("summary", &summary.to_system_message()),
+                ],
             )
+            .to_string()
         };
 
         if let Some(s) = self.active_session_mut() {
@@ -219,7 +238,7 @@ impl App {
         self.reset_runtime_state();
         // #6: no welcome splash here — visually the user should just see the
         // "contexto compactado" divider and keep going, not a fresh empty session.
-        self.push_system_message("----------- contexto compactado -----------");
+        self.push_system_message(tr!(self, "compact-divider").to_string());
         self.push_system_message(summary_message);
 
         let mut store =
@@ -240,7 +259,7 @@ impl App {
     pub(super) fn micro_compact_current_session(&mut self) -> std::result::Result<String, String> {
         let entries = self.session_entries_for_current_context();
         if entries.is_empty() {
-            return Err("No hay historial suficiente para micro-compactar.".into());
+            return Err(tr!(self, "compact-micro-no-history").to_string());
         }
         let thresholds = blazer_core::CompactionThresholds::default();
         let compacted = blazer_core::micro_compact_entries(&entries, &thresholds);
@@ -248,8 +267,8 @@ impl App {
         if let Some(s) = self.active_session_mut() {
             s.messages = messages;
         }
-        self.push_system_message("Micro-compactación completada (sin llamada LLM).".to_string());
-        Ok("Micro-compactación completada.".into())
+        self.push_system_message(tr!(self, "compact-micro-done-sysmsg").to_string());
+        Ok(tr!(self, "compact-micro-done").to_string())
     }
 
     pub(super) fn emergency_compact_current_session(
@@ -257,7 +276,7 @@ impl App {
     ) -> std::result::Result<String, String> {
         let entries = self.session_entries_for_current_context();
         if entries.is_empty() {
-            return Err("No hay historial suficiente para compactación de emergencia.".into());
+            return Err(tr!(self, "compact-emergency-no-history").to_string());
         }
         let thresholds = blazer_core::CompactionThresholds::default();
         let compacted = blazer_core::emergency_compact_entries(&entries, &thresholds);
@@ -265,7 +284,7 @@ impl App {
         if let Some(s) = self.active_session_mut() {
             s.messages = messages;
         }
-        self.push_system_message("Compactación de emergencia completada (mensajes antiguos descartados, historial completo en disco).".to_string());
-        Ok("Compactación de emergencia completada.".into())
+        self.push_system_message(tr!(self, "compact-emergency-done-sysmsg").to_string());
+        Ok(tr!(self, "compact-emergency-done").to_string())
     }
 }

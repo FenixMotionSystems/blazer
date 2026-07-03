@@ -1,3 +1,4 @@
+use crate::tr;
 use crate::tui::agents_config_io::ProfileEntry;
 use crate::tui::models::*;
 use crate::tui::theme::Theme;
@@ -451,8 +452,8 @@ pub fn render_revert_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = centered_rect(70, 70, f.size());
     app.modal_rendered_area = Some(area);
 
-    let modal = match app.modal.as_mut() {
-        Some(AppModal::RevertPicker(m)) => m,
+    let modal = match app.modal.as_ref() {
+        Some(AppModal::RevertPicker(m)) => m.clone(),
         _ => return,
     };
 
@@ -462,7 +463,7 @@ pub fn render_revert_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .title(" Confirmar revert ")
+            .title(format!(" {} ", tr!(app, "revert-confirm-title")))
             .border_style(Style::default().fg(theme.error));
         f.render_widget(block, area);
 
@@ -487,13 +488,12 @@ pub fn render_revert_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                     .add_modifier(Modifier::BOLD),
             )),
             Line::from(""),
-            Line::from(Span::raw(format!(
-                "Esto restaurará archivos y truncará el historial al mensaje #{}.",
-                n_truncated
-            ))),
+            Line::from(Span::raw(
+                tr!(app, "revert-confirm-summary", count = n_truncated).to_string(),
+            )),
             Line::from(""),
             Line::from(Span::styled(
-                "Pulsa Y/Enter para confirmar, Esc para cancelar.",
+                tr!(app, "revert-confirm-hint").to_string(),
                 Style::default().fg(theme.fg_dim),
             )),
         ];
@@ -510,7 +510,7 @@ pub fn render_revert_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .title(" Revert a snapshot ")
+        .title(format!(" {} ", tr!(app, "revert-modal-title")))
         .border_style(Style::default().fg(theme.primary));
     f.render_widget(block, area);
 
@@ -529,12 +529,14 @@ pub fn render_revert_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .split(inner);
 
     let subtitle = if modal.snapshots.is_empty() {
-        String::from("No hay snapshots para esta sesión")
+        tr!(app, "revert-no-snapshots").to_string()
     } else {
-        format!(
-            "{} snapshots disponibles (más recientes primero)",
-            modal.snapshots.len()
+        tr!(
+            app,
+            "revert-snapshots-available",
+            count = modal.snapshots.len()
         )
+        .to_string()
     };
     f.render_widget(
         Paragraph::new(subtitle).style(Style::default().fg(theme.fg_dim)),
@@ -566,7 +568,7 @@ pub fn render_revert_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     f.render_stateful_widget(List::new(items), chunks[1], &mut state);
 
     f.render_widget(
-        Paragraph::new("↑↓ navegar · Enter seleccionar · Esc cancelar")
+        Paragraph::new(tr!(app, "revert-nav-hint").to_string())
             .style(Style::default().fg(theme.fg_dim)),
         chunks[2],
     );
@@ -1131,6 +1133,7 @@ pub fn render_effort_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = centered_rect(70, 70, f.size());
     app.modal_rendered_area = Some(area);
+    let lang = app.lang.clone();
 
     let modal = match app.modal.as_mut() {
         Some(AppModal::ProviderPicker(m)) => m,
@@ -1253,7 +1256,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                 // Insertar separador antes del primer ServerAddable
                 let separator: Option<ListItem> = if Some(i) == first_addable_pos {
                     Some(ListItem::new(vec![Line::from(vec![Span::styled(
-                        "  ── Providers disponibles para añadir ──────────────",
+                        crate::tui::i18n::t_simple(&lang, "provider-picker-separator").to_string(),
                         Style::default().fg(theme.fg_dim),
                     )])]))
                 } else {
@@ -1380,11 +1383,11 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
             .and_then(|idx| modal.entries.get(*idx))
             .map(|entry| entry.source);
         let help = if selected_source == Some(ProviderPickerSource::Custom) {
-            "[Enter] Configurar endpoint custom  [Esc] Cerrar"
+            crate::tui::i18n::t_simple(&lang, "provider-picker-help-custom").to_string()
         } else if selected_source == Some(ProviderPickerSource::ServerAddable) {
-            "[Enter] Añadir/configurar  [Ctrl+K] API key  [Esc] Cerrar"
+            crate::tui::i18n::t_simple(&lang, "provider-picker-help-addable").to_string()
         } else {
-            "[Enter] Activar  [Ctrl+K] Cambiar API key  [Del] Desconectar  [Esc] Cerrar"
+            crate::tui::i18n::t_simple(&lang, "provider-picker-help-default").to_string()
         };
         f.render_widget(
             Paragraph::new(help).style(Style::default().fg(theme.fg_dim)),
@@ -1460,7 +1463,11 @@ pub fn render_provider_custom_modal(f: &mut Frame, app: &mut App, theme: &Theme)
     let base_focus = modal.focused_field == ProviderCustomField::BaseUrl;
     f.render_widget(
         Paragraph::new(modal.base_url.as_str())
-            .block(field_block("Endpoint base URL (required)", base_focus, theme))
+            .block(field_block(
+                "Endpoint base URL (required)",
+                base_focus,
+                theme,
+            ))
             .style(Style::default().fg(theme.fg)),
         chunks[2],
     );
@@ -1484,7 +1491,11 @@ pub fn render_provider_custom_modal(f: &mut Frame, app: &mut App, theme: &Theme)
     let auth_focus = modal.focused_field == ProviderCustomField::Auth;
     f.render_widget(
         Paragraph::new(format!("< {} >", modal.auth.label()))
-            .block(field_block("Autenticacion - <-/-> to cycle", auth_focus, theme))
+            .block(field_block(
+                "Autenticacion - <-/-> to cycle",
+                auth_focus,
+                theme,
+            ))
             .style(Style::default().fg(theme.fg)),
         chunks[5],
     );
@@ -1553,6 +1564,7 @@ const SESSION_SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = centered_rect(80, 80, f.size());
     app.modal_rendered_area = Some(area);
+    let lang = app.lang.clone();
 
     // Which on-disk entries map to a currently-running in-memory session.
     // Computed before the mutable modal borrow below.
@@ -1646,12 +1658,13 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
                 Style::default().fg(theme.fg)
             };
 
+            let no_title = crate::tui::i18n::t_simple(&lang, "no-title");
             let title = entry
                 .title
                 .as_deref()
                 .filter(|t| !t.trim().is_empty())
                 .or(entry.preview.as_deref().filter(|p| !p.trim().is_empty()))
-                .unwrap_or("Sin título");
+                .unwrap_or(&no_title);
             let age = humanize_age(&entry.last_updated);
 
             // In-progress → animated rotating circle (accent); finished → a
@@ -1999,7 +2012,7 @@ pub fn render_image_preview_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(theme.accent))
         .title(Span::styled(
-            " Vista previa de imagen ",
+            format!(" {} ", tr!(app, "image-preview-title")),
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
@@ -2022,19 +2035,25 @@ pub fn render_image_preview_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 format!("{} B", b)
             }
         })
-        .unwrap_or_else(|_| "desconocido".to_string());
+        .unwrap_or_else(|_| tr!(app, "image-preview-unknown-size").to_string());
 
     let mut lines = vec![
         Line::from(vec![
-            Span::styled("  Archivo:  ", Style::default().fg(theme.fg_dim)),
+            Span::styled(
+                format!("  {}  ", tr!(app, "image-preview-file")),
+                Style::default().fg(theme.fg_dim),
+            ),
             Span::styled(file_name, Style::default().fg(theme.fg)),
         ]),
         Line::from(vec![
-            Span::styled("  Tamaño:   ", Style::default().fg(theme.fg_dim)),
+            Span::styled(
+                format!("  {}   ", tr!(app, "image-preview-size")),
+                Style::default().fg(theme.fg_dim),
+            ),
             Span::styled(file_size, Style::default().fg(theme.fg)),
         ]),
         Line::from(Span::styled(
-            "  Esc cerrar  ·  [o]/[Enter] abrir en visor externo",
+            format!("  {}", tr!(app, "image-preview-hint")),
             Style::default().fg(theme.fg_dim),
         )),
         Line::from(""),
@@ -2480,23 +2499,26 @@ pub const SYNC_TARGET_ACTION_SPLIT_PERCENT: u16 = 55;
 /// "[Enter] Confirmar" line (see `render_sync_confirm_screen`'s `lines` Vec).
 pub const SYNC_CONFIRM_BUTTON_ROW: u16 = 6;
 
-fn sync_category_label(category: crate::tui::app_sync_modal::SyncCategory) -> &'static str {
+fn sync_category_label(app: &App, category: crate::tui::app_sync_modal::SyncCategory) -> String {
     use crate::tui::app_sync_modal::SyncCategory;
     match category {
-        SyncCategory::Memory => "Memoria",
-        SyncCategory::Sessions => "Sesiones",
-        SyncCategory::Both => "Memoria + Sesiones",
+        SyncCategory::Memory => tr!(app, "sync-category-memory").to_string(),
+        SyncCategory::Sessions => tr!(app, "sync-category-sessions").to_string(),
+        SyncCategory::Both => tr!(app, "sync-category-both").to_string(),
     }
 }
 
-fn sync_diff_tag_label(tag: &crate::tui::app_sync_modal::SessionDiffTag) -> (&'static str, bool) {
+fn sync_diff_tag_label(
+    app: &App,
+    tag: &crate::tui::app_sync_modal::SessionDiffTag,
+) -> (String, bool) {
     // (label, is_warning) — warning-ish tags get the warning color downstream.
-    use crate::tui::app_sync_modal::{SessionDiffTag, SyncCategory};
+    use crate::tui::app_sync_modal::SessionDiffTag;
     match tag {
-        SessionDiffTag::Nuevo => ("nuevo", false),
-        SessionDiffTag::Editado => ("editado", true),
-        SessionDiffTag::Eliminado => ("eliminado", true),
-        SessionDiffTag::SinCambios => ("sin cambios", false),
+        SessionDiffTag::Nuevo => (tr!(app, "sync-diff-nuevo").to_string(), false),
+        SessionDiffTag::Editado => (tr!(app, "sync-diff-editado").to_string(), true),
+        SessionDiffTag::Eliminado => (tr!(app, "sync-diff-eliminado").to_string(), true),
+        SessionDiffTag::SinCambios => (tr!(app, "sync-diff-sin-cambios").to_string(), false),
     }
 }
 
@@ -2515,10 +2537,10 @@ pub fn render_sync_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     f.render_widget(Clear, area);
 
     let title = match modal.screen {
-        SyncScreen::Target => " Sync — destino ",
-        SyncScreen::Sessions => " Sync — sesiones ",
-        SyncScreen::Confirm => " Sync — confirmar ",
-        SyncScreen::BindMemo => " Sync — vincular memoria ",
+        SyncScreen::Target => format!(" {} ", tr!(app, "sync-title-target")),
+        SyncScreen::Sessions => format!(" {} ", tr!(app, "sync-title-sessions")),
+        SyncScreen::Confirm => format!(" {} ", tr!(app, "sync-title-confirm")),
+        SyncScreen::BindMemo => format!(" {} ", tr!(app, "sync-title-bindmemo")),
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -2533,24 +2555,25 @@ pub fn render_sync_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     });
 
     match modal.screen {
-        SyncScreen::Target => render_sync_target_screen(f, inner, &modal, theme),
-        SyncScreen::Sessions => render_sync_sessions_screen(f, inner, &modal, theme),
-        SyncScreen::Confirm => render_sync_confirm_screen(f, inner, &modal, theme),
-        SyncScreen::BindMemo => render_sync_bind_memo_screen(f, inner, &modal, theme),
+        SyncScreen::Target => render_sync_target_screen(f, app, inner, &modal, theme),
+        SyncScreen::Sessions => render_sync_sessions_screen(f, app, inner, &modal, theme),
+        SyncScreen::Confirm => render_sync_confirm_screen(f, app, inner, &modal, theme),
+        SyncScreen::BindMemo => render_sync_bind_memo_screen(f, app, inner, &modal, theme),
     }
 }
 
-fn action_label(action: Option<crate::tui::app_sync_modal::SyncAction>) -> &'static str {
+fn action_label(app: &App, action: Option<crate::tui::app_sync_modal::SyncAction>) -> String {
     use crate::tui::app_sync_modal::SyncAction;
     match action {
-        Some(SyncAction::Push) => "Push",
-        Some(SyncAction::Pull) => "Pull",
-        None => "(ninguna)",
+        Some(SyncAction::Push) => tr!(app, "sync-action-push").to_string(),
+        Some(SyncAction::Pull) => tr!(app, "sync-action-pull").to_string(),
+        None => tr!(app, "sync-action-none").to_string(),
     }
 }
 
 fn render_sync_target_screen(
     f: &mut Frame,
+    app: &App,
     inner: Rect,
     modal: &crate::tui::app_sync_modal::SyncModal,
     theme: &Theme,
@@ -2565,45 +2588,54 @@ fn render_sync_target_screen(
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),                        // 0: Categoria
-            Constraint::Length(1),                        // 1: Acción
+            Constraint::Length(1),                             // 0: Categoria
+            Constraint::Length(1),                             // 1: Acción
             Constraint::Length(if show_bind { 1 } else { 0 }), // 2: Vínculo
             Constraint::Length(if show_bind { 1 } else { 0 }), // 3: Vínculo picker
-            Constraint::Length(1),                        // 4: spacer
-            Constraint::Length(1),                        // 5: "Destino:" label
-            Constraint::Length(1),                        // 6: spacer
-            Constraint::Min(3),                           // 7: Target list
-            Constraint::Length(2),                        // 8: Error
-            Constraint::Length(1),                        // 9: Footer
+            Constraint::Length(1),                             // 4: spacer
+            Constraint::Length(1),                             // 5: "Destino:" label
+            Constraint::Length(1),                             // 6: spacer
+            Constraint::Min(3),                                // 7: Target list
+            Constraint::Length(2),                             // 8: Error
+            Constraint::Length(1),                             // 9: Footer
         ])
         .split(inner);
 
     f.render_widget(
         Line::from(vec![
-            Span::styled("Categoría: ", Style::default().fg(theme.fg_dim)),
             Span::styled(
-                format!("< {} >", sync_category_label(modal.category)),
+                format!("{} ", tr!(app, "sync-label-category")),
+                Style::default().fg(theme.fg_dim),
+            ),
+            Span::styled(
+                format!("< {} >", sync_category_label(app, modal.category)),
                 Style::default()
                     .fg(theme.primary)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("  [Tab] para cambiar", Style::default().fg(theme.fg_dim)),
+            Span::styled(
+                format!("  {}", tr!(app, "sync-tab-to-change")),
+                Style::default().fg(theme.fg_dim),
+            ),
         ]),
         chunks[0],
     );
 
     f.render_widget(
         Line::from(vec![
-            Span::styled("Acción: ", Style::default().fg(theme.fg_dim)),
             Span::styled(
-                action_label(modal.action),
+                format!("{} ", tr!(app, "sync-label-action")),
+                Style::default().fg(theme.fg_dim),
+            ),
+            Span::styled(
+                action_label(app, modal.action),
                 Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled("   ", Style::default()),
             Span::styled(
-                "[P] Push",
+                tr!(app, "sync-btn-push").to_string(),
                 Style::default()
                     .fg(theme.success)
                     .add_modifier(Modifier::BOLD),
@@ -2611,9 +2643,9 @@ fn render_sync_target_screen(
             Span::raw("  "),
             Span::styled(
                 if modal.target_index == usize::MAX {
-                    "[U] Pull (no disponible en 'nuevo')"
+                    tr!(app, "sync-btn-pull-unavailable").to_string()
                 } else {
-                    "[U] Pull"
+                    tr!(app, "sync-btn-pull").to_string()
                 },
                 if modal.target_index == usize::MAX {
                     Style::default().fg(theme.fg_dim)
@@ -2630,11 +2662,14 @@ fn render_sync_target_screen(
     if show_bind {
         let bind_text = match modal.memory_bind_choice.as_ref() {
             Some(target) => format!("→ {target}"),
-            None => "propia".to_string(),
+            None => tr!(app, "sync-memory-bind-own").to_string(),
         };
         f.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("Vínculo de memoria: ", Style::default().fg(theme.fg_dim)),
+                Span::styled(
+                    format!("{} ", tr!(app, "sync-memory-bind-label")),
+                    Style::default().fg(theme.fg_dim),
+                ),
                 Span::styled(
                     bind_text,
                     Style::default()
@@ -2643,7 +2678,7 @@ fn render_sync_target_screen(
                 ),
                 Span::raw("  "),
                 Span::styled(
-                    "[B] Cambiar",
+                    tr!(app, "sync-btn-change").to_string(),
                     Style::default().fg(theme.success),
                 ),
             ])),
@@ -2655,16 +2690,17 @@ fn render_sync_target_screen(
     }
 
     f.render_widget(
-        Paragraph::new("Destino (↑/↓ para elegir):").style(Style::default().fg(theme.fg_dim)),
+        Paragraph::new(tr!(app, "sync-target-prompt").to_string())
+            .style(Style::default().fg(theme.fg_dim)),
         chunks[5],
     );
 
     let mut items: Vec<ListItem> = Vec::with_capacity(modal.available_slugs.len() + 1);
     let nuevo_selected = modal.target_index == usize::MAX;
     let nuevo_label = if nuevo_selected {
-        format!("+ nuevo: {}_", modal.new_slug_name)
+        tr!(app, "sync-new-typing", name = modal.new_slug_name).to_string()
     } else {
-        "+ nuevo".to_string()
+        tr!(app, "sync-new").to_string()
     };
     items.push(
         ListItem::new(Line::from(Span::styled(
@@ -2687,7 +2723,13 @@ fn render_sync_target_screen(
         let is_selected = modal.target_index == idx;
         items.push(
             ListItem::new(Line::from(Span::styled(
-                format!("{}  ({} sesiones)", folder.slug, folder.sessions),
+                tr!(
+                    app,
+                    "sync-slug-sessions",
+                    slug = folder.slug,
+                    count = folder.sessions
+                )
+                .to_string(),
                 if is_selected {
                     Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
                 } else {
@@ -2711,7 +2753,7 @@ fn render_sync_target_screen(
     }
 
     f.render_widget(
-        Paragraph::new("[↑/↓] elegir  [Tab] categoría  [P] Push  [U] Pull  [B] Vinculación  [Enter] continuar  [Esc] cerrar")
+        Paragraph::new(tr!(app, "sync-target-footer").to_string())
             .style(Style::default().fg(theme.fg_dim)),
         chunks[9],
     );
@@ -2719,6 +2761,7 @@ fn render_sync_target_screen(
 
 fn render_sync_sessions_screen(
     f: &mut Frame,
+    app: &App,
     inner: Rect,
     modal: &crate::tui::app_sync_modal::SyncModal,
     theme: &Theme,
@@ -2735,35 +2778,49 @@ fn render_sync_sessions_screen(
             | crate::tui::app_sync_modal::SyncCategory::Both
     );
 
-    let list_count = if show_sessions && show_memory {
-        2
-    } else {
-        1
-    };
+    let list_count = if show_sessions && show_memory { 2 } else { 1 };
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // Subtitle
-            Constraint::Length(1), // spacer
+            Constraint::Length(1),           // Subtitle
+            Constraint::Length(1),           // spacer
             Constraint::Min(3 * list_count), // Lists
-            Constraint::Length(1), // Footer
+            Constraint::Length(1),           // Footer
         ])
         .split(inner);
 
     let mut y = 2;
     if show_sessions {
-        let area = Rect::new(chunks[2].x, chunks[2].y, chunks[2].width, chunks[2].height / list_count);
+        let area = Rect::new(
+            chunks[2].x,
+            chunks[2].y,
+            chunks[2].width,
+            chunks[2].height / list_count,
+        );
         let selected_count = modal.selected_session_ids.len();
         let label = if modal.focused_list == ListFocus::Sessions {
-            "▸ Sesiones"
+            tr!(app, "sync-sessions-label-focused").to_string()
         } else {
-            "  Sesiones"
+            format!("  {}", tr!(app, "sync-sessions-label"))
         };
         let subtitle = if selected_count == 0 {
-            format!("{} — {} en el diff, ninguna marcada = todas", label, modal.diff.len())
+            tr!(
+                app,
+                "sync-list-none-marked",
+                label = label,
+                count = modal.diff.len()
+            )
+            .to_string()
         } else {
-            format!("{} — {} marcada(s) para {}", label, selected_count, action_label(modal.action))
+            tr!(
+                app,
+                "sync-sessions-marked",
+                label = label,
+                count = selected_count,
+                action = action_label(app, modal.action)
+            )
+            .to_string()
         };
         f.render_widget(
             Paragraph::new(subtitle).style(Style::default().fg(theme.fg_dim)),
@@ -2775,9 +2832,10 @@ fn render_sync_sessions_screen(
             .iter()
             .enumerate()
             .map(|(idx, (id, tag))| {
-                let is_cursor = idx == modal.sessions_cursor && modal.focused_list == ListFocus::Sessions;
+                let is_cursor =
+                    idx == modal.sessions_cursor && modal.focused_list == ListFocus::Sessions;
                 let is_checked = modal.selected_session_ids.contains(id);
-                let (tag_label, is_warning) = sync_diff_tag_label(tag);
+                let (tag_label, is_warning) = sync_diff_tag_label(app, tag);
                 let tag_style = if is_cursor {
                     Style::default().fg(theme.bg)
                 } else if is_warning {
@@ -2818,18 +2876,39 @@ fn render_sync_sessions_screen(
     }
 
     if show_memory {
-        let area_y = if show_sessions { chunks[2].y + chunks[2].height / list_count } else { chunks[2].y };
-        let area = Rect::new(chunks[2].x, area_y, chunks[2].width, chunks[2].height / list_count);
-        let label = if modal.focused_list == ListFocus::Memory {
-            "▸ Memoria"
+        let area_y = if show_sessions {
+            chunks[2].y + chunks[2].height / list_count
         } else {
-            "  Memoria"
+            chunks[2].y
+        };
+        let area = Rect::new(
+            chunks[2].x,
+            area_y,
+            chunks[2].width,
+            chunks[2].height / list_count,
+        );
+        let label = if modal.focused_list == ListFocus::Memory {
+            tr!(app, "sync-memory-label-focused").to_string()
+        } else {
+            format!("  {}", tr!(app, "sync-memory-label"))
         };
         let mem_selected = modal.selected_memory_names.len();
         let subtitle = if mem_selected == 0 {
-            format!("{} — {} en el diff, ninguna marcada = todas", label, modal.memory_diff.len())
+            tr!(
+                app,
+                "sync-list-none-marked",
+                label = label,
+                count = modal.memory_diff.len()
+            )
+            .to_string()
         } else {
-            format!("{} — {} marcada(s)", label, mem_selected)
+            tr!(
+                app,
+                "sync-memory-marked",
+                label = label,
+                count = mem_selected
+            )
+            .to_string()
         };
         f.render_widget(
             Paragraph::new(subtitle).style(Style::default().fg(theme.fg_dim)),
@@ -2841,9 +2920,10 @@ fn render_sync_sessions_screen(
             .iter()
             .enumerate()
             .map(|(idx, (name, tag))| {
-                let is_cursor = idx == modal.memory_cursor && modal.focused_list == ListFocus::Memory;
+                let is_cursor =
+                    idx == modal.memory_cursor && modal.focused_list == ListFocus::Memory;
                 let is_checked = modal.selected_memory_names.contains(name);
-                let (tag_label, is_warning) = sync_diff_tag_label(tag);
+                let (tag_label, is_warning) = sync_diff_tag_label(app, tag);
                 let tag_style = if is_cursor {
                     Style::default().fg(theme.bg)
                 } else if is_warning {
@@ -2883,12 +2963,12 @@ fn render_sync_sessions_screen(
     }
 
     let focus_hint = if show_sessions && show_memory {
-        "  [Tab] cambiar lista  "
+        format!("  {}  ", tr!(app, "sync-tab-change-list"))
     } else {
-        ""
+        String::new()
     };
     f.render_widget(
-        Paragraph::new(format!("[↑/↓] mover  [Espacio] marcar/desmarcar{} [Enter] continuar  [Esc] cerrar", focus_hint))
+        Paragraph::new(tr!(app, "sync-sessions-footer", hint = focus_hint).to_string())
             .style(Style::default().fg(theme.fg_dim)),
         chunks[3],
     );
@@ -2896,13 +2976,14 @@ fn render_sync_sessions_screen(
 
 fn render_sync_confirm_screen(
     f: &mut Frame,
+    app: &App,
     inner: Rect,
     modal: &crate::tui::app_sync_modal::SyncModal,
     theme: &Theme,
 ) {
     let target = if modal.target_index == usize::MAX {
         if modal.new_slug_name.trim().is_empty() {
-            "(nuevo — sin nombre)".to_string()
+            tr!(app, "sync-target-new-unnamed").to_string()
         } else {
             modal.new_slug_name.clone()
         }
@@ -2920,12 +3001,12 @@ fn render_sync_confirm_screen(
             | crate::tui::app_sync_modal::SyncCategory::Both
     ) {
         if selected_count == 0 {
-            format!("Sesiones: TODAS ({} en el diff)", modal.diff.len())
+            tr!(app, "sync-summary-sessions-all", count = modal.diff.len()).to_string()
         } else {
-            format!("Sesiones: {} marcada(s)", selected_count)
+            tr!(app, "sync-summary-sessions-marked", count = selected_count).to_string()
         }
     } else {
-        "Sesiones: (no incluidas)".to_string()
+        tr!(app, "sync-summary-sessions-none").to_string()
     };
     let mem_selected = modal.selected_memory_names.len();
     let memory_summary = if matches!(
@@ -2934,18 +3015,26 @@ fn render_sync_confirm_screen(
             | crate::tui::app_sync_modal::SyncCategory::Both
     ) {
         if mem_selected == 0 {
-            format!("Memoria: TODOS ({} en el diff)", modal.memory_diff.len())
+            tr!(
+                app,
+                "sync-summary-memory-all",
+                count = modal.memory_diff.len()
+            )
+            .to_string()
         } else {
-            format!("Memoria: {} marcado(s)", mem_selected)
+            tr!(app, "sync-summary-memory-marked", count = mem_selected).to_string()
         }
     } else {
-        "Memoria: (no incluida)".to_string()
+        tr!(app, "sync-summary-memory-none").to_string()
     };
 
     let lines = vec![
         Line::from(""),
         Line::from(vec![
-            Span::styled("Destino: ", Style::default().fg(theme.fg_dim)),
+            Span::styled(
+                format!("{} ", tr!(app, "sync-label-target")),
+                Style::default().fg(theme.fg_dim),
+            ),
             Span::styled(
                 target,
                 Style::default()
@@ -2954,13 +3043,19 @@ fn render_sync_confirm_screen(
             ),
         ]),
         Line::from(vec![
-            Span::styled("Categoría: ", Style::default().fg(theme.fg_dim)),
-            Span::raw(sync_category_label(modal.category)),
+            Span::styled(
+                format!("{} ", tr!(app, "sync-label-category")),
+                Style::default().fg(theme.fg_dim),
+            ),
+            Span::raw(sync_category_label(app, modal.category)),
         ]),
         Line::from(vec![
-            Span::styled("Acción: ", Style::default().fg(theme.fg_dim)),
             Span::styled(
-                action_label(modal.action),
+                format!("{} ", tr!(app, "sync-label-action")),
+                Style::default().fg(theme.fg_dim),
+            ),
+            Span::styled(
+                action_label(app, modal.action),
                 Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
@@ -2970,7 +3065,7 @@ fn render_sync_confirm_screen(
         Line::from(memory_summary),
         Line::from(""),
         Line::from(Span::styled(
-            "[Enter] Confirmar   [Esc] Cancelar",
+            tr!(app, "sync-confirm-footer").to_string(),
             Style::default()
                 .fg(theme.success)
                 .add_modifier(Modifier::BOLD),
@@ -2986,6 +3081,7 @@ fn render_sync_confirm_screen(
 
 fn render_sync_bind_memo_screen(
     f: &mut Frame,
+    app: &App,
     inner: Rect,
     modal: &crate::tui::app_sync_modal::SyncModal,
     theme: &Theme,
@@ -3003,7 +3099,7 @@ fn render_sync_bind_memo_screen(
         Paragraph::new(vec![
             Line::from(""),
             Line::from(Span::styled(
-                "¿Vincular memoria de un proyecto existente?",
+                tr!(app, "sync-bindmemo-prompt").to_string(),
                 Style::default().fg(theme.fg_dim),
             )),
         ]),
@@ -3013,9 +3109,15 @@ fn render_sync_bind_memo_screen(
     let mut list_lines: Vec<Line> = Vec::with_capacity(modal.memory_bind_targets.len() + 1);
     let cursor = modal.memory_bind_cursor;
     list_lines.push(Line::from(Span::styled(
-        if cursor == 0 { " ▸ Ninguno (memoria propia)" } else { "   Ninguno (memoria propia)" },
         if cursor == 0 {
-            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+            tr!(app, "sync-bindmemo-none-focused").to_string()
+        } else {
+            tr!(app, "sync-bindmemo-none").to_string()
+        },
+        if cursor == 0 {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.fg)
         },
@@ -3023,23 +3125,26 @@ fn render_sync_bind_memo_screen(
     for (i, target) in modal.memory_bind_targets.iter().enumerate() {
         let selected = cursor == i + 1;
         list_lines.push(Line::from(Span::styled(
-            if selected { format!(" ▸ {target}") } else { format!("   {target}") },
             if selected {
-                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                format!(" ▸ {target}")
+            } else {
+                format!("   {target}")
+            },
+            if selected {
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(theme.fg)
             },
         )));
     }
 
-    f.render_widget(
-        List::new(list_lines),
-        chunks[1],
-    );
+    f.render_widget(List::new(list_lines), chunks[1]);
 
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "[Enter] Confirmar   [Esc] Cancelar",
+            tr!(app, "sync-confirm-footer").to_string(),
             Style::default()
                 .fg(theme.success)
                 .add_modifier(Modifier::BOLD),

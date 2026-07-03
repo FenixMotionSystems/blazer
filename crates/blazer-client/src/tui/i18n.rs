@@ -1,0 +1,168 @@
+use fluent_bundle::{FluentBundle, FluentResource};
+use std::borrow::Cow;
+use unic_langid::LanguageIdentifier;
+
+// Minimal deserialisation for the config file — we only need the [ui] table
+// and its "lang" field, so we avoid a dependency on models.rs.
+fn lang_from_config_file() -> Option<LanguageIdentifier> {
+    let path = super::config_paths::find_client_config_path()?;
+    let content = std::fs::read_to_string(path).ok()?;
+    let value: toml::Value = content.parse().ok()?;
+    let lang_str = value.get("ui")?.get("lang")?.as_str()?;
+    match lang_str {
+        "en" => Some(lang_en()),
+        "es" => Some(lang_es()),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Language identifier helpers (no macro needed, parse at runtime)
+// ---------------------------------------------------------------------------
+pub fn lang_es() -> LanguageIdentifier {
+    "es".parse().expect("valid lang id")
+}
+pub fn lang_en() -> LanguageIdentifier {
+    "en".parse().expect("valid lang id")
+}
+
+static LOCALE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/locales");
+
+/// Load the FTL file content for the given locale directory name.
+fn load_ftl(dir: &str) -> String {
+    let path = std::path::Path::new(LOCALE_DIR)
+        .join(dir)
+        .join("blazer-client.ftl");
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("Failed to read locale file {:?}: {}", path, e))
+}
+
+/// Build a FluentBundle from an FTL string.
+fn build_bundle(lang_id: LanguageIdentifier, ftl: String) -> FluentBundle<FluentResource> {
+    let res = FluentResource::try_new(ftl).expect("Failed to parse FTL resource");
+    let mut bundle = FluentBundle::new(vec![lang_id]);
+    bundle
+        .add_resource(res)
+        .expect("Failed to add FTL resource to bundle");
+    bundle
+}
+
+/// Resolve the language with this priority chain:
+///   1. CLI flag `--lang <code>` (parsed at startup)
+///   2. Config file `~/.blazer/client.toml → [ui] lang`
+///   3. OS system locale (`sys-locale` crate — works on Linux, macOS, Windows)
+///   4. `$LANG` env var fallback
+///   5. Spanish (hard default)
+///
+/// Override at runtime with `/lang en|es`.
+pub fn resolve_lang() -> LanguageIdentifier {
+    // 1. CLI flag --lang
+    if let Some(lang) = lang_from_cli_args() {
+        return lang;
+    }
+
+    // 2. Config file ~/.blazer/client.toml → [ui] lang
+    if let Some(lang) = lang_from_config_file() {
+        return lang;
+    }
+
+    // 3. OS system locale (cross-platform: Linux, macOS, Windows)
+    if let Some(locale) = sys_locale::get_locale() {
+        let lang = locale
+            .split(|c| c == '_' || c == '.' || c == '-')
+            .next()
+            .unwrap_or("es");
+        match lang {
+            "en" => return lang_en(),
+            "es" => return lang_es(),
+            _ => {} // continue to fallback
+        }
+    }
+
+    // 4. $LANG env var
+    let lang_str = std::env::var("LANG").unwrap_or_else(|_| "es_ES.UTF-8".into());
+    let lang = lang_str
+        .split(|c| c == '_' || c == '.' || c == '-')
+        .next()
+        .unwrap_or("es");
+    match lang {
+        "en" => lang_en(),
+        _ => lang_es(),
+    }
+}
+
+/// Parse a 2-letter language code from a CLI argument (e.g. `--lang en`).
+/// Returns None if the argument is not present or invalid.
+pub fn lang_from_cli_args() -> Option<LanguageIdentifier> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--lang" {
+            if let Some(code) = args.get(i + 1) {
+                match code.as_str() {
+                    "en" => return Some(lang_en()),
+                    "es" => return Some(lang_es()),
+                    other => {
+                        eprintln!("Warning: unknown language '{}', using system locale", other);
+                        return None;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Translate a key with optional args.
+///
+/// Builds the bundle on each call (cheap enough for a TUI — bundle creation is
+/// ~100 µs, and we only translate a handful of strings per frame).
+pub fn t<'a>(
+    lang: &LanguageIdentifier,
+    key: &str,
+    args: &[(&str, &dyn std::fmt::Display)],
+) -> Cow<'a, str> {
+    let (ftl, lang_id) = if *lang == lang_en() {
+        (load_ftl("en"), lang_en())
+    } else {
+        (load_ftl("es"), lang_es())
+    };
+
+    let bundle = build_bundle(lang_id, ftl);
+
+    let message = match bundle.get_message(key) {
+        Some(m) => m,
+        None => return Cow::Owned(format!("{{missing: {}}}", key)),
+    };
+
+    let pattern = match message.value() {
+        Some(p) => p,
+        None => return Cow::Owned(format!("{{missing-value: {}}}", key)),
+    };
+
+    let mut fluent_args = fluent_bundle::FluentArgs::new();
+    for (name, value) in args {
+        fluent_args.set(*name, value.to_string());
+    }
+
+    let mut errors = vec![];
+    let result = bundle.format_pattern(pattern, Some(&fluent_args), &mut errors);
+    Cow::Owned(result.into_owned())
+}
+
+/// Translate without args.
+pub fn t_simple<'a>(lang: &LanguageIdentifier, key: &str) -> Cow<'a, str> {
+    t(lang, key, &[])
+}
+
+#[macro_export]
+macro_rules! tr {
+    ($app:expr, $key:literal) => {
+        $crate::tui::i18n::t_simple(&$app.lang, $key)
+    };
+    ($app:expr, $key:literal, $($name:ident = $val:expr),+ $(,)?) => {{
+        let _app = &$app;
+        $crate::tui::i18n::t(&_app.lang, $key, &[$( (stringify!($name), &$val) ),+])
+    }};
+}

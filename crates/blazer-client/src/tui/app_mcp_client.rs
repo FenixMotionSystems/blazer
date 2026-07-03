@@ -446,9 +446,9 @@ impl App {
     }
 
     pub(super) async fn handle_mcp_command_async(&mut self, cmd: &str) -> String {
+        let lang = self.lang.clone();
         if Self::resolved_connection_mode() != "server" {
-            return "MCP solo está disponible en modo server. Usa /server <url> primero."
-                .to_string();
+            return crate::tui::i18n::t_simple(&lang, "mcp-server-only").into_owned();
         }
 
         let parts: Vec<&str> = cmd.split_whitespace().collect();
@@ -597,10 +597,7 @@ impl App {
                     Err(error) => format!("No se pudieron leer los prompts MCP: {}", error),
                 }
             }
-            Some(other) => format!(
-                "Subcomando MCP '{}' inválido. Opciones: /mcp, /mcp registry, /mcp file, /mcp reload, /mcp add ..., /mcp remove <name>, /mcp connect <server>, /mcp disconnect <server>, /mcp restart <server>, /mcp resources [server], /mcp prompts [server]",
-                other
-            ),
+            Some(other) => crate::tui::i18n::t(&lang, "mcp-subcommand-invalid", &[("sub", &other)]).into_owned(),
         }
     }
 }

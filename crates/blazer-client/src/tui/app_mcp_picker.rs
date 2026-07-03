@@ -8,59 +8,61 @@ impl App {
         if add_only {
             items.push(McpActionPickerItem {
                 label: "Registry".into(),
-                detail: "Elegir un MCP conocido y pre-rellenar el comando".into(),
+                detail: tr!(self, "mcp-picker-registry-detail-add").into(),
                 action: McpActionPickerKind::OpenRegistry,
             });
         } else {
             items.push(McpActionPickerItem {
                 label: "Status".into(),
-                detail: "Ver MCPs conectados, resources y prompts".into(),
+                detail: tr!(self, "mcp-picker-status-detail").into(),
                 action: McpActionPickerKind::ShowStatus,
             });
             items.push(McpActionPickerItem {
                 label: "Registry".into(),
-                detail: "Explorar MCPs conocidos y preparar el alta".into(),
+                detail: tr!(self, "mcp-picker-registry-detail").into(),
                 action: McpActionPickerKind::OpenRegistry,
             });
             items.push(McpActionPickerItem {
                 label: "Reload".into(),
-                detail: "Recargar ~/.blazer/mcp.json sin reiniciar el server".into(),
+                detail: tr!(self, "mcp-picker-reload-detail").into(),
                 action: McpActionPickerKind::Reload,
             });
             items.push(McpActionPickerItem {
                 label: "Config file".into(),
-                detail: "Ver la ruta del JSON persistente".into(),
+                detail: tr!(self, "mcp-picker-configfile-detail").into(),
                 action: McpActionPickerKind::ShowConfigFile,
             });
         }
 
         items.push(McpActionPickerItem {
             label: "Add stdio".into(),
-            detail: "Configurar un MCP local basado en comando".into(),
+            detail: tr!(self, "mcp-picker-add-stdio-detail").into(),
             action: McpActionPickerKind::PrefillCommand("/mcp add stdio ".into()),
         });
         items.push(McpActionPickerItem {
             label: "Add http".into(),
-            detail: "Configurar un MCP remoto por HTTP".into(),
+            detail: tr!(self, "mcp-picker-add-http-detail").into(),
             action: McpActionPickerKind::PrefillCommand("/mcp add http ".into()),
         });
         items.push(McpActionPickerItem {
             label: "Add sse".into(),
-            detail: "Configurar un MCP remoto por SSE".into(),
+            detail: tr!(self, "mcp-picker-add-sse-detail").into(),
             action: McpActionPickerKind::PrefillCommand("/mcp add sse ".into()),
         });
 
+        let title = if add_only {
+            tr!(self, "mcp-picker-title-add").to_string()
+        } else {
+            tr!(self, "mcp-picker-title").to_string()
+        };
+        let subtitle = if add_only {
+            tr!(self, "mcp-picker-subtitle-add").to_string()
+        } else {
+            format!("Server {}", Self::resolved_server_url())
+        };
         self.modal = Some(AppModal::McpActionPicker(McpActionPickerModal {
-            title: if add_only {
-                "Añadir MCP".into()
-            } else {
-                "MCP".into()
-            },
-            subtitle: if add_only {
-                "Elige cómo quieres dar de alta el servidor".into()
-            } else {
-                format!("Server {}", Self::resolved_server_url())
-            },
+            title,
+            subtitle,
             filtered_indices: (0..items.len()).collect(),
             items,
             filter: String::new(),
@@ -213,12 +215,13 @@ impl App {
         match Self::fetch_server_mcp_registry(&server_url).await {
             Ok(registry) => {
                 if registry.entries.is_empty() {
-                    return "El registry MCP no devolvió servidores.".into();
+                    return tr!(self, "mcp-registry-empty").into_owned();
                 }
                 let total = registry.entries.len();
+                let subtitle = tr!(self, "mcp-registry-subtitle", count = total).to_string();
                 self.modal = Some(AppModal::McpRegistryPicker(McpRegistryPickerModal {
-                    title: "Registry MCP".into(),
-                    subtitle: format!("{} entradas oficiales", total),
+                    title: tr!(self, "mcp-registry-title").to_string(),
+                    subtitle,
                     filtered_indices: (0..total).collect(),
                     entries: registry.entries,
                     filter: String::new(),

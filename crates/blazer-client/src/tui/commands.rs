@@ -12,10 +12,12 @@ impl App {
                     s.streaming_response = None;
                 }
                 self.last_response_tokens_used = 0;
-                self.push_system_message("Buffer visual limpiado. El agente conserva su contexto.");
+                let m = crate::tr!(self, "cmd-buffer-cleared").to_string();
+                self.push_system_message(m);
             }
             "/new" | "/n" => {
-                self.start_new_session(Some("Sesión nueva lista."));
+                let m = crate::tr!(self, "cmd-new-session-ready").to_string();
+                self.start_new_session(Some(m.as_str()));
             }
             "/compact" | "/cmp" => {
                 self.command_queue.push(
@@ -27,16 +29,6 @@ impl App {
                 let msg = match parts.get(1) {
                     Some(&"ask") | Some(&"plan") | Some(&"auto") | Some(&"edit")
                     | Some(&"question") | Some(&"chat") => {
-                        let icons = [
-                            ("chat", "💬 chat con autoaprobación según tool_permissions"),
-                            ("ask", "✋ pide confirmación UI para cada tool"),
-                            (
-                                "edit",
-                                "✍ lecturas y ediciones automáticas; bash/git con revisión UI",
-                            ),
-                            ("auto", "⚡ bypass permissions"),
-                            ("plan", "📋 solo lectura y planificación"),
-                        ];
                         let new_mode = if parts[1] == "question" {
                             "chat"
                         } else {
@@ -45,17 +37,19 @@ impl App {
                         if let Some(s) = self.active_session_mut() {
                             s.mode = new_mode.to_string();
                         }
-                        let desc = icons
-                            .iter()
-                            .find(|(n, _)| *n == new_mode)
-                            .map(|(_, d)| *d)
-                            .unwrap_or("");
-                        format!("Modo activado: {}  —  {}", self.display_mode_name(), desc)
+                        let desc = match new_mode {
+                            "chat" => crate::tr!(self, "cmd-mode-desc-chat").to_string(),
+                            "ask" => crate::tr!(self, "cmd-mode-desc-ask").to_string(),
+                            "edit" => crate::tr!(self, "cmd-mode-desc-edit").to_string(),
+                            "auto" => crate::tr!(self, "cmd-mode-desc-auto").to_string(),
+                            "plan" => crate::tr!(self, "cmd-mode-desc-plan").to_string(),
+                            _ => String::new(),
+                        };
+                        let mode_name = self.display_mode_name().to_string();
+                        crate::tr!(self, "cmd-mode-activated", mode = mode_name, desc = desc)
+                            .to_string()
                     }
-                    Some(other) => format!(
-                        "Modo '{}' inválido. Opciones: chat | ask | edit | auto | plan",
-                        other
-                    ),
+                    Some(other) => crate::tr!(self, "cmd-mode-invalid", mode = other).to_string(),
                     None => {
                         self.open_mode_picker();
                         String::new()
@@ -910,12 +904,12 @@ impl App {
             "/browser" | "/br" => {
                 if blazer_core::tools::browser::is_browser_enabled() {
                     blazer_core::tools::browser::disable_browser();
-                    self.push_system_message("Browser tools DISABLED.".to_string());
+                    let m = crate::tr!(self, "cmd-browser-disabled").to_string();
+                    self.push_system_message(m);
                 } else {
                     blazer_core::tools::browser::enable_browser();
-                    self.push_system_message(
-                        "Browser tools ENABLED (browser_open, browser_screenshot, browser_click, …).".to_string(),
-                    );
+                    let m = crate::tr!(self, "cmd-browser-enabled").to_string();
+                    self.push_system_message(m);
                 }
             }
             "/exa" => {
@@ -931,14 +925,17 @@ impl App {
                             blazer_common::EXA_PROVIDER_ID,
                             key.trim(),
                         ) {
-                            Ok(_) => self.push_system_message(format!(
-                                "Exa key guardada ({}). Aplica en el próximo turno.",
-                                mask_secret(&key)
-                            )),
-                            Err(e) => self.push_system_message(format!(
-                                "No se pudo guardar la Exa key: {}",
-                                e
-                            )),
+                            Ok(_) => {
+                                let mask = mask_secret(&key);
+                                let m =
+                                    crate::tr!(self, "cmd-exa-key-saved", mask = mask).to_string();
+                                self.push_system_message(m);
+                            }
+                            Err(e) => {
+                                let m = crate::tr!(self, "cmd-exa-key-save-failed", error = e)
+                                    .to_string();
+                                self.push_system_message(m);
+                            }
                         }
                     }
                     ExaCommand::Clear => {
@@ -946,11 +943,15 @@ impl App {
                             &namespace,
                             blazer_common::EXA_PROVIDER_ID,
                         ) {
-                            Ok(_) => self.push_system_message("Exa key borrada.".to_string()),
-                            Err(e) => self.push_system_message(format!(
-                                "No se pudo borrar la Exa key: {}",
-                                e
-                            )),
+                            Ok(_) => {
+                                let m = crate::tr!(self, "cmd-exa-key-deleted").to_string();
+                                self.push_system_message(m);
+                            }
+                            Err(e) => {
+                                let m = crate::tr!(self, "cmd-exa-key-clear-failed", error = e)
+                                    .to_string();
+                                self.push_system_message(m);
+                            }
                         }
                     }
                     ExaCommand::Status => {
@@ -990,42 +991,43 @@ impl App {
                          /compact /cmp  — Compactar historial y saltar de sesión\n\
                          /mcp ...       — Hub MCP con picker, registry y acciones del server\n\
                          /mode [modo]   — Cambiar modo o abrir el picker (actual: {})\n\
-                          /model <id>    — Cambiar modelo LLM en caliente\n\
-                          /effort [nivel] — Ver/cambiar thinking effort (auto|minimal|low|medium|high|max)\n\
-                          /provider      — Abrir selector de providers\n\
-                         /provider ...  — Configurar provider / credenciales\n\
-                         /provider models — Listar modelos del provider activo\n\
-                         /provider api-key <token|clear> — Cambiar la key del provider activo\n\
-                         /provider disconnect [id] — Desconectar un provider del server\n\
-                         /provider oracle [id|clear] — Ver/cambiar oracle provider (server mode)\n\
-                         /server <url>  — Guardar URL del blazer-server\n\
-                         /login <user> <pass> — Iniciar sesión en el blazer-server (guarda el JWT)\n\
-                         /link [slug]   — Vincular el proyecto a un slug remoto (sin arg: lista slugs; /link clear desvincula)\n\
-                         /sync ...      — list | pull <ids|all> | push <ids|all> de sesiones con el slug vinculado\n\
-                         /thinking /t   — Toggle pensamiento\n\
-                         /attach /att   — Adjuntar imagen del portapapeles\n\
-                         /attach <ruta> — Adjuntar imagen desde ruta de archivo\n\
-                         /revert /rv    — Restaurar archivos a un snapshot anterior\n\
-                         /ask /a <profile> <pregunta> — Consultar a un oráculo (subagente) sin escribir la tool call\n\
-                         /computer-use /cu — Toggle computer-use tools (screenshot, mouse, keyboard); también --computer-use al lanzar\n\
-                         /browser /br      — Toggle browser tools (headed Chromium automation); también --browser al lanzar\n\
-                         /help /h /?    — Este mensaje\n\
-                         /rename <title> — Renombrar la sesión actual (fijo, no se sobreescribe)\n\n\
-                         Modos:\n\
-                         chat           — Según tool_permissions.json\n\
-                         ask            — Pide confirmación UI para cada herramienta\n\
-                         edit           — Lecturas y ediciones automáticas; bash/git con revisión UI\n\
-                         auto           — Bypass permissions\n\
-                         plan           — Solo lectura y planificación\n\n\
-                         Atajos:\n\
-                         Ctrl+C         — Salir\n\
-                         Esc            — Cerrar modal / menu / cancelar approval\n\
-                         ↑↓             — Navegar menu\n\
-                         1/2/3          — Aprobar / Aprobar sesión / Denegar tool\n\
-                         Alt+W          — Vista de sub-agentes (grid) / volver\n\
-                         Shift+Tab      — Ciclar entre paneles de sub-agentes",
-                         mode_name
-                      );
+                           /model <id>    — Cambiar modelo LLM en caliente\n\
+                           /effort [nivel] — Ver/cambiar thinking effort (auto|minimal|low|medium|high|max)\n\
+                           /provider      — Abrir selector de providers\n\
+                          /provider ...  — Configurar provider / credenciales\n\
+                          /provider models — Listar modelos del provider activo\n\
+                          /provider api-key <token|clear> — Cambiar la key del provider activo\n\
+                          /provider disconnect [id] — Desconectar un provider del server\n\
+                          /provider oracle [id|clear] — Ver/cambiar oracle provider (server mode)\n\
+                          /server <url>  — Guardar URL del blazer-server\n\
+                          /login <user> <pass> — Iniciar sesión en el blazer-server (guarda el JWT)\n\
+                          /link [slug]   — Vincular el proyecto a un slug remoto (sin arg: lista slugs; /link clear desvincula)\n\
+                          /sync ...      — list | pull <ids|all> | push <ids|all> de sesiones con el slug vinculado\n\
+                          /thinking /t   — Toggle pensamiento\n\
+                          /attach /att   — Adjuntar imagen del portapapeles\n\
+                          /attach <ruta> — Adjuntar imagen desde ruta de archivo\n\
+                          /revert /rv    — Restaurar archivos a un snapshot anterior\n\
+                          /ask /a <profile> <pregunta> — Consultar a un oráculo (subagente) sin escribir la tool call\n\
+                          /computer-use /cu — Toggle computer-use tools (screenshot, mouse, keyboard); también --computer-use al lanzar\n\
+                          /browser /br      — Toggle browser tools (headed Chromium automation); también --browser al lanzar\n\
+                          /lang [en|es]  — Cambiar idioma entre español e inglés\n\
+                          /help /h /?    — Este mensaje\n\
+                          /rename <title> — Renombrar la sesión actual (fijo, no se sobreescribe)\n\n\
+                          Modos:\n\
+                          chat           — Según tool_permissions.json\n\
+                          ask            — Pide confirmación UI para cada herramienta\n\
+                          edit           — Lecturas y ediciones automáticas; bash/git con revisión UI\n\
+                          auto           — Bypass permissions\n\
+                          plan           — Solo lectura y planificación\n\n\
+                          Atajos:\n\
+                          Ctrl+C         — Salir\n\
+                          Esc            — Cerrar modal / menu / cancelar approval\n\
+                          ↑↓             — Navegar menu\n\
+                          1/2/3          — Aprobar / Aprobar sesión / Denegar tool\n\
+                          Alt+W          — Vista de sub-agentes (grid) / volver\n\
+                          Shift+Tab      — Ciclar entre paneles de sub-agentes",
+                          mode_name
+                       );
                 self.push_system_message(content);
             }
             "/rename" | "/rn" => {
@@ -1035,31 +1037,60 @@ impl App {
                     String::new()
                 };
                 let new_title = new_title.trim().to_string();
+                let lang = self.lang.clone();
                 if new_title.is_empty() {
-                    self.push_system_message("Uso: /rename <nuevo título>".to_string());
+                    let m = i18n::t_simple(&lang, "cmd-rename-usage").to_string();
+                    self.push_system_message(m);
                 } else if let Some(s) = self.active_session_mut() {
                     let session_id = s.id.clone();
                     let store_dir = Self::local_sessions_dir();
                     match blazer_core::SessionStore::new_in_dir(&store_dir, &session_id) {
                         Ok(mut store) => {
                             if let Err(e) = store.append_locked_title(&new_title) {
-                                self.push_system_message(format!(
-                                    "No se pudo guardar el título: {}",
-                                    e
-                                ));
+                                self.push_system_message(
+                                    i18n::t(&lang, "cmd-rename-save-failed", &[("error", &e)])
+                                        .to_string(),
+                                );
                             } else {
                                 if let Some(ref mut session) = s.session {
                                     session.title = Some(new_title.clone());
                                 }
-                                self.push_system_message(format!("Título fijado: {}", new_title));
+                                self.push_system_message(
+                                    i18n::t(&lang, "cmd-rename-set", &[("title", &new_title)])
+                                        .to_string(),
+                                );
                             }
                         }
                         Err(e) => {
-                            self.push_system_message(format!("No se pudo abrir la sesión: {}", e));
+                            self.push_system_message(
+                                i18n::t(&lang, "cmd-rename-open-failed", &[("error", &e)])
+                                    .to_string(),
+                            );
                         }
                     }
                 }
             }
+            "/lang" | "/language" => match parts.get(1).copied() {
+                Some("en") => {
+                    self.lang = i18n::lang_en();
+                    let m = crate::tr!(self, "cmd-lang-changed-en").to_string();
+                    self.push_system_message(m);
+                }
+                Some("es") => {
+                    self.lang = i18n::lang_es();
+                    let m = crate::tr!(self, "cmd-lang-changed-es").to_string();
+                    self.push_system_message(m);
+                }
+                _ => {
+                    let current = if self.lang == i18n::lang_en() {
+                        "en"
+                    } else {
+                        "es"
+                    };
+                    let m = crate::tr!(self, "cmd-lang-current", lang = current).to_string();
+                    self.push_system_message(m);
+                }
+            },
             _ => {}
         }
         self.save_history();

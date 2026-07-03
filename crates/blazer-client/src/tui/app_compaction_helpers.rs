@@ -11,7 +11,9 @@ impl App {
     /// (e.g. `local_memory_dir().join(slug).join("MEMORY.md")`).
     pub(super) fn local_memory_dir() -> PathBuf {
         blazer_core::blazer_workspaces_dir()
-            .join(blazer_core::workspace_id_from_path(&Self::current_workspace_dir()))
+            .join(blazer_core::workspace_id_from_path(
+                &Self::current_workspace_dir(),
+            ))
             .join("memory")
     }
 
@@ -23,10 +25,16 @@ impl App {
         self.close_modal();
         match self.load_session_from_picker_entry(&entry) {
             Ok(message) => self.push_system_message(message),
-            Err(error) => self.push_system_message(format!(
-                "No se pudo abrir la sesión '{}': {}",
-                entry.id, error
-            )),
+            Err(error) => {
+                self.push_system_message(
+                    i18n::t(
+                        &self.lang,
+                        "session-open-failed",
+                        &[("id", &entry.id), ("error", &error)],
+                    )
+                    .to_string(),
+                );
+            }
         }
         true
     }
