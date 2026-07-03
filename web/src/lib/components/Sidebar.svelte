@@ -133,7 +133,7 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
 
   function deleteSession(id: string, e: Event) {
     e.stopPropagation();
-    if (confirm(app.locale === 'en' ? 'Delete this chat forever?' : '¿Borrar este chat para siempre?')) {
+    if (confirm(copy.deleteChatForever)) {
       if (APP_HOST === 'web' && isServerConnectionMode(conn.config)) {
         requestDeleteSession(id);
       }
@@ -291,19 +291,19 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
             </button>
             <div class="project-title">{activeProject.name}</div>
             <div class="memory-control">
-              <span class="memory-label">Memoria</span>
+              <span class="memory-label">{copy.memory}</span>
               <button class="memory-btn" onclick={toggleMemoryPicker}>
-                {showMemoryPicker ? 'Cancelar' : 'Configurar'}
+                {showMemoryPicker ? copy.cancel : copy.configure}
               </button>
             </div>
             {#if showMemoryPicker}
               <div class="memory-picker">
                 {#if memoryLoading}
-                  <span class="memory-loading">Cargando...</span>
+                  <span class="memory-loading">{copy.loading}</span>
                 {:else}
                   <label class="memory-option">
                     <input type="radio" bind:group={memoryChoice} value="new" />
-                    Propia
+                    {copy.own}
                   </label>
                   {#each memoryTargets as target}
                     <label class="memory-option">
@@ -311,7 +311,7 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
                       {target}
                     </label>
                   {/each}
-                  <button class="memory-confirm" onclick={confirmMemoryBind}>Aceptar</button>
+                  <button class="memory-confirm" onclick={confirmMemoryBind}>{copy.accept}</button>
                 {/if}
               </div>
             {/if}
@@ -369,7 +369,7 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
             <span class="sess-dot dot-dim"></span>
             <span class="sess-title">{sess.title}</span>
             {#if app.generatingSessions.has(sess.id)}
-              <span class="generating-dot" title="Generando...">●</span>
+              <span class="generating-dot" title={copy.generating}>●</span>
             {/if}
             <span class="sess-time" title={sess.lastAt}>
               {(() => {
@@ -386,7 +386,7 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
                 if (dStr === todayStr) {
                   return timePart;
                 } else if (dStr === yesterday.toDateString()) {
-                  return app.locale === 'en' ? 'yesterday' : 'ayer';
+                  return copy.yesterday;
                 } else {
                   const day = String(d.getDate()).padStart(2, '0');
                   const month = String(d.getMonth() + 1).padStart(2, '0');
@@ -397,7 +397,7 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
             {#if sess.preview}
               <span class="sess-preview">{sess.preview}</span>
             {/if}
-            <button class="sess-del" onclick={(e) => deleteSession(sess.id, e)} title="Delete chat">
+            <button class="sess-del" onclick={(e) => deleteSession(sess.id, e)} title={copy.deleteChat}>
               <svg viewBox="0 0 16 16" fill="currentColor">
                 <path d="M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm2.5 0a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0V6z"/>
                 <path fill-rule="evenodd" d="M14.5 3a1 1 0 0 1-1 1H13v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4h-.5a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1H6a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1h3.5a1 1 0 0 1 1 1v1zM4.118 4 4 4.059V13a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V4.059L11.882 4H4.118zM2.5 3V2h11v1h-11z"/>
@@ -421,7 +421,7 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
                 <span class="sess-dot dot-dim"></span>
                 <span class="sess-title">{sess.title}</span>
                 {#if app.generatingSessions.has(sess.id)}
-                  <span class="generating-dot" title="Generando...">●</span>
+                  <span class="generating-dot" title={copy.generating}>●</span>
                 {/if}
                 <span class="sess-time" title={sess.lastAt}>
                   {(() => {
@@ -438,7 +438,7 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
                     if (dStr === todayStr) {
                       return timePart;
                     } else if (dStr === yesterday.toDateString()) {
-                      return app.locale === 'en' ? 'yesterday' : 'ayer';
+                      return copy.yesterday;
                     } else {
                       const day = String(d.getDate()).padStart(2, '0');
                       const month = String(d.getMonth() + 1).padStart(2, '0');
@@ -449,7 +449,7 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
                 {#if sess.preview}
                   <span class="sess-preview">{sess.preview}</span>
                 {/if}
-                <button class="sess-del" onclick={(e) => deleteSession(sess.id, e)} title="Delete chat">
+                <button class="sess-del" onclick={(e) => deleteSession(sess.id, e)} title={copy.deleteChat}>
                   <svg viewBox="0 0 16 16" fill="currentColor">
                     <path d="M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm2.5 0a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0V6z"/>
                     <path fill-rule="evenodd" d="M14.5 3a1 1 0 0 1-1 1H13v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4h-.5a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1H6a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1h3.5a1 1 0 0 1 1 1v1zM4.118 4 4 4.059V13a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V4.059L11.882 4H4.118zM2.5 3V2h11v1h-11z"/>

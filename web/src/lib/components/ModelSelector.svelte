@@ -79,9 +79,9 @@
     if (isServerMode) {
       return conn.backend?.activeModel
         ?? conn.caps.agentModel
-        ?? (app.locale === 'en' ? 'Select a model' : 'Elige un modelo');
+        ?? copy.selectModel;
     }
-    return conn.config.model?.trim() || (app.locale === 'en' ? 'Select a model' : 'Elige un modelo');
+    return conn.config.model?.trim() || copy.selectModel;
   });
 
   const providerLabel = $derived.by(() => {
@@ -98,7 +98,7 @@
     if (isServerMode) {
       return activeProvider?.baseUrl ?? effectiveServerUrl();
     }
-    return directBaseUrl() || (app.locale === 'en' ? 'No endpoint' : 'Sin endpoint');
+    return directBaseUrl() || copy.noEndpoint;
   });
 
   const availableModels = $derived.by(() => {
@@ -156,10 +156,10 @@
         const providerId = localProviderId || conn.backend?.activeProviderId;
         if (!providerId) throw new Error('No active backend provider');
         await refreshBackendModels(providerId);
-        note = `${(conn.backend?.providers.find((provider) => provider.id === providerId)?.models?.length ?? availableModels.length)} ${app.locale === 'en' ? 'models loaded from the server' : 'modelos cargados desde el server'}`;
+        note = `${(conn.backend?.providers.find((provider) => provider.id === providerId)?.models?.length ?? availableModels.length)} ${copy.modelsLoadedFromServer}`;
       } else {
         const models = await refreshDirectModels();
-        note = `${models.length} ${app.locale === 'en' ? 'models loaded from the direct provider' : 'modelos cargados desde el provider directo'}`;
+        note = `${models.length} ${copy.modelsLoadedFromDirect}`;
       }
       noteKind = 'ok';
     } catch (error) {
@@ -301,11 +301,11 @@
             </div>
           {/if}
           <div class="meta-chip">
-            <span class="meta-k">{app.locale === 'en' ? 'Current' : 'Actual'}</span>
+            <span class="meta-k">{copy.current}</span>
             <span class="meta-v" title={currentModel}>{formatModelLabel(currentModel)}</span>
           </div>
           <div class="meta-chip">
-            <span class="meta-k">{app.locale === 'en' ? 'Models' : 'Modelos'}</span>
+            <span class="meta-k">{copy.models}</span>
             <span class="meta-v">{availableModels.length}</span>
           </div>
         </div>
@@ -318,7 +318,7 @@
             spellcheck="false"
           />
           <button class="refresh-btn" type="button" onclick={() => void refreshModels()} disabled={busy}>
-            {busy ? (app.locale === 'en' ? 'Refreshing…' : 'Refrescando…') : copy.refresh}
+            {busy ? copy.refreshing : copy.refresh}
           </button>
         </div>
 

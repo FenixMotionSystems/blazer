@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
   import type { ChatController } from '$lib/chat/types';
   import type { ChatMessage } from '$lib/types';
@@ -20,6 +21,8 @@
     onreject?: (id: string) => void;
     oncanvasopen?: (m: ChatMessage) => void;
   } = $props();
+
+  const copy = $derived(copyFor(app.locale));
 
   let msgsContainer = $state<HTMLElement | null>(null);
 
@@ -59,7 +62,7 @@
     navigator.clipboard.writeText(text).then(() => {
       const prev = btn.textContent;
       const label = btn.querySelector('.copy-txt');
-      if (label) label.textContent = app.locale === 'en' ? 'Copied' : 'Copiado';
+      if (label) label.textContent = copyFor(app.locale).copied;
       btn.classList.add('copied');
       setTimeout(() => {
         if (label) label.textContent = prev;
@@ -86,9 +89,9 @@
     showAttachments={showAttachments}
     showStop={controller.mode === 'observe' || controller.status === 'running'}
     placeholder={controller.pendingQuestion
-      ? (app.locale === 'en' ? 'Answer the agent…' : 'Responde al agente…')
+      ? copy.answerAgent
       : controller.mode === 'observe'
-        ? (app.locale === 'en' ? 'Send a clarification (without stopping)…' : 'Envía una aclaración (sin detener)…')
+        ? copy.sendClarification
         : undefined}
     onsend={(t, a) => controller.send(t, a)}
     onstop={() => controller.stop()} />

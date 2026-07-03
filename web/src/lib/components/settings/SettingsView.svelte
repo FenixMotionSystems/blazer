@@ -39,11 +39,11 @@
 
   const NAV_SECTIONS = $derived(
     [
-      { id: 'connection'   as SettingsSection, label: app.locale === 'en' ? 'Connection'   : 'Conexión'    },
-      { id: 'account'      as SettingsSection, label: app.locale === 'en' ? 'Account'       : 'Cuenta'      },
-      { id: 'providers'    as SettingsSection, label: app.locale === 'en' ? 'Providers'     : 'Providers'   },
-      { id: 'routing'      as SettingsSection, label: app.locale === 'en' ? 'Routing'       : 'Routing'     },
-      { id: 'capabilities' as SettingsSection, label: app.locale === 'en' ? 'Capabilities'  : 'Capacidades' },
+      { id: 'connection'   as SettingsSection, label: copy.connection },
+      { id: 'account'      as SettingsSection, label: copy.account },
+      { id: 'providers'    as SettingsSection, label: copy.providers },
+      { id: 'routing'      as SettingsSection, label: copy.routing },
+      { id: 'capabilities' as SettingsSection, label: copy.capabilities },
     ].filter((s) => s.id === 'connection' || isServerMode)
   );
 

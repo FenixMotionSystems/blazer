@@ -2,6 +2,7 @@ import type { Mode, ChatSession, CoderJob, ChatMessage, GitHubAccount, AgentSess
 import { createEmptyCanvas } from '$lib/types';
 import { APP_HOST } from '$lib/runtime';
 import { serverFetch } from '$lib/stores/connection.svelte';
+import { copyFor } from '$lib/i18n';
 
 export type Locale = 'es' | 'en';
 
@@ -310,7 +311,7 @@ function buildSessionSummary(id: string, messages: ChatMessage[], existing?: Cha
     .find((message) => (message.content ?? '').trim().length > 0 || message.thinkingContent?.trim().length);
 
   const rawFallbackTitle = firstUser ? (firstUser.content ?? '').trim().slice(0, 60) : '';
-  const defaultTitle = app.locale === 'en' ? 'New conversation' : 'Nueva conversación';
+  const defaultTitle = copyFor(app.locale).newConversation;
   const title = (existing?.title && existing.title !== defaultTitle && existing.title !== rawFallbackTitle)
     ? existing.title
     : (rawFallbackTitle || defaultTitle);
@@ -577,7 +578,7 @@ export function ensureActiveChatSessionId(): string {
   if (app.activeChatId?.trim()) return app.activeChatId;
 
   const id = crypto.randomUUID();
-  const title = app.locale === 'en' ? 'New conversation' : 'Nueva conversación';
+  const title = copyFor(app.locale).newConversation;
   app.activeChatId = id;
   app.chatMessages[id] = [];
   if (app.incognito) {

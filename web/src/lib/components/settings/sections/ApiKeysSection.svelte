@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
   import {
     auth,
@@ -10,7 +11,7 @@
   } from '$lib/stores/auth.svelte';
   import { effectiveServerUrl, conn } from '$lib/stores/connection.svelte';
 
-  const es = $derived(app.locale !== 'en');
+  const copy = $derived(copyFor(app.locale));
 
   let keys = $state<ApiKeyInfo[]>([]);
   let loading = $state(false);
@@ -122,25 +123,25 @@
 
 {#if checkingAuth}
   <section class="card">
-    <div class="card-label">{es ? 'Cuenta' : 'Account'}</div>
-    <div class="conn-status s-busy">{es ? 'Verificando sesión…' : 'Verifying session…'}</div>
+    <div class="card-label">{copy.account}</div>
+    <div class="conn-status s-busy">{copy.verifyingSession}</div>
   </section>
 {:else if authError || !username}
   <section class="card">
-    <div class="card-label">{es ? 'Cuenta' : 'Account'}</div>
+    <div class="card-label">{copy.account}</div>
     <div class="acct-row">
       <div>
-        <div class="acct-name">{es ? 'No autenticado' : 'Not authenticated'}</div>
-        <div class="acct-sub">{es ? 'Debes iniciar sesión para ver los detalles de tu cuenta y gestionar API keys.' : 'You must log in to view your account details and manage API keys.'}</div>
+        <div class="acct-name">{copy.notAuthenticated}</div>
+        <div class="acct-sub">{copy.mustLogin}</div>
       </div>
       <button class="test-btn" type="button" onclick={logout}>
-        {es ? 'Iniciar sesión' : 'Log in'}
+        {copy.logIn}
       </button>
     </div>
   </section>
 {:else}
   <section class="card">
-    <div class="card-label">{es ? 'Cuenta' : 'Account'}</div>
+    <div class="card-label">{copy.account}</div>
     <div class="acct-row">
       <div>
         <div class="acct-name">
@@ -149,50 +150,48 @@
             <span class="role-badge role-{role.toLowerCase()}">{role}</span>
           {/if}
         </div>
-        <div class="acct-sub">{es ? 'Sesión iniciada con JWT.' : 'Authenticated with a JWT.'}</div>
+        <div class="acct-sub">{copy.authenticatedWithJwt}</div>
       </div>
       <button class="btn-danger" type="button" onclick={logout}>
-        {es ? 'Cerrar sesión' : 'Log out'}
+        {copy.logOut}
       </button>
     </div>
   </section>
 
   <section class="card">
-    <div class="card-label">{es ? 'API keys' : 'API keys'}</div>
+    <div class="card-label">{copy.apiKeys}</div>
     <div class="hint-box">
-      {es
-        ? 'Tokens de larga duración para clientes (TUI, scripts). Pégalos en el campo "API token" del cliente. Se muestran una sola vez al crearlos.'
-        : 'Long-lived tokens for clients (TUI, scripts). Paste one into the client’s "API token" field. The secret is shown only once, at creation.'}
+      {copy.longLivedTokens}
     </div>
 
     {#if freshKey}
       <div class="fresh">
         <div class="fresh-label">
-          {es ? 'Copia esta key ahora — no se volverá a mostrar:' : 'Copy this key now — it won’t be shown again:'}
+          {copy.copyKeyNow}
         </div>
         <div class="fresh-row">
           <code class="fresh-key">{freshKey.key}</code>
           <button class="test-btn" type="button" onclick={copyFresh}>
-            {copied ? (es ? 'Copiado' : 'Copied') : (es ? 'Copiar' : 'Copy')}
+            {copied ? copy.copied : copy.copy}
           </button>
         </div>
         <button class="dismiss" type="button" onclick={() => { freshKey = null; copied = false; }}>
-          {es ? 'Hecho' : 'Done'}
+          {copy.done}
         </button>
       </div>
     {/if}
 
     <div class="field">
-      <label class="flabel" for="key-label">{es ? 'Etiqueta (opcional)' : 'Label (optional)'}</label>
+      <label class="flabel" for="key-label">{copy.labelOptional}</label>
       <div class="input-row">
         <input
           id="key-label"
           class="finput"
           bind:value={newLabel}
-          placeholder={es ? 'p.ej. portátil-linux' : 'e.g. linux-laptop'}
+          placeholder={copy.labelOptional == "Label (optional)" ? "e.g. linux-laptop" : "p.ej. portátil-linux"}
         />
         <button class="test-btn" type="button" onclick={create} disabled={creating}>
-          {creating ? '…' : (es ? 'Crear key' : 'Create key')}
+          {creating ? "…" : copy.createKey}
         </button>
       </div>
     </div>
@@ -202,19 +201,19 @@
     {/if}
 
     {#if loading}
-      <div class="conn-status s-busy">{es ? 'Cargando…' : 'Loading…'}</div>
+      <div class="conn-status s-busy">{copy.loading}</div>
     {:else if keys.length === 0}
-      <div class="conn-status">{es ? 'Sin keys todavía.' : 'No keys yet.'}</div>
+      <div class="conn-status">{copy.noKeysYet}</div>
     {:else}
       <div class="provider-list">
         {#each keys as k (k.id)}
           <div class="provider-row">
             <div>
               <div class="prov-name">{k.label}</div>
-              <div class="prov-endpoint">{es ? 'Creada' : 'Created'}: {new Date(k.createdAt).toLocaleString()}</div>
+              <div class="prov-endpoint">{copy.created}: {new Date(k.createdAt).toLocaleString()}</div>
             </div>
             <button class="btn-danger" type="button" onclick={() => revoke(k.id)}>
-              {es ? 'Revocar' : 'Revoke'}
+              {copy.revoke}
             </button>
           </div>
         {/each}

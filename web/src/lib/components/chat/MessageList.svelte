@@ -5,6 +5,7 @@
   import { conn, isServerMode as isServerConnectionMode, serverAssetUrl, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import type { ChatMessage, Attachment, CanvasType } from '$lib/types';
   import { renderMarkdown as renderContent, escHtml } from '$lib/markdown';
+  import { formatToolArgsSummary } from '$lib/toolArgs';
   import 'katex/dist/katex.min.css';
 
   let {
@@ -203,18 +204,18 @@
 
         {#if msg.kind === 'ask'}
           <div class="ask-card">
-            <div class="ask-label">❓ {app.locale === 'en' ? 'The agent asks' : 'El agente pregunta'}</div>
+            <div class="ask-label">❓ {copy.agentAsks}</div>
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
             <p>{@html renderContent(msg.content)}</p>
-            <div class="ask-hint">{app.locale === 'en' ? 'Answer below to continue.' : 'Responde abajo para que continúe.'}</div>
+            <div class="ask-hint">{copy.answerBelow}</div>
           </div>
         {:else if msg.kind === 'stopped'}
           <div class="stopped-card">⏹ {msg.content}</div>
         {:else if msg.kind === 'pr'}
           <div class="pr-card">
-            <div class="pr-title">✓ {app.locale === 'en' ? 'Pull Request opened' : 'Pull Request abierta'}</div>
+            <div class="pr-title">✓ {copy.pullRequestOpened}</div>
             <a href={msg.content} target="_blank" rel="noopener" class="pr-link">
-              🔗 {app.locale === 'en' ? 'View PR on GitHub' : 'Ver PR en GitHub'}
+              🔗 {copy.viewPrOnGithub}
             </a>
           </div>
         {:else}
@@ -232,7 +233,7 @@
               <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
                 <path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM7.25 4.5a.75.75 0 0 1 1.5 0v4a.75.75 0 0 1-1.5 0v-4zM8 11.75a.9.9 0 1 1 0-1.8.9.9 0 0 1 0 1.8z"/>
               </svg>
-              <span>{app.locale === 'en' ? 'Provider error' : 'Error del provider'}</span>
+              <span>{copy.providerError}</span>
             </div>
             <div class="error-bubble-body">{msg.errorText}</div>
           </div>
@@ -260,7 +261,7 @@
           {#each msg.toolCalls as tc}
             <div class="tool-row" class:awaiting={tc.requires_approval && tc.status === 'running'}>
               <span class="tool-name">{tc.name}</span>
-              <span class="tool-args">{tc.args}</span>
+              <span class="tool-args">{formatToolArgsSummary(tc.args)}</span>
               {#if tc.requires_approval && tc.status === 'running'}
                 <div class="tool-approval">
                   {#if tc.risk_warning}
@@ -619,6 +620,38 @@
 .tool-name { color: #a78bfa; font-weight: 600; }
 .tool-args { color: var(--text-3); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool-ok   { color: var(--green); font-size: 11px; margin-left: auto; white-space: nowrap; }
+
+.error-bubble {
+  margin-top: 8px;
+  max-width: min(640px, 100%);
+  border: 1px solid rgba(248, 113, 113, 0.32);
+  border-radius: 10px;
+  background: rgba(248, 113, 113, 0.07);
+  overflow: hidden;
+}
+.error-bubble-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--red, #f87171);
+  background: rgba(248, 113, 113, 0.1);
+  border-bottom: 1px solid rgba(248, 113, 113, 0.2);
+}
+.error-bubble-head svg { width: 14px; height: 14px; flex-shrink: 0; }
+.error-bubble-body {
+  padding: 10px 12px;
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 200px;
+  overflow: auto;
+}
 
 :global(.md-hr) {
   border: none;

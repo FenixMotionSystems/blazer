@@ -112,14 +112,12 @@
 
 {#if isServerMode && conn.backend}
   <section class="card">
-    <div class="card-label">{app.locale === 'en' ? 'Web search (Exa)' : 'Búsqueda web (Exa)'}</div>
+    <div class="card-label">{copy.webSearchCap}</div>
     <p class="hint-box" style="margin:0">
-      {app.locale === 'en'
-        ? 'API key for Exa web search. When configured and outbound API is enabled, the agent can search the web.'
-        : 'API key para la búsqueda web de Exa. Cuando está configurada y la API saliente está habilitada, el agente puede buscar en la web.'}
+      {copy.exaHint}
     </p>
     <div class="field">
-      <label class="flabel" for="exa-api-key">{app.locale === 'en' ? 'API Key' : 'Clave API'}</label>
+      <label class="flabel" for="exa-api-key">{copy.apiKeyLabel}</label>
       <div class="input-row">
         <input
           id="exa-api-key"
@@ -133,7 +131,7 @@
           onclick={saveExaKey}
           disabled={exaSaving || !exaKey.trim()}
         >
-          {exaSaving ? '…' : (app.locale === 'en' ? 'Save' : 'Guardar')}
+          {exaSaving ? '…' : copy.save}
         </button>
         <button
           class="btn-danger"
@@ -141,14 +139,14 @@
           onclick={clearExaKey}
           disabled={!exaConfigured}
         >
-          {app.locale === 'en' ? 'Clear' : 'Borrar'}
+          {copy.clear}
         </button>
       </div>
     </div>
     <div class="conn-status" class:s-ok={exaConfigured} class:s-err={!exaConfigured}>
       {exaConfigured
-        ? (app.locale === 'en' ? 'Configured' : 'Configurada')
-        : (app.locale === 'en' ? 'Not configured' : 'Sin configurar')}
+        ? copy.configured
+        : copy.notConfigured}
     </div>
   </section>
 {/if}

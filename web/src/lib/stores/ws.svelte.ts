@@ -1,5 +1,5 @@
 import type { Attachment, ChatMessage, CanvasState } from '$lib/types';
-import { CanvasParser, type ParsedCanvasEditState } from '$lib/canvas-parser';
+import { CanvasParser, type ParsedCanvasEditState, type ParsedCanvasState } from '$lib/canvas-parser';
 import {
   app,
   fetchCoderJobs,
@@ -240,8 +240,36 @@ function applyCanvasEdit(edit: ParsedCanvasEditState): void {
   _canvasGeneratedContent.set(target.id, target.content);
 }
 
+// A :::canvas block is taken as literal, final content — unlike :::canvasedit
+// it never runs through applySearchReplacePatch. If a model puts diff syntax
+// there by mistake (confusing "open a new canvas" with "patch an existing
+// one"), the raw <<<<<<< SEARCH / ======= / >>>>>>> REPLACE markers would
+// otherwise render verbatim as if they were real content. Catch that instead
+// of showing it to the user, and tell the model which block type to use.
+const LEAKED_PATCH_SYNTAX_RE = /<<<<<<< SEARCH\r?\n[\s\S]*?\r?\n=======\r?\n[\s\S]*?\r?\n>>>>>>> REPLACE/;
+
+function flagLeakedPatchSyntaxInCanvas(parsed: ParsedCanvasState): void {
+  if (!LEAKED_PATCH_SYNTAX_RE.test(parsed.content)) return;
+
+  const canvas = ensureCanvasState();
+  const type = normalizeCanvasType(parsed.type);
+  const title = parsed.title?.trim() || 'Canvas';
+  const target = findCanvasByIdentity(canvas, title, type);
+  if (target) {
+    target.content = `<!-- canvas open failed: contained SEARCH/REPLACE patch syntax instead of real content -->`;
+    _canvasGeneratedContent.set(target.id, target.content);
+  }
+
+  sendRuntimeContext(
+    `Canvas "${title}" (${type}) failed: its content contained SEARCH/REPLACE patch markers ` +
+    `(<<<<<<< SEARCH / ======= / >>>>>>> REPLACE) instead of real ${type} content. ` +
+    `Those markers are only valid inside a :::canvasedit block when patching an EXISTING canvas. ` +
+    `To open a NEW canvas, use :::canvas with the actual rendered content, not a patch. Try again.`,
+  );
+}
+
 function defaultSessionTitle(): string {
-  return app.locale === 'en' ? 'New conversation' : 'Nueva conversación';
+  return copyFor(app.locale).newConversation;
 }
 
 function normalizeWhitespace(text: string | undefined | null): string {
@@ -257,18 +285,15 @@ function truncate(text: string, maxChars: number): string {
 function rollingContextSummary(omitted: ChatMessage[]): { role: 'assistant'; content: string } | null {
   if (omitted.length === 0) return null;
 
-  const header = app.locale === 'en'
-    ? `[Rolling context summary: ${omitted.length} earlier messages compressed in-place]`
-    : `[Resumen dinámico de contexto: ${omitted.length} mensajes anteriores comprimidos en la misma sesión]`;
+  const copy = copyFor(app.locale);
+  const header = copy.rollingContextSummary.replace('{count}', String(omitted.length));
   const lines = [header];
 
   for (const message of omitted.slice(-6)) {
     const cleanMsgContent = message.content.replace(/:::(?:canvas|canvasedit)[^\n]*\n[\s\S]*?(?::::end|$)/g, '').trim();
     const snippet = truncate(cleanMsgContent, 160);
     if (!snippet) continue;
-    const role = message.role === 'assistant'
-      ? (app.locale === 'en' ? 'assistant' : 'asistente')
-      : (app.locale === 'en' ? 'user' : 'usuario');
+    const role = message.role === 'assistant' ? copy.roleAssistant : copy.roleUser;
     lines.push(`- ${role}: ${snippet}`);
   }
 
@@ -609,12 +634,11 @@ async function maybeGenerateSessionMetadata(sessionId: string | null): Promise<v
 
   _labelingSessions.add(sessionId);
   try {
-    const system = app.locale === 'en'
-      ? 'You generate chat metadata. Return EXACTLY this XML and nothing else: <META><TITLE>short chat title, 2 to 6 words, no quotes</TITLE><SUMMARY>one-line summary, max 90 characters</SUMMARY></META>'
-      : 'Generas metadatos de conversación. Devuelve EXACTAMENTE este XML y nada más: <META><TITLE>título corto del chat, 2 a 6 palabras, sin comillas</TITLE><SUMMARY>resumen de una sola línea, máximo 90 caracteres</SUMMARY></META>';
-    const prompt = app.locale === 'en'
-      ? `User asked:\n${truncate(firstUser.content, 500)}\n\nAssistant replied:\n${truncate(cleanFirstAssistant, 700)}`
-      : `El usuario preguntó:\n${truncate(firstUser.content, 500)}\n\nEl asistente respondió:\n${truncate(cleanFirstAssistant, 700)}`;
+    const copy = copyFor(app.locale);
+    const system = copy.metadataSystemPrompt;
+    const prompt = copy.metadataUserPrompt
+      .replace('{userContent}', truncate(firstUser.content, 500))
+      .replace('{assistantContent}', truncate(cleanFirstAssistant, 700));
 
     const raw = await runMetadataCompletion(system, prompt);
     const titleRaw = extractTag(raw, 'TITLE');
@@ -1262,9 +1286,7 @@ function handleMessage(msg: Record<string, unknown>): void {
       if (!isActiveSession) break;
       if (isBuilderSession) {
         ws.builderGenerating = false;
-        const errText = (msg.message as string) || (app.locale === 'en'
-          ? 'The model returned an error.'
-          : 'El modelo devolvió un error.');
+        const errText = (msg.message as string) || copyFor(app.locale).modelReturnedError;
         const last = ws.builderMessages.at(-1);
         if (last?.role === 'assistant' && !(last.content ?? '').trim() && !(last.thinkingContent ?? '').trim()) {
           last.errorText = errText;
@@ -1283,9 +1305,7 @@ function handleMessage(msg: Record<string, unknown>): void {
         app.isGenerating = false;
         // Surface the raw error to the user instead of silently stopping.
         // Upstream provider failures (e.g. a 451 cross-border block) arrive here.
-        const errText = (msg.message as string) || (app.locale === 'en'
-          ? 'The model returned an error.'
-          : 'El modelo devolvió un error.');
+        const errText = (msg.message as string) || copyFor(app.locale).modelReturnedError;
         const last = app.messages.at(-1);
         if (last?.role === 'assistant' && !(last.content ?? '').trim() && !(last.thinkingContent ?? '').trim()) {
           last.errorText = errText;
@@ -1531,6 +1551,10 @@ function routeChunk(raw: string): void {
     for (const edit of _canvasParser.consumeCompletedEdits()) {
       applyCanvasEdit(edit);
     }
+
+    for (const completed of _canvasParser.consumeCompletedCanvases()) {
+      flagLeakedPatchSyntaxInCanvas(completed);
+    }
   }
 
   // Ensure there's an open assistant message to write into
@@ -1597,21 +1621,29 @@ function partialTagSuffix(s: string, tag: string): number {
 
 // ── Tool approval ──────────────────────────────────────────────────────
 
+function findToolCall(id: string) {
+  for (const msg of app.messages) {
+    const tc = msg.toolCalls?.find(t => t.id === id);
+    if (tc) return tc;
+  }
+  for (const msg of ws.builderMessages) {
+    const tc = msg.toolCalls?.find(t => t.id === id);
+    if (tc) return tc;
+  }
+  return undefined;
+}
+
 export function approveTool(id: string): void {
   _socket?.send(JSON.stringify({ type: 'approve_tool_execution', id }));
   // Optimistic: clear requires_approval so buttons disappear immediately
-  for (const msg of app.messages) {
-    const tc = msg.toolCalls?.find(t => t.id === id);
-    if (tc) { tc.requires_approval = false; break; }
-  }
+  const tc = findToolCall(id);
+  if (tc) tc.requires_approval = false;
 }
 
 export function rejectTool(id: string): void {
   _socket?.send(JSON.stringify({ type: 'reject_tool_execution', id }));
-  for (const msg of app.messages) {
-    const tc = msg.toolCalls?.find(t => t.id === id);
-    if (tc) { tc.status = 'error'; tc.requires_approval = false; break; }
-  }
+  const tc = findToolCall(id);
+  if (tc) { tc.status = 'error'; tc.requires_approval = false; }
 }
 
 export function sendBuilderChatMessage(content: string, agentDraft: any): void {

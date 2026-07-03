@@ -1,8 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { copyFor } from '$lib/i18n';
   import { app, fetchProjects, enterProject } from '$lib/stores/app.svelte';
   import { serverFetch } from '$lib/stores/connection.svelte';
-  import { ws, sendBuilderChatMessage } from '$lib/stores/ws.svelte';
+  import { ws, sendBuilderChatMessage, approveTool, rejectTool } from '$lib/stores/ws.svelte';
   import ChatPane from '$lib/components/chat/ChatPane.svelte';
   import { createBuilderDesignerController, createBuilderPreviewController } from '$lib/chat/builderController.svelte';
   import { renderMarkdown } from '$lib/markdown';
@@ -23,6 +24,8 @@
       enable_thinking: boolean | null;
     };
   }
+
+  const copy = $derived(copyFor(app.locale));
 
   let selectedSlug = $state<string>('');
   let newProjectName = $state<string>('');
@@ -126,8 +129,8 @@
     if (activeTab === 'create' && ws.builderSessionId && ws.builderMessages.length === 0 && !loading) {
       const isNew = !selectedSlug || selectedSlug === 'NEW_PROJECT';
       const prompt = isNew 
-        ? (app.locale === 'en' ? "Hello, I want to create a new agent." : "Hola, quiero crear un nuevo agente.")
-        : (app.locale === 'en' ? "Hello, I want to edit this agent." : "Hola, quiero ajustar este agente.");
+        ? copy.agentCreateHello
+        : copy.agentEditHello;
       sendBuilderChatMessage(prompt, $state.snapshot(form));
     }
   });
@@ -229,7 +232,7 @@
       if (targetSlug === 'NEW_PROJECT') {
         const projectName = newProjectName.trim();
         if (!projectName) {
-          error = app.locale === 'en' ? 'Project name is required' : 'El nombre del proyecto es obligatorio';
+          error = copy.projectNameRequired;
           saving = false;
           return;
         }
@@ -367,9 +370,7 @@
     const files = input.files;
     if (!files || files.length === 0 || !selectedSlug || selectedSlug === 'NEW_PROJECT') {
       if (selectedSlug === 'NEW_PROJECT') {
-        error = app.locale === 'en'
-          ? 'Save the agent and project first to enable knowledge uploads.'
-          : 'Guarda el agente y el proyecto primero para habilitar la carga de archivos de conocimiento.';
+        error = copy.saveProjectFirst;
       }
       return;
     }
@@ -433,7 +434,7 @@
         <h3>Crear Agente</h3>
         <span class="chat-subtitle">Conversa con el diseñador para autoconfigurar tu agente</span>
       </div>
-      <ChatPane controller={designerController} showAttachments={false} />
+      <ChatPane controller={designerController} showAttachments={false} onapprove={approveTool} onreject={rejectTool} />
     </div>
   </div>
 
@@ -528,9 +529,7 @@
           Knowledge
           {#if selectedSlug === 'NEW_PROJECT'}
             <div class="empty-knowledge">
-              {app.locale === 'en'
-                ? 'Save the agent and project first to enable knowledge uploads.'
-                : 'Guarda el agente y el proyecto primero para habilitar la carga de archivos de conocimiento.'}
+              {copy.saveProjectFirst}
             </div>
           {:else}
             {#if form.knowledge.length > 0}
@@ -554,19 +553,19 @@
 
         <!-- Target Project -->
         <label class="field-label">
-          {app.locale === 'en' ? 'Target Project' : 'Proyecto destino'}
+          {copy.targetProject}
           <select bind:value={selectedSlug} onchange={markDirty}>
             {#each app.projects as p}
               <option value={p.slug}>{p.name}</option>
             {/each}
-            <option value="NEW_PROJECT">{app.locale === 'en' ? 'Nuevo proyecto…' : 'Nuevo proyecto…'}</option>
+            <option value="NEW_PROJECT">{copy.newProject}</option>
           </select>
         </label>
 
         {#if selectedSlug === 'NEW_PROJECT'}
           <label class="field-label">
-            {app.locale === 'en' ? 'New Project Name' : 'Nombre del nuevo proyecto'}
-            <input type="text" bind:value={newProjectName} oninput={markDirty} placeholder={app.locale === 'en' ? 'e.g. My App' : 'ej. Mi Aplicación'} />
+            {copy.newProjectNameLabel}
+            <input type="text" bind:value={newProjectName} oninput={markDirty} placeholder={copy.projectPlaceholder} />
           </label>
         {/if}
       </div>

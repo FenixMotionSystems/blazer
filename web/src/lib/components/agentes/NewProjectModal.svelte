@@ -11,6 +11,14 @@
   let error = $state<string | null>(null);
   let memoryChoice = $state<'new' | string>('new'); // 'new' or an existing slug
   let memoryTargets = $state<string[]>([]);
+  let memoryOpen = $state(false);
+  let memoryWrapEl: HTMLDivElement | undefined = $state();
+
+  const memoryLabel = $derived(
+    memoryChoice === 'new'
+      ? copy.newMemory
+      : memoryChoice
+  );
 
   onMount(async () => {
     try {
@@ -19,6 +27,23 @@
     } catch {
       memoryTargets = [];
     }
+  });
+
+  function selectMemory(value: string) {
+    memoryChoice = value;
+    memoryOpen = false;
+  }
+
+  function onMemoryWindowClick(e: MouseEvent) {
+    if (memoryWrapEl && !memoryWrapEl.contains(e.target as Node)) {
+      memoryOpen = false;
+    }
+  }
+
+  $effect(() => {
+    if (!memoryOpen) return;
+    window.addEventListener('click', onMemoryWindowClick, true);
+    return () => window.removeEventListener('click', onMemoryWindowClick, true);
   });
 
   async function handleSubmit(e: SubmitEvent) {
@@ -73,21 +98,59 @@
     <input
       type="text"
       bind:value={name}
-      placeholder={app.locale === 'en' ? 'e.g. My Awesome App' : 'ej. Mi Gran Aplicación'}
+      placeholder={copy.projectPlaceholder}
       required
       disabled={loading}
       autofocus
     />
   </label>
 
-  <label class="input-label" for="memory-choice">
+  <label class="input-label" for="memory-choice-btn">
     Memoria
-    <select id="memory-choice" bind:value={memoryChoice} disabled={loading}>
-      <option value="new">Nueva memoria</option>
-      {#each memoryTargets as target}
-        <option value={target}>{target}</option>
-      {/each}
-    </select>
+    <div class="custom-select" bind:this={memoryWrapEl}>
+      <button
+        type="button"
+        id="memory-choice-btn"
+        class="custom-select-trigger"
+        class:open={memoryOpen}
+        disabled={loading}
+        aria-haspopup="listbox"
+        aria-expanded={memoryOpen}
+        onclick={() => memoryOpen = !memoryOpen}
+        onkeydown={(e) => { if (e.key === 'Escape') memoryOpen = false; }}
+      >
+        <span>{memoryLabel}</span>
+        <svg class="chevron" viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
+          <path d="M5 7l5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      </button>
+      {#if memoryOpen}
+        <ul class="custom-select-list" role="listbox">
+          <li role="option" aria-selected={memoryChoice === 'new'}>
+            <button
+              type="button"
+              class="custom-select-option"
+              class:selected={memoryChoice === 'new'}
+              onclick={() => selectMemory('new')}
+            >
+              Nueva memoria
+            </button>
+          </li>
+          {#each memoryTargets as target}
+            <li role="option" aria-selected={memoryChoice === target}>
+              <button
+                type="button"
+                class="custom-select-option"
+                class:selected={memoryChoice === target}
+                onclick={() => selectMemory(target)}
+              >
+                {target}
+              </button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
   </label>
 
   <div class="form-actions">
@@ -95,7 +158,7 @@
       {copy.back ?? 'Volver'}
     </button>
     <button type="submit" class="submit-btn" disabled={loading || !name.trim()}>
-      {loading ? (app.locale === 'en' ? 'Creating…' : 'Creando…') : (copy.createProject ?? 'Crear proyecto')}
+      {loading ? copy.creating : copy.createProject}
     </button>
   </div>
 </form>
@@ -141,6 +204,91 @@
     outline: none;
     border-color: var(--accent);
     box-shadow: 0 0 0 2px rgba(155, 135, 255, 0.08);
+  }
+
+  .custom-select {
+    position: relative;
+  }
+
+  .custom-select-trigger {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: var(--r-sm);
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13.5px;
+    font-family: inherit;
+    font-weight: 400;
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.18s ease;
+  }
+
+  .custom-select-trigger:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .custom-select-trigger:focus,
+  .custom-select-trigger.open {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px rgba(155, 135, 255, 0.08);
+  }
+
+  .custom-select-trigger .chevron {
+    flex-shrink: 0;
+    color: var(--text-2);
+    transition: transform 0.15s ease;
+  }
+
+  .custom-select-trigger.open .chevron {
+    transform: rotate(180deg);
+  }
+
+  .custom-select-list {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    right: 0;
+    z-index: 20;
+    margin: 0;
+    padding: 4px;
+    list-style: none;
+    max-height: 220px;
+    overflow-y: auto;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+  }
+
+  .custom-select-option {
+    width: 100%;
+    padding: 8px 10px;
+    border: none;
+    border-radius: calc(var(--r-sm) - 2px);
+    background: transparent;
+    color: var(--text);
+    font-size: 13.5px;
+    font-family: inherit;
+    font-weight: 400;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .custom-select-option:hover {
+    background: var(--bg);
+  }
+
+  .custom-select-option.selected {
+    color: var(--accent);
+    font-weight: 600;
   }
 
   .form-actions {

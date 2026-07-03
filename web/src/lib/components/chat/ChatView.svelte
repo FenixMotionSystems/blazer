@@ -106,34 +106,27 @@
   );
   const emptyCapabilitiesCopy = $derived.by(() => {
     if (!isServerConnectionMode(conn.config)) {
-      return app.locale === 'en'
-        ? 'Direct provider ready. Ask a question or describe a task.'
-        : 'Provider directo listo. Pregunta algo o describe una tarea.';
+      return copy.directReadyDesc;
     }
 
     const capabilities: string[] = [];
-    if (conn.caps.coder) capabilities.push(app.locale === 'en' ? 'autonomous coding' : 'coding autónomo');
+    if (conn.caps.coder) capabilities.push(copy.autonomousCoding);
     if (conn.caps.fim) capabilities.push('FIM');
-    if (conn.caps.vision) capabilities.push(app.locale === 'en' ? 'vision' : 'visión');
-    if (conn.caps.webSearch) capabilities.push(app.locale === 'en' ? 'web search' : 'búsqueda web');
+    if (conn.caps.vision) capabilities.push(copy.visionLabel);
+    if (conn.caps.webSearch) capabilities.push(copy.webSearchLabel);
     if (conn.caps.oracleCall) capabilities.push('oracle');
 
     if (capabilities.length === 0) {
-      return app.locale === 'en'
-        ? 'This web UI controls the server-side model and backend capabilities.'
-        : 'Esta UI web controla el modelo del server y las capacidades expuestas por el backend.';
+      return copy.serverCapsDesc;
     }
 
-    return app.locale === 'en'
-      ? `Active server capabilities: ${capabilities.join(', ')}.`
-      : `Capacidades activas del server: ${capabilities.join(', ')}.`;
+    return `${copy.activeServerCaps} ${capabilities.join(', ')}.`;
   });
 
   const activeSessionTitle = $derived(
     app.incognito
-      ? (app.locale === 'en' ? 'Temporary conversation' : 'Conversación temporal')
-      : (app.chatSessions.find(s => s.id === app.activeChatId)?.title ||
-        (app.locale === 'en' ? 'New conversation' : 'Nueva conversación'))
+      ? copy.temporaryConversation
+      : (app.chatSessions.find(s => s.id === app.activeChatId)?.title || copy.newConversation)
   );
 
   // Active project (agentes)
@@ -275,7 +268,7 @@
   <!-- Topbar -->
   <div class="topbar">
     {#if !app.sidebarOpen}
-      <button class="icon-btn sidebar-toggle" aria-label="Toggle Sidebar" title="Toggle Sidebar" onclick={() => app.sidebarOpen = true}>
+      <button class="icon-btn sidebar-toggle" aria-label={copy.toggleSidebar} title={copy.toggleSidebar} onclick={() => app.sidebarOpen = true}>
         <svg viewBox="0 0 16 16" fill="currentColor">
           <path fill-rule="evenodd" d="M2 3.5a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5z"/>
         </svg>
@@ -290,29 +283,29 @@
         </div>
         <div class="topbar-title">{activeProject.name}</div>
       {:else}
-        <div class="topbar-kicker">{app.locale === 'en' ? 'conversation surface' : 'superficie conversacional'}</div>
+        <div class="topbar-kicker">{copy.conversationSurface}</div>
         <div class="topbar-title">{activeSessionTitle}</div>
       {/if}
     </div>
     <ModelSelector tone="chat" />
     <div class="topbar-actions">
       {#if hasAgentProject}
-        <button class="agent-edit-btn" title={app.locale === 'en' ? 'Adjust agent' : 'Ajustar agente'} onclick={() => app.mode = 'agent'}>
+        <button class="agent-edit-btn" title={copy.adjustAgent} onclick={() => app.mode = 'agent'}>
           <svg viewBox="0 0 16 16" fill="currentColor">
             <path d="M9.405 1.05c-.413-1.4-2.397-1.4-2.81 0l-.1.34a1.464 1.464 0 0 1-2.105.872l-.31-.17c-1.283-.698-2.686.705-1.987 1.987l.169.311c.446.82.023 1.841-.872 2.105l-.34.1c-1.4.413-1.4 2.397 0 2.81l.34.1a1.464 1.464 0 0 1 .872 2.105l-.17.31c-.698 1.283.705 2.686 1.987 1.987l.311-.169a1.464 1.464 0 0 1 2.105.872l.1.34c.413 1.4 2.397 1.4 2.81 0l.1-.34a1.464 1.464 0 0 1 2.105-.872l.31.17c1.283.698 2.686-.705 1.987-1.987l-.169-.311a1.464 1.464 0 0 1 .872-2.105l.34-.1c1.4-.413 1.4-2.397 0-2.81l-.34-.1a1.464 1.464 0 0 1-.872-2.105l.17-.31c.698-1.283-.705-2.686-1.987-1.987l-.311.169a1.464 1.464 0 0 1-2.105-.872l-.1-.34zM8 10.93a2.929 2.929 0 1 1 0-5.858 2.929 2.929 0 0 1 0 5.858z"/>
           </svg>
-          <span class="btn-text">{app.locale === 'en' ? 'Adjust' : 'Ajustar'}</span>
+          <span class="btn-text">{copy.adjust}</span>
         </button>
       {/if}
       {#if app.canvas?.active && app.mobileCanvasView === 'chat'}
-        <button class="icon-btn mobile-canvas-toggle" onclick={() => app.mobileCanvasView = 'canvas'} title="Ver Canvas">
+        <button class="icon-btn mobile-canvas-toggle" onclick={() => app.mobileCanvasView = 'canvas'} title={copy.viewCanvas}>
           <svg viewBox="0 0 16 16" fill="currentColor" style="width:12px;height:12px;">
             <rect x="2" y="2" width="5" height="5" rx="1" />
             <rect x="9" y="2" width="5" height="5" rx="1" />
             <rect x="2" y="9" width="5" height="5" rx="1" />
             <rect x="9" y="9" width="5" height="5" rx="1" />
           </svg>
-          <span class="btn-text">Ver Canvas</span>
+          <span class="btn-text">{copy.viewCanvas}</span>
         </button>
       {/if}
       {#if allAttachments.length > 0}
@@ -320,7 +313,7 @@
           <button 
             class="icon-btn history-trigger" 
             class:active={showFilesHistory}
-            title="Session Files"
+            title={copy.sessionFiles}
             onclick={() => showFilesHistory = !showFilesHistory}
           >
             <svg viewBox="0 0 16 16" fill="currentColor">
@@ -333,7 +326,7 @@
             <!-- svelte-ignore a11y_click_events_have_key_events -->
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div class="history-dropdown" onclick={() => showFilesHistory = false}>
-              <div class="hist-header">Session Files</div>
+              <div class="hist-header">{copy.sessionFiles}</div>
               <div class="hist-list">
                 {#each allAttachments as att}
                   <button class="hist-item" onclick={() => clickAtt(att)}>
@@ -351,7 +344,7 @@
           class="icon-btn incognito-btn"
           class:active={app.incognito}
           aria-label={copy.incognito}
-          title={app.incognito && !incognitoAvailable ? (app.locale === 'en' ? 'Save conversation (disable incognito)' : 'Guardar conversación (desactivar modo efímero)') : copy.incognito}
+          title={app.incognito && !incognitoAvailable ? copy.saveConversation : copy.incognito}
           disabled={!incognitoAvailable && !app.incognito}
           onclick={() => {
             if (app.incognito && !incognitoAvailable) {
@@ -381,7 +374,7 @@
       <svg viewBox="0 0 16 16" fill="currentColor">
         <path d="M7.5 1A5.5 5.5 0 0 0 2 6.5C2 9.5 4.5 12 7.5 12s5.5-2.5 5.5-5.5A5.5 5.5 0 0 0 7.5 1zm3.7.8a4.5 4.5 0 1 1-7.4 0 4.5 4.5 0 0 1 7.4 0zM8 8.5a.5.5 0 0 1-1 0V4a.5.5 0 0 1 1 0v4.5zM7.5 10a.5.5 0 1 1 0-1 .5.5 0 0 1 0 1z"/>
       </svg>
-      <span>{app.locale === 'en' ? "Incognito Mode: Your session history won't be saved." : "Modo Incógnito: Tu historial de sesión no se guardará."}</span>
+      <span>{copy.incognitoBanner}</span>
     </div>
   {/if}
 
@@ -406,23 +399,19 @@
           <div class="empty-logo"><img src="/favicon.png" alt="Blazer" style="width:100%;height:100%;object-fit:contain;" /></div>
           <h2 class="empty-h">blazer</h2>
           <p class="empty-sub">
-            {#if app.locale === 'en'}
-              Ask anything or describe a task.
-            {:else}
-              Pregunta cualquier cosa o describe una tarea.
-            {/if}
+            {copy.askAnythingDesc}
             <br />
             {emptyCapabilitiesCopy}
           </p>
           <div class="suggestion-chips">
             <button class="suggestion-chip" onclick={() => { const el = document.querySelector<HTMLTextAreaElement>('.input-zone textarea'); if (el) { el.focus(); } }}>
-              {app.locale === 'en' ? '💡 Brainstorm ideas' : '💡 Lluvia de ideas'}
+              {copy.brainstorm}
             </button>
             <button class="suggestion-chip" onclick={() => { const el = document.querySelector<HTMLTextAreaElement>('.input-zone textarea'); if (el) { el.focus(); } }}>
-              {app.locale === 'en' ? '📝 Summarize a document' : '📝 Resume un documento'}
+              {copy.summarize}
             </button>
             <button class="suggestion-chip" onclick={() => { const el = document.querySelector<HTMLTextAreaElement>('.input-zone textarea'); if (el) { el.focus(); } }}>
-              {app.locale === 'en' ? '🔍 Research a topic' : '🔍 Investiga un tema'}
+              {copy.research}
             </button>
           </div>
         </div>
@@ -455,38 +444,6 @@
   transition: background 0.3s ease;
 }
 
-.error-bubble {
-  margin-top: 8px;
-  max-width: min(640px, 100%);
-  border: 1px solid rgba(248, 113, 113, 0.32);
-  border-radius: 10px;
-  background: rgba(248, 113, 113, 0.07);
-  overflow: hidden;
-}
-.error-bubble-head {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 8px 12px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--red, #f87171);
-  background: rgba(248, 113, 113, 0.1);
-  border-bottom: 1px solid rgba(248, 113, 113, 0.2);
-}
-.error-bubble-head svg { width: 14px; height: 14px; flex-shrink: 0; }
-.error-bubble-body {
-  padding: 10px 12px;
-  font-family: var(--mono, ui-monospace, monospace);
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--text-2);
-  white-space: pre-wrap;
-  word-break: break-word;
-  max-height: 200px;
-  overflow: auto;
-}
-
 /* Canvas floating workspace */
 .chat-main {
   position: relative;
@@ -512,9 +469,21 @@
 }
 /* With the canvas open the chat sits over a darker backdrop, so the topbar
    fades into var(--bg) instead of var(--surface) and gets a light blur.
-   The message fade itself is the shared base mask on .msgs (kept short). */
+   The message fade itself is the shared base mask on .msgs (kept short).
+   The blur+gradient live on a ::before instead of directly on .topbar:
+   backdrop-filter on .topbar itself would create a new containing block
+   for any position:fixed descendant (e.g. ModelSelector's overlay modal),
+   trapping it inside the topbar's thin box instead of the viewport. */
 .chat-main.with-canvas .topbar {
   border-bottom-color: transparent;
+  background: transparent;
+}
+.chat-main.with-canvas .topbar::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
   background: linear-gradient(
     to bottom,
     var(--bg) 0%,
@@ -703,6 +672,7 @@
 /* Topbar — soft bottom fade instead of a hard divider line, in every mode.
    The chat dissolves upward into the header rather than being cut by a border. */
 .topbar {
+  position: relative;
   display: flex; align-items: center; gap: 10px;
   padding: 11px calc(20px + env(safe-area-inset-right, 0px)) 11px calc(20px + env(safe-area-inset-left, 0px));
   border-bottom: 1px solid transparent;

@@ -5,6 +5,7 @@
     conn,
     refreshBackendModels,
     removeProvider,
+    removeBackendModel,
     updateBackendConfig,
     updateBackendRoutes,
     serverFetch,
@@ -158,6 +159,25 @@
     }
   }
 
+  async function removeSelectedModel() {
+    if (!backendProviderDraft || backendModelPresetValue === BACKEND_CUSTOM_MODEL) return;
+    if (!confirm(`¿Eliminar '${backendModelPresetValue}' de la lista de modelos?`)) return;
+    backendBusy = true;
+    backendMsg = '';
+    backendMsgKind = 'idle';
+    try {
+      await removeBackendModel(backendProviderDraft, backendModelPresetValue);
+      backendMsg = 'Modelo eliminado';
+      backendMsgKind = 'ok';
+      backendModelDraft = conn.backend?.providers.find((provider) => provider.id === backendProviderDraft)?.activeModel ?? backendModelDraft;
+    } catch (error) {
+      backendMsg = (error as Error).message;
+      backendMsgKind = 'error';
+    } finally {
+      backendBusy = false;
+    }
+  }
+
   async function saveModelContext() {
     const v = parseInt(modelContextDraft, 10);
     if (!Number.isFinite(v) || v <= 0) return;
@@ -200,13 +220,13 @@
   }
 
   async function confirmRemove(id: string) {
-    if (!confirm((app.locale === 'en' ? 'Disconnect ' : 'Desconectar ') + id + '?')) return;
+    if (!confirm(copy.disconnect + ' ' + id + '?')) return;
     backendBusy = true;
     backendMsg = '';
     backendMsgKind = 'idle';
     try {
       await removeProvider(id);
-      backendMsg = app.locale === 'en' ? `Provider '${id}' disconnected` : `Provider '${id}' desconectado`;
+      backendMsg = `${copy.providerDisconnected}: '${id}'`;
       backendMsgKind = 'ok';
     } catch (error) {
       backendMsg = (error as Error).message;
@@ -218,7 +238,7 @@
 
   async function applyOracleRoute() {
     if (oracleProviderDraft && !oracleModelDraft) {
-      oracleRouteMsg = app.locale === 'en' ? 'Pick a model for oracle' : 'Elige un modelo para oracle';
+      oracleRouteMsg = copy.pickModelForOracle;
       oracleRouteMsgKind = 'error';
       return;
     }
@@ -242,7 +262,7 @@
 
   async function applyVisionRoute() {
     if (visionProviderDraft && !visionModelDraft) {
-      routeMsg = app.locale === 'en' ? 'Pick a model for vision' : 'Elige un modelo para visión';
+      routeMsg = copy.pickModelForVision;
       routeMsgKind = 'error';
       return;
     }
@@ -254,7 +274,7 @@
         visionProviderId: visionProviderDraft,
         visionModel: visionProviderDraft ? visionModelDraft : '',
       });
-      routeMsg = app.locale === 'en' ? 'Vision provider updated' : 'Provider de visión actualizado';
+      routeMsg = 'Vision provider updated';
       routeMsgKind = 'ok';
     } catch (error) {
       routeMsg = (error as Error).message;
@@ -266,7 +286,7 @@
 
   async function applyOcrRoute() {
     if (ocrProviderDraft && !ocrModelDraft) {
-      routeMsg = app.locale === 'en' ? 'Pick a model for OCR' : 'Elige un modelo para OCR';
+      routeMsg = copy.pickModelForOcr;
       routeMsgKind = 'error';
       return;
     }
@@ -278,7 +298,7 @@
         ocrProviderId: ocrProviderDraft,
         ocrModel: ocrProviderDraft ? ocrModelDraft : '',
       });
-      routeMsg = app.locale === 'en' ? 'OCR provider updated' : 'Provider de OCR actualizado';
+      routeMsg = 'OCR provider updated';
       routeMsgKind = 'ok';
     } catch (error) {
       routeMsg = (error as Error).message;
@@ -290,7 +310,7 @@
 
   async function applyTitleRoute() {
     if (titleProviderDraft && !titleModelDraft) {
-      routeMsg = app.locale === 'en' ? 'Pick a model for title' : 'Elige un modelo para título';
+      routeMsg = copy.pickModelForTitle;
       routeMsgKind = 'error';
       return;
     }
@@ -302,7 +322,7 @@
         titleProviderId: titleProviderDraft,
         titleModel: titleProviderDraft ? titleModelDraft : '',
       });
-      routeMsg = app.locale === 'en' ? 'Title provider updated' : 'Provider de título actualizado';
+      routeMsg = 'Title provider updated';
       routeMsgKind = 'ok';
     } catch (error) {
       routeMsg = (error as Error).message;
@@ -331,18 +351,29 @@
     <div class="field">
       <label class="flabel" for="backend-model-preset">{copy.modelFromCore}</label>
       {#if selectedBackendModels.length > 0}
-        <div class="select-wrap">
-          <select
-            id="backend-model-preset"
-            class="finput fselect"
-            value={backendModelPresetValue}
-            onchange={onBackendModelPresetChange}
+        <div class="preset-row">
+          <div class="select-wrap">
+            <select
+              id="backend-model-preset"
+              class="finput fselect"
+              value={backendModelPresetValue}
+              onchange={onBackendModelPresetChange}
+            >
+              {#each selectedBackendModels as model}
+                <option value={model}>{model}</option>
+              {/each}
+              <option value={BACKEND_CUSTOM_MODEL}>Custom / manual…</option>
+            </select>
+          </div>
+          <button
+            class="preset-btn"
+            type="button"
+            onclick={removeSelectedModel}
+            disabled={backendModelPresetValue === BACKEND_CUSTOM_MODEL || backendBusy}
+            title="Eliminar este modelo de la lista"
           >
-            {#each selectedBackendModels as model}
-              <option value={model}>{model}</option>
-            {/each}
-            <option value={BACKEND_CUSTOM_MODEL}>Custom / manual…</option>
-          </select>
+            🗑
+          </button>
         </div>
         <div class="hint-box">
           Elige un modelo anunciado por el core o escribe uno manualmente abajo.
@@ -461,11 +492,11 @@
       {:else}
         <div class="hint-box">
           {#if selectedBackendProvider?.apiKeyEnv}
-            {copy.secretMasked} {app.locale === 'en' ? 'via env var' : 'desde env var'} <code>{selectedBackendProvider.apiKeyEnv}</code>.
+            {copy.secretMasked} {copy.viaEnvVar} <code>{selectedBackendProvider.apiKeyEnv}</code>.
           {:else if selectedBackendProvider?.apiKeyConfigured}
-            {copy.secretMasked} {app.locale === 'en' ? 'already configured for this provider.' : 'ya configurada para este provider.'}
+            {copy.secretMasked} {copy.alreadyConfigured}
           {:else}
-            {app.locale === 'en' ? 'No backend secret configured. Useful for local providers or public endpoints.' : 'No hay secreto configurado en el backend. Útil para providers locales o endpoints públicos.'}
+            {copy.noBackendSecret}
           {/if}
         </div>
       {/if}
@@ -502,14 +533,14 @@
         onclick={refreshSelectedBackendModels}
         disabled={backendBusy || !backendProviderDraft}
       >
-        {backendBusy ? (app.locale === 'en' ? 'Refreshing…' : 'Refrescando…') : copy.refreshModels}
+        {backendBusy ? copy.refreshing : copy.refreshModels}
       </button>
       <button
         class="test-btn"
         onclick={applyBackendSelection}
         disabled={backendBusy}
       >
-        {backendBusy ? (app.locale === 'en' ? 'Applying…' : 'Aplicando…') : copy.applyBackend}
+        {backendBusy ? copy.applying : copy.applyBackend}
       </button>
       <button
         class="btn-danger"
@@ -552,7 +583,7 @@
     </div>
     {#if oracleProviderDraft}
       <div class="field">
-        <label class="flabel">{app.locale === 'en' ? 'Model' : 'Modelo'}</label>
+        <label class="flabel">{copy.model}</label>
         <ModelPicker
           bind:provider={oracleProviderDraft}
           workload="oracle"
@@ -567,7 +598,7 @@
         onclick={applyOracleRoute}
         disabled={oracleRouteBusy}
       >
-        {oracleRouteBusy ? (app.locale === 'en' ? 'Applying…' : 'Aplicando…') : copy.applyOracleRoute}
+        {oracleRouteBusy ? copy.applying : copy.applyOracleRoute}
       </button>
     </div>
     {#if oracleRouteMsg}
@@ -580,13 +611,13 @@
 
 {#if conn.backend}
   <section class="card">
-    <div class="card-label">{app.locale === 'en' ? 'Vision & OCR routing' : 'Routing de Visión y OCR'}</div>
-    <p class="hint-box" style="margin:0">{app.locale === 'en' ? 'Route vision, OCR and title workloads to specific providers with a dedicated model.' : 'Enruta visión, OCR y título a providers específicos con un modelo dedicado.'}</p>
+    <div class="card-label">{copy.visionOcrRouting}</div>
+    <p class="hint-box" style="margin:0">{copy.visionOcrDesc}</p>
     <div class="field">
-      <label class="flabel" for="vision-provider-select">{app.locale === 'en' ? 'Vision provider' : 'Provider de visión'}</label>
+      <label class="flabel" for="vision-provider-select">{copy.pickModelForVision}</label>
       <div class="select-wrap">
         <select id="vision-provider-select" class="finput" bind:value={visionProviderDraft}>
-          <option value="">{app.locale === 'en' ? '(auto: use agent)' : '(auto: usa el agente)'}</option>
+          <option value="">{copy.autoUseAgent}</option>
           {#each visionCapableProviders as p}
             <option value={p.id}>{p.label} ({p.id})</option>
           {/each}
@@ -595,7 +626,7 @@
     </div>
     {#if visionProviderDraft}
       <div class="field">
-        <label class="flabel">{app.locale === 'en' ? 'Vision model' : 'Modelo de visión'}</label>
+        <label class="flabel">'Vision model'</label>
         <ModelPicker
           bind:provider={visionProviderDraft}
           workload="vision"
@@ -605,10 +636,10 @@
       </div>
     {/if}
     <div class="field">
-      <label class="flabel" for="ocr-provider-select">{app.locale === 'en' ? 'OCR provider' : 'Provider de OCR'}</label>
+      <label class="flabel" for="ocr-provider-select">{copy.pickModelForOcr}</label>
       <div class="select-wrap">
         <select id="ocr-provider-select" class="finput" bind:value={ocrProviderDraft}>
-          <option value="">{app.locale === 'en' ? '(auto: use agent)' : '(auto: usa el agente)'}</option>
+          <option value="">{copy.autoUseAgent}</option>
           {#each configuredBackendProviders as p}
             <option value={p.id}>{p.label} ({p.id})</option>
           {/each}
@@ -617,7 +648,7 @@
     </div>
     {#if ocrProviderDraft}
       <div class="field">
-        <label class="flabel">{app.locale === 'en' ? 'OCR model' : 'Modelo de OCR'}</label>
+        <label class="flabel">'OCR model'</label>
         <ModelPicker
           bind:provider={ocrProviderDraft}
           workload="ocr"
@@ -627,10 +658,10 @@
       </div>
     {/if}
     <div class="field">
-      <label class="flabel" for="title-provider-select">{app.locale === 'en' ? 'Title provider' : 'Provider de título'}</label>
+      <label class="flabel" for="title-provider-select">{copy.pickModelForTitle}</label>
       <div class="select-wrap">
         <select id="title-provider-select" class="finput" bind:value={titleProviderDraft}>
-          <option value="">{app.locale === 'en' ? '(auto: use agent)' : '(auto: usa el agente)'}</option>
+          <option value="">{copy.autoUseAgent}</option>
           {#each configuredBackendProviders as p}
             <option value={p.id}>{p.label} ({p.id})</option>
           {/each}
@@ -639,7 +670,7 @@
     </div>
     {#if titleProviderDraft}
       <div class="field">
-        <label class="flabel">{app.locale === 'en' ? 'Title model' : 'Modelo de título'}</label>
+        <label class="flabel">'Title model'</label>
         <ModelPicker
           bind:provider={titleProviderDraft}
           workload="title"
@@ -650,13 +681,13 @@
     {/if}
     <div class="input-row">
       <button class="test-btn" onclick={applyVisionRoute} disabled={routeBusy}>
-        {routeBusy ? (app.locale === 'en' ? 'Saving…' : 'Guardando…') : (app.locale === 'en' ? 'Save vision' : 'Guardar visión')}
+        {routeBusy ? copy.saving : copy.saveVision}
       </button>
       <button class="test-btn" onclick={applyOcrRoute} disabled={routeBusy}>
-        {routeBusy ? (app.locale === 'en' ? 'Saving…' : 'Guardando…') : (app.locale === 'en' ? 'Save OCR' : 'Guardar OCR')}
+        {routeBusy ? copy.saving : copy.saveOcr}
       </button>
       <button class="test-btn" onclick={applyTitleRoute} disabled={routeBusy}>
-        {routeBusy ? (app.locale === 'en' ? 'Saving…' : 'Guardando…') : (app.locale === 'en' ? 'Save title' : 'Guardar título')}
+        {routeBusy ? copy.saving : copy.saveTitle}
       </button>
     </div>
     {#if routeMsg}

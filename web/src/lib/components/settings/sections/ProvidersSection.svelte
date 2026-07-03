@@ -46,13 +46,13 @@
   let removeMsgKind = $state<'idle' | 'ok' | 'error'>('idle');
 
   async function confirmRemove(id: string) {
-    if (!confirm((app.locale === 'en' ? 'Disconnect ' : 'Desconectar ') + id + '?')) return;
+    if (!confirm(copy.disconnect + ' ' + id + '?')) return;
     removeBusy = true;
     removeMsg = '';
     removeMsgKind = 'idle';
     try {
       await removeProvider(id);
-      removeMsg = app.locale === 'en' ? `Provider '${id}' disconnected` : `Provider '${id}' desconectado`;
+      removeMsg = `${copy.providerDisconnected}: '${id}'`;
       removeMsgKind = 'ok';
     } catch (error) {
       removeMsg = (error as Error).message;
@@ -207,9 +207,7 @@
 
   {#if conn.backend}
     <div class="hint-box">
-      {app.locale === 'en'
-        ? 'Use the same form for a local, LAN/Tailscale, or cloud provider. What matters is the endpoint and whether it needs an API key.'
-        : 'Usa el mismo formulario para un provider local, LAN/Tailscale o cloud. Lo importante es a qué endpoint apunta y si necesita API key.'}
+      {copy.addProviderHint}
     </div>
 
     <div class="field">
@@ -334,7 +332,7 @@
         onclick={createBackendProvider}
         disabled={newProviderBusy}
       >
-        {newProviderBusy ? (app.locale === 'en' ? 'Adding…' : 'Añadiendo…') : copy.addProvider}
+        {newProviderBusy ? copy.adding : copy.addProvider}
       </button>
     </div>
 

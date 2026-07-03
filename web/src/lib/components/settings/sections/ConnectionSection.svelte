@@ -55,20 +55,19 @@
   {/if}
 
   {#if isServerMode}
-    {@const es = app.locale !== 'en'}
     <div class="field">
-      <label class="flabel">{es ? 'Estado de conexión' : 'Connection status'}</label>
+      <label class="flabel">{copy.connectionStatus}</label>
       <div class="status-badge-container">
         <span class="status-badge" class:status-connected={conn.status === 'connected'} class:status-error={conn.status === 'error'} class:status-connecting={conn.status === 'connecting'}>
           <span class="status-dot"></span>
           {#if conn.status === 'idle'}
-            {es ? 'Desconectado' : 'Disconnected'}
+            {copy.disconnected}
           {:else if conn.status === 'connecting'}
             {copy.connecting}
           {:else if conn.status === 'connected'}
-            {es ? 'Conectado a' : 'Connected to'} <code class="url-text">{effectiveServerUrl()}</code>
+            {copy.connectedTo} <code class="url-text">{effectiveServerUrl()}</code>
           {:else if conn.status === 'error'}
-            {es ? 'Error de conexión a' : 'Connection error to'} <code class="url-text">{effectiveServerUrl()}</code>
+            {copy.connectionErrorTitle} <code class="url-text">{effectiveServerUrl()}</code>
           {/if}
         </span>
         {#if conn.status === 'error'}
@@ -87,8 +86,8 @@
           bind:value={conn.config.apiToken}
           placeholder="BLAZER_API_TOKEN"
         />
-        <button class="icon-btn" onclick={() => showApiToken = !showApiToken} aria-label="Toggle API token visibility">
-          {showApiToken ? 'Hide' : 'Show'}
+        <button class="icon-btn" onclick={() => showApiToken = !showApiToken}>
+          {showApiToken ? copy.hide : copy.show}
         </button>
       </div>
     </div>
@@ -98,7 +97,7 @@
         <svg class="summary-arrow" viewBox="0 0 16 16" fill="currentColor">
           <path fill-rule="evenodd" d="M4.646 1.646a.5.5 0 0 1 .708 0l6 6a.5.5 0 0 1 0 .708l-6 6a.5.5 0 0 1-.708-.708L10.293 8 4.646 2.354a.5.5 0 0 1 0-.708z"/>
         </svg>
-        {es ? 'Configuración avanzada' : 'Advanced settings'}
+        {copy.advancedSettings}
       </summary>
       <div class="adv-content">
         <div class="field">
@@ -119,9 +118,7 @@
             </button>
           </div>
           <div class="hint-box">
-            {es
-              ? 'Usa el mismo modo tanto para localhost como para LAN, Tailscale, VPN o cualquier URL remota del server.'
-              : 'Use the same mode for localhost, LAN, Tailscale, VPN, or any remote server URL.'}
+            {copy.sameModeHint}
           </div>
         </div>
       </div>

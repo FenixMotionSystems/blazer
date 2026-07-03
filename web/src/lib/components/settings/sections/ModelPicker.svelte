@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
   import { conn, serverFetch } from '$lib/stores/connection.svelte';
 
@@ -15,6 +16,7 @@
   } = $props();
 
   const CUSTOM = '__custom__';
+  const copy = $derived(copyFor(app.locale));
   const visionOnly = $derived(workload === 'vision');
 
   let liveModels = $state<string[]>([]);
@@ -97,14 +99,14 @@
             {model}{#if modelContext(model)} ({(modelContext(model)! / 1000).toFixed(0)}k){/if}
           </option>
         {/each}
-        <option value={CUSTOM}>{app.locale === 'en' ? 'Custom…' : 'Manual…'}</option>
+        <option value={CUSTOM}>{copy.custom}</option>
       </select>
     </div>
   {:else}
     <input
       class="finput"
       bind:value
-      placeholder={app.locale === 'en' ? 'Model id…' : 'Id del modelo…'}
+      placeholder={copy.modelIdPlaceholder}
     />
   {/if}
 
