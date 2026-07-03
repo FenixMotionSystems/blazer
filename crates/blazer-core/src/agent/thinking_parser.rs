@@ -15,6 +15,14 @@ enum ParseState {
 pub(super) struct ThinkingParser {
     pending: String,
     state: ParseState,
+    /// True once the leading reasoning phase is over — i.e. visible answer
+    /// content has been emitted, or a `<think>` block has already closed. A
+    /// `<think>` is only honored as a reasoning-block delimiter before this
+    /// flips; afterwards it's literal answer content (e.g. the model writing
+    /// `<think>` as an example when explaining an agent's format). Without this,
+    /// a literal `<think>` mid-answer swallowed the rest of the answer into the
+    /// hidden thinking block. `<tool_call>` is always honored regardless.
+    answer_started: bool,
 }
 
 impl ThinkingParser {
@@ -22,6 +30,7 @@ impl ThinkingParser {
         Self {
             pending: String::new(),
             state: ParseState::Normal,
+            answer_started: false,
         }
     }
 
@@ -31,17 +40,41 @@ impl ThinkingParser {
         loop {
             match self.state {
                 ParseState::Normal => {
-                    let tp = self.pending.find("<think>");
+                    // Only treat <think> as a reasoning delimiter during the
+                    // leading phase. Once the answer has started (or a think
+                    // block already closed), a <think> is literal content.
+                    // <tool_call> is always honored.
+                    // Honor <think> only at the leading position: the answer
+                    // hasn't started in a previous chunk (answer_started) AND no
+                    // non-whitespace content precedes it in the current buffer.
+                    // Reasoning models emit <think> first, before the answer — a
+                    // <think> with content before it is literal (e.g. the model
+                    // writing "<think>" as an example while explaining a format).
+                    let tp = if self.answer_started {
+                        None
+                    } else {
+                        self.pending
+                            .find("<think>")
+                            .filter(|&pos| self.pending[..pos].trim().is_empty())
+                    };
                     let cp = self.pending.find("<tool_call>");
                     match (tp, cp) {
                         (None, None) => {
-                            let hold =
-                                max_suffix_prefix(&self.pending, &["<think>", "<tool_call>"]);
+                            // Hold back a potential partial tag at the tail. Only
+                            // hold a partial <think> while we'd still honor one.
+                            let tags: &[&str] = if self.answer_started {
+                                &["<tool_call>"]
+                            } else {
+                                &["<think>", "<tool_call>"]
+                            };
+                            let hold = max_suffix_prefix(&self.pending, tags);
                             let safe = self.pending.len() - hold;
                             if safe > 0 {
-                                out.push(AgentMessage::ResponseChunk(
-                                    self.pending[..safe].to_string(),
-                                ));
+                                let chunk = self.pending[..safe].to_string();
+                                if !chunk.trim().is_empty() {
+                                    self.answer_started = true;
+                                }
+                                out.push(AgentMessage::ResponseChunk(chunk));
                                 self.pending = self.pending[safe..].to_string();
                             }
                             break;
@@ -54,9 +87,11 @@ impl ThinkingParser {
                                 _ => unreachable!(),
                             };
                             if pos > 0 {
-                                out.push(AgentMessage::ResponseChunk(
-                                    self.pending[..pos].to_string(),
-                                ));
+                                let chunk = self.pending[..pos].to_string();
+                                if !chunk.trim().is_empty() {
+                                    self.answer_started = true;
+                                }
+                                out.push(AgentMessage::ResponseChunk(chunk));
                             }
                             self.pending = self.pending[pos + tag.len()..].to_string();
                             self.state = next;
@@ -70,6 +105,9 @@ impl ThinkingParser {
                         }
                         self.pending = self.pending[pos + "</think>".len()..].to_string();
                         self.state = ParseState::Normal;
+                        // Leading reasoning phase is over — any later <think> is
+                        // literal answer content, not a new reasoning block.
+                        self.answer_started = true;
                     } else {
                         // Check if the LLM forgot to close </think> but started a tool call
                         let tc = self.pending.find("<tool_call>");
@@ -163,14 +201,102 @@ mod tests {
     }
 
     #[test]
-    fn think_block_routes_to_thinking_chunk() {
+    fn leading_think_block_routes_to_thinking_chunk() {
+        // Reasoning comes first (leading position), then the answer.
         let mut p = ThinkingParser::new();
         let mut all = Vec::new();
-        all.extend(p.feed("before <think>reasoning</think> after"));
+        all.extend(p.feed("<think>reasoning</think> after"));
         all.extend(p.flush());
-        assert!(all.iter().any(|m| matches!(m, AgentMessage::ThinkingChunk(s) if s == "reasoning")));
-        assert!(all.iter().any(|m| matches!(m, AgentMessage::ResponseChunk(s) if s == "before ")));
-        assert!(all.iter().any(|m| matches!(m, AgentMessage::ResponseChunk(s) if s == " after")));
+        assert!(all
+            .iter()
+            .any(|m| matches!(m, AgentMessage::ThinkingChunk(s) if s == "reasoning")));
+        assert!(all
+            .iter()
+            .any(|m| matches!(m, AgentMessage::ResponseChunk(s) if s == " after")));
+    }
+
+    #[test]
+    fn leading_whitespace_before_think_still_thinks() {
+        // A blank line before the leading <think> must not count as "answer
+        // started".
+        let mut p = ThinkingParser::new();
+        let mut all = Vec::new();
+        all.extend(p.feed("  \n<think>reasoning</think>answer"));
+        all.extend(p.flush());
+        assert!(all
+            .iter()
+            .any(|m| matches!(m, AgentMessage::ThinkingChunk(s) if s == "reasoning")));
+        assert!(all
+            .iter()
+            .any(|m| matches!(m, AgentMessage::ResponseChunk(s) if s == "answer")));
+    }
+
+    // Bug: a literal <think> in the visible answer (e.g. the model explaining an
+    // agent's reasoning format, or discussing DeepResearch) was treated as a
+    // real reasoning delimiter and swallowed the rest of the answer into the
+    // hidden thinking block. Now, once the answer has started, a <think> is
+    // literal content.
+    #[test]
+    fn literal_think_after_answer_content_single_chunk() {
+        let mut p = ThinkingParser::new();
+        let mut all = Vec::new();
+        all.extend(p.feed("hola esto es un ejemplo <think> si sigues leyendo está bien"));
+        all.extend(p.flush());
+        // Nothing routed to thinking.
+        assert!(!all
+            .iter()
+            .any(|m| matches!(m, AgentMessage::ThinkingChunk(_))));
+        // The full text — including the literal <think> and everything after —
+        // stays visible.
+        let visible: String = all
+            .iter()
+            .filter_map(|m| match m {
+                AgentMessage::ResponseChunk(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            visible,
+            "hola esto es un ejemplo <think> si sigues leyendo está bien"
+        );
+    }
+
+    #[test]
+    fn literal_think_after_answer_content_across_tokens() {
+        let mut p = ThinkingParser::new();
+        let mut all = Vec::new();
+        all.extend(p.feed("hola "));
+        all.extend(p.feed("<think>secret</think> more"));
+        all.extend(p.flush());
+        assert!(!all
+            .iter()
+            .any(|m| matches!(m, AgentMessage::ThinkingChunk(_))));
+        let visible: String = all
+            .iter()
+            .filter_map(|m| match m {
+                AgentMessage::ResponseChunk(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(visible, "hola <think>secret</think> more");
+    }
+
+    #[test]
+    fn tool_call_still_dropped_after_answer_content() {
+        // The <think> guard must not affect <tool_call>, which is always honored.
+        let mut p = ThinkingParser::new();
+        let mut all = Vec::new();
+        all.extend(p.feed("doing it <tool_call>{\"name\":\"bash\"}</tool_call> done"));
+        all.extend(p.flush());
+        assert!(!all
+            .iter()
+            .any(|m| matches!(m, AgentMessage::ResponseChunk(s) if s.contains("<tool_call>"))));
+        assert!(all
+            .iter()
+            .any(|m| matches!(m, AgentMessage::ResponseChunk(s) if s == "doing it ")));
+        assert!(all
+            .iter()
+            .any(|m| matches!(m, AgentMessage::ResponseChunk(s) if s == " done")));
     }
 
     #[test]
@@ -179,24 +305,43 @@ mod tests {
         let mut all = Vec::new();
         all.extend(p.feed("start <tool_call>{\"name\":\"bash\"}</tool_call> end"));
         all.extend(p.flush());
-        assert!(!all.iter().any(|m| matches!(m, AgentMessage::ResponseChunk(s) if s.contains("<tool_call>"))));
-        assert!(all.iter().any(|m| matches!(m, AgentMessage::ResponseChunk(s) if s == "start ")));
-        assert!(all.iter().any(|m| matches!(m, AgentMessage::ResponseChunk(s) if s == " end")));
+        assert!(!all
+            .iter()
+            .any(|m| matches!(m, AgentMessage::ResponseChunk(s) if s.contains("<tool_call>"))));
+        assert!(all
+            .iter()
+            .any(|m| matches!(m, AgentMessage::ResponseChunk(s) if s == "start ")));
+        assert!(all
+            .iter()
+            .any(|m| matches!(m, AgentMessage::ResponseChunk(s) if s == " end")));
     }
 
     #[test]
     fn split_across_tokens() {
+        // A leading think block whose tags are split across feed() calls still
+        // routes correctly (exercises the chunk-boundary partial-tag holdback).
         let mut p = ThinkingParser::new();
         let mut all = Vec::new();
-        all.extend(p.feed("hel"));
-        all.extend(p.feed("lo <think>"));
-        all.extend(p.feed("thinking"));
-        all.extend(p.feed("</think> end"));
+        all.extend(p.feed("<thi"));
+        all.extend(p.feed("nk>think"));
+        all.extend(p.feed("ing</thi"));
+        all.extend(p.feed("nk> end"));
         all.extend(p.flush());
-        assert!(all.iter().any(|m| matches!(m, AgentMessage::ResponseChunk(s) if s == "hel")));
-        assert!(all.iter().any(|m| matches!(m, AgentMessage::ResponseChunk(s) if s == "lo ")));
-        assert!(all.iter().any(|m| matches!(m, AgentMessage::ThinkingChunk(s) if s == "thinking")));
-        assert!(all.iter().any(|m| matches!(m, AgentMessage::ResponseChunk(s) if s == " end")));
+        // Thinking may arrive as several chunks across feed() calls — concatenate.
+        let thinking: String = all
+            .iter()
+            .filter_map(|m| match m {
+                AgentMessage::ThinkingChunk(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thinking, "thinking");
+        assert!(all
+            .iter()
+            .any(|m| matches!(m, AgentMessage::ResponseChunk(s) if s == " end")));
+        assert!(!all
+            .iter()
+            .any(|m| matches!(m, AgentMessage::ResponseChunk(s) if s.contains("think"))));
     }
 
     #[test]
