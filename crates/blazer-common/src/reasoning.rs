@@ -168,20 +168,38 @@ mod tests {
     use serde_json::json;
 
     fn caps_llamacpp() -> ReasoningCaps {
-        ReasoningCaps { is_llamacpp: true, supports_enable_thinking: true }
+        ReasoningCaps {
+            is_llamacpp: true,
+            supports_enable_thinking: true,
+        }
     }
 
     #[test]
     fn llamacpp_none_disables_thinking() {
         let mut body = json!({"model": "qwen"});
-        apply_reasoning(&mut body, ReasoningStyle::Llamacpp, Some("none"), &caps_llamacpp(), 4096);
-        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(false));
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Llamacpp,
+            Some("none"),
+            &caps_llamacpp(),
+            4096,
+        );
+        assert_eq!(
+            body["chat_template_kwargs"]["enable_thinking"],
+            json!(false)
+        );
     }
 
     #[test]
     fn llamacpp_high_enables_thinking() {
         let mut body = json!({"model": "qwen"});
-        apply_reasoning(&mut body, ReasoningStyle::Llamacpp, Some("high"), &caps_llamacpp(), 4096);
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Llamacpp,
+            Some("high"),
+            &caps_llamacpp(),
+            4096,
+        );
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(true));
     }
 
@@ -190,7 +208,13 @@ mod tests {
         // effort=None (unset) must NOT touch the body — leave the server/template
         // default untouched, so a container configured thinking-on stays on.
         let mut body = json!({"model": "qwen"});
-        apply_reasoning(&mut body, ReasoningStyle::Llamacpp, None, &caps_llamacpp(), 4096);
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Llamacpp,
+            None,
+            &caps_llamacpp(),
+            4096,
+        );
         assert!(body.get("chat_template_kwargs").is_none());
     }
 
@@ -198,14 +222,26 @@ mod tests {
     fn llamacpp_auto_leaves_server_default() {
         // "auto"/"default" are "let the server decide" — also no-touch.
         let mut body = json!({"model": "qwen"});
-        apply_reasoning(&mut body, ReasoningStyle::Llamacpp, Some("auto"), &caps_llamacpp(), 4096);
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Llamacpp,
+            Some("auto"),
+            &caps_llamacpp(),
+            4096,
+        );
         assert!(body.get("chat_template_kwargs").is_none());
     }
 
     #[test]
     fn llamacpp_preserves_existing_kwargs() {
         let mut body = json!({"chat_template_kwargs": {"foo": "bar"}});
-        apply_reasoning(&mut body, ReasoningStyle::Llamacpp, Some("low"), &caps_llamacpp(), 4096);
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Llamacpp,
+            Some("low"),
+            &caps_llamacpp(),
+            4096,
+        );
         assert_eq!(body["chat_template_kwargs"]["foo"], json!("bar"));
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(true));
     }
@@ -213,16 +249,31 @@ mod tests {
     #[test]
     fn llamacpp_noop_when_template_lacks_thinking() {
         // Model with no enable_thinking support: do nothing (no key added).
-        let caps = ReasoningCaps { is_llamacpp: true, supports_enable_thinking: false };
+        let caps = ReasoningCaps {
+            is_llamacpp: true,
+            supports_enable_thinking: false,
+        };
         let mut body = json!({"model": "x"});
-        apply_reasoning(&mut body, ReasoningStyle::Llamacpp, Some("high"), &caps, 4096);
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Llamacpp,
+            Some("high"),
+            &caps,
+            4096,
+        );
         assert!(body.get("chat_template_kwargs").is_none());
     }
 
     #[test]
     fn openai_passes_effort_string() {
         let mut body = json!({"model": "gpt"});
-        apply_reasoning(&mut body, ReasoningStyle::OpenAi, Some("medium"), &ReasoningCaps::default(), 4096);
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::OpenAi,
+            Some("medium"),
+            &ReasoningCaps::default(),
+            4096,
+        );
         assert_eq!(body["reasoning_effort"], json!("medium"));
     }
 
@@ -230,14 +281,26 @@ mod tests {
     fn openai_max_maps_to_high() {
         // OpenAI has no "max"; opencode tops out at "high".
         let mut body = json!({"model": "gpt"});
-        apply_reasoning(&mut body, ReasoningStyle::OpenAi, Some("max"), &ReasoningCaps::default(), 4096);
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::OpenAi,
+            Some("max"),
+            &ReasoningCaps::default(),
+            4096,
+        );
         assert_eq!(body["reasoning_effort"], json!("high"));
     }
 
     #[test]
     fn openai_none_omits_field() {
         let mut body = json!({"model": "gpt", "reasoning_effort": "high"});
-        apply_reasoning(&mut body, ReasoningStyle::OpenAi, Some("none"), &ReasoningCaps::default(), 4096);
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::OpenAi,
+            Some("none"),
+            &ReasoningCaps::default(),
+            4096,
+        );
         assert!(body.get("reasoning_effort").is_none());
     }
 
@@ -280,12 +343,18 @@ mod tests {
 
     #[test]
     fn openai_compat_local_qwen_disables_via_enable_thinking() {
-        let caps = ReasoningCaps { is_llamacpp: true, supports_enable_thinking: true };
+        let caps = ReasoningCaps {
+            is_llamacpp: true,
+            supports_enable_thinking: true,
+        };
         let style = style_for_openai_compat(&caps);
         let mut body = json!({"model": "qwen"});
         apply_reasoning(&mut body, style, Some("none"), &caps, 4096);
         // Local qwen: `none` must produce enable_thinking:false, NOT drop reasoning_effort.
-        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(false));
+        assert_eq!(
+            body["chat_template_kwargs"]["enable_thinking"],
+            json!(false)
+        );
         assert!(body.get("reasoning_effort").is_none());
     }
 
@@ -301,7 +370,13 @@ mod tests {
     #[test]
     fn anthropic_high_uses_16000_budget() {
         let mut body = json!({"model": "claude-sonnet-4", "max_tokens": 64000});
-        apply_reasoning(&mut body, ReasoningStyle::Anthropic, Some("high"), &ReasoningCaps::default(), 64000);
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Anthropic,
+            Some("high"),
+            &ReasoningCaps::default(),
+            64000,
+        );
         assert_eq!(body["thinking"]["type"], json!("enabled"));
         assert_eq!(body["thinking"]["budget_tokens"], json!(16000));
     }
@@ -309,7 +384,13 @@ mod tests {
     #[test]
     fn anthropic_max_uses_31999_budget() {
         let mut body = json!({"model": "claude-opus-4", "max_tokens": 64000});
-        apply_reasoning(&mut body, ReasoningStyle::Anthropic, Some("max"), &ReasoningCaps::default(), 64000);
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Anthropic,
+            Some("max"),
+            &ReasoningCaps::default(),
+            64000,
+        );
         assert_eq!(body["thinking"]["budget_tokens"], json!(31999));
     }
 
@@ -317,15 +398,31 @@ mod tests {
     fn anthropic_low_and_medium_map_to_high_anchor() {
         for level in ["minimal", "low", "medium", "high"] {
             let mut body = json!({"model": "claude-sonnet-4"});
-            apply_reasoning(&mut body, ReasoningStyle::Anthropic, Some(level), &ReasoningCaps::default(), 64000);
-            assert_eq!(body["thinking"]["budget_tokens"], json!(16000), "level {level}");
+            apply_reasoning(
+                &mut body,
+                ReasoningStyle::Anthropic,
+                Some(level),
+                &ReasoningCaps::default(),
+                64000,
+            );
+            assert_eq!(
+                body["thinking"]["budget_tokens"],
+                json!(16000),
+                "level {level}"
+            );
         }
     }
 
     #[test]
     fn anthropic_none_removes_thinking() {
         let mut body = json!({"model": "claude-sonnet-4", "thinking": {"type": "enabled", "budget_tokens": 16000}});
-        apply_reasoning(&mut body, ReasoningStyle::Anthropic, Some("none"), &ReasoningCaps::default(), 64000);
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Anthropic,
+            Some("none"),
+            &ReasoningCaps::default(),
+            64000,
+        );
         assert!(body.get("thinking").is_none());
     }
 
@@ -333,7 +430,13 @@ mod tests {
     fn anthropic_budget_clamped_below_max_tokens() {
         // max_tokens 8000 → budget must be < 8000, so 31999 clamps to 7999.
         let mut body = json!({"model": "claude-opus-4"});
-        apply_reasoning(&mut body, ReasoningStyle::Anthropic, Some("max"), &ReasoningCaps::default(), 8000);
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Anthropic,
+            Some("max"),
+            &ReasoningCaps::default(),
+            8000,
+        );
         assert_eq!(body["thinking"]["budget_tokens"], json!(7999));
     }
 
@@ -341,7 +444,13 @@ mod tests {
     fn anthropic_disabled_when_max_tokens_too_small() {
         // max_tokens 1024 → max_tokens-1 = 1023 < 1024 minimum → cannot enable.
         let mut body = json!({"model": "claude-sonnet-4"});
-        apply_reasoning(&mut body, ReasoningStyle::Anthropic, Some("high"), &ReasoningCaps::default(), 1024);
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Anthropic,
+            Some("high"),
+            &ReasoningCaps::default(),
+            1024,
+        );
         assert!(body.get("thinking").is_none());
     }
 
@@ -363,7 +472,13 @@ mod tests {
             "temperature": 0.7,
             "stream": true
         });
-        apply_reasoning(&mut body, ReasoningStyle::Anthropic, Some("high"), &ReasoningCaps::default(), 32000);
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Anthropic,
+            Some("high"),
+            &ReasoningCaps::default(),
+            32000,
+        );
         // Original fields preserved + thinking added.
         assert_eq!(body["model"], json!("claude-opus-4"));
         assert_eq!(body["stream"], json!(true));

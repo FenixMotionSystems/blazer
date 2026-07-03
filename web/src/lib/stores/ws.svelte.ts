@@ -1213,10 +1213,12 @@ function handleMessage(msg: Record<string, unknown>): void {
       const session = msg.session as WireSession | undefined;
       if (!session) break;
       if (session.ephemeral) break;
+      const mapped = mapWireSession(session);
       setChatSessionMetadata(session.id, {
-        title: session.name,
-        preview: session.preview ?? '',
-        ephemeral: session.ephemeral,
+        title: mapped.title,
+        preview: mapped.preview,
+        ephemeral: mapped.ephemeral,
+        projectSlug: mapped.projectSlug,
       });
       // Refresh the open session only when it is idle. Reloading mid-stream
       // would replace app.messages with the server snapshot and wipe the

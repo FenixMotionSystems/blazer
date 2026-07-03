@@ -385,7 +385,7 @@ export function updateActiveChatSession(): void {
 
 export function setChatSessionMetadata(
   id: string,
-  patch: { title?: string; preview?: string; ephemeral?: boolean },
+  patch: { title?: string; preview?: string; ephemeral?: boolean; projectSlug?: string },
 ): void {
   if (app.incognito && id === app.activeChatId && patch.ephemeral !== false) return;
   const existing = app.chatSessions.find((session) => session.id === id);
@@ -403,6 +403,7 @@ export function setChatSessionMetadata(
     ...base,
     title: patch.title?.trim() || base.title,
     preview: patch.preview?.trim() || base.preview,
+    projectSlug: patch.projectSlug ?? base.projectSlug,
     ephemeral: patch.ephemeral !== undefined ? patch.ephemeral : base.ephemeral,
     lastAt: now(),
   };
@@ -646,7 +647,7 @@ export function fetchCoderJobs(): void {
     .then(r => r.json())
     .then(data => {
       if (!Array.isArray(data.jobs)) return;
-      app.coderJobs = data.jobs.map((job: any) => {
+      const jobs = data.jobs.map((job: any) => {
         const rawStatus = job.status;
         let status: CoderJob['status'] = 'running';
         if (typeof rawStatus === 'string') {
@@ -671,6 +672,14 @@ export function fetchCoderJobs(): void {
           pr_url: job.pr_url ?? rawStatus?.pr_url ?? rawStatus?.prUrl,
         } satisfies CoderJob;
       });
+      app.coderJobs = jobs;
+      if (app.activeJobId && !jobs.some((job: CoderJob) => job.id === app.activeJobId)) {
+        app.activeJobId = null;
+      }
+      if (app.mode === 'coder' && !app.activeJobId && jobs.length > 0) {
+        app.activeJobId = jobs[0].id;
+        app.coderState = 'running';
+      }
     });
 }
 

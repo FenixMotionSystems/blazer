@@ -128,7 +128,9 @@ fn parse_tool_execute_body(tool_name: &str, status: u16, body: &str) -> Result<V
             if snippet.is_empty() {
                 bail!("{tool_name} failed: server returned HTTP {status} with an empty, non-JSON body");
             }
-            bail!("{tool_name} failed: server returned HTTP {status} with non-JSON body: {snippet}");
+            bail!(
+                "{tool_name} failed: server returned HTTP {status} with non-JSON body: {snippet}"
+            );
         }
     }
 }
@@ -897,8 +899,7 @@ mod tests {
         // A 401 with a plain/HTML body (auth middleware or a proxy error page)
         // must not be hidden behind a generic "non-JSON" message — the status
         // code and body are what tell you it's an auth/proxy failure.
-        let err =
-            parse_tool_execute_body("artifact_publish", 401, "Unauthorized").unwrap_err();
+        let err = parse_tool_execute_body("artifact_publish", 401, "Unauthorized").unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("401"), "status missing from error: {msg}");
         assert!(msg.contains("Unauthorized"), "body snippet missing: {msg}");
