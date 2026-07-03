@@ -8,6 +8,12 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY prompts/ prompts/
 RUN sed -i '/"desktop\/src-tauri"/d' Cargo.toml
+# blazer-core's `computer-use` feature depends on `mk` via a local sibling
+# path (`../../../mk`) that doesn't exist inside the Docker build context —
+# same issue and same fix as deploy/Dockerfile.blazer-server. blazer-runner
+# never activates that feature either.
+RUN sed -i '/^mk = /d' crates/blazer-core/Cargo.toml \
+    && sed -i 's/computer-use = \["mk", "image"\]/computer-use = ["image"]/' crates/blazer-core/Cargo.toml
 RUN cargo build --release -p blazer-runner
 
 # Runtime: the toolbox + bwrap + the daemon.
