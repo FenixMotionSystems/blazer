@@ -164,6 +164,12 @@
 
 .running-wrap {
   flex: 1; display: flex; overflow: hidden; position: relative; z-index: 2;
+  min-width: 0;
+}
+
+.running-wrap :global(.chat-pane) {
+  flex: 1;
+  min-width: 0;
 }
 
 @media (max-width: 780px) {

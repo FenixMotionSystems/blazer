@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -29,6 +30,8 @@ pub struct CoderJob {
     pub repo: String,
     pub base_branch: String,
     pub agent_branch: String,
+    #[serde(default)]
+    pub task: String,
     pub status: CoderJobStatus,
     pub created_at: DateTime<Utc>,
     #[serde(skip)]
@@ -57,14 +60,110 @@ pub enum CoderJobStatus {
 }
 
 pub struct CoderManager {
-    pub jobs: RwLock<std::collections::HashMap<String, CoderJob>>,
+    pub jobs: RwLock<HashMap<String, CoderJob>>,
+    store_path: PathBuf,
 }
 
 impl CoderManager {
-    pub fn new() -> Self {
-        Self {
-            jobs: RwLock::new(std::collections::HashMap::new()),
+    pub fn new(store_path: PathBuf) -> Self {
+        let mut jobs = HashMap::new();
+        let mut reconciled_stale_jobs = false;
+        let legacy_path = legacy_store_path(&store_path);
+        let (loaded_text, loaded_from_legacy) = std::fs::read_to_string(&store_path)
+            .map(|text| (Some(text), false))
+            .unwrap_or_else(|_| {
+                legacy_path
+                    .as_ref()
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .map(|text| (Some(text), true))
+                    .unwrap_or((None, false))
+            });
+        if let Some(text) = loaded_text {
+            match serde_json::from_str::<Vec<CoderJob>>(&text) {
+                Ok(loaded) => {
+                    for mut job in loaded {
+                        if matches!(
+                            job.status,
+                            CoderJobStatus::Cloning | CoderJobStatus::Running
+                        ) {
+                            job.status = CoderJobStatus::Error {
+                                message: "Server restarted while this coder job was running; the transcript was preserved, but the process is no longer attached.".to_string(),
+                            };
+                            reconciled_stale_jobs = true;
+                        }
+                        job.progress_tx = None;
+                        job.cancel = None;
+                        job.injection_tx = None;
+                        job.host_tx = None;
+                        jobs.insert(job.id.clone(), job);
+                    }
+                }
+                Err(e) => warn!(
+                    "failed to parse coder jobs store {}: {e}",
+                    store_path.display()
+                ),
+            }
         }
+        if reconciled_stale_jobs || loaded_from_legacy {
+            persist_jobs_snapshot_blocking(&store_path, jobs.values().cloned());
+        }
+        Self {
+            jobs: RwLock::new(jobs),
+            store_path,
+        }
+    }
+
+    pub async fn persist_snapshot(&self) -> Result<()> {
+        let mut list: Vec<_> = self.jobs.read().await.values().cloned().collect();
+        list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        if let Some(parent) = self.store_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let tmp = self.store_path.with_extension("json.tmp");
+        tokio::fs::write(&tmp, serde_json::to_vec_pretty(&list)?).await?;
+        tokio::fs::rename(&tmp, &self.store_path).await?;
+        Ok(())
+    }
+}
+
+fn legacy_store_path(store_path: &std::path::Path) -> Option<PathBuf> {
+    if store_path.file_name().and_then(|name| name.to_str()) != Some("index.json") {
+        return None;
+    }
+    store_path
+        .parent()
+        .and_then(|dir| dir.parent())
+        .map(|root| root.join("coder_jobs.json"))
+}
+
+fn persist_jobs_snapshot_blocking(
+    store_path: &std::path::Path,
+    jobs: impl IntoIterator<Item = CoderJob>,
+) {
+    let mut list: Vec<_> = jobs.into_iter().collect();
+    list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    if let Some(parent) = store_path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            warn!(
+                "failed to create coder jobs store dir {}: {e}",
+                parent.display()
+            );
+            return;
+        }
+    }
+    let tmp = store_path.with_extension("json.tmp");
+    let result = serde_json::to_vec_pretty(&list)
+        .map_err(anyhow::Error::from)
+        .and_then(|bytes| {
+            std::fs::write(&tmp, bytes)?;
+            std::fs::rename(&tmp, store_path)?;
+            Ok(())
+        });
+    if let Err(e) = result {
+        warn!(
+            "failed to persist reconciled coder jobs store {}: {e}",
+            store_path.display()
+        );
     }
 }
 
@@ -73,6 +172,7 @@ pub async fn launch_coder_job(
     session_id: String,
     repo: String,
     base_branch: String,
+    task: String,
     prompt: String,
     token: String,
     provider_override: Option<ProviderConfig>,
@@ -93,6 +193,7 @@ pub async fn launch_coder_job(
         repo: repo.clone(),
         base_branch: base_branch.clone(),
         agent_branch: agent_branch.clone(),
+        task,
         status: CoderJobStatus::Cloning,
         created_at: Utc::now(),
         progress_tx: Some(progress_tx.clone()),
@@ -107,6 +208,9 @@ pub async fn launch_coder_job(
         .write()
         .await
         .insert(job_id.clone(), job);
+    if let Err(e) = state.coder_manager.persist_snapshot().await {
+        warn!("failed to persist coder job {} at launch: {e}", job_id);
+    }
 
     let state_c = Arc::clone(&state);
     let job_id_c = job_id.clone();
@@ -148,6 +252,13 @@ pub async fn launch_coder_job(
                 // sender kept alive in the job forever prevented that.
                 j.progress_tx = None;
             }
+            drop(w);
+            if let Err(err) = state_c.coder_manager.persist_snapshot().await {
+                warn!(
+                    "failed to persist coder job {} error state: {err}",
+                    job_id_c
+                );
+            }
             // Signal completion to any subscriber
             let _ = tx_c.send(format!("[ERROR] {}", e));
         }
@@ -178,9 +289,8 @@ async fn run_coder_job_pipeline(
     // shell command the agent runs is jailed (manifest runner block + the
     // bash/git→runner routing). The repo lives on the shared volume, so the
     // server's file tools still read/write it directly.
-    let base_url = crate::runner::runner_base_url().context(
-        "BLAZER_RUNNER_URL not set — the autonomous coder requires the runner sidecar",
-    )?;
+    let base_url = crate::runner::runner_base_url()
+        .context("BLAZER_RUNNER_URL not set — the autonomous coder requires the runner sidecar")?;
     let clean_url = format!("https://github.com/{}.git", repo);
     let repo_name = repo
         .trim_end_matches('/')
@@ -195,9 +305,15 @@ async fn run_coder_job_pipeline(
         .context("failed to create the runner workspace")?;
 
     // Clone the base branch (auth injected in-jail, transient — see clone.rs).
-    crate::runner::clone_repo_into_workspace(&base_url, &ws_id, &clean_url, &token, Some(&base_branch))
-        .await
-        .context("Failed to clone repository. Check branch name or permissions.")?;
+    crate::runner::clone_repo_into_workspace(
+        &base_url,
+        &ws_id,
+        &clean_url,
+        &token,
+        Some(&base_branch),
+    )
+    .await
+    .context("Failed to clone repository. Check branch name or permissions.")?;
 
     // The repo on the SHARED volume (same path in server + runner).
     let repo_dir = PathBuf::from(format!("/workspaces/{ws_id}/repo/{repo_name}"));
@@ -237,6 +353,9 @@ async fn run_coder_job_pipeline(
         if let Some(j) = w.get_mut(&job_id) {
             j.status = CoderJobStatus::Running;
         }
+    }
+    if let Err(e) = state.coder_manager.persist_snapshot().await {
+        warn!("failed to persist coder job {} running state: {e}", job_id);
     }
 
     let provider = if let Some(cfg) = provider_override {
@@ -432,6 +551,12 @@ async fn run_coder_job_pipeline(
                 j.progress_tx = None;
             }
         }
+        if let Err(e) = state.coder_manager.persist_snapshot().await {
+            warn!(
+                "failed to persist coder job {} cancelled state: {e}",
+                job_id
+            );
+        }
         let _ = progress_tx.send(
             "[stopped] Parado. Tus cambios quedan en el workspace del runner, listos para retomar o redirigir.".to_string(),
         );
@@ -472,6 +597,9 @@ async fn run_coder_job_pipeline(
             j.progress_tx = None;
         }
     }
+    if let Err(e) = state.coder_manager.persist_snapshot().await {
+        warn!("failed to persist coder job {} done state: {e}", job_id);
+    }
     if let Some(url) = &pr_url {
         let _ = progress_tx.send(format!("[pr] {url}"));
     } else {
@@ -496,8 +624,7 @@ async fn run_coder_job_pipeline(
 /// x-access-token is the form GitHub git accepts for OAuth/app tokens.
 fn git_auth_config(token: &str) -> (String, String) {
     use base64::Engine as _;
-    let basic = base64::engine::general_purpose::STANDARD
-        .encode(format!("x-access-token:{token}"));
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
     (
         "http.https://github.com/.extraHeader".to_string(),
         format!("Authorization: Basic {basic}"),
@@ -515,6 +642,7 @@ mod tests {
             repo: "owner/repo".into(),
             base_branch: "main".into(),
             agent_branch: "blazer-auto-x".into(),
+            task: "do the thing".into(),
             status: CoderJobStatus::Running,
             created_at: Utc::now(),
             progress_tx: Some(tx),
@@ -577,14 +705,58 @@ mod tests {
         assert!(result.is_err(), "recv() should still be pending");
     }
 
+    #[tokio::test]
+    async fn persisted_done_job_survives_manager_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_path = tmp.path().join("coder_jobs").join("index.json");
+        let manager = CoderManager::new(store_path.clone());
+        let (tx, _rx) = broadcast::channel::<String>(8);
+        let mut job = sample_job(tx);
+        job.status = CoderJobStatus::Done {
+            pr_url: Some("https://github.com/owner/repo/pull/1".into()),
+        };
+        job.progress_tx = None;
+        manager.jobs.write().await.insert(job.id.clone(), job);
+        manager.persist_snapshot().await.unwrap();
+
+        let reloaded = CoderManager::new(store_path);
+        let jobs = reloaded.jobs.read().await;
+        let job = jobs.get("job-1").unwrap();
+        assert_eq!(job.task, "do the thing");
+        assert_eq!(
+            job.status,
+            CoderJobStatus::Done {
+                pr_url: Some("https://github.com/owner/repo/pull/1".into())
+            }
+        );
+    }
+
+    #[test]
+    fn new_index_path_migrates_legacy_coder_jobs_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy_path = tmp.path().join("coder_jobs.json");
+        let store_path = tmp.path().join("coder_jobs").join("index.json");
+        let (tx, _rx) = broadcast::channel::<String>(8);
+        let mut job = sample_job(tx);
+        job.status = CoderJobStatus::Done { pr_url: None };
+        job.progress_tx = None;
+        std::fs::write(&legacy_path, serde_json::to_vec_pretty(&vec![job]).unwrap()).unwrap();
+
+        let manager = CoderManager::new(store_path.clone());
+        let jobs = manager.jobs.blocking_read();
+        assert!(jobs.contains_key("job-1"));
+        drop(jobs);
+        assert!(store_path.exists());
+    }
+
     #[test]
     fn git_auth_config_scopes_header_to_github_and_carries_token() {
         use base64::Engine as _;
         let (key, value) = git_auth_config("ghp_secret123");
         assert_eq!(key, "http.https://github.com/.extraHeader");
         // GitHub git smart-HTTP wants Basic (x-access-token:<token>), not Bearer.
-        let expected = base64::engine::general_purpose::STANDARD
-            .encode("x-access-token:ghp_secret123");
+        let expected =
+            base64::engine::general_purpose::STANDARD.encode("x-access-token:ghp_secret123");
         assert_eq!(value, format!("Authorization: Basic {expected}"));
         assert!(value.starts_with("Authorization: Basic "));
         // The token must NOT be a URL-embedded credential form, and must not

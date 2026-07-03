@@ -7,6 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use blazer_common::ClientSurface;
 use blazer_core::{parse_agent_md, to_agent_md, AgentDefinition};
 use blazer_rag::{HttpEmbedder, RagEngine, VectorStore};
 use serde::Serialize;
@@ -93,8 +94,8 @@ pub async fn list_project_memory_handler(
     if !is_safe_slug(&slug) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let dir = resolve_project_memory_dir(&state, &slug)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let dir =
+        resolve_project_memory_dir(&state, &slug).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut entries = Vec::new();
     if let Ok(read_dir) = std::fs::read_dir(&dir) {
         for entry in read_dir.flatten() {
@@ -115,7 +116,11 @@ pub async fn list_project_memory_handler(
                     datetime.to_rfc3339()
                 })
                 .unwrap_or_default();
-            entries.push(ProjectMemoryIndexEntry { name, title, updated_at });
+            entries.push(ProjectMemoryIndexEntry {
+                name,
+                title,
+                updated_at,
+            });
         }
     }
     Ok(Json(entries))
@@ -130,8 +135,8 @@ pub async fn get_project_memory_file_handler(
         return Err(StatusCode::BAD_REQUEST);
     }
     let name = safe_memory_file_name(&name)?;
-    let dir = resolve_project_memory_dir(&state, &slug)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let dir =
+        resolve_project_memory_dir(&state, &slug).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let path = dir.join(name);
     match std::fs::read_to_string(&path) {
         Ok(content) => Ok(Json(json!({ "content": content }))),
@@ -151,8 +156,8 @@ pub async fn put_project_memory_file_handler(
         return Err(StatusCode::BAD_REQUEST);
     }
     let name = safe_memory_file_name(&name)?;
-    let dir = resolve_project_memory_dir(&state, &slug)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let dir =
+        resolve_project_memory_dir(&state, &slug).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     std::fs::create_dir_all(&dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let path = dir.join(name);
     let temp_path = dir.join(format!("{name}.tmp"));
@@ -170,8 +175,8 @@ pub async fn delete_project_memory_file_handler(
         return Err(StatusCode::BAD_REQUEST);
     }
     let name = safe_memory_file_name(&name)?;
-    let dir = resolve_project_memory_dir(&state, &slug)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let dir =
+        resolve_project_memory_dir(&state, &slug).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let path = dir.join(name);
     match std::fs::remove_file(&path) {
         Ok(_) => Ok(StatusCode::OK),
@@ -212,7 +217,11 @@ pub async fn bind_project_memory_handler(
     Json(payload): Json<BindMemoryRequest>,
 ) -> Result<impl IntoResponse, Response> {
     if !is_safe_slug(&slug) || !is_safe_slug(&payload.target) {
-        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid slug"}))).into_response());
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid slug"})),
+        )
+            .into_response());
     }
     bind_project_memory(&state, &slug, &payload.target)
         .map(|_| StatusCode::OK)
@@ -229,7 +238,9 @@ pub async fn list_memory_targets_handler(
     if let Ok(entries) = std::fs::read_dir(&root) {
         for entry in entries.flatten() {
             let path = entry.path();
-            let Some(slug) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            let Some(slug) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
             if !path.is_dir() || !is_safe_slug(slug) {
                 continue;
             }
@@ -532,7 +543,7 @@ pub async fn list_projects_handler(
     let root = projects_root(&state);
     let mut projects: Vec<ProjectInfo> = Vec::new();
 
-    let sessions_dir = crate::sessions_dir(&state.config);
+    let sessions_dir = crate::sessions_dir_for_surface(&state.config, Some(ClientSurface::Web));
     let mut session_index =
         blazer_core::load_session_index_in_dir(&sessions_dir).unwrap_or_default();
     // Same hygiene as the global /api/sessions listing: the on-disk index predates
@@ -1088,7 +1099,9 @@ mod tests {
             github: std::sync::Arc::new(RwLock::new(crate::github::GithubState::new(
                 worktrees_dir.join("github_accounts.json"),
             ))),
-            coder_manager: std::sync::Arc::new(crate::coder::CoderManager::new()),
+            coder_manager: std::sync::Arc::new(crate::coder::CoderManager::new(
+                worktrees_dir.join("coder_jobs").join("index.json"),
+            )),
             session_manager: std::sync::Arc::new(crate::session_manager::SessionManager::new()),
             accounts: std::sync::Arc::new(RwLock::new(
                 blazer_common::accounts::AccountStore::default(),
@@ -1189,7 +1202,11 @@ mod tests {
 
         let memory_dir = project_memory_dir(&state, "zorro");
         std::fs::create_dir_all(&memory_dir).unwrap();
-        std::fs::write(memory_dir.join("architecture.md"), "# Architecture\ncontent").unwrap();
+        std::fs::write(
+            memory_dir.join("architecture.md"),
+            "# Architecture\ncontent",
+        )
+        .unwrap();
         std::fs::write(memory_dir.join("decisions.md"), "no heading here").unwrap();
 
         let res = list_project_memory_handler(
@@ -1203,7 +1220,10 @@ mod tests {
         let entries: Vec<ProjectMemoryIndexEntry> = serde_json::from_slice(&body).unwrap();
 
         assert_eq!(entries.len(), 2);
-        let arch = entries.iter().find(|e| e.name == "architecture.md").unwrap();
+        let arch = entries
+            .iter()
+            .find(|e| e.name == "architecture.md")
+            .unwrap();
         assert_eq!(arch.title.as_deref(), Some("Architecture"));
         assert!(!arch.updated_at.is_empty());
         let dec = entries.iter().find(|e| e.name == "decisions.md").unwrap();

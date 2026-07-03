@@ -32,7 +32,7 @@ use blazer_core::{
     WorktreeStatus,
 };
 use futures::{SinkExt, StreamExt};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock};
@@ -43,75 +43,77 @@ use tower_http::{
 };
 use tracing::{debug, error, info, warn};
 
-mod api_auth;
-mod backend;
 mod agentes;
+mod api_auth;
+mod auth_handlers;
+mod backend;
+mod backend_handlers;
 mod coder;
 mod config;
+mod doc_convert;
+mod file_handlers;
 mod files;
 mod github;
 mod host_capabilities;
+mod knowledge_search_impl;
 mod mcp_config;
+mod mcp_handlers;
+mod memory_api;
+mod ocr_handlers;
 mod relay;
 mod runner;
 mod session_manager;
 mod sessions;
-mod memory_api;
 mod sync;
-mod doc_convert;
-mod knowledge_search_impl;
 mod util;
-mod mcp_handlers;
-mod ocr_handlers;
-mod backend_handlers;
-mod file_handlers;
-mod auth_handlers;
 
+use auth_handlers::{
+    auth_login_handler, auth_me_handler, auth_refresh_handler, auth_setup_handler,
+    auth_status_handler, create_api_key_handler, delete_api_key_handler, list_api_keys_handler,
+};
 use backend::{
     AddProviderRequest, BackendManager, RefreshModelsRequest, SelectBackendRequest,
     UpdateBackendRequest, UpdateBackendRoutesRequest,
 };
+use backend_handlers::{
+    add_provider_handler, backend_complete_handler, backend_handler, backend_title_handler,
+    build_candidate_models, capabilities_handler, delete_exa_key_handler, get_exa_key_handler,
+    health_handler, provider_catalog_handler, provider_models_handler, refresh_models_handler,
+    remove_model_handler, remove_provider_handler, select_backend_handler, set_exa_key_handler,
+    set_model_context_handler, tool_schema_handler, tools_handler, update_backend_handler,
+    update_backend_routes_handler, WorkloadCapability,
+};
 use blazer_mcp::McpDetectionHook;
 use config::Config;
+use file_handlers::{
+    download_artifact_handler, download_file_handler, list_artifacts_handler, list_files_handler,
+    publish_artifact_handler, upload_files_handler,
+};
 use files::{
     attachment_context_note, current_workspace_id, ensure_session_workspace, global_memory_dir,
     list_session_artifacts, list_session_files, load_session_artifact, load_session_file,
     platform_memory_dir, publish_artifact, repo_worktree_dir, save_base64_uploads, save_uploads,
     session_workspace_dir, workspace_memory_dir, workspace_sessions_dir,
 };
-use host_capabilities::{build_host_capabilities_manifest, build_host_capabilities_prompt_hint, build_builder_system_prompt};
+use host_capabilities::{
+    build_builder_system_prompt, build_host_capabilities_manifest,
+    build_host_capabilities_prompt_hint,
+};
+use mcp_handlers::{
+    active_mcp_manager, build_mcp_server_view, mcp_config_path_handler, mcp_config_path_string,
+    mcp_config_remove_handler, mcp_config_upsert_handler, mcp_connect_handler,
+    mcp_disconnect_handler, mcp_overview_handler, mcp_prompts_handler, mcp_registry_handler,
+    mcp_reload_handler, mcp_resources_handler, mcp_restart_handler, reload_mcp_manager_from_disk,
+};
+use ocr_handlers::{
+    fim_handler, glmocr_parse, ocr_handler, remote_tool_execute_handler, stage_pdf_for_glmocr,
+};
 use session_manager::{AgentHandle, SessionManager};
 use sessions::{
     delete_session_handler, export_session_handler, import_session_handler, list_sessions_handler,
     rename_session_handler,
 };
 use util::*;
-use mcp_handlers::{
-    active_mcp_manager, build_mcp_server_view, mcp_config_path_string, mcp_config_path_handler,
-    mcp_config_remove_handler, mcp_config_upsert_handler, mcp_connect_handler,
-    mcp_disconnect_handler, mcp_overview_handler, mcp_prompts_handler, mcp_registry_handler,
-    mcp_reload_handler, mcp_resources_handler, mcp_restart_handler, reload_mcp_manager_from_disk,
-};
-use ocr_handlers::{
-    glmocr_parse, stage_pdf_for_glmocr, ocr_handler, fim_handler,
-    remote_tool_execute_handler,
-};
-use backend_handlers::{
-    health_handler, capabilities_handler, provider_catalog_handler, provider_models_handler,
-    tools_handler, tool_schema_handler, backend_handler, select_backend_handler,
-    refresh_models_handler, add_provider_handler, remove_provider_handler, remove_model_handler,
-    set_model_context_handler, get_exa_key_handler, set_exa_key_handler, delete_exa_key_handler,
-    update_backend_handler, update_backend_routes_handler, backend_complete_handler,
-    backend_title_handler, build_candidate_models, WorkloadCapability,
-};
-use file_handlers::{
-    upload_files_handler, list_files_handler, download_file_handler,
-    list_artifacts_handler, publish_artifact_handler, download_artifact_handler,
-};
-use auth_handlers::{
-    auth_status_handler, auth_setup_handler, auth_login_handler, auth_me_handler,
-    auth_refresh_handler, create_api_key_handler, list_api_keys_handler, delete_api_key_handler,
-};
 
 /// Returns the sessions base directory from config.
 pub(crate) fn sessions_dir(config: &Config) -> PathBuf {
@@ -129,19 +131,34 @@ fn load_protocol_sessions_for_surface_with_index_workspace(
 ) -> Result<Vec<blazer_common::Session>> {
     let dir = sessions_dir_for_surface(config, surface);
     let mut sessions = load_protocol_sessions(&dir)?;
-    let index_by_id: HashMap<String, String> = blazer_core::load_session_index_in_dir(&dir)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|entry| entry.project_dir.map(|project| (entry.id, project)))
-        .collect();
 
     for session in &mut sessions {
-        if let Some(project) = index_by_id.get(&session.id) {
-            session.workspace = project.clone();
-        }
+        apply_index_workspace_to_session(&dir, session);
     }
 
     Ok(sessions)
+}
+
+fn apply_index_workspace_to_session(dir: &std::path::Path, session: &mut blazer_common::Session) {
+    if let Some(project) = blazer_core::load_session_index_in_dir(dir)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|entry| entry.id == session.id)
+        .and_then(|entry| entry.project_dir)
+    {
+        session.workspace = project;
+    }
+}
+
+fn load_protocol_session_with_index_workspace(
+    dir: &std::path::Path,
+    session_id: &str,
+) -> Result<Option<(blazer_common::Session, Vec<blazer_common::ChatMessage>)>> {
+    let Some((mut session, messages)) = load_protocol_session(dir, session_id)? else {
+        return Ok(None);
+    };
+    apply_index_workspace_to_session(dir, &mut session);
+    Ok(Some((session, messages)))
 }
 
 fn valid_existing_project_slug(state: &AppState, project: Option<&str>) -> Option<String> {
@@ -191,6 +208,7 @@ struct FimInfillRequest {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RemoteToolExecuteRequest {
+    #[serde(alias = "tool_name")]
     tool_name: String,
     args: serde_json::Value,
     /// Project context from the calling core (for server-hosted tools like
@@ -555,7 +573,8 @@ async fn ensure_session_metadata(
     surface: ClientSurface,
 ) -> Result<()> {
     let dir = sessions_dir_for_surface(&state.config, Some(surface));
-    let Some((session, messages)) = load_protocol_session(&dir, &session_id)? else {
+    let Some((session, messages)) = load_protocol_session_with_index_workspace(&dir, &session_id)?
+    else {
         return Ok(());
     };
     if session.ephemeral {
@@ -815,7 +834,11 @@ async fn main() -> Result<()> {
                 .unwrap_or_default()
                 .join(".blazer/github_accounts.json"),
         ))),
-        coder_manager: Arc::new(coder::CoderManager::new()),
+        coder_manager: Arc::new(coder::CoderManager::new(
+            PathBuf::from(&config.storage.worktrees_dir)
+                .join("coder_jobs")
+                .join("index.json"),
+        )),
         session_manager: Arc::new(SessionManager::new()),
         accounts: accounts.clone(),
         accounts_path: Arc::new(accounts_path),
@@ -913,10 +936,7 @@ async fn main() -> Result<()> {
             "/api/backend/set-model-context",
             post(set_model_context_handler),
         )
-        .route(
-            "/api/providers/:id/models",
-            get(provider_models_handler),
-        )
+        .route("/api/providers/:id/models", get(provider_models_handler))
         .route(
             "/api/tools/exa-key",
             get(get_exa_key_handler)
@@ -1397,10 +1417,8 @@ async fn handle_client_message(
         }
 
         ClientMessage::ListSessions { surface } => {
-            let sessions = load_protocol_sessions_for_surface_with_index_workspace(
-                &state.config,
-                surface,
-            )?;
+            let sessions =
+                load_protocol_sessions_for_surface_with_index_workspace(&state.config, surface)?;
             let _ = tx.send(WsMessage::Text(serde_json::to_string(
                 &ServerMessage::SessionList { sessions },
             )?));
@@ -1416,7 +1434,10 @@ async fn handle_client_message(
                 )?));
                 return Ok(());
             }
-            match load_protocol_session(&sessions_dir_for_surface(&state.config, surface), &id)? {
+            match load_protocol_session_with_index_workspace(
+                &sessions_dir_for_surface(&state.config, surface),
+                &id,
+            )? {
                 Some((session, messages)) => {
                     let _ = tx.send(WsMessage::Text(serde_json::to_string(
                         &ServerMessage::SessionLoaded { session, messages },
@@ -1465,7 +1486,9 @@ async fn handle_client_message(
                     None,
                 );
             }
-            if let Some((session, _messages)) = load_protocol_session(&dir, &session_id)? {
+            if let Some((session, _messages)) =
+                load_protocol_session_with_index_workspace(&dir, &session_id)?
+            {
                 let _ = tx.send(WsMessage::Text(serde_json::to_string(
                     &ServerMessage::SessionCreated { session },
                 )?));
@@ -1505,7 +1528,7 @@ async fn handle_client_message(
             if let Some(false) = ephemeral {
                 store.append_ephemeral_metadata(false)?;
                 ephemeral_sessions.remove(&(dir.clone(), id.clone()));
-                if let Some((session, _)) = load_protocol_session(&dir, &id)? {
+                if let Some((session, _)) = load_protocol_session_with_index_workspace(&dir, &id)? {
                     let project_dir = if session.workspace == "server" {
                         None
                     } else {
@@ -1525,7 +1548,7 @@ async fn handle_client_message(
                 store.append_metadata(title.as_deref(), preview.as_deref(), None)?;
             }
 
-            if let Some((session, _)) = load_protocol_session(&dir, &id)? {
+            if let Some((session, _)) = load_protocol_session_with_index_workspace(&dir, &id)? {
                 let _ = tx.send(WsMessage::Text(serde_json::to_string(
                     &ServerMessage::SessionUpdated { session },
                 )?));
@@ -1663,7 +1686,9 @@ async fn handle_client_message(
 
                 // Reply with the reloaded session so the client can swap
                 // chat history atomically.
-                if let Ok(Some((session, messages))) = load_protocol_session(&dir, &session_id) {
+                if let Ok(Some((session, messages))) =
+                    load_protocol_session_with_index_workspace(&dir, &session_id)
+                {
                     let _ = tx.send(WsMessage::Text(serde_json::to_string(
                         &ServerMessage::SessionLoaded { session, messages },
                     )?));
@@ -1866,7 +1891,8 @@ async fn handle_client_message(
                 return Ok(());
             }
 
-            let coder_session_dir = sessions_dir_for_surface(&state.config, Some(ClientSurface::Web));
+            let coder_session_dir =
+                sessions_dir_for_surface(&state.config, Some(ClientSurface::Web));
             let mut coder_store = SessionStore::new_in_dir(&coder_session_dir, &session_id)?;
             let _ = coder_store.append_metadata(None, None, Some("coder"));
 
@@ -1889,16 +1915,13 @@ async fn handle_client_message(
             };
 
             // Resolve attached spec documents and convert to markdown
+            let task_prompt = prompt.clone();
             let mut enriched_prompt = prompt;
             if !attachment_ids.is_empty() {
                 let worktrees_root = PathBuf::from(&state.config.storage.worktrees_dir);
                 for attachment_id in &attachment_ids {
-                    if let Ok(record) = files::load_session_file(
-                        &worktrees_root,
-                        &session_id,
-                        attachment_id,
-                    )
-                    .await
+                    if let Ok(record) =
+                        files::load_session_file(&worktrees_root, &session_id, attachment_id).await
                     {
                         if let Ok(bytes) = std::fs::read(&record.absolute_path) {
                             let converted = doc_convert::convert(&bytes, &record.original_name);
@@ -1924,7 +1947,10 @@ async fn handle_client_message(
                                                     }
                                                 }
                                                 Err(e) => {
-                                                    warn!("OCR failed for coder spec {}: {}", record.original_name, e);
+                                                    warn!(
+                                                        "OCR failed for coder spec {}: {}",
+                                                        record.original_name, e
+                                                    );
                                                 }
                                             }
                                             // Clean up the staged PDF (it only needs to
@@ -1932,7 +1958,10 @@ async fn handle_client_message(
                                             let _ = tokio::fs::remove_file(&staged).await;
                                         }
                                         Err(e) => {
-                                            warn!("Failed to stage PDF for coder OCR {}: {}", record.original_name, e);
+                                            warn!(
+                                                "Failed to stage PDF for coder OCR {}: {}",
+                                                record.original_name, e
+                                            );
                                         }
                                     }
                                 }
@@ -1975,6 +2004,7 @@ async fn handle_client_message(
                 session_id.clone(),
                 repo,
                 base_branch,
+                task_prompt,
                 enriched_prompt,
                 token,
                 provider_override,
@@ -2114,6 +2144,10 @@ async fn handle_client_message(
                     j.status = coder::CoderJobStatus::Cancelled;
                 }
             }
+            drop(jobs);
+            if let Err(e) = state.coder_manager.persist_snapshot().await {
+                warn!("failed to persist coder jobs after websocket cancel: {e}");
+            }
         }
         ClientMessage::SteerCoderJob { session_id, text } => {
             // Clarification while running — injected as a user turn at the agent's
@@ -2130,7 +2164,9 @@ async fn handle_client_message(
             let jobs = state.coder_manager.jobs.read().await;
             if let Some(j) = jobs.values().find(|j| j.session_id == session_id) {
                 if let Some(tx) = &j.host_tx {
-                    let _ = tx.send(blazer_core::protocol::HostMessage::UserInputResponse(answer));
+                    let _ = tx.send(blazer_core::protocol::HostMessage::UserInputResponse(
+                        answer,
+                    ));
                 }
             }
         }
@@ -2169,7 +2205,8 @@ async fn handle_client_message(
                 .as_ref()
                 .and_then(|p| agentes::load_project_agent(p));
 
-            let client_has_specified_model = (provider_id.is_some() && !provider_id.as_ref().unwrap().trim().is_empty())
+            let client_has_specified_model = (provider_id.is_some()
+                && !provider_id.as_ref().unwrap().trim().is_empty())
                 || (model.is_some() && !model.as_ref().unwrap().trim().is_empty());
 
             let active_backend = if client_has_specified_model {
@@ -2252,7 +2289,9 @@ async fn handle_client_message(
                         &generated,
                     );
                 }
-                if let Some((session, _)) = load_protocol_session(&session_store_dir, &generated)? {
+                if let Some((session, _)) =
+                    load_protocol_session_with_index_workspace(&session_store_dir, &generated)?
+                {
                     if !session.ephemeral {
                         let _ = tx.send(WsMessage::Text(serde_json::to_string(
                             &ServerMessage::SessionCreated { session },
@@ -2294,9 +2333,8 @@ async fn handle_client_message(
 
             // Determine early whether the agent model has native vision support,
             // so we can route uploaded images accordingly before building the agent.
-            let agent_has_native_vision_early = active_backend
-                .config
-                .vision_supported_for_active_model();
+            let agent_has_native_vision_early =
+                active_backend.config.vision_supported_for_active_model();
 
             let mut effective_attachment_ids = Vec::new();
             // Images destined for direct injection into the first user message when
@@ -2402,7 +2440,8 @@ async fn handle_client_message(
                     .as_ref()
                     .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
                     .unwrap_or_else(|| "{}".to_string());
-                system_prompt = build_builder_system_prompt(&system_prompt, &skill_body, &draft_json);
+                system_prompt =
+                    build_builder_system_prompt(&system_prompt, &skill_body, &draft_json);
             }
 
             // Web chat: ensure an isolated runner workspace for this session (if a
@@ -2580,7 +2619,11 @@ async fn handle_client_message(
             }
             builder =
                 builder.oracle_escalation_threshold(state.config.agent.oracle_escalation_threshold);
-            builder = builder.skills_enabled(if builder_mode { false } else { state.config.agent.skills_enabled });
+            builder = builder.skills_enabled(if builder_mode {
+                false
+            } else {
+                state.config.agent.skills_enabled
+            });
 
             if let Some(workspace_dir) = workspace_dir {
                 let lsp_hook_dir = workspace_dir.clone();
@@ -2852,13 +2895,15 @@ async fn handle_client_message(
                                     resolved_surface,
                                 )
                                 .await;
-                                if let Ok(Some((session, _))) = load_protocol_session(
-                                    &sessions_dir_for_surface(
-                                        &inner_state.config,
-                                        Some(resolved_surface),
-                                    ),
-                                    &inner_sid,
-                                ) {
+                                if let Ok(Some((session, _))) =
+                                    load_protocol_session_with_index_workspace(
+                                        &sessions_dir_for_surface(
+                                            &inner_state.config,
+                                            Some(resolved_surface),
+                                        ),
+                                        &inner_sid,
+                                    )
+                                {
                                     let _ = inner_tx.send(WsMessage::Text(
                                         serde_json::to_string(&ServerMessage::SessionUpdated {
                                             session,
@@ -3016,7 +3061,13 @@ async fn list_github_branches_handler(
 
 async fn list_coder_jobs_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let jobs = state.coder_manager.jobs.read().await;
-    let list: Vec<_> = jobs.values().cloned().collect();
+    let session_dir = sessions_dir_for_surface(&state.config, Some(ClientSurface::Web));
+    let mut jobs_list: Vec<_> = jobs.values().cloned().collect();
+    jobs_list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    let list: Vec<_> = jobs_list
+        .into_iter()
+        .map(|job| coder_job_api_value(job, &session_dir))
+        .collect();
     axum::Json(serde_json::json!({ "jobs": list }))
 }
 
@@ -3026,7 +3077,10 @@ async fn get_coder_job_handler(
 ) -> impl IntoResponse {
     let jobs = state.coder_manager.jobs.read().await;
     match jobs.get(&id) {
-        Some(job) => axum::Json(serde_json::json!(job)).into_response(),
+        Some(job) => {
+            let session_dir = sessions_dir_for_surface(&state.config, Some(ClientSurface::Web));
+            axum::Json(coder_job_api_value(job.clone(), &session_dir)).into_response()
+        }
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -3050,15 +3104,66 @@ async fn cancel_coder_job_handler(
         ) {
             job.status = coder::CoderJobStatus::Cancelled;
         }
+        drop(jobs);
+        if let Err(e) = state.coder_manager.persist_snapshot().await {
+            warn!("failed to persist coder jobs after cancel: {e}");
+        }
         StatusCode::OK.into_response()
     } else {
         StatusCode::NOT_FOUND.into_response()
     }
 }
 
+fn coder_job_api_value(job: coder::CoderJob, session_dir: &std::path::Path) -> serde_json::Value {
+    let mut value = serde_json::to_value(&job).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "agentMessages".to_string(),
+            serde_json::json!(coder_agent_messages_from_session(
+                session_dir,
+                &job.session_id
+            )),
+        );
+    }
+    value
+}
+
+fn coder_agent_messages_from_session(
+    session_dir: &std::path::Path,
+    session_id: &str,
+) -> Vec<String> {
+    let Ok(entries) = blazer_core::load_session_chain(session_dir, session_id) else {
+        return Vec::new();
+    };
+    let mut messages = Vec::new();
+    for entry in entries {
+        match entry {
+            blazer_core::SessionEntry::Assistant {
+                content, thinking, ..
+            } => {
+                if let Some(thinking) = thinking
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    messages.push(format!("<think>{thinking}</think>"));
+                }
+                let content = content.trim();
+                if !content.is_empty() {
+                    messages.push(content.to_string());
+                }
+            }
+            blazer_core::SessionEntry::ToolCall { name, .. } => {
+                messages.push(format!("[tool:{name}]"));
+            }
+            _ => {}
+        }
+    }
+    messages
+}
+
 #[cfg(test)]
 mod project_root_tests {
-    use super::project_root_for_slug;
+    use super::{project_root_for_slug, RemoteToolExecuteRequest};
 
     #[test]
     fn resolves_existing_project_slug() {
@@ -3088,6 +3193,24 @@ mod project_root_tests {
         assert_eq!(project_root_for_slug(root.path(), Some("nope")), None);
         // Unsafe slug (path traversal) -> None even if the path would resolve.
         assert_eq!(project_root_for_slug(root.path(), Some("../etc")), None);
+    }
+
+    #[test]
+    fn remote_tool_execute_request_accepts_snake_case_tool_name() {
+        let request: RemoteToolExecuteRequest = serde_json::from_str(
+            r#"{"tool_name":"artifact_publish","args":{"source_path":"artifacts/hello.html"}}"#,
+        )
+        .unwrap();
+        assert_eq!(request.tool_name, "artifact_publish");
+    }
+
+    #[test]
+    fn remote_tool_execute_request_accepts_camel_case_tool_name() {
+        let request: RemoteToolExecuteRequest = serde_json::from_str(
+            r#"{"toolName":"artifact_publish","args":{"source_path":"artifacts/hello.html"}}"#,
+        )
+        .unwrap();
+        assert_eq!(request.tool_name, "artifact_publish");
     }
 }
 
