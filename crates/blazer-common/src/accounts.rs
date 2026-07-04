@@ -149,7 +149,7 @@ pub fn verify_password(password: &str, phc: &str) -> bool {
 fn gen_jwt_secret() -> String {
     use base64::Engine as _;
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
@@ -195,7 +195,7 @@ fn sha256_hex(s: &str) -> String {
 /// Generate a new API key (the raw secret shown once) and its stored record.
 pub fn generate_api_key(label: &str) -> (String, ApiKeyRecord) {
     let mut bytes = [0u8; 24];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     use base64::Engine as _;
     let raw = format!(
         "{}{}",

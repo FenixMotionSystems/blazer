@@ -4,7 +4,10 @@ use crate::tr;
 pub async fn run_app<B: Backend>(
     terminal: &mut Terminal<B>,
     resume_session_id: Option<String>,
-) -> Result<Option<String>> {
+) -> Result<Option<String>>
+where
+    B::Error: Send + Sync + 'static,
+{
     let mut app = App::new();
 
     // Resume a previous session if requested via --resume <id>

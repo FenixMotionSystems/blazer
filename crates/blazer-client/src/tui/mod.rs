@@ -343,7 +343,7 @@ pub struct App {
     pub(crate) sub_agent_focus: Option<String>, // session_id with keyboard focus in SubAgents grid
     pub(crate) image_preview_cache: Option<(
         String,
-        Box<dyn ratatui_image::protocol::StatefulProtocol>,
+        ratatui_image::protocol::StatefulProtocol,
         u32,
         u32,
     )>,

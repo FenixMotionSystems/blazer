@@ -25,21 +25,21 @@ license = "MIT"
 # balloons after tool-call bursts and never shrinks). Cross-platform.
 mimalloc = "0.1"
 # Async runtime
-tokio = { version = "1.35", features = ["full"] }
-tokio-tungstenite = "0.21"
+tokio = { version = "1.52", features = ["full"] }
+tokio-tungstenite = "0.29"
 futures = "0.3"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-toml = "0.8"
+toml = "1.0"
 serde_yaml = "0.9"
 dotenvy = "0.15"
 
 # WebSocket
-axum = { version = "0.7", features = ["ws", "multipart"] }
-tower = "0.4"
-tower-http = { version = "0.5", features = ["fs", "cors", "trace"] }
+axum = { version = "0.8", features = ["ws", "multipart"] }
+tower = "0.5"
+tower-http = { version = "0.7", features = ["fs", "cors", "trace"] }
 
 # Cancellation
 tokio-util = "0.7"
@@ -48,30 +48,30 @@ tokio-util = "0.7"
 sqlx = { version = "0.8", features = ["runtime-tokio-native-tls", "sqlite"] }
 
 # TUI (client-side)
-ratatui = "0.29"
+ratatui = "0.30"
 crossterm = "0.28"
-ratatui-image = { version = "1.0.5", features = ["crossterm"] }
+ratatui-image = { version = "11", default-features = false, features = ["crossterm", "image-defaults"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 # Filesystem
-walkdir = "2.4"
+walkdir = "2.5"
 ignore = "0.4"
 glob = "0.3"
 
 # Utilities
 anyhow = "1.0"
-thiserror = "1.0"
+thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = { version = "1.6", features = ["v4", "serde"] }
+uuid = { version = "1.20", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 
 # HTTP client (for LLM requests)
-reqwest = { version = "0.12", features = ["json", "stream"] }
-regex = "1.11"
+reqwest = { version = "0.13", features = ["json", "stream", "form"] }
+regex = "1.12"
 
 # OpenAI-compat async client (LM Studio, Ollama, vLLM, llama.cpp /v1, Lemonade…)
-async-openai = { version = "0.33", features = ["chat-completion"] }
+async-openai = { version = "0.41", features = ["chat-completion"] }
 
 # Base64 encoding for image attachments
 base64 = "0.22"
@@ -80,13 +80,13 @@ base64 = "0.22"
 argon2 = "0.5"
 jsonwebtoken = "9"
 sha2 = "0.10"
-rand = "0.8"
+rand = "0.9"
 
 # Tree-sitter (for AST parsing)
 tree-sitter = "0.20"
 
 # Fuzzy search
-nucleo = "0.3"
+nucleo = "0.5"
 
 [profile.release]
 opt-level = 3
@@ -120,4 +120,3 @@ opt-level = 3
 
 [profile.dev.package.ratatui-image]
 opt-level = 3
-

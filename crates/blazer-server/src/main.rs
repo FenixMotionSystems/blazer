@@ -657,7 +657,7 @@ async fn main() -> Result<()> {
     {
         use rand::RngCore;
         let mut bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut bytes);
+        rand::rng().fill_bytes(&mut bytes);
         use base64::Engine as _;
         let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
         std::env::set_var("BLAZER_INTERNAL_TOKEN", token);
@@ -1159,7 +1159,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
         server_version: env!("CARGO_PKG_VERSION").to_string(),
     };
     if let Ok(json) = serde_json::to_string(&welcome) {
-        if let Err(e) = sender.send(WsMessage::Text(json)).await {
+        if let Err(e) = sender.send(WsMessage::Text(json.into())).await {
             warn!("Failed to send welcome: {}", e);
             return;
         }
@@ -1393,7 +1393,7 @@ async fn handle_client_message(
         ClientMessage::Ping => {
             let _ = tx.send(WsMessage::Text(serde_json::to_string(
                 &ServerMessage::Pong,
-            )?));
+            )?.into()));
         }
 
         ClientMessage::StopGeneration => {
@@ -1405,7 +1405,7 @@ async fn handle_client_message(
                 load_protocol_sessions_for_surface_with_index_workspace(&state.config, surface)?;
             let _ = tx.send(WsMessage::Text(serde_json::to_string(
                 &ServerMessage::SessionList { sessions },
-            )?));
+            )?.into()));
         }
 
         ClientMessage::LoadSession { id, surface } => {
@@ -1415,7 +1415,7 @@ async fn handle_client_message(
                         message: format!("Invalid session id '{}'", id),
                         session_id: String::new(),
                     },
-                )?));
+                )?.into()));
                 return Ok(());
             }
             match load_protocol_session_with_index_workspace(
@@ -1425,7 +1425,7 @@ async fn handle_client_message(
                 Some((session, messages)) => {
                     let _ = tx.send(WsMessage::Text(serde_json::to_string(
                         &ServerMessage::SessionLoaded { session, messages },
-                    )?));
+                    )?.into()));
                 }
                 None => {
                     let _ = tx.send(WsMessage::Text(serde_json::to_string(
@@ -1433,7 +1433,7 @@ async fn handle_client_message(
                             message: format!("Session '{}' not found", id),
                             session_id: String::new(),
                         },
-                    )?));
+                    )?.into()));
                 }
             }
         }
@@ -1475,7 +1475,7 @@ async fn handle_client_message(
             {
                 let _ = tx.send(WsMessage::Text(serde_json::to_string(
                     &ServerMessage::SessionCreated { session },
-                )?));
+                )?.into()));
             }
         }
 
@@ -1492,7 +1492,7 @@ async fn handle_client_message(
                         message: format!("Invalid session id '{}'", id),
                         session_id: String::new(),
                     },
-                )?));
+                )?.into()));
                 return Ok(());
             }
             let dir = sessions_dir_for_surface(&state.config, surface);
@@ -1503,7 +1503,7 @@ async fn handle_client_message(
                         message: format!("Session '{}' not found", id),
                         session_id: String::new(),
                     },
-                )?));
+                )?.into()));
                 return Ok(());
             }
 
@@ -1535,7 +1535,7 @@ async fn handle_client_message(
             if let Some((session, _)) = load_protocol_session_with_index_workspace(&dir, &id)? {
                 let _ = tx.send(WsMessage::Text(serde_json::to_string(
                     &ServerMessage::SessionUpdated { session },
-                )?));
+                )?.into()));
             }
         }
 
@@ -1546,7 +1546,7 @@ async fn handle_client_message(
                         message: format!("Invalid session id '{}'", id),
                         session_id: String::new(),
                     },
-                )?));
+                )?.into()));
                 return Ok(());
             }
             let dir = sessions_dir_for_surface(&state.config, surface);
@@ -1559,7 +1559,7 @@ async fn handle_client_message(
             let _ = blazer_core::cleanup_tool_output_session(&id);
             let _ = tx.send(WsMessage::Text(serde_json::to_string(
                 &ServerMessage::SessionDeleted { id },
-            )?));
+            )?.into()));
         }
 
         ClientMessage::InjectUserMessage {
@@ -1601,14 +1601,14 @@ async fn handle_client_message(
                             message: "Agent session ended or channel closed".into(),
                             session_id: String::new(),
                         },
-                    )?));
+                    )?.into()));
                 } else {
                     let _ = tx.send(WsMessage::Text(serde_json::to_string(
                         &ServerMessage::UserMessageInjected {
                             session_id,
                             content,
                         },
-                    )?));
+                    )?.into()));
                 }
             } else {
                 let _ = tx.send(WsMessage::Text(serde_json::to_string(
@@ -1616,7 +1616,7 @@ async fn handle_client_message(
                         message: "No active agent found for this session".into(),
                         session_id: String::new(),
                     },
-                )?));
+                )?.into()));
             }
         }
 
@@ -1643,7 +1643,7 @@ async fn handle_client_message(
                         message: format!("Invalid session id '{}'", session_id),
                         session_id: String::new(),
                     },
-                )?));
+                )?.into()));
                 return Ok(());
             }
             // Use the canonical sessions dir for this surface. Workspace for
@@ -1662,7 +1662,7 @@ async fn handle_client_message(
                         message: format!("Revert falló: {}", msg),
                         session_id: session_id.clone(),
                     },
-                )?));
+                )?.into()));
             } else {
                 if let Ok(mut store) = SessionStore::new_in_dir(&dir, &session_id) {
                     let _ = store.truncate_user_assistant(up_to);
@@ -1675,7 +1675,7 @@ async fn handle_client_message(
                 {
                     let _ = tx.send(WsMessage::Text(serde_json::to_string(
                         &ServerMessage::SessionLoaded { session, messages },
-                    )?));
+                    )?.into()));
                 }
             }
         }
@@ -1779,7 +1779,7 @@ async fn handle_client_message(
                         verification_uri: res.verification_uri,
                         expires_in: res.expires_in,
                     },
-                )?));
+                )?.into()));
 
                 let state_c = Arc::clone(state);
                 let tx_c = tx.clone();
@@ -1800,7 +1800,7 @@ async fn handle_client_message(
                                         serde_json::to_string(&ServerMessage::GithubAuthed {
                                             login: user.login,
                                         })
-                                        .unwrap(),
+                                        .unwrap().into(),
                                     ));
                                 }
                             }
@@ -1811,7 +1811,7 @@ async fn handle_client_message(
                                 serde_json::to_string(&ServerMessage::GithubAuthFailed {
                                     reason: e.to_string(),
                                 })
-                                .unwrap_or_default(),
+                                .unwrap_or_default().into(),
                             ));
                         }
                     }
@@ -1823,7 +1823,7 @@ async fn handle_client_message(
                         message: e.to_string(),
                         session_id: String::new(),
                     },
-                )?));
+                )?.into()));
             }
         },
 
@@ -1831,7 +1831,7 @@ async fn handle_client_message(
             let _ = state.github.write().await.remove_account(&login);
             let _ = tx.send(WsMessage::Text(serde_json::to_string(
                 &ServerMessage::GithubLogout { login },
-            )?));
+            )?.into()));
         }
 
         ClientMessage::GitHubListRepos { login } => {
@@ -1841,7 +1841,7 @@ async fn handle_client_message(
                     Ok(repos) => {
                         let _ = tx.send(WsMessage::Text(serde_json::to_string(
                             &ServerMessage::RepoList { login, repos },
-                        )?));
+                        )?.into()));
                     }
                     Err(e) => {
                         let _ = tx.send(WsMessage::Text(serde_json::to_string(
@@ -1849,7 +1849,7 @@ async fn handle_client_message(
                                 message: e.to_string(),
                                 session_id: String::new(),
                             },
-                        )?));
+                        )?.into()));
                     }
                 }
             }
@@ -1871,7 +1871,7 @@ async fn handle_client_message(
                         message: format!("Invalid session id '{}'", session_id),
                         session_id: String::new(),
                     },
-                )?));
+                )?.into()));
                 return Ok(());
             }
 
@@ -1894,7 +1894,7 @@ async fn handle_client_message(
                         message: "No GitHub account connected. Connect GitHub first.".into(),
                         session_id: session_id.clone(),
                     },
-                )?));
+                )?.into()));
                 return Ok(());
             };
 
@@ -2021,7 +2021,7 @@ async fn handle_client_message(
                             job_id: job_id.clone(),
                             branch: agent_branch.clone(),
                         },
-                    )?));
+                    )?.into()));
 
                     // Spawn forwarding task: relay progress messages to the WS client
                     let tx_fwd = tx.clone();
@@ -2039,7 +2039,7 @@ async fn handle_client_message(
                                             step: String::new(),
                                             message,
                                         })
-                                        .unwrap_or_default(),
+                                        .unwrap_or_default().into(),
                                     ));
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
@@ -2062,7 +2062,7 @@ async fn handle_client_message(
                                                         branch: agent_branch,
                                                     },
                                                 )
-                                                .unwrap_or_default(),
+                                                .unwrap_or_default().into(),
                                             ));
                                         }
                                         Some(coder::CoderJobStatus::Error { message }) => {
@@ -2074,7 +2074,7 @@ async fn handle_client_message(
                                                         message,
                                                     },
                                                 )
-                                                .unwrap_or_default(),
+                                                .unwrap_or_default().into(),
                                             ));
                                         }
                                         Some(coder::CoderJobStatus::Cancelled) => {
@@ -2091,7 +2091,7 @@ async fn handle_client_message(
                                                         branch: agent_branch,
                                                     },
                                                 )
-                                                .unwrap_or_default(),
+                                                .unwrap_or_default().into(),
                                             ));
                                         }
                                         _ => {}
@@ -2112,7 +2112,7 @@ async fn handle_client_message(
                             message: e.to_string(),
                             session_id: String::new(),
                         },
-                    )?));
+                    )?.into()));
                 }
             }
         }
@@ -2288,7 +2288,7 @@ async fn handle_client_message(
                     if !session.ephemeral {
                         let _ = tx.send(WsMessage::Text(serde_json::to_string(
                             &ServerMessage::SessionCreated { session },
-                        )?));
+                        )?.into()));
                     }
                 }
                 agent_session_id = Some(generated);
@@ -2901,7 +2901,7 @@ async fn handle_client_message(
                                         serde_json::to_string(&ServerMessage::SessionUpdated {
                                             session,
                                         })
-                                        .unwrap_or_default(),
+                                        .unwrap_or_default().into(),
                                     ));
                                 }
                             });

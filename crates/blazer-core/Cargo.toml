@@ -28,13 +28,13 @@ mk = { path = "../../../mk", optional = true }
 # Browser automation optional deps
 chromiumoxide = { version = "0.9", optional = true }
 image = { workspace = true, optional = true }
-which = "6"
+which = "8"
 futures = { workspace = true }
 regex = { workspace = true }
 
 
 # Diff computation
-similar = "2.4"
+similar = "3.1"
 
 # Filesystem
 walkdir.workspace = true
@@ -54,10 +54,10 @@ tree-sitter.workspace = true
 nucleo.workspace = true
 
 # Home directory resolution (~/.blazer)
-dirs = "5"
+dirs = "6"
 
 # PTY support for SuperShell
-portable-pty = "0.8"
+portable-pty = "0.9"
 
 # Async traits
 async-trait = "0.1"

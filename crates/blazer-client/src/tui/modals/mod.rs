@@ -2044,16 +2044,9 @@ pub fn render_image_preview_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     let size = f.area();
 
-    // Detect image protocol to determine capabilities.
-    // `from_termios()` is Unix-only (queries the tty via rustix); on Windows fall
-    // back to a sensible default cell size — protocol is overridden below anyway.
-    #[cfg(unix)]
-    let mut picker = match ratatui_image::picker::Picker::from_termios() {
-        Ok(p) => p,
-        Err(_) => ratatui_image::picker::Picker::new((8, 12)),
-    };
-    #[cfg(not(unix))]
-    let mut picker = ratatui_image::picker::Picker::new((8, 12));
+    // Detect image protocol to determine capabilities. The exact protocol is
+    // overridden below, so a stable default font size is enough here.
+    let mut picker = ratatui_image::picker::Picker::halfblocks();
 
     let is_kitty = std::env::var("KITTY_WINDOW_ID").is_ok()
         || std::env::var("KITTY_PID").is_ok()
@@ -2073,12 +2066,12 @@ pub fn render_image_preview_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         };
 
     if is_kitty {
-        picker.protocol_type = ratatui_image::picker::ProtocolType::Kitty;
+        picker.set_protocol_type(ratatui_image::picker::ProtocolType::Kitty);
     } else {
-        picker.protocol_type = ratatui_image::picker::ProtocolType::Halfblocks;
+        picker.set_protocol_type(ratatui_image::picker::ProtocolType::Halfblocks);
     }
 
-    let is_graphical = match picker.protocol_type {
+    let is_graphical = match picker.protocol_type() {
         ratatui_image::picker::ProtocolType::Halfblocks => false,
         _ => true,
     };
@@ -2105,8 +2098,8 @@ pub fn render_image_preview_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let modal_area = if is_graphical {
         if let Some((_, _, img_w, img_h)) = app.image_preview_cache {
             // Calculate a perfect aspect ratio bounding box that fits on screen!
-            let font_w = picker.font_size.0 as f32;
-            let font_h = picker.font_size.1 as f32;
+            let font_w = picker.font_size().width as f32;
+            let font_h = picker.font_size().height as f32;
 
             let cell_w = img_w as f32 / font_w;
             let cell_h = img_h as f32 / font_h;
@@ -2219,7 +2212,7 @@ pub fn render_image_preview_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         );
 
         if img_area.width > 0 && img_area.height > 0 {
-            let widget = ratatui_image::StatefulImage::new(None);
+            let widget = ratatui_image::StatefulImage::new();
             f.render_stateful_widget(widget, img_area, protocol);
         }
     }
