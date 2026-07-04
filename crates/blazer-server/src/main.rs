@@ -920,7 +920,7 @@ async fn main() -> Result<()> {
             "/api/backend/set-model-reasoning-effort",
             post(set_model_reasoning_effort_handler),
         )
-        .route("/api/providers/:id/models", get(provider_models_handler))
+        .route("/api/providers/{id}/models", get(provider_models_handler))
         .route(
             "/api/tools/exa-key",
             get(get_exa_key_handler)
@@ -945,16 +945,16 @@ async fn main() -> Result<()> {
         .route("/api/mcp/config/remove", post(mcp_config_remove_handler))
         .route("/api/mcp/registry", get(mcp_registry_handler))
         .route("/api/mcp/reload", post(mcp_reload_handler))
-        .route("/api/mcp/connect/:name", post(mcp_connect_handler))
-        .route("/api/mcp/disconnect/:name", post(mcp_disconnect_handler))
-        .route("/api/mcp/restart/:name", post(mcp_restart_handler))
+        .route("/api/mcp/connect/{name}", post(mcp_connect_handler))
+        .route("/api/mcp/disconnect/{name}", post(mcp_disconnect_handler))
+        .route("/api/mcp/restart/{name}", post(mcp_restart_handler))
         .route("/api/mcp/resources", get(mcp_resources_handler))
         .route("/api/mcp/prompts", get(mcp_prompts_handler))
         // Session management REST API
         .route("/api/sessions", get(list_sessions_handler))
-        .route("/api/sessions/:id", delete(delete_session_handler))
-        .route("/api/sessions/:id/export", get(export_session_handler))
-        .route("/api/sessions/:id/rename", post(rename_session_handler))
+        .route("/api/sessions/{id}", delete(delete_session_handler))
+        .route("/api/sessions/{id}/export", get(export_session_handler))
+        .route("/api/sessions/{id}/rename", post(rename_session_handler))
         .route(
             "/api/sessions/import",
             // Session archives carry attachments and routinely exceed Axum's 2 MB
@@ -965,7 +965,7 @@ async fn main() -> Result<()> {
         // Memory API (shared memory as virtual remote folder).
         .route("/api/memory", get(memory_api::index_handler))
         .route(
-            "/api/memory/:scope/:name",
+            "/api/memory/{scope}/{name}",
             get(memory_api::get_handler)
                 .put(memory_api::put_handler)
                 .delete(memory_api::delete_handler),
@@ -973,34 +973,34 @@ async fn main() -> Result<()> {
         // Session sync ("git remote for sessions"): per-slug push/pull.
         .route("/api/sync", get(sync::list_slugs_handler))
         .route(
-            "/api/sync/:slug/sessions",
+            "/api/sync/{slug}/sessions",
             get(sync::list_sync_sessions_handler),
         )
         .route(
-            "/api/sync/:slug/push",
+            "/api/sync/{slug}/push",
             post(sync::push_sync_handler).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
         )
-        .route("/api/sync/:slug/pull", get(sync::pull_sync_handler))
+        .route("/api/sync/{slug}/pull", get(sync::pull_sync_handler))
         // Files
         .route(
-            "/api/files/upload/:session_id",
+            "/api/files/upload/{session_id}",
             // Axum's default body limit is 2 MB, so larger attachments (e.g. a
             // 2.5 MB PDF) silently failed while smaller ones worked. Raise it to
             // match the OCR endpoint.
             post(upload_files_handler).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
         )
-        .route("/api/files/:session_id", get(list_files_handler))
+        .route("/api/files/{session_id}", get(list_files_handler))
         .route(
-            "/api/files/download/:session_id/:file_id",
+            "/api/files/download/{session_id}/{file_id}",
             get(download_file_handler),
         )
-        .route("/api/artifacts/:session_id", get(list_artifacts_handler))
+        .route("/api/artifacts/{session_id}", get(list_artifacts_handler))
         .route(
-            "/api/artifacts/publish/:session_id",
+            "/api/artifacts/publish/{session_id}",
             post(publish_artifact_handler),
         )
         .route(
-            "/api/artifacts/download/:session_id/:artifact_id",
+            "/api/artifacts/download/{session_id}/{artifact_id}",
             get(download_artifact_handler),
         )
         .route("/api/fim", post(fim_handler))
@@ -1008,15 +1008,15 @@ async fn main() -> Result<()> {
         .route("/api/github/accounts", get(list_github_accounts_handler))
         .route("/api/github/connect", post(connect_github_handler))
         .route("/api/github/disconnect", post(disconnect_github_handler))
-        .route("/api/github/repos/:login", get(list_github_repos_handler))
+        .route("/api/github/repos/{login}", get(list_github_repos_handler))
         .route(
-            "/api/github/branches/:login/:owner/:repo",
+            "/api/github/branches/{login}/{owner}/{repo}",
             get(list_github_branches_handler),
         )
         // Coder
         .route("/api/coder/jobs", get(list_coder_jobs_handler))
-        .route("/api/coder/jobs/:id", get(get_coder_job_handler))
-        .route("/api/coder/jobs/:id/cancel", post(cancel_coder_job_handler))
+        .route("/api/coder/jobs/{id}", get(get_coder_job_handler))
+        .route("/api/coder/jobs/{id}/cancel", post(cancel_coder_job_handler))
         // Account management (protected: only an authenticated admin can manage keys).
         .route("/api/auth/me", get(auth_me_handler))
         .route("/api/auth/refresh", post(auth_refresh_handler))
@@ -1024,20 +1024,20 @@ async fn main() -> Result<()> {
             "/api/auth/api-keys",
             get(list_api_keys_handler).post(create_api_key_handler),
         )
-        .route("/api/auth/api-keys/:id", delete(delete_api_key_handler))
+        .route("/api/auth/api-keys/{id}", delete(delete_api_key_handler))
         // Agentes — project agent CRUD
         .route(
             "/api/projects",
             get(agentes::list_projects_handler).post(agentes::create_project_handler),
         )
         .route(
-            "/api/projects/:slug/agent",
+            "/api/projects/{slug}/agent",
             get(agentes::get_agent_handler)
                 .put(agentes::put_agent_handler)
                 .delete(agentes::delete_agent_handler),
         )
         .route(
-            "/api/projects/:slug/knowledge",
+            "/api/projects/{slug}/knowledge",
             get(agentes::list_knowledge_handler)
                 // Knowledge docs (PDF/docx/…) routinely exceed Axum's 2 MB default
                 // body cap, which would silently 413 the upload. Match the 128 MB
@@ -1046,17 +1046,17 @@ async fn main() -> Result<()> {
                 .layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
         )
         .route(
-            "/api/projects/:slug/memory",
+            "/api/projects/{slug}/memory",
             get(agentes::list_project_memory_handler),
         )
         .route(
-            "/api/projects/:slug/memory/:name",
+            "/api/projects/{slug}/memory/{name}",
             get(agentes::get_project_memory_file_handler)
                 .put(agentes::put_project_memory_file_handler)
                 .delete(agentes::delete_project_memory_file_handler),
         )
         .route(
-            "/api/projects/:slug/memory/bind",
+            "/api/projects/{slug}/memory/bind",
             post(agentes::bind_project_memory_handler),
         )
         .route(
