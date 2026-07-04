@@ -235,7 +235,7 @@ pub fn apply_selection_highlight(frame: &mut Frame, app: &mut App, theme: &Theme
         let col_to = if row == end.1 { end.0 } else { max_col };
 
         for col in col_from..=col_to {
-            let cell = buffer.get_mut(col, row);
+            let cell = &mut buffer[(col, row)];
             let sym = cell.symbol().to_string();
             text.push_str(if sym.is_empty() || sym == "\0" {
                 " "

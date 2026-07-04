@@ -348,7 +348,6 @@ impl App {
                         let tool_id2 = tool_id.clone();
                         let tool_name2 = tool_name.clone();
                         let args2 = args.clone();
-                        drop(s);
                         self.auto_execute_or_approve_tool(
                             tool_id2,
                             tool_name2,

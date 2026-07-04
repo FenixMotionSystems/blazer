@@ -134,24 +134,6 @@ impl App {
         }
     }
 
-    pub(super) fn should_roll_stream_before_tool(&self) -> bool {
-        self.active_session()
-            .and_then(|s| s.streaming_response.as_ref())
-            .is_some_and(|stream| {
-                !stream.thinking.trim().is_empty() || !stream.content.trim().is_empty()
-            })
-    }
-
-    pub(super) fn should_roll_stream_after_tool_phase(&self) -> bool {
-        self.active_session()
-            .and_then(|s| s.streaming_response.as_ref())
-            .is_some_and(|stream| {
-                !stream.tool_results.is_empty()
-                    && stream.thinking.trim().is_empty()
-                    && stream.content.trim().is_empty()
-            })
-    }
-
     pub(super) fn ensure_tool_entry<'a>(
         stream: &'a mut StreamingResponse,
         tool_id: &str,

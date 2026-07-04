@@ -915,7 +915,6 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 });
             }
             lines.push(option_line);
-            current_y += 1;
 
             // Show text input below when freeform option is selected
             if is_freeform_sel {
@@ -929,7 +928,6 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     Span::styled("     ↳ ", Style::default().fg(theme.warning)),
                     Span::styled(input_display, Style::default().fg(theme.fg)),
                 ]));
-                current_y += 1;
             }
         }
 
@@ -945,7 +943,6 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 .fg(theme.fg_dim)
                 .add_modifier(Modifier::ITALIC),
         )]));
-        current_y += 1;
     }
 
     // Calculate actual visual lines (accounting for wrap)
@@ -972,9 +969,6 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     } else {
         final_scroll = final_scroll.min(max_scroll);
     }
-
-    // Drop session borrow so we can mutably borrow app after rendering
-    drop(session);
 
     f.render_widget(
         Paragraph::new(lines)

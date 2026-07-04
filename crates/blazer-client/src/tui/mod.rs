@@ -80,8 +80,8 @@ use blazer_common::{
 use blazer_common::{expand_env_placeholders, load_dotenv_for_path};
 use blazer_core::lsp::hook::LspDiagnosticsHook;
 use blazer_core::{
-    build_away_summary, estimate_conversation_tokens, load_entries_from_path, now_ts,
-    parse_compaction_output, session_file_path, AgentBuilder, AgentMessage, CommandPriority,
+    build_away_summary, estimate_conversation_tokens, now_ts, parse_compaction_output,
+    AgentBuilder, AgentMessage, CommandPriority,
     CommandQueue, HostMessage, McpToolEntry, PermissionMode, QueuedCommand, SessionEntry,
     SessionIndexEntry, SessionStore, WorkspaceChangeHook, AWAY_SUMMARY_PREFIX, COMPACTION_PROMPT,
     DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
@@ -89,7 +89,7 @@ use blazer_core::{
 use clipboard::{clipboard_has_image, try_copy_to_clipboard, try_paste_from_clipboard};
 use config_paths::{find_client_config_path, find_server_config_path};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use image_utils::is_image_path;
 use ratatui::{backend::Backend, layout::Rect, Terminal};
 use regex::RegexBuilder;
@@ -1508,19 +1508,6 @@ mod session_switch_token_counter_tests {
             app.last_response_tokens_used, 0,
             "stale response-token count from the previous session leaked into the header"
         );
-    }
-}
-
-#[cfg(test)]
-mod server_attachment_tests {
-    use crate::tui::image_utils::images_to_data_urls_sync;
-
-    #[test]
-    fn image_to_data_url_png() {
-        let bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00";
-        let result = images_to_data_urls_sync(&[("/tmp/test.png", bytes)]);
-        assert_eq!(result.len(), 1);
-        assert!(result[0].starts_with("data:image/png;name=test.png;base64,"));
     }
 }
 
