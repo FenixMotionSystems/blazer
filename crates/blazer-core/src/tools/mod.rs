@@ -3,8 +3,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-use crate::tools::bash::PersistentShell;
-
 // Re-export tool types from blazer-common (single source of truth)
 pub use blazer_common::tools::{
     AppSettings, AppToolConfig, BashConfig, BashPermission, PermissionEvaluator, PermissionResult,

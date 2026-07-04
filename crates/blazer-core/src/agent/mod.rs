@@ -35,7 +35,7 @@ use crate::compaction::{
 use crate::hooks::AgentHook;
 use crate::protocol::{AgentMessage, HostMessage, ToolResult};
 
-use types::{AgentConfig, AgentState, ToolApprovalDecision};
+use types::ToolApprovalDecision;
 
 use crate::session::{
     now_ts, session_plans_dir, session_todos_path, workspace_plans_dir, workspace_todos_path,
