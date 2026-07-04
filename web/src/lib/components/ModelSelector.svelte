@@ -210,7 +210,18 @@
       }
 
       manualModel = trimmed;
-      closePanel();
+      // Server mode: stay open instead of auto-closing. The effort row above
+      // the model list is now scoped to this just-applied model — closing
+      // immediately meant the user could never see or set it right after
+      // picking a model, the exact "pick model, then pick effort" flow the
+      // TUI already does. Direct mode has no per-model effort control, so
+      // there's nothing to linger for there.
+      if (isServerMode && reasoningEffortModel) {
+        note = `${copy.modelApplied}: ${formatModelLabel(trimmed)}`;
+        noteKind = 'ok';
+      } else {
+        closePanel();
+      }
     } catch (error) {
       note = (error as Error).message;
       noteKind = 'error';
@@ -347,31 +358,29 @@
           </div>
         </div>
 
-        {#if reasoningEffortModel}
-          <div class="effort-row">
-            <div class="effort-copy">
-              <span class="effort-label">{copy.reasoningEffort}</span>
-              <span class="effort-hint" title={copy.reasoningEffortHint}>{copy.reasoningEffortHint}</span>
-            </div>
-            <div class="effort-select-wrap">
-              <select
-                class="effort-select"
-                value={reasoningEffortValue}
-                disabled={effortBusy}
-                onchange={(event) => void applyReasoningEffort((event.currentTarget as HTMLSelectElement).value)}
-              >
-                <option value="">{copy.reasoningEffortAuto}</option>
-                <option value="none">{copy.reasoningEffortOff}</option>
-                <option value="low">{copy.reasoningEffortLow}</option>
-                <option value="medium">{copy.reasoningEffortMedium}</option>
-                <option value="high">{copy.reasoningEffortHigh}</option>
-              </select>
-              <svg viewBox="0 0 16 16" fill="currentColor" class="effort-select-arr">
-                <path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/>
-              </svg>
-            </div>
+        <div class="effort-row" class:is-visible={!!reasoningEffortModel}>
+          <div class="effort-copy">
+            <span class="effort-label">{copy.reasoningEffort}</span>
+            <span class="effort-hint" title={copy.reasoningEffortHint}>{copy.reasoningEffortHint}</span>
           </div>
-        {/if}
+          <div class="effort-select-wrap">
+            <select
+              class="effort-select"
+              value={reasoningEffortValue}
+              disabled={effortBusy || !reasoningEffortModel}
+              onchange={(event) => void applyReasoningEffort((event.currentTarget as HTMLSelectElement).value)}
+            >
+              <option value="">{copy.reasoningEffortAuto}</option>
+              <option value="none">{copy.reasoningEffortOff}</option>
+              <option value="low">{copy.reasoningEffortLow}</option>
+              <option value="medium">{copy.reasoningEffortMedium}</option>
+              <option value="high">{copy.reasoningEffortHigh}</option>
+            </select>
+            <svg viewBox="0 0 16 16" fill="currentColor" class="effort-select-arr">
+              <path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/>
+            </svg>
+          </div>
+        </div>
 
         <div class="selector-toolbar">
           <input
@@ -741,13 +750,26 @@
 }
 
 .effort-row {
+  /* Always mounted (never behind an {#if}) so it reserves a stable height —
+     same reasoning as .selector-note below: this only becomes populated
+     once activeProvider.activeModel resolves (sync mode/first paint can
+     lag that by a beat), and toggling it in/out of the DOM previously
+     grew the modal after open, recentering it via the overlay's flex
+     centering and shifting rows out from under an in-flight click. */
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 14px;
   padding: 11px 13px;
   border-radius: 16px;
-  border: 1px solid var(--border);
+  border: 1px solid transparent;
+  background: transparent;
+  visibility: hidden;
+}
+
+.effort-row.is-visible {
+  visibility: visible;
+  border-color: var(--border);
   background: rgba(255,255,255,0.02);
 }
 
