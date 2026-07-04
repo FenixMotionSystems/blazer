@@ -1,7 +1,7 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
-  import { conn, directBaseUrl, isServerMode as isServerConnectionMode, persistConfig, probeServer, refreshBackendModels, refreshDirectModels, selectBackend, effectiveServerUrl } from '$lib/stores/connection.svelte';
+  import { conn, directBaseUrl, isServerMode as isServerConnectionMode, persistConfig, probeServer, refreshBackendModels, refreshDirectModels, selectBackend, effectiveServerUrl, updateModelReasoningEffort } from '$lib/stores/connection.svelte';
 
   let { tone = 'chat' }: { tone?: 'chat' | 'coder' } = $props();
 
@@ -13,6 +13,7 @@
   let noteKind = $state<'idle' | 'ok' | 'error'>('idle');
   let localProviderId = $state<string | null>(null);
   let providerMenuOpen = $state(false);
+  let effortBusy = $state(false);
 
   const isServerMode = $derived(isServerConnectionMode(conn.config));
   const copy = $derived(copyFor(app.locale));
@@ -100,6 +101,15 @@
     }
     return directBaseUrl() || copy.noEndpoint;
   });
+
+  // Reasoning effort is scoped to the model actually loaded on the provider
+  // (activeProvider.activeModel), not the localized "Select a model" fallback
+  // `currentModel` can show — a provider like OpenRouter hosts many models
+  // with wildly different effort support, so this is looked up per model.
+  const reasoningEffortModel = $derived(isServerMode ? (activeProvider?.activeModel ?? '') : '');
+  const reasoningEffortValue = $derived(
+    reasoningEffortModel ? (activeProvider?.modelReasoningEfforts?.[reasoningEffortModel] ?? '') : ''
+  );
 
   const availableModels = $derived.by(() => {
     const raw = isServerMode ? (activeProvider?.models ?? []) : conn.directModels;
@@ -209,6 +219,33 @@
     }
   }
 
+  async function applyReasoningEffort(value: string) {
+    const providerId = localProviderId || conn.backend?.activeProviderId;
+    const model = reasoningEffortModel;
+    if (!providerId || !model || effortBusy) return;
+
+    effortBusy = true;
+    note = '';
+    noteKind = 'idle';
+
+    try {
+      await updateModelReasoningEffort(providerId, model, value || undefined);
+      const levelLabels: Record<string, string> = {
+        none: copy.reasoningEffortOff,
+        low: copy.reasoningEffortLow,
+        medium: copy.reasoningEffortMedium,
+        high: copy.reasoningEffortHigh,
+      };
+      note = `${copy.reasoningEffort}: ${levelLabels[value] ?? copy.reasoningEffortAuto}`;
+      noteKind = 'ok';
+    } catch (error) {
+      note = (error as Error).message;
+      noteKind = 'error';
+    } finally {
+      effortBusy = false;
+    }
+  }
+
   function onManualKeydown(event: KeyboardEvent) {
     if (event.key === 'Enter') {
       event.preventDefault();
@@ -309,6 +346,32 @@
             <span class="meta-v">{availableModels.length}</span>
           </div>
         </div>
+
+        {#if reasoningEffortModel}
+          <div class="effort-row">
+            <div class="effort-copy">
+              <span class="effort-label">{copy.reasoningEffort}</span>
+              <span class="effort-hint" title={copy.reasoningEffortHint}>{copy.reasoningEffortHint}</span>
+            </div>
+            <div class="effort-select-wrap">
+              <select
+                class="effort-select"
+                value={reasoningEffortValue}
+                disabled={effortBusy}
+                onchange={(event) => void applyReasoningEffort((event.currentTarget as HTMLSelectElement).value)}
+              >
+                <option value="">{copy.reasoningEffortAuto}</option>
+                <option value="none">{copy.reasoningEffortOff}</option>
+                <option value="low">{copy.reasoningEffortLow}</option>
+                <option value="medium">{copy.reasoningEffortMedium}</option>
+                <option value="high">{copy.reasoningEffortHigh}</option>
+              </select>
+              <svg viewBox="0 0 16 16" fill="currentColor" class="effort-select-arr">
+                <path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/>
+              </svg>
+            </div>
+          </div>
+        {/if}
 
         <div class="selector-toolbar">
           <input
@@ -677,6 +740,79 @@
   to { opacity: 1; transform: translateY(0); }
 }
 
+.effort-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 11px 13px;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: rgba(255,255,255,0.02);
+}
+
+.effort-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.effort-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--text-3);
+}
+
+.effort-hint {
+  font-size: 11px;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.effort-select-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.effort-select {
+  appearance: none;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface-2) 88%, black 12%);
+  color: var(--text);
+  padding: 8px 30px 8px 12px;
+  font: inherit;
+  font-weight: 600;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.effort-select:focus {
+  outline: none;
+  border-color: color-mix(in srgb, var(--accent) 54%, var(--border) 46%);
+  box-shadow: 0 0 0 3px rgba(155, 135, 255, 0.11);
+}
+
+.effort-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.effort-select-arr {
+  position: absolute;
+  right: 11px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 9px;
+  height: 9px;
+  color: var(--text-3);
+  pointer-events: none;
+}
+
 .selector-toolbar {
   display: flex;
   gap: 10px;
@@ -861,5 +997,8 @@
   .refresh-btn,
   .apply-btn { min-height: 42px; }
   .pill-model { max-width: 48vw; }
+  .effort-row { flex-direction: column; align-items: stretch; }
+  .effort-select-wrap,
+  .effort-select { width: 100%; }
 }
 </style>

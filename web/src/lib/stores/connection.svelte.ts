@@ -440,7 +440,6 @@ export async function updateBackendConfig(
     modelName?: string;
     apiKey?: string;
     apiKeyEnv?: string;
-    reasoningEffort?: string;
   },
 ): Promise<void> {
   const baseUrl = serverBaseUrl();
@@ -454,9 +453,6 @@ export async function updateBackendConfig(
   if (patch.modelName?.trim()) payload.modelName = patch.modelName.trim();
   if (patch.apiKey !== undefined) payload.apiKey = patch.apiKey;
   if (patch.apiKeyEnv !== undefined) payload.apiKeyEnv = patch.apiKeyEnv;
-  // Sent verbatim including "none"/"off" so the effort can be cleared, not just
-  // set. The server maps the abstract level per provider (see reasoning.rs).
-  if (patch.reasoningEffort !== undefined) payload.reasoningEffort = patch.reasoningEffort;
 
   const res = await serverFetch(`${baseUrl}/api/backend/update`, {
     method: 'POST',
@@ -470,6 +466,38 @@ export async function updateBackendConfig(
   if (data.error) throw new Error(data.error);
   conn.backend = data;
   await probeServer();
+}
+
+/**
+ * Set (or clear, when `reasoningEffort` is undefined/empty) the reasoning
+ * effort for a single model of a provider. Reasoning effort is stored
+ * per-model on the server (a provider like OpenRouter hosts many models with
+ * wildly different reasoning-effort support), so this is scoped by model
+ * rather than being a flat per-provider patch like `updateBackendConfig`.
+ */
+export async function updateModelReasoningEffort(
+  providerId: string,
+  model: string,
+  reasoningEffort: string | undefined,
+): Promise<void> {
+  const baseUrl = serverBaseUrl();
+  if (!baseUrl || !providerId || !model) return;
+
+  const res = await serverFetch(`${baseUrl}/api/backend/set-model-reasoning-effort`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      providerId,
+      model,
+      reasoningEffort: reasoningEffort || null,
+    }),
+    signal: AbortSignal.timeout(10000),
+  });
+
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json() as BackendState & { error?: string };
+  if (data.error) throw new Error(data.error);
+  conn.backend = data;
 }
 
 export async function addBackendProvider(input: {

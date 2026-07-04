@@ -65,9 +65,11 @@ export interface BackendProvider {
   /** Per-model context window overrides (model id → tokens), as configured on the
    *  server's routing. Optional: absent when the server does not expose it. */
   modelContextSizes?: Record<string, number>;
-  /** Abstract reasoning-effort level for this provider (low|medium|high|none),
-   *  translated per provider server-side. Absent when not set. */
-  reasoningEffort?: string;
+  /** Per-model abstract reasoning-effort level (model id → low|medium|high|none),
+   *  translated per provider server-side. A single provider (e.g. OpenRouter) can
+   *  host many models with wildly different reasoning-effort support, so this is
+   *  keyed per model rather than one flat value for the whole provider. */
+  modelReasoningEfforts?: Record<string, string>;
 }
 
 export interface BackendState {

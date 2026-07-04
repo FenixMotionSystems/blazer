@@ -89,7 +89,7 @@ pub struct BackendProviderView {
     pub models: Vec<String>,
     pub context_size: u32,
     pub model_context_sizes: BTreeMap<String, u32>,
-    pub reasoning_effort: Option<String>,
+    pub model_reasoning_efforts: BTreeMap<String, String>,
     pub vision_supported: bool,
     /// True when ANY of the provider's models supports vision (not just the active
     /// one). Surfaces filter the vision-route provider picker on this.
@@ -203,8 +203,6 @@ pub struct UpdateBackendRequest {
     pub api_key: Option<String>,
     #[serde(default)]
     pub api_key_env: Option<String>,
-    #[serde(default)]
-    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -651,7 +649,7 @@ impl BackendManager {
                 models: runtime.config.advertised_models(),
                 context_size: runtime.config.context_size_for_active_model(),
                 model_context_sizes: runtime.config.model_context_sizes.clone(),
-                reasoning_effort: runtime.config.reasoning_effort.clone(),
+                model_reasoning_efforts: runtime.config.model_reasoning_efforts.clone(),
                 vision_supported: runtime.config.vision_supported_for_active_model(),
                 vision_capable: runtime.config.any_model_supports_vision(),
                 api_key_configured: runtime.config.resolved_api_key().is_some(),
@@ -867,11 +865,6 @@ impl BackendManager {
                 {
                     runtime.config.api_key = Some(key);
                 }
-            }
-
-            if let Some(reasoning_effort) = request.reasoning_effort {
-                let trimmed = reasoning_effort.trim().to_string();
-                runtime.config.reasoning_effort = (!trimmed.is_empty()).then_some(trimmed);
             }
 
             if runtime.config.resolved_api_key().is_none() {
@@ -1210,7 +1203,7 @@ impl BackendManager {
                 max_tokens: 8192,
                 top_p: 0.95,
                 stop_sequences: vec!["<|im_end|>".into()],
-                reasoning_effort: None,
+                model_reasoning_efforts: BTreeMap::new(),
                 vision_supported: false,
             };
 
@@ -1241,7 +1234,7 @@ impl BackendManager {
                 max_tokens: 4096,
                 top_p: 0.95,
                 stop_sequences: vec![],
-                reasoning_effort: None,
+                model_reasoning_efforts: BTreeMap::new(),
                 vision_supported: false,
             }
         };
@@ -1387,6 +1380,57 @@ impl BackendManager {
 
         self.snapshot().await
     }
+
+    /// Set (Some) or clear (None) the reasoning effort for one model of a
+    /// provider, persisting to providers.json and refreshing the runtime so
+    /// resolution picks it up. Mirrors `set_model_context`: a single provider
+    /// (e.g. OpenRouter) hosts many models with different reasoning-effort
+    /// support, so the effort is stored per-model rather than per-provider.
+    pub async fn set_model_reasoning_effort(
+        &self,
+        provider_id: &str,
+        model: &str,
+        reasoning_effort: Option<String>,
+    ) -> Result<BackendStateView> {
+        let model = model.trim();
+        if model.is_empty() {
+            return Err(anyhow!("model is required"));
+        }
+        let reasoning_effort = reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+
+        // Find the provider in memory.
+        let mut config = {
+            let providers = self.providers.read().await;
+            providers
+                .get(provider_id)
+                .map(|rt| rt.config.clone())
+                .ok_or_else(|| anyhow!("provider '{}' not found", provider_id))?
+        };
+
+        // Update the per-model reasoning-effort map.
+        match reasoning_effort {
+            Some(v) => {
+                config.model_reasoning_efforts.insert(model.to_string(), v);
+            }
+            None => {
+                config.model_reasoning_efforts.remove(model);
+            }
+        }
+
+        // Persist + rebuild runtime.
+        persist_provider_config(provider_id, &config)?;
+        let runtime = Self::build_runtime_provider(provider_id, config, &self.auth_namespaces)?;
+        {
+            let mut providers = self.providers.write().await;
+            providers.insert(provider_id.to_string(), runtime);
+        }
+
+        self.snapshot().await
+    }
 }
 
 fn persist_provider_config(id: &str, config: &LlmConfig) -> Result<()> {
@@ -1409,7 +1453,7 @@ fn persist_provider_config(id: &str, config: &LlmConfig) -> Result<()> {
         provider: Some(config.provider.clone()),
         source: Some(source.to_string()),
         context_size: Some(config.context_size_for_active_model()),
-        reasoning_effort: config.reasoning_effort.clone(),
+        model_reasoning_efforts: config.model_reasoning_efforts.clone(),
         vision_supported: Some(config.vision_supported),
         ..Default::default()
     };
@@ -1651,7 +1695,6 @@ mod tests {
                 model_name: Some("beta-model-2".into()),
                 api_key: Some("new-secret".into()),
                 api_key_env: None,
-                reasoning_effort: None,
             })
             .await
             .unwrap();
@@ -1992,7 +2035,7 @@ mod tests {
             models: vec![],
             context_size: 2048,
             model_context_sizes: std::collections::BTreeMap::new(),
-            reasoning_effort: None,
+            model_reasoning_efforts: std::collections::BTreeMap::new(),
             vision_supported: false,
             vision_capable: false,
             api_key_configured: false,
@@ -2062,7 +2105,6 @@ mod tests {
                 model_name: Some("asnife".into()),
                 api_key: None,
                 api_key_env: None,
-                reasoning_effort: None,
             })
             .await
             .unwrap();
@@ -2075,7 +2117,6 @@ mod tests {
                 model_name: Some("alpha-model".into()),
                 api_key: None,
                 api_key_env: None,
-                reasoning_effort: None,
             })
             .await
             .unwrap();
@@ -2130,6 +2171,93 @@ mod tests {
         let view = manager.snapshot().await.unwrap();
         let alpha = view.providers.iter().find(|p| p.id == "alpha").unwrap();
         assert!(alpha.models.contains(&"alpha-model".to_string()));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    // Regression: reasoning effort used to be one flat `Option<String>` per
+    // provider, so a provider hosting many models (e.g. OpenRouter) could not
+    // give each model its own effort even though support/valid ranges differ
+    // wildly per model. This locks in the per-model replacement — mirrors
+    // `set_model_context`'s set/clear/persist shape exactly.
+    #[tokio::test]
+    async fn set_model_reasoning_effort_sets_clears_and_persists_per_model() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-reasoning-effort.json");
+        let auth_path = unique_temp_path("auth-reasoning-effort.json");
+        let routes_path = unique_temp_path("routes-reasoning-effort.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _codex_providers_env = EnvOverride::set("CODEX_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _codex_auth_env = EnvOverride::set("CODEX_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        let manager = BackendManager::new(&config).unwrap();
+
+        // Set the active model's effort.
+        let view = manager
+            .set_model_reasoning_effort("alpha", "alpha-model", Some("high".into()))
+            .await
+            .unwrap();
+        let alpha = view.providers.iter().find(|p| p.id == "alpha").unwrap();
+        assert_eq!(
+            alpha.model_reasoning_efforts.get("alpha-model"),
+            Some(&"high".to_string())
+        );
+
+        // Persisted to providers.json so it survives a restart.
+        let persisted = blazer_common::providers_store::load_at(&providers_path);
+        let alpha_entry = persisted.iter().find(|entry| entry.id == "alpha").unwrap();
+        assert_eq!(
+            alpha_entry.model_reasoning_efforts.get("alpha-model"),
+            Some(&"high".to_string())
+        );
+
+        // A second model on the SAME provider gets its own, independent effort —
+        // exactly what flat per-provider storage could not represent.
+        let view = manager
+            .set_model_reasoning_effort("alpha", "other-model", Some("low".into()))
+            .await
+            .unwrap();
+        let alpha = view.providers.iter().find(|p| p.id == "alpha").unwrap();
+        assert_eq!(
+            alpha.model_reasoning_efforts.get("alpha-model"),
+            Some(&"high".to_string())
+        );
+        assert_eq!(
+            alpha.model_reasoning_efforts.get("other-model"),
+            Some(&"low".to_string())
+        );
+
+        // Clearing one model's effort (None) removes only that entry.
+        let view = manager
+            .set_model_reasoning_effort("alpha", "alpha-model", None)
+            .await
+            .unwrap();
+        let alpha = view.providers.iter().find(|p| p.id == "alpha").unwrap();
+        assert!(!alpha.model_reasoning_efforts.contains_key("alpha-model"));
+        assert_eq!(
+            alpha.model_reasoning_efforts.get("other-model"),
+            Some(&"low".to_string())
+        );
+
+        // Empty model id is rejected.
+        assert!(manager
+            .set_model_reasoning_effort("alpha", "   ", Some("high".into()))
+            .await
+            .is_err());
+
+        // Unknown provider is rejected.
+        assert!(manager
+            .set_model_reasoning_effort("ghost", "alpha-model", Some("high".into()))
+            .await
+            .is_err());
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);

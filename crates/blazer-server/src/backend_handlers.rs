@@ -64,6 +64,15 @@ pub(crate) struct SetModelContextRequest {
     context_tokens: Option<u32>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SetModelReasoningEffortRequest {
+    provider_id: String,
+    model: String,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+}
+
 #[derive(serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ToolSchemaQuery {
@@ -570,6 +579,20 @@ pub(crate) async fn set_model_context_handler(
     match state
         .backend
         .set_model_context(&req.provider_id, &req.model, req.context_tokens)
+        .await
+    {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+pub(crate) async fn set_model_reasoning_effort_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SetModelReasoningEffortRequest>,
+) -> impl IntoResponse {
+    match state
+        .backend
+        .set_model_reasoning_effort(&req.provider_id, &req.model, req.reasoning_effort)
         .await
     {
         Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),

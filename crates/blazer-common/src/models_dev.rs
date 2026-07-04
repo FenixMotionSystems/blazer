@@ -156,7 +156,7 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             max_tokens: None,
             top_p: None,
             stop_sequences: Vec::new(),
-            reasoning_effort: None,
+            model_reasoning_efforts: BTreeMap::new(),
             vision_supported: None,
             model_vision_support,
             model_reasoning_support,

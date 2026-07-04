@@ -152,9 +152,12 @@ pub struct LlmConfig {
     pub max_tokens: u32,
     pub top_p: f32,
     pub stop_sequences: Vec<String>,
-    /// Optional OpenAI-compatible reasoning effort ("low", "medium", "high", "max", ...).
+    /// Per-model reasoning effort ("low", "medium", "high", "none", ...), keyed
+    /// by model id. A single provider (e.g. OpenRouter) hosts many models with
+    /// wildly different reasoning-effort support, so this mirrors
+    /// `model_context_sizes` rather than being one flat provider-wide value.
     #[serde(default)]
-    pub reasoning_effort: Option<String>,
+    pub model_reasoning_efforts: BTreeMap<String, String>,
     /// Set true for vision-capable models (GLM-4V, Gemma3n, Qwen-VL…)
     #[serde(default)]
     pub vision_supported: bool,
@@ -242,8 +245,21 @@ impl LlmConfig {
             .any(|m| Self::lookup_model_value(&self.model_vision_support, m).unwrap_or(false))
     }
 
-    fn lookup_model_value<T: Copy>(values: &BTreeMap<String, T>, model: &str) -> Option<T> {
-        values.get(model).copied().or_else(|| {
+    /// Reasoning effort configured for the active model, if any — looked up in
+    /// `model_reasoning_efforts` the same way `context_size_for_active_model`
+    /// looks up `model_context_sizes`. `None` means "no override"; callers fall
+    /// back to per-model heuristics (see `reasoning_effort_for_model`).
+    pub fn reasoning_effort_for_active_model(&self) -> Option<String> {
+        let model = self
+            .model_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())?;
+        Self::lookup_model_value(&self.model_reasoning_efforts, model)
+    }
+
+    fn lookup_model_value<T: Clone>(values: &BTreeMap<String, T>, model: &str) -> Option<T> {
+        values.get(model).cloned().or_else(|| {
             values.iter().find_map(|(known_model, value)| {
                 let matches = known_model
                     .rsplit_once('/')
@@ -254,7 +270,7 @@ impl LlmConfig {
                             .map(|(_, suffix)| suffix == known_model.as_str())
                     })
                     .unwrap_or(false);
-                matches.then_some(*value)
+                matches.then(|| value.clone())
             })
         })
     }
@@ -309,7 +325,7 @@ impl LlmConfig {
             max_tokens: self.max_tokens,
             top_p: self.top_p,
             stop_sequences: self.stop_sequences.clone(),
-            reasoning_effort: self.reasoning_effort.clone(),
+            reasoning_effort: self.reasoning_effort_for_active_model(),
             vision_supported: self.vision_supported_for_active_model(),
         }
     }
@@ -362,11 +378,16 @@ impl LlmConfig {
             .iter()
             .map(|value| expand_env_placeholders(value))
             .collect();
-        self.reasoning_effort = self
-            .reasoning_effort
-            .take()
-            .map(|value| expand_env_placeholders(&value))
-            .filter(|value| !value.trim().is_empty());
+        self.model_reasoning_efforts = std::mem::take(&mut self.model_reasoning_efforts)
+            .into_iter()
+            .map(|(model, effort)| {
+                (
+                    expand_env_placeholders(&model).trim().to_string(),
+                    expand_env_placeholders(&effort).trim().to_string(),
+                )
+            })
+            .filter(|(model, effort)| !model.is_empty() && !effort.is_empty())
+            .collect();
     }
 
     fn from_catalog_entry(
@@ -395,9 +416,7 @@ impl LlmConfig {
         config.temperature = entry.temperature.unwrap_or(defaults.temperature);
         config.max_tokens = entry.max_tokens.unwrap_or(defaults.max_tokens);
         config.top_p = entry.top_p.unwrap_or(defaults.top_p);
-        config.reasoning_effort = entry
-            .reasoning_effort
-            .or_else(|| defaults.reasoning_effort.clone());
+        config.model_reasoning_efforts = entry.model_reasoning_efforts;
         if !entry.stop_sequences.is_empty() {
             config.stop_sequences = entry.stop_sequences;
         }
@@ -424,7 +443,7 @@ impl Default for LlmConfig {
             max_tokens: 8192,
             top_p: 0.95,
             stop_sequences: vec!["<|im_end|>".into()],
-            reasoning_effort: None,
+            model_reasoning_efforts: BTreeMap::new(),
             vision_supported: true,
         }
     }
@@ -963,6 +982,44 @@ mod tests {
             exa_api_key_env: None,
         };
         assert_eq!(pick_exa_key(None, &tools), None);
+    }
+
+    #[test]
+    fn reasoning_effort_for_active_model_looks_up_per_model_map() {
+        // The bug this replaces: reasoning_effort used to be one flat value per
+        // provider, so a provider hosting many models (OpenRouter) could not
+        // give each model its own effort. Now it's keyed by model id, mirroring
+        // model_context_sizes/context_size_for_active_model exactly.
+        let mut config = LlmConfig {
+            model_name: Some("gpt-5".into()),
+            ..LlmConfig::default()
+        };
+        config
+            .model_reasoning_efforts
+            .insert("gpt-5".into(), "high".into());
+        config
+            .model_reasoning_efforts
+            .insert("gpt-5-mini".into(), "low".into());
+
+        assert_eq!(
+            config.reasoning_effort_for_active_model(),
+            Some("high".into())
+        );
+
+        config.model_name = Some("gpt-5-mini".into());
+        assert_eq!(
+            config.reasoning_effort_for_active_model(),
+            Some("low".into())
+        );
+
+        // A model with no entry in the map gets no override (falls back to
+        // per-model heuristics further down the stack).
+        config.model_name = Some("unmapped-model".into());
+        assert_eq!(config.reasoning_effort_for_active_model(), None);
+
+        // No active model at all → no override either.
+        config.model_name = None;
+        assert_eq!(config.reasoning_effort_for_active_model(), None);
     }
 
     #[test]

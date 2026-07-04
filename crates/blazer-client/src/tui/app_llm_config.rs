@@ -169,6 +169,17 @@ impl App {
             return None;
         }
 
+        let reasoning_effort = connection
+            .reasoning_effort
+            .clone()
+            .or_else(|| {
+                catalog_entry
+                    .as_ref()
+                    .and_then(|entry| entry.model_reasoning_efforts.get(&model).cloned())
+            })
+            .map(|value| expand_env_placeholders(&value))
+            .filter(|value| !value.trim().is_empty());
+
         Some(ResolvedLlmConfig {
             endpoint,
             model,
@@ -182,15 +193,7 @@ impl App {
                         .and_then(|entry| entry.api_key_env.clone())
                 }),
             ),
-            reasoning_effort: connection
-                .reasoning_effort
-                .or_else(|| {
-                    catalog_entry
-                        .as_ref()
-                        .and_then(|entry| entry.reasoning_effort.clone())
-                })
-                .map(|value| expand_env_placeholders(&value))
-                .filter(|value| !value.trim().is_empty()),
+            reasoning_effort,
         })
     }
 

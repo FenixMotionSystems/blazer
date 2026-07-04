@@ -284,8 +284,12 @@ pub struct DirectProviderCatalogEntry {
     pub top_p: Option<f32>,
     #[serde(default)]
     pub stop_sequences: Vec<String>,
+    /// Per-model reasoning effort ("none", "low", "medium", "high", ...), keyed
+    /// by model id. A single provider (e.g. OpenRouter) can host many models
+    /// with wildly different reasoning behavior, so this is per-model rather
+    /// than a single provider-wide value.
     #[serde(default)]
-    pub reasoning_effort: Option<String>,
+    pub model_reasoning_efforts: BTreeMap<String, String>,
     #[serde(default)]
     pub vision_supported: Option<bool>,
     #[serde(default)]
@@ -467,7 +471,7 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             max_tokens: None,
             top_p: None,
             stop_sequences: Vec::new(),
-            reasoning_effort: None,
+            model_reasoning_efforts: BTreeMap::new(),
             vision_supported: None,
             model_vision_support: BTreeMap::new(),
             model_reasoning_support: BTreeMap::new(),
@@ -555,12 +559,17 @@ fn normalize_direct_provider_entry(
         })
         .filter(|(model, _)| !model.is_empty())
         .collect();
-    entry.reasoning_effort = entry
-        .reasoning_effort
-        .take()
-        .map(|value| crate::expand_env_placeholders(&value))
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+    entry.model_reasoning_efforts = entry
+        .model_reasoning_efforts
+        .into_iter()
+        .map(|(model, effort)| {
+            (
+                crate::expand_env_placeholders(&model).trim().to_string(),
+                crate::expand_env_placeholders(&effort).trim().to_string(),
+            )
+        })
+        .filter(|(model, effort)| !model.is_empty() && !effort.is_empty())
+        .collect();
 
     if entry.id.is_empty() || entry.base_url.is_empty() {
         return None;
