@@ -17,15 +17,22 @@ pub struct ProfileEntry {
     pub name: String,
     pub base: String,
     pub provider: Option<String>,
+    /// Pins a specific model within `provider` (V3). None = that provider's
+    /// default model.
+    pub model: Option<String>,
     pub description: Option<String>,
 }
 
-/// Fields gathered from the create form before writing.
+/// Fields gathered from the create/edit form before writing. Also used to
+/// carry the full record read back off disk when opening the editor
+/// (`load_profile_full`), since `ProfileEntry` omits `system_prompt`/
+/// `max_iterations` (not needed for the list view).
 #[derive(Clone, Debug, Default)]
 pub struct NewProfile {
     pub name: String,
     pub base: String,
     pub provider: Option<String>,
+    pub model: Option<String>,
     pub description: Option<String>,
     pub system_prompt: Option<String>,
     pub max_iterations: Option<usize>,
@@ -129,6 +136,22 @@ pub fn validate_profile_name(name: &str, existing: &[String]) -> Result<(), Agen
     Ok(())
 }
 
+/// Same rules as [`validate_profile_name`], but for the profile editor: the
+/// profile being edited keeps its own name out of the collision check, so
+/// saving without renaming doesn't trip "already exists" against itself.
+pub fn validate_profile_name_allow_existing(
+    name: &str,
+    existing: &[String],
+    editing_name: &str,
+) -> Result<(), AgentsConfigError> {
+    let filtered: Vec<String> = existing
+        .iter()
+        .filter(|n| n.as_str() != editing_name)
+        .cloned()
+        .collect();
+    validate_profile_name(name, &filtered)
+}
+
 pub fn validate_base(base: &str) -> Result<(), AgentsConfigError> {
     if base.trim().is_empty() {
         return Err(AgentsConfigError::Validation("Base is required".into()));
@@ -174,6 +197,10 @@ fn profiles_from_doc(doc: &DocumentMut) -> Vec<ProfileEntry> {
             .get("provider")
             .and_then(|i| i.as_str())
             .map(|s| s.to_string());
+        let model = table
+            .get("model")
+            .and_then(|i| i.as_str())
+            .map(|s| s.to_string());
         let description = table
             .get("description")
             .and_then(|i| i.as_str())
@@ -182,6 +209,7 @@ fn profiles_from_doc(doc: &DocumentMut) -> Vec<ProfileEntry> {
             name: name.to_string(),
             base,
             provider,
+            model,
             description,
         });
     }
@@ -195,6 +223,95 @@ pub fn load_profiles_from_path(path: &Path) -> Result<Vec<ProfileEntry>, AgentsC
     }
     let text = std::fs::read_to_string(path)?;
     parse_profiles_from_str(&text)
+}
+
+/// Load the full record for a single profile — including `system_prompt`/
+/// `max_iterations`, which `ProfileEntry` omits since the list view doesn't
+/// need them. Used to prefill the in-TUI editor.
+pub fn load_profile_full(path: &Path, name: &str) -> Result<NewProfile, AgentsConfigError> {
+    if !path.exists() {
+        return Err(AgentsConfigError::NotFound(format!(
+            "config file does not exist: {}",
+            path.display()
+        )));
+    }
+    let text = std::fs::read_to_string(path)?;
+    let doc: DocumentMut = text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| AgentsConfigError::Parse(e.to_string()))?;
+    let agents = match doc.get("agents") {
+        Some(Item::Table(t)) => t,
+        _ => return Err(AgentsConfigError::NotFound(format!("profile '{}' not found", name))),
+    };
+    let table = match agents.get(name) {
+        Some(Item::Table(t)) => t,
+        _ => return Err(AgentsConfigError::NotFound(format!("profile '{}' not found", name))),
+    };
+    let base = table
+        .get("base")
+        .and_then(|i| i.as_str())
+        .unwrap_or("")
+        .to_string();
+    let provider = table
+        .get("provider")
+        .and_then(|i| i.as_str())
+        .map(|s| s.to_string());
+    let model = table
+        .get("model")
+        .and_then(|i| i.as_str())
+        .map(|s| s.to_string());
+    let description = table
+        .get("description")
+        .and_then(|i| i.as_str())
+        .map(|s| s.to_string());
+    let system_prompt = table
+        .get("system_prompt")
+        .and_then(|i| i.as_str())
+        .map(|s| s.to_string());
+    let max_iterations = table
+        .get("max_iterations")
+        .and_then(|i| i.as_integer())
+        .map(|n| n as usize);
+    Ok(NewProfile {
+        name: name.to_string(),
+        base,
+        provider,
+        model,
+        description,
+        system_prompt,
+        max_iterations,
+    })
+}
+
+/// Build the `[agents.<name>]` table contents shared by `append_profile_to_path`
+/// and `update_profile_in_path`.
+fn build_profile_table(profile: &NewProfile) -> Table {
+    let mut profile_table = Table::new();
+    profile_table.insert("base", value(profile.base.clone()));
+    if let Some(provider) = profile.provider.as_ref() {
+        if !provider.trim().is_empty() {
+            profile_table.insert("provider", value(provider.clone()));
+        }
+    }
+    if let Some(model) = profile.model.as_ref() {
+        if !model.trim().is_empty() {
+            profile_table.insert("model", value(model.clone()));
+        }
+    }
+    if let Some(desc) = profile.description.as_ref() {
+        if !desc.trim().is_empty() {
+            profile_table.insert("description", value(desc.clone()));
+        }
+    }
+    if let Some(sp) = profile.system_prompt.as_ref() {
+        if !sp.trim().is_empty() {
+            profile_table.insert("system_prompt", value(sp.clone()));
+        }
+    }
+    if let Some(mx) = profile.max_iterations {
+        profile_table.insert("max_iterations", value(mx as i64));
+    }
+    profile_table
 }
 
 pub fn append_profile_to_path(path: &Path, profile: &NewProfile) -> Result<(), AgentsConfigError> {
@@ -224,27 +341,7 @@ pub fn append_profile_to_path(path: &Path, profile: &NewProfile) -> Result<(), A
     }
 
     let agents = doc["agents"].as_table_mut().expect("agents table");
-    let mut profile_table = Table::new();
-    profile_table.insert("base", value(profile.base.clone()));
-    if let Some(provider) = profile.provider.as_ref() {
-        if !provider.trim().is_empty() {
-            profile_table.insert("provider", value(provider.clone()));
-        }
-    }
-    if let Some(desc) = profile.description.as_ref() {
-        if !desc.trim().is_empty() {
-            profile_table.insert("description", value(desc.clone()));
-        }
-    }
-    if let Some(sp) = profile.system_prompt.as_ref() {
-        if !sp.trim().is_empty() {
-            profile_table.insert("system_prompt", value(sp.clone()));
-        }
-    }
-    if let Some(mx) = profile.max_iterations {
-        profile_table.insert("max_iterations", value(mx as i64));
-    }
-    agents.insert(&profile.name, Item::Table(profile_table));
+    agents.insert(&profile.name, Item::Table(build_profile_table(profile)));
 
     // Ensure parent directory exists.
     if let Some(parent) = path.parent() {
@@ -252,6 +349,54 @@ pub fn append_profile_to_path(path: &Path, profile: &NewProfile) -> Result<(), A
             std::fs::create_dir_all(parent)?;
         }
     }
+    write_atomic(path, &doc.to_string())?;
+    Ok(())
+}
+
+/// Update an existing `[agents.<original_name>]` section in place. Used by the
+/// `[e] edit` flow. `original_name` is excluded from the "already exists"
+/// collision check so keeping the same name (the common case — the TUI editor
+/// treats the name field as read-only) doesn't reject itself. If
+/// `profile.name` differs from `original_name` the old section is removed and
+/// a new one inserted (the editor doesn't currently expose renaming, but this
+/// keeps the function correct if a caller ever does).
+pub fn update_profile_in_path(
+    path: &Path,
+    original_name: &str,
+    profile: &NewProfile,
+) -> Result<(), AgentsConfigError> {
+    if !path.exists() {
+        return Err(AgentsConfigError::NotFound(format!(
+            "config file does not exist: {}",
+            path.display()
+        )));
+    }
+    let existing_text = std::fs::read_to_string(path)?;
+    let mut doc: DocumentMut = existing_text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| AgentsConfigError::Parse(e.to_string()))?;
+
+    let existing_names: Vec<String> = profiles_from_doc(&doc)
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    if !existing_names.iter().any(|n| n == original_name) {
+        return Err(AgentsConfigError::NotFound(format!(
+            "profile '{}' not found",
+            original_name
+        )));
+    }
+    validate_profile_name_allow_existing(&profile.name, &existing_names, original_name)?;
+    validate_base(&profile.base)?;
+
+    let agents = doc["agents"]
+        .as_table_mut()
+        .expect("agents table must exist: original_name was found in profiles_from_doc above");
+    if profile.name != original_name {
+        agents.remove(original_name);
+    }
+    agents.insert(&profile.name, Item::Table(build_profile_table(profile)));
+
     write_atomic(path, &doc.to_string())?;
     Ok(())
 }
@@ -347,6 +492,7 @@ provider = "minimax"
             name: "extra_explore".into(),
             base: "explore".into(),
             provider: Some("openrouter".into()),
+            model: Some("anthropic/claude-sonnet-4".into()),
             description: Some("extra".into()),
             system_prompt: None,
             max_iterations: Some(12),
@@ -362,10 +508,107 @@ provider = "minimax"
         // New profile appended
         assert!(after.contains("extra_explore"));
         assert!(after.contains("max_iterations = 12"));
+        assert!(after.contains("anthropic/claude-sonnet-4"));
 
         let profiles = load_profiles_from_path(&path).unwrap();
         assert_eq!(profiles.len(), 3);
         assert!(profiles.iter().any(|p| p.name == "extra_explore"));
+        let extra = profiles.iter().find(|p| p.name == "extra_explore").unwrap();
+        assert_eq!(extra.model.as_deref(), Some("anthropic/claude-sonnet-4"));
+    }
+
+    #[test]
+    fn load_profile_full_reads_all_fields() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("blazer-server.toml");
+        std::fs::write(&path, SAMPLE_TOML).unwrap();
+
+        let full = load_profile_full(&path, "oracle_deepseek").unwrap();
+        assert_eq!(full.name, "oracle_deepseek");
+        assert_eq!(full.base, "plan");
+        assert_eq!(full.provider.as_deref(), Some("deepseek-v4-flash"));
+        assert_eq!(full.description.as_deref(), Some("Oracle on deepseek"));
+        // Not present in SAMPLE_TOML.
+        assert_eq!(full.model, None);
+        assert_eq!(full.system_prompt, None);
+        assert_eq!(full.max_iterations, None);
+    }
+
+    #[test]
+    fn load_profile_full_missing_profile_errors() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("blazer-server.toml");
+        std::fs::write(&path, SAMPLE_TOML).unwrap();
+
+        let err = load_profile_full(&path, "does_not_exist").unwrap_err();
+        assert!(matches!(err, AgentsConfigError::NotFound(_)));
+    }
+
+    #[test]
+    fn update_profile_in_path_overwrites_fields_keeping_name() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("blazer-server.toml");
+        std::fs::write(&path, SAMPLE_TOML).unwrap();
+
+        let updated = NewProfile {
+            name: "oracle_deepseek".into(),
+            base: "plan".into(),
+            provider: Some("deepseek-v4-flash".into()),
+            model: Some("deepseek-chat".into()),
+            description: Some("Updated description".into()),
+            system_prompt: Some("Be terse.".into()),
+            max_iterations: Some(30),
+        };
+        update_profile_in_path(&path, "oracle_deepseek", &updated).unwrap();
+
+        let profiles = load_profiles_from_path(&path).unwrap();
+        // Same count: no new section, no orphaned old one.
+        assert_eq!(profiles.len(), 2);
+        let p = profiles
+            .iter()
+            .find(|p| p.name == "oracle_deepseek")
+            .unwrap();
+        assert_eq!(p.model.as_deref(), Some("deepseek-chat"));
+        assert_eq!(p.description.as_deref(), Some("Updated description"));
+
+        let full = load_profile_full(&path, "oracle_deepseek").unwrap();
+        assert_eq!(full.system_prompt.as_deref(), Some("Be terse."));
+        assert_eq!(full.max_iterations, Some(30));
+
+        // The other profile and non-agents sections are untouched.
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("swarm_minimax"));
+        assert!(after.contains("[server]"));
+    }
+
+    #[test]
+    fn update_profile_in_path_unknown_name_errors() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("blazer-server.toml");
+        std::fs::write(&path, SAMPLE_TOML).unwrap();
+
+        let updated = NewProfile {
+            name: "does_not_exist".into(),
+            base: "plan".into(),
+            ..Default::default()
+        };
+        let err = update_profile_in_path(&path, "does_not_exist", &updated).unwrap_err();
+        assert!(matches!(err, AgentsConfigError::NotFound(_)));
+    }
+
+    #[test]
+    fn validate_name_allow_existing_permits_same_name() {
+        let existing = vec!["oracle_deepseek".to_string(), "swarm_minimax".to_string()];
+        // Keeping its own name is fine…
+        assert!(
+            validate_profile_name_allow_existing("oracle_deepseek", &existing, "oracle_deepseek")
+                .is_ok()
+        );
+        // …but colliding with a DIFFERENT existing profile is still rejected.
+        assert!(
+            validate_profile_name_allow_existing("swarm_minimax", &existing, "oracle_deepseek")
+                .is_err()
+        );
     }
 
     #[test]

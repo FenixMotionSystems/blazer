@@ -1,5 +1,5 @@
 use crate::tr;
-use crate::tui::agents_config_io::ProfileEntry;
+use crate::tui::agents_config_io::{NewProfile, ProfileEntry};
 use crate::tui::models::*;
 use crate::tui::theme::Theme;
 use crate::tui::tools_ui::ToolModal;
@@ -133,6 +133,7 @@ pub enum AgentFormField {
     Name,
     Base,
     Provider,
+    Model,
     Description,
     SystemPrompt,
     MaxIterations,
@@ -143,6 +144,7 @@ impl AgentFormField {
         AgentFormField::Name,
         AgentFormField::Base,
         AgentFormField::Provider,
+        AgentFormField::Model,
         AgentFormField::Description,
         AgentFormField::SystemPrompt,
         AgentFormField::MaxIterations,
@@ -204,14 +206,34 @@ pub struct AgentNewModal {
     pub provider_index: usize,
     /// First entry is `"(inherit)"` representing None.
     pub provider_options: Vec<String>,
+    /// Provider id -> known models for that provider (from the same cached
+    /// catalog the `/model` picker reads: `ServerBackendProviderView.models`
+    /// in server mode, `DirectProviderCatalogEntry.models` in direct mode).
+    /// Used to build the Model dropdown for whichever provider is selected.
+    pub models_by_provider: Vec<(String, Vec<String>)>,
+    /// Selected index into `current_model_options()` when the selected
+    /// provider has a known model list (dropdown mode).
+    pub model_index: usize,
+    /// Free-typed model name, used when the selected provider has no known
+    /// model list (free-text mode) — see `model_is_dropdown_mode`.
+    pub model_text: String,
     pub description: String,
     pub system_prompt: String,
     pub max_iterations: String,
     pub error: Option<String>,
+    /// `Some(original_name)` when this modal is editing an existing profile
+    /// (opened via `[e]` in the list) rather than creating a new one. The
+    /// name field is read-only in this mode — renaming would mean moving a
+    /// TOML section, which the editor doesn't expose.
+    pub editing: Option<String>,
 }
 
 impl AgentNewModal {
-    pub fn new(base_options: Vec<String>, provider_options: Vec<String>) -> Self {
+    pub fn new(
+        base_options: Vec<String>,
+        provider_options: Vec<String>,
+        models_by_provider: Vec<(String, Vec<String>)>,
+    ) -> Self {
         // Inject "(inherit)" sentinel as provider option #0.
         let mut providers = vec!["(inherit)".to_string()];
         providers.extend(provider_options);
@@ -222,19 +244,73 @@ impl AgentNewModal {
             base_options,
             provider_index: 0,
             provider_options: providers,
+            models_by_provider,
+            model_index: 0,
+            model_text: String::new(),
             description: String::new(),
             system_prompt: String::new(),
             max_iterations: String::new(),
             error: None,
+            editing: None,
         }
+    }
+
+    /// Build a modal prefilled from an existing profile record, for the
+    /// `[e] edit` flow. `base_options`/`provider_options`/`models_by_provider`
+    /// are gathered the same way as for `new` (same catalogs). The Name field
+    /// starts read-only (`editing` is set) and focus starts on Base rather
+    /// than Name.
+    pub fn new_for_edit(
+        base_options: Vec<String>,
+        provider_options: Vec<String>,
+        models_by_provider: Vec<(String, Vec<String>)>,
+        existing: &NewProfile,
+    ) -> Self {
+        let mut m = Self::new(base_options, provider_options, models_by_provider);
+        m.name = existing.name.clone();
+        m.editing = Some(existing.name.clone());
+        m.focused_field = AgentFormField::Base;
+
+        if let Some(pos) = m.base_options.iter().position(|b| b == &existing.base) {
+            m.base_index = pos;
+        }
+        if let Some(provider) = existing.provider.as_deref() {
+            if let Some(pos) = m.provider_options.iter().position(|p| p == provider) {
+                m.provider_index = pos;
+            }
+        }
+        // Model: prefer a dropdown slot matching the existing value; fall
+        // back to free text (covers providers with no cached model list, or
+        // a model that isn't in that list e.g. deprecated/renamed upstream).
+        if let Some(model) = existing.model.as_deref() {
+            let options = m.current_model_options();
+            if let Some(pos) = options.iter().position(|opt| opt == model) {
+                m.model_index = pos;
+            } else {
+                m.model_text = model.to_string();
+            }
+        }
+        m.description = existing.description.clone().unwrap_or_default();
+        m.system_prompt = existing.system_prompt.clone().unwrap_or_default();
+        m.max_iterations = existing
+            .max_iterations
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        m
     }
 
     pub fn focus_next(&mut self) {
         self.focused_field = self.focused_field.next();
+        if self.editing.is_some() && self.focused_field == AgentFormField::Name {
+            self.focused_field = self.focused_field.next();
+        }
     }
 
     pub fn focus_prev(&mut self) {
         self.focused_field = self.focused_field.prev();
+        if self.editing.is_some() && self.focused_field == AgentFormField::Name {
+            self.focused_field = self.focused_field.prev();
+        }
     }
 
     pub fn cycle_dropdown(&mut self, delta: isize) -> bool {
@@ -255,6 +331,22 @@ impl AgentNewModal {
                 let n = self.provider_options.len() as isize;
                 let new = (self.provider_index as isize + delta).rem_euclid(n) as usize;
                 self.provider_index = new;
+                // The model dropdown depends on the selected provider — reset
+                // it so a stale index from the previous provider's option list
+                // doesn't silently point at the wrong model.
+                self.model_index = 0;
+                true
+            }
+            AgentFormField::Model => {
+                let options = self.current_model_options();
+                if options.len() <= 1 {
+                    // Only "(inherit)" available — nothing to cycle; free-text
+                    // entry is the way to set a model for this provider.
+                    return true;
+                }
+                let n = options.len() as isize;
+                let new = (self.model_index as isize + delta).rem_euclid(n) as usize;
+                self.model_index = new;
                 true
             }
             _ => false,
@@ -263,7 +355,16 @@ impl AgentNewModal {
 
     pub fn type_char(&mut self, c: char) {
         match self.focused_field {
-            AgentFormField::Name => self.name.push(c),
+            AgentFormField::Name => {
+                if self.editing.is_none() {
+                    self.name.push(c);
+                }
+            }
+            AgentFormField::Model => {
+                if !self.model_is_dropdown_mode() {
+                    self.model_text.push(c);
+                }
+            }
             AgentFormField::Description => self.description.push(c),
             AgentFormField::SystemPrompt => self.system_prompt.push(c),
             AgentFormField::MaxIterations => {
@@ -278,7 +379,14 @@ impl AgentNewModal {
     pub fn backspace(&mut self) {
         match self.focused_field {
             AgentFormField::Name => {
-                self.name.pop();
+                if self.editing.is_none() {
+                    self.name.pop();
+                }
+            }
+            AgentFormField::Model => {
+                if !self.model_is_dropdown_mode() {
+                    self.model_text.pop();
+                }
             }
             AgentFormField::Description => {
                 self.description.pop();
@@ -304,6 +412,51 @@ impl AgentNewModal {
             None
         } else {
             Some(p.as_str())
+        }
+    }
+
+    /// Model options for the CURRENTLY selected provider: `"(inherit)"` plus
+    /// that provider's known models (empty when the provider has none cached,
+    /// or when provider is `(inherit)` — leaving only the sentinel).
+    pub fn current_model_options(&self) -> Vec<String> {
+        let mut out = vec!["(inherit)".to_string()];
+        if let Some(provider) = self.selected_provider() {
+            if let Some(entry) = self
+                .models_by_provider
+                .iter()
+                .find(|entry| entry.0.as_str() == provider)
+            {
+                out.extend(entry.1.iter().cloned());
+            }
+        }
+        out
+    }
+
+    /// True when the selected provider has a known model list to cycle
+    /// through (Base/Provider-style dropdown). False means the Model field is
+    /// free text instead (see field docs on `model_text`).
+    pub fn model_is_dropdown_mode(&self) -> bool {
+        self.current_model_options().len() > 1
+    }
+
+    /// Returns None for "(inherit)"/empty free text — meaning "use the
+    /// provider's default model".
+    pub fn selected_model(&self) -> Option<String> {
+        if self.model_is_dropdown_mode() {
+            let options = self.current_model_options();
+            let m = options.get(self.model_index)?;
+            if m == "(inherit)" {
+                None
+            } else {
+                Some(m.clone())
+            }
+        } else {
+            let t = self.model_text.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
         }
     }
 }
@@ -1937,7 +2090,7 @@ pub fn render_image_preview_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .map_or(false, |(cached_path, _, _, _)| cached_path == &path);
 
     if !cache_hit {
-        if let Ok(img) = image::io::Reader::open(&path).and_then(|r| {
+        if let Ok(img) = image::ImageReader::open(&path).and_then(|r| {
             r.decode()
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
         }) {
@@ -2255,15 +2408,18 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 .as_deref()
                 .map(|s| format!("provider={}", s))
                 .unwrap_or_else(|| "provider=(inherit)".into());
-            ListItem::new(Line::from(vec![
+            let mut spans = vec![
                 Span::styled(
                     format!("{:<24}", p.name),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(format!(" base={:<10} ", p.base)),
                 Span::raw(provider),
-            ]))
-            .style(row_style)
+            ];
+            if let Some(model) = p.model.as_deref() {
+                spans.push(Span::raw(format!(" model={}", model)));
+            }
+            ListItem::new(Line::from(spans)).style(row_style)
         })
         .collect();
 
@@ -2294,10 +2450,16 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     f.render_widget(Clear, area);
 
+    let is_editing = modal.editing.is_some();
+    let title = if is_editing {
+        " Edit agent profile "
+    } else {
+        " New agent profile "
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .title(" New agent profile ")
+        .title(title)
         .border_style(Style::default().fg(theme.primary));
     f.render_widget(block, area);
 
@@ -2312,6 +2474,7 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             Constraint::Length(3), // Name
             Constraint::Length(3), // Base
             Constraint::Length(3), // Provider
+            Constraint::Length(3), // Model
             Constraint::Length(3), // Description
             Constraint::Length(5), // System prompt (taller)
             Constraint::Length(3), // Max iterations
@@ -2329,12 +2492,19 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             .border_style(Style::default().fg(color))
     }
 
-    // Name
+    // Name — read-only once editing an existing profile (renaming would mean
+    // moving a TOML section, an edge case the editor doesn't handle).
     let name_focus = modal.focused_field == AgentFormField::Name;
+    let name_title = if is_editing {
+        "Name (read-only in edit mode)"
+    } else {
+        "Name (required)"
+    };
+    let name_color = if is_editing { theme.fg_dim } else { theme.fg };
     f.render_widget(
         Paragraph::new(modal.name.as_str())
-            .block(field_block("Name (required)", name_focus, theme))
-            .style(Style::default().fg(theme.fg)),
+            .block(field_block(name_title, name_focus, theme))
+            .style(Style::default().fg(name_color)),
         chunks[0],
     );
 
@@ -2373,13 +2543,38 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         chunks[2],
     );
 
+    // Model — dropdown when the selected provider has a known model list,
+    // otherwise a free-text field (e.g. direct-mode providers whose catalog
+    // entry has never been refreshed against the API).
+    let model_focus = modal.focused_field == AgentFormField::Model;
+    let model_dropdown = modal.model_is_dropdown_mode();
+    let (model_title, model_text) = if model_dropdown {
+        let options = modal.current_model_options();
+        let text = options
+            .get(modal.model_index)
+            .map(|s| format!("< {} >", s))
+            .unwrap_or_else(|| "< (inherit) >".into());
+        ("Model (optional) — ←/→ to cycle", text)
+    } else {
+        (
+            "Model (optional, free text — no known model list for this provider)",
+            modal.model_text.clone(),
+        )
+    };
+    f.render_widget(
+        Paragraph::new(model_text)
+            .block(field_block(model_title, model_focus, theme))
+            .style(Style::default().fg(theme.fg)),
+        chunks[3],
+    );
+
     // Description
     let desc_focus = modal.focused_field == AgentFormField::Description;
     f.render_widget(
         Paragraph::new(modal.description.as_str())
             .block(field_block("Description (optional)", desc_focus, theme))
             .style(Style::default().fg(theme.fg)),
-        chunks[3],
+        chunks[4],
     );
 
     // System prompt
@@ -2389,7 +2584,7 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             .wrap(Wrap { trim: false })
             .block(field_block("System prompt (optional)", sp_focus, theme))
             .style(Style::default().fg(theme.fg)),
-        chunks[4],
+        chunks[5],
     );
 
     // Max iterations
@@ -2402,20 +2597,20 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 theme,
             ))
             .style(Style::default().fg(theme.fg)),
-        chunks[5],
+        chunks[6],
     );
 
     if let Some(err) = modal.error.as_ref() {
         f.render_widget(
             Paragraph::new(err.clone()).style(Style::default().fg(theme.error)),
-            chunks[6],
+            chunks[7],
         );
     }
 
     f.render_widget(
         Paragraph::new("[Tab] next  [Shift+Tab] prev  [Enter] save  [Esc] cancel")
             .style(Style::default().fg(theme.fg_dim)),
-        chunks[7],
+        chunks[8],
     );
 }
 
@@ -2777,7 +2972,6 @@ fn render_sync_sessions_screen(
         ])
         .split(inner);
 
-    let mut y = 2;
     if show_sessions {
         let area = Rect::new(
             chunks[2].x,
@@ -2859,7 +3053,6 @@ fn render_sync_sessions_screen(
             .collect();
         let mut state = ListState::default().with_selected(Some(modal.sessions_cursor));
         f.render_stateful_widget(List::new(items), area, &mut state);
-        y += modal.diff.len() as u16 + 1;
     }
 
     if show_memory {

@@ -164,7 +164,6 @@ pub async fn run_app<B: Backend>(
                     if let Some(s) = app.active_session() {
                         if let Some(a) = s.pending_approvals.first() {
                             let tool_name = a.tool_name.clone();
-                            drop(s);
                             if let Some(sess) = app.active_session_mut() {
                                 sess.session_approved.insert(tool_name);
                             }
@@ -859,13 +858,9 @@ pub async fn run_app<B: Backend>(
                                             continue;
                                         }
                                         if matches!(app.modal.as_ref(), Some(AppModal::AgentsList(_))) {
-                                            // Enter on a selected profile is a no-op for now (edit
-                                            // not yet implemented). Show the status hint.
-                                            if let Some(AppModal::AgentsList(modal)) = app.modal.as_mut() {
-                                                modal.status = Some(
-                                                    "edit not implemented yet — use external editor".into(),
-                                                );
-                                            }
+                                            // Enter on a selected profile opens the in-TUI editor
+                                            // (V4) — same as pressing [e].
+                                            app.open_agent_edit_from_list_selected();
                                             continue;
                                         }
                                         if let Some(AppModal::SwarmSpawnApproval(m)) = app.modal.clone() {

@@ -227,10 +227,16 @@ pub(super) fn build_profile_listing(
     let mut lines = vec!["\n\n---\nAvailable agent profiles (from user config):".to_string()];
     for (name, profile) in profiles {
         let provider_str = profile.provider.as_deref().unwrap_or("default provider");
-        lines.push(format!(
-            "- {} (base: {}, provider: {})",
-            name, profile.base, provider_str
-        ));
+        match profile.model.as_deref() {
+            Some(model) => lines.push(format!(
+                "- {} (base: {}, provider: {}, model: {})",
+                name, profile.base, provider_str, model
+            )),
+            None => lines.push(format!(
+                "- {} (base: {}, provider: {})",
+                name, profile.base, provider_str
+            )),
+        }
     }
     lines.push("\nUse the `profile` field in sub_agent or swarm_spawn to select a profile. Omit to use the default provider.".to_string());
     lines.join("\n")

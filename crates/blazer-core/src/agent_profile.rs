@@ -57,6 +57,11 @@ pub struct UserAgentProfile {
     /// Provider ID from providers.json. None = inherit coordinator's active provider.
     #[serde(default)]
     pub provider: Option<String>,
+    /// Pins a specific model within `provider`. None = use that provider's
+    /// configured default model. Ignored when `provider` is None (inheriting
+    /// the coordinator's provider — there is no catalog entry to override).
+    #[serde(default)]
+    pub model: Option<String>,
     /// Overrides the builtin system prompt. None = use builtin.
     #[serde(default)]
     pub system_prompt: Option<String>,

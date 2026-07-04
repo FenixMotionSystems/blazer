@@ -1,8 +1,9 @@
 //! App-level handlers for the `/agents` modal family.
 
 use super::agents_config_io::{
-    append_profile_to_path, builtin_agent_names, config_path, load_profiles_from_path,
-    remove_profile_from_path, validate_base, validate_profile_name, AgentsConfigError, NewProfile,
+    append_profile_to_path, builtin_agent_names, config_path, load_profile_full,
+    load_profiles_from_path, remove_profile_from_path, update_profile_in_path, validate_base,
+    validate_profile_name, validate_profile_name_allow_existing, AgentsConfigError, NewProfile,
 };
 use super::modals::{AgentNewModal, AgentsListModal, AppModal};
 use super::App;
@@ -29,33 +30,105 @@ impl App {
         self.modal_scroll = 0;
     }
 
-    /// Open the create-profile modal. Looks up builtin agent names and
-    /// the direct-provider catalog so dropdowns are populated.
-    pub(super) fn open_agent_new_from_list(&mut self) {
+    /// Gather base/provider/model options shared by the create and edit forms.
+    /// Only the providers a spawned sub_agent/swarm member can actually resolve
+    /// are offered — NOT the full models.dev catalog (V2). Server mode: the
+    /// server's configured providers; direct mode: user-configured catalog
+    /// entries (exclude models.dev).
+    ///
+    /// V3 adds a per-provider model list, read from the SAME cached catalogs
+    /// the `/model` picker uses (`ServerBackendProviderView.models` /
+    /// `DirectProviderCatalogEntry.models` — see `app_model_picker.rs`)
+    /// rather than issuing a new fetch. When a provider has no cached models
+    /// (e.g. a direct-mode catalog entry that was never refreshed against its
+    /// API), the Model field falls back to free text in the modal — it never
+    /// blocks profile creation.
+    fn agent_form_options(&self) -> (Vec<String>, Vec<String>, Vec<(String, Vec<String>)>) {
         let base_options: Vec<String> = {
             let mut v = builtin_agent_names();
             v.sort();
             v
         };
-        // V2: offer only providers a spawned member can actually resolve — not the
-        // whole models.dev catalog. Server mode: the server's configured providers;
-        // direct mode: user-configured catalog entries (exclude models.dev).
         let is_server = Self::resolved_connection_mode() == "server";
         let server_ids: Vec<String> = self
             .server_backend_state
             .as_ref()
             .map(|s| s.providers.iter().map(|p| p.id.clone()).collect())
             .unwrap_or_default();
+        let server_models: Vec<(String, Vec<String>)> = self
+            .server_backend_state
+            .as_ref()
+            .map(|s| {
+                s.providers
+                    .iter()
+                    .map(|p| (p.id.clone(), p.models.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let cwd = std::env::current_dir().ok();
-        let direct: Vec<(String, Option<String>)> = load_direct_provider_catalog(cwd.as_deref())
-            .into_iter()
-            .map(|e| (e.id, e.source))
+        let direct_entries = load_direct_provider_catalog(cwd.as_deref());
+        let direct: Vec<(String, Option<String>)> = direct_entries
+            .iter()
+            .map(|e| (e.id.clone(), e.source.clone()))
+            .collect();
+        let direct_models: Vec<(String, Vec<String>)> = direct_entries
+            .iter()
+            .filter(|e| e.source.as_deref() != Some("models.dev"))
+            .map(|e| (e.id.clone(), e.models.clone()))
             .collect();
         let provider_options = configured_provider_options(is_server, &server_ids, &direct);
+        let models_by_provider = if is_server { server_models } else { direct_models };
+        (base_options, provider_options, models_by_provider)
+    }
+
+    /// Open the create-profile modal. Looks up builtin agent names and
+    /// the direct-provider catalog so dropdowns are populated.
+    pub(super) fn open_agent_new_from_list(&mut self) {
+        let (base_options, provider_options, models_by_provider) = self.agent_form_options();
         self.modal = Some(AppModal::AgentNew(AgentNewModal::new(
             base_options,
             provider_options,
+            models_by_provider,
         )));
+    }
+
+    /// Open the edit-profile modal for `name`, prefilled from disk (V4).
+    /// Reuses `AgentNewModal` in "edit mode": same struct, rendering, and
+    /// field-cycling as create — just pre-populated, with Name read-only, and
+    /// routed through `update_profile_in_path` on save instead of
+    /// `append_profile_to_path`. On read failure, leaves the list modal open
+    /// with a status message instead of opening a broken editor.
+    pub(super) fn open_agent_edit_from_list(&mut self, name: &str) {
+        let path = config_path();
+        let existing = match load_profile_full(&path, name) {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some(AppModal::AgentsList(modal)) = self.modal.as_mut() {
+                    modal.status = Some(format!("error loading profile '{}': {}", name, e));
+                }
+                return;
+            }
+        };
+        let (base_options, provider_options, models_by_provider) = self.agent_form_options();
+        self.modal = Some(AppModal::AgentNew(AgentNewModal::new_for_edit(
+            base_options,
+            provider_options,
+            models_by_provider,
+            &existing,
+        )));
+    }
+
+    /// Enter-key equivalent of pressing `[e]` on the currently highlighted
+    /// list row. Returns true if there was a selection to act on.
+    pub(super) fn open_agent_edit_from_list_selected(&mut self) -> bool {
+        let Some(AppModal::AgentsList(modal)) = self.modal.as_ref() else {
+            return false;
+        };
+        let Some(name) = modal.selected_name() else {
+            return false;
+        };
+        self.open_agent_edit_from_list(&name);
+        true
     }
 
     /// Move selection in the list modal. Returns true if consumed.
@@ -85,7 +158,7 @@ impl App {
             match key {
                 'n' | 'N' => Some(ListAction::New),
                 'd' | 'D' => modal.selected_name().map(ListAction::DeleteConfirm),
-                'e' | 'E' => Some(ListAction::EditNotImplemented),
+                'e' | 'E' => modal.selected_name().map(ListAction::Edit),
                 _ => None,
             }
         };
@@ -103,11 +176,8 @@ impl App {
                 }
                 true
             }
-            Some(ListAction::EditNotImplemented) => {
-                if let Some(AppModal::AgentsList(modal)) = self.modal.as_mut() {
-                    modal.status =
-                        Some(i18n::t_simple(&self.lang, "agent-edit-not-implemented").to_string());
-                }
+            Some(ListAction::Edit(name)) => {
+                self.open_agent_edit_from_list(&name);
                 true
             }
             None => false,
@@ -169,10 +239,17 @@ impl App {
     /// Validate the form and persist. On success, transitions back to the
     /// list modal with a status message. On failure, stores an error on
     /// the modal and leaves it open. Returns true when handled.
+    ///
+    /// Handles both create (`modal.editing == None`, writes via
+    /// `append_profile_to_path`) and edit (`modal.editing == Some(original
+    /// name)`, writes via `update_profile_in_path`) — V4 repurposes the same
+    /// form and save path for both, differing only in which name-collision
+    /// check and which disk-write function applies.
     pub(super) fn agent_new_save(&mut self) -> bool {
         let Some(AppModal::AgentNew(modal)) = self.modal.as_mut() else {
             return false;
         };
+        let editing = modal.editing.clone();
         // Pull values out into owned types.
         let name = modal.name.trim().to_string();
         let base = modal
@@ -180,6 +257,7 @@ impl App {
             .map(str::to_string)
             .unwrap_or_default();
         let provider = modal.selected_provider().map(str::to_string);
+        let model = modal.selected_model();
         let description = if modal.description.trim().is_empty() {
             None
         } else {
@@ -210,12 +288,19 @@ impl App {
             }
         };
 
-        // Validate first using the existing profiles on disk.
+        // Validate first using the existing profiles on disk. In edit mode the
+        // profile being edited is excluded from the collision check so saving
+        // without renaming (name field is read-only in edit mode) doesn't
+        // reject itself as "already exists".
         let path = config_path();
-        let existing = load_profiles_from_path(&path)
+        let existing_names = load_profiles_from_path(&path)
             .map(|v| v.into_iter().map(|p| p.name).collect::<Vec<_>>())
             .unwrap_or_default();
-        if let Err(e) = validate_profile_name(&name, &existing) {
+        let name_check = match editing.as_deref() {
+            Some(orig) => validate_profile_name_allow_existing(&name, &existing_names, orig),
+            None => validate_profile_name(&name, &existing_names),
+        };
+        if let Err(e) = name_check {
             modal.error = Some(format!("{}", e));
             return true;
         }
@@ -247,21 +332,31 @@ impl App {
             name: name.clone(),
             base,
             provider,
+            model,
             description,
             system_prompt,
             max_iterations,
         };
-        match append_profile_to_path(&path, &new) {
+        let write_result = match editing.as_deref() {
+            Some(orig) => update_profile_in_path(&path, orig, &new),
+            None => append_profile_to_path(&path, &new),
+        };
+        match write_result {
             Ok(()) => {
                 // Build the post-save list modal and message.
                 let profiles = load_profiles_from_path(&path).unwrap_or_default();
                 let selected = profiles.iter().position(|p| p.name == name).unwrap_or(0);
                 let mut list = AgentsListModal::new(profiles);
                 list.selected = selected;
+                let status_key = if editing.is_some() {
+                    "agent-updated"
+                } else {
+                    "agent-created"
+                };
                 list.status = Some(
                     i18n::t(
                         &self.lang,
-                        "agent-created",
+                        status_key,
                         &[("name", &name), ("path", &path.display().to_string())],
                     )
                     .to_string(),
@@ -356,7 +451,7 @@ fn configured_provider_options(
 enum ListAction {
     New,
     DeleteConfirm(String),
-    EditNotImplemented,
+    Edit(String),
 }
 
 #[cfg(test)]
@@ -387,12 +482,14 @@ mod tests {
 
     #[test]
     fn tab_cycles_fields() {
-        let mut m = AgentNewModal::new(vec!["plan".into()], vec!["openai".into()]);
+        let mut m = AgentNewModal::new(vec!["plan".into()], vec!["openai".into()], vec![]);
         assert_eq!(m.focused_field, AgentFormField::Name);
         m.focus_next();
         assert_eq!(m.focused_field, AgentFormField::Base);
         m.focus_next();
         assert_eq!(m.focused_field, AgentFormField::Provider);
+        m.focus_next();
+        assert_eq!(m.focused_field, AgentFormField::Model);
         m.focus_next();
         assert_eq!(m.focused_field, AgentFormField::Description);
         m.focus_next();
@@ -407,9 +504,33 @@ mod tests {
     }
 
     #[test]
+    fn edit_mode_skips_name_in_tab_order() {
+        let existing = NewProfile {
+            name: "oracle".into(),
+            base: "plan".into(),
+            ..Default::default()
+        };
+        let mut m = AgentNewModal::new_for_edit(
+            vec!["plan".into()],
+            vec!["openai".into()],
+            vec![],
+            &existing,
+        );
+        assert_eq!(m.focused_field, AgentFormField::Base);
+        m.focus_prev();
+        // Skips Name and wraps to the last field instead.
+        assert_eq!(m.focused_field, AgentFormField::MaxIterations);
+        m.focus_next();
+        assert_eq!(m.focused_field, AgentFormField::Base);
+    }
+
+    #[test]
     fn dropdown_cycles_only_for_dropdown_fields() {
-        let mut m =
-            AgentNewModal::new(vec!["plan".into(), "execute".into()], vec!["openai".into()]);
+        let mut m = AgentNewModal::new(
+            vec!["plan".into(), "execute".into()],
+            vec!["openai".into()],
+            vec![],
+        );
         m.focused_field = AgentFormField::Name;
         assert!(!m.cycle_dropdown(1));
         m.focused_field = AgentFormField::Base;
@@ -420,15 +541,65 @@ mod tests {
     }
 
     #[test]
+    fn model_dropdown_follows_selected_provider() {
+        let models = vec![
+            ("openai".to_string(), vec!["gpt-4o".to_string(), "gpt-4o-mini".to_string()]),
+            ("anthropic".to_string(), vec!["claude-haiku".to_string()]),
+        ];
+        let mut m = AgentNewModal::new(
+            vec!["plan".into()],
+            vec!["openai".into(), "anthropic".into()],
+            models,
+        );
+        m.focused_field = AgentFormField::Provider;
+        m.cycle_dropdown(1); // "(inherit)" -> "openai"
+        assert_eq!(m.provider_index, 1);
+        assert!(m.model_is_dropdown_mode());
+        assert_eq!(
+            m.current_model_options(),
+            vec![
+                "(inherit)".to_string(),
+                "gpt-4o".to_string(),
+                "gpt-4o-mini".to_string()
+            ]
+        );
+        m.model_index = 1;
+        assert_eq!(m.selected_model().as_deref(), Some("gpt-4o"));
+
+        // Switching provider (via the same cycle path a user drives with
+        // arrow keys) resets the now-stale model index and options.
+        m.cycle_dropdown(1); // "openai" -> "anthropic"
+        assert_eq!(m.provider_index, 2);
+        assert_eq!(m.model_index, 0);
+        assert_eq!(
+            m.current_model_options(),
+            vec!["(inherit)".to_string(), "claude-haiku".to_string()]
+        );
+    }
+
+    #[test]
+    fn model_free_text_when_provider_has_no_known_models() {
+        let mut m = AgentNewModal::new(vec!["plan".into()], vec!["mystery".into()], vec![]);
+        m.provider_index = 1; // "mystery" has no entry in models_by_provider
+        assert!(!m.model_is_dropdown_mode());
+        m.focused_field = AgentFormField::Model;
+        m.type_char('g');
+        m.type_char('p');
+        m.type_char('t');
+        assert_eq!(m.model_text, "gpt");
+        assert_eq!(m.selected_model().as_deref(), Some("gpt"));
+    }
+
+    #[test]
     fn provider_inherit_returns_none() {
-        let m = AgentNewModal::new(vec!["plan".into()], vec!["openai".into()]);
+        let m = AgentNewModal::new(vec!["plan".into()], vec!["openai".into()], vec![]);
         // index 0 == "(inherit)"
         assert!(m.selected_provider().is_none());
     }
 
     #[test]
     fn type_char_routes_to_active_field() {
-        let mut m = AgentNewModal::new(vec!["plan".into()], vec![]);
+        let mut m = AgentNewModal::new(vec!["plan".into()], vec![], vec![]);
         m.focused_field = AgentFormField::Name;
         m.type_char('a');
         m.type_char('b');
@@ -443,6 +614,21 @@ mod tests {
     }
 
     #[test]
+    fn name_is_read_only_in_edit_mode() {
+        let existing = NewProfile {
+            name: "oracle".into(),
+            base: "plan".into(),
+            ..Default::default()
+        };
+        let mut m = AgentNewModal::new_for_edit(vec!["plan".into()], vec![], vec![], &existing);
+        m.focused_field = AgentFormField::Name;
+        m.type_char('x');
+        assert_eq!(m.name, "oracle");
+        m.backspace();
+        assert_eq!(m.name, "oracle");
+    }
+
+    #[test]
     fn list_modal_navigation_bounds() {
         use super::super::agents_config_io::ProfileEntry;
         let mut m = AgentsListModal::new(vec![
@@ -450,12 +636,14 @@ mod tests {
                 name: "a".into(),
                 base: "plan".into(),
                 provider: None,
+                model: None,
                 description: None,
             },
             ProfileEntry {
                 name: "b".into(),
                 base: "plan".into(),
                 provider: None,
+                model: None,
                 description: None,
             },
         ]);
@@ -475,6 +663,7 @@ mod tests {
             name: "ok_profile".into(),
             base: "plan".into(),
             provider: None,
+            model: None,
             description: None,
             system_prompt: None,
             max_iterations: Some(10),

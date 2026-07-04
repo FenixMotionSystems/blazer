@@ -370,6 +370,7 @@ agent-deleted = Profile '{ $name }' deleted
 agent-delete-failed = Delete failed: { $error }
 agent-max-iterations-invalid = Max iterations must be a positive integer
 agent-created = Profile '{ $name }' created at { $path }
+agent-updated = Profile '{ $name }' updated at { $path }
 agent-write-failed = Write failed: { $error }
 
 # ==============================================================================

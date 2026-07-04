@@ -1189,6 +1189,35 @@ impl Agent {
     // SubAgent — spawn a focused child agent session
     // -------------------------------------------------------------------------
 
+    /// Resolve the `LlmProvider` a spawned profile should run on, applying the
+    /// profile's pinned `model` (V3) as an override on top of the catalog entry's
+    /// default model. Shared by `handle_subagent_call` and `handle_swarm_spawn` —
+    /// both had this match duplicated verbatim.
+    ///
+    /// `model` only takes effect when the profile also names an explicit
+    /// `provider`: with no provider the child inherits the coordinator's already-
+    /// built `Arc<dyn LlmProvider>`, which has no `ProviderConfig` left to patch.
+    fn resolve_profile_provider(
+        &self,
+        profile: &crate::UserAgentProfile,
+    ) -> Result<Arc<dyn LlmProvider>, String> {
+        match &profile.provider {
+            Some(pid) => match self.provider_catalog.get(pid) {
+                Some(cfg) => {
+                    let mut cfg = cfg.clone();
+                    if let Some(model) = profile.model.as_deref() {
+                        if !model.trim().is_empty() {
+                            cfg.model_name = Some(model.trim().to_string());
+                        }
+                    }
+                    Ok(blazer_common::llm::create_provider(cfg))
+                }
+                None => Err(format!("provider '{pid}' not found for profile")),
+            },
+            None => Ok(Arc::clone(&self.main_provider)),
+        }
+    }
+
     /// Resolve a child agent's context window. When the child runs a DIFFERENT
     /// model (a profile with its own provider), read THAT model's real window from
     /// the models.dev catalog (a COMMON lookup — works in server mode and in
@@ -1219,16 +1248,9 @@ impl Agent {
             match self.user_profiles.get(pname) {
                 None => return format!("sub_agent: unknown profile '{pname}'"),
                 Some(profile) => {
-                    let provider = match &profile.provider {
-                        Some(pid) => match self.provider_catalog.get(pid) {
-                            Some(cfg) => blazer_common::llm::create_provider(cfg.clone()),
-                            None => {
-                                return format!(
-                                    "sub_agent: provider '{pid}' not found for profile '{pname}'"
-                                )
-                            }
-                        },
-                        None => Arc::clone(&self.main_provider),
+                    let provider = match self.resolve_profile_provider(profile) {
+                        Ok(p) => p,
+                        Err(e) => return format!("sub_agent: {e} (profile '{pname}')"),
                     };
                     (
                         profile.base.clone(),
@@ -1711,16 +1733,9 @@ impl Agent {
             match self.user_profiles.get(pname) {
                 None => return format!("swarm_spawn: unknown profile '{pname}'"),
                 Some(profile) => {
-                    let provider = match &profile.provider {
-                        Some(pid) => match self.provider_catalog.get(pid) {
-                            Some(cfg) => blazer_common::llm::create_provider(cfg.clone()),
-                            None => {
-                                return format!(
-                                    "swarm_spawn: provider '{pid}' not found for profile '{pname}'"
-                                )
-                            }
-                        },
-                        None => Arc::clone(&self.main_provider),
+                    let provider = match self.resolve_profile_provider(profile) {
+                        Ok(p) => p,
+                        Err(e) => return format!("swarm_spawn: {e} (profile '{pname}')"),
                     };
                     (
                         profile.base.clone(),
