@@ -326,7 +326,6 @@ pub struct SnapshotEntry {
 pub struct RevertPickerModal {
     pub snapshots: Vec<SnapshotEntry>,
     pub selected: usize,
-    pub scroll: usize,
     /// `Some(snapshot_id)` when the modal is in the confirmation step.
     pub confirming: Option<String>,
 }
@@ -377,7 +376,6 @@ impl RevertPickerModal {
         Ok(Self {
             snapshots,
             selected: 0,
-            scroll: 0,
             confirming: None,
         })
     }
@@ -2110,7 +2108,6 @@ mod revert_modal_tests {
         RevertPickerModal {
             snapshots,
             selected: 0,
-            scroll: 0,
             confirming: None,
         }
     }
