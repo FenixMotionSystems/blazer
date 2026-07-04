@@ -3211,10 +3211,8 @@ mod project_root_tests {
 
 #[cfg(test)]
 mod meta_parser_tests {
-    use super::{
-        extract_labeled_line, extract_meta_tag, infill_url_from_base, looks_like_title,
-        WorkloadCapability,
-    };
+    use super::{extract_labeled_line, extract_meta_tag, infill_url_from_base, looks_like_title};
+    use crate::backend_handlers::WorkloadCapability;
 
     // What a well-behaved model returns.
     #[test]
