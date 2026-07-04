@@ -207,6 +207,13 @@ async fn search_exa_rest(query: &str, max_results: usize, api_key: &str) -> anyh
             ));
         }
 
+        if let Some(published_date) = result.published_date.as_deref() {
+            let trimmed = published_date.trim();
+            if !trimmed.is_empty() {
+                output.push_str(&format!("   Published: {}\n", trimmed));
+            }
+        }
+
         if let Some(highlights) = &result.highlights {
             for highlight in highlights.iter().take(2) {
                 let trimmed = highlight.trim();
