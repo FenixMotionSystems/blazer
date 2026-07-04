@@ -70,18 +70,24 @@ pub fn apply_reasoning(
             body["chat_template_kwargs"]["enable_thinking"] = json!(enable);
         }
         ReasoningStyle::OpenAi => {
-            if is_disabled(effort) {
+            let level = match effort.map(str::trim) {
+                Some("none") => "none",
+                Some("max") => "high",
+                Some(other) if !other.is_empty() => other,
+                _ => {
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.remove("reasoning_effort");
+                    }
+                    return;
+                }
+            };
+            if level == "auto" || level == "default" {
                 if let Some(obj) = body.as_object_mut() {
                     obj.remove("reasoning_effort");
                 }
                 return;
             }
             // OpenAI tops out at "high"; "max" maps down.
-            let level = match effort.map(str::trim) {
-                Some("max") => "high",
-                Some(other) => other,
-                None => return,
-            };
             body["reasoning_effort"] = json!(level);
         }
         ReasoningStyle::Anthropic => {
@@ -292,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn openai_none_omits_field() {
+    fn openai_none_sends_explicit_none() {
         let mut body = json!({"model": "gpt", "reasoning_effort": "high"});
         apply_reasoning(
             &mut body,
@@ -301,7 +307,7 @@ mod tests {
             &ReasoningCaps::default(),
             4096,
         );
-        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["reasoning_effort"], json!("none"));
     }
 
     #[test]

@@ -901,7 +901,7 @@ impl OpenAiCompatClient {
         // "none" explicitly disables reasoning — don't fall through to model defaults.
         // Empty/absent means "use model defaults".
         match self.config.reasoning_effort.as_deref().map(str::trim) {
-            Some("none") => return None,
+            Some("none") => return Some("none".to_string()),
             Some(v) if !v.is_empty() => return Some(v.to_string()),
             _ => {}
         }
@@ -1492,6 +1492,19 @@ mod openai_compat_tests {
         assert_eq!(
             client.reasoning_effort_for_model("opencode-go/deepseek-v4-flash"),
             Some("max".into())
+        );
+    }
+
+    #[test]
+    fn explicit_none_reasoning_effort_is_preserved() {
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            reasoning_effort: Some("none".into()),
+            ..ProviderConfig::default()
+        });
+
+        assert_eq!(
+            client.reasoning_effort_for_model("opencode-go/deepseek-v4-flash"),
+            Some("none".into())
         );
     }
 
