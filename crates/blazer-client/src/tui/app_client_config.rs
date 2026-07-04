@@ -32,15 +32,15 @@ These extras are additive. Prefer local tools for all file and workspace operati
     }
 
     pub(super) fn load_client_toml_for_write(
-    ) -> std::result::Result<(std::path::PathBuf, CodexClientToml), String> {
+    ) -> std::result::Result<(std::path::PathBuf, BlazerClientToml), String> {
         let path = Self::client_config_path_for_write()?;
         let config = if path.exists() {
             let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            toml::from_str::<CodexClientToml>(&content).map_err(|e| e.to_string())?
+            toml::from_str::<BlazerClientToml>(&content).map_err(|e| e.to_string())?
         } else {
             let current = Self::llm_from_env().ok();
-            CodexClientToml {
-                connection: Some(CodexClientTomlConnection {
+            BlazerClientToml {
+                connection: Some(BlazerClientTomlConnection {
                     mode: Some("direct".into()),
                     provider: Some("custom".into()),
                     auth_namespace: Some("tui".into()),
@@ -67,7 +67,7 @@ These extras are additive. Prefer local tools for all file and workspace operati
 
     pub(super) fn save_client_toml(
         path: &std::path::Path,
-        config: &CodexClientToml,
+        config: &BlazerClientToml,
     ) -> std::result::Result<(), String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -96,7 +96,7 @@ These extras are additive. Prefer local tools for all file and workspace operati
         Self::save_client_toml(&path, &config)
     }
 
-    pub(super) fn apply_connection_runtime_overrides(connection: &CodexClientTomlConnection) {
+    pub(super) fn apply_connection_runtime_overrides(connection: &BlazerClientTomlConnection) {
         if let Some(endpoint) = connection
             .base_url
             .as_deref()
@@ -130,16 +130,16 @@ These extras are additive. Prefer local tools for all file and workspace operati
         mutator: F,
     ) -> std::result::Result<String, String>
     where
-        F: FnOnce(&mut CodexClientTomlConnection),
+        F: FnOnce(&mut BlazerClientTomlConnection),
     {
         let (path, mut config) = Self::load_client_toml_for_write()?;
         let connection = config
             .connection
-            .get_or_insert_with(|| CodexClientTomlConnection {
+            .get_or_insert_with(|| BlazerClientTomlConnection {
                 mode: Some("direct".into()),
                 provider: Some("openai_compat".into()),
                 server_url: Some("http://localhost:8080".into()),
-                ..CodexClientTomlConnection::default()
+                ..BlazerClientTomlConnection::default()
             });
         mutator(connection);
         Self::apply_connection_runtime_overrides(connection);

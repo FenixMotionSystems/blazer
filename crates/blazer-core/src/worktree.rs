@@ -78,7 +78,7 @@ pub enum WorktreeStatus {
     Failed { reason: String },
 }
 
-/// Represents an active git worktree managed by Codex.
+/// Represents an active git worktree managed by Blazer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Worktree {
     /// Branch name, e.g. `"blazer/fix-auth-bug"`.

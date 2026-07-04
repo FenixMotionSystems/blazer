@@ -1663,9 +1663,9 @@ mod tests {
         let auth_path = unique_temp_path("auth.json");
         let routes_path = unique_temp_path("routes.json");
         let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
-        let _codex_providers_env = EnvOverride::set("CODEX_PROVIDERS_FILE", &providers_path);
+        let _blazer_providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
         let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
-        let _codex_auth_env = EnvOverride::set("CODEX_AUTH_FILE", &auth_path);
+        let _blazer_auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
         let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
 
         let mut config = Config::default();
@@ -1755,9 +1755,9 @@ mod tests {
         let auth_path = unique_temp_path("auth-ocr.json");
         let routes_path = unique_temp_path("routes-ocr.json");
         let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
-        let _codex_providers_env = EnvOverride::set("CODEX_PROVIDERS_FILE", &providers_path);
+        let _blazer_providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
         let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
-        let _codex_auth_env = EnvOverride::set("CODEX_AUTH_FILE", &auth_path);
+        let _blazer_auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
         let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
 
         let mut config = Config::default();
@@ -1874,9 +1874,9 @@ mod tests {
         let auth_path = unique_temp_path("auth-ocr-model.json");
         let routes_path = unique_temp_path("routes-ocr-model.json");
         let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
-        let _codex_providers_env = EnvOverride::set("CODEX_PROVIDERS_FILE", &providers_path);
+        let _blazer_providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
         let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
-        let _codex_auth_env = EnvOverride::set("CODEX_AUTH_FILE", &auth_path);
+        let _blazer_auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
         let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
 
         let mut config = Config::default();
@@ -1948,9 +1948,9 @@ mod tests {
         let auth_path = unique_temp_path("auth-routes-reload.json");
         let routes_path = unique_temp_path("routes-reload.json");
         let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
-        let _codex_providers_env = EnvOverride::set("CODEX_PROVIDERS_FILE", &providers_path);
+        let _blazer_providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
         let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
-        let _codex_auth_env = EnvOverride::set("CODEX_AUTH_FILE", &auth_path);
+        let _blazer_auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
         let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
 
         let mut config = Config::default();
@@ -2084,9 +2084,9 @@ mod tests {
         let auth_path = unique_temp_path("auth-remove-model.json");
         let routes_path = unique_temp_path("routes-remove-model.json");
         let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
-        let _codex_providers_env = EnvOverride::set("CODEX_PROVIDERS_FILE", &providers_path);
+        let _blazer_providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
         let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
-        let _codex_auth_env = EnvOverride::set("CODEX_AUTH_FILE", &auth_path);
+        let _blazer_auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
         let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
 
         let mut config = Config::default();
@@ -2149,9 +2149,9 @@ mod tests {
         let auth_path = unique_temp_path("auth-remove-active-model.json");
         let routes_path = unique_temp_path("routes-remove-active-model.json");
         let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
-        let _codex_providers_env = EnvOverride::set("CODEX_PROVIDERS_FILE", &providers_path);
+        let _blazer_providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
         let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
-        let _codex_auth_env = EnvOverride::set("CODEX_AUTH_FILE", &auth_path);
+        let _blazer_auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
         let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
 
         let mut config = Config::default();
@@ -2189,9 +2189,9 @@ mod tests {
         let auth_path = unique_temp_path("auth-reasoning-effort.json");
         let routes_path = unique_temp_path("routes-reasoning-effort.json");
         let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
-        let _codex_providers_env = EnvOverride::set("CODEX_PROVIDERS_FILE", &providers_path);
+        let _blazer_providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
         let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
-        let _codex_auth_env = EnvOverride::set("CODEX_AUTH_FILE", &auth_path);
+        let _blazer_auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
         let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
 
         let mut config = Config::default();

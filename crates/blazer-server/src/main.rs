@@ -737,7 +737,7 @@ async fn main() -> Result<()> {
             provider_kind = %active.config.provider,
             llm_url = %active.config.base_url,
             model = ?active.config.model_name,
-            "Starting Codex Server"
+            "Starting Blazer Server"
         );
     }
     let mut mcp_manager = None;
@@ -1083,7 +1083,7 @@ async fn main() -> Result<()> {
         .layer(cors);
 
     let addr = format!("{}:{}", config.server.host, config.server.port);
-    info!("Codex server listening on {}", addr);
+    info!("Blazer server listening on {}", addr);
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app).await?;

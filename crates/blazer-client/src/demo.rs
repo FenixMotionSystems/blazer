@@ -24,7 +24,7 @@ impl DemoApp {
     fn new() -> Self {
         Self {
             messages: vec![
-                "Welcome to Codex Demo! 🚀".to_string(),
+                "Welcome to Blazer Demo! 🚀".to_string(),
                 "".to_string(),
                 "This is a UI mockup. Type anything to see it rendered.".to_string(),
                 "".to_string(),

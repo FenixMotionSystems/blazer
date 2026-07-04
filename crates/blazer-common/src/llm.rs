@@ -667,7 +667,7 @@ impl Default for ProviderConfig {
     }
 }
 
-/// Normalize a Blazer/Codex server URL into the OpenAI-compatible relay base
+/// Normalize a Blazer server URL into the OpenAI-compatible relay base
 /// URL exposed by `blazer-server`.
 ///
 /// Local surfaces such as the TUI and FenixPad embed `blazer-core` directly but
