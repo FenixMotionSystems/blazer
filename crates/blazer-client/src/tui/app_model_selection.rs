@@ -97,12 +97,14 @@ impl App {
                         .providers
                         .iter()
                         .find(|provider| provider.id == state.active_provider_id)
-                        .and_then(|provider| provider.reasoning_effort.clone())
+                        .and_then(|provider| provider.reasoning_effort_for_active_model())
                         .unwrap_or_else(|| "auto".into());
+                    let model = state.active_model.clone().unwrap_or_default();
                     format!(
-                        "Reasoning effort actual: {}  ·  provider: {}",
+                        "Reasoning effort actual: {}  ·  provider: {}  ·  modelo: {}",
                         current,
-                        Self::server_provider_display_name(&state)
+                        Self::server_provider_display_name(&state),
+                        model
                     )
                 }
                 Err(error) => format!("No se pudo leer el effort del server: {}", error),
@@ -166,43 +168,53 @@ impl App {
         match Self::resolved_connection_mode().as_str() {
             "server" => {
                 let server_url = Self::resolved_server_url();
-                let active_provider_id = self
+                let state_for_lookup = self
                     .server_backend_state
-                    .as_ref()
-                    .map(|state| state.active_provider_id.clone())
-                    .or_else(|| {
-                        self.refresh_server_backend_state()
-                            .ok()
-                            .map(|state| state.active_provider_id)
-                    });
+                    .clone()
+                    .or_else(|| self.refresh_server_backend_state().ok());
+                let active_provider_id =
+                    state_for_lookup.as_ref().map(|state| state.active_provider_id.clone());
+                let active_model = state_for_lookup.as_ref().and_then(|state| {
+                    state
+                        .providers
+                        .iter()
+                        .find(|provider| provider.id == state.active_provider_id)
+                        .and_then(|provider| provider.active_model.clone())
+                        .or_else(|| state.active_model.clone())
+                });
 
-                match active_provider_id {
-                    Some(provider_id) => match Self::update_server_backend_reasoning_effort(
-                        &server_url,
-                        &provider_id,
-                        effort.as_deref(),
-                    ) {
-                        Ok(updated) => {
-                            self.update_server_backend_cache(updated.clone());
-                            let base = format!(
-                                "Reasoning effort activo: {}  ·  provider: {}",
-                                label,
-                                Self::server_provider_display_name(&updated)
-                            );
-                            if let Some(warn) = provider_warning {
-                                format!("{}{}", base, warn)
-                            } else {
-                                base
+                match (active_provider_id, active_model) {
+                    (Some(provider_id), Some(model)) if !model.trim().is_empty() => {
+                        match Self::update_server_backend_reasoning_effort(
+                            &server_url,
+                            &provider_id,
+                            &model,
+                            effort.as_deref(),
+                        ) {
+                            Ok(updated) => {
+                                self.update_server_backend_cache(updated.clone());
+                                let base = format!(
+                                    "Reasoning effort activo: {}  ·  provider: {}  ·  modelo: {}",
+                                    label,
+                                    Self::server_provider_display_name(&updated),
+                                    model
+                                );
+                                if let Some(warn) = provider_warning {
+                                    format!("{}{}", base, warn)
+                                } else {
+                                    base
+                                }
+                            }
+                            Err(error) => {
+                                format!(
+                                    "No se pudo cambiar el reasoning effort en el server: {}",
+                                    error
+                                )
                             }
                         }
-                        Err(error) => {
-                            format!(
-                                "No se pudo cambiar el reasoning effort en el server: {}",
-                                error
-                            )
-                        }
-                    },
-                    None => "No se pudo resolver el provider activo del server.".into(),
+                    }
+                    (Some(_), _) => "No hay un modelo activo en el server para este provider.".into(),
+                    (None, _) => "No se pudo resolver el provider activo del server.".into(),
                 }
             }
             _ => match self.update_client_connection(|connection| {

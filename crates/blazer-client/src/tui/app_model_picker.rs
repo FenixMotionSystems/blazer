@@ -202,6 +202,24 @@ impl App {
         self.close_modal();
         let message = self.set_model_for_current_connection(&model);
         self.push_system_message(message);
+
+        // Opencode-style follow-up: right after picking a model in server mode,
+        // immediately prompt for that model's reasoning effort instead of
+        // leaving it as a fully separate `/effort` command. Server-relay only:
+        // reasoning effort is resolved per (provider, model) on the server, so
+        // this only makes sense once the server has confirmed the new active
+        // model. Direct mode keeps its flat `[connection] reasoning_effort`
+        // override, set explicitly via `/effort` — a single static endpoint
+        // doesn't need the extra step every model switch.
+        let model_selection_confirmed = self
+            .server_backend_state
+            .as_ref()
+            .and_then(|state| state.active_model.as_deref())
+            .is_some_and(|active| active == model);
+        if Self::resolved_connection_mode() == "server" && model_selection_confirmed {
+            let hint = self.open_effort_picker();
+            self.push_system_message(hint);
+        }
         true
     }
 }

@@ -35,25 +35,25 @@ pub struct PendingUserQuestion {
 }
 
 #[derive(Deserialize)]
-pub struct CodexServerToml {
-    pub llm: Option<CodexServerTomlLlm>,
-    pub backend: Option<CodexServerTomlBackend>,
-    pub providers: Option<BTreeMap<String, CodexServerTomlLlm>>,
+pub struct BlazerServerToml {
+    pub llm: Option<BlazerServerTomlLlm>,
+    pub backend: Option<BlazerServerTomlBackend>,
+    pub providers: Option<BTreeMap<String, BlazerServerTomlLlm>>,
     #[serde(default)]
-    pub agent: CodexServerTomlAgent,
+    pub agent: BlazerServerTomlAgent,
     /// User-defined agent profiles from [agents.*] TOML sections.
     #[serde(default)]
     pub agents: BTreeMap<String, blazer_core::UserAgentProfile>,
 }
 
 #[derive(Deserialize, Default)]
-pub struct CodexServerTomlAgent {
+pub struct BlazerServerTomlAgent {
     #[serde(default)]
     pub generation: blazer_core::UserAgentGenerationConfig,
 }
 
 #[derive(Deserialize)]
-pub struct CodexServerTomlLlm {
+pub struct BlazerServerTomlLlm {
     pub provider: Option<String>,
     pub base_url: Option<String>,
     pub model_name: Option<String>,
@@ -64,23 +64,28 @@ pub struct CodexServerTomlLlm {
     pub model_context_sizes: BTreeMap<String, u32>,
     pub api_key: Option<String>,
     pub api_key_env: Option<String>,
-    pub reasoning_effort: Option<String>,
+    /// Per-model reasoning effort, keyed by model id — mirrors
+    /// `model_context_sizes` and the server-side `LlmConfig.model_reasoning_efforts`
+    /// migration (a `[providers.x]` TOML block can define several models, each
+    /// with its own effort). Looked up by the active model, same as context sizes.
+    #[serde(default)]
+    pub model_reasoning_efforts: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
-pub struct CodexServerTomlBackend {
+pub struct BlazerServerTomlBackend {
     pub active_provider: Option<String>,
     pub auth_namespace: Option<String>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
-pub struct CodexClientToml {
-    pub connection: Option<CodexClientTomlConnection>,
-    pub workspace: Option<CodexClientTomlWorkspace>,
+pub struct BlazerClientToml {
+    pub connection: Option<BlazerClientTomlConnection>,
+    pub workspace: Option<BlazerClientTomlWorkspace>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
-pub struct CodexClientTomlConnection {
+pub struct BlazerClientTomlConnection {
     pub mode: Option<String>,
     pub provider: Option<String>,
     pub auth_namespace: Option<String>,
@@ -95,6 +100,13 @@ pub struct CodexClientTomlConnection {
     /// "openai" (default) | "anthropic"
     pub api_format: Option<String>,
     /// OpenAI-compatible reasoning effort ("low", "medium", "high", "max", ...).
+    /// Intentionally FLAT (not a per-model map like the server's
+    /// `model_reasoning_efforts`): a direct-mode `[connection]` block is one
+    /// static endpoint pointed at one model at a time, so a single override is
+    /// still the right shape here. Per-model catalog efforts (for the direct
+    /// provider catalog, which DOES list many models) are looked up separately
+    /// in `llm_config_from_client_toml` and only fall back to this flat field
+    /// when unset.
     pub reasoning_effort: Option<String>,
     /// Remote session-sync slug this project is linked to (the "git remote" for
     /// sessions). Set with `/link <slug>`; used by `/sync` to push/pull.
@@ -106,7 +118,7 @@ pub struct CodexClientTomlConnection {
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
-pub struct CodexClientTomlWorkspace {}
+pub struct BlazerClientTomlWorkspace {}
 
 #[derive(Clone, Debug)]
 pub struct ResolvedLlmConfig {
@@ -128,8 +140,13 @@ pub struct ServerBackendProviderView {
     pub context_size: Option<u32>,
     #[serde(default)]
     pub model_context_sizes: BTreeMap<String, u32>,
+    /// Per-model reasoning effort, keyed by model id (server's
+    /// `BackendProviderView.model_reasoning_efforts`, JSON key
+    /// `modelReasoningEfforts`). A single provider (e.g. OpenRouter) hosts many
+    /// models with wildly different reasoning-effort support, so this mirrors
+    /// `model_context_sizes` rather than being one flat provider-wide value.
     #[serde(default)]
-    pub reasoning_effort: Option<String>,
+    pub model_reasoning_efforts: BTreeMap<String, String>,
     /// True when the provider's ACTIVE model supports vision.
     #[serde(default)]
     pub vision_supported: bool,
@@ -154,6 +171,48 @@ pub struct ServerBackendProviderView {
 
 pub fn default_true() -> bool {
     true
+}
+
+/// Look up a per-model value with a provider-namespace-aware fallback: exact
+/// match first, then match by suffix after the last `/` on either side (handles
+/// "opencode-go/model" vs "model"). Mirrors
+/// `blazer_server::config::LlmConfig::lookup_model_value` so the client resolves
+/// per-model maps (context sizes, reasoning efforts) the same way the server does.
+pub(crate) fn lookup_model_value<T: Clone>(values: &BTreeMap<String, T>, model: &str) -> Option<T> {
+    values.get(model).cloned().or_else(|| {
+        values.iter().find_map(|(known_model, value)| {
+            let matches = known_model
+                .rsplit_once('/')
+                .map(|(_, suffix)| suffix == model)
+                .or_else(|| {
+                    model
+                        .rsplit_once('/')
+                        .map(|(_, suffix)| suffix == known_model.as_str())
+                })
+                .unwrap_or(false);
+            matches.then(|| value.clone())
+        })
+    })
+}
+
+impl ServerBackendProviderView {
+    /// Reasoning effort configured for a specific model of this provider —
+    /// looked up in `model_reasoning_efforts` (per-model, mirrors
+    /// `model_context_sizes`). `None` means "no override" (provider/model
+    /// default applies).
+    pub fn reasoning_effort_for_model(&self, model: &str) -> Option<String> {
+        let model = model.trim();
+        if model.is_empty() {
+            return None;
+        }
+        lookup_model_value(&self.model_reasoning_efforts, model)
+    }
+
+    /// Reasoning effort for the provider's currently ACTIVE model.
+    pub fn reasoning_effort_for_active_model(&self) -> Option<String> {
+        let model = self.active_model.as_deref()?;
+        self.reasoning_effort_for_model(model)
+    }
 }
 
 #[derive(Clone, Deserialize, Debug)]
@@ -380,7 +439,7 @@ mode = "server"
 [workspace]
 max_context_tokens = 262144
 "#;
-        let parsed: super::CodexClientToml = toml::from_str(toml).expect("legacy config must load");
+        let parsed: super::BlazerClientToml = toml::from_str(toml).expect("legacy config must load");
         assert!(parsed.connection.is_some());
     }
 }

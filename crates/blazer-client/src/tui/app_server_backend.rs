@@ -520,27 +520,36 @@ impl App {
         })
     }
 
+    /// Set (or clear, when `reasoning_effort` is `None`) the reasoning effort for
+    /// one model of a provider. Reasoning effort is stored per-model on the
+    /// server (a provider like OpenRouter hosts many models with wildly
+    /// different reasoning-effort support), so this hits the dedicated
+    /// `/api/backend/set-model-reasoning-effort` endpoint scoped by `model` —
+    /// NOT the flat `/api/backend/update` route, which has no reasoning-effort
+    /// field at all since tonight's per-model migration.
     pub(super) fn update_server_backend_reasoning_effort(
         server_url: &str,
         provider_id: &str,
+        model: &str,
         reasoning_effort: Option<&str>,
     ) -> std::result::Result<ServerBackendStateView, String> {
         let lang = i18n::resolve_lang();
         let base = Self::server_http_base_url(server_url);
         let provider_id = provider_id.trim().to_string();
+        let model = model.trim().to_string();
         let reasoning_effort = reasoning_effort
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .unwrap_or("")
-            .to_string();
+            .map(str::to_string);
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async move {
                 let payload = serde_json::json!({
                     "providerId": provider_id,
+                    "model": model,
                     "reasoningEffort": reasoning_effort,
                 });
                 let res = Self::server_http_client()
-                    .post(format!("{}/api/backend/update", base))
+                    .post(format!("{}/api/backend/set-model-reasoning-effort", base))
                     .json(&payload)
                     .send()
                     .await

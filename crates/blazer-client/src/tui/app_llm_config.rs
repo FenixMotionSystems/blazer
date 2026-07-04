@@ -29,7 +29,7 @@ impl App {
     pub(super) fn llm_config_from_toml(path: &std::path::Path) -> Option<ResolvedLlmConfig> {
         load_dotenv_for_path(path.parent());
         let content = std::fs::read_to_string(path).ok()?;
-        let config: CodexServerToml = toml::from_str(&content).ok()?;
+        let config: BlazerServerToml = toml::from_str(&content).ok()?;
 
         if let Some(cfg) = Self::llm_config_from_multi_provider(&config) {
             return Some(cfg);
@@ -48,19 +48,20 @@ impl App {
         if endpoint.is_empty() || model.is_empty() {
             return None;
         }
+        let reasoning_effort = crate::tui::models::lookup_model_value(&llm.model_reasoning_efforts, &model)
+            .map(|value| expand_env_placeholders(&value))
+            .filter(|value| !value.trim().is_empty());
+
         Some(ResolvedLlmConfig {
             endpoint,
             model,
             api_key: Self::resolve_api_key(None, Some("tui"), llm.api_key, llm.api_key_env),
-            reasoning_effort: llm
-                .reasoning_effort
-                .map(|value| expand_env_placeholders(&value))
-                .filter(|value| !value.trim().is_empty()),
+            reasoning_effort,
         })
     }
 
     pub(super) fn llm_config_from_multi_provider(
-        config: &CodexServerToml,
+        config: &BlazerServerToml,
     ) -> Option<ResolvedLlmConfig> {
         let providers = config.providers.as_ref()?;
         if providers.is_empty() {
@@ -105,6 +106,11 @@ impl App {
             return None;
         }
 
+        let reasoning_effort =
+            crate::tui::models::lookup_model_value(&provider.model_reasoning_efforts, &model)
+                .map(|value| expand_env_placeholders(&value))
+                .filter(|value| !value.trim().is_empty());
+
         Some(ResolvedLlmConfig {
             endpoint,
             model,
@@ -118,18 +124,14 @@ impl App {
                 provider.api_key.clone(),
                 provider.api_key_env.clone(),
             ),
-            reasoning_effort: provider
-                .reasoning_effort
-                .clone()
-                .map(|value| expand_env_placeholders(&value))
-                .filter(|value| !value.trim().is_empty()),
+            reasoning_effort,
         })
     }
 
     pub(super) fn llm_config_from_client_toml(path: &std::path::Path) -> Option<ResolvedLlmConfig> {
         load_dotenv_for_path(path.parent());
         let content = std::fs::read_to_string(path).ok()?;
-        let config: CodexClientToml = toml::from_str(&content).ok()?;
+        let config: BlazerClientToml = toml::from_str(&content).ok()?;
         let connection = config.connection?;
         let mode = connection
             .mode
@@ -287,16 +289,16 @@ impl App {
     }
 
     pub(super) fn current_client_connection(
-    ) -> std::result::Result<CodexClientTomlConnection, String> {
+    ) -> std::result::Result<BlazerClientTomlConnection, String> {
         let (_, config) = Self::load_client_toml_for_write()?;
         Ok(config
             .connection
-            .unwrap_or_else(|| CodexClientTomlConnection {
+            .unwrap_or_else(|| BlazerClientTomlConnection {
                 mode: Some("direct".into()),
                 provider: Some("custom".into()),
                 auth_namespace: Some("tui".into()),
                 server_url: Some("http://localhost:8080".into()),
-                ..CodexClientTomlConnection::default()
+                ..BlazerClientTomlConnection::default()
             }))
     }
 
@@ -354,7 +356,7 @@ impl App {
         std::fs::read_to_string(path)
             .ok()
             .and_then(|content| {
-                toml::from_str::<crate::tui::models::CodexServerToml>(&content).ok()
+                toml::from_str::<crate::tui::models::BlazerServerToml>(&content).ok()
             })
             .map(|parsed| {
                 let mut gen = parsed.agent.generation;
