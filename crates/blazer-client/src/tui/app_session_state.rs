@@ -304,17 +304,18 @@ impl App {
         // `/sync folders` works without a linked slug — uses the cached listing.
         if sub == "folders" {
             if self.sync_folders.is_empty() {
-                self.push_system_message(
-                    "No hay carpetas en el server. Empuja sesiones con /sync push <slug> all."
-                        .to_string(),
-                );
+                self.push_system_message(tr!(self, "sync-folders-empty").to_string());
             } else {
-                let mut lines = vec![format!(
-                    "Carpetas en el server ({}):",
-                    self.sync_folders.len()
-                )];
+                let mut lines =
+                    vec![
+                        tr!(self, "sync-folders-header", count = self.sync_folders.len())
+                            .to_string(),
+                    ];
                 for f in self.sync_folders.iter().take(50) {
-                    lines.push(format!("  • {}  ({} sesiones)", f.slug, f.sessions));
+                    lines.push(
+                        tr!(self, "sync-folders-item", slug = f.slug, count = f.sessions)
+                            .to_string(),
+                    );
                 }
                 self.push_system_message(lines.join("\n"));
             }
@@ -325,9 +326,7 @@ impl App {
             .ok()
             .and_then(|connection| connection.sync_slug)
         else {
-            self.push_system_message(
-                "No hay slug vinculado. Usa /link <slug> para enlazar este proyecto a un grupo de sesiones del server.".to_string(),
-            );
+            self.push_system_message(tr!(self, "sync-no-slug").to_string());
             return;
         };
         let url = Self::resolved_server_url();
@@ -352,27 +351,41 @@ impl App {
         match sub {
             "list" => {
                 match Self::sync_list_request(&url, &slug).await {
-                    Ok(sessions) if sessions.is_empty() => self.push_system_message(format!(
-                        "El slug remoto '{}' no tiene sesiones todavía. Usa /sync push all para subir las locales.",
-                        slug
-                    )),
+                    Ok(sessions) if sessions.is_empty() => self
+                        .push_system_message(tr!(self, "sync-list-empty", slug = slug).to_string()),
                     Ok(sessions) => {
-                        let mut lines =
-                            vec![format!("Sesiones remotas en '{}' ({}):", slug, sessions.len())];
+                        let mut lines = vec![tr!(
+                            self,
+                            "sync-list-header",
+                            slug = slug,
+                            count = sessions.len()
+                        )
+                        .to_string()];
                         for s in sessions.iter().take(50) {
                             let id = s.get("id").and_then(|v| v.as_str()).unwrap_or("?");
                             let title = s
                                 .get("title")
                                 .and_then(|v| v.as_str())
                                 .filter(|t| !t.is_empty())
-                                .unwrap_or("(sin título)");
+                                .map(|t| t.to_string())
+                                .unwrap_or_else(|| tr!(self, "sync-untitled").to_string());
                             let size = s.get("sizeBytes").and_then(|v| v.as_u64()).unwrap_or(0);
-                            lines.push(format!("  • {}  {}  ({} KB)", id, title, (size / 1024).max(1)));
+                            lines.push(
+                                tr!(
+                                    self,
+                                    "sync-list-item",
+                                    id = id,
+                                    title = title,
+                                    size = (size / 1024).max(1)
+                                )
+                                .to_string(),
+                            );
                         }
-                        lines.push("Uso: /sync pull <ids|all> · /sync push <ids|all>".to_string());
+                        lines.push(tr!(self, "sync-list-usage").to_string());
                         self.push_system_message(lines.join("\n"));
                     }
-                    Err(e) => self.push_system_message(format!("No se pudo listar el sync: {}", e)),
+                    Err(e) => self
+                        .push_system_message(tr!(self, "sync-list-error", error = e).to_string()),
                 }
             }
             "pull" => {
@@ -380,7 +393,7 @@ impl App {
                 match Self::sync_pull(&url, &slug, selection.as_deref()).await {
                     Ok(bytes) => match crate::tui::session_sync::extract_bundle(&dir, &bytes) {
                         Ok(ids) if ids.is_empty() => {
-                            self.push_system_message("No llegó ninguna sesión.".to_string())
+                            self.push_system_message(tr!(self, "sync-pull-empty").to_string())
                         }
                         Ok(ids) => {
                             let mut pulled = Vec::new();
@@ -390,16 +403,23 @@ impl App {
                                 );
                                 pulled.push(id.as_str());
                             }
-                            self.push_system_message(format!(
-                                "Pull OK de '{}': {} sesión(es) traida(s) a local ({}). Ábrelas con /sessions.",
-                                slug,
-                                pulled.len(),
-                                pulled.join(", ")
-                            ));
+                            self.push_system_message(
+                                tr!(
+                                    self,
+                                    "sync-pull-success",
+                                    slug = slug,
+                                    count = pulled.len(),
+                                    ids = pulled.join(", ")
+                                )
+                                .to_string(),
+                            );
                         }
-                        Err(e) => self.push_system_message(format!("Pull falló al desempacar: {}", e)),
+                        Err(e) => self.push_system_message(
+                            tr!(self, "sync-pull-unpack-error", error = e).to_string(),
+                        ),
                     },
-                    Err(e) => self.push_system_message(format!("Pull falló: {}", e)),
+                    Err(e) => self
+                        .push_system_message(tr!(self, "sync-pull-error", error = e).to_string()),
                 }
             }
             "push" => {
@@ -413,7 +433,7 @@ impl App {
                         .collect(),
                 };
                 if ids.is_empty() {
-                    self.push_system_message("No hay sesiones locales que enviar.".to_string());
+                    self.push_system_message(tr!(self, "sync-push-empty").to_string());
                     return;
                 }
                 // Show what we're about to push (with titles if available)
@@ -421,16 +441,26 @@ impl App {
                     let index = blazer_core::load_session_index_in_dir(&dir).unwrap_or_default();
                     let mut preview = Vec::new();
                     for id in &ids {
-                        let label = index.iter()
+                        let label = index
+                            .iter()
                             .find(|e| &e.id == id)
                             .and_then(|e| e.title.as_deref())
-                            .unwrap_or("(sin título)");
-                        preview.push(format!("  • {}  {}", id, label));
+                            .map(|t| t.to_string())
+                            .unwrap_or_else(|| tr!(self, "sync-untitled").to_string());
+                        preview.push(
+                            tr!(self, "sync-push-preview-item", id = id, label = label).to_string(),
+                        );
                     }
-                    self.push_system_message(format!(
-                        "Empujando {} sesión(es) a '{}':\n{}\nProcesando...",
-                        ids.len(), slug, preview.join("\n")
-                    ));
+                    self.push_system_message(
+                        tr!(
+                            self,
+                            "sync-push-preview",
+                            count = ids.len(),
+                            slug = slug,
+                            list = preview.join("\n")
+                        )
+                        .to_string(),
+                    );
                 }
                 match crate::tui::session_sync::build_bundle(&dir, &ids) {
                     Ok(bundle) => match Self::sync_push(&url, &slug, bundle).await {
@@ -440,48 +470,64 @@ impl App {
                                 .filter_map(|o| {
                                     if o.get("result").and_then(|r| r.as_str()) == Some("written") {
                                         o.get("id").and_then(|v| v.as_str())
-                                    } else { None }
+                                    } else {
+                                        None
+                                    }
                                 })
                                 .collect();
                             let skipped_older: Vec<&str> = outcomes
                                 .iter()
                                 .filter_map(|o| {
-                                    if o.get("result").and_then(|r| r.as_str()) == Some("skipped_older") {
+                                    if o.get("result").and_then(|r| r.as_str())
+                                        == Some("skipped_older")
+                                    {
                                         o.get("id").and_then(|v| v.as_str())
-                                    } else { None }
+                                    } else {
+                                        None
+                                    }
                                 })
                                 .collect();
                             let unchanged: usize = outcomes
                                 .iter()
-                                .filter(|o| o.get("result").and_then(|r| r.as_str()) == Some("unchanged"))
+                                .filter(|o| {
+                                    o.get("result").and_then(|r| r.as_str()) == Some("unchanged")
+                                })
                                 .count();
-                            let mut msg = format!(
-                                "Push OK a '{}': {} escritas, {} sin cambios, {} más antiguas (de {} enviadas).",
-                                slug,
-                                written.len(),
-                                unchanged,
-                                skipped_older.len(),
-                                outcomes.len()
-                            );
+                            let mut msg = tr!(
+                                self,
+                                "sync-push-success",
+                                slug = slug,
+                                written = written.len(),
+                                unchanged = unchanged,
+                                skipped = skipped_older.len(),
+                                total = outcomes.len()
+                            )
+                            .to_string();
                             if !skipped_older.is_empty() {
-                                msg.push_str(&format!(
-                                    "\nConflictos (servidor más reciente): {}",
-                                    skipped_older.join(", ")
-                                ));
+                                msg.push_str(
+                                    &tr!(
+                                        self,
+                                        "sync-push-conflicts",
+                                        ids = skipped_older.join(", ")
+                                    )
+                                    .to_string(),
+                                );
                             }
                             self.push_system_message(msg);
                             // Refresh folder listing since push may have created a new folder.
                             self.refresh_sync_folders().await;
                         }
-                        Err(e) => self.push_system_message(format!("Push falló: {}", e)),
+                        Err(e) => self.push_system_message(
+                            tr!(self, "sync-push-error", error = e).to_string(),
+                        ),
                     },
-                    Err(e) => self.push_system_message(format!("Push falló al empaquetar: {}", e)),
+                    Err(e) => self.push_system_message(
+                        tr!(self, "sync-push-pack-error", error = e).to_string(),
+                    ),
                 }
             }
-            other => self.push_system_message(format!(
-                "Subcomando '{}' desconocido. Uso: /sync [list | folders | pull <ids|all> | push <ids|all>]",
-                other
-            )),
+            other => self
+                .push_system_message(tr!(self, "sync-unknown-subcommand", sub = other).to_string()),
         }
     }
 
@@ -496,54 +542,64 @@ impl App {
             "list" | "ls" => match Self::workspace_list(&url).await {
                 Ok((workspaces, busy)) => {
                     if workspaces.is_empty() {
-                        self.push_system_message(
-                                "No hay workspaces en el runner. Se crean automáticamente al ejecutar comandos.".to_string(),
-                            );
+                        self.push_system_message(tr!(self, "workspace-list-empty").to_string());
                         return;
                     }
-                    let mut lines = vec![format!("Workspaces ({}):", workspaces.len())];
+                    let mut lines =
+                        vec![tr!(self, "workspace-list-header", count = workspaces.len())
+                            .to_string()];
                     for ws in workspaces.iter().take(30) {
                         let id = ws.get("id").and_then(|v| v.as_str()).unwrap_or("?");
                         let name = ws
                             .get("name")
                             .and_then(|v| v.as_str())
-                            .unwrap_or("(sin nombre)");
+                            .map(|t| t.to_string())
+                            .unwrap_or_else(|| tr!(self, "workspace-unnamed").to_string());
                         let kind = ws
                             .get("kind")
                             .and_then(|v| v.as_str())
                             .unwrap_or("ephemeral");
                         let status = if busy.contains(&id.to_string()) {
-                            "ejecutando"
+                            tr!(self, "workspace-status-busy").to_string()
                         } else {
-                            "idle"
+                            tr!(self, "workspace-status-idle").to_string()
                         };
-                        lines.push(format!("  • {}  {}  [{}]  ({})", id, name, kind, status));
+                        lines.push(
+                            tr!(
+                                self,
+                                "workspace-list-item",
+                                id = id,
+                                name = name,
+                                kind = kind,
+                                status = status
+                            )
+                            .to_string(),
+                        );
                     }
-                    lines.push("Uso: /workspace attach <id>".to_string());
+                    lines.push(tr!(self, "workspace-attach-usage").to_string());
                     self.push_system_message(lines.join("\n"));
                 }
-                Err(e) => self.push_system_message(format!("No se pudo listar workspaces: {}", e)),
+                Err(e) => self
+                    .push_system_message(tr!(self, "workspace-list-error", error = e).to_string()),
             },
             "attach" => {
                 let ws_id = parts.get(2).copied().unwrap_or("");
                 if ws_id.is_empty() {
-                    self.push_system_message("Uso: /workspace attach <id>".to_string());
+                    self.push_system_message(tr!(self, "workspace-attach-usage").to_string());
                     return;
                 }
                 match Self::workspace_attach(&url, ws_id).await {
-                    Ok(output) => self.push_system_message(format!(
-                        "Workspace adjunto: {}. Se aplicará en la próxima llamada a herramientas.",
-                        output
-                    )),
-                    Err(e) => {
-                        self.push_system_message(format!("No se pudo adjuntar workspace: {}", e))
-                    }
+                    Ok(output) => self.push_system_message(
+                        tr!(self, "workspace-attach-success", output = output).to_string(),
+                    ),
+                    Err(e) => self.push_system_message(
+                        tr!(self, "workspace-attach-error", error = e).to_string(),
+                    ),
                 }
             }
-            other => self.push_system_message(format!(
-                "Subcomando '{}' desconocido. Uso: /workspace [list | attach <id>]",
-                other
-            )),
+            other => self.push_system_message(
+                tr!(self, "workspace-unknown-subcommand", sub = other).to_string(),
+            ),
         }
     }
 

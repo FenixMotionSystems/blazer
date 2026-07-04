@@ -125,7 +125,9 @@ impl App {
                                         .collect::<Vec<_>>()
                                         .join("\n");
                                     let suffix = if provider.models.len() > 30 {
-                                        format!("\n  … y {} más", provider.models.len() - 30)
+                                        let count = provider.models.len() - 30;
+                                        crate::tr!(self, "provider-models-more-suffix", count = count)
+                                            .to_string()
                                     } else {
                                         String::new()
                                     };
@@ -137,8 +139,8 @@ impl App {
                                         suffix
                                     )
                                 } else {
-                                    "No se encontró el provider activo en la respuesta del server."
-                                        .into()
+                                    crate::tr!(self, "model-picker-active-provider-not-found")
+                                        .to_string()
                                 }
                             }
                             Err(error) => {
@@ -387,13 +389,18 @@ impl App {
                                             updated.active_model.as_deref(),
                                         );
                                     }
-                                    format!(
-                                        "Provider '{}' añadido al server: {} ({})",
-                                        provider_id, base_url, model
+                                    crate::tr!(
+                                        self,
+                                        "provider-add-server-success",
+                                        provider = provider_id,
+                                        url = base_url,
+                                        model = model
                                     )
+                                    .to_string()
                                 }
                                 Err(error) => {
-                                    format!("No se pudo añadir el provider al server: {}", error)
+                                    crate::tr!(self, "provider-add-error-server", error = error)
+                                        .to_string()
                                 }
                             }
                         }
@@ -433,7 +440,9 @@ impl App {
                                         .collect::<Vec<_>>()
                                         .join("\n");
                                     let suffix = if models.len() > 20 {
-                                        format!("\n  … y {} más", models.len() - 20)
+                                        let count = models.len() - 20;
+                                        crate::tr!(self, "provider-models-more-suffix", count = count)
+                                            .to_string()
                                     } else {
                                         String::new()
                                     };
@@ -537,7 +546,14 @@ impl App {
                                                         }
                                                     }
                                                     Err(error) => {
-                                                        format!("La credencial se guardó en {}, pero no se pudo actualizar la config: {}", auth_path.display(), error)
+                                                        let path = auth_path.display().to_string();
+                                                        crate::tr!(
+                                                            self,
+                                                            "provider-api-key-save-config-error",
+                                                            path = path,
+                                                            error = error
+                                                        )
+                                                        .to_string()
                                                     }
                                                 }
                                             }
@@ -613,7 +629,14 @@ impl App {
                                         provider_trimmed
                                     ),
                                     Err(error) => {
-                                        format!("La credencial se guardó en {}, pero no se pudo actualizar la config: {}", auth_path.display(), error)
+                                        let path = auth_path.display().to_string();
+                                        crate::tr!(
+                                            self,
+                                            "provider-api-key-save-config-error",
+                                            path = path,
+                                            error = error
+                                        )
+                                        .to_string()
                                     }
                                 },
                                 Err(error) => {

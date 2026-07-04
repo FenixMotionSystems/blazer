@@ -230,6 +230,7 @@ impl App {
     }
 
     pub(super) fn parse_mcp_stdio_args(
+        lang: &LanguageIdentifier,
         parts: &[&str],
     ) -> std::result::Result<(Vec<String>, BTreeMap<String, String>), String> {
         let mut args = Vec::new();
@@ -239,24 +240,30 @@ impl App {
             let current = parts[idx];
             if current == "--env" {
                 let Some(next) = parts.get(idx + 1) else {
-                    return Err("Falta KEY=VALUE después de --env".to_string());
+                    return Err(
+                        crate::tui::i18n::t_simple(lang, "mcp-env-missing-value").into_owned(),
+                    );
                 };
-                let (key, value) = next
-                    .split_once('=')
-                    .ok_or_else(|| "Las variables de entorno deben usar KEY=VALUE".to_string())?;
+                let (key, value) = next.split_once('=').ok_or_else(|| {
+                    crate::tui::i18n::t_simple(lang, "mcp-env-invalid-format").into_owned()
+                })?;
                 if key.trim().is_empty() {
-                    return Err("La clave de entorno no puede estar vacía".to_string());
+                    return Err(
+                        crate::tui::i18n::t_simple(lang, "mcp-env-empty-key").into_owned()
+                    );
                 }
                 env.insert(key.trim().to_string(), value.to_string());
                 idx += 2;
                 continue;
             }
             if let Some(raw) = current.strip_prefix("--env=") {
-                let (key, value) = raw
-                    .split_once('=')
-                    .ok_or_else(|| "Las variables de entorno deben usar KEY=VALUE".to_string())?;
+                let (key, value) = raw.split_once('=').ok_or_else(|| {
+                    crate::tui::i18n::t_simple(lang, "mcp-env-invalid-format").into_owned()
+                })?;
                 if key.trim().is_empty() {
-                    return Err("La clave de entorno no puede estar vacía".to_string());
+                    return Err(
+                        crate::tui::i18n::t_simple(lang, "mcp-env-empty-key").into_owned()
+                    );
                 }
                 env.insert(key.trim().to_string(), value.to_string());
                 idx += 1;
@@ -270,33 +277,42 @@ impl App {
         Ok((args, env))
     }
 
-    pub(super) fn summarize_name_list(names: &[String]) -> String {
+    pub(super) fn summarize_name_list(lang: &LanguageIdentifier, names: &[String]) -> String {
         if names.is_empty() {
             return "—".to_string();
         }
         let preview = names.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
         if names.len() > 4 {
-            format!("{} (+{} más)", preview, names.len() - 4)
+            let count = names.len() - 4;
+            crate::tui::i18n::t(
+                lang,
+                "mcp-name-list-more",
+                &[("preview", &preview), ("count", &count)],
+            )
+            .into_owned()
         } else {
             preview
         }
     }
 
-    pub(super) fn format_mcp_overview(overview: ServerMcpOverviewView) -> String {
+    pub(super) fn format_mcp_overview(
+        lang: &LanguageIdentifier,
+        overview: ServerMcpOverviewView,
+    ) -> String {
         if !overview.enabled {
             return match overview.config_path {
-                Some(path) => format!(
-                    "Este server no tiene MCP configurado todavía.\nConfig MCP: {}\n\nAbre /mcp o /mcp add para usar el picker.\nTambién puedes usar /mcp registry, /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...], /mcp add http <name> <url> o /mcp add sse <name> <url>.\nDespués puedes aplicar cambios con /mcp reload.",
-                    path
-                ),
-                None => "Este server no tiene MCP configurado.".to_string(),
+                Some(path) => {
+                    crate::tui::i18n::t(lang, "mcp-not-configured-with-path", &[("path", &path)])
+                        .into_owned()
+                }
+                None => crate::tui::i18n::t_simple(lang, "mcp-not-configured").into_owned(),
             };
         }
         if overview.servers.is_empty() {
-            return "MCP activo, pero no hay servidores configurados.".to_string();
+            return crate::tui::i18n::t_simple(lang, "mcp-active-no-servers").into_owned();
         }
 
-        let mut lines = vec!["MCP del server:".to_string()];
+        let mut lines = vec![crate::tui::i18n::t_simple(lang, "mcp-overview-header").into_owned()];
         if let Some(path) = overview.config_path {
             lines.push(format!("config: {}", path));
         }
@@ -310,13 +326,13 @@ impl App {
                 if !server.resources.is_empty() {
                     lines.push(format!(
                         "  resources: {}",
-                        Self::summarize_name_list(&server.resources)
+                        Self::summarize_name_list(lang, &server.resources)
                     ));
                 }
                 if !server.prompts.is_empty() {
                     lines.push(format!(
                         "  prompts: {}",
-                        Self::summarize_name_list(&server.prompts)
+                        Self::summarize_name_list(lang, &server.prompts)
                     ));
                 }
             } else if let Some(error) = server.last_error {
@@ -327,27 +343,32 @@ impl App {
                 lines.push(format!("  state: {}", server.status));
             }
         }
-        lines.push(
-            "\nUsa /mcp para abrir el hub, /mcp registry para plantillas, /mcp add|remove|reload|file, /mcp connect|disconnect|restart <server>, /mcp resources [server] o /mcp prompts [server]."
-                .to_string(),
-        );
+        lines.push(crate::tui::i18n::t_simple(lang, "mcp-overview-footer").into_owned());
         lines.join("\n")
     }
 
-    pub(super) fn format_mcp_action(action: &str, response: ServerMcpActionView) -> String {
+    pub(super) fn format_mcp_action(
+        lang: &LanguageIdentifier,
+        action: &str,
+        response: ServerMcpActionView,
+    ) -> String {
         if !response.enabled && response.message.is_none() {
-            return "Este server no tiene MCP configurado.".to_string();
+            return crate::tui::i18n::t_simple(lang, "mcp-not-configured").into_owned();
         }
         let server = response.server;
-        let mut lines = vec![format!(
-            "MCP {}: {}\nEstado: {}\nTools: {} · Resources: {} · Prompts: {}",
-            action,
-            server.name,
-            server.display,
-            server.tool_count,
-            server.resource_count,
-            server.prompt_count
-        )];
+        let mut lines = vec![crate::tui::i18n::t(
+            lang,
+            "mcp-action-summary",
+            &[
+                ("action", &action),
+                ("name", &server.name),
+                ("display", &server.display),
+                ("tools", &server.tool_count),
+                ("resources", &server.resource_count),
+                ("prompts", &server.prompt_count),
+            ],
+        )
+        .into_owned()];
         if let Some(path) = response.config_path {
             lines.push(format!("config: {}", path));
         }
@@ -357,37 +378,56 @@ impl App {
         lines.join("\n")
     }
 
-    pub(super) fn format_mcp_remove(response: ServerMcpRemoveView) -> String {
+    pub(super) fn format_mcp_remove(
+        lang: &LanguageIdentifier,
+        response: ServerMcpRemoveView,
+    ) -> String {
         let state = if response.enabled {
-            "activo"
+            crate::tui::i18n::t_simple(lang, "mcp-remove-state-active").into_owned()
         } else {
-            "sin manager activo"
+            crate::tui::i18n::t_simple(lang, "mcp-remove-state-inactive").into_owned()
         };
         if response.ok {
-            format!(
-                "MCP eliminado: {}\nconfig: {}\nestado MCP: {}",
-                response.removed, response.config_path, state
+            crate::tui::i18n::t(
+                lang,
+                "mcp-remove-success",
+                &[
+                    ("removed", &response.removed),
+                    ("config_path", &response.config_path),
+                    ("state", &state),
+                ],
             )
+            .into_owned()
         } else {
-            format!(
-                "No se pudo eliminar el MCP '{}'.\nconfig: {}",
-                response.removed, response.config_path
+            crate::tui::i18n::t(
+                lang,
+                "mcp-remove-response-failure",
+                &[
+                    ("removed", &response.removed),
+                    ("config_path", &response.config_path),
+                ],
             )
+            .into_owned()
         }
     }
 
-    pub(super) fn format_mcp_resources(response: ServerMcpResourcesView) -> String {
+    pub(super) fn format_mcp_resources(
+        lang: &LanguageIdentifier,
+        response: ServerMcpResourcesView,
+    ) -> String {
         if !response.enabled {
-            return "Este server no tiene MCP configurado.".to_string();
+            return crate::tui::i18n::t_simple(lang, "mcp-not-configured").into_owned();
         }
         if response.resources.is_empty() {
-            return "No hay resources MCP disponibles.".to_string();
+            return crate::tui::i18n::t_simple(lang, "mcp-resources-empty").into_owned();
         }
 
-        let mut lines = vec![format!(
-            "MCP resources disponibles: {}",
-            response.resources.len()
-        )];
+        let mut lines = vec![crate::tui::i18n::t(
+            lang,
+            "mcp-resources-available",
+            &[("count", &response.resources.len())],
+        )
+        .into_owned()];
         for resource in response.resources {
             let meta = match resource.mime_type.as_deref() {
                 Some(mime) => format!("{} · {}", resource.uri, mime),
@@ -405,21 +445,26 @@ impl App {
         lines.join("\n")
     }
 
-    pub(super) fn format_mcp_prompts(response: ServerMcpPromptsView) -> String {
+    pub(super) fn format_mcp_prompts(
+        lang: &LanguageIdentifier,
+        response: ServerMcpPromptsView,
+    ) -> String {
         if !response.enabled {
-            return "Este server no tiene MCP configurado.".to_string();
+            return crate::tui::i18n::t_simple(lang, "mcp-not-configured").into_owned();
         }
         if response.prompts.is_empty() {
-            return "No hay prompts MCP disponibles.".to_string();
+            return crate::tui::i18n::t_simple(lang, "mcp-prompts-empty").into_owned();
         }
 
-        let mut lines = vec![format!(
-            "MCP prompts disponibles: {}",
-            response.prompts.len()
-        )];
+        let mut lines = vec![crate::tui::i18n::t(
+            lang,
+            "mcp-prompts-available",
+            &[("count", &response.prompts.len())],
+        )
+        .into_owned()];
         for prompt in response.prompts {
             let args = if prompt.arguments.is_empty() {
-                "sin argumentos".to_string()
+                crate::tui::i18n::t_simple(lang, "mcp-prompt-no-arguments").into_owned()
             } else {
                 prompt
                     .arguments
@@ -457,36 +502,33 @@ impl App {
         match parts.get(1).copied() {
             None => self.open_mcp_action_picker(false),
             Some("status") => match Self::fetch_server_mcp_overview(&server_url).await {
-                Ok(overview) => Self::format_mcp_overview(overview),
-                Err(error) => format!("No se pudo leer MCP del server: {}", error),
+                Ok(overview) => Self::format_mcp_overview(&lang, overview),
+                Err(error) => {
+                    crate::tui::i18n::t(&lang, "mcp-overview-fetch-error", &[("error", &error)])
+                        .into_owned()
+                }
             },
-            Some("help") => "Sintaxis MCP:\n\
-                /mcp\n\
-                /mcp registry\n\
-                /mcp file\n\
-                /mcp reload\n\
-                /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n\
-                /mcp add http <name> <url>\n\
-                /mcp add sse <name> <url>\n\
-                /mcp remove <name>\n\
-                /mcp connect <server>\n\
-                /mcp disconnect <server>\n\
-                /mcp restart <server>\n\
-                /mcp resources [server]\n\
-                /mcp prompts [server]"
-                .to_string(),
+            Some("help") => crate::tui::i18n::t_simple(&lang, "mcp-help-text").into_owned(),
             Some("file") | Some("config") => match Self::fetch_server_mcp_config_path(&server_url).await
             {
-                Ok(view) => format!(
-                    "Config MCP del server: {}\n\nSintaxis rápida:\n/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n/mcp add http <name> <url>\n/mcp add sse <name> <url>\n/mcp remove <name>\n/mcp reload",
-                    view.config_path
-                ),
-                Err(error) => format!("No se pudo resolver la ruta de config MCP: {}", error),
+                Ok(view) => crate::tui::i18n::t(
+                    &lang,
+                    "mcp-config-path-info",
+                    &[("path", &view.config_path)],
+                )
+                .into_owned(),
+                Err(error) => {
+                    crate::tui::i18n::t(&lang, "mcp-config-path-error", &[("error", &error)])
+                        .into_owned()
+                }
             },
             Some("registry") => self.open_mcp_registry_picker().await,
             Some("reload") => match Self::reload_server_mcp_overview(&server_url).await {
-                Ok(overview) => Self::format_mcp_overview(overview),
-                Err(error) => format!("No se pudo recargar la config MCP: {}", error),
+                Ok(overview) => Self::format_mcp_overview(&lang, overview),
+                Err(error) => {
+                    crate::tui::i18n::t(&lang, "mcp-reload-error", &[("error", &error)])
+                        .into_owned()
+                }
             },
             Some("add") if parts.get(2).is_none() => self.open_mcp_action_picker(true),
             Some("add") => match parts.get(2).copied() {
@@ -494,7 +536,7 @@ impl App {
                     (Some(name), Some(command))
                         if !name.trim().is_empty() && !command.trim().is_empty() =>
                     {
-                        match Self::parse_mcp_stdio_args(&parts[5..]) {
+                        match Self::parse_mcp_stdio_args(&lang, &parts[5..]) {
                             Ok((args, env)) => {
                                 let payload = serde_json::json!({
                                     "name": name.trim(),
@@ -505,17 +547,26 @@ impl App {
                                     "url": serde_json::Value::Null,
                                 });
                                 match Self::upsert_server_mcp_config(&server_url, payload).await {
-                                    Ok(response) => Self::format_mcp_action("guardado", response),
-                                    Err(error) => {
-                                        format!("No se pudo guardar el MCP '{}': {}", name, error)
+                                    Ok(response) => {
+                                        let saved = crate::tui::i18n::t_simple(
+                                            &lang,
+                                            "mcp-action-saved",
+                                        )
+                                        .into_owned();
+                                        Self::format_mcp_action(&lang, &saved, response)
                                     }
+                                    Err(error) => crate::tui::i18n::t(
+                                        &lang,
+                                        "mcp-save-error",
+                                        &[("name", &name), ("error", &error)],
+                                    )
+                                    .into_owned(),
                                 }
                             }
                             Err(error) => error,
                         }
                     }
-                    _ => "Usa /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]"
-                        .to_string(),
+                    _ => crate::tui::i18n::t_simple(&lang, "mcp-usage-add-stdio").into_owned(),
                 },
                 Some("http") | Some("sse") => {
                     let server_type = parts.get(2).copied().unwrap_or("http");
@@ -532,34 +583,57 @@ impl App {
                                 "url": url.trim(),
                             });
                             match Self::upsert_server_mcp_config(&server_url, payload).await {
-                                Ok(response) => Self::format_mcp_action("guardado", response),
-                                Err(error) => {
-                                    format!("No se pudo guardar el MCP '{}': {}", name, error)
+                                Ok(response) => {
+                                    let saved =
+                                        crate::tui::i18n::t_simple(&lang, "mcp-action-saved")
+                                            .into_owned();
+                                    Self::format_mcp_action(&lang, &saved, response)
                                 }
+                                Err(error) => crate::tui::i18n::t(
+                                    &lang,
+                                    "mcp-save-error",
+                                    &[("name", &name), ("error", &error)],
+                                )
+                                .into_owned(),
                             }
                         }
-                        _ => format!("Usa /mcp add {} <name> <url>", server_type),
+                        _ => crate::tui::i18n::t(
+                            &lang,
+                            "mcp-usage-add-typed",
+                            &[("server_type", &server_type)],
+                        )
+                        .into_owned(),
                     }
                 }
-                _ => "Usa /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...], /mcp add http <name> <url> o /mcp add sse <name> <url>".to_string(),
+                _ => crate::tui::i18n::t_simple(&lang, "mcp-usage-add-generic").into_owned(),
             },
             Some("remove") => match parts.get(2).copied() {
                 Some(name) if !name.trim().is_empty() => {
                     match Self::remove_server_mcp_config(&server_url, name).await {
-                        Ok(response) => Self::format_mcp_remove(response),
-                        Err(error) => format!("No se pudo eliminar el MCP '{}': {}", name, error),
+                        Ok(response) => Self::format_mcp_remove(&lang, response),
+                        Err(error) => crate::tui::i18n::t(
+                            &lang,
+                            "mcp-remove-request-error",
+                            &[("name", &name), ("error", &error)],
+                        )
+                        .into_owned(),
                     }
                 }
-                _ => "Usa /mcp remove <name>".to_string(),
+                _ => crate::tui::i18n::t_simple(&lang, "mcp-usage-remove").into_owned(),
             },
             Some("connect") => match parts.get(2).copied() {
                 Some(server_name) if !server_name.trim().is_empty() => {
                     match Self::post_server_mcp_action(&server_url, "connect", server_name).await {
-                        Ok(response) => Self::format_mcp_action("connect", response),
-                        Err(error) => format!("No se pudo conectar el MCP '{}': {}", server_name, error),
+                        Ok(response) => Self::format_mcp_action(&lang, "connect", response),
+                        Err(error) => crate::tui::i18n::t(
+                            &lang,
+                            "mcp-connect-error",
+                            &[("name", &server_name), ("error", &error)],
+                        )
+                        .into_owned(),
                     }
                 }
-                _ => "Usa /mcp connect <server>".to_string(),
+                _ => crate::tui::i18n::t_simple(&lang, "mcp-usage-connect").into_owned(),
             },
             Some("disconnect") => match parts.get(2).copied() {
                 Some(server_name) if !server_name.trim().is_empty() => match Self::post_server_mcp_action(
@@ -569,32 +643,48 @@ impl App {
                 )
                 .await
                 {
-                    Ok(response) => Self::format_mcp_action("disconnect", response),
-                    Err(error) => {
-                        format!("No se pudo desconectar el MCP '{}': {}", server_name, error)
-                    }
+                    Ok(response) => Self::format_mcp_action(&lang, "disconnect", response),
+                    Err(error) => crate::tui::i18n::t(
+                        &lang,
+                        "mcp-disconnect-error",
+                        &[("name", &server_name), ("error", &error)],
+                    )
+                    .into_owned(),
                 },
-                _ => "Usa /mcp disconnect <server>".to_string(),
+                _ => crate::tui::i18n::t_simple(&lang, "mcp-usage-disconnect").into_owned(),
             },
             Some("restart") => match parts.get(2).copied() {
                 Some(server_name) if !server_name.trim().is_empty() => {
                     match Self::post_server_mcp_action(&server_url, "restart", server_name).await {
-                        Ok(response) => Self::format_mcp_action("restart", response),
-                        Err(error) => format!("No se pudo reiniciar el MCP '{}': {}", server_name, error),
+                        Ok(response) => Self::format_mcp_action(&lang, "restart", response),
+                        Err(error) => crate::tui::i18n::t(
+                            &lang,
+                            "mcp-restart-error",
+                            &[("name", &server_name), ("error", &error)],
+                        )
+                        .into_owned(),
                     }
                 }
-                _ => "Usa /mcp restart <server>".to_string(),
+                _ => crate::tui::i18n::t_simple(&lang, "mcp-usage-restart").into_owned(),
             },
             Some("resources") => {
                 match Self::fetch_server_mcp_resources(&server_url, parts.get(2).copied()).await {
-                    Ok(resources) => Self::format_mcp_resources(resources),
-                    Err(error) => format!("No se pudieron leer los resources MCP: {}", error),
+                    Ok(resources) => Self::format_mcp_resources(&lang, resources),
+                    Err(error) => crate::tui::i18n::t(
+                        &lang,
+                        "mcp-resources-fetch-error",
+                        &[("error", &error)],
+                    )
+                    .into_owned(),
                 }
             }
             Some("prompts") => {
                 match Self::fetch_server_mcp_prompts(&server_url, parts.get(2).copied()).await {
-                    Ok(prompts) => Self::format_mcp_prompts(prompts),
-                    Err(error) => format!("No se pudieron leer los prompts MCP: {}", error),
+                    Ok(prompts) => Self::format_mcp_prompts(&lang, prompts),
+                    Err(error) => {
+                        crate::tui::i18n::t(&lang, "mcp-prompts-fetch-error", &[("error", &error)])
+                            .into_owned()
+                    }
                 }
             }
             Some(other) => crate::tui::i18n::t(&lang, "mcp-subcommand-invalid", &[("sub", &other)]).into_owned(),

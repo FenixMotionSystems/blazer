@@ -207,6 +207,9 @@ provider-api-key-saved-direct = API key saved for { $provider } and provider act
 provider-api-key-save-error-direct = Could not save API key: { $error }
 provider-added-server = Provider '{ $provider }' added to server and API key saved.
 provider-add-error-server = Could not add provider to server: { $error }
+provider-add-server-success = Provider '{ $provider }' added to server: { $url } ({ $model })
+provider-models-more-suffix = \n  … and { $count } more
+provider-api-key-save-config-error = The credential was saved to { $path }, but the config could not be updated: { $error }
 provider-custom-hint-from-selector = Open the custom form with Enter from the picker.
 provider-custom-validation-id-required = Provider ID is required.
 provider-custom-validation-id-format = Provider ID only allows lowercase, digits, '-' or '_'.
@@ -486,6 +489,43 @@ sync-bindmemo-none-focused =  ▸ None (own memory)
 sync-bindmemo-none =    None (own memory)
 
 # ==============================================================================
+# /sync and /workspace command handlers (app_session_state.rs)
+# ==============================================================================
+sync-folders-empty = No folders on the server yet. Push sessions with /sync push <slug> all.
+sync-folders-header = Folders on the server ({ $count }):
+sync-folders-item =   • { $slug }  ({ $count } sessions)
+sync-no-slug = No slug linked. Use /link <slug> to bind this project to a group of sessions on the server.
+sync-list-empty = Remote slug '{ $slug }' has no sessions yet. Use /sync push all to upload the local ones.
+sync-list-header = Remote sessions on '{ $slug }' ({ $count }):
+sync-list-item =   • { $id }  { $title }  ({ $size } KB)
+sync-untitled = (untitled)
+sync-list-usage = Usage: /sync pull <ids|all> · /sync push <ids|all>
+sync-list-error = Could not list the sync: { $error }
+sync-pull-empty = No session arrived.
+sync-pull-success = Pull OK from '{ $slug }': { $count } session(s) brought to local ({ $ids }). Open them with /sessions.
+sync-pull-unpack-error = Pull failed while unpacking: { $error }
+sync-pull-error = Pull failed: { $error }
+sync-push-empty = No local sessions to send.
+sync-push-preview-item =   • { $id }  { $label }
+sync-push-preview = Pushing { $count } session(s) to '{ $slug }':\n{ $list }\nProcessing...
+sync-push-success = Push OK to '{ $slug }': { $written } written, { $unchanged } unchanged, { $skipped } older (of { $total } sent).
+sync-push-conflicts = \nConflicts (server is newer): { $ids }
+sync-push-error = Push failed: { $error }
+sync-push-pack-error = Push failed while packing: { $error }
+sync-unknown-subcommand = Unknown subcommand '{ $sub }'. Usage: /sync [list | folders | pull <ids|all> | push <ids|all>]
+workspace-list-empty = No workspaces on the runner. They're created automatically when commands run.
+workspace-list-header = Workspaces ({ $count }):
+workspace-unnamed = (unnamed)
+workspace-status-busy = running
+workspace-status-idle = idle
+workspace-list-item =   • { $id }  { $name }  [{ $kind }]  ({ $status })
+workspace-attach-usage = Usage: /workspace attach <id>
+workspace-list-error = Could not list workspaces: { $error }
+workspace-attach-success = Workspace attached: { $output }. It will apply on the next tool call.
+workspace-attach-error = Could not attach workspace: { $error }
+workspace-unknown-subcommand = Unknown subcommand '{ $sub }'. Usage: /workspace [list | attach <id>]
+
+# ==============================================================================
 # Provider picker modal (help & separator)
 # ==============================================================================
 provider-picker-separator =   ── Providers available to add ──────────────────────
@@ -619,3 +659,46 @@ cmddesc-help = Show available commands
 # ==============================================================================
 mcp-server-only = MCP is only available in server mode. Use /server <url> first.
 mcp-subcommand-invalid = Invalid MCP subcommand '{ $sub }'. Options: /mcp, /mcp registry, /mcp file, /mcp reload, /mcp add ..., /mcp remove <name>, /mcp connect <server>, /mcp disconnect <server>, /mcp restart <server>, /mcp resources [server], /mcp prompts [server]
+
+# ==============================================================================
+# /mcp command (continued — app_mcp_client.rs hardcoded strings migration)
+# ==============================================================================
+mcp-env-missing-value = Missing KEY=VALUE after --env
+mcp-env-invalid-format = Environment variables must use KEY=VALUE
+mcp-env-empty-key = The environment variable key cannot be empty
+mcp-name-list-more = { $preview } (+{ $count } more)
+mcp-not-configured-with-path = This server doesn't have MCP configured yet.\nMCP config: { $path }\n\nOpen /mcp or /mcp add to use the picker.\nYou can also use /mcp registry, /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...], /mcp add http <name> <url> or /mcp add sse <name> <url>.\nThen apply changes with /mcp reload.
+mcp-not-configured = This server doesn't have MCP configured.
+mcp-active-no-servers = MCP is active, but no servers are configured.
+mcp-overview-header = Server MCP:
+mcp-overview-footer = \nUse /mcp to open the hub, /mcp registry for templates, /mcp add|remove|reload|file, /mcp connect|disconnect|restart <server>, /mcp resources [server] or /mcp prompts [server].
+mcp-action-summary = MCP { $action }: { $name }\nState: { $display }\nTools: { $tools } · Resources: { $resources } · Prompts: { $prompts }
+mcp-action-saved = saved
+mcp-remove-state-active = active
+mcp-remove-state-inactive = no active manager
+mcp-remove-success = MCP removed: { $removed }\nconfig: { $config_path }\nMCP state: { $state }
+mcp-remove-response-failure = Could not remove MCP '{ $removed }'.\nconfig: { $config_path }
+mcp-resources-empty = No MCP resources available.
+mcp-resources-available = MCP resources available: { $count }
+mcp-prompts-empty = No MCP prompts available.
+mcp-prompts-available = MCP prompts available: { $count }
+mcp-prompt-no-arguments = no arguments
+mcp-overview-fetch-error = Could not read MCP from the server: { $error }
+mcp-help-text = MCP syntax:\n/mcp\n/mcp registry\n/mcp file\n/mcp reload\n/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n/mcp add http <name> <url>\n/mcp add sse <name> <url>\n/mcp remove <name>\n/mcp connect <server>\n/mcp disconnect <server>\n/mcp restart <server>\n/mcp resources [server]\n/mcp prompts [server]
+mcp-config-path-info = Server MCP config: { $path }\n\nQuick syntax:\n/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n/mcp add http <name> <url>\n/mcp add sse <name> <url>\n/mcp remove <name>\n/mcp reload
+mcp-config-path-error = Could not resolve the MCP config path: { $error }
+mcp-reload-error = Could not reload the MCP config: { $error }
+mcp-save-error = Could not save MCP '{ $name }': { $error }
+mcp-usage-add-stdio = Use /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]
+mcp-usage-add-typed = Use /mcp add { $server_type } <name> <url>
+mcp-usage-add-generic = Use /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...], /mcp add http <name> <url> or /mcp add sse <name> <url>
+mcp-usage-remove = Use /mcp remove <name>
+mcp-remove-request-error = Could not remove MCP '{ $name }': { $error }
+mcp-usage-connect = Use /mcp connect <server>
+mcp-connect-error = Could not connect MCP '{ $name }': { $error }
+mcp-usage-disconnect = Use /mcp disconnect <server>
+mcp-disconnect-error = Could not disconnect MCP '{ $name }': { $error }
+mcp-usage-restart = Use /mcp restart <server>
+mcp-restart-error = Could not restart MCP '{ $name }': { $error }
+mcp-resources-fetch-error = Could not read MCP resources: { $error }
+mcp-prompts-fetch-error = Could not read MCP prompts: { $error }

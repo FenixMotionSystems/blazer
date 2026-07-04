@@ -207,6 +207,9 @@ provider-api-key-saved-direct = API key guardada para { $provider } y provider a
 provider-api-key-save-error-direct = No se pudo guardar la API key: { $error }
 provider-added-server = Provider '{ $provider }' añadido al server y API key guardada.
 provider-add-error-server = No se pudo añadir el provider al server: { $error }
+provider-add-server-success = Provider '{ $provider }' añadido al server: { $url } ({ $model })
+provider-models-more-suffix = \n  … y { $count } más
+provider-api-key-save-config-error = La credencial se guardó en { $path }, pero no se pudo actualizar la config: { $error }
 provider-custom-hint-from-selector = Abre el formulario custom con Enter desde el selector.
 provider-custom-validation-id-required = Provider ID es obligatorio.
 provider-custom-validation-id-format = Provider ID solo admite minusculas, digitos, '-' o '_'.
@@ -486,6 +489,43 @@ sync-bindmemo-none-focused =  ▸ Ninguno (memoria propia)
 sync-bindmemo-none =    Ninguno (memoria propia)
 
 # ==============================================================================
+# /sync and /workspace command handlers (app_session_state.rs)
+# ==============================================================================
+sync-folders-empty = No hay carpetas en el server. Empuja sesiones con /sync push <slug> all.
+sync-folders-header = Carpetas en el server ({ $count }):
+sync-folders-item =   • { $slug }  ({ $count } sesiones)
+sync-no-slug = No hay slug vinculado. Usa /link <slug> para enlazar este proyecto a un grupo de sesiones del server.
+sync-list-empty = El slug remoto '{ $slug }' no tiene sesiones todavía. Usa /sync push all para subir las locales.
+sync-list-header = Sesiones remotas en '{ $slug }' ({ $count }):
+sync-list-item =   • { $id }  { $title }  ({ $size } KB)
+sync-untitled = (sin título)
+sync-list-usage = Uso: /sync pull <ids|all> · /sync push <ids|all>
+sync-list-error = No se pudo listar el sync: { $error }
+sync-pull-empty = No llegó ninguna sesión.
+sync-pull-success = Pull OK de '{ $slug }': { $count } sesión(es) traida(s) a local ({ $ids }). Ábrelas con /sessions.
+sync-pull-unpack-error = Pull falló al desempacar: { $error }
+sync-pull-error = Pull falló: { $error }
+sync-push-empty = No hay sesiones locales que enviar.
+sync-push-preview-item =   • { $id }  { $label }
+sync-push-preview = Empujando { $count } sesión(es) a '{ $slug }':\n{ $list }\nProcesando...
+sync-push-success = Push OK a '{ $slug }': { $written } escritas, { $unchanged } sin cambios, { $skipped } más antiguas (de { $total } enviadas).
+sync-push-conflicts = \nConflictos (servidor más reciente): { $ids }
+sync-push-error = Push falló: { $error }
+sync-push-pack-error = Push falló al empaquetar: { $error }
+sync-unknown-subcommand = Subcomando '{ $sub }' desconocido. Uso: /sync [list | folders | pull <ids|all> | push <ids|all>]
+workspace-list-empty = No hay workspaces en el runner. Se crean automáticamente al ejecutar comandos.
+workspace-list-header = Workspaces ({ $count }):
+workspace-unnamed = (sin nombre)
+workspace-status-busy = ejecutando
+workspace-status-idle = idle
+workspace-list-item =   • { $id }  { $name }  [{ $kind }]  ({ $status })
+workspace-attach-usage = Uso: /workspace attach <id>
+workspace-list-error = No se pudo listar workspaces: { $error }
+workspace-attach-success = Workspace adjunto: { $output }. Se aplicará en la próxima llamada a herramientas.
+workspace-attach-error = No se pudo adjuntar workspace: { $error }
+workspace-unknown-subcommand = Subcomando '{ $sub }' desconocido. Uso: /workspace [list | attach <id>]
+
+# ==============================================================================
 # Provider picker modal (help & separator)
 # ==============================================================================
 provider-picker-separator =   ── Providers disponibles para añadir ──────────────
@@ -619,3 +659,46 @@ cmddesc-help = Mostrar comandos disponibles
 # ==============================================================================
 mcp-server-only = MCP solo está disponible en modo server. Usa /server <url> primero.
 mcp-subcommand-invalid = Subcomando MCP '{ $sub }' inválido. Opciones: /mcp, /mcp registry, /mcp file, /mcp reload, /mcp add ..., /mcp remove <name>, /mcp connect <server>, /mcp disconnect <server>, /mcp restart <server>, /mcp resources [server], /mcp prompts [server]
+
+# ==============================================================================
+# /mcp command (continued — app_mcp_client.rs hardcoded strings migration)
+# ==============================================================================
+mcp-env-missing-value = Falta KEY=VALUE después de --env
+mcp-env-invalid-format = Las variables de entorno deben usar KEY=VALUE
+mcp-env-empty-key = La clave de entorno no puede estar vacía
+mcp-name-list-more = { $preview } (+{ $count } más)
+mcp-not-configured-with-path = Este server no tiene MCP configurado todavía.\nConfig MCP: { $path }\n\nAbre /mcp o /mcp add para usar el picker.\nTambién puedes usar /mcp registry, /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...], /mcp add http <name> <url> o /mcp add sse <name> <url>.\nDespués puedes aplicar cambios con /mcp reload.
+mcp-not-configured = Este server no tiene MCP configurado.
+mcp-active-no-servers = MCP activo, pero no hay servidores configurados.
+mcp-overview-header = MCP del server:
+mcp-overview-footer = \nUsa /mcp para abrir el hub, /mcp registry para plantillas, /mcp add|remove|reload|file, /mcp connect|disconnect|restart <server>, /mcp resources [server] o /mcp prompts [server].
+mcp-action-summary = MCP { $action }: { $name }\nEstado: { $display }\nTools: { $tools } · Resources: { $resources } · Prompts: { $prompts }
+mcp-action-saved = guardado
+mcp-remove-state-active = activo
+mcp-remove-state-inactive = sin manager activo
+mcp-remove-success = MCP eliminado: { $removed }\nconfig: { $config_path }\nestado MCP: { $state }
+mcp-remove-response-failure = No se pudo eliminar el MCP '{ $removed }'.\nconfig: { $config_path }
+mcp-resources-empty = No hay resources MCP disponibles.
+mcp-resources-available = MCP resources disponibles: { $count }
+mcp-prompts-empty = No hay prompts MCP disponibles.
+mcp-prompts-available = MCP prompts disponibles: { $count }
+mcp-prompt-no-arguments = sin argumentos
+mcp-overview-fetch-error = No se pudo leer MCP del server: { $error }
+mcp-help-text = Sintaxis MCP:\n/mcp\n/mcp registry\n/mcp file\n/mcp reload\n/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n/mcp add http <name> <url>\n/mcp add sse <name> <url>\n/mcp remove <name>\n/mcp connect <server>\n/mcp disconnect <server>\n/mcp restart <server>\n/mcp resources [server]\n/mcp prompts [server]
+mcp-config-path-info = Config MCP del server: { $path }\n\nSintaxis rápida:\n/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n/mcp add http <name> <url>\n/mcp add sse <name> <url>\n/mcp remove <name>\n/mcp reload
+mcp-config-path-error = No se pudo resolver la ruta de config MCP: { $error }
+mcp-reload-error = No se pudo recargar la config MCP: { $error }
+mcp-save-error = No se pudo guardar el MCP '{ $name }': { $error }
+mcp-usage-add-stdio = Usa /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]
+mcp-usage-add-typed = Usa /mcp add { $server_type } <name> <url>
+mcp-usage-add-generic = Usa /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...], /mcp add http <name> <url> o /mcp add sse <name> <url>
+mcp-usage-remove = Usa /mcp remove <name>
+mcp-remove-request-error = No se pudo eliminar el MCP '{ $name }': { $error }
+mcp-usage-connect = Usa /mcp connect <server>
+mcp-connect-error = No se pudo conectar el MCP '{ $name }': { $error }
+mcp-usage-disconnect = Usa /mcp disconnect <server>
+mcp-disconnect-error = No se pudo desconectar el MCP '{ $name }': { $error }
+mcp-usage-restart = Usa /mcp restart <server>
+mcp-restart-error = No se pudo reiniciar el MCP '{ $name }': { $error }
+mcp-resources-fetch-error = No se pudieron leer los resources MCP: { $error }
+mcp-prompts-fetch-error = No se pudieron leer los prompts MCP: { $error }
