@@ -23,6 +23,15 @@ argon2.workspace = true
 jsonwebtoken.workspace = true
 sha2.workspace = true
 rand.workspace = true
+# argon2 0.5 (via password-hash 0.5) needs an rng implementing rand_core
+# 0.6's traits specifically — unrelated to the workspace's own `rand`
+# 0.9/0.10, which pulls in newer rand_core majors that coexist fine
+# alongside this one. Pinned directly (not routed through argon2's own
+# re-export) with `getrandom` explicit: that feature is off by default
+# and whether some OTHER crate happens to also enable it (as apparently
+# happened in a full `--workspace` debug build) shouldn't decide whether
+# this compiles.
+rand_core = { version = "0.6", features = ["getrandom"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 seccompiler = { version = "0.5", features = ["json"] }
