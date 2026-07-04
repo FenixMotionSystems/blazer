@@ -13,6 +13,7 @@
   let noteKind = $state<'idle' | 'ok' | 'error'>('idle');
   let localProviderId = $state<string | null>(null);
   let providerMenuOpen = $state(false);
+  let effortMenuOpen = $state(false);
   let effortBusy = $state(false);
 
   const isServerMode = $derived(isServerConnectionMode(conn.config));
@@ -131,6 +132,7 @@
   function closePanel() {
     open = false;
     providerMenuOpen = false;
+    effortMenuOpen = false;
     filter = '';
     note = '';
     noteKind = 'idle';
@@ -148,6 +150,27 @@
   function seedDrafts() {
     manualModel = currentModel === 'Select a model' ? '' : currentModel;
     filter = '';
+    note = '';
+    noteKind = 'idle';
+    effortMenuOpen = false;
+  }
+
+  function effortOptions() {
+    return [
+      { value: '', label: copy.reasoningEffortAuto },
+      { value: 'none', label: copy.reasoningEffortOff },
+      { value: 'low', label: copy.reasoningEffortLow },
+      { value: 'medium', label: copy.reasoningEffortMedium },
+      { value: 'high', label: copy.reasoningEffortHigh },
+    ];
+  }
+
+  function effortLabel(value: string): string {
+    return effortOptions().find((option) => option.value === value)?.label ?? copy.reasoningEffortAuto;
+  }
+
+  function selectModelDraft(modelId: string) {
+    manualModel = modelId;
     note = '';
     noteKind = 'idle';
   }
@@ -210,18 +233,7 @@
       }
 
       manualModel = trimmed;
-      // Server mode: stay open instead of auto-closing. The effort row above
-      // the model list is now scoped to this just-applied model — closing
-      // immediately meant the user could never see or set it right after
-      // picking a model, the exact "pick model, then pick effort" flow the
-      // TUI already does. Direct mode has no per-model effort control, so
-      // there's nothing to linger for there.
-      if (isServerMode && reasoningEffortModel) {
-        note = `${copy.modelApplied}: ${formatModelLabel(trimmed)}`;
-        noteKind = 'ok';
-      } else {
-        closePanel();
-      }
+      closePanel();
     } catch (error) {
       note = (error as Error).message;
       noteKind = 'error';
@@ -249,12 +261,19 @@
       };
       note = `${copy.reasoningEffort}: ${levelLabels[value] ?? copy.reasoningEffortAuto}`;
       noteKind = 'ok';
+      effortMenuOpen = false;
     } catch (error) {
       note = (error as Error).message;
       noteKind = 'error';
     } finally {
       effortBusy = false;
     }
+  }
+
+  function toggleEffortMenu() {
+    if (effortBusy || !reasoningEffortModel) return;
+    effortMenuOpen = !effortMenuOpen;
+    providerMenuOpen = false;
   }
 
   function onManualKeydown(event: KeyboardEvent) {
@@ -307,11 +326,12 @@
               class="meta-chip is-clickable"
               role="button"
               tabindex="0"
-              onclick={() => providerMenuOpen = !providerMenuOpen}
+              onclick={() => { providerMenuOpen = !providerMenuOpen; effortMenuOpen = false; }}
               onkeydown={(event) => {
                 if (event.key === 'Enter' || event.key === ' ') {
                   event.preventDefault();
                   providerMenuOpen = !providerMenuOpen;
+                  effortMenuOpen = false;
                 }
               }}
             >
@@ -333,7 +353,7 @@
                       class="provider-option"
                       class:is-active={provider.id === (localProviderId || conn.backend?.activeProviderId)}
                       type="button"
-                      onclick={(e) => { e.stopPropagation(); localProviderId = provider.id; providerMenuOpen = false; void refreshModels(); }}
+                      onclick={(e) => { e.stopPropagation(); localProviderId = provider.id; providerMenuOpen = false; effortMenuOpen = false; void refreshModels(); }}
                     >
                       <div class="provider-option-label">{providerDisplayName(provider)}</div>
                       <div class="provider-option-url">{provider.baseUrl}</div>
@@ -364,21 +384,36 @@
             <span class="effort-hint" title={copy.reasoningEffortHint}>{copy.reasoningEffortHint}</span>
           </div>
           <div class="effort-select-wrap">
-            <select
+            <button
               class="effort-select"
-              value={reasoningEffortValue}
+              class:is-open={effortMenuOpen}
+              type="button"
               disabled={effortBusy || !reasoningEffortModel}
-              onchange={(event) => void applyReasoningEffort((event.currentTarget as HTMLSelectElement).value)}
+              aria-haspopup="listbox"
+              aria-expanded={effortMenuOpen}
+              onclick={toggleEffortMenu}
             >
-              <option value="">{copy.reasoningEffortAuto}</option>
-              <option value="none">{copy.reasoningEffortOff}</option>
-              <option value="low">{copy.reasoningEffortLow}</option>
-              <option value="medium">{copy.reasoningEffortMedium}</option>
-              <option value="high">{copy.reasoningEffortHigh}</option>
-            </select>
+              <span>{effortLabel(reasoningEffortValue)}</span>
+            </button>
             <svg viewBox="0 0 16 16" fill="currentColor" class="effort-select-arr">
               <path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/>
             </svg>
+            {#if effortMenuOpen}
+              <div class="effort-dropdown" role="listbox">
+                {#each effortOptions() as option (option.value)}
+                  <button
+                    class="effort-option"
+                    class:is-active={option.value === reasoningEffortValue}
+                    type="button"
+                    role="option"
+                    aria-selected={option.value === reasoningEffortValue}
+                    onclick={() => void applyReasoningEffort(option.value)}
+                  >
+                    {option.label}
+                  </button>
+                {/each}
+              </div>
+            {/if}
           </div>
         </div>
 
@@ -400,14 +435,18 @@
               <button
                 class="model-option"
                 class:is-active={model === currentModel}
+                class:is-selected={model === manualModel && model !== currentModel}
                 type="button"
-                onclick={() => void applyModel(model)}
+                onclick={() => selectModelDraft(model)}
+                ondblclick={() => void applyModel(model)}
                 disabled={busy}
                 title={model}
               >
                 <span class="model-option-name">{formatModelLabel(model)}</span>
                 {#if model === currentModel}
                   <span class="model-option-badge">Active</span>
+                {:else if model === manualModel}
+                  <span class="model-option-badge is-draft">Selected</span>
                 {/if}
               </button>
             {/each}
@@ -798,10 +837,14 @@
 .effort-select-wrap {
   position: relative;
   flex-shrink: 0;
+  min-width: 152px;
 }
 
 .effort-select {
-  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   border-radius: 12px;
   border: 1px solid var(--border);
   background: color-mix(in srgb, var(--surface-2) 88%, black 12%);
@@ -811,9 +854,11 @@
   font-weight: 600;
   font-size: 12.5px;
   cursor: pointer;
+  text-align: left;
 }
 
-.effort-select:focus {
+.effort-select:focus,
+.effort-select.is-open {
   outline: none;
   border-color: color-mix(in srgb, var(--accent) 54%, var(--border) 46%);
   box-shadow: 0 0 0 3px rgba(155, 135, 255, 0.11);
@@ -833,6 +878,52 @@
   height: 9px;
   color: var(--text-3);
   pointer-events: none;
+}
+
+.effort-select.is-open + .effort-select-arr {
+  transform: translateY(-50%) rotate(180deg);
+}
+
+.effort-dropdown {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 120;
+  min-width: 100%;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+  animation: slide-up 0.2s ease;
+}
+
+.effort-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  min-height: 34px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.effort-option:hover {
+  background: rgba(255,255,255,0.03);
+}
+
+.effort-option.is-active {
+  background: rgba(155,135,255,0.1);
+  border-color: rgba(155,135,255,0.22);
+  color: color-mix(in srgb, var(--accent) 74%, white 26%);
 }
 
 .selector-toolbar {
@@ -921,6 +1012,11 @@
   border-color: rgba(155,135,255,0.32);
 }
 
+.model-option.is-selected {
+  background: rgba(255,255,255,0.035);
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--border) 66%);
+}
+
 .model-option-name {
   min-width: 0;
   overflow: hidden;
@@ -936,6 +1032,11 @@
   color: color-mix(in srgb, var(--accent) 72%, white 28%);
   font-size: 11px;
   font-weight: 700;
+}
+
+.model-option-badge.is-draft {
+  background: rgba(255,255,255,0.06);
+  color: var(--text-2);
 }
 
 .empty-state {
@@ -975,12 +1076,16 @@
      was already in flight. */
   min-height: 20px;
   box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   border-radius: 14px;
   border: 1px solid transparent;
   padding: 10px 12px;
   color: var(--text-2);
   background: transparent;
   visibility: hidden;
+  text-align: center;
 }
 
 .selector-note.is-visible {
@@ -996,6 +1101,8 @@
 }
 
 .selector-note.note-error {
+  display: block;
+  text-align: left;
   border-color: rgba(248, 113, 113, 0.26);
   color: color-mix(in srgb, var(--red) 72%, white 28%);
   background: rgba(248, 113, 113, 0.08);
@@ -1022,5 +1129,6 @@
   .effort-row { flex-direction: column; align-items: stretch; }
   .effort-select-wrap,
   .effort-select { width: 100%; }
+  .effort-dropdown { left: 0; right: 0; }
 }
 </style>
