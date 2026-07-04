@@ -76,8 +76,8 @@ use backend_handlers::{
     add_provider_handler, backend_complete_handler, backend_handler, backend_title_handler, capabilities_handler, delete_exa_key_handler, get_exa_key_handler,
     health_handler, provider_catalog_handler, provider_models_handler, refresh_models_handler,
     remove_model_handler, remove_provider_handler, select_backend_handler, set_exa_key_handler,
-    set_model_context_handler, tool_schema_handler, tools_handler, update_backend_handler,
-    update_backend_routes_handler,
+    set_model_context_handler, set_model_reasoning_effort_handler, tool_schema_handler,
+    tools_handler, update_backend_handler, update_backend_routes_handler,
 };
 use blazer_mcp::McpDetectionHook;
 use config::Config;
@@ -183,10 +183,7 @@ pub struct AppState {
 
 #[derive(Clone, Debug)]
 struct AutonomousRepoContext {
-    project_root: PathBuf,
     repo_dir: PathBuf,
-    base_ref: String,
-    branch: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -362,14 +359,7 @@ async fn ensure_autonomous_repo_context(
     let repo_dir = repo_worktree_dir(&storage_root, session_id);
 
     if is_git_repo(&repo_dir) {
-        let base_ref = git_branch(&project_root).unwrap_or_else(|| "HEAD".to_string());
-        let branch = git_branch(&repo_dir);
-        return Ok(Some(AutonomousRepoContext {
-            project_root,
-            repo_dir,
-            base_ref,
-            branch,
-        }));
+        return Ok(Some(AutonomousRepoContext { repo_dir }));
     }
 
     if repo_dir.exists() {
@@ -380,14 +370,9 @@ async fn ensure_autonomous_repo_context(
     let base_ref = manager
         .current_branch()?
         .unwrap_or_else(|| "HEAD".to_string());
-    let worktree = manager.create_at_path(session_id, task_description, &base_ref, &repo_dir)?;
+    let _worktree = manager.create_at_path(session_id, task_description, &base_ref, &repo_dir)?;
 
-    Ok(Some(AutonomousRepoContext {
-        project_root,
-        repo_dir,
-        base_ref,
-        branch: Some(worktree.branch),
-    }))
+    Ok(Some(AutonomousRepoContext { repo_dir }))
 }
 
 fn cleanup_autonomous_repo_context(config: &Config, session_id: &str) {
@@ -930,6 +915,10 @@ async fn main() -> Result<()> {
         .route(
             "/api/backend/set-model-context",
             post(set_model_context_handler),
+        )
+        .route(
+            "/api/backend/set-model-reasoning-effort",
+            post(set_model_reasoning_effort_handler),
         )
         .route("/api/providers/:id/models", get(provider_models_handler))
         .route(
@@ -1977,7 +1966,8 @@ async fn handle_client_message(
                 let anchor = std::env::current_dir().ok();
                 let catalog = load_direct_provider_catalog(anchor.as_deref());
                 let mut cfg = blazer_common::llm::ProviderConfig::default();
-                if let Some(entry) = catalog.iter().find(|e| e.id == pid) {
+                let entry = catalog.iter().find(|e| e.id == pid).cloned();
+                if let Some(entry) = &entry {
                     cfg.base_url = entry.base_url.clone();
                     cfg.model_name = entry.default_model.clone();
                     cfg.api_key = entry.api_key.clone();
@@ -1985,12 +1975,20 @@ async fn handle_client_message(
                     cfg.max_tokens = entry.max_tokens.unwrap_or(4096);
                     cfg.top_p = entry.top_p.unwrap_or(0.95);
                     cfg.stop_sequences = entry.stop_sequences.clone();
-                    cfg.reasoning_effort = entry.reasoning_effort.clone();
                     cfg.vision_supported = entry.vision_supported.unwrap_or(true);
                 }
                 if let Some(m) = model {
                     cfg.model_name = Some(m);
                 }
+                // Reasoning effort is stored per-model now (a provider like
+                // OpenRouter hosts many models with different effort support),
+                // so resolve it against whichever model ended up active above.
+                cfg.reasoning_effort = entry.as_ref().and_then(|entry| {
+                    cfg.model_name
+                        .as_deref()
+                        .and_then(|active_model| entry.model_reasoning_efforts.get(active_model))
+                        .cloned()
+                });
                 cfg
             });
 
@@ -2920,10 +2918,6 @@ async fn handle_client_message(
         ClientMessage::Command { cmd, args } => {
             warn!("ClientMessage::Command not yet implemented: cmd={cmd} args={args:?}");
         }
-
-        _ => {
-            warn!("Unhandled client message type");
-        }
     }
     Ok(())
 }
@@ -3147,8 +3141,23 @@ fn coder_agent_messages_from_session(
                     messages.push(content.to_string());
                 }
             }
-            blazer_core::SessionEntry::ToolCall { name, .. } => {
-                messages.push(format!("[tool:{name}]"));
+            blazer_core::SessionEntry::ToolCall { name, args, .. } => {
+                // Carry the raw call args along so the frontend can render the
+                // same rich "description — detail" summary the main chat shows
+                // (see web/src/lib/toolArgs.ts::formatToolArgsSummary). Omit the
+                // suffix entirely when there's nothing meaningful to show, so we
+                // don't ship a bare "null"/"{}" that the client would have to
+                // special-case.
+                let args_str = match &args {
+                    serde_json::Value::Null => String::new(),
+                    serde_json::Value::Object(map) if map.is_empty() => String::new(),
+                    other => serde_json::to_string(other).unwrap_or_default(),
+                };
+                if args_str.is_empty() {
+                    messages.push(format!("[tool:{name}]"));
+                } else {
+                    messages.push(format!("[tool:{name}] {args_str}"));
+                }
             }
             _ => {}
         }

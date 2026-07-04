@@ -4,7 +4,11 @@
 export function formatToolArgsSummary(args: string): string {
   let parsed: Record<string, unknown>;
   try {
-    parsed = JSON.parse(args);
+    const value: unknown = JSON.parse(args);
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      return args;
+    }
+    parsed = value as Record<string, unknown>;
   } catch {
     return args;
   }

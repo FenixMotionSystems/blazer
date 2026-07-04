@@ -16,9 +16,13 @@ export function coderMessagesToChat(raw: string[], task?: string): ChatMessage[]
     : [];
   return taskMessage.concat(raw.map((text, i): ChatMessage => {
     const id = `coder-${i}`;
-    const tool = text.match(/^\[tool:(.+)\]$/);
+    // "[tool:NAME]" or "[tool:NAME] {json args}" — the server appends the raw
+    // call args (see coder_agent_messages_from_session in main.rs) so this can
+    // render the same "description — detail" summary as the main chat via
+    // formatToolArgsSummary(tc.args) in MessageList.svelte.
+    const tool = text.match(/^\[tool:([^\]]+)\](?:\s([\s\S]*))?$/);
     if (tool) return { id, role: 'assistant', content: '', kind: 'tool',
-      toolCalls: [{ id, name: tool[1], args: '', status: 'done' } as any] };
+      toolCalls: [{ id, name: tool[1], args: tool[2] ?? '', status: 'done' } as any] };
     const ask = text.match(/^\[ask:([\s\S]*)\]$/);
     if (ask) return { id, role: 'assistant', content: ask[1].trim(), kind: 'ask' };
     const stopped = text.match(/^\[stopped\]\s*([\s\S]*)$/);
