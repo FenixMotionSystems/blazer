@@ -71,22 +71,19 @@ pub fn apply_reasoning(
         }
         ReasoningStyle::OpenAi => {
             let level = match effort.map(str::trim) {
-                Some("none") => "none",
-                Some("max") => "high",
-                Some(other) if !other.is_empty() => other,
-                _ => {
+                // "none" always means "disable reasoning" via an omitted
+                // field, never a literal wire value — some OpenAI-compatible
+                // APIs (e.g. DeepSeek-v4) reject an explicit "none" enum
+                // value with an HTTP 400.
+                Some("none") | Some("auto") | Some("default") | None | Some("") => {
                     if let Some(obj) = body.as_object_mut() {
                         obj.remove("reasoning_effort");
                     }
                     return;
                 }
+                Some("max") => "high",
+                Some(other) => other,
             };
-            if level == "auto" || level == "default" {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.remove("reasoning_effort");
-                }
-                return;
-            }
             // OpenAI tops out at "high"; "max" maps down.
             body["reasoning_effort"] = json!(level);
         }
@@ -298,7 +295,13 @@ mod tests {
     }
 
     #[test]
-    fn openai_none_sends_explicit_none() {
+    fn openai_none_omits_reasoning_effort() {
+        // "none" must mean "field omitted", matching the Anthropic/Llamacpp
+        // arms and the documented contract on valid_efforts_for_provider:
+        // it's universally safe regardless of what the upstream API's
+        // reasoning_effort enum accepts. Sending the literal string "none"
+        // caused a real HTTP 400 from DeepSeek-v4 (via the OpenAI-compatible
+        // wire format), which doesn't accept "none" as an enum value.
         let mut body = json!({"model": "gpt", "reasoning_effort": "high"});
         apply_reasoning(
             &mut body,
@@ -307,7 +310,7 @@ mod tests {
             &ReasoningCaps::default(),
             4096,
         );
-        assert_eq!(body["reasoning_effort"], json!("none"));
+        assert!(body.get("reasoning_effort").is_none());
     }
 
     #[test]
