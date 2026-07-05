@@ -19,6 +19,7 @@ Internal documentation index for Blazer.
 - `ocr-endpoint.md` — OCR endpoint docs
 - `mcp-server.md` — MCP server integration
 - `how-it-learns.md` — learning/context system
+- `specs/client-app-remote-control-tab.md` — correct purpose for the web tab that controls Fenix AI Nexus devices remotely
 
 ## Reference
 
