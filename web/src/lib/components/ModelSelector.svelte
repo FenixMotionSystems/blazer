@@ -1,7 +1,7 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
-  import { conn, directBaseUrl, isServerMode as isServerConnectionMode, persistConfig, probeServer, refreshBackendModels, refreshDirectModels, selectBackend, effectiveServerUrl, updateModelReasoningEffort } from '$lib/stores/connection.svelte';
+  import { conn, directBaseUrl, isServerMode as isServerConnectionMode, persistConfig, probeServer, refreshBackendModels, refreshDirectModels, selectBackend, effectiveServerUrl, updateModelReasoningEffort, fetchValidEfforts } from '$lib/stores/connection.svelte';
 
   let { tone = 'chat' }: { tone?: 'chat' | 'coder' } = $props();
 
@@ -112,6 +112,27 @@
     reasoningEffortModel ? (activeProvider?.modelReasoningEfforts?.[reasoningEffortModel] ?? '') : ''
   );
 
+  // Which effort levels the current provider/model combination actually
+  // supports (e.g. MiniMax only documents "none"). `null` = unknown/loading,
+  // in which case effortOptions() shows the full vocabulary so the dropdown
+  // is never empty while the fetch is in flight.
+  let validEfforts = $state<string[] | null>(null);
+  $effect(() => {
+    const providerId = activeProvider?.id;
+    const model = reasoningEffortModel;
+    if (!providerId || !model) {
+      validEfforts = null;
+      return;
+    }
+    let cancelled = false;
+    fetchValidEfforts(providerId, model).then((list) => {
+      if (!cancelled) validEfforts = list;
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
+
   const availableModels = $derived.by(() => {
     const raw = isServerMode ? (activeProvider?.models ?? []) : conn.directModels;
     return raw.filter((model, index, all) => model && all.indexOf(model) === index);
@@ -156,13 +177,19 @@
   }
 
   function effortOptions() {
-    return [
+    const all = [
       { value: '', label: copy.reasoningEffortAuto },
       { value: 'none', label: copy.reasoningEffortOff },
       { value: 'low', label: copy.reasoningEffortLow },
       { value: 'medium', label: copy.reasoningEffortMedium },
       { value: 'high', label: copy.reasoningEffortHigh },
     ];
+    const allowed = validEfforts;
+    if (allowed === null) return all;
+    // '' (auto/default) isn't part of the wire vocabulary the backend
+    // validates against — it's a sentinel meaning "use the provider's own
+    // default" — so it's always kept regardless of capability filtering.
+    return all.filter((option) => option.value === '' || allowed.includes(option.value));
   }
 
   function effortLabel(value: string): string {

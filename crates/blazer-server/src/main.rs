@@ -77,7 +77,7 @@ use backend_handlers::{
     health_handler, provider_catalog_handler, provider_models_handler, refresh_models_handler,
     remove_model_handler, remove_provider_handler, select_backend_handler, set_exa_key_handler,
     set_model_context_handler, set_model_reasoning_effort_handler, tool_schema_handler,
-    tools_handler, update_backend_handler, update_backend_routes_handler,
+    tools_handler, update_backend_handler, update_backend_routes_handler, valid_efforts_handler,
 };
 use blazer_mcp::McpDetectionHook;
 use config::Config;
@@ -920,6 +920,7 @@ async fn main() -> Result<()> {
             "/api/backend/set-model-reasoning-effort",
             post(set_model_reasoning_effort_handler),
         )
+        .route("/api/backend/valid-efforts", get(valid_efforts_handler))
         .route("/api/providers/{id}/models", get(provider_models_handler))
         .route(
             "/api/tools/exa-key",

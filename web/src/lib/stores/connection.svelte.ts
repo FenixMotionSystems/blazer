@@ -500,6 +500,32 @@ export async function updateModelReasoningEffort(
   conn.backend = data;
 }
 
+/**
+ * The reasoning-effort levels the given provider/model combination actually
+ * accepts (e.g. MiniMax only documents "none"; DeepSeek collapses low/medium
+ * into "high" and only meaningfully distinguishes none/high/max) — lets the
+ * UI hide options that would otherwise produce a confusing or rejected
+ * request. Falls back to the full vocabulary on any error so the dropdown
+ * never ends up empty.
+ */
+export async function fetchValidEfforts(providerId: string, model: string): Promise<string[]> {
+  const fallback = ['none', 'low', 'medium', 'high'];
+  const baseUrl = serverBaseUrl();
+  if (!baseUrl || !providerId || !model) return fallback;
+
+  try {
+    const res = await serverFetch(
+      `${baseUrl}/api/backend/valid-efforts?providerId=${encodeURIComponent(providerId)}&model=${encodeURIComponent(model)}`,
+      { signal: AbortSignal.timeout(5000) },
+    );
+    if (!res.ok) return fallback;
+    const data = await res.json() as { valid?: string[] };
+    return Array.isArray(data.valid) && data.valid.length > 0 ? data.valid : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 export async function addBackendProvider(input: {
   id: string;
   label?: string;

@@ -119,6 +119,22 @@ impl App {
         }
     }
 
+    /// Resolves (provider_id, model) for reasoning-effort capability lookups
+    /// (`valid_efforts_for_provider`), covering both connection modes. Empty
+    /// strings when unknown fall back to the generic OpenAI-compatible entry.
+    pub(super) fn active_provider_and_model(&self) -> (String, String) {
+        if Self::resolved_connection_mode() == "server" {
+            self.server_backend_state
+                .as_ref()
+                .map(|s| (s.active_provider_id.clone(), s.active_model.clone().unwrap_or_default()))
+                .unwrap_or_default()
+        } else {
+            Self::current_client_connection()
+                .map(|c| (c.provider.unwrap_or_default(), c.model.unwrap_or_default()))
+                .unwrap_or_default()
+        }
+    }
+
     pub(super) fn set_reasoning_effort_for_current_connection(
         &mut self,
         value: Option<&str>,
@@ -136,15 +152,7 @@ impl App {
 
         // Warn if the chosen effort isn't valid for the current provider/model
         let provider_warning = if let Some(effort_str) = effort.as_deref() {
-            let (provider_id, model) = self
-                .server_backend_state
-                .as_ref()
-                .map(|s| {
-                    let pid = s.active_provider_id.clone();
-                    let mid = s.active_model.clone().unwrap_or_default();
-                    (pid, mid)
-                })
-                .unwrap_or_default();
+            let (provider_id, model) = self.active_provider_and_model();
             let (valid, provider_name) = valid_efforts_for_provider(&provider_id, &model);
             if !valid.contains(&effort_str) {
                 let valid_joined = valid.join(" | ");
@@ -307,8 +315,12 @@ impl App {
         msg
     }
 
-    pub(super) fn open_effort_picker(&mut self) -> String {
-        let options = vec![
+    /// The full effort vocabulary, unfiltered. "Default" (value `None`) isn't
+    /// part of the wire vocabulary — it's a sentinel meaning "use the
+    /// provider/model's own default" — so it's always kept regardless of
+    /// capability filtering.
+    fn all_effort_picker_options() -> Vec<EffortPickerOption> {
+        vec![
             EffortPickerOption {
                 label: "Default".into(),
                 value: None,
@@ -349,7 +361,35 @@ impl App {
                 value: Some("xhigh".into()),
                 detail: "variante extendida si el modelo la soporta".into(),
             },
-        ];
+        ]
+    }
+
+    /// Keeps "Default" plus only the options the given provider/model
+    /// combination actually supports (`valid_efforts_for_provider`), instead
+    /// of showing all 7 levels for every provider regardless of what the
+    /// upstream API accepts.
+    fn filter_effort_options_for_provider(
+        options: Vec<EffortPickerOption>,
+        provider_id: &str,
+        model: &str,
+    ) -> Vec<EffortPickerOption> {
+        let (valid, _provider_name) = valid_efforts_for_provider(provider_id, model);
+        options
+            .into_iter()
+            .filter(|opt| match opt.value.as_deref() {
+                None => true,
+                Some(value) => valid.contains(&value),
+            })
+            .collect()
+    }
+
+    pub(super) fn open_effort_picker(&mut self) -> String {
+        let (provider_id, model) = self.active_provider_and_model();
+        let options = Self::filter_effort_options_for_provider(
+            Self::all_effort_picker_options(),
+            &provider_id,
+            &model,
+        );
 
         self.modal = Some(AppModal::EffortPicker(EffortPickerModal {
             title: "Select effort".into(),
@@ -465,5 +505,56 @@ impl App {
             .position(|mode| *mode == self.display_mode_name())
             .unwrap_or(4);
         self.mode_menu_selected = Some(selected);
+    }
+}
+
+#[cfg(test)]
+mod effort_picker_filter_tests {
+    use super::*;
+
+    // Regression: MiniMax is Anthropic-compatible wire-wise but only
+    // documents "none" as a valid reasoning_effort — showing the full
+    // 7-option list let users pick e.g. "high" and hit a live 400/silently
+    // wrong request. DeepSeek only supports {none, high, max} (low/medium
+    // silently collapse upstream); Anthropic proper supports the full set.
+    #[test]
+    fn filters_options_down_to_what_the_provider_actually_supports() {
+        let all = App::all_effort_picker_options();
+
+        let minimax = App::filter_effort_options_for_provider(all.clone(), "minimax", "minimax-m2");
+        let minimax_values: Vec<Option<String>> = minimax.iter().map(|o| o.value.clone()).collect();
+        assert_eq!(minimax_values, vec![None, Some("none".into())]);
+
+        let deepseek = App::filter_effort_options_for_provider(
+            all.clone(),
+            "opencode-go",
+            "deepseek-v4-flash",
+        );
+        let deepseek_values: Vec<Option<String>> =
+            deepseek.iter().map(|o| o.value.clone()).collect();
+        // Filtering preserves the source list's order (low, medium, high,
+        // none, minimal, max, xhigh), not the capability table's order.
+        assert_eq!(
+            deepseek_values,
+            vec![None, Some("high".into()), Some("none".into()), Some("max".into())]
+        );
+
+        // Anthropic's table entry doesn't list "minimal" (an OpenAI-only
+        // concept), so it's excluded even though Anthropic supports the rest.
+        let anthropic = App::filter_effort_options_for_provider(all, "anthropic", "claude");
+        let anthropic_values: Vec<Option<String>> =
+            anthropic.iter().map(|o| o.value.clone()).collect();
+        assert_eq!(
+            anthropic_values,
+            vec![
+                None,
+                Some("low".into()),
+                Some("medium".into()),
+                Some("high".into()),
+                Some("none".into()),
+                Some("max".into()),
+                Some("xhigh".into()),
+            ]
+        );
     }
 }

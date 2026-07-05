@@ -80,6 +80,13 @@ pub(crate) struct ToolSchemaQuery {
     model: Option<String>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ValidEffortsQuery {
+    provider_id: String,
+    model: String,
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ToolCatalogItemView {
@@ -598,6 +605,19 @@ pub(crate) async fn set_model_reasoning_effort_handler(
         Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
         Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
     }
+}
+
+/// Lets the web UI filter the reasoning-effort dropdown down to what the
+/// given provider/model combination actually supports, instead of showing a
+/// fixed list for every provider regardless of what the upstream API accepts
+/// (mirrors the TUI's `filter_effort_options_for_provider`).
+pub(crate) async fn valid_efforts_handler(Query(query): Query<ValidEffortsQuery>) -> impl IntoResponse {
+    let (valid, provider_name) =
+        blazer_common::llm::valid_efforts_for_provider(&query.provider_id, &query.model);
+    axum::Json(serde_json::json!({
+        "valid": valid,
+        "providerName": provider_name,
+    }))
 }
 
 pub(crate) async fn get_exa_key_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
