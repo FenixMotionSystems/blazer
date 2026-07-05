@@ -1,8 +1,42 @@
 use serde_json::Value;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use tokio::fs;
+use tokio::sync::Mutex as AsyncMutex;
 
 pub const DEFAULT_READ_FILE_LINE_LIMIT: usize = 250;
+
+/// Process-wide registry of per-path locks for `edit_file`. Every session's
+/// (and every swarm member's) `ToolExecutor` is its own independent instance
+/// with no shared state — without this, two concurrent `edit_file` calls to
+/// the SAME path (background + foreground session, or two swarm members)
+/// each read the pristine file, compute their own edit against that stale
+/// snapshot, and whichever writes last silently discards the other's change.
+/// `write_file` deliberately isn't covered: it overwrites wholesale, so
+/// there's no read-modify-write window to protect — the "last write wins"
+/// outcome is what overwriting means, a lock doesn't change that semantics.
+static EDIT_FILE_LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+
+fn edit_file_lock_registry() -> &'static StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>> {
+    EDIT_FILE_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// Acquires the lock for `path`'s canonical form, so different relative/
+/// absolute spellings of the same file share one lock. Falls back to the
+/// raw path if canonicalization fails (e.g. the file doesn't exist — rare
+/// for `edit_file`, which requires an existing file, but stay defensive).
+async fn acquire_edit_lock(path: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    let lock = {
+        let mut registry = edit_file_lock_registry().lock().unwrap();
+        registry
+            .entry(key)
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    };
+    lock.lock_owned().await
+}
 
 /// Write a file atomically: write to a sibling temp file, then rename over the
 /// target. A crash or full disk mid-write can never leave the user's file
@@ -127,6 +161,11 @@ pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
         .get("path")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'path' argument"))?;
+
+    // Held for the whole read-modify-write cycle below, so a concurrent
+    // edit_file on the same path (another session, another swarm member)
+    // waits instead of computing its own edit against a stale snapshot.
+    let _lock_guard = acquire_edit_lock(path).await;
 
     let content = fs::read_to_string(path).await?;
     if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
@@ -317,6 +356,39 @@ fn format_size(bytes: u64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // Bug: two sessions (background + foreground, or two swarm members) with
+    // no shared state each read the pristine file, compute their own edit
+    // independently, and whichever writes last silently discards the
+    // other's change. Proven directly against the lock mechanism (not
+    // through real file I/O timing, which can't reliably force the race)
+    // by holding the lock for a path, spawning a task that also tries to
+    // acquire it, and asserting the second acquisition can't have happened
+    // before the first was released.
+    #[tokio::test]
+    async fn edit_file_lock_serializes_concurrent_access_to_same_path() {
+        let path = "/tmp/blazer-test-edit-lock-path-marker.txt";
+        let order: Arc<StdMutex<Vec<&'static str>>> = Arc::new(StdMutex::new(Vec::new()));
+
+        let guard1 = acquire_edit_lock(path).await;
+        let order2 = Arc::clone(&order);
+        let handle = tokio::spawn(async move {
+            let _guard2 = acquire_edit_lock(path).await;
+            order2.lock().unwrap().push("second-acquired");
+        });
+
+        // Give the spawned task time to reach acquire_edit_lock and block on it.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        order.lock().unwrap().push("first-still-holding");
+        drop(guard1);
+        handle.await.unwrap();
+
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["first-still-holding", "second-acquired"],
+            "second acquire_edit_lock call must block until the first guard is dropped"
+        );
+    }
 
     #[tokio::test]
     async fn edit_file_exact_replacement_is_atomic_and_correct() {
