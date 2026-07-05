@@ -44,9 +44,6 @@ tower-http = { version = "0.7", features = ["fs", "cors", "trace"] }
 # Cancellation
 tokio-util = "0.7"
 
-# Database (client-side sessions)
-sqlx = { version = "0.8", features = ["runtime-tokio-native-tls", "sqlite"] }
-
 # TUI (client-side)
 ratatui = "0.30"
 crossterm = "0.28"

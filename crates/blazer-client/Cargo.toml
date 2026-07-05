@@ -30,9 +30,6 @@ crossterm = { workspace = true, features = ["event-stream"] }
 ratatui-image.workspace = true
 image.workspace = true
 
-# Database (sessions)
-sqlx.workspace = true
-
 # Filesystem
 walkdir.workspace = true
 ignore.workspace = true
