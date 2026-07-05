@@ -1,6 +1,7 @@
 <script lang="ts">
   import { app } from '$lib/stores/app.svelte';
   import NewProjectModal from '../agentes/NewProjectModal.svelte';
+  import AgentProjectPanel from '../agentes/AgentProjectPanel.svelte';
   import { copyFor } from '$lib/i18n';
 
   const copy = $derived(copyFor(app.locale));
@@ -20,7 +21,7 @@
 {#if app.modal}
   <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
   <div class="overlay" onclick={onOverlay}>
-    <div class="modal" class:img-modal={app.modal.type === 'img' && !!app.modal.url} class:pdf-modal={app.modal.type === 'pdf' && !!app.modal.url} class:confirm-modal={app.modal.type === 'confirm'}>
+    <div class="modal" class:img-modal={app.modal.type === 'img' && !!app.modal.url} class:pdf-modal={app.modal.type === 'pdf' && !!app.modal.url} class:confirm-modal={app.modal.type === 'confirm'} class:agent-project-modal={app.modal.type === 'agentProject'}>
       <div class="modal-head">
         <span class="modal-title">
           {#if app.modal.type === 'img'}  🖼 {app.modal.name}
@@ -29,6 +30,7 @@
           {:else if app.modal.type === 'code'} 💻 {app.modal.name}
           {:else if app.modal.type === 'newProject'} 📂 {copy.newProject}
           {:else if app.modal.type === 'confirm'} ⚠️ {copy.confirmTitle}
+          {:else if app.modal.type === 'agentProject'} ⚙️ Proyecto y agente
           {/if}
         </span>
         <button class="close-btn" onclick={close}>×</button>
@@ -107,6 +109,8 @@
               </button>
             </div>
           </div>
+        {:else if app.modal.type === 'agentProject'}
+          <AgentProjectPanel slug={app.modal.slug} />
         {/if}
 
       </div>
@@ -187,6 +191,10 @@
   border-radius: var(--r);
   background: var(--surface-2);
 }
+
+/* Agent Project */
+.modal.agent-project-modal { max-width: 1100px; height: 85vh; }
+.modal.agent-project-modal .modal-body { display: flex; }
 
 /* Confirm */
 .modal.confirm-modal { max-width: 420px; }

@@ -28,6 +28,7 @@ export type ModalPayload =
   | { type: 'code'; name: string; content?: string }
   | { type: 'newProject' }
   | { type: 'confirm'; message: string; confirmLabel?: string; onConfirm: () => void }
+  | { type: 'agentProject'; slug: string }
   | null;
 
 interface PersistedChatSession extends ChatSession {
