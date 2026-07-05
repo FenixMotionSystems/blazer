@@ -8,7 +8,6 @@ members = [
     "crates/blazer-mcp",
     "crates/blazer-runner",
     "crates/blazer-rag",
-    "desktop/src-tauri",
 ]
 exclude = [
     "crates/blazer-mcp-server",
