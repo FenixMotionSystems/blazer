@@ -62,6 +62,19 @@ impl SessionManager {
             }
         }
     }
+
+    /// Cancel one session's in-flight generation, if any is running. Used by
+    /// session deletion so an orphaned agent loop doesn't keep streaming
+    /// updates (and re-inserting a client-side "ghost" entry) for a session
+    /// whose directory was just removed. Returns whether a handle was found.
+    pub async fn cancel(&self, session_id: &str) -> bool {
+        if let Some(handle) = self.get(session_id).await {
+            handle.cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl Default for SessionManager {
@@ -72,7 +85,46 @@ impl Default for SessionManager {
 
 #[cfg(test)]
 mod tests {
-    use super::should_rebuild_agent;
+    use super::{should_rebuild_agent, AgentHandle, SessionManager};
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    fn test_handle(session_id: &str) -> AgentHandle {
+        let (injection_tx, _rx) = mpsc::unbounded_channel();
+        AgentHandle {
+            injection_tx,
+            cancel: CancellationToken::new(),
+            session_id: session_id.to_string(),
+            host_tx: None,
+            client_executes_tools: false,
+            forward_tool_tx: None,
+            built_with: (String::new(), String::new()),
+        }
+    }
+
+    // Regression: deleting a session mid-generation left its agent loop
+    // orphaned (still streaming updates for a directory that no longer
+    // exists), which resurrected a client-side "ghost" entry via
+    // setChatSessionMetadata's upsert. Deletion must cancel first.
+    #[tokio::test]
+    async fn cancel_stops_the_matching_session_and_reports_found() {
+        let manager = SessionManager::new();
+        let handle = test_handle("sess-a");
+        let token = handle.cancel.clone();
+        manager.insert(handle).await;
+
+        assert!(!token.is_cancelled());
+        let found = manager.cancel("sess-a").await;
+        assert!(found, "cancel() must report finding the live session");
+        assert!(token.is_cancelled(), "the session's own token must be cancelled");
+    }
+
+    #[tokio::test]
+    async fn cancel_on_unknown_session_reports_not_found_without_panicking() {
+        let manager = SessionManager::new();
+        let found = manager.cancel("does-not-exist").await;
+        assert!(!found);
+    }
 
     #[test]
     fn rebuild_when_provider_changes() {

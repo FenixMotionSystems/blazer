@@ -3,6 +3,7 @@ import { createEmptyCanvas } from '$lib/types';
 import { APP_HOST } from '$lib/runtime';
 import { serverFetch } from '$lib/stores/connection.svelte';
 import { copyFor } from '$lib/i18n';
+import { markSessionDeleted, isSessionDeleted } from '$lib/sessionTombstones';
 
 export type Locale = 'es' | 'en';
 
@@ -388,6 +389,10 @@ export function setChatSessionMetadata(
   patch: { title?: string; preview?: string; ephemeral?: boolean; projectSlug?: string },
 ): void {
   if (app.incognito && id === app.activeChatId && patch.ephemeral !== false) return;
+  // A late update for a session the user already deleted (e.g. one more
+  // stream chunk from an agent loop that hadn't noticed cancellation yet)
+  // must not resurrect it via the placeholder-upsert below.
+  if (isSessionDeleted(id)) return;
   const existing = app.chatSessions.find((session) => session.id === id);
   // Upsert: if the session isn't in the local list yet (e.g. server emitted
   // SessionUpdated before the next session_list arrived), create a placeholder
@@ -468,6 +473,7 @@ export function replaceChatSessions(sessions: ChatSession[]): void {
 }
 
 export function removeChatSession(id: string): void {
+  markSessionDeleted(id);
   delete app.chatMessages[id];
   app.chatSessions = app.chatSessions.filter((session) => session.id !== id);
   if (app.activeChatId === id) {

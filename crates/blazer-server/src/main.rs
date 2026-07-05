@@ -1550,6 +1550,11 @@ async fn handle_client_message(
                 )?.into()));
                 return Ok(());
             }
+            // Stop any in-flight generation for this session FIRST — otherwise
+            // an orphaned agent loop keeps streaming updates for a directory
+            // that no longer exists, and the client's defensive upsert
+            // (setChatSessionMetadata) resurrects it as a "ghost" entry.
+            state.session_manager.cancel(&id).await;
             let dir = sessions_dir_for_surface(&state.config, surface);
             cleanup_autonomous_repo_context(&state.config, &id);
             let sess_dir = blazer_core::session_dir(&dir, &id);
