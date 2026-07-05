@@ -569,10 +569,17 @@ impl App {
                 finish_reason,
                 ..
             } => {
-                self.last_response_tokens_used = tokens_used;
-                if last_input_tokens > 0 {
-                    self.last_input_tokens = last_input_tokens;
-                    self.last_output_tokens = last_output_tokens;
+                // These counters are App-global (header display only), so only a
+                // response for the CURRENTLY VIEWED session should update them —
+                // otherwise a background swarm member finishing overwrites the
+                // header with its own tokens while the user is looking at a
+                // different session/pane entirely.
+                if is_active {
+                    self.last_response_tokens_used = tokens_used;
+                    if last_input_tokens > 0 {
+                        self.last_input_tokens = last_input_tokens;
+                        self.last_output_tokens = last_output_tokens;
+                    }
                 }
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     if let Some(stream) = s.streaming_response.as_mut() {
@@ -595,7 +602,10 @@ impl App {
                         s.is_subagent && s.parent_session_id.as_deref() == parent_id.as_deref()
                     })
                     .all(|s| !s.is_agent_running && s.streaming_response.is_none());
-                if all_done && !matches!(self.sub_agent_view, SubAgentView::Coordinator) {
+                // Only auto-return from the general grid (SubAgents) — a user parked
+                // on one member's own pane (SubAgentFull) wants to keep reading it,
+                // not get yanked away the instant the last sibling finishes.
+                if all_done && matches!(self.sub_agent_view, SubAgentView::SubAgents) {
                     self.return_to_sub_agent_parent();
                     self.sub_agent_view = SubAgentView::Coordinator;
                 }
@@ -666,7 +676,10 @@ impl App {
                         s.is_subagent && s.parent_session_id.as_deref() == parent_id.as_deref()
                     })
                     .all(|s| !s.is_agent_running && s.streaming_response.is_none());
-                if all_done && !matches!(self.sub_agent_view, SubAgentView::Coordinator) {
+                // Only auto-return from the general grid (SubAgents) — a user parked
+                // on one member's own pane (SubAgentFull) wants to keep reading it,
+                // not get yanked away the instant the last sibling finishes.
+                if all_done && matches!(self.sub_agent_view, SubAgentView::SubAgents) {
                     self.return_to_sub_agent_parent();
                     self.sub_agent_view = SubAgentView::Coordinator;
                 }

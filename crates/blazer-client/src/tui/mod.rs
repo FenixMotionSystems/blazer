@@ -573,18 +573,23 @@ impl App {
             } else {
                 AppStatus::Ready
             };
-            // These token counters are App-global (not per-session — there is no
-            // per-session backing store), so on switch we don't have the real
-            // count for the session we just switched to. Reset them like
-            // new_session() does: showing "unknown yet" (0, until this session's
-            // next turn) is honest; leaving the PREVIOUS session's stale count
-            // displayed (the bug — header froze at one session's token count
-            // while another ran far past it) is misleading.
-            self.last_input_tokens = 0;
-            self.last_output_tokens = 0;
-            self.last_response_tokens_used = 0;
-            self.update_context_caches();
+            self.reset_global_token_counters_for_session_switch();
         }
+    }
+
+    /// These token counters are App-global (not per-session — there is no
+    /// per-session backing store), so on switch we don't have the real count
+    /// for the session we just switched to. Reset them: showing "unknown yet"
+    /// (0, until this session's next turn) is honest; leaving the PREVIOUS
+    /// session's stale count displayed (header frozen at one session's count
+    /// while another ran far past it) is misleading. Call this at every site
+    /// that changes `active_session_id` directly (session picker, swarm
+    /// panel cycling) — not just `switch_to_session`.
+    pub(crate) fn reset_global_token_counters_for_session_switch(&mut self) {
+        self.last_input_tokens = 0;
+        self.last_output_tokens = 0;
+        self.last_response_tokens_used = 0;
+        self.update_context_caches();
     }
 
     /// Returns sub-agent session IDs sorted by spawn time (earliest first).

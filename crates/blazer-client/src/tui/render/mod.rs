@@ -143,23 +143,25 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     render_modals(f, app, &theme);
 }
 
-fn render_swarm_spawn_approval_modal(f: &mut Frame, app: &App, theme: &crate::tui::theme::Theme) {
+fn render_swarm_spawn_approval_modal(f: &mut Frame, app: &mut App, theme: &crate::tui::theme::Theme) {
     use ratatui::{
         style::Modifier,
         text::{Line, Span},
-        widgets::{Block, Borders, Clear, Paragraph, Wrap},
+        widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
     };
+
+    let area = centered_rect(60, 60, f.area());
+    app.modal_rendered_area = Some(area);
 
     let m = match &app.modal {
         Some(AppModal::SwarmSpawnApproval(m)) => m,
         _ => return,
     };
 
-    let area = centered_rect(60, 60, f.area());
-
     let block = Block::default()
         .title(" Swarm Spawn Approval ")
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(ratatui::style::Style::default().fg(theme.accent));
     f.render_widget(Clear, area);
     f.render_widget(block, area);

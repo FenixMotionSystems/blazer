@@ -1488,6 +1488,7 @@ where
                                                         app.sub_agent_focus = Some(first.clone());
                                                         app.active_session_id = Some(first.clone());
                                                         app.sub_agent_view = SubAgentView::SubAgentFull(first);
+                                                        app.reset_global_token_counters_for_session_switch();
                                                     }
                                                 } else {
                                                     // Tab → move focus to next panel in grid
@@ -1498,6 +1499,7 @@ where
                                                         let next = (pos + 1) % ids.len();
                                                         app.sub_agent_focus = ids.get(next).cloned();
                                                         app.active_session_id = ids.get(next).cloned();
+                                                        app.reset_global_token_counters_for_session_switch();
                                                     }
                                                 }
                                             }
@@ -1518,28 +1520,33 @@ where
                                                         app.active_session_id = Some(next_id.clone());
                                                         app.sub_agent_view = SubAgentView::SubAgentFull(next_id);
                                                     }
+                                                    app.reset_global_token_counters_for_session_switch();
                                                 }
                                                 // Tab without shift does nothing in SubAgentFull
                                             }
                                             SubAgentView::Coordinator => {
-                                                // Legacy swarm Tab behavior
-                                                let all_ids: Vec<String> = {
-                                                    let mut ids: Vec<String> = vec![];
-                                                    if let Some(ref coord) = app.swarm_coordinator_id {
-                                                        ids.push(coord.clone());
+                                                // Same ordered, swarm-scoped list as SubAgents/SubAgentFull
+                                                // (not every session in the app, and not HashMap order).
+                                                if shift_tab {
+                                                    let ids = app.sub_agents_ordered();
+                                                    if let Some(first) = ids.into_iter().next() {
+                                                        app.sub_agent_focus = Some(first.clone());
+                                                        app.active_session_id = Some(first.clone());
+                                                        app.sub_agent_view = SubAgentView::SubAgentFull(first);
+                                                        app.reset_global_token_counters_for_session_switch();
                                                     }
-                                                    ids.extend(
-                                                        app.sessions
-                                                            .keys()
-                                                            .filter(|id| Some(*id) != app.swarm_coordinator_id.as_ref())
-                                                            .cloned(),
-                                                    );
-                                                    ids
-                                                };
-                                                if let Some(active) = &app.active_session_id.clone() {
-                                                    let current_pos = all_ids.iter().position(|id| id == active).unwrap_or(0);
-                                                    let next_pos = (current_pos + 1) % all_ids.len();
-                                                    app.active_session_id = all_ids.get(next_pos).cloned();
+                                                } else {
+                                                    let ids = app.sub_agents_ordered();
+                                                    if !ids.is_empty() {
+                                                        let current =
+                                                            app.sub_agent_focus.as_deref().unwrap_or("");
+                                                        let pos =
+                                                            ids.iter().position(|id| id == current).unwrap_or(0);
+                                                        let next = (pos + 1) % ids.len();
+                                                        app.sub_agent_focus = ids.get(next).cloned();
+                                                        app.active_session_id = ids.get(next).cloned();
+                                                        app.reset_global_token_counters_for_session_switch();
+                                                    }
                                                 }
                                             }
                                         }
