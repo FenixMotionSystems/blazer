@@ -58,46 +58,7 @@ async fn main() -> anyhow::Result<()> {
     if token.is_none() {
         tracing::warn!("BLAZER_RUNNER_TOKEN unset — runner accepts unauthenticated requests");
     }
-    let protected = Router::new()
-        .route(
-            "/workspaces",
-            get(api::list_workspaces).post(api::create_workspace),
-        )
-        .route(
-            "/workspace/:id",
-            axum::routing::delete(api::delete_workspace),
-        )
-        .route(
-            "/workspace/:id/persist",
-            axum::routing::post(api::persist_workspace),
-        )
-        .route(
-            "/workspace/:id/put-file",
-            axum::routing::post(api::put_file),
-        )
-        .route(
-            "/workspace/:id/file",
-            axum::routing::get(api::get_file).delete(api::delete_file),
-        )
-        .route(
-            "/workspace/:id/doc",
-            axum::routing::get(api::get_workspace_doc),
-        )
-        .route(
-            "/workspaces/consolidation",
-            axum::routing::get(api::consolidation_suggestions),
-        )
-        .route("/profiles", get(api::list_profiles))
-        .route("/recipes", get(api::list_recipes))
-        .route("/clone", axum::routing::post(api::clone_repo))
-        .route("/exec", axum::routing::post(api::exec))
-        .layer(middleware::from_fn(move |req, next| {
-            require_token(token.clone(), req, next)
-        }))
-        .with_state(state);
-
-    // /health stays open so container healthchecks work without the token.
-    let app = Router::new().route("/health", get(health)).merge(protected);
+    let app = build_app(state, token);
 
     let port: u16 = std::env::var("BLAZER_RUNNER_PORT")
         .ok()
@@ -115,6 +76,63 @@ async fn health() -> Json<serde_json::Value> {
         "status": "ok",
         "bwrap": blazer_common::sandbox::bubblewrap_supported(),
     }))
+}
+
+/// Builds the full router. Split out from `main` so route registration
+/// (which panics at build time on malformed path syntax) is unit-testable
+/// without binding a socket.
+fn build_app(state: workspace::Store, token: Option<String>) -> Router {
+    let protected = Router::new()
+        .route(
+            "/workspaces",
+            get(api::list_workspaces).post(api::create_workspace),
+        )
+        .route(
+            "/workspace/{id}",
+            axum::routing::delete(api::delete_workspace),
+        )
+        .route(
+            "/workspace/{id}/persist",
+            axum::routing::post(api::persist_workspace),
+        )
+        .route(
+            "/workspace/{id}/put-file",
+            axum::routing::post(api::put_file),
+        )
+        .route(
+            "/workspace/{id}/file",
+            axum::routing::get(api::get_file).delete(api::delete_file),
+        )
+        .route(
+            "/workspace/{id}/doc",
+            axum::routing::get(api::get_workspace_doc),
+        )
+        .route(
+            "/workspaces/consolidation",
+            axum::routing::get(api::consolidation_suggestions),
+        )
+        .route("/profiles", get(api::list_profiles))
+        .route("/recipes", get(api::list_recipes))
+        .route("/clone", axum::routing::post(api::clone_repo))
+        .route("/exec", axum::routing::post(api::exec))
+        .layer(middleware::from_fn(move |req, next| {
+            require_token(token.clone(), req, next)
+        }))
+        .with_state(state);
+
+    // /health stays open so container healthchecks work without the token.
+    Router::new().route("/health", get(health)).merge(protected)
+}
+
+#[cfg(test)]
+mod build_app_tests {
+    use super::*;
+
+    #[test]
+    fn build_app_registers_routes_without_panicking() {
+        let store = workspace::Store::new(std::env::temp_dir().join("blazer-runner-build-app-test"));
+        let _app = build_app(store, None);
+    }
 }
 
 const DEFAULT_EPHEMERAL_TTL_SECS: i64 = 24 * 3600;
