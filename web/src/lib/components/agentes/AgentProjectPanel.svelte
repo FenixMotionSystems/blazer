@@ -244,6 +244,51 @@
     send: (text) => { testInput = text; sendTestMessage(); },
   });
 
+  let showMemoryPicker = $state(false);
+  let memoryTargets = $state<string[]>([]);
+  let memoryChoice = $state<string>('new');
+  let memoryLoading = $state(false);
+  let memoryBindMsg = $state('');
+
+  async function toggleMemoryPicker() {
+    if (showMemoryPicker) { showMemoryPicker = false; return; }
+    memoryLoading = true;
+    showMemoryPicker = true;
+    memoryChoice = 'new';
+    memoryBindMsg = '';
+    try {
+      const res = await serverFetch('/api/projects/memory-targets');
+      memoryTargets = res.ok ? (await res.json()).filter((s: string) => s !== slug) : [];
+    } catch {
+      memoryTargets = [];
+    } finally {
+      memoryLoading = false;
+    }
+  }
+
+  async function confirmMemoryBind() {
+    if (memoryChoice === 'new') {
+      showMemoryPicker = false;
+      return;
+    }
+    try {
+      const res = await serverFetch(`/api/projects/${slug}/memory/bind`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ target: memoryChoice }),
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        memoryBindMsg = body.error ?? `HTTP ${res.status}`;
+        return;
+      }
+      showMemoryPicker = false;
+      await fetchProjects();
+    } catch (e) {
+      memoryBindMsg = String(e);
+    }
+  }
+
   async function handleKnowledgeUpload(e: Event) {
     const input = e.target as HTMLInputElement;
     const files = input.files;
@@ -270,6 +315,26 @@
 </script>
 
 <div class="agent-project-panel">
+  <div class="project-memory-row">
+    <span class="memory-label">Memoria</span>
+    <button class="memory-btn" onclick={toggleMemoryPicker}>
+      {showMemoryPicker ? 'Cancelar' : 'Configurar'}
+    </button>
+  </div>
+  {#if showMemoryPicker}
+    <div class="memory-picker">
+      {#if memoryLoading}
+        <span>Cargando…</span>
+      {:else}
+        {#if memoryBindMsg}<div class="form-error">{memoryBindMsg}</div>{/if}
+        <label><input type="radio" bind:group={memoryChoice} value="new" /> Propia</label>
+        {#each memoryTargets as target}
+          <label><input type="radio" bind:group={memoryChoice} value={target} /> {target}</label>
+        {/each}
+        <button class="memory-confirm" onclick={confirmMemoryBind}>Aceptar</button>
+      {/if}
+    </div>
+  {/if}
   {#if showEmptyState}
     <div class="panel-empty-state">
       <div class="empty-icon">🤖</div>
@@ -429,6 +494,26 @@
     font-family: inherit;
   }
   .create-agent-btn:hover { filter: brightness(1.1); }
+
+  .project-memory-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 20px; border-bottom: 1px solid var(--border);
+    font-size: 12.5px; font-weight: 600; color: var(--text-2);
+  }
+  .memory-btn {
+    padding: 4px 12px; border-radius: var(--r-sm);
+    border: 1px solid var(--border); background: var(--surface-2);
+    color: var(--text); font-size: 12px; cursor: pointer; font-family: inherit;
+  }
+  .memory-picker {
+    padding: 12px 20px; border-bottom: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 8px; font-size: 13px;
+  }
+  .memory-confirm {
+    align-self: flex-start; padding: 6px 14px; border-radius: var(--r-sm);
+    background: var(--accent); color: #fff; border: none;
+    font-size: 12.5px; font-weight: 500; cursor: pointer; font-family: inherit;
+  }
 
   .agent-builder {
     display: flex;

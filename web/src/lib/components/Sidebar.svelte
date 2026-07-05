@@ -149,47 +149,6 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
     leaveProject();
   }
 
-  // Memory bind control
-  let showMemoryPicker = $state(false);
-  let memoryTargets = $state<string[]>([]);
-  let memoryChoice = $state<string>('new');
-  let memoryLoading = $state(false);
-
-  async function toggleMemoryPicker() {
-    if (showMemoryPicker) {
-      showMemoryPicker = false;
-      return;
-    }
-    memoryLoading = true;
-    showMemoryPicker = true;
-    memoryChoice = 'new';
-    try {
-      const res = await serverFetch('/api/projects/memory-targets');
-      memoryTargets = res.ok ? await res.json() : [];
-    } catch {
-      memoryTargets = [];
-    }
-    memoryLoading = false;
-  }
-
-  async function confirmMemoryBind() {
-    if (!activeProject) return;
-    if (memoryChoice === 'new') {
-      showMemoryPicker = false;
-      return;
-    }
-    try {
-      await serverFetch(`/api/projects/${activeProject.slug}/memory/bind`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ target: memoryChoice }),
-      });
-    } catch {
-      // Silently fail — the next server interaction will surface the error
-    }
-    showMemoryPicker = false;
-  }
-
   let isResizing = $state(false);
   let startX = $state(0);
   let startW = $state(0);
@@ -299,31 +258,6 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
               {copy.projects ?? 'Proyectos'}
             </button>
             <div class="project-title">{activeProject.name}</div>
-            <div class="memory-control">
-              <span class="memory-label">{copy.memory}</span>
-              <button class="memory-btn" onclick={toggleMemoryPicker}>
-                {showMemoryPicker ? copy.cancel : copy.configure}
-              </button>
-            </div>
-            {#if showMemoryPicker}
-              <div class="memory-picker">
-                {#if memoryLoading}
-                  <span class="memory-loading">{copy.loading}</span>
-                {:else}
-                  <label class="memory-option">
-                    <input type="radio" bind:group={memoryChoice} value="new" />
-                    {copy.own}
-                  </label>
-                  {#each memoryTargets as target}
-                    <label class="memory-option">
-                      <input type="radio" bind:group={memoryChoice} value={target} />
-                      {target}
-                    </label>
-                  {/each}
-                  <button class="memory-confirm" onclick={confirmMemoryBind}>{copy.accept}</button>
-                {/if}
-              </div>
-            {/if}
           {/if}
 
           {#if !activeProject}
