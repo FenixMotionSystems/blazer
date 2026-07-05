@@ -2,6 +2,7 @@
   import { copyFor } from '$lib/i18n';
   import { APP_HOST } from '$lib/runtime';
 import { app, loadChatSession, startNewChat, toggleLocale, removeChatSession, fetchProjects, enterProject, leaveProject, confirmModal }  from '$lib/stores/app.svelte';
+import { isProjectGenerating } from '$lib/projectGenerating';
 import { conn, isServerMode as isServerConnectionMode, effectiveServerUrl, serverFetch } from '$lib/stores/connection.svelte';
 import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte';
 
@@ -406,7 +407,7 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
                 class="sess-item project-item"
                 onclick={() => openProject(project.slug)}
               >
-                <span class="sess-dot" class:dot-accent={project.hasAgent} class:dot-dim={!project.hasAgent}></span>
+                <span class="sess-dot" class:dot-accent={isProjectGenerating(project, app.generatingSessions)} class:dot-dim={!isProjectGenerating(project, app.generatingSessions)}></span>
                 <span class="sess-title">{project.name}</span>
                 {#if project.hasAgent}
                   <span class="agent-badge" title={project.agentName ?? 'Agente'}>●</span>
