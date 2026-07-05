@@ -353,7 +353,21 @@
                       class="provider-option"
                       class:is-active={provider.id === (localProviderId || conn.backend?.activeProviderId)}
                       type="button"
-                      onclick={(e) => { e.stopPropagation(); localProviderId = provider.id; providerMenuOpen = false; effortMenuOpen = false; void refreshModels(); }}
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        localProviderId = provider.id;
+                        providerMenuOpen = false;
+                        effortMenuOpen = false;
+                        // Re-seed the draft to THIS provider's own active model —
+                        // otherwise a model staged (single-click, not yet applied)
+                        // while browsing a different provider survives the tab
+                        // switch, and hitting Aplicar sends it to the WRONG
+                        // provider's selectBackend call, which persists it into
+                        // that provider's model list unconditionally.
+                        manualModel = provider.activeModel?.trim() || '';
+                        filter = '';
+                        void refreshModels();
+                      }}
                     >
                       <div class="provider-option-label">{providerDisplayName(provider)}</div>
                       <div class="provider-option-url">{provider.baseUrl}</div>
