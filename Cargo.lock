@@ -1092,7 +1092,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
- "base64 0.22.1",
  "blazer-common",
  "blazer-core",
  "blazer-mcp",
@@ -1101,11 +1100,8 @@ dependencies = [
  "dirs",
  "fluent-bundle",
  "futures",
- "ignore",
  "image",
  "mimalloc",
- "nucleo",
- "once_cell",
  "ratatui",
  "ratatui-image",
  "regex",
@@ -1115,7 +1111,6 @@ dependencies = [
  "sys-locale",
  "tar",
  "tempfile",
- "thiserror 2.0.18",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
@@ -1176,7 +1171,6 @@ dependencies = [
  "image",
  "libc",
  "mk",
- "nucleo",
  "portable-pty",
  "regex",
  "reqwest 0.13.4",
@@ -1185,13 +1179,11 @@ dependencies = [
  "serde_yaml",
  "similar",
  "tempfile",
- "thiserror 2.0.18",
  "tokio",
  "tokio-test",
  "tokio-util",
  "toml 1.1.2+spec-1.1.0",
  "tracing",
- "tree-sitter",
  "urlencoding",
  "uuid",
  "walkdir",
@@ -1214,18 +1206,14 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "reqwest 0.13.4",
- "rust-ini",
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "thiserror 2.0.18",
  "tokio",
  "tokio-stream",
- "tokio-util",
  "tracing",
  "url",
  "urlencoding",
- "uuid",
 ]
 
 [[package]]
@@ -1281,7 +1269,6 @@ dependencies = [
  "chrono",
  "csv",
  "dirs",
- "flate2",
  "futures",
  "mimalloc",
  "pdf-extract",
@@ -1292,12 +1279,9 @@ dependencies = [
  "serde_json",
  "tar",
  "tempfile",
- "thiserror 2.0.18",
  "tokio",
- "tokio-tungstenite",
  "tokio-util",
  "toml 1.1.2+spec-1.1.0",
- "tower",
  "tower-http 0.7.0",
  "tracing",
  "tracing-subscriber",
@@ -3346,15 +3330,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
-]
-
-[[package]]
-name = "dlv-list"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "442039f5147480ba31067cb00ada1adae6892028e40e45fc5de7b7df6dcc1b5f"
-dependencies = [
- "const-random",
 ]
 
 [[package]]
@@ -6767,27 +6742,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nucleo"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5262af4c94921c2646c5ac6ff7900c2af9cbb08dc26a797e18130a7019c039d4"
-dependencies = [
- "nucleo-matcher",
- "parking_lot",
- "rayon",
-]
-
-[[package]]
-name = "nucleo-matcher"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf33f538733d1a5a3494b836ba913207f14d9d4a1d3cd67030c5061bdd2cac85"
-dependencies = [
- "memchr",
- "unicode-segmentation",
-]
-
-[[package]]
 name = "num-bigint"
 version = "0.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7289,16 +7243,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7d950ca161dc355eaf28f82b11345ed76c6e1f6eb1f4f4479e0323b9e2fbd0e"
 dependencies = [
  "num-traits",
-]
-
-[[package]]
-name = "ordered-multimap"
-version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49203cdcae0030493bad186b28da2fa25645fa276a51b6fec8010d281e02ef79"
-dependencies = [
- "dlv-list",
- "hashbrown 0.14.5",
 ]
 
 [[package]]
@@ -8795,16 +8739,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1964b10c76125c36f8afe190065a4bf9a87bf324842c05701330bba9f1cacbb"
 dependencies = [
  "memchr",
-]
-
-[[package]]
-name = "rust-ini"
-version = "0.21.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "796e8d2b6696392a43bea58116b667fb4c29727dc5abd27d6acf338bb4f688c7"
-dependencies = [
- "cfg-if",
- "ordered-multimap",
 ]
 
 [[package]]
@@ -10868,16 +10802,6 @@ dependencies = [
  "serde",
  "thiserror 2.0.18",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "tree-sitter"
-version = "0.20.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e747b1f9b7b931ed39a548c1fae149101497de3c1fc8d9e18c62c1a66c683d3d"
-dependencies = [
- "cc",
- "regex",
 ]
 
 [[package]]

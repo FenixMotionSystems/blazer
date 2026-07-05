@@ -14,7 +14,6 @@ serde_yaml.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 anyhow.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing = "0.1"
@@ -46,12 +45,6 @@ reqwest.workspace = true
 
 # URL encoding (for runner file delete queries)
 urlencoding = "2"
-
-# Tree-sitter (for AST parsing)
-tree-sitter.workspace = true
-
-# Fuzzy search
-nucleo.workspace = true
 
 # Home directory resolution (~/.blazer)
 dirs = "6"
