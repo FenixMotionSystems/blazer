@@ -1,4 +1,4 @@
-import type { Mode, ChatSession, CoderJob, ChatMessage, GitHubAccount, AgentSession, CanvasSnapshot, CanvasState, CanvasType } from '$lib/types';
+import type { Mode, ChatSession, CoderJob, ChatMessage, GitHubAccount, CanvasSnapshot, CanvasState, CanvasType } from '$lib/types';
 import { createEmptyCanvas } from '$lib/types';
 import { APP_HOST } from '$lib/runtime';
 import { serverFetch } from '$lib/stores/connection.svelte';
@@ -135,17 +135,12 @@ export const app = $state({
   githubRepos: [] as string[],
   githubBranches: [] as string[],
 
-  // Agent Mode
-  agentSessions: [] as AgentSession[],
-  activeAgentSessionId: null as string | null,
-
   // Canvas
   canvas: createEmptyCanvas() as CanvasState,
 
   // Projects (agentes)
   projects: [] as Project[],
   activeProjectSlug: null as string | null,
-  showAgentBuilder: false,
 
   modal: null as ModalPayload,
 });
