@@ -23,6 +23,13 @@ pub(super) struct ThinkingParser {
     /// a literal `<think>` mid-answer swallowed the rest of the answer into the
     /// hidden thinking block. `<tool_call>` is always honored regardless.
     answer_started: bool,
+    /// True if an odd number of ``` fence markers have been consumed so far,
+    /// i.e. we're currently inside an unclosed markdown code fence. A model
+    /// illustrating its own tag format (e.g. explaining how tool calls work)
+    /// wraps the example in a fence; genuine <think>/<tool_call> delimiters
+    /// emitted for real are never fenced. So a tag found while this is true
+    /// is literal text, not a real delimiter.
+    in_code_fence: bool,
 }
 
 impl ThinkingParser {
@@ -31,6 +38,15 @@ impl ThinkingParser {
             pending: String::new(),
             state: ParseState::Normal,
             answer_started: false,
+            in_code_fence: false,
+        }
+    }
+
+    /// Toggles `in_code_fence` for each ``` marker in `text`, a chunk that's
+    /// about to be finalized (emitted or otherwise consumed from `pending`).
+    fn apply_fence_toggles(&mut self, text: &str) {
+        if text.matches("```").count() % 2 == 1 {
+            self.in_code_fence = !self.in_code_fence;
         }
     }
 
@@ -62,15 +78,18 @@ impl ThinkingParser {
                         (None, None) => {
                             // Hold back a potential partial tag at the tail. Only
                             // hold a partial <think> while we'd still honor one.
+                            // Also hold back a partial ``` fence marker so fence
+                            // toggles are always computed on a complete marker.
                             let tags: &[&str] = if self.answer_started {
-                                &["<tool_call>"]
+                                &["<tool_call>", "```"]
                             } else {
-                                &["<think>", "<tool_call>"]
+                                &["<think>", "<tool_call>", "```"]
                             };
                             let hold = max_suffix_prefix(&self.pending, tags);
                             let safe = self.pending.len() - hold;
                             if safe > 0 {
                                 let chunk = self.pending[..safe].to_string();
+                                self.apply_fence_toggles(&chunk);
                                 if !chunk.trim().is_empty() {
                                     self.answer_started = true;
                                 }
@@ -86,6 +105,22 @@ impl ThinkingParser {
                                 (_, Some(c)) => (c, "<tool_call>", ParseState::InToolCall),
                                 _ => unreachable!(),
                             };
+                            self.apply_fence_toggles(&self.pending[..pos].to_string());
+                            if self.in_code_fence {
+                                // Inside an unclosed code fence: this tag is a
+                                // literal example (e.g. the model illustrating
+                                // its own tool-call format), not a real
+                                // delimiter. Emit through it as plain text and
+                                // keep scanning for a real occurrence.
+                                let consumed_end = pos + tag.len();
+                                let chunk = self.pending[..consumed_end].to_string();
+                                if !chunk.trim().is_empty() {
+                                    self.answer_started = true;
+                                }
+                                out.push(AgentMessage::ResponseChunk(chunk));
+                                self.pending = self.pending[consumed_end..].to_string();
+                                continue;
+                            }
                             if pos > 0 {
                                 let chunk = self.pending[..pos].to_string();
                                 if !chunk.trim().is_empty() {
@@ -349,5 +384,100 @@ mod tests {
         assert_eq!(suffix_prefix_len("hello <think>", "<think>"), 7);
         assert_eq!(suffix_prefix_len("hello", "<think>"), 0);
         assert_eq!(suffix_prefix_len("abc", "abcdef"), 3);
+    }
+
+    // Bug: the model explaining its own tool-call format writes an
+    // illustrative `<tool_call>...</tool_call>` example inside a fenced code
+    // block. The old parser honored <tool_call> unconditionally and silently
+    // dropped it, leaving a visible hole in the answer. A <tool_call> (or
+    // leading <think>) inside an unclosed ``` fence is never a real
+    // delimiter — genuine ones are never fenced by the model — so it must
+    // pass through as literal text instead.
+    #[test]
+    fn tool_call_inside_code_fence_is_literal() {
+        let mut p = ThinkingParser::new();
+        let mut all = Vec::new();
+        all.extend(p.feed(
+            "Aquí un ejemplo:\n```\n<tool_call>{\"name\":\"bash\"}</tool_call>\n```\nfin",
+        ));
+        all.extend(p.flush());
+        assert!(!all
+            .iter()
+            .any(|m| matches!(m, AgentMessage::ThinkingChunk(_))));
+        let visible: String = all
+            .iter()
+            .filter_map(|m| match m {
+                AgentMessage::ResponseChunk(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            visible,
+            "Aquí un ejemplo:\n```\n<tool_call>{\"name\":\"bash\"}</tool_call>\n```\nfin"
+        );
+    }
+
+    #[test]
+    fn real_tool_call_after_fenced_example_still_dropped() {
+        // The fenced example is literal, but a genuine, unfenced <tool_call>
+        // right after the closing fence must still be honored and dropped.
+        let mut p = ThinkingParser::new();
+        let mut all = Vec::new();
+        all.extend(p.feed(
+            "ejemplo:\n```\n<tool_call>{\"name\":\"bash\"}</tool_call>\n```\nahora sí: <tool_call>{\"name\":\"real\"}</tool_call> listo",
+        ));
+        all.extend(p.flush());
+        let visible: String = all
+            .iter()
+            .filter_map(|m| match m {
+                AgentMessage::ResponseChunk(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(visible.contains("```\n<tool_call>{\"name\":\"bash\"}</tool_call>\n```"));
+        assert!(!visible.contains("\"name\":\"real\""));
+        assert!(visible.ends_with(" listo"));
+    }
+
+    #[test]
+    fn leading_think_inside_code_fence_is_literal() {
+        // A <think> in a fenced example before any real answer content must
+        // not be treated as a reasoning-block delimiter.
+        let mut p = ThinkingParser::new();
+        let mut all = Vec::new();
+        all.extend(p.feed("```\n<think>ejemplo</think>\n```\nrespuesta"));
+        all.extend(p.flush());
+        assert!(!all
+            .iter()
+            .any(|m| matches!(m, AgentMessage::ThinkingChunk(_))));
+        let visible: String = all
+            .iter()
+            .filter_map(|m| match m {
+                AgentMessage::ResponseChunk(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(visible, "```\n<think>ejemplo</think>\n```\nrespuesta");
+    }
+
+    #[test]
+    fn fence_markers_split_across_tokens_still_detected() {
+        let mut p = ThinkingParser::new();
+        let mut all = Vec::new();
+        all.extend(p.feed("code: ``"));
+        all.extend(p.feed("`\n<tool_call>{\"name\":\"x\"}</tool_call>\n``"));
+        all.extend(p.feed("`\nend"));
+        all.extend(p.flush());
+        let visible: String = all
+            .iter()
+            .filter_map(|m| match m {
+                AgentMessage::ResponseChunk(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            visible,
+            "code: ```\n<tool_call>{\"name\":\"x\"}</tool_call>\n```\nend"
+        );
     }
 }

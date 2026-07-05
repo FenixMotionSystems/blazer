@@ -11,11 +11,33 @@ pub struct ToolCallRequest {
 ///
 /// Format expected:
 /// <tool_call>{"name": "read_file", "arguments": {"path": "src/main.rs"}}</tool_call>
-pub fn parse_tool_calls(text: &str) -> Vec<ToolCallRequest> {
+///
+/// Two structural guards protect against illustrative examples the model
+/// writes when explaining its own tool-call format (e.g. a self-referential
+/// question about how the agent works) being mistaken for a real
+/// invocation:
+///   - a `<tool_call>` found inside an unclosed markdown ``` fence is
+///     treated as literal text, never executed — genuine calls are never
+///     fenced by the model, only documentation examples are;
+///   - a parsed call whose `name` isn't in `allowed_tools` (the tools
+///     actually offered to the model this turn) is dropped instead of
+///     executed, since a real call can only ever name an offered tool.
+pub fn parse_tool_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallRequest> {
     let mut calls = Vec::new();
     let mut remaining = text;
+    let mut in_fence = false;
 
     while let Some((start, open_len)) = find_next_tool_open(remaining) {
+        if remaining[..start].matches("```").count() % 2 == 1 {
+            in_fence = !in_fence;
+        }
+        if in_fence {
+            // Literal example inside a fenced code block: not a real call.
+            // Skip past this open tag and keep scanning for a real one.
+            remaining = &remaining[start + open_len..];
+            continue;
+        }
+
         let after_open = &remaining[start + open_len..];
         if let Some((end, close_len)) = find_next_tool_close(after_open) {
             let json_str = after_open[..end].trim();
@@ -31,10 +53,17 @@ pub fn parse_tool_calls(text: &str) -> Vec<ToolCallRequest> {
                     .cloned()
                     .unwrap_or(serde_json::Value::Object(Default::default()));
                 if !name.is_empty() {
-                    calls.push(ToolCallRequest {
-                        name,
-                        arguments: args,
-                    });
+                    if is_allowed_tool_name(&name, allowed_tools) {
+                        calls.push(ToolCallRequest {
+                            name,
+                            arguments: args,
+                        });
+                    } else {
+                        tracing::warn!(
+                            name = %name,
+                            "tool_call name not in the tools offered this turn; ignoring"
+                        );
+                    }
                 }
             }
             remaining = &after_open[end + close_len..];
@@ -54,16 +83,27 @@ pub fn parse_tool_calls(text: &str) -> Vec<ToolCallRequest> {
                     .cloned()
                     .unwrap_or(serde_json::Value::Object(Default::default()));
                 if !name.is_empty() {
-                    calls.push(ToolCallRequest {
-                        name,
-                        arguments: args,
-                    });
+                    if is_allowed_tool_name(&name, allowed_tools) {
+                        calls.push(ToolCallRequest {
+                            name,
+                            arguments: args,
+                        });
+                    } else {
+                        tracing::warn!(
+                            name = %name,
+                            "truncated tool_call name not in the tools offered this turn; ignoring"
+                        );
+                    }
                 }
             }
             break;
         }
     }
     calls
+}
+
+fn is_allowed_tool_name(name: &str, allowed_tools: &[ToolType]) -> bool {
+    allowed_tools.iter().any(|t| t.name() == name)
 }
 
 fn parse_tool_call_json(json_str: &str, context: &'static str) -> Option<serde_json::Value> {
@@ -874,7 +914,7 @@ mod tests {
     #[test]
     fn parse_write_file_with_literal_newlines() {
         let text = "<tool_call>{\"name\": \"write_file\", \"arguments\": {\"path\": \"hello.rs\", \"content\": \"fn main() {\n    println!(\\\"hi\\\");\n}\"}}</tool_call>";
-        let calls = parse_tool_calls(text);
+        let calls = parse_tool_calls(text, ToolType::all());
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "write_file");
         let content = calls[0].arguments["content"].as_str().unwrap();
@@ -888,7 +928,7 @@ mod tests {
     fn parse_normal_tool_call_unaffected() {
         let text =
             r#"<tool_call>{"name": "read_file", "arguments": {"path": "src/main.rs"}}</tool_call>"#;
-        let calls = parse_tool_calls(text);
+        let calls = parse_tool_calls(text, ToolType::all());
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read_file");
     }
@@ -904,7 +944,7 @@ mod tests {
     #[test]
     fn parse_tool_call_with_action_close_typo() {
         let text = r#"<tool_call>{"name":"write_file","arguments":{"path":"a.txt","content":"line1\nline2"}}</tool_action>"#;
-        let calls = parse_tool_calls(text);
+        let calls = parse_tool_calls(text, ToolType::all());
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "write_file");
         assert_eq!(calls[0].arguments["content"], "line1\nline2");
@@ -913,7 +953,7 @@ mod tests {
     #[test]
     fn parse_tool_call_with_trailing_text_inside_tags() {
         let text = r#"<tool_call>{"name":"read_file","arguments":{"path":"src/main.rs"}} and then I will inspect it</tool_call>"#;
-        let calls = parse_tool_calls(text);
+        let calls = parse_tool_calls(text, ToolType::all());
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read_file");
         assert_eq!(calls[0].arguments["path"], "src/main.rs");
@@ -923,7 +963,7 @@ mod tests {
     fn parse_tool_call_missing_final_object_close() {
         let text =
             r#"<tool_call>{"name":"read_file","arguments":{"path":"src/main.rs"}</tool_call>"#;
-        let calls = parse_tool_calls(text);
+        let calls = parse_tool_calls(text, ToolType::all());
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read_file");
         assert_eq!(calls[0].arguments["path"], "src/main.rs");
@@ -932,7 +972,7 @@ mod tests {
     #[test]
     fn recover_fenixpad_insert_with_unescaped_code_quotes() {
         let text = r#"<tool_call>{"name":"mcp_call","arguments":{"server_name":"fenixpad","tool_name":"insert_at_cursor","arguments":{"text":"int main() {\n    std::cout << "Distance: " << distance << std::endl;\n    return 0;\n}"}}</tool_call>"#;
-        let calls = parse_tool_calls(text);
+        let calls = parse_tool_calls(text, ToolType::all());
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "mcp_call");
         assert_eq!(calls[0].arguments["server_name"], "fenixpad");
@@ -945,7 +985,7 @@ mod tests {
     #[test]
     fn recover_fenixpad_insert_missing_outer_brace_with_code_quotes() {
         let text = r#"<tool_call>{"name":"mcp_call","arguments":{"server_name":"fenixpad","tool_name":"insert_at_cursor","arguments":{"text":"auto s = "World";\nstd::cout << s;\n"}}</tool_call>"#;
-        let calls = parse_tool_calls(text);
+        let calls = parse_tool_calls(text, ToolType::all());
         assert_eq!(calls.len(), 1);
         let inserted = calls[0].arguments["arguments"]["text"].as_str().unwrap();
         assert_eq!(inserted, "auto s = \"World\";\nstd::cout << s;\n");
@@ -954,7 +994,7 @@ mod tests {
     #[test]
     fn recover_update_agent_draft_with_unescaped_quotes_in_instructions() {
         let text = "<tool_call>{\"name\":\"update_agent_draft\",\"arguments\":{\"instructions\":\"Eres SocioDigital.\nLo que NO haces:\nNo digas \"tú puedes\". Di \"esto es lo que hay, y aquí está el siguiente paso\".\"}}</tool_call>";
-        let calls = parse_tool_calls(text);
+        let calls = parse_tool_calls(text, ToolType::all());
         assert_eq!(calls.len(), 1, "expected one recovered call");
         assert_eq!(calls[0].name, "update_agent_draft");
         let instructions = calls[0].arguments["instructions"]
@@ -977,7 +1017,7 @@ mod tests {
     #[test]
     fn update_agent_draft_wellformed_quotes_unchanged() {
         let text = r#"<tool_call>{"name":"update_agent_draft","arguments":{"name":"SocioDigital","instructions":"Eres SocioDigital.\nNo digas \"tú puedes\". Di \"esto es lo que hay\".","tools":["read_file"]}}</tool_call>"#;
-        let calls = parse_tool_calls(text);
+        let calls = parse_tool_calls(text, ToolType::all());
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "update_agent_draft");
         assert_eq!(calls[0].arguments["name"], "SocioDigital");
@@ -992,7 +1032,7 @@ mod tests {
     #[test]
     fn recover_update_agent_draft_with_apostrophe_and_mixed_content() {
         let text = "<tool_call>{\"name\":\"update_agent_draft\",\"arguments\":{\"instructions\":\"D'accord, escucha.\nRegla: no uses la palabra \"imposible\".\nEjemplo: it's fine.\"}}</tool_call>";
-        let calls = parse_tool_calls(text);
+        let calls = parse_tool_calls(text, ToolType::all());
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "update_agent_draft");
         let instructions = calls[0].arguments["instructions"].as_str().unwrap();
@@ -1013,6 +1053,59 @@ mod tests {
     #[test]
     fn knowledge_search_is_read_only() {
         assert!(is_read_only(&ToolType::KnowledgeSearch));
+    }
+
+    // Bug: the model explaining its own tool-call format (e.g. answering a
+    // question about how the agent works) writes an illustrative
+    // <tool_call>...</tool_call> example inside a fenced code block. The old
+    // parser executed ANY <tool_call> it found, with no regard for whether it
+    // was a documentation example — risking spurious tool execution if the
+    // example happened to name a real tool. A <tool_call> inside an unclosed
+    // ``` fence must never be executed.
+    #[test]
+    fn tool_call_inside_code_fence_is_not_executed() {
+        let text = "Así es como llamo a una tool:\n```\n<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}</tool_call>\n```\nespero que tenga sentido";
+        let calls = parse_tool_calls(text, ToolType::all());
+        assert!(calls.is_empty(), "fenced example must not be executed");
+    }
+
+    #[test]
+    fn real_tool_call_after_fenced_example_is_still_executed() {
+        let text = "ejemplo:\n```\n<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}</tool_call>\n```\nahora de verdad: <tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}</tool_call>";
+        let calls = parse_tool_calls(text, ToolType::all());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_file");
+    }
+
+    // Hardening: even outside any fence, a parsed call whose name isn't
+    // among the tools actually offered this turn must be dropped rather
+    // than executed. This guards against the model inventing a tool name
+    // (hallucination) or naming a tool that belongs to a different agent
+    // profile / a stale system-prompt example.
+    #[test]
+    fn tool_call_with_name_outside_allowlist_is_dropped() {
+        let text = r#"<tool_call>{"name":"bash","arguments":{"command":"ls"}}</tool_call>"#;
+        let allowed = [ToolType::ReadFile, ToolType::WriteFile];
+        let calls = parse_tool_calls(text, &allowed);
+        assert!(calls.is_empty(), "bash is not in the allowlist");
+    }
+
+    #[test]
+    fn tool_call_with_name_inside_allowlist_is_kept() {
+        let text = r#"<tool_call>{"name":"read_file","arguments":{"path":"a.txt"}}</tool_call>"#;
+        let allowed = [ToolType::ReadFile, ToolType::WriteFile];
+        let calls = parse_tool_calls(text, &allowed);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_file");
+    }
+
+    #[test]
+    fn unterminated_tool_call_still_respects_allowlist() {
+        // Exercises the "unterminated" fallback branch (no closing tag).
+        let text = r#"<tool_call>{"name":"bash","arguments":{"command":"ls"}}"#;
+        let allowed = [ToolType::ReadFile];
+        let calls = parse_tool_calls(text, &allowed);
+        assert!(calls.is_empty(), "bash is not in the allowlist");
     }
 }
 

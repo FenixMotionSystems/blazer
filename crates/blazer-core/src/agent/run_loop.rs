@@ -291,7 +291,7 @@ impl Agent {
                     return Ok(());
                 }
 
-                let tool_calls = parse_tool_calls(&full_response);
+                let tool_calls = parse_tool_calls(&full_response, &self.prompt_tools);
                 let visible_response = strip_model_internal_blocks(&full_response);
                 if tool_calls.is_empty()
                     && is_model_internal_only_response(&visible_response)
