@@ -27,6 +27,7 @@ export type ModalPayload =
   | { type: 'aud';  name: string; url?: string }
   | { type: 'code'; name: string; content?: string }
   | { type: 'newProject' }
+  | { type: 'confirm'; message: string; confirmLabel?: string; onConfirm: () => void }
   | null;
 
 interface PersistedChatSession extends ChatSession {
@@ -706,6 +707,11 @@ export function enterProject(slug: string): void {
 
 export function leaveProject(): void {
   app.activeProjectSlug = null;
+}
+
+/** Opens the app's custom confirm modal instead of the native browser `confirm()`. */
+export function confirmModal(message: string, onConfirm: () => void, confirmLabel?: string): void {
+  app.modal = { type: 'confirm', message, onConfirm, confirmLabel };
 }
 
 function now(): string {

@@ -20,7 +20,7 @@
 {#if app.modal}
   <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
   <div class="overlay" onclick={onOverlay}>
-    <div class="modal" class:img-modal={app.modal.type === 'img' && !!app.modal.url} class:pdf-modal={app.modal.type === 'pdf' && !!app.modal.url}>
+    <div class="modal" class:img-modal={app.modal.type === 'img' && !!app.modal.url} class:pdf-modal={app.modal.type === 'pdf' && !!app.modal.url} class:confirm-modal={app.modal.type === 'confirm'}>
       <div class="modal-head">
         <span class="modal-title">
           {#if app.modal.type === 'img'}  🖼 {app.modal.name}
@@ -28,6 +28,7 @@
           {:else if app.modal.type === 'aud'}  🎤 {app.modal.name}
           {:else if app.modal.type === 'code'} 💻 {app.modal.name}
           {:else if app.modal.type === 'newProject'} 📂 {copy.newProject}
+          {:else if app.modal.type === 'confirm'} ⚠️ {copy.confirmTitle}
           {/if}
         </span>
         <button class="close-btn" onclick={close}>×</button>
@@ -89,6 +90,23 @@
           </div>
         {:else if app.modal.type === 'newProject'}
           <NewProjectModal />
+
+        {:else if app.modal.type === 'confirm'}
+          <div class="confirm-body">
+            <p class="confirm-message">{app.modal.message}</p>
+            <div class="confirm-actions">
+              <button class="confirm-cancel" onclick={close}>{copy.cancel}</button>
+              <button
+                class="confirm-accept"
+                onclick={() => {
+                  if (app.modal?.type === 'confirm') app.modal.onConfirm();
+                  close();
+                }}
+              >
+                {app.modal.confirmLabel ?? copy.accept}
+              </button>
+            </div>
+          </div>
         {/if}
 
       </div>
@@ -169,6 +187,20 @@
   border-radius: var(--r);
   background: var(--surface-2);
 }
+
+/* Confirm */
+.modal.confirm-modal { max-width: 420px; }
+.confirm-body { padding: 20px; display: flex; flex-direction: column; gap: 18px; }
+.confirm-message { font-size: 13.5px; line-height: 1.5; color: var(--text-2); margin: 0; }
+.confirm-actions { display: flex; justify-content: flex-end; gap: 10px; }
+.confirm-cancel, .confirm-accept {
+  padding: 8px 16px; border-radius: var(--r-sm); font-size: 13px; font-weight: 500;
+  cursor: pointer; font-family: inherit; border: 1px solid var(--border);
+  background: var(--surface-2); color: var(--text);
+}
+.confirm-cancel:hover { border-color: var(--border-2); }
+.confirm-accept { background: var(--accent); border-color: var(--accent); color: #fff; }
+.confirm-accept:hover { filter: brightness(1.1); }
 
 /* PDF */
 .modal.pdf-modal { max-width: 90vw; width: 900px; }

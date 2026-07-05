@@ -1,6 +1,6 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
-  import { app } from '$lib/stores/app.svelte';
+  import { app, confirmModal } from '$lib/stores/app.svelte';
   import {
     DIRECT_PROVIDER_PRESETS,
     addBackendProvider,
@@ -45,8 +45,11 @@
   let removeMsg = $state('');
   let removeMsgKind = $state<'idle' | 'ok' | 'error'>('idle');
 
-  async function confirmRemove(id: string) {
-    if (!confirm(copy.disconnect + ' ' + id + '?')) return;
+  function confirmRemove(id: string) {
+    confirmModal(copy.disconnect + ' ' + id + '?', () => void executeRemove(id));
+  }
+
+  async function executeRemove(id: string) {
     removeBusy = true;
     removeMsg = '';
     removeMsgKind = 'idle';

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
   import { APP_HOST } from '$lib/runtime';
-import { app, loadChatSession, startNewChat, toggleLocale, removeChatSession, fetchProjects, enterProject, leaveProject }  from '$lib/stores/app.svelte';
+import { app, loadChatSession, startNewChat, toggleLocale, removeChatSession, fetchProjects, enterProject, leaveProject, confirmModal }  from '$lib/stores/app.svelte';
 import { conn, isServerMode as isServerConnectionMode, effectiveServerUrl, serverFetch } from '$lib/stores/connection.svelte';
 import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte';
 
@@ -133,12 +133,12 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
 
   function deleteSession(id: string, e: Event) {
     e.stopPropagation();
-    if (confirm(copy.deleteChatForever)) {
+    confirmModal(copy.deleteChatForever, () => {
       if (APP_HOST === 'web' && isServerConnectionMode(conn.config)) {
         requestDeleteSession(id);
       }
       removeChatSession(id); // optimistic update
-    }
+    });
   }
 
   function openProject(slug: string) {

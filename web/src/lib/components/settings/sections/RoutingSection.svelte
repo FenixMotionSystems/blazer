@@ -1,6 +1,6 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
-  import { app } from '$lib/stores/app.svelte';
+  import { app, confirmModal } from '$lib/stores/app.svelte';
   import {
     conn,
     refreshBackendModels,
@@ -159,9 +159,12 @@
     }
   }
 
-  async function removeSelectedModel() {
+  function removeSelectedModel() {
     if (!backendProviderDraft || backendModelPresetValue === BACKEND_CUSTOM_MODEL) return;
-    if (!confirm(`¿Eliminar '${backendModelPresetValue}' de la lista de modelos?`)) return;
+    confirmModal(`¿Eliminar '${backendModelPresetValue}' de la lista de modelos?`, () => void executeRemoveSelectedModel());
+  }
+
+  async function executeRemoveSelectedModel() {
     backendBusy = true;
     backendMsg = '';
     backendMsgKind = 'idle';
@@ -219,8 +222,11 @@
     }
   }
 
-  async function confirmRemove(id: string) {
-    if (!confirm(copy.disconnect + ' ' + id + '?')) return;
+  function confirmRemove(id: string) {
+    confirmModal(copy.disconnect + ' ' + id + '?', () => void executeRemove(id));
+  }
+
+  async function executeRemove(id: string) {
     backendBusy = true;
     backendMsg = '';
     backendMsgKind = 'idle';
