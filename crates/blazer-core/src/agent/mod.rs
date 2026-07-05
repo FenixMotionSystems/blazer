@@ -254,6 +254,10 @@ fn allows_tool_without_host_approval_pure(
                 | ToolType::PlanList
                 | ToolType::PlanRead
                 | ToolType::PlanWrite
+                // Peer-to-peer messaging has no filesystem/execution side
+                // effects — explorer-type swarm members need it to report
+                // findings back without losing their read-only guarantee.
+                | ToolType::SwarmMessage
         ),
         PermissionMode::Default => {
             if is_web_surface {
@@ -314,6 +318,7 @@ impl Agent {
                 "## Permission mode: plan\n",
                 "Read-only inspection tools are available: read_file, list_dir, grep, glob, tool_search, host_capabilities, memory_index, memory_read, skill_index, skill_read, ask_user.\n",
                 "Plan tools are available: plan_list, plan_read, plan_write. Use plan_write to record your plan.\n",
+                "If you're a swarm member, swarm_message is also available — reporting findings to a peer agent is fine in read-only mode.\n",
                 "Do NOT attempt write_file, edit_file, bash, git, workspace_exec, or any destructive tool — they will be blocked.\n",
                 "Your job is to inspect, analyze, and write a concrete plan using plan_write."
             ),
@@ -2449,6 +2454,37 @@ mod approval_gating_tests {
             &PermissionMode::Default,
             /* is_web_surface */ false,
             /* auto_approve_read_only */ true,
+        ));
+    }
+
+    // Bug (found via a live swarm test): the builtin "explore" agent runs in
+    // PermissionMode::Plan (read-only, by design — an explorer shouldn't write
+    // files). But Plan mode's allow-list didn't include SwarmMessage, so an
+    // "explore" swarm member could never report its findings to a peer agent
+    // — blocked outright with "Tool 'swarm_message' is blocked in plan mode."
+    // Explorers are exactly the swarm members most likely to need to relay
+    // what they found, so this silently defeated the whole point of a swarm
+    // of explorers. Sending a peer message has no filesystem/execution side
+    // effects, so it belongs in Plan mode's read-only allow-list.
+    #[test]
+    fn swarm_message_does_not_require_approval_in_plan_mode() {
+        assert!(allows_tool_without_host_approval_pure(
+            &ToolType::SwarmMessage,
+            &PermissionMode::Plan,
+            /* is_web_surface */ false,
+            /* auto_approve_read_only */ false,
+        ));
+    }
+
+    #[test]
+    fn write_file_still_blocked_in_plan_mode() {
+        // Control case: the fix must not loosen Plan mode's actual read-only
+        // guarantee for genuinely destructive tools.
+        assert!(!allows_tool_without_host_approval_pure(
+            &ToolType::WriteFile,
+            &PermissionMode::Plan,
+            /* is_web_surface */ false,
+            /* auto_approve_read_only */ false,
         ));
     }
 }
