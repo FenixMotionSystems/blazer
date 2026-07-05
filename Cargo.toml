@@ -72,7 +72,11 @@ base64 = "0.22"
 
 # Local accounts auth: password hashing (argon2), JWT sessions, API-key hashing
 argon2 = "0.5"
-jsonwebtoken = "9"
+# v10 requires picking a crypto backend explicitly (panics at first use
+# otherwise); aws_lc_rs is already in the tree via reqwest's rustls stack,
+# rust_crypto would pull in 5 new crates (ed25519-dalek, hmac, p256...) we
+# don't otherwise need.
+jsonwebtoken = { version = "10", default-features = false, features = ["use_pem", "aws_lc_rs"] }
 sha2 = "0.10"
 rand = "0.9"
 
