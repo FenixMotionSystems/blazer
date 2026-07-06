@@ -1532,15 +1532,23 @@ async fn handle_client_message(
                 store.append_ephemeral_metadata(false)?;
                 ephemeral_sessions.remove(&(dir.clone(), id.clone()));
                 if let Some((session, _)) = load_protocol_session_with_index_workspace(&dir, &id)? {
+                    // session.workspace is NOT always a project slug — it's the
+                    // "server" sentinel, a real project slug, OR (for a session
+                    // never bound to a project) the session's own per-session
+                    // scratch/worktree path, an unrelated concept. Only accept
+                    // it as project_dir when it validates as a real, existing
+                    // project (same check every other project-binding call site
+                    // uses) — otherwise this silently clobbers a real project
+                    // assignment with garbage on the next metadata update.
                     let project_dir = if session.workspace == "server" {
                         None
                     } else {
-                        Some(session.workspace.as_str())
+                        valid_existing_project_slug(state, Some(session.workspace.as_str()))
                     };
                     let _ = blazer_core::update_session_index_in_dir(
                         &dir,
                         &id,
-                        project_dir,
+                        project_dir.as_deref(),
                         Some(&session.name),
                         session.preview.as_deref(),
                         None,
@@ -3286,6 +3294,75 @@ mod project_root_tests {
         )
         .unwrap();
         assert_eq!(request.tool_name, "artifact_publish");
+    }
+
+    /// Minimal `AppState` for tests that only need `state.config.storage.worktrees_dir`
+    /// to point at a given directory — mirrors `agentes.rs`'s `test_state_with_worktrees_dir`.
+    fn test_state_with_worktrees_dir(worktrees_dir: &std::path::Path) -> crate::AppState {
+        use tokio::sync::RwLock;
+
+        let mut config = crate::config::Config::default();
+        config.storage.worktrees_dir = worktrees_dir.to_string_lossy().into_owned();
+        config
+            .providers
+            .insert("default".into(), crate::config::LlmConfig::default());
+        let config = std::sync::Arc::new(config);
+
+        let backend = std::sync::Arc::new(crate::backend::BackendManager::new(&config).unwrap());
+
+        crate::AppState {
+            config: config.clone(),
+            backend,
+            mcp_manager: std::sync::Arc::new(RwLock::new(None)),
+            github: std::sync::Arc::new(RwLock::new(crate::github::GithubState::new(
+                worktrees_dir.join("github_accounts.json"),
+            ))),
+            coder_manager: std::sync::Arc::new(crate::coder::CoderManager::new(
+                worktrees_dir.join("coder_jobs").join("index.json"),
+            )),
+            session_manager: std::sync::Arc::new(crate::session_manager::SessionManager::new()),
+            accounts: std::sync::Arc::new(RwLock::new(
+                blazer_common::accounts::AccountStore::default(),
+            )),
+            accounts_path: std::sync::Arc::new(worktrees_dir.join("accounts.json")),
+        }
+    }
+
+    #[test]
+    fn valid_existing_project_slug_rejects_a_self_referential_workspace_path() {
+        // Reported live 2026-07-06: the ephemeral->permanent promotion path
+        // (main.rs's UpdateSessionMetadata handler) reads session.workspace —
+        // a DIFFERENT concept (the session's own per-session scratch/worktree
+        // directory) — and used to pass it straight through as project_dir
+        // with no validation. That path looks like
+        // ".../worktrees/workspaces/.../sessions/<uuid>", which must be
+        // rejected as "not a real project" so it can never silently clobber
+        // an actual project assignment (e.g. one just set via
+        // MoveSessionToProject) on the next unrelated session update.
+        let worktrees = tempfile::tempdir().unwrap();
+        let state = test_state_with_worktrees_dir(worktrees.path());
+
+        let bogus_workspace = worktrees
+            .path()
+            .join("workspaces")
+            .join("opt-blazer")
+            .join("sessions")
+            .join("d1b11b07-e3eb-4db5-944d-4f3f39fdc488")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            super::valid_existing_project_slug(&state, Some(&bogus_workspace)),
+            None,
+            "a filesystem path must never be accepted as a project slug"
+        );
+
+        // A real, existing project slug still resolves correctly.
+        let projects_root = worktrees.path().join("projects");
+        std::fs::create_dir_all(projects_root.join("zorro").join(".blazer")).unwrap();
+        assert_eq!(
+            super::valid_existing_project_slug(&state, Some("zorro")),
+            Some("zorro".to_string())
+        );
     }
 }
 
