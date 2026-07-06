@@ -64,6 +64,32 @@ pub fn resolve_project_memory_dir(state: &crate::AppState, slug: &str) -> std::i
     }
 }
 
+/// Remove everything under a project directory EXCEPT `memory/` — this is
+/// deliberately preserved: another project may be bound to it via its own
+/// `.bound-to` marker (see `resolve_project_memory_dir`), so deleting it here
+/// would silently break that other project's memory access.
+pub fn delete_project_dir_contents(dir: &Path) -> std::io::Result<()> {
+    let blazer_dir = dir.join(".blazer");
+    if blazer_dir.exists() {
+        std::fs::remove_dir_all(&blazer_dir)?;
+    }
+    let assets_dir = dir.join("assets");
+    if assets_dir.exists() {
+        std::fs::remove_dir_all(&assets_dir)?;
+    }
+    Ok(())
+}
+
+/// Whether a directory under `projects_root` should be treated as a real,
+/// listable project. Requires `.blazer/` (created by `create_project_handler`
+/// for every intentionally-created project) rather than just directory
+/// existence — a bare directory holding only a preserved `memory/` (left
+/// behind by `delete_project_dir_contents`) must NOT resurrect as a phantom
+/// empty project. Pure — unit-tested.
+pub fn is_listable_project_dir(dir: &Path) -> bool {
+    dir.join(".blazer").is_dir()
+}
+
 #[derive(Serialize, serde::Deserialize, PartialEq, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectMemoryIndexEntry {
@@ -479,6 +505,57 @@ pub async fn delete_agent_handler(
     }
 }
 
+/// `DELETE /api/projects/:slug` — remove every session tagged with this
+/// project, its assets, and its agent definitions. `memory/` is NEVER
+/// removed (see `delete_project_dir_contents`).
+pub async fn delete_project_handler(
+    State(state): State<Arc<crate::AppState>>,
+    AxumPath(slug): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, Response> {
+    if !is_safe_slug(&slug) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid slug"})),
+        )
+            .into_response());
+    }
+    let dir = project_dir(&state, &slug);
+    if !dir.is_dir() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "project not found"})),
+        )
+            .into_response());
+    }
+
+    let sessions_dir = crate::sessions_dir_for_surface(&state.config, Some(ClientSurface::Web));
+    let index = blazer_core::load_session_index_in_dir(&sessions_dir).unwrap_or_default();
+    let session_ids: Vec<String> = index
+        .iter()
+        .filter(|e| e.project_dir.as_deref() == Some(slug.as_str()))
+        .map(|e| e.id.clone())
+        .collect();
+
+    let mut deleted_sessions = 0usize;
+    for id in &session_ids {
+        if crate::sessions::delete_session_files(&state, id).await.is_ok() {
+            deleted_sessions += 1;
+        }
+    }
+
+    match delete_project_dir_contents(&dir) {
+        Ok(()) => Ok(Json(json!({
+            "ok": true,
+            "sessionsDeleted": deleted_sessions,
+        }))),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response()),
+    }
+}
+
 #[derive(serde::Deserialize)]
 pub(crate) struct AgentSlugParams {
     slug: String,
@@ -726,6 +803,9 @@ pub async fn list_projects_handler(
         for entry in entries.flatten() {
             let path = entry.path();
             if !path.is_dir() {
+                continue;
+            }
+            if !is_listable_project_dir(&path) {
                 continue;
             }
             let Some(slug) = path.file_name().and_then(|n| n.to_str()) else {
@@ -1505,5 +1585,43 @@ mod tests {
     fn knowledge_manifest_no_knowledge_dir_returns_none() {
         let dir = tempdir().unwrap();
         assert!(knowledge_manifest(dir.path()).is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_project_removes_everything_except_memory() {
+        let worktrees = tempdir().unwrap();
+        let projects_root = worktrees.path().join("projects");
+        std::fs::create_dir_all(&projects_root).unwrap();
+
+        let slug = "test-delete-me";
+        let dir = projects_root.join(slug);
+        let blazer_dir = dir.join(".blazer");
+        let memory_dir = dir.join("memory");
+        let assets_dir = dir.join("assets");
+        std::fs::create_dir_all(&blazer_dir).unwrap();
+        std::fs::create_dir_all(&memory_dir).unwrap();
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        std::fs::write(blazer_dir.join("agent.md"), "---\nname: x\n---\nhi").unwrap();
+        std::fs::write(memory_dir.join("note.md"), "keep me").unwrap();
+        std::fs::write(assets_dir.join("file.txt"), "gone").unwrap();
+
+        delete_project_dir_contents(&dir).unwrap();
+
+        assert!(!blazer_dir.exists(), ".blazer must be removed");
+        assert!(!assets_dir.exists(), "assets must be removed");
+        assert!(memory_dir.exists(), "memory must survive");
+        assert!(memory_dir.join("note.md").exists(), "memory contents must survive");
+    }
+
+    #[test]
+    fn list_projects_predicate_excludes_dirs_without_blazer() {
+        let dir = tempdir().unwrap();
+        let leftover = dir.path().join("orphaned-memory-only");
+        std::fs::create_dir_all(leftover.join("memory")).unwrap();
+        assert!(!is_listable_project_dir(&leftover));
+
+        let real = dir.path().join("real-project");
+        std::fs::create_dir_all(real.join(".blazer")).unwrap();
+        assert!(is_listable_project_dir(&real));
     }
 }

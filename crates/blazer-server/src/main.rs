@@ -1034,6 +1034,10 @@ async fn main() -> Result<()> {
             get(agentes::list_projects_handler).post(agentes::create_project_handler),
         )
         .route(
+            "/api/projects/{slug}",
+            delete(agentes::delete_project_handler),
+        )
+        .route(
             "/api/projects/{slug}/agent",
             get(agentes::get_agent_handler)
                 .put(agentes::put_agent_handler)
