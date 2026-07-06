@@ -187,6 +187,55 @@ fn parse_judge_verdict(response: &str) -> JudgeVerdict {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct CompletionCheckResult {
+    pub passed: bool,
+    pub feedback: String,
+}
+
+pub async fn check_goal_completion(
+    goal: &Goal,
+    workspace_root: &std::path::Path,
+    oracle: Option<&std::sync::Arc<dyn blazer_common::llm::LlmProvider>>,
+    agent_claim: &str,
+    cancel: tokio_util::sync::CancellationToken,
+) -> CompletionCheckResult {
+    let mut failing_hard: Vec<HardConditionResult> = Vec::new();
+    for condition in &goal.hard_conditions {
+        let result = condition.run(workspace_root).await;
+        if !result.passed {
+            failing_hard.push(result);
+        }
+    }
+
+    if !failing_hard.is_empty() {
+        let feedback = failing_hard
+            .iter()
+            .map(|r| format!("- `{}` failed:\n{}", r.command, r.output.trim()))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        return CompletionCheckResult { passed: false, feedback };
+    }
+
+    if goal.soft_criteria.is_empty() {
+        return CompletionCheckResult { passed: true, feedback: String::new() };
+    }
+
+    let Some(oracle) = oracle else {
+        return CompletionCheckResult {
+            passed: false,
+            feedback: "cannot judge soft criteria: no oracle provider configured".to_string(),
+        };
+    };
+
+    let diff = current_git_diff(workspace_root).await;
+    let criteria_text = goal.soft_criteria.join("\n- ");
+    let objective_with_criteria = format!("{}\n\nSoft criteria to verify:\n- {}", goal.objective, criteria_text);
+
+    let verdict = run_goal_judge(oracle, &objective_with_criteria, &diff, agent_claim, cancel).await;
+    CompletionCheckResult { passed: verdict.passed, feedback: verdict.feedback }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,6 +483,85 @@ mod judge_tests {
         )
         .await;
         assert!(!verdict.passed);
+    }
+}
+
+#[cfg(test)]
+mod completion_check_tests {
+    use super::*;
+    use crate::agent::goal_judge_test_support::FakeLlmProvider;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn fails_immediately_on_a_failing_hard_condition_without_calling_the_judge() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let goal = Goal {
+            objective: "test".to_string(),
+            hard_conditions: vec![HardCondition { command: "false".to_string() }],
+            soft_criteria: vec!["docs updated".to_string()],
+        };
+        // A judge that would always PASS — if it got called, this test
+        // would still pass, which is exactly the bug this test catches.
+        let oracle: Arc<dyn blazer_common::llm::LlmProvider> =
+            Arc::new(FakeLlmProvider { response: "PASS: fine".to_string() });
+
+        let result = check_goal_completion(
+            &goal, dir.path(), Some(&oracle), "done", tokio_util::sync::CancellationToken::new(),
+        ).await;
+
+        assert!(!result.passed);
+        assert!(result.feedback.contains("false"));
+    }
+
+    #[tokio::test]
+    async fn passes_when_hard_conditions_pass_and_there_are_no_soft_criteria() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let goal = Goal {
+            objective: "test".to_string(),
+            hard_conditions: vec![HardCondition { command: "true".to_string() }],
+            soft_criteria: vec![],
+        };
+        let result = check_goal_completion(
+            &goal, dir.path(), None, "done", tokio_util::sync::CancellationToken::new(),
+        ).await;
+        assert!(result.passed);
+    }
+
+    #[tokio::test]
+    async fn runs_the_judge_when_hard_conditions_pass_and_soft_criteria_exist() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let goal = Goal {
+            objective: "Add login and logout".to_string(),
+            hard_conditions: vec![HardCondition { command: "true".to_string() }],
+            soft_criteria: vec!["both login and logout exist".to_string()],
+        };
+        let oracle: Arc<dyn blazer_common::llm::LlmProvider> = Arc::new(FakeLlmProvider {
+            response: "FAIL: falta logout".to_string(),
+        });
+
+        let result = check_goal_completion(
+            &goal, dir.path(), Some(&oracle), "added login", tokio_util::sync::CancellationToken::new(),
+        ).await;
+
+        assert!(!result.passed);
+        assert!(result.feedback.contains("logout"));
+    }
+
+    #[tokio::test]
+    async fn no_oracle_configured_with_soft_criteria_fails_closed() {
+        // Soft criteria exist but there's no oracle_provider configured —
+        // must not silently skip judging and declare success.
+        let dir = tempfile::TempDir::new().unwrap();
+        let goal = Goal {
+            objective: "test".to_string(),
+            hard_conditions: vec![],
+            soft_criteria: vec!["docs updated".to_string()],
+        };
+        let result = check_goal_completion(
+            &goal, dir.path(), None, "done", tokio_util::sync::CancellationToken::new(),
+        ).await;
+        assert!(!result.passed);
+        assert!(result.feedback.to_lowercase().contains("oracle"));
     }
 }
 
