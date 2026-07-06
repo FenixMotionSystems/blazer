@@ -311,8 +311,7 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
             </button>
             <button class="secondary-btn" onclick={() => app.modal = { type: 'newAgentUnbound' }}>
               <svg viewBox="0 0 16 16" fill="currentColor">
-                <path d="M8 15A7 7 0 1 1 8 1a7 7 0 0 1 0 14zm0 1A8 8 0 1 0 8 0a8 8 0 0 0 0 16z"/>
-                <path d="M5 6a1 1 0 1 1-2 0 1 1 0 0 1 2 0zm4 0a1 1 0 1 1-2 0 1 1 0 0 1 2 0zm4 0a1 1 0 1 1-2 0 1 1 0 0 1 2 0z"/>
+                <path d="M6 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm2-5a2 2 0 1 1-4 0 2 2 0 0 1 4 0Zm4 8c0 1-1 1-1 1H1s-1 0-1-1 1-4 6-4 6 3 6 4Zm-3-6a.5.5 0 0 1 .5-.5H12V5.5a.5.5 0 0 1 1 0V7h1.5a.5.5 0 0 1 0 1H13v1.5a.5.5 0 0 1-1 0V8h-1.5a.5.5 0 0 1-.5-.5Z"/>
               </svg>
               {copy.newAgent}
             </button>
