@@ -1214,6 +1214,8 @@ impl ToolExecutor {
                 ))
             }
             ToolType::UpdateAgentDraft => Ok("{\"ok\":true}".to_string()),
+            // ActivateGoal is dispatched by Agent (sets active_goal), not here.
+            ToolType::ActivateGoal => Ok("{\"ok\":true}".to_string()),
             ToolType::KnowledgeSearch => Ok(self.run_knowledge_search(&args).await),
         };
 
