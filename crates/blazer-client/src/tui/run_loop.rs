@@ -669,6 +669,7 @@ where
                                         }
                                         app.status = AppStatus::Ready;
                                         app.deny_input = None;
+                                        app.active_goal_objective = None;
                                         app.push_system_message(tr!(app, "generation-cancelled"));
                                     } else {
                                         if app.mention_popup_selected.is_some() {

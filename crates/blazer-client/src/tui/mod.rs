@@ -337,6 +337,10 @@ pub struct App {
     pub(crate) swarm_mode: bool,
     /// session_id of the swarm coordinator (the agent whose permission_mode == Swarm).
     pub(crate) swarm_coordinator_id: Option<String>,
+    // --- Goal Mode ---
+    /// The active goal's objective text, if one is set (TUI-local mirror of
+    /// `Agent.active_goal`). `None` = no goal active.
+    pub(crate) active_goal_objective: Option<String>,
 
     // --- Sub-agent view state ---
     pub(crate) sub_agent_view: SubAgentView,
@@ -473,6 +477,7 @@ impl Default for App {
             supershell_event_rx: blazer_core::tools::global_shell_registry().subscribe(),
             swarm_mode: false,
             swarm_coordinator_id: None,
+            active_goal_objective: None,
             sub_agent_view: SubAgentView::Coordinator,
             sub_agent_focus: None,
             image_preview_cache: None,

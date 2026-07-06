@@ -2869,6 +2869,20 @@ mod tests {
         assert!(props.contains_key("conversation_starters"));
         assert!(props.contains_key("knowledge"));
     }
+
+    #[test]
+    fn activate_goal_tool_roundtrips() {
+        assert_eq!(ToolType::ActivateGoal.name(), "activate_goal");
+        let t: ToolType = serde_json::from_str("\"activate_goal\"").unwrap();
+        assert_eq!(t, ToolType::ActivateGoal);
+        let schema = ToolType::ActivateGoal.parameters_schema();
+        let props = schema["properties"].as_object().unwrap();
+        assert!(props.contains_key("objective"));
+        assert!(props.contains_key("hard_conditions"));
+        assert!(props.contains_key("soft_criteria"));
+        let required = schema["required"].as_array().unwrap();
+        assert!(required.iter().any(|v| v == "objective"));
+    }
 }
 
 // =============================================================================

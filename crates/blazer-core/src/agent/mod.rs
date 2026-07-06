@@ -2658,6 +2658,56 @@ mod approval_gating_tests {
             /* auto_approve_read_only */ false,
         ));
     }
+
+    #[test]
+    fn activate_goal_does_not_require_approval_in_bypass_mode() {
+        assert!(allows_tool_without_host_approval_pure(
+            &ToolType::ActivateGoal,
+            &PermissionMode::BypassPermissions,
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn activate_goal_still_requires_approval_in_ask_mode() {
+        assert!(!allows_tool_without_host_approval_pure(
+            &ToolType::ActivateGoal,
+            &PermissionMode::Ask,
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn activate_goal_still_requires_approval_in_accept_edits_mode() {
+        assert!(!allows_tool_without_host_approval_pure(
+            &ToolType::ActivateGoal,
+            &PermissionMode::AcceptEdits,
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn activate_goal_still_requires_approval_in_plan_mode() {
+        assert!(!allows_tool_without_host_approval_pure(
+            &ToolType::ActivateGoal,
+            &PermissionMode::Plan,
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn activate_goal_requires_approval_in_default_mode_even_with_auto_approve_read_only() {
+        assert!(!allows_tool_without_host_approval_pure(
+            &ToolType::ActivateGoal,
+            &PermissionMode::Default,
+            false,
+            true,
+        ));
+    }
 }
 
 #[cfg(test)]

@@ -44,6 +44,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("paste", "clip", "cmddesc-paste"),
     ("revert", "rv", "cmddesc-revert"),
     ("ask", "a", "cmddesc-ask"),
+    ("goal", "g", "cmddesc-goal"),
     ("agents", "ag", "cmddesc-agents"),
     ("computer-use", "cu", "cmddesc-computer-use"),
     ("browser", "br", "cmddesc-browser"),
@@ -108,6 +109,39 @@ pub fn build_ask_message(profile: &str, question: &str) -> String {
          task: {}\n\n\
          After the oracle responds, summarize its answer for me concisely.",
         profile, question
+    )
+}
+
+/// Parses `/goal <objetivo>` / `/g <objetivo>`. Unlike `/ask`, there's only
+/// one free-text argument — no leading profile token to split off.
+pub fn parse_goal_command(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let rest = if let Some(r) = strip_command_token(trimmed, "/goal") {
+        r
+    } else if let Some(r) = strip_command_token(trimmed, "/g") {
+        r
+    } else {
+        trimmed
+    };
+    let objective = rest.trim();
+    if objective.is_empty() {
+        return Err("usage: /goal <objetivo>".to_string());
+    }
+    Ok(objective.to_string())
+}
+
+/// The instruction injected as a normal user-role message when `/goal` is
+/// run — NOT a system-prompt append, since the TUI rebuilds its Agent from
+/// scratch on every submitted message.
+pub fn build_goal_activation_message(objective: &str) -> String {
+    format!(
+        "[Goal Mode activation — objective: {}]\n\
+        Inspect the project as needed, then propose in your next reply:\n\
+        1. hard_conditions — real shell commands whose exit code 0 proves the objective is met\n\
+        2. soft_criteria — free-text judgment criteria a command can't check\n\
+        Wait for the user to confirm or request changes in a normal chat reply — no special syntax expected from them.\n\
+        Once you judge the user has confirmed, call the activate_goal tool with the final objective, hard_conditions, and soft_criteria to actually start.",
+        objective
     )
 }
 
@@ -562,5 +596,49 @@ mod meta_tag_tests {
             Some("Real")
         );
         assert_eq!(extract_meta_tag("no tags here", "TITLE"), None);
+    }
+}
+
+#[cfg(test)]
+mod goal_command_tests {
+    use super::*;
+
+    #[test]
+    fn parse_goal_command_extracts_the_objective() {
+        assert_eq!(
+            parse_goal_command("/goal Add OAuth login and logout"),
+            Ok("Add OAuth login and logout".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_goal_command_short_alias_works() {
+        assert_eq!(
+            parse_goal_command("/g Fix the flaky test"),
+            Ok("Fix the flaky test".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_goal_command_trims_whitespace() {
+        assert_eq!(
+            parse_goal_command("/goal   Add login   "),
+            Ok("Add login".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_goal_command_empty_is_an_error() {
+        assert!(parse_goal_command("/goal").is_err());
+        assert!(parse_goal_command("/goal   ").is_err());
+    }
+
+    #[test]
+    fn build_goal_activation_message_mentions_activate_goal_and_the_objective() {
+        let msg = build_goal_activation_message("Add OAuth login");
+        assert!(msg.contains("Add OAuth login"));
+        assert!(msg.contains("activate_goal"));
+        assert!(msg.contains("hard_conditions"));
+        assert!(msg.contains("soft_criteria"));
     }
 }

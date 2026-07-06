@@ -382,6 +382,24 @@ mod tests {
     }
 
     #[test]
+    fn tui_tools_include_activate_goal() {
+        let tools = default_prompt_tools(Some("tui"), Some(PromptWorkload::Coding));
+        assert!(tools.contains(&ToolType::ActivateGoal));
+    }
+
+    #[test]
+    fn web_chat_tools_exclude_activate_goal() {
+        let tools = default_prompt_tools(Some("web"), Some(PromptWorkload::Chat));
+        assert!(!tools.contains(&ToolType::ActivateGoal));
+    }
+
+    #[test]
+    fn autonomous_tools_exclude_activate_goal() {
+        let tools = default_prompt_tools(Some("tui"), Some(PromptWorkload::Autonomous));
+        assert!(!tools.contains(&ToolType::ActivateGoal));
+    }
+
+    #[test]
     fn tui_tools_exclude_canvas() {
         let tools = default_prompt_tools(Some("tui"), Some(PromptWorkload::Coding));
         assert!(!tools.contains(&ToolType::Canvas));
