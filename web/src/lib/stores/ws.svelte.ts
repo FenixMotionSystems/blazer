@@ -376,6 +376,7 @@ interface WireSession {
   preview?: string | null;
   mode: string;
   workspace: string;
+  agent_slug?: string | null;
   created_at: string;
   updated_at: string;
   message_count: number;
@@ -427,6 +428,7 @@ function mapWireSession(session: WireSession) {
     lastAt: session.updated_at || new Date().toISOString(),
     mode: session.mode,
     projectSlug,
+    agentSlug: session.agent_slug ?? undefined,
     ephemeral: session.ephemeral ?? false,
   };
 }
@@ -800,7 +802,11 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
     // Bind the turn to its project so the server injects the knowledge manifest
     // and scopes knowledge_search to it (project-agent chats). Omitted = global.
     project:     app.activeProjectSlug ?? undefined,
+    // Which of the project's agents this NEW session talks to (picked via
+    // the Sidebar's agent picker when the project has 2+ agents).
+    agent_slug:  app.pendingAgentSlug ?? undefined,
   }));
+  app.pendingAgentSlug = null;
   app.isGenerating = true;
 }
 

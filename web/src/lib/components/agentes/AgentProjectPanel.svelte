@@ -6,7 +6,7 @@
   import { ws, sendBuilderChatMessage, approveTool, rejectTool } from '$lib/stores/ws.svelte';
   import ChatPane from '$lib/components/chat/ChatPane.svelte';
   import { createBuilderDesignerController, createBuilderPreviewController } from '$lib/chat/builderController.svelte';
-  import { agentPanelEmptyStateVisible } from '$lib/agentProjectPanel';
+  import { agentPanelViewMode } from '$lib/agentProjectPanel';
 
   let { slug }: { slug: string } = $props();
 
@@ -28,7 +28,12 @@
   const project = $derived(app.projects.find((p) => p.slug === slug) ?? null);
 
   let showCreateForm = $state(false);
-  const showEmptyState = $derived(agentPanelEmptyStateVisible(project, showCreateForm));
+
+  interface AgentListEntry { slug: string; name: string; description: string }
+  let agentList = $state<AgentListEntry[]>([]);
+  let selectedAgentSlug = $state<string>('default');
+
+  const viewMode = $derived(agentPanelViewMode(agentList, showCreateForm));
 
   let activeTab = $state<'create' | 'configure' | 'preview'>('create');
   let loading = $state(true);
@@ -105,6 +110,7 @@
 
   onMount(() => {
     if (app.projects.length === 0) fetchProjects();
+    loadAgentList();
 
     ws.onUpdateAgentDraft = (args) => applyAgentDraftPatch(form, args);
 
@@ -120,11 +126,23 @@
     if (slug) loadAgent();
   });
 
+  async function loadAgentList() {
+    try {
+      const res = await serverFetch(`/api/projects/${slug}/agents`);
+      agentList = res.ok ? await res.json() : [];
+    } catch {
+      agentList = [];
+    }
+  }
+
   async function loadAgent() {
     loading = true;
     error = null;
     try {
-      const res = await serverFetch(`/api/projects/${slug}/agent`);
+      const url = selectedAgentSlug === 'default'
+        ? `/api/projects/${slug}/agent`
+        : `/api/projects/${slug}/agents/${selectedAgentSlug}`;
+      const res = await serverFetch(url);
       if (res.status === 404) {
         form = emptyAgentDef();
         activeTab = 'create';
@@ -140,11 +158,27 @@
     }
   }
 
+  function selectAgent(agentSlug: string) {
+    selectedAgentSlug = agentSlug;
+    loadAgent();
+  }
+
+  function startCreatingNewAgent() {
+    selectedAgentSlug = crypto.randomUUID().slice(0, 8);
+    showCreateForm = true;
+  }
+
   async function saveAgent() {
+    if (showCreateForm && agentList.length >= 1 && !agentList.some((a) => a.slug === selectedAgentSlug)) {
+      selectedAgentSlug = form.name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || selectedAgentSlug;
+    }
     saving = true;
     error = null;
     try {
-      const res = await serverFetch(`/api/projects/${slug}/agent`, {
+      const url = selectedAgentSlug === 'default'
+        ? `/api/projects/${slug}/agent`
+        : `/api/projects/${slug}/agents/${selectedAgentSlug}`;
+      const res = await serverFetch(url, {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(form),
@@ -156,6 +190,7 @@
       }
       dirty = false;
       await fetchProjects();
+      await loadAgentList();
     } catch (e) {
       error = String(e);
     } finally {
@@ -335,7 +370,7 @@
       {/if}
     </div>
   {/if}
-  {#if showEmptyState}
+  {#if viewMode === 'empty'}
     <div class="panel-empty-state">
       <div class="empty-icon">🤖</div>
       <p class="empty-title">No hay agente configurado</p>
@@ -343,6 +378,19 @@
       <button class="create-agent-btn" onclick={() => showCreateForm = true}>
         + Crear agente
       </button>
+    </div>
+  {:else if viewMode === 'list'}
+    <div class="agent-list">
+      <div class="agent-list-header">
+        <h3>Agentes del proyecto</h3>
+        <button class="create-agent-btn" onclick={startCreatingNewAgent}>+ Nuevo agente especialista</button>
+      </div>
+      {#each agentList as agent}
+        <button class="agent-list-row" onclick={() => selectAgent(agent.slug)}>
+          <span class="agent-row-name">{agent.name}</span>
+          <span class="agent-row-desc">{agent.description}</span>
+        </button>
+      {/each}
     </div>
   {:else}
     <div class="agent-builder">
@@ -923,4 +971,19 @@
       border-right: none;
     }
   }
+
+  .agent-list { display: flex; flex-direction: column; height: 100%; overflow-y: auto; }
+  .agent-list-header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 16px 20px; border-bottom: 1px solid var(--border);
+  }
+  .agent-list-header h3 { font-size: 15px; font-weight: 600; color: var(--text); margin: 0; }
+  .agent-list-row {
+    display: flex; flex-direction: column; gap: 3px; text-align: left;
+    padding: 14px 20px; border: none; border-bottom: 1px solid var(--border);
+    background: transparent; cursor: pointer; font-family: inherit;
+  }
+  .agent-list-row:hover { background: var(--surface-2); }
+  .agent-row-name { font-size: 13.5px; font-weight: 600; color: var(--text); }
+  .agent-row-desc { font-size: 12px; color: var(--text-3); }
 </style>

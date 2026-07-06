@@ -1,10 +1,11 @@
-// Whether the Agent+Project panel should show the collapsed "no agent
-// configured yet" state (project/memory management gets full visual
-// priority) instead of the create-agent form or the full 3-pane builder.
-export function agentPanelEmptyStateVisible(
-  project: { hasAgent: boolean } | null,
+export type AgentPanelViewMode = 'empty' | 'list' | 'builder';
+
+export function agentPanelViewMode(
+  agents: { slug: string }[],
   showCreateForm: boolean,
-): boolean {
-  if (showCreateForm) return false;
-  return !project?.hasAgent;
+): AgentPanelViewMode {
+  if (showCreateForm) return 'builder';
+  if (agents.length === 0) return 'empty';
+  if (agents.length === 1) return 'builder';
+  return 'list';
 }

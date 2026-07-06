@@ -18,6 +18,7 @@ export interface Project {
   name: string;
   hasAgent: boolean;
   agentName: string | null;
+  agentCount: number;
   sessions: ProjectSession[];
 }
 
@@ -141,6 +142,7 @@ export const app = $state({
   // Projects (agentes)
   projects: [] as Project[],
   activeProjectSlug: null as string | null,
+  pendingAgentSlug: null as string | null,
 
   modal: null as ModalPayload,
 });
@@ -581,6 +583,7 @@ export function startNewChat(): void {
   app.isGenerating = false;
   app.canvas = createEmptyCanvas() as CanvasState;
   app.mode = 'chat';
+  app.pendingAgentSlug = null;
   persistActiveChatId();
 }
 
@@ -695,6 +698,10 @@ export function fetchProjects(): void {
       if (Array.isArray(data)) app.projects = data;
     })
     .catch(() => { app.projects = []; });
+}
+
+export function setPendingAgentSlug(slug: string | null): void {
+  app.pendingAgentSlug = slug;
 }
 
 export function enterProject(slug: string): void {

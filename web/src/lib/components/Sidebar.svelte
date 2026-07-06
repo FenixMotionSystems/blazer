@@ -1,8 +1,9 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
   import { APP_HOST } from '$lib/runtime';
-import { app, loadChatSession, startNewChat, toggleLocale, removeChatSession, fetchProjects, enterProject, leaveProject, confirmModal }  from '$lib/stores/app.svelte';
+import { app, loadChatSession, startNewChat, setPendingAgentSlug, toggleLocale, removeChatSession, fetchProjects, enterProject, leaveProject, confirmModal }  from '$lib/stores/app.svelte';
 import { isProjectGenerating } from '$lib/projectGenerating';
+import { shouldPromptForAgent } from '$lib/agentPicker';
 import { conn, isServerMode as isServerConnectionMode, effectiveServerUrl, serverFetch } from '$lib/stores/connection.svelte';
 import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte';
 
@@ -125,11 +126,32 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
     loadChatSession(id);
   }
 
-  function newChat() {
+  let showAgentPicker = $state(false);
+  let agentPickerOptions = $state<{ slug: string; name: string }[]>([]);
+
+  async function newChat() {
     if (typeof window !== 'undefined' && window.innerWidth < 768) {
       app.sidebarOpen = false;
     }
+    if (activeProject && shouldPromptForAgent(activeProject.agentCount)) {
+      try {
+        const res = await serverFetch(`/api/projects/${activeProject.slug}/agents`);
+        agentPickerOptions = res.ok ? await res.json() : [];
+      } catch {
+        agentPickerOptions = [];
+      }
+      if (agentPickerOptions.length >= 2) {
+        showAgentPicker = true;
+        return;
+      }
+    }
     startNewChat();
+  }
+
+  function pickAgentAndStartChat(agentSlug: string) {
+    showAgentPicker = false;
+    startNewChat();
+    setPendingAgentSlug(agentSlug);
   }
 
   function deleteSession(id: string, e: Event) {
@@ -336,6 +358,17 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
         {/snippet}
 
         {#if activeProject}
+          {#if showAgentPicker}
+            <div class="agent-picker">
+              <div class="agent-picker-title">¿Con qué agente quieres hablar?</div>
+              {#each agentPickerOptions as agent}
+                <button class="agent-picker-option" onclick={() => pickAgentAndStartChat(agent.slug)}>
+                  {agent.name}
+                </button>
+              {/each}
+              <button class="agent-picker-cancel" onclick={() => showAgentPicker = false}>Cancelar</button>
+            </div>
+          {/if}
           <!-- Inside a project: show its sessions -->
           {#if filteredChatSessions.length > 0}
             <div class="list-label">{copy.recent}</div>
@@ -941,4 +974,16 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
   padding-right: 4px;
 }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+
+.agent-picker {
+  padding: 10px 16px; border-top: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.agent-picker-title { font-size: 12px; font-weight: 600; color: var(--text-2); }
+.agent-picker-option, .agent-picker-cancel {
+  padding: 7px 12px; border-radius: var(--r-sm); border: 1px solid var(--border);
+  background: var(--surface-2); color: var(--text); font-size: 13px;
+  cursor: pointer; text-align: left; font-family: inherit;
+}
+.agent-picker-option:hover { border-color: var(--accent); }
 </style>
