@@ -1,24 +1,20 @@
 import { describe, test, expect } from 'bun:test';
-import { agentPanelViewMode } from './agentProjectPanel';
+import { defaultAgentTab } from './agentProjectPanel';
 
-describe('agentPanelViewMode', () => {
-  test('empty when there are no agents and the create form is not open', () => {
-    expect(agentPanelViewMode([], false)).toBe('empty');
+describe('defaultAgentTab', () => {
+  test('selects project tab when there are no agents', () => {
+    expect(defaultAgentTab([])).toEqual({ kind: 'project' });
   });
 
-  test('builder once "Crear agente" was clicked, even with zero agents', () => {
-    expect(agentPanelViewMode([], true)).toBe('builder');
+  test('selects the single agent when there is exactly one', () => {
+    expect(defaultAgentTab([{ slug: 'a', name: 'A', description: '' }]))
+      .toEqual({ kind: 'agent', slug: 'a' });
   });
 
-  test('builder (not list) when there is exactly one agent — zero extra friction', () => {
-    expect(agentPanelViewMode([{ slug: 'default' }], false)).toBe('builder');
-  });
-
-  test('list when there are 2 or more agents and no specific one is being edited', () => {
-    expect(agentPanelViewMode([{ slug: 'default' }, { slug: 'redactor' }], false)).toBe('list');
-  });
-
-  test('showCreateForm still forces the builder even with 2+ agents (creating a new one)', () => {
-    expect(agentPanelViewMode([{ slug: 'default' }, { slug: 'redactor' }], true)).toBe('builder');
+  test('selects project tab (not the first agent) when there are 2+', () => {
+    expect(defaultAgentTab([
+      { slug: 'a', name: 'A', description: '' },
+      { slug: 'b', name: 'B', description: '' },
+    ])).toEqual({ kind: 'project' });
   });
 });

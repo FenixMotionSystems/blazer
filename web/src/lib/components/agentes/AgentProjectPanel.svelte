@@ -1,12 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { copyFor } from '$lib/i18n';
-  import { app, fetchProjects } from '$lib/stores/app.svelte';
+  import { app, fetchProjects, deleteProject } from '$lib/stores/app.svelte';
   import { serverFetch } from '$lib/stores/connection.svelte';
   import { ws, sendBuilderChatMessage, approveTool, rejectTool } from '$lib/stores/ws.svelte';
   import ChatPane from '$lib/components/chat/ChatPane.svelte';
   import { createBuilderDesignerController, createBuilderPreviewController } from '$lib/chat/builderController.svelte';
-  import { agentPanelViewMode } from '$lib/agentProjectPanel';
+  import { defaultAgentTab, type AgentTab } from '$lib/agentProjectPanel';
 
   let { slug }: { slug: string } = $props();
 
@@ -27,15 +27,25 @@
   const copy = $derived(copyFor(app.locale));
   const project = $derived(app.projects.find((p) => p.slug === slug) ?? null);
 
-  let showCreateForm = $state(false);
-
   interface AgentListEntry { slug: string; name: string; description: string }
   let agentList = $state<AgentListEntry[]>([]);
   let selectedAgentSlug = $state<string>('default');
 
-  const viewMode = $derived(agentPanelViewMode(agentList, showCreateForm));
+  let selectedTab = $state<AgentTab>({ kind: 'project' });
+  let builderSubTab = $state<'create' | 'configure' | 'preview'>('create');
+  let hasUserNavigated = $state(false);
 
-  let activeTab = $state<'create' | 'configure' | 'preview'>('create');
+  let deleteConfirmName = $state('');
+
+  async function confirmDeleteProject() {
+    const ok = await deleteProject(slug);
+    if (!ok) {
+      error = copy.deleteProjectFailed;
+    } else {
+      app.modal = null; // Close modal on success
+    }
+  }
+
   let loading = $state(true);
   let saving = $state(false);
   let dirty = $state(false);
@@ -102,7 +112,7 @@
   });
 
   $effect(() => {
-    if (activeTab === 'create' && ws.builderSessionId && ws.builderMessages.length === 0 && !loading) {
+    if (builderSubTab === 'create' && ws.builderSessionId && ws.builderMessages.length === 0 && !loading) {
       const prompt = project?.hasAgent ? copy.agentEditHello : copy.agentCreateHello;
       sendBuilderChatMessage(prompt, $state.snapshot(form));
     }
@@ -126,6 +136,19 @@
     if (slug) loadAgent();
   });
 
+  $effect(() => {
+    if (app.pendingAgentCreate) {
+      app.pendingAgentCreate = false;
+      selectedTab = { kind: 'new' };
+      hasUserNavigated = true;
+      startCreatingNewAgent();
+      return;
+    }
+    if (!hasUserNavigated) {
+      selectedTab = defaultAgentTab(agentList);
+    }
+  });
+
   async function loadAgentList() {
     try {
       const res = await serverFetch(`/api/projects/${slug}/agents`);
@@ -145,16 +168,26 @@
       const res = await serverFetch(url);
       if (res.status === 404) {
         form = emptyAgentDef();
-        activeTab = 'create';
+        builderSubTab = 'create';
       } else if (res.ok) {
         const def = await res.json();
         form = { ...form, ...def };
-        activeTab = 'configure';
+        builderSubTab = 'configure';
       }
     } catch (e) {
       error = String(e);
     } finally {
       loading = false;
+    }
+  }
+
+  function selectTab(tab: AgentTab) {
+    hasUserNavigated = true;
+    selectedTab = tab;
+    if (tab.kind === 'agent') {
+      selectAgent(tab.slug);
+    } else if (tab.kind === 'new') {
+      startCreatingNewAgent();
     }
   }
 
@@ -165,11 +198,12 @@
 
   function startCreatingNewAgent() {
     selectedAgentSlug = crypto.randomUUID().slice(0, 8);
-    showCreateForm = true;
+    form = emptyAgentDef();
+    builderSubTab = 'create';
   }
 
   async function saveAgent() {
-    if (showCreateForm && agentList.length >= 1 && !agentList.some((a) => a.slug === selectedAgentSlug)) {
+    if (selectedTab.kind === 'new' && agentList.length >= 1 && !agentList.some((a) => a.slug === selectedAgentSlug)) {
       selectedAgentSlug = form.name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || selectedAgentSlug;
     }
     saving = true;
@@ -191,6 +225,9 @@
       dirty = false;
       await fetchProjects();
       await loadAgentList();
+      if (selectedTab.kind === 'new') {
+        selectedTab = { kind: 'agent', slug: selectedAgentSlug };
+      }
     } catch (e) {
       error = String(e);
     } finally {
@@ -350,60 +387,91 @@
 </script>
 
 <div class="agent-project-panel">
-  <div class="project-memory-row">
-    <span class="memory-label">Memoria</span>
-    <button class="memory-btn" onclick={toggleMemoryPicker}>
-      {showMemoryPicker ? 'Cancelar' : 'Configurar'}
+  <div class="agent-tab-strip">
+    <button
+      class="strip-tab"
+      class:active={selectedTab.kind === 'project'}
+      onclick={() => selectTab({ kind: 'project' })}
+    >
+      {copy.projectTabLabel}
+    </button>
+    {#each agentList as agent}
+      <button
+        class="strip-tab"
+        class:active={selectedTab.kind === 'agent' && selectedTab.slug === agent.slug}
+        onclick={() => selectTab({ kind: 'agent', slug: agent.slug })}
+      >
+        {agent.name}
+      </button>
+    {/each}
+    <button
+      class="strip-tab strip-tab-new"
+      class:active={selectedTab.kind === 'new'}
+      onclick={() => selectTab({ kind: 'new' })}
+    >
+      + {copy.newAgentSpecialist}
     </button>
   </div>
-  {#if showMemoryPicker}
-    <div class="memory-picker">
-      {#if memoryLoading}
-        <span>Cargando…</span>
-      {:else}
-        {#if memoryBindMsg}<div class="form-error">{memoryBindMsg}</div>{/if}
-        <label><input type="radio" bind:group={memoryChoice} value="new" /> Propia</label>
-        {#each memoryTargets as target}
-          <label><input type="radio" bind:group={memoryChoice} value={target} /> {target}</label>
-        {/each}
-        <button class="memory-confirm" onclick={confirmMemoryBind}>Aceptar</button>
+
+  {#if selectedTab.kind === 'project'}
+    <div class="project-settings-tab">
+      <div class="project-memory-row">
+        <span class="memory-label">Memoria</span>
+        <button class="memory-btn" onclick={toggleMemoryPicker}>
+          {showMemoryPicker ? 'Cancelar' : 'Configurar'}
+        </button>
+      </div>
+      {#if showMemoryPicker}
+        <div class="memory-picker">
+          {#if memoryLoading}
+            <span>Cargando…</span>
+          {:else}
+            {#if memoryBindMsg}<div class="form-error">{memoryBindMsg}</div>{/if}
+            <label><input type="radio" bind:group={memoryChoice} value="new" /> Propia</label>
+            {#each memoryTargets as target}
+              <label><input type="radio" bind:group={memoryChoice} value={target} /> {target}</label>
+            {/each}
+            <button class="memory-confirm" onclick={confirmMemoryBind}>Aceptar</button>
+          {/if}
+        </div>
       {/if}
+      <div class="project-delete-zone">
+        <p class="delete-warning">{copy.deleteProjectWarning}</p>
+        <input
+          type="text"
+          bind:value={deleteConfirmName}
+          placeholder={project?.name ?? slug}
+        />
+        <button
+          class="delete-project-btn"
+          disabled={deleteConfirmName.trim() !== (project?.name ?? slug)}
+          onclick={confirmDeleteProject}
+        >
+          {copy.deleteProjectButton}
+        </button>
+      </div>
     </div>
-  {/if}
-  {#if viewMode === 'empty'}
+  {:else if agentList.length === 0 && selectedTab.kind !== 'new'}
     <div class="panel-empty-state">
       <div class="empty-icon">🤖</div>
-      <p class="empty-title">No hay agente configurado</p>
-      <p class="empty-hint">Este proyecto funciona como un chat normal. Crea un agente si quieres darle instrucciones, herramientas y conocimiento propios.</p>
-      <button class="create-agent-btn" onclick={() => showCreateForm = true}>
-        + Crear agente
+      <p class="empty-title">{copy.noAgentConfigured}</p>
+      <p class="empty-hint">{copy.noAgentConfiguredHint}</p>
+      <button class="create-agent-btn" onclick={() => selectTab({ kind: 'new' })}>
+        + {copy.createAgent}
       </button>
-    </div>
-  {:else if viewMode === 'list'}
-    <div class="agent-list">
-      <div class="agent-list-header">
-        <h3>Agentes del proyecto</h3>
-        <button class="create-agent-btn" onclick={startCreatingNewAgent}>+ Nuevo agente especialista</button>
-      </div>
-      {#each agentList as agent}
-        <button class="agent-list-row" onclick={() => selectAgent(agent.slug)}>
-          <span class="agent-row-name">{agent.name}</span>
-          <span class="agent-row-desc">{agent.description}</span>
-        </button>
-      {/each}
     </div>
   {:else}
     <div class="agent-builder">
       <div class="builder-tabs">
-        <button type="button" class="tab-btn" class:active={activeTab === 'create'} onclick={() => activeTab = 'create'}>Crear</button>
-        <button type="button" class="tab-btn" class:active={activeTab === 'configure'} onclick={() => activeTab = 'configure'}>Configurar</button>
-        <button type="button" class="tab-btn" class:active={activeTab === 'preview'} onclick={() => activeTab = 'preview'}>Probar agente</button>
+        <button type="button" class="tab-btn" class:active={builderSubTab === 'create'} onclick={() => builderSubTab = 'create'}>Crear</button>
+        <button type="button" class="tab-btn" class:active={builderSubTab === 'configure'} onclick={() => builderSubTab = 'configure'}>Configurar</button>
+        <button type="button" class="tab-btn" class:active={builderSubTab === 'preview'} onclick={() => builderSubTab = 'preview'}>Probar agente</button>
       </div>
 
-      <div class="builder-create" class:hidden-mobile={activeTab !== 'create'} class:hidden-desktop={activeTab !== 'create' && activeTab !== 'preview'}>
+      <div class="builder-create" class:hidden-mobile={builderSubTab !== 'create'} class:hidden-desktop={builderSubTab !== 'create' && builderSubTab !== 'preview'}>
         <div class="left-pane-header">
-          <button type="button" class="left-tab-btn" class:active={activeTab === 'create'} onclick={() => activeTab = 'create'}>Crear</button>
-          <button type="button" class="left-tab-btn" class:active={activeTab === 'configure'} onclick={() => activeTab = 'configure'}>Configurar</button>
+          <button type="button" class="left-tab-btn" class:active={builderSubTab === 'create'} onclick={() => builderSubTab = 'create'}>Crear</button>
+          <button type="button" class="left-tab-btn" class:active={builderSubTab === 'configure'} onclick={() => builderSubTab = 'configure'}>Configurar</button>
         </div>
         <div class="creator-chat">
           <div class="chat-header">
@@ -414,10 +482,10 @@
         </div>
       </div>
 
-      <div class="builder-form" class:hidden-mobile={activeTab !== 'configure'} class:hidden-desktop={activeTab !== 'configure'}>
+      <div class="builder-form" class:hidden-mobile={builderSubTab !== 'configure'} class:hidden-desktop={builderSubTab !== 'configure'}>
         <div class="left-pane-header">
-          <button type="button" class="left-tab-btn" class:active={activeTab === 'create'} onclick={() => activeTab = 'create'}>Crear</button>
-          <button type="button" class="left-tab-btn" class:active={activeTab === 'configure'} onclick={() => activeTab = 'configure'}>Configurar</button>
+          <button type="button" class="left-tab-btn" class:active={builderSubTab === 'create'} onclick={() => builderSubTab = 'create'}>Crear</button>
+          <button type="button" class="left-tab-btn" class:active={builderSubTab === 'configure'} onclick={() => builderSubTab = 'configure'}>Configurar</button>
         </div>
         <div class="form-header">
           <h3>Configurar</h3>
@@ -492,7 +560,7 @@
         {/if}
       </div>
 
-      <div class="builder-chat" class:hidden-mobile={activeTab !== 'preview'}>
+      <div class="builder-chat" class:hidden-mobile={builderSubTab !== 'preview'}>
         <div class="chat-header">
           <h3>Preview</h3>
           <span class="preview-badge">Sin ejecución de herramientas</span>
@@ -986,4 +1054,91 @@
   .agent-list-row:hover { background: var(--surface-2); }
   .agent-row-name { font-size: 13.5px; font-weight: 600; color: var(--text); }
   .agent-row-desc { font-size: 12px; color: var(--text-3); }
+
+  /* Tab strip */
+  .agent-tab-strip {
+    display: flex;
+    gap: 8px;
+    padding: 12px 20px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+  .strip-tab {
+    padding: 6px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm, 6px);
+    background: var(--surface-2);
+    color: var(--text-2);
+    font-size: 13px;
+    cursor: pointer;
+    font-weight: 500;
+    transition: all 0.15s ease;
+  }
+  .strip-tab:hover {
+    background: var(--surface-3);
+    color: var(--text);
+    border-color: var(--border-2);
+  }
+  .strip-tab.active {
+    background: var(--accent);
+    color: white;
+    border-color: var(--accent);
+  }
+  .strip-tab-new {
+    border-style: dashed;
+  }
+
+  /* Project settings tab */
+  .project-settings-tab {
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+    height: 100%;
+    overflow-y: auto;
+  }
+
+  /* Project deletion zone */
+  .project-delete-zone {
+    margin-top: auto;
+    padding: 16px;
+    background: rgba(239, 68, 68, 0.05);
+    border: 1px dashed rgba(239, 68, 68, 0.3);
+    border-radius: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .delete-warning {
+    font-size: 13px;
+    color: var(--text-2);
+    line-height: 1.5;
+    margin: 0;
+  }
+  .project-delete-zone input {
+    padding: 8px 12px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text);
+    font-size: 13px;
+  }
+  .delete-project-btn {
+    padding: 8px 16px;
+    background: var(--red);
+    color: white;
+    border: none;
+    border-radius: 6px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    align-self: flex-start;
+    transition: opacity 0.15s;
+  }
+  .delete-project-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
 </style>
