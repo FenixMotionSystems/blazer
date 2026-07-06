@@ -293,6 +293,24 @@ fn allows_tool_without_host_approval_pure(
     }
 }
 
+/// Whether a stream error should be recovered by compacting and retrying the
+/// turn, rather than surfaced as a hard failure. Only for a genuine context
+/// overflow, only once per turn (no infinite compact/retry), and only when
+/// there is history beyond the kept-recent tail for compaction to shrink.
+/// Mirrors OpenCode: catch ContextOverflowError → summarize → replay. Pure.
+pub(crate) fn should_compact_and_retry(
+    kind: blazer_common::provider_error::ProviderErrorKind,
+    overflow_retries: u32,
+    history_len: usize,
+    keep_recent: usize,
+) -> bool {
+    matches!(
+        kind,
+        blazer_common::provider_error::ProviderErrorKind::ContextOverflow
+    ) && overflow_retries == 0
+        && history_len > keep_recent
+}
+
 // =============================================================================
 // impl Agent
 // =============================================================================
@@ -1032,7 +1050,14 @@ impl Agent {
         if self.estimated_context_tokens_now(None) < self.compaction_config.trigger_threshold() {
             return Ok(());
         }
+        let _ = self.force_compaction().await?;
+        Ok(())
+    }
 
+    /// Compact now regardless of the threshold. Returns Ok(true) if it actually
+    /// compacted (there was something beyond keep_recent to summarize), else
+    /// Ok(false). Used by the threshold path and the overflow-recovery path.
+    async fn force_compaction(&mut self) -> anyhow::Result<bool> {
         let pairs = self
             .history
             .iter()
@@ -1045,11 +1070,11 @@ impl Agent {
                 messages_to_compact,
                 ..
             } => messages_to_compact,
-            _ => return Ok(()),
+            _ => return Ok(false),
         };
 
         if messages_to_compact == 0 || messages_to_compact >= self.history.len() {
-            return Ok(());
+            return Ok(false);
         }
 
         // Signal the surface that compaction has begun, so it can show a
@@ -1116,7 +1141,7 @@ impl Agent {
                 StreamEvent::Done { .. } => break,
                 StreamEvent::Error { message } => {
                     eprintln!("Automatic compaction failed: {}", message);
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
@@ -1150,7 +1175,7 @@ impl Agent {
             Ok(summary) => summary,
             Err(error) => {
                 eprintln!("Automatic compaction parse failed: {}", error);
-                return Ok(());
+                return Ok(false);
             }
         };
 
@@ -1177,7 +1202,7 @@ impl Agent {
             })
             .await;
 
-        Ok(())
+        Ok(true)
     }
 
     pub async fn update_todo_list(&mut self, new_list: Vec<TodoItem>) -> anyhow::Result<()> {
@@ -2742,5 +2767,51 @@ mod activate_goal_tests {
         let args = serde_json::json!({});
         let goal = Agent::goal_from_activate_args(&args);
         assert!(!goal.objective.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod overflow_recovery_tests {
+    use super::should_compact_and_retry;
+    use blazer_common::provider_error::ProviderErrorKind;
+
+    #[test]
+    fn overflow_retries_once_when_history_is_compactable() {
+        assert!(should_compact_and_retry(
+            ProviderErrorKind::ContextOverflow,
+            0,
+            20,
+            5
+        ));
+    }
+
+    #[test]
+    fn overflow_does_not_retry_after_the_first_attempt() {
+        assert!(!should_compact_and_retry(
+            ProviderErrorKind::ContextOverflow,
+            1,
+            20,
+            5
+        ));
+    }
+
+    #[test]
+    fn overflow_does_not_retry_when_nothing_left_to_compact() {
+        assert!(!should_compact_and_retry(
+            ProviderErrorKind::ContextOverflow,
+            0,
+            5,
+            5
+        ));
+    }
+
+    #[test]
+    fn non_overflow_errors_never_trigger_compact_retry() {
+        assert!(!should_compact_and_retry(
+            ProviderErrorKind::RateLimit,
+            0,
+            20,
+            5
+        ));
     }
 }

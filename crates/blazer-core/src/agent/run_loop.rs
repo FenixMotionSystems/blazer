@@ -14,6 +14,7 @@ impl Agent {
         let mut last_call_output_tokens: u64 = 0;
         let mut last_finish_reason: Option<String> = None;
         let mut thinking_only_retries: usize = 0;
+        let mut overflow_retries: u32 = 0;
 
         // Reset per-turn skills tracking
         self.skills_used_this_turn.clear();
@@ -23,7 +24,7 @@ impl Agent {
         // Outer loop lets us auto-continue past the per-batch iteration cap as
         // long as context budget remains, instead of hard-stopping mid-plan.
         loop {
-            for _iter in 0..max_iter {
+            'turn: for _iter in 0..max_iter {
                 // Drain non-interrupting host messages (Reminder → pending_system_reminders, Steer → steer_pending)
                 self.drain_host_reminders();
 
@@ -233,6 +234,28 @@ impl Agent {
                             break;
                         }
                         StreamEvent::Error { message } => {
+                            let kind = blazer_common::provider_error::classify(None, &message);
+                            if crate::agent::should_compact_and_retry(
+                                kind,
+                                overflow_retries,
+                                self.history.len(),
+                                self.compaction_config.keep_recent_messages,
+                            ) {
+                                overflow_retries += 1;
+                                self.host_rx = host_rx;
+                                if self.force_compaction().await.unwrap_or(false) {
+                                    continue 'turn;
+                                }
+                                // Nothing compacted — fall through to a hard error.
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentMessage::Error {
+                                        message: message.clone(),
+                                    })
+                                    .await;
+                                let _ = self.set_state(AgentState::Error { message }).await;
+                                return Ok(());
+                            }
                             self.host_rx = host_rx;
                             let _ = self
                                 .event_tx
