@@ -138,6 +138,7 @@ fn should_expose_in_prompt(
             | ToolType::Canvas
             | ToolType::CanvasEdit
             | ToolType::UpdateAgentDraft
+            | ToolType::ActivateGoal
     ) && workload != Some(PromptWorkload::Autonomous)
         && !(surface == Some("web")
             && matches!(
