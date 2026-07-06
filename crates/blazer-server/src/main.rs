@@ -2556,6 +2556,7 @@ async fn handle_client_message(
                 .context_window_tokens(
                     active_backend.config.context_size_for_active_model() as usize
                 )
+                .output_reserve_tokens(active_backend.config.max_tokens as usize)
                 .session_store_dir(session_store_dir.clone())
                 .workspace_root(crate::files::workspace_root_dir(&worktrees_root))
                 .tool_runtime_hint(host_capabilities_prompt_hint)

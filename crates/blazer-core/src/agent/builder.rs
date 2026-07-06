@@ -198,6 +198,13 @@ impl AgentBuilder {
         self
     }
 
+    pub fn output_reserve_tokens(mut self, max_output_tokens: usize) -> Self {
+        if max_output_tokens > 0 {
+            self.compaction_config.max_output_tokens = max_output_tokens;
+        }
+        self
+    }
+
     pub fn with_auto_approve_read_only(mut self, v: bool) -> Self {
         self.config.auto_approve_read_only = v;
         self

@@ -36,6 +36,10 @@ pub struct CompactionConfig {
     /// For a 31B Q4 model on 2x P100 (32GB): likely ~8192-16384 tokens
     pub max_context_tokens: usize,
 
+    /// The model's max output tokens. OpenCode reserves `min(20_000, this)` off
+    /// the context window for the response, instead of a proportional %.
+    pub max_output_tokens: usize,
+
     /// Trigger compaction at this percentage of max capacity (default 70%)
     pub trigger_threshold_pct: f32,
 
@@ -61,6 +65,8 @@ impl Default for CompactionConfig {
             // a sane floor instead of the old tiny 8192 that made compaction fire
             // absurdly early.
             max_context_tokens: 32_768,
+            // OpenCode parity: min(20_000, max_output) is reserved for the response.
+            max_output_tokens: 4_096,
             // The agent's own mid-loop compaction is the "sí o sí" one: only fire
             // when we're genuinely near the window. The idle/TUI path compacts
             // earlier (78%, see CompactionThresholds).
@@ -75,11 +81,11 @@ impl Default for CompactionConfig {
 }
 
 impl CompactionConfig {
-    /// The token count at which compaction should trigger
+    /// The token count at which compaction should trigger. OpenCode parity:
+    /// the usable window is `max_context - min(20_000, max_output)`.
     pub fn trigger_threshold(&self) -> usize {
-        let threshold = (self.max_context_tokens as f32 * self.trigger_threshold_pct) as usize;
-        // Subtract reserves
-        threshold.saturating_sub(self.generation_reserve_tokens + self.user_input_reserve_tokens)
+        let reserved = self.max_output_tokens.min(20_000);
+        self.max_context_tokens.saturating_sub(reserved)
     }
 
     /// For 2x Tesla P100 (32GB total) with 31B Q4 model (~17GB)
@@ -87,6 +93,7 @@ impl CompactionConfig {
     pub fn tesla_p100_dual() -> Self {
         Self {
             max_context_tokens: 12288,
+            max_output_tokens: 1_024,
             trigger_threshold_pct: 0.70,
             generation_reserve_tokens: 1024,
             user_input_reserve_tokens: 512,
@@ -649,10 +656,22 @@ mod tests {
 
     #[test]
     fn test_trigger_threshold() {
+        // OpenCode parity: threshold = max_context - min(20_000, max_output).
+        // Default: max_context 32_768, max_output 4_096 → reserve 4_096.
         let config = CompactionConfig::default();
-        let threshold = config.trigger_threshold();
-        // 32768 * 0.90 = 29491, minus 4096 + 512 = 24883
-        assert_eq!(threshold, 24883);
+        assert_eq!(config.trigger_threshold(), 32_768 - 4_096);
+    }
+
+    #[test]
+    fn trigger_threshold_caps_reserve_at_20k_for_large_windows() {
+        // A 262k window with a 32k max-output model reserves only 20k (the cap),
+        // not a proportional slice — so big windows aren't wastefully truncated.
+        let config = CompactionConfig {
+            max_context_tokens: 262_144,
+            max_output_tokens: 32_768,
+            ..CompactionConfig::default()
+        };
+        assert_eq!(config.trigger_threshold(), 262_144 - 20_000);
     }
 
     #[test]
