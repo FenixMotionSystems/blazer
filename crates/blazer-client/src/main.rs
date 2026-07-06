@@ -105,11 +105,23 @@ async fn main() -> Result<()> {
     // Kitty (and other modern terminals) support disambiguating this, but only if
     // the app opts in via this escape sequence — kitty's own protocol support
     // doesn't help unless we ask for it.
+    // DISAMBIGUATE_ESCAPE_CODES alone still left Ctrl+Enter/Shift+Enter/
+    // Ctrl+Shift+Enter unreliable in practice (reported live 2026-07-06: the
+    // steer gesture fell through to plain-Enter even on a capable terminal).
+    // REPORT_ALL_KEYS_AS_ESCAPE_CODES is what actually makes every modified
+    // key arrive as a distinct CSI-u sequence instead of relying on
+    // disambiguation-on-demand. Terminals that don't support the Kitty
+    // protocol at all (e.g. VSCode's integrated terminal) still won't see
+    // this — `!steer`/`!reminder` text prefixes are the reliable fallback
+    // there, unrelated to this flag.
     let keyboard_enhancement_supported = supports_keyboard_enhancement().unwrap_or(false);
     if keyboard_enhancement_supported {
         execute!(
             stdout,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+            )
         )?;
     }
     // Wrap stdout in a large BufWriter so a whole frame is written in a single
