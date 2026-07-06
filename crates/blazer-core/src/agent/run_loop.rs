@@ -241,6 +241,8 @@ impl Agent {
                 self.host_rx = host_rx;
 
                 if self.cancel.is_cancelled() {
+                    // Clear any active goal on cancel (Esc stops the Goal Mode loop).
+                    self.clear_active_goal();
                     // A reject/steer cancels the turn → the skills loaded this turn are a wrong fit.
                     for name in std::mem::take(&mut self.skills_used_this_turn) {
                         let _ = crate::tools::skills::bump_skill_stats(
