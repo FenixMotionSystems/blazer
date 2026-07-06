@@ -70,6 +70,13 @@ pub enum ClientMessage {
         #[serde(default)]
         surface: Option<ClientSurface>,
     },
+    MoveSessionToProject {
+        id: String,
+        #[serde(default)]
+        project_slug: Option<String>,
+        #[serde(default)]
+        surface: Option<ClientSurface>,
+    },
 
     // Chat — clients may send either:
     // - legacy inline/base64 `attachments`
@@ -259,6 +266,10 @@ pub enum ServerMessage {
     },
     SessionDeleted {
         id: String,
+    },
+    SessionMovedToProject {
+        id: String,
+        project_slug: Option<String>,
     },
 
     // Streaming response — { "type": "chunk", "content": "...", "session_id": "..." }
@@ -572,5 +583,40 @@ mod tests {
         assert_eq!(value["type"], "skill_notice");
         assert_eq!(value["text"], "💡 learned X");
         assert_eq!(value["session_id"], "s1");
+    }
+
+    #[test]
+    fn move_session_to_project_roundtrips() {
+        let msg = ClientMessage::MoveSessionToProject {
+            id: "sess-1".to_string(),
+            project_slug: Some("hypercar-x".to_string()),
+            surface: Some(ClientSurface::Web),
+        };
+        let json = serde_json::to_value(&msg).unwrap();
+        let back: ClientMessage = serde_json::from_value(json).unwrap();
+        match back {
+            ClientMessage::MoveSessionToProject { id, project_slug, .. } => {
+                assert_eq!(id, "sess-1");
+                assert_eq!(project_slug.as_deref(), Some("hypercar-x"));
+            }
+            other => panic!("expected MoveSessionToProject, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn move_session_to_project_none_means_unlink() {
+        let msg = ClientMessage::MoveSessionToProject {
+            id: "sess-1".to_string(),
+            project_slug: None,
+            surface: Some(ClientSurface::Web),
+        };
+        let json = serde_json::to_value(&msg).unwrap();
+        let back: ClientMessage = serde_json::from_value(json).unwrap();
+        match back {
+            ClientMessage::MoveSessionToProject { project_slug, .. } => {
+                assert_eq!(project_slug, None);
+            }
+            other => panic!("expected MoveSessionToProject, got {:?}", other),
+        }
     }
 }

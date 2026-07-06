@@ -78,9 +78,56 @@ pub async fn list_sessions_handler(State(state): State<Arc<crate::AppState>>) ->
     }
 }
 
-// ---------------------------------------------------------------------------
-// DELETE /api/sessions/:id
-// ---------------------------------------------------------------------------
+pub async fn delete_session_files(
+    state: &Arc<crate::AppState>,
+    id: &str,
+) -> Result<(), std::io::Error> {
+    let dir = sessions_dir(&state.config);
+
+    // Delete session directory (conversation.jsonl + assets/ + memory/)
+    let sdir = session_dir(&dir, id);
+    if sdir.exists() {
+        std::fs::remove_dir_all(&sdir)?;
+    }
+
+    // Legacy flat .jsonl (in case migration hadn't run yet)
+    let legacy = dir.join(format!("{}.jsonl", id));
+    if legacy.exists() {
+        let _ = std::fs::remove_file(&legacy);
+    }
+
+    // Remove from index
+    let _ = remove_from_session_index_in_dir(&dir, id);
+
+    let legacy_dir = legacy_sessions_dir(&state.config);
+    if legacy_dir != dir {
+        let legacy_session_dir = session_dir(&legacy_dir, id);
+        if legacy_session_dir.exists() {
+            let _ = std::fs::remove_dir_all(&legacy_session_dir);
+        }
+        let legacy_flat = legacy_dir.join(format!("{}.jsonl", id));
+        if legacy_flat.exists() {
+            let _ = std::fs::remove_file(&legacy_flat);
+        }
+        let _ = remove_from_session_index_in_dir(&legacy_dir, id);
+    }
+
+    // Also clean up any separate worktrees_dir entry (legacy)
+    let wt = PathBuf::from(&state.config.storage.worktrees_dir)
+        .join("sessions")
+        .join(id);
+    if wt.exists() {
+        let _ = std::fs::remove_dir_all(&wt);
+    }
+
+    // Drop the persistent tool-output log for this session.
+    let _ = cleanup_tool_output_session(id);
+
+    // Forget the durable runner-workspace binding so the map doesn't keep stale ids.
+    crate::runner::forget_session_binding(&PathBuf::from(&state.config.storage.worktrees_dir), id);
+
+    Ok(())
+}
 
 pub async fn delete_session_handler(
     State(state): State<Arc<crate::AppState>>,
@@ -93,60 +140,18 @@ pub async fn delete_session_handler(
         )
             .into_response();
     }
-    let dir = sessions_dir(&state.config);
-
-    // Delete session directory (conversation.jsonl + assets/ + memory/)
-    let sdir = session_dir(&dir, &id);
-    if sdir.exists() {
-        if let Err(e) = std::fs::remove_dir_all(&sdir) {
-            warn!("Failed to delete session dir {}: {}", sdir.display(), e);
-            return (
+    match delete_session_files(&state, &id).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "deleted": id }))).into_response(),
+        Err(e) => {
+            warn!("Failed to delete session dir for {}: {}", id, e);
+            (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Failed to delete: {}", e) })),
             )
-                .into_response();
+                .into_response()
         }
     }
-
-    // Legacy flat .jsonl (in case migration hadn't run yet)
-    let legacy = dir.join(format!("{}.jsonl", &id));
-    if legacy.exists() {
-        let _ = std::fs::remove_file(&legacy);
-    }
-
-    // Remove from index
-    let _ = remove_from_session_index_in_dir(&dir, &id);
-
-    let legacy_dir = legacy_sessions_dir(&state.config);
-    if legacy_dir != dir {
-        let legacy_session_dir = session_dir(&legacy_dir, &id);
-        if legacy_session_dir.exists() {
-            let _ = std::fs::remove_dir_all(&legacy_session_dir);
-        }
-        let legacy_flat = legacy_dir.join(format!("{}.jsonl", &id));
-        if legacy_flat.exists() {
-            let _ = std::fs::remove_file(&legacy_flat);
-        }
-        let _ = remove_from_session_index_in_dir(&legacy_dir, &id);
-    }
-
-    // Also clean up any separate worktrees_dir entry (legacy)
-    let wt = PathBuf::from(&state.config.storage.worktrees_dir)
-        .join("sessions")
-        .join(&id);
-    if wt.exists() {
-        let _ = std::fs::remove_dir_all(&wt);
-    }
-
-    // Drop the persistent tool-output log for this session.
-    let _ = cleanup_tool_output_session(&id);
-
-    // Forget the durable runner-workspace binding so the map doesn't keep stale ids.
-    crate::runner::forget_session_binding(&PathBuf::from(&state.config.storage.worktrees_dir), &id);
-
-    (StatusCode::OK, Json(json!({ "deleted": id }))).into_response()
 }
-
 // ---------------------------------------------------------------------------
 // GET /api/sessions/:id/export  (pull: local → this server archive)
 // ---------------------------------------------------------------------------

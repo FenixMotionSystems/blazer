@@ -1583,6 +1583,49 @@ async fn handle_client_message(
             )?.into()));
         }
 
+        ClientMessage::MoveSessionToProject { id, project_slug, surface } => {
+            if !blazer_core::is_safe_session_id(&id) {
+                let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                    &ServerMessage::Error {
+                        message: format!("Invalid session id '{}'", id),
+                        session_id: String::new(),
+                    },
+                )?.into()));
+                return Ok(());
+            }
+            if let Some(ref slug) = project_slug {
+                if !crate::sync::is_safe_slug(slug) {
+                    let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                        &ServerMessage::Error {
+                            message: format!("Invalid project slug '{}'", slug),
+                            session_id: id.clone(),
+                        },
+                    )?.into()));
+                    return Ok(());
+                }
+            }
+            let dir = sessions_dir_for_surface(&state.config, surface);
+            let project_dir_str = project_slug.as_ref().map(|slug| {
+                crate::agentes::project_dir(&state, slug)
+                    .to_string_lossy()
+                    .to_string()
+            });
+            let _ = blazer_core::update_session_index_in_dir(
+                &dir,
+                &id,
+                project_dir_str.as_deref(),
+                None,
+                None,
+                None,
+            );
+            let _ = tx.send(WsMessage::Text(serde_json::to_string(
+                &ServerMessage::SessionMovedToProject {
+                    id,
+                    project_slug,
+                },
+            )?.into()));
+        }
+
         ClientMessage::InjectUserMessage {
             session_id,
             content,
