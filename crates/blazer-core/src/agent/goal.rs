@@ -112,6 +112,81 @@ fn all_same_and_full(window: &VecDeque<String>) -> bool {
     window.len() >= STAGNATION_WINDOW && window.iter().all(|v| v == window.front().unwrap())
 }
 
+#[derive(Debug, Clone)]
+pub struct JudgeVerdict {
+    pub passed: bool,
+    pub feedback: String,
+}
+
+/// A system-triggered bounded-context call — NOT the `OracleCall` tool
+/// (that always requires human approval, even in BypassPermissions; this
+/// call must never surface an approval prompt mid-unattended-goal-run).
+/// Mirrors `handle_oracle_call`'s single-synthetic-message ChatInput shape
+/// (crates/blazer-core/src/agent/mod.rs:1454-1621) but built fresh here
+/// since that function is tool-dispatch-specific (reads tool args, bumps
+/// oracle_call_count/escalation state) and none of that applies to judging.
+pub async fn run_goal_judge(
+    oracle: &std::sync::Arc<dyn blazer_common::llm::LlmProvider>,
+    objective: &str,
+    diff: &str,
+    agent_claim: &str,
+    cancel: tokio_util::sync::CancellationToken,
+) -> JudgeVerdict {
+    let diff_section = if diff.trim().is_empty() {
+        "(no changes yet)".to_string()
+    } else {
+        format!("```diff\n{}\n```", diff)
+    };
+
+    let prompt = format!(
+        "## Objective\n{}\n\n## Diff so far\n{}\n\n## What the agent claims it did\n{}\n\n\
+        Judge ONLY whether the objective is genuinely met. Reply with exactly one of:\n\
+        - \"PASS: <one line why>\" if it's fully done\n\
+        - \"FAIL: <specific, actionable list of what's missing>\" if not",
+        objective, diff_section, agent_claim
+    );
+
+    let input = blazer_common::llm::ChatInput {
+        system: "You are a strict reviewer judging whether a coding task is genuinely complete. \
+                 Be specific about gaps. Do not guess at things not shown to you.".to_string(),
+        messages: vec![blazer_common::llm::ChatMessage::text("user", &prompt)],
+        ..Default::default()
+    };
+
+    let mut rx = oracle.stream_completion(input, cancel);
+    let mut response = String::new();
+    while let Some(event) = rx.recv().await {
+        match event {
+            blazer_common::llm::StreamEvent::Token { content } => response.push_str(&content),
+            blazer_common::llm::StreamEvent::Done { .. } => break,
+            blazer_common::llm::StreamEvent::Error { message } => {
+                return JudgeVerdict {
+                    passed: false,
+                    feedback: format!("judge call failed: {message}"),
+                };
+            }
+        }
+    }
+
+    parse_judge_verdict(&response)
+}
+
+fn parse_judge_verdict(response: &str) -> JudgeVerdict {
+    let trimmed = response.trim();
+    if let Some(rest) = trimmed.strip_prefix("PASS:") {
+        JudgeVerdict { passed: true, feedback: rest.trim().to_string() }
+    } else if let Some(rest) = trimmed.strip_prefix("FAIL:") {
+        JudgeVerdict { passed: false, feedback: rest.trim().to_string() }
+    } else {
+        // Didn't follow the expected format — fail closed rather than
+        // silently declaring success on an unparseable response.
+        JudgeVerdict {
+            passed: false,
+            feedback: format!("judge response did not follow the PASS:/FAIL: format: {trimmed}"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,4 +365,75 @@ mod tests {
             .await
             .expect("git command should run");
     }
+
+    #[test]
+    fn parse_judge_verdict_recognizes_pass() {
+        let v = parse_judge_verdict("PASS: looks complete");
+        assert!(v.passed);
+        assert_eq!(v.feedback, "looks complete");
+    }
+
+    #[test]
+    fn parse_judge_verdict_recognizes_fail_with_feedback() {
+        let v = parse_judge_verdict("FAIL: missing the logout button");
+        assert!(!v.passed);
+        assert_eq!(v.feedback, "missing the logout button");
+    }
 }
+
+#[cfg(test)]
+mod judge_tests {
+    use super::*;
+    use crate::agent::goal_judge_test_support::FakeLlmProvider;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn pass_when_the_model_says_pass() {
+        let oracle: Arc<dyn blazer_common::llm::LlmProvider> = Arc::new(FakeLlmProvider {
+            response: "PASS: all good".to_string(),
+        });
+        let verdict = run_goal_judge(
+            &oracle,
+            "Add OAuth login",
+            "+ fn login() {}",
+            "I added the login function",
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert!(verdict.passed);
+    }
+
+    #[tokio::test]
+    async fn fail_with_feedback_when_the_model_says_fail() {
+        let oracle: Arc<dyn blazer_common::llm::LlmProvider> = Arc::new(FakeLlmProvider {
+            response: "FAIL: has añadido login pero falta logout".to_string(),
+        });
+        let verdict = run_goal_judge(
+            &oracle,
+            "Add OAuth login and logout",
+            "+ fn login() {}",
+            "I added login",
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert!(!verdict.passed);
+        assert!(verdict.feedback.contains("logout"));
+    }
+
+    #[tokio::test]
+    async fn treats_an_unparseable_response_as_a_fail_not_a_panic() {
+        let oracle: Arc<dyn blazer_common::llm::LlmProvider> = Arc::new(FakeLlmProvider {
+            response: "the weather is nice today".to_string(),
+        });
+        let verdict = run_goal_judge(
+            &oracle,
+            "Add OAuth login",
+            "",
+            "done",
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert!(!verdict.passed);
+    }
+}
+

@@ -2,6 +2,8 @@ pub mod types;
 pub use types::*;
 mod doom_loop;
 mod goal;
+#[cfg(test)]
+mod goal_judge_test_support;
 use doom_loop::{
     batch_signature, is_doom_loop, push_signature, runner_backed, should_auto_continue_after_cap,
     turn_paused_notice,
