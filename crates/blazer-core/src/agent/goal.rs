@@ -12,6 +12,53 @@ pub struct HardCondition {
     pub command: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct HardConditionResult {
+    pub passed: bool,
+    pub command: String,
+    pub output: String,
+}
+
+impl HardCondition {
+    /// Runs the command for real in `workspace_root`. Pass = exit code 0.
+    /// A 5-minute timeout mirrors this crate's existing bash-tool convention
+    /// (`crates/blazer-core/src/tools/bash.rs`) rather than inventing a new one.
+    pub async fn run(&self, workspace_root: &std::path::Path) -> HardConditionResult {
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            tokio::process::Command::new("sh")
+                .arg("-c")
+                .arg(&self.command)
+                .current_dir(workspace_root)
+                .output(),
+        )
+        .await;
+
+        match output {
+            Ok(Ok(output)) => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let combined = format!("{}{}", stdout, stderr);
+                HardConditionResult {
+                    passed: output.status.success(),
+                    command: self.command.clone(),
+                    output: combined,
+                }
+            }
+            Ok(Err(e)) => HardConditionResult {
+                passed: false,
+                command: self.command.clone(),
+                output: format!("failed to spawn command: {e}"),
+            },
+            Err(_) => HardConditionResult {
+                passed: false,
+                command: self.command.clone(),
+                output: "command timed out after 300s".to_string(),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum StagnationReason {
     RepeatedToolCall,
@@ -142,5 +189,40 @@ mod tests {
             is_stagnating(&tools, &diffs, &empty_window()),
             Some(StagnationReason::RepeatedToolCall)
         );
+    }
+
+    #[tokio::test]
+    async fn passing_command_reports_passed_true() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let condition = HardCondition { command: "true".to_string() };
+        let result = condition.run(dir.path()).await;
+        assert!(result.passed);
+    }
+
+    #[tokio::test]
+    async fn failing_command_reports_passed_false_with_output() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let condition = HardCondition { command: "echo something-broke && false".to_string() };
+        let result = condition.run(dir.path()).await;
+        assert!(!result.passed);
+        assert!(result.output.contains("something-broke"));
+    }
+
+    #[tokio::test]
+    async fn runs_in_the_given_workspace_root() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("marker.txt"), "present").unwrap();
+        let condition = HardCondition { command: "cat marker.txt".to_string() };
+        let result = condition.run(dir.path()).await;
+        assert!(result.passed);
+        assert!(result.output.contains("present"));
+    }
+
+    #[tokio::test]
+    async fn unknown_command_reports_passed_false_not_a_panic() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let condition = HardCondition { command: "this-command-does-not-exist-anywhere".to_string() };
+        let result = condition.run(dir.path()).await;
+        assert!(!result.passed);
     }
 }
