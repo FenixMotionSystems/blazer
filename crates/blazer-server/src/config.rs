@@ -1023,6 +1023,28 @@ mod tests {
     }
 
     #[test]
+    fn context_size_prefers_user_declared_per_model_over_flat_fallback() {
+        let mut cfg = LlmConfig {
+            model_name: Some("ornith-1.0-35b".into()),
+            context_size: 16_384,
+            ..LlmConfig::default()
+        };
+        cfg.model_context_sizes
+            .insert("ornith-1.0-35b".to_string(), 262_144);
+        assert_eq!(cfg.context_size_for_active_model(), 262_144);
+    }
+
+    #[test]
+    fn context_size_falls_back_to_flat_when_no_per_model_entry() {
+        let cfg = LlmConfig {
+            model_name: Some("some-model".into()),
+            context_size: 16_384,
+            ..LlmConfig::default()
+        };
+        assert_eq!(cfg.context_size_for_active_model(), 16_384);
+    }
+
+    #[test]
     fn agent_config_parses_generation_defaults() {
         let toml = r#"
 [llm]
