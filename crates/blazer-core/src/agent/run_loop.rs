@@ -393,6 +393,32 @@ impl Agent {
                         continue;
                     }
 
+                    if let Some(goal) = self.active_goal.clone() {
+                        let workspace_dir = self
+                            .workspace_dir
+                            .clone()
+                            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                        let result = super::goal::check_goal_completion(
+                            &goal,
+                            &workspace_dir,
+                            self.oracle_provider.as_ref(),
+                            &visible_response,
+                            self.cancel.clone(),
+                        )
+                        .await;
+                        if !result.passed {
+                            let feedback = format!(
+                                "[Goal check] Not yet complete:\n\n{}\n\nKeep working — this is not a new instruction from the user, it's the automated goal check.",
+                                result.feedback
+                            );
+                            self.append_injected_message(feedback);
+                            continue;
+                        }
+                        // Goal met — clear it so the next natural stop
+                        // doesn't re-run the check against a completed goal.
+                        self.active_goal = None;
+                    }
+
                     let estimated_context_tokens = self.estimated_context_tokens_now(None);
                     let reported_duration_ms = total_duration_ms.max(elapsed_ms_u64(loop_started));
                     let _ = self
@@ -1050,6 +1076,40 @@ impl Agent {
                         "[Tool: {}]\nApproval: {}\n{}\n\n",
                         call.name, approval_origin, result_str
                     ));
+                }
+
+                if self.active_goal.is_some() {
+                    let workspace_dir = self
+                        .workspace_dir
+                        .clone()
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                    let diff = super::goal::current_git_diff(&workspace_dir).await;
+                    push_signature(&mut self.recent_goal_diffs, diff);
+                    // A naive substring check is enough here since this only
+                    // feeds a stop condition, not a hard gate; false
+                    // negatives just mean one more iteration before the
+                    // loop notices — no need for structured error parsing.
+                    if tool_results_block.to_lowercase().contains("error") {
+                        push_signature(&mut self.recent_goal_errors, tool_results_block.clone());
+                    }
+
+                    if let Some(reason) = super::goal::is_stagnating(
+                        &self.recent_toolcall_signatures,
+                        &self.recent_goal_diffs,
+                        &self.recent_goal_errors,
+                    ) {
+                        let message = format!(
+                            "Goal Mode stopped: stagnation detected ({:?}). The agent appears stuck — \
+                            same action/diff/error repeating without progress. Review and decide how to continue.",
+                            reason
+                        );
+                        let _ = self
+                            .event_tx
+                            .send(AgentMessage::Error { message: message.clone() })
+                            .await;
+                        self.set_state(AgentState::Error { message }).await?;
+                        return Ok(());
+                    }
                 }
 
                 // 7. Feed tool results back to model.

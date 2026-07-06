@@ -158,6 +158,14 @@ pub struct Agent {
     // If three consecutive batches produce the same signature, we force user
     // approval before executing again to break the loop.
     recent_toolcall_signatures: std::collections::VecDeque<String>,
+    /// Goal Mode: the active goal, if one is set for this agent. `None` for
+    /// every existing (non-goal) session — this plan only builds the
+    /// mechanism, nothing sets this field yet (that's the TUI/Coder specs).
+    pub(crate) active_goal: Option<goal::Goal>,
+    /// Goal Mode stagnation tracking — same fixed-capacity-3 pattern as
+    /// `recent_toolcall_signatures`, one window per signal.
+    recent_goal_diffs: std::collections::VecDeque<String>,
+    recent_goal_errors: std::collections::VecDeque<String>,
 
     // Skills self-improvement tracking (per turn)
     /// Names of skills read via skill_read during this turn (for stat bumping).
