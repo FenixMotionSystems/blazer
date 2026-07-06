@@ -5,6 +5,7 @@
   import { serverFetch } from '$lib/stores/connection.svelte';
   import { ws, sendBuilderChatMessage, approveTool, rejectTool } from '$lib/stores/ws.svelte';
   import ChatPane from '$lib/components/chat/ChatPane.svelte';
+  import Dropdown from '$lib/components/ui/Dropdown.svelte';
   import { createBuilderDesignerController, createBuilderPreviewController } from '$lib/chat/builderController.svelte';
   import { defaultAgentTab, type AgentTab } from '$lib/agentProjectPanel';
 
@@ -427,10 +428,14 @@
             <span>Cargando…</span>
           {:else}
             {#if memoryBindMsg}<div class="form-error">{memoryBindMsg}</div>{/if}
-            <label><input type="radio" bind:group={memoryChoice} value="new" /> Propia</label>
-            {#each memoryTargets as target}
-              <label><input type="radio" bind:group={memoryChoice} value={target} /> {target}</label>
-            {/each}
+            <Dropdown
+              options={[
+                { value: 'new', label: 'Propia' },
+                ...memoryTargets.map((t) => ({ value: t, label: t })),
+              ]}
+              value={memoryChoice}
+              onchange={(v) => (memoryChoice = v)}
+            />
             <button class="memory-confirm" onclick={confirmMemoryBind}>Aceptar</button>
           {/if}
         </div>

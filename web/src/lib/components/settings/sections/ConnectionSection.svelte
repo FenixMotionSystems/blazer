@@ -11,6 +11,7 @@
     effectiveServerUrl,
   } from '$lib/stores/connection.svelte';
   import type { ConnectionMode } from '$lib/types';
+  import Dropdown from '$lib/components/ui/Dropdown.svelte';
 
   const copy = $derived(copyFor(app.locale));
   const isServerMode = $derived(isServerConnectionMode(conn.config));
@@ -178,11 +179,11 @@
     <div class="field">
       <label class="flabel" for="model-input">{copy.model}</label>
       {#if conn.directModels.length > 0}
-        <select id="model-input" class="finput" bind:value={conn.config.model}>
-          {#each conn.directModels as model}
-            <option value={model}>{model}</option>
-          {/each}
-        </select>
+        <Dropdown
+          options={conn.directModels.map((model) => ({ value: model, label: model }))}
+          value={conn.config.model ?? ''}
+          onchange={(v) => (conn.config.model = v)}
+        />
       {:else}
         <input
           id="model-input"
