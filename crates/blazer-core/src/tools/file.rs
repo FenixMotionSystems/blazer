@@ -92,6 +92,17 @@ pub async fn read_file(args: &Value) -> anyhow::Result<String> {
 
     // Clamp offset to valid range (1-indexed → 0-indexed internally)
     let start = (offset - 1).min(total);
+
+    // Requesting an offset past the last line used to fall through to the
+    // generic header with start > end (e.g. "[Lines 4-3 of 3 total ...]"),
+    // an empty body, and no clear signal to stop — models kept bumping the
+    // offset forever instead of recognizing they'd already read everything.
+    if total > 0 && start >= total {
+        return Ok(format!(
+            "[End of file: '{path}' has {total} lines total; offset {offset} is past the last line. There is nothing more to read.]"
+        ));
+    }
+
     let end = match limit {
         Some(lim) => (start + lim).min(total),
         None => total,
@@ -365,6 +376,60 @@ mod tests {
     // by holding the lock for a path, spawning a task that also tries to
     // acquire it, and asserting the second acquisition can't have happened
     // before the first was released.
+    // Bug: requesting an offset past the last line produced a nonsensical
+    // header ("[Lines 2589-2588 of 2588 total ...]", start > end) and an
+    // empty body, with no explicit "end of file" signal. A model reading
+    // that garbled output has no clear reason to stop, so it kept bumping
+    // the offset forever instead of recognizing it had already read
+    // everything — observed live as an infinite read loop.
+    #[tokio::test]
+    async fn read_file_past_end_returns_explicit_eof_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short.txt");
+        std::fs::write(&path, "line1\nline2\nline3\n").unwrap();
+        let path_str = path.to_string_lossy().to_string();
+
+        let out = read_file(&json!({
+            "path": path_str,
+            "offset": 10,
+            "limit": 100,
+        }))
+        .await
+        .unwrap();
+
+        assert!(
+            out.to_lowercase().contains("end of file"),
+            "expected an explicit end-of-file message, got:\n{out}"
+        );
+        assert!(
+            !out.contains("Lines 11-3"),
+            "must not emit a nonsensical start>end range header, got:\n{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_file_offset_exactly_past_last_line_is_also_eof() {
+        // offset == total + 1 (the very next line after the last one) is the
+        // most common way a model naturally walks off the end — must be
+        // treated the same as any other past-the-end offset.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short.txt");
+        std::fs::write(&path, "line1\nline2\nline3\n").unwrap();
+        let path_str = path.to_string_lossy().to_string();
+
+        let out = read_file(&json!({
+            "path": path_str,
+            "offset": 4,
+        }))
+        .await
+        .unwrap();
+
+        assert!(
+            out.to_lowercase().contains("end of file"),
+            "expected an explicit end-of-file message, got:\n{out}"
+        );
+    }
+
     #[tokio::test]
     async fn edit_file_lock_serializes_concurrent_access_to_same_path() {
         let path = "/tmp/blazer-test-edit-lock-path-marker.txt";
