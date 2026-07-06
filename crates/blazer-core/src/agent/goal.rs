@@ -59,6 +59,26 @@ impl HardCondition {
     }
 }
 
+/// The current working-tree diff (staged + unstaged) as text, or an empty
+/// string if `workspace_root` isn't a git repo or the command fails. Used
+/// both as the stagnation detector's "has the diff changed" fingerprint and
+/// as the judge's "here's what changed" input — one utility, two consumers,
+/// deliberately not two separate diff mechanisms.
+pub async fn current_git_diff(workspace_root: &std::path::Path) -> String {
+    let output = tokio::process::Command::new("git")
+        .args(["diff", "HEAD"])
+        .current_dir(workspace_root)
+        .output()
+        .await;
+
+    match output {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).to_string()
+        }
+        _ => String::new(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum StagnationReason {
     RepeatedToolCall,
@@ -224,5 +244,50 @@ mod tests {
         let condition = HardCondition { command: "this-command-does-not-exist-anywhere".to_string() };
         let result = condition.run(dir.path()).await;
         assert!(!result.passed);
+    }
+
+    #[tokio::test]
+    async fn empty_string_when_directory_is_not_a_git_repo() {
+        let dir = tempfile::TempDir::new().unwrap();
+        assert_eq!(current_git_diff(dir.path()).await, "");
+    }
+
+    #[tokio::test]
+    async fn empty_string_for_a_clean_git_repo() {
+        let dir = tempfile::TempDir::new().unwrap();
+        run_git(dir.path(), &["init"]).await;
+        run_git(dir.path(), &["config", "user.email", "test@test.com"]).await;
+        run_git(dir.path(), &["config", "user.name", "Test"]).await;
+        std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        run_git(dir.path(), &["add", "."]).await;
+        run_git(dir.path(), &["commit", "-m", "init"]).await;
+
+        assert_eq!(current_git_diff(dir.path()).await, "");
+    }
+
+    #[tokio::test]
+    async fn non_empty_diff_for_uncommitted_changes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        run_git(dir.path(), &["init"]).await;
+        run_git(dir.path(), &["config", "user.email", "test@test.com"]).await;
+        run_git(dir.path(), &["config", "user.name", "Test"]).await;
+        std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        run_git(dir.path(), &["add", "."]).await;
+        run_git(dir.path(), &["commit", "-m", "init"]).await;
+
+        std::fs::write(dir.path().join("a.txt"), "hello world").unwrap();
+
+        let diff = current_git_diff(dir.path()).await;
+        assert!(diff.contains("hello world"));
+    }
+
+    /// Test-only helper — not part of the module's public API.
+    async fn run_git(dir: &std::path::Path, args: &[&str]) {
+        tokio::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .await
+            .expect("git command should run");
     }
 }
