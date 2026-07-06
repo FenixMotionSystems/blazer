@@ -133,7 +133,6 @@
   const activeProject = $derived(
     app.activeProjectSlug ? app.projects.find(p => p.slug === app.activeProjectSlug) ?? null : null
   );
-  const hasAgentProject = $derived(Boolean(activeProject?.hasAgent));
 
   const incognitoAvailable = $derived(!app.activeChatId && app.messages.length === 0 && !app.isGenerating);
 
