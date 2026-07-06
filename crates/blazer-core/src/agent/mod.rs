@@ -1974,6 +1974,93 @@ impl Agent {
     }
 }
 
+/// Existing plan titles/filenames for a workspace, one line per plan,
+/// sorted. `None` when there are no plans — callers skip injecting an empty
+/// section rather than showing a "no plans" line in every system prompt.
+///
+/// A fresh agent had no way to know a plan already existed unless it
+/// proactively called `plan_list` first — unlike memory/skills, which are
+/// always surfaced up front. Mirrors `execute_plan_tool`'s `PlanList` arm's
+/// listing logic (same filename/title format) so the tool's own output and
+/// this summary never disagree.
+pub fn build_plans_prompt(plans_dir: &std::path::Path) -> Option<String> {
+    let mut entries: Vec<String> = std::fs::read_dir(plans_dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|ext| ext.to_str()) == Some("md"))
+        .filter_map(|e| {
+            let path = e.path();
+            let filename = path.file_name()?.to_str()?.to_string();
+            let title = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|content| {
+                    content
+                        .lines()
+                        .find(|line| line.starts_with("# "))
+                        .map(|line| line[2..].trim().to_string())
+                })
+                .unwrap_or_else(|| filename.clone());
+            Some(format!("{} — {}", filename, title))
+        })
+        .collect();
+
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort();
+    Some(format!(
+        "# Existing plans\n\n{}\n\nUse plan_read(filename) to view one before starting related work; plan_write to create or update.",
+        entries.join("\n")
+    ))
+}
+
+#[cfg(test)]
+mod plans_prompt_tests {
+    use super::build_plans_prompt;
+
+    #[test]
+    fn none_when_the_plans_dir_does_not_exist() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        assert!(build_plans_prompt(&missing).is_none());
+    }
+
+    #[test]
+    fn none_when_the_plans_dir_is_empty() {
+        let dir = tempfile::TempDir::new().unwrap();
+        assert!(build_plans_prompt(dir.path()).is_none());
+    }
+
+    #[test]
+    fn lists_plan_titles_extracted_from_the_leading_heading() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("agent-project-panel.md"),
+            "# Agent Project Panel Implementation Plan\n\nSome body.",
+        )
+        .unwrap();
+
+        let prompt = build_plans_prompt(dir.path()).unwrap();
+        assert!(prompt.contains("agent-project-panel.md — Agent Project Panel Implementation Plan"));
+    }
+
+    #[test]
+    fn falls_back_to_the_filename_when_a_plan_has_no_heading() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("no-heading.md"), "just body text").unwrap();
+
+        let prompt = build_plans_prompt(dir.path()).unwrap();
+        assert!(prompt.contains("no-heading.md — no-heading.md"));
+    }
+
+    #[test]
+    fn ignores_non_markdown_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "# Not a plan").unwrap();
+        assert!(build_plans_prompt(dir.path()).is_none());
+    }
+}
+
 impl Agent {
     fn resolve_mcp_call(
         &self,

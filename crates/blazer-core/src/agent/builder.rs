@@ -493,6 +493,12 @@ impl AgentBuilder {
             system_prompt
         };
 
+        let system_prompt = if let Some(plans_prompt) = super::build_plans_prompt(&plans_dir) {
+            format!("{}\n\n{}", system_prompt, plans_prompt)
+        } else {
+            system_prompt
+        };
+
         let full_system_prompt = format!(
             "{}\n\n{}",
             build_tool_definitions(tool_runtime_hint.as_deref(), &prompt_tools),
