@@ -1632,6 +1632,79 @@ impl Agent {
     }
 
     // -------------------------------------------------------------------------
+    // Goal Mode tools
+    // -------------------------------------------------------------------------
+
+    /// Parse `activate_goal` tool args into a `goal::Goal`. Separated from
+    /// the handler so it's unit-testable without a full Agent.
+    pub(crate) fn goal_from_activate_args(args: &serde_json::Value) -> goal::Goal {
+        let objective = args
+            .get("objective")
+            .and_then(|v| v.as_str())
+            .unwrap_or("(no objective specified)")
+            .to_string();
+
+        let hard_conditions = args
+            .get("hard_conditions")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|cmd| goal::HardCondition {
+                        command: cmd.to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let soft_criteria = args
+            .get("soft_criteria")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        goal::Goal {
+            objective,
+            hard_conditions,
+            soft_criteria,
+        }
+    }
+
+    async fn handle_activate_goal(&mut self, args: &serde_json::Value) -> String {
+        let new_goal = Self::goal_from_activate_args(args);
+        let objective = new_goal.objective.clone();
+
+        let replacing = self.active_goal.is_some();
+        self.active_goal = Some(new_goal);
+
+        let _ = self
+            .event_tx
+            .send(AgentMessage::GoalActivated {
+                objective: objective.clone(),
+            })
+            .await;
+
+        if replacing {
+            format!(
+                "Goal activado (reemplazando el anterior): {}",
+                objective
+            )
+        } else {
+            format!("Goal activado: {}", objective)
+        }
+    }
+
+    /// Clear the active goal (called from Esc handler).
+    pub(crate) fn clear_active_goal(&mut self) {
+        self.active_goal = None;
+    }
+
+    // -------------------------------------------------------------------------
     // Swarm tools
     // -------------------------------------------------------------------------
 
@@ -2584,5 +2657,40 @@ mod approval_gating_tests {
             /* is_web_surface */ false,
             /* auto_approve_read_only */ false,
         ));
+    }
+}
+
+#[cfg(test)]
+mod activate_goal_tests {
+    use super::*;
+
+    #[test]
+    fn parses_hard_conditions_and_soft_criteria_from_args() {
+        let args = serde_json::json!({
+            "objective": "Add OAuth login",
+            "hard_conditions": ["cargo build", "cargo test"],
+            "soft_criteria": ["la documentación está actualizada"]
+        });
+        let goal = Agent::goal_from_activate_args(&args);
+        assert_eq!(goal.objective, "Add OAuth login");
+        assert_eq!(goal.hard_conditions.len(), 2);
+        assert_eq!(goal.hard_conditions[0].command, "cargo build");
+        assert_eq!(goal.soft_criteria, vec!["la documentación está actualizada".to_string()]);
+    }
+
+    #[test]
+    fn defaults_to_empty_conditions_when_omitted() {
+        let args = serde_json::json!({ "objective": "Fix the bug" });
+        let goal = Agent::goal_from_activate_args(&args);
+        assert_eq!(goal.objective, "Fix the bug");
+        assert!(goal.hard_conditions.is_empty());
+        assert!(goal.soft_criteria.is_empty());
+    }
+
+    #[test]
+    fn missing_objective_falls_back_to_a_placeholder_not_a_panic() {
+        let args = serde_json::json!({});
+        let goal = Agent::goal_from_activate_args(&args);
+        assert!(!goal.objective.is_empty());
     }
 }

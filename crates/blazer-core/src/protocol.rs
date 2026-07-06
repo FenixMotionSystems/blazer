@@ -154,6 +154,9 @@ pub enum AgentMessage {
     /// Swarm mode activated on this session (coordinator role).
     SwarmModeActivated { coordinator_session_id: String },
 
+    /// Goal Mode activated — agent has a new active goal.
+    GoalActivated { objective: String },
+
     /// A new swarm sub-agent has been spawned and its events will arrive on this channel.
     SwarmMemberAdded {
         session_id: String,

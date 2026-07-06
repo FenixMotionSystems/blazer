@@ -799,6 +799,8 @@ impl Agent {
                         self.handle_swarm_message(&call.arguments).await
                     } else if tool_type == ToolType::SwitchMode {
                         self.handle_switch_mode(&call.arguments).await
+                    } else if tool_type == ToolType::ActivateGoal {
+                        self.handle_activate_goal(&call.arguments).await
                     } else if tool_type == ToolType::OracleCall {
                         self.handle_oracle_call(&call.arguments, &tool_id).await
                     } else {
