@@ -720,6 +720,9 @@ impl App {
                 self.swarm_mode = true;
                 self.swarm_coordinator_id = Some(coordinator_session_id);
             }
+            AgentMessage::GoalActivated { objective } => {
+                self.push_system_message(format!("🎯 Goal activado: {}", objective));
+            }
             AgentMessage::SwarmMemberAdded {
                 session_id: child_session_id,
                 agent_type,

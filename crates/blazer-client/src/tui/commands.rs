@@ -911,6 +911,38 @@ impl App {
                 }
                 Err(error) => self.push_system_message(error),
             },
+            "/goal" | "/g" => {
+                let objective = parts[1..].join(" ");
+                if objective.trim().is_empty() {
+                    self.push_system_message(
+                        "/goal <objetivo> — define un objetivo real con condiciones verificables.\n\
+                         Ejemplo: /goal refactorizar el módulo de autenticación para usar JWT".to_string(),
+                    );
+                    return;
+                }
+                // Queue a plain user-message with Goal Mode instructions.
+                // The TUI rebuilds its Agent from scratch on every submitted message,
+                // so we embed the instructions in the user message itself rather than
+                // a transient system-prompt append.
+                let goal_msg = format!(
+                    "[Goal Mode — the user has set a real objective. Inspect the project, \
+                     propose hard conditions (real shell commands whose exit code 0 proves \
+                     the objective is met, e.g. 'cargo test') and soft criteria (judgment-based, \
+                     e.g. 'la documentación está actualizada'). Present your proposal as a normal \
+                     assistant message. Once the user confirms, call the activate_goal tool with \
+                     the objective, hard_conditions, and soft_criteria to start the Goal Mode loop.]
+
+                     Objetivo: {}",
+                    objective
+                );
+                let priority = if self.is_agent_busy() {
+                    CommandPriority::Normal
+                } else {
+                    CommandPriority::High
+                };
+                self.command_queue
+                    .push(QueuedCommand::UserMessage(goal_msg), priority);
+            }
             "/computer-use" | "/cu" => {
                 if blazer_core::tools::computer_use::is_computer_use_enabled() {
                     blazer_core::tools::computer_use::disable_computer_use();
@@ -1032,6 +1064,7 @@ impl App {
                           /revert /rv    — Restaurar archivos a un snapshot anterior\n\
                           /ask /a <profile> <pregunta> — Consultar a un oráculo (subagente) sin escribir la tool call\n\
                           /computer-use /cu — Toggle computer-use tools (screenshot, mouse, keyboard); también --computer-use al lanzar\n\
+                          /goal /g <objetivo> — Activar Goal Mode: define un objetivo real con condiciones verificables\n\
                           /browser /br      — Toggle browser tools (headed Chromium automation); también --browser al lanzar\n\
                           /lang [en|es]  — Cambiar idioma entre español e inglés\n\
                           /help /h /?    — Este mensaje\n\
