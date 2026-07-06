@@ -164,6 +164,12 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
     });
   }
 
+  function openMoveSessionPicker(id: string, e: Event) {
+    e.stopPropagation();
+    if (app.projects.length === 0) fetchProjects();
+    app.modal = { type: 'moveSessionToProject', sessionId: id };
+  }
+
   function openProject(slug: string) {
     enterProject(slug);
   }
@@ -348,6 +354,11 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
             {#if sess.preview}
               <span class="sess-preview">{sess.preview}</span>
             {/if}
+            <button class="sess-move" onclick={(e) => openMoveSessionPicker(sess.id, e)} title={copy.moveToProject}>
+              <svg viewBox="0 0 16 16" fill="currentColor">
+                <path d="M1 3.5A1.5 1.5 0 0 1 2.5 2h2.764a1.5 1.5 0 0 1 1.342.83l.415.83A1.5 1.5 0 0 0 8.36 4.5H13.5A1.5 1.5 0 0 1 15 6v6a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 1 12V3.5z"/>
+              </svg>
+            </button>
             <button class="sess-del" onclick={(e) => deleteSession(sess.id, e)} title={copy.deleteChat}>
               <svg viewBox="0 0 16 16" fill="currentColor">
                 <path d="M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm2.5 0a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0V6z"/>
@@ -411,6 +422,11 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
                 {#if sess.preview}
                   <span class="sess-preview">{sess.preview}</span>
                 {/if}
+                <button class="sess-move" onclick={(e) => openMoveSessionPicker(sess.id, e)} title={copy.moveToProject}>
+                  <svg viewBox="0 0 16 16" fill="currentColor">
+                    <path d="M1 3.5A1.5 1.5 0 0 1 2.5 2h2.764a1.5 1.5 0 0 1 1.342.83l.415.83A1.5 1.5 0 0 0 8.36 4.5H13.5A1.5 1.5 0 0 1 15 6v6a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 1 12V3.5z"/>
+                  </svg>
+                </button>
                 <button class="sess-del" onclick={(e) => deleteSession(sess.id, e)} title={copy.deleteChat}>
                   <svg viewBox="0 0 16 16" fill="currentColor">
                     <path d="M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm2.5 0a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0V6z"/>
@@ -852,7 +868,7 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  padding-right: 18px; /* Room for trash icon */
+  padding-right: 38px; /* Room for actions */
 }
 
 /* Delete button */
@@ -867,6 +883,19 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
 .sess-del svg { width: 11px; height: 11px; }
 .sess-item:hover .sess-del { opacity: 1; }
 .sess-del:hover { background: rgba(248,113,113,0.15); color: var(--red); }
+
+/* Move button */
+.sess-move {
+  position: absolute; right: 28px; bottom: 6px;
+  width: 20px; height: 20px;
+  background: transparent; border: none; color: var(--text-3);
+  border-radius: 4px; cursor: pointer; opacity: 0;
+  display: flex; align-items: center; justify-content: center;
+  transition: all 0.18s;
+}
+.sess-move svg { width: 11px; height: 11px; }
+.sess-item:hover .sess-move { opacity: 1; }
+.sess-move:hover { background: rgba(99,102,241,0.15); color: var(--accent); }
 
 
 /* Coder job item */

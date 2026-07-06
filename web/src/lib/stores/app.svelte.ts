@@ -30,6 +30,8 @@ export type ModalPayload =
   | { type: 'newProject' }
   | { type: 'confirm'; message: string; confirmLabel?: string; onConfirm: () => void }
   | { type: 'agentProject'; slug: string }
+  | { type: 'moveSessionToProject'; sessionId: string }
+  | { type: 'newAgentUnbound' }
   | null;
 
 interface PersistedChatSession extends ChatSession {
@@ -143,6 +145,7 @@ export const app = $state({
   projects: [] as Project[],
   activeProjectSlug: null as string | null,
   pendingAgentSlug: null as string | null,
+  pendingAgentCreate: false,
 
   modal: null as ModalPayload,
 });
@@ -710,6 +713,16 @@ export function enterProject(slug: string): void {
 
 export function leaveProject(): void {
   app.activeProjectSlug = null;
+}
+
+export async function deleteProject(slug: string): Promise<boolean> {
+  const res = await serverFetch(`/api/projects/${slug}`, { method: 'DELETE' });
+  if (!res.ok) return false;
+  app.projects = app.projects.filter((p) => p.slug !== slug);
+  if (app.activeProjectSlug === slug) {
+    leaveProject();
+  }
+  return true;
 }
 
 /** Opens the app's custom confirm modal instead of the native browser `confirm()`. */

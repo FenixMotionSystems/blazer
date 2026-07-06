@@ -548,6 +548,11 @@ export function requestDeleteSession(id: string): void {
   sendSocketMessage({ type: 'delete_session', id, surface: 'web' });
 }
 
+export function requestMoveSessionToProject(id: string, projectSlug: string | null): void {
+  if (!id.trim()) return;
+  sendSocketMessage({ type: 'move_session_to_project', id, projectSlug, surface: 'web' });
+}
+
 function updateServerSessionMetadata(id: string, title?: string, preview?: string): void {
   if (!isServerConnectionMode(conn.config)) return;
   sendSocketMessage({
@@ -1287,6 +1292,17 @@ function handleMessage(msg: Record<string, unknown>): void {
     case 'session_deleted': {
       if (typeof msg.id === 'string') {
         removeChatSession(msg.id);
+        refreshProjectsForSessionHierarchy();
+      }
+      break;
+    }
+
+    case 'session_moved_to_project': {
+      if (typeof msg.id === 'string') {
+        const session = app.chatSessions.find((s) => s.id === msg.id);
+        if (session) {
+          session.projectSlug = msg.project_slug || undefined;
+        }
         refreshProjectsForSessionHierarchy();
       }
       break;

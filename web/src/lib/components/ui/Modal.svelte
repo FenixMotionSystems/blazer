@@ -1,7 +1,9 @@
 <script lang="ts">
   import { app } from '$lib/stores/app.svelte';
   import NewProjectModal from '../agentes/NewProjectModal.svelte';
+  import NewAgentUnboundModal from '../agentes/NewAgentUnboundModal.svelte';
   import AgentProjectPanel from '../agentes/AgentProjectPanel.svelte';
+  import { requestMoveSessionToProject } from '$lib/stores/ws.svelte';
   import { copyFor } from '$lib/i18n';
 
   const copy = $derived(copyFor(app.locale));
@@ -31,6 +33,8 @@
           {:else if app.modal.type === 'newProject'} 📂 {copy.newProject}
           {:else if app.modal.type === 'confirm'} ⚠️ {copy.confirmTitle}
           {:else if app.modal.type === 'agentProject'} ⚙️ Proyecto y agente
+          {:else if app.modal.type === 'moveSessionToProject'} 📂 {copy.moveToProject ?? 'Mover a proyecto'}
+          {:else if app.modal.type === 'newAgentUnbound'} 🤖 {copy.newAgent ?? 'Nuevo agente'}
           {/if}
         </span>
         <button class="close-btn" onclick={close}>×</button>
@@ -111,6 +115,38 @@
           </div>
         {:else if app.modal.type === 'agentProject'}
           <AgentProjectPanel slug={app.modal.slug} />
+        {:else if app.modal.type === 'moveSessionToProject'}
+          <div class="project-picker-modal">
+            <p class="picker-help">Selecciona el proyecto al que quieres mover esta conversación:</p>
+            <div class="picker-list">
+              <button
+                class="picker-option recent-option"
+                onclick={() => {
+                  if (app.modal?.type === 'moveSessionToProject') {
+                    requestMoveSessionToProject(app.modal.sessionId, null);
+                  }
+                  close();
+                }}
+              >
+                📁 Recientes (quitar de proyecto)
+              </button>
+              {#each app.projects as proj}
+                <button
+                  class="picker-option"
+                  onclick={() => {
+                    if (app.modal?.type === 'moveSessionToProject') {
+                      requestMoveSessionToProject(app.modal.sessionId, proj.slug);
+                    }
+                    close();
+                  }}
+                >
+                  📂 {proj.name}
+                </button>
+              {/each}
+            </div>
+          </div>
+        {:else if app.modal.type === 'newAgentUnbound'}
+          <NewAgentUnboundModal />
         {/if}
 
       </div>
@@ -259,4 +295,45 @@
 .transcription { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); }
 .trans-label { font-size: 10.5px; font-weight: 600; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.06em; margin-bottom: 7px; }
 .transcription p { font-size: 13px; line-height: 1.65; color: var(--text-2); }
+
+/* Project Picker Modal */
+.project-picker-modal {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.picker-help {
+  font-size: 13.5px;
+  color: var(--text-2);
+  margin: 0;
+}
+.picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.picker-option {
+  display: flex;
+  align-items: center;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+  text-align: left;
+  transition: all 0.15s ease;
+}
+.picker-option:hover {
+  background: var(--surface-3);
+  border-color: var(--accent);
+}
+.recent-option {
+  font-weight: 500;
+  border-style: dashed;
+}
 </style>
