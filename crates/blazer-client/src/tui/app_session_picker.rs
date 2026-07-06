@@ -212,6 +212,7 @@ impl App {
                         })
                         .count(),
                     ephemeral: false,
+                    agent_slug: None,
                 },
                 history_messages,
             )
@@ -253,6 +254,7 @@ impl App {
                 title: Some(session.name.clone()),
                 preview: session.preview.clone(),
                 project_dir: Some(session.workspace.clone()),
+                agent_slug: None,
                 created_at: session.created_at.to_rfc3339(),
                 last_updated: session.updated_at.to_rfc3339(),
             });

@@ -576,7 +576,7 @@ impl super::App {
                     if let Ok(ids) = crate::tui::session_sync::extract_bundle(&dir, &bytes) {
                         for id in &ids {
                             let _ = blazer_core::update_session_index_in_dir(
-                                &dir, id, None, None, None,
+                                &dir, id, None, None, None, None,
                             );
                         }
                     }
@@ -952,6 +952,7 @@ mod tests {
             title: Some(format!("session {id}")),
             preview: None,
             project_dir: None,
+            agent_slug: None,
             created_at: last_updated.into(),
             last_updated: last_updated.into(),
         }

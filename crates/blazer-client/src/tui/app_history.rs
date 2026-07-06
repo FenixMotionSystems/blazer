@@ -55,6 +55,7 @@ impl App {
                     updated_at,
                     message_count: msg_count,
                     ephemeral: false,
+                    agent_slug: None,
                 };
                 let away_summary =
                     build_away_summary(&temp_session, &s.messages, chrono::Utc::now());

@@ -135,13 +135,15 @@ fn load_protocol_sessions_for_surface_with_index_workspace(
 }
 
 fn apply_index_workspace_to_session(dir: &std::path::Path, session: &mut blazer_common::Session) {
-    if let Some(project) = blazer_core::load_session_index_in_dir(dir)
+    if let Some(entry) = blazer_core::load_session_index_in_dir(dir)
         .unwrap_or_default()
         .into_iter()
         .find(|entry| entry.id == session.id)
-        .and_then(|entry| entry.project_dir)
     {
-        session.workspace = project;
+        if let Some(project) = entry.project_dir {
+            session.workspace = project;
+        }
+        session.agent_slug = entry.agent_slug;
     }
 }
 
@@ -1038,6 +1040,16 @@ async fn main() -> Result<()> {
                 .delete(agentes::delete_agent_handler),
         )
         .route(
+            "/api/projects/{slug}/agents",
+            get(agentes::list_agents_handler),
+        )
+        .route(
+            "/api/projects/{slug}/agents/{agent_slug}",
+            get(agentes::get_agent_by_slug_handler)
+                .put(agentes::put_agent_by_slug_handler)
+                .delete(agentes::delete_agent_by_slug_handler),
+        )
+        .route(
             "/api/projects/{slug}/knowledge",
             get(agentes::list_knowledge_handler)
                 // Knowledge docs (PDF/docx/…) routinely exceed Axum's 2 MB default
@@ -1444,6 +1456,7 @@ async fn handle_client_message(
             mode,
             surface,
             project,
+            agent_slug,
         } => {
             let dir = sessions_dir_for_surface(&state.config, surface);
             let session_id = uuid::Uuid::new_v4().to_string();
@@ -1469,6 +1482,7 @@ async fn handle_client_message(
                     Some(slug),
                     (!normalized_name.is_empty()).then_some(normalized_name),
                     None,
+                    agent_slug.as_deref(),
                 );
             }
             if let Some((session, _messages)) =
@@ -1525,6 +1539,7 @@ async fn handle_client_message(
                         project_dir,
                         Some(&session.name),
                         session.preview.as_deref(),
+                        None,
                     );
                 }
             }
@@ -2185,6 +2200,7 @@ async fn handle_client_message(
             builder_mode,
             agent_draft,
             project,
+            agent_slug,
         } => {
             let resolved_surface = surface.unwrap_or(state.config.agent.default_surface);
             let resolved_workload = workload.unwrap_or(state.config.agent.default_workload);
@@ -2202,7 +2218,7 @@ async fn handle_client_message(
                     .or_else(current_project_root);
             let project_agent = current_project_root
                 .as_ref()
-                .and_then(|p| agentes::load_project_agent(p));
+                .and_then(|p| agentes::load_project_agent_by_slug(p, agent_slug.as_deref()));
 
             let client_has_specified_model = (provider_id.is_some()
                 && !provider_id.as_ref().unwrap().trim().is_empty())
@@ -2278,6 +2294,7 @@ async fn handle_client_message(
                             Some(slug),
                             None,
                             None,
+                            agent_slug.as_deref(),
                         );
                     }
                 }
@@ -2321,6 +2338,7 @@ async fn handle_client_message(
                     &session_store_dir,
                     &session_id,
                     Some(&slug),
+                    None,
                     None,
                     None,
                 );

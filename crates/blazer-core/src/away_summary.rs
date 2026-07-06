@@ -286,6 +286,7 @@ mod tests {
             preview: Some("migrar el formatter de la TUI".into()),
             mode: "question".into(),
             workspace: ".".into(),
+            agent_slug: None,
             created_at: updated_at,
             updated_at,
             message_count: 2,

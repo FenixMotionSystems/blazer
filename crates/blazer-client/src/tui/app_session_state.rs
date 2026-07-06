@@ -399,7 +399,7 @@ impl App {
                             let mut pulled = Vec::new();
                             for id in &ids {
                                 let _ = blazer_core::update_session_index_in_dir(
-                                    &dir, id, None, None, None,
+                                    &dir, id, None, None, None, None,
                                 );
                                 pulled.push(id.as_str());
                             }
@@ -684,6 +684,7 @@ impl App {
                 .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
                 .count(),
             ephemeral: false,
+            agent_slug: None,
         };
 
         let Some(summary) = build_away_summary(&temp_session, &s.messages, chrono::Utc::now())
@@ -715,6 +716,7 @@ impl App {
                     title: Some("Blazer Session".into()),
                     preview: None,
                     project_dir: Some(Self::current_workspace_dir().to_string_lossy().to_string()),
+                    agent_slug: None,
                     created_at: now.clone(),
                     last_updated: now,
                 });
@@ -948,6 +950,7 @@ impl App {
                 title: Some(name.clone()),
                 preview: None,
                 project_dir: Some(Self::current_workspace_dir().to_string_lossy().to_string()),
+                agent_slug: None,
                 created_at: now.clone(),
                 last_updated: now,
             });

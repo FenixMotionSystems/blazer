@@ -742,6 +742,7 @@ impl App {
                         title: Some(format!("[{}] {}", agent_type, obj_short)),
                         preview: None,
                         project_dir: None,
+                        agent_slug: None,
                         created_at: now.clone(),
                         last_updated: now,
                     });
@@ -781,6 +782,7 @@ mod routing_id_tests {
             title: None,
             preview: None,
             project_dir: None,
+            agent_slug: None,
             created_at: "2026-01-01T00:00:00Z".into(),
             last_updated: "2026-01-01T00:00:00Z".into(),
         });
@@ -814,6 +816,7 @@ mod routing_id_tests {
             title: None,
             preview: None,
             project_dir: None,
+            agent_slug: None,
             created_at: "2026-01-01T00:00:00Z".into(),
             last_updated: "2026-01-01T00:00:00Z".into(),
         });

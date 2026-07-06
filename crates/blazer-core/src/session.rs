@@ -245,6 +245,7 @@ impl SessionStore {
                 project_dir.as_deref(),
                 None,
                 None,
+                None,
             )?;
         }
 
@@ -400,6 +401,7 @@ impl SessionStore {
                 None,
                 title.as_deref(),
                 preview.as_deref(),
+                None,
             );
         }
 
@@ -445,7 +447,7 @@ impl SessionStore {
             .parent()
             .and_then(|dir| dir.parent())
             .unwrap_or_else(|| Path::new("."));
-        let _ = update_session_index_in_dir(base_dir, session_id, None, title.as_deref(), None);
+        let _ = update_session_index_in_dir(base_dir, session_id, None, title.as_deref(), None, None);
 
         self.append(&SessionEntry::SessionMeta {
             title,
@@ -471,6 +473,8 @@ pub struct SessionIndexEntry {
     #[serde(default)]
     pub preview: Option<String>,
     pub project_dir: Option<String>,
+    #[serde(default)]
+    pub agent_slug: Option<String>,
     pub created_at: String,
     pub last_updated: String,
 }
@@ -480,7 +484,7 @@ pub struct SessionIndexEntry {
 pub fn update_session_index(session_id: &str, project_dir: Option<&str>) -> anyhow::Result<()> {
     let sessions_dir =
         blazer_sessions_dir_for_project(Path::new(project_dir.as_deref().unwrap_or(".")));
-    update_session_index_in_dir(sessions_dir, session_id, project_dir, None, None)
+    update_session_index_in_dir(sessions_dir, session_id, project_dir, None, None, None)
 }
 
 /// Serialize the session index and write it atomically (temp file + rename), so a
@@ -501,6 +505,7 @@ pub fn update_session_index_in_dir(
     project_dir: Option<&str>,
     title: Option<&str>,
     preview: Option<&str>,
+    agent_slug: Option<&str>,
 ) -> anyhow::Result<()> {
     let index_path = base_dir.as_ref().join("index.json");
 
@@ -526,12 +531,16 @@ pub fn update_session_index_in_dir(
         if project_dir.is_some() {
             existing.project_dir = project_dir.map(|s| s.to_string());
         }
+        if agent_slug.is_some() {
+            existing.agent_slug = agent_slug.map(|s| s.to_string());
+        }
     } else {
         entries.push(SessionIndexEntry {
             id: session_id.to_string(),
             title,
             preview,
             project_dir: project_dir.map(|s| s.to_string()),
+            agent_slug: agent_slug.map(|s| s.to_string()),
             created_at: ts.clone(),
             last_updated: ts,
         });
@@ -1594,6 +1603,7 @@ fn protocol_session_from_entries(
             preview: derived_preview,
             mode: mode.unwrap_or_else(|| "chat".to_string()),
             workspace: project_dir.unwrap_or_else(|| "server".to_string()),
+            agent_slug: None,
             created_at,
             updated_at,
             message_count: messages.len(),
@@ -1842,8 +1852,8 @@ mod asset_dir_tests {
         let index_path = base.join("index.json");
 
         // Two upserts + one removal exercise both write paths.
-        update_session_index_in_dir(base, "sess-a", Some("/proj"), Some("A"), None).unwrap();
-        update_session_index_in_dir(base, "sess-b", Some("/proj"), Some("B"), None).unwrap();
+        update_session_index_in_dir(base, "sess-a", Some("/proj"), Some("A"), None, None).unwrap();
+        update_session_index_in_dir(base, "sess-b", Some("/proj"), Some("B"), None, None).unwrap();
         remove_from_session_index_in_dir(base, "sess-a").unwrap();
 
         // The file is complete, valid JSON — never a truncated half-write.
@@ -1875,12 +1885,12 @@ mod asset_dir_tests {
 
         // First write (e.g. ephemeral→permanent promotion) creates the entry
         // with an unrelated project_dir value.
-        update_session_index_in_dir(base, "sess-zorro", Some("/some/workspace/path"), None, None)
+        update_session_index_in_dir(base, "sess-zorro", Some("/some/workspace/path"), None, None, None)
             .unwrap();
 
         // Later write (e.g. "encapsulate under project") tries to set the
         // real project slug on the SAME, already-existing entry.
-        update_session_index_in_dir(base, "sess-zorro", Some("zorro"), None, None).unwrap();
+        update_session_index_in_dir(base, "sess-zorro", Some("zorro"), None, None, None).unwrap();
 
         let entries = load_session_index_in_dir(base).unwrap();
         assert_eq!(entries.len(), 1);

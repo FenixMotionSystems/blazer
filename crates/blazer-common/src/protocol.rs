@@ -40,6 +40,10 @@ pub enum ClientMessage {
         /// project + makes it project-agent/knowledge aware). None = global chat.
         #[serde(default)]
         project: Option<String>,
+        /// Which of the project's agents this session talks to. None = the
+        /// project's single/default agent (or no agent at all).
+        #[serde(default)]
+        agent_slug: Option<String>,
     },
     LoadSession {
         id: String,
@@ -100,6 +104,10 @@ pub enum ClientMessage {
         /// None = global chat (no project knowledge), unchanged behaviour.
         #[serde(default)]
         project: Option<String>,
+        /// Which of the project's agents this turn talks to. None = the
+        /// project's single/default agent (or no agent at all).
+        #[serde(default)]
+        agent_slug: Option<String>,
     },
 
     /// Inject a user message into an already-running agent session.
@@ -426,6 +434,8 @@ pub struct Session {
     pub preview: Option<String>,
     pub mode: String,
     pub workspace: String,
+    #[serde(default)]
+    pub agent_slug: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
     pub message_count: usize,
@@ -513,6 +523,7 @@ impl Session {
             preview: None,
             mode,
             workspace,
+            agent_slug: None,
             created_at: now,
             updated_at: now,
             message_count: 0,

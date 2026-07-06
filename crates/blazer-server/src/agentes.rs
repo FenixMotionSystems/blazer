@@ -303,6 +303,96 @@ fn save_project_agent(workspace_root: &Path, def: &AgentDefinition) -> anyhow::R
     Ok(())
 }
 
+pub const DEFAULT_AGENT_SLUG: &str = "default";
+
+/// A specialist agent's identity for list views — not the full definition.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSummary {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+}
+
+pub fn agents_dir(project_dir: &Path) -> PathBuf {
+    project_dir.join(".blazer").join("agents")
+}
+
+/// All agents configured for a project. The legacy single `agent.md` (if any)
+/// always surfaces under the reserved slug `"default"` — this is a permanent
+/// alias, not a one-time migration, so the legacy file never needs to move or
+/// be duplicated. Additional specialists live under `agents/<slug>.md`.
+pub fn list_project_agents(project_dir: &Path) -> Vec<AgentSummary> {
+    let mut out = Vec::new();
+    if let Some(def) = load_project_agent(project_dir) {
+        out.push(AgentSummary {
+            slug: DEFAULT_AGENT_SLUG.to_string(),
+            name: def.name,
+            description: def.description,
+        });
+    }
+    if let Ok(entries) = std::fs::read_dir(agents_dir(project_dir)) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let Some(slug) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                if let Ok(def) = parse_agent_md(&content) {
+                    out.push(AgentSummary {
+                        slug: slug.to_string(),
+                        name: def.name,
+                        description: def.description,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Resolves one agent by slug. `None` or `Some("default")` reads the legacy
+/// `agent.md`; any other slug reads `agents/<slug>.md`.
+pub fn load_project_agent_by_slug(project_dir: &Path, agent_slug: Option<&str>) -> Option<AgentDefinition> {
+    match agent_slug {
+        None | Some(DEFAULT_AGENT_SLUG) => load_project_agent(project_dir),
+        Some(slug) => {
+            let path = agents_dir(project_dir).join(format!("{slug}.md"));
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|content| parse_agent_md(&content).ok())
+        }
+    }
+}
+
+/// Writes a non-default specialist's definition. Use `save_project_agent` for
+/// `"default"` (unchanged, still the legacy `agent.md` path).
+pub fn save_project_agent_by_slug(
+    project_dir: &Path,
+    agent_slug: &str,
+    def: &AgentDefinition,
+) -> anyhow::Result<()> {
+    let dir = agents_dir(project_dir);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join(format!("{agent_slug}.md")), to_agent_md(def))?;
+    Ok(())
+}
+
+/// Deletes a non-default specialist. Returns whether a file was actually
+/// removed (false = it didn't exist, not an error).
+pub fn delete_project_agent_by_slug(project_dir: &Path, agent_slug: &str) -> anyhow::Result<bool> {
+    let path = agents_dir(project_dir).join(format!("{agent_slug}.md"));
+    if path.exists() {
+        std::fs::remove_file(&path)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 /// Delete the agent definition file from a project.
 fn delete_project_agent(workspace_root: &Path) -> anyhow::Result<bool> {
     let agent_md_path = workspace_root.join(".blazer").join("agent.md");
@@ -386,6 +476,80 @@ pub async fn delete_agent_handler(
             Json(json!({"error": e.to_string()})),
         )
             .into_response()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct AgentSlugParams {
+    slug: String,
+    agent_slug: String,
+}
+
+/// `GET /api/projects/:slug/agents` — list every agent configured for the project.
+pub async fn list_agents_handler(
+    State(state): State<Arc<crate::AppState>>,
+    AxumPath(slug): AxumPath<String>,
+) -> Result<Json<Vec<AgentSummary>>, Response> {
+    if !is_safe_slug(&slug) {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid slug"}))).into_response());
+    }
+    let dir = project_dir(&state, &slug);
+    Ok(Json(list_project_agents(&dir)))
+}
+
+/// `GET /api/projects/:slug/agents/:agent_slug`
+pub async fn get_agent_by_slug_handler(
+    State(state): State<Arc<crate::AppState>>,
+    AxumPath(params): AxumPath<AgentSlugParams>,
+) -> Result<Json<AgentDefinition>, Response> {
+    if !is_safe_slug(&params.slug) || !is_safe_slug(&params.agent_slug) {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid slug"}))).into_response());
+    }
+    let dir = project_dir(&state, &params.slug);
+    match load_project_agent_by_slug(&dir, Some(&params.agent_slug)) {
+        Some(def) => Ok(Json(def)),
+        None => Err((StatusCode::NOT_FOUND, Json(json!({"error": "no agent found"}))).into_response()),
+    }
+}
+
+/// `PUT /api/projects/:slug/agents/:agent_slug`
+pub async fn put_agent_by_slug_handler(
+    State(state): State<Arc<crate::AppState>>,
+    AxumPath(params): AxumPath<AgentSlugParams>,
+    Json(def): Json<AgentDefinition>,
+) -> Result<Json<serde_json::Value>, Response> {
+    if !is_safe_slug(&params.slug) || !is_safe_slug(&params.agent_slug) {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid slug"}))).into_response());
+    }
+    let dir = project_dir(&state, &params.slug);
+    let result = if params.agent_slug == DEFAULT_AGENT_SLUG {
+        save_project_agent(&dir, &def)
+    } else {
+        save_project_agent_by_slug(&dir, &params.agent_slug, &def)
+    };
+    match result {
+        Ok(()) => Ok(Json(json!({"ok": true, "name": def.name}))),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()),
+    }
+}
+
+/// `DELETE /api/projects/:slug/agents/:agent_slug`
+pub async fn delete_agent_by_slug_handler(
+    State(state): State<Arc<crate::AppState>>,
+    AxumPath(params): AxumPath<AgentSlugParams>,
+) -> Result<Json<serde_json::Value>, Response> {
+    if !is_safe_slug(&params.slug) || !is_safe_slug(&params.agent_slug) {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid slug"}))).into_response());
+    }
+    let dir = project_dir(&state, &params.slug);
+    let result = if params.agent_slug == DEFAULT_AGENT_SLUG {
+        delete_project_agent(&dir)
+    } else {
+        delete_project_agent_by_slug(&dir, &params.agent_slug)
+    };
+    match result {
+        Ok(deleted) => Ok(Json(json!({"ok": true, "deleted": deleted}))),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()),
     }
 }
 
@@ -504,6 +668,7 @@ pub struct ProjectInfo {
     pub name: String,
     pub has_agent: bool,
     pub agent_name: Option<String>,
+    pub agent_count: usize,
     pub sessions: Vec<ProjectSessionInfo>,
 }
 
@@ -570,9 +735,10 @@ pub async fn list_projects_handler(
                 continue;
             }
 
-            let agent = load_project_agent(&path);
-            let has_agent = agent.is_some();
-            let agent_name = agent.map(|a| a.name);
+            let agents = list_project_agents(&path);
+            let has_agent = !agents.is_empty();
+            let agent_name = agents.first().map(|a| a.name.clone());
+            let agent_count = agents.len();
 
             let sessions = sessions_for_slug(&session_index, slug);
 
@@ -584,6 +750,7 @@ pub async fn list_projects_handler(
                 name,
                 has_agent,
                 agent_name,
+                agent_count,
                 sessions,
             });
         }
@@ -880,6 +1047,7 @@ mod tests {
             title: Some(format!("title-{id}")),
             preview: None,
             project_dir: project_dir.map(str::to_string),
+            agent_slug: None,
             created_at: last_updated.to_string(),
             last_updated: last_updated.to_string(),
         }
