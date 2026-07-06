@@ -1453,8 +1453,14 @@ fn persist_provider_config(id: &str, config: &LlmConfig) -> Result<()> {
         provider: Some(config.provider.clone()),
         source: Some(source.to_string()),
         context_size: Some(config.context_size_for_active_model()),
+        model_context_sizes: config.model_context_sizes.clone(),
+        model_vision_support: config.model_vision_support.clone(),
         model_reasoning_efforts: config.model_reasoning_efforts.clone(),
         vision_supported: Some(config.vision_supported),
+        temperature: Some(config.temperature),
+        max_tokens: Some(config.max_tokens),
+        top_p: Some(config.top_p),
+        stop_sequences: config.stop_sequences.clone(),
         ..Default::default()
     };
     blazer_common::providers_store::upsert_at(&path, entry)?;
@@ -1654,6 +1660,69 @@ mod tests {
         enrich_provider_metadata(&mut cfg, None);
         assert!(cfg.model_vision_support.is_empty());
         assert!(cfg.model_context_sizes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn set_model_context_persists_sibling_fields_and_survives_restart() {
+        // Regression lock: persist_provider_config used to build the persisted
+        // entry with `..Default::default()` for model_context_sizes,
+        // model_vision_support, temperature, max_tokens, top_p and
+        // stop_sequences — so every call to set_model_context (or any other
+        // path through persist_provider_config) silently wiped those fields
+        // on disk, even though it only meant to change one of them. For a
+        // "local" provider (no models.dev catalog entry to re-enrich from on
+        // the next boot, unlike cloud providers), that data loss is permanent
+        // until manually reset again.
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-ctx.json");
+        let auth_path = unique_temp_path("auth-ctx.json");
+        let routes_path = unique_temp_path("routes-ctx.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        let mut provider = local_provider("Local model", "ornith-1.0-35b");
+        provider.temperature = 0.6;
+        provider.max_tokens = 32_768;
+        provider.top_p = 0.95;
+        provider.stop_sequences = vec!["<|end|>".into()];
+        config.providers.insert("local".into(), provider);
+
+        let manager = BackendManager::new(&config).unwrap();
+        manager
+            .set_model_context("local", "ornith-1.0-35b", Some(262_144))
+            .await
+            .unwrap();
+
+        let persisted = blazer_common::providers_store::load_at(&providers_path);
+        let entry = persisted.iter().find(|e| e.id == "local").unwrap();
+        assert_eq!(
+            entry.model_context_sizes.get("ornith-1.0-35b"),
+            Some(&262_144)
+        );
+        assert_eq!(entry.temperature, Some(0.6));
+        assert_eq!(entry.max_tokens, Some(32_768));
+        assert_eq!(entry.top_p, Some(0.95));
+        assert_eq!(entry.stop_sequences, vec!["<|end|>".to_string()]);
+
+        // Simulate a server restart: a fresh BackendManager built straight from
+        // the persisted store must resolve the declared context, not fall back
+        // to the undeclared floor — this is the exact symptom observed live
+        // ("3.7k/8.2k ctx est" instead of the configured 262144).
+        let restarted = BackendManager::new(&config).unwrap();
+        let view = restarted.snapshot().await.unwrap();
+        let local = view.providers.iter().find(|p| p.id == "local").unwrap();
+        assert_eq!(
+            local.model_context_sizes.get("ornith-1.0-35b").copied(),
+            Some(262_144)
+        );
+        assert!(!local.context_is_default);
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
     }
 
     #[tokio::test]
