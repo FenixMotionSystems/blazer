@@ -123,6 +123,19 @@ pub fn estimate_conversation_tokens(messages: &[(String, String)]) -> usize {
         .sum()
 }
 
+/// The authoritative running context size for the compaction decision: the
+/// provider's REAL reported prompt-token count when we have it, else the
+/// char/word estimate (which undercounts code ~19%). Mirrors OpenCode, whose
+/// overflow check runs off `usage.tokens.total`, using the estimate only as a
+/// pre-first-response fallback. Pure — unit-tested.
+pub fn reconcile_context_estimate(real_prompt_tokens: usize, current_estimate: usize) -> usize {
+    if real_prompt_tokens > 0 {
+        real_prompt_tokens
+    } else {
+        current_estimate
+    }
+}
+
 // =============================================================================
 // Compaction Decision
 // =============================================================================
@@ -622,6 +635,16 @@ mod tests {
         // Simple text
         let tokens = estimate_tokens("hello world foo bar");
         assert!(tokens > 0);
+    }
+
+    #[test]
+    fn reconcile_prefers_real_count_over_undercounting_estimate() {
+        assert_eq!(reconcile_context_estimate(167_591, 135_400), 167_591);
+    }
+
+    #[test]
+    fn reconcile_falls_back_to_estimate_before_first_real_count() {
+        assert_eq!(reconcile_context_estimate(0, 135_400), 135_400);
     }
 
     #[test]

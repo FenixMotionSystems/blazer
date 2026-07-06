@@ -204,6 +204,15 @@ impl Agent {
                             if tokens_evaluated > 0 {
                                 total_input_tokens += tokens_evaluated;
                                 last_call_input_tokens = tokens_evaluated as u64;
+                                // Snap the compaction accumulator to the provider's
+                                // real prompt-token count (OpenCode parity): the
+                                // trigger now decides on ground truth, not the
+                                // undercounting estimate.
+                                self.cached_context_token_estimate =
+                                    crate::compaction::reconcile_context_estimate(
+                                        tokens_evaluated as usize,
+                                        self.cached_context_token_estimate,
+                                    );
                             } else {
                                 // Server omitted usage — estimate from current history so
                                 // ResponseComplete carries a meaningful token count.
