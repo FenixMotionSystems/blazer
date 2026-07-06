@@ -494,6 +494,61 @@ mod tests {
     }
 
     #[test]
+    fn build_skills_prompt_none_when_manifest_is_none() {
+        assert!(build_skills_prompt(None).is_none());
+    }
+
+    #[test]
+    fn build_skills_prompt_none_when_scope_dirs_have_no_skills() {
+        let dir = tempdir().unwrap();
+        let manifest = serde_json::json!({ "memory": { "global": dir.path() } }).to_string();
+        assert!(build_skills_prompt(Some(&manifest)).is_none());
+    }
+
+    #[test]
+    fn build_skills_prompt_lists_a_global_skill() {
+        let dir = tempdir().unwrap();
+        write_skill_at(dir.path(), "general", "x", "X skill.", "body").unwrap();
+        let manifest = serde_json::json!({ "memory": { "global": dir.path() } }).to_string();
+
+        let prompt = build_skills_prompt(Some(&manifest)).unwrap();
+        assert!(prompt.starts_with("# Available skills"));
+        assert!(prompt.contains("- x — X skill."));
+    }
+
+    #[test]
+    fn build_skills_prompt_merges_global_and_workspace_skills() {
+        let global = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        write_skill_at(global.path(), "general", "from-global", "Global skill.", "body").unwrap();
+        write_skill_at(workspace.path(), "general", "from-workspace", "Workspace skill.", "body").unwrap();
+        let manifest = serde_json::json!({
+            "memory": { "global": global.path(), "workspace": workspace.path() }
+        })
+        .to_string();
+
+        let prompt = build_skills_prompt(Some(&manifest)).unwrap();
+        assert!(prompt.contains("- from-global — Global skill."));
+        assert!(prompt.contains("- from-workspace — Workspace skill."));
+    }
+
+    #[test]
+    fn build_skills_prompt_workspace_shadows_global_on_name_collision() {
+        let global = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        write_skill_at(global.path(), "general", "shared", "Global version.", "body").unwrap();
+        write_skill_at(workspace.path(), "general", "shared", "Workspace version.", "body").unwrap();
+        let manifest = serde_json::json!({
+            "memory": { "global": global.path(), "workspace": workspace.path() }
+        })
+        .to_string();
+
+        let prompt = build_skills_prompt(Some(&manifest)).unwrap();
+        assert!(prompt.contains("- shared — Workspace version."));
+        assert!(!prompt.contains("Global version."));
+    }
+
+    #[test]
     fn ensure_seed_skill_installs_when_absent() {
         let dir = tempdir().unwrap();
         assert!(find_skill_dir(dir.path(), "agent-builder").is_none());
