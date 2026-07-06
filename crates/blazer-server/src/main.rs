@@ -1609,15 +1609,14 @@ async fn handle_client_message(
                 }
             }
             let dir = sessions_dir_for_surface(&state.config, surface);
-            let project_dir_str = project_slug.as_ref().map(|slug| {
-                crate::agentes::project_dir(&state, slug)
-                    .to_string_lossy()
-                    .to_string()
-            });
+            // project_dir in the index is the bare slug ("zorro"), not a
+            // resolved filesystem path — matching how sessions_for_slug,
+            // delete_project_handler, and the client (Sidebar.svelte:
+            // `s.projectSlug === activeProject.slug`) all compare it.
             let _ = blazer_core::update_session_index_in_dir(
                 &dir,
                 &id,
-                project_dir_str.as_deref(),
+                project_slug.as_deref(),
                 None,
                 None,
                 None,

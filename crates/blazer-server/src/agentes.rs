@@ -1149,6 +1149,40 @@ mod tests {
     }
 
     #[test]
+    fn sessions_for_slug_requires_bare_slug_not_a_resolved_path() {
+        // project_dir must be the bare slug ("zorro"), matching how the client
+        // (Sidebar.svelte: `s.projectSlug === activeProject.slug`) and
+        // delete_project_handler both compare it. A session written with a
+        // resolved filesystem path instead of the bare slug (the bug: an
+        // earlier MoveSessionToProject handler called
+        // `project_dir(&state, slug).to_string_lossy()` before storing it)
+        // must NOT match — proving why that resolution is wrong, not just
+        // that the bare-slug case works.
+        let index = vec![index_entry(
+            "moved-with-resolved-path",
+            Some("/opt/blazer/data/worktrees/projects/zorro"),
+            "2026-07-01T08:00:00Z",
+        )];
+        assert!(
+            sessions_for_slug(&index, "zorro").is_empty(),
+            "a resolved path must not match the bare slug"
+        );
+
+        let index = vec![index_entry(
+            "moved-with-bare-slug",
+            Some("zorro"),
+            "2026-07-01T08:00:00Z",
+        )];
+        assert_eq!(
+            sessions_for_slug(&index, "zorro")
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["moved-with-bare-slug"]
+        );
+    }
+
+    #[test]
     fn sessions_for_slug_empty_when_no_match() {
         let index = vec![index_entry(
             "a",
