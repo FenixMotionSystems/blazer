@@ -550,7 +550,7 @@ export function requestDeleteSession(id: string): void {
 
 export function requestMoveSessionToProject(id: string, projectSlug: string | null): void {
   if (!id.trim()) return;
-  sendSocketMessage({ type: 'move_session_to_project', id, projectSlug, surface: 'web' });
+  sendSocketMessage({ type: 'move_session_to_project', id, project_slug: projectSlug, surface: 'web' });
 }
 
 function updateServerSessionMetadata(id: string, title?: string, preview?: string): void {
@@ -1301,7 +1301,7 @@ function handleMessage(msg: Record<string, unknown>): void {
       if (typeof msg.id === 'string') {
         const session = app.chatSessions.find((s) => s.id === msg.id);
         if (session) {
-          session.projectSlug = msg.project_slug || undefined;
+          session.projectSlug = typeof msg.project_slug === 'string' ? msg.project_slug : undefined;
         }
         refreshProjectsForSessionHierarchy();
       }

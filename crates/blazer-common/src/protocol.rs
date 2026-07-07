@@ -72,7 +72,9 @@ pub enum ClientMessage {
     },
     MoveSessionToProject {
         id: String,
-        #[serde(default)]
+        // alias: the web client shipped sending camelCase; without it serde
+        // drops the field and default=None silently unlinks instead of moving.
+        #[serde(default, alias = "projectSlug")]
         project_slug: Option<String>,
         #[serde(default)]
         surface: Option<ClientSurface>,
@@ -594,6 +596,23 @@ mod tests {
         };
         let json = serde_json::to_value(&msg).unwrap();
         let back: ClientMessage = serde_json::from_value(json).unwrap();
+        match back {
+            ClientMessage::MoveSessionToProject { id, project_slug, .. } => {
+                assert_eq!(id, "sess-1");
+                assert_eq!(project_slug.as_deref(), Some("hypercar-x"));
+            }
+            other => panic!("expected MoveSessionToProject, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn move_session_to_project_accepts_camelcase_project_slug() {
+        // The web client shipped sending `projectSlug` (camelCase). Without an
+        // alias, serde ignores the unknown field and #[serde(default)] turns
+        // the move into a silent unlink (None) — the exact bug where sessions
+        // could never be placed into a project from the web sidebar.
+        let json = r#"{"type":"move_session_to_project","id":"sess-1","projectSlug":"hypercar-x","surface":"web"}"#;
+        let back: ClientMessage = serde_json::from_str(json).unwrap();
         match back {
             ClientMessage::MoveSessionToProject { id, project_slug, .. } => {
                 assert_eq!(id, "sess-1");
