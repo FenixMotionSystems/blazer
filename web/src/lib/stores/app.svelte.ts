@@ -4,6 +4,7 @@ import { APP_HOST } from '$lib/runtime';
 import { serverFetch } from '$lib/stores/connection.svelte';
 import { copyFor } from '$lib/i18n';
 import { markSessionDeleted, isSessionDeleted } from '$lib/sessionTombstones';
+import { mergeInFlightAssistant } from '$lib/streamResume';
 
 export type Locale = 'es' | 'en';
 
@@ -496,22 +497,44 @@ export function hydrateServerChatSession(session: ChatSession, messages: ChatMes
     };
   }
 
+  // If the session we're navigating AWAY from is still generating, its live
+  // transcript (including the streamed-so-far reply) exists only in
+  // app.messages — stash it in the per-session buffer so background chunks
+  // keep appending to it and it can be merged back on return.
+  if (
+    app.activeChatId
+    && app.activeChatId !== session.id
+    && app.generatingSessions.has(app.activeChatId)
+  ) {
+    app.chatMessages[app.activeChatId] = cloneMessages(app.messages);
+  }
+
   if (SERVER_BACKED_CHAT_STATE) {
     // Preserve messages of ephemeral (temp/incognito) sessions that are still
     // listed in the sidebar — they aren't persisted server-side, so their only
-    // copy lives in app.chatMessages.
+    // copy lives in app.chatMessages. Same for sessions that are mid-stream:
+    // their buffer holds the in-flight reply the server can't give back yet.
     const ephemeralIds = new Set(
       app.chatSessions.filter((s) => s.ephemeral).map((s) => s.id),
     );
     for (const id of Object.keys(app.chatMessages)) {
-      if (id !== session.id && !ephemeralIds.has(id)) {
+      if (id !== session.id && !ephemeralIds.has(id) && !app.generatingSessions.has(id)) {
         delete app.chatMessages[id];
       }
     }
   }
 
-  app.chatMessages[session.id] = cloneMessages(messages);
-  app.messages = cloneMessages(messages);
+  // Returning to a generating session: the snapshot lacks the in-flight
+  // assistant reply — merge the locally-buffered partial back so the stream
+  // stays visible and keeps growing (level-1 resume; F5 intentionally resets).
+  const stillGenerating = app.generatingSessions.has(session.id);
+  const hydrated = mergeInFlightAssistant(
+    messages,
+    app.chatMessages[session.id] ?? [],
+    stillGenerating,
+  );
+  app.chatMessages[session.id] = cloneMessages(hydrated);
+  app.messages = cloneMessages(hydrated);
   app.canvas = rebuildCanvasFromMessages(app.messages);
   app.activeChatId = session.id;
   app.incognito = Boolean(session.ephemeral);
@@ -522,7 +545,7 @@ export function hydrateServerChatSession(session: ChatSession, messages: ChatMes
     if (!app.chatSessions.some((entry) => entry.id === session.id)) {
       app.chatSessions = [session, ...app.chatSessions];
     }
-    app.isGenerating = false;
+    app.isGenerating = stillGenerating;
     app.mode = 'chat';
     persistActiveChatId();
     return;
@@ -531,7 +554,7 @@ export function hydrateServerChatSession(session: ChatSession, messages: ChatMes
     session,
     ...app.chatSessions.filter((entry) => entry.id !== session.id),
   ];
-  app.isGenerating = false;
+  app.isGenerating = stillGenerating;
   app.mode = 'chat';
   persistActiveChatId();
 }
