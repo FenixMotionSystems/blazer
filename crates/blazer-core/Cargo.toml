@@ -21,8 +21,12 @@ tracing = "0.1"
 # Base64 encoding (for screenshots data URLs and image attachments)
 base64 = "0.22"
 
-# Computer-use optional deps
-mk = { path = "../../../mk", optional = true }
+# Computer-use optional deps. Git dependency (not a ../../../mk path dep):
+# cargo must load every workspace member's manifest even when the feature is
+# off, so a path outside the repo broke ALL fresh clones (CI included). To
+# hack on mk and blazer together, temporarily switch back to the path form —
+# but never commit it.
+mk = { git = "https://github.com/FenixMotionSystems/mk", branch = "master", optional = true }
 
 # Browser automation optional deps
 chromiumoxide = { version = "0.9", optional = true }

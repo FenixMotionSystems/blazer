@@ -5607,6 +5607,7 @@ dependencies = [
 [[package]]
 name = "mk"
 version = "0.6.0"
+source = "git+https://github.com/FenixMotionSystems/mk?branch=master#fd154ed2b9c7d4e184763ca290303514a7400082"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5616,6 +5617,7 @@ dependencies = [
  "image",
  "libc",
  "serde",
+ "serde_json",
  "windows-sys 0.52.0",
  "xcap",
 ]
