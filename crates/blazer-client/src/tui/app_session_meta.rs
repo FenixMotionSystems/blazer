@@ -178,27 +178,7 @@ impl App {
             return;
         }
 
-        let first_user = s
-            .messages
-            .iter()
-            .find(|message| matches!(message.role, MessageRole::User))
-            .map(|message| message.content.trim().to_string())
-            .filter(|content| !content.is_empty());
-        let last_user = s
-            .messages
-            .iter()
-            .rev()
-            .find(|message| matches!(message.role, MessageRole::User))
-            .map(|message| message.content.trim().to_string())
-            .filter(|content| !content.is_empty())
-            .or_else(|| first_user.clone());
-        let last_assistant = s
-            .messages
-            .iter()
-            .rev()
-            .find(|message| matches!(message.role, MessageRole::Assistant))
-            .map(|message| message.content.trim().to_string())
-            .filter(|content| !content.is_empty());
+        let (first_user, last_user, last_assistant) = naming_inputs(&s.messages);
         let message_count = s
             .messages
             .iter()
@@ -340,10 +320,95 @@ impl App {
     }
 }
 
+/// Naming inputs from a transcript: first/last user messages and last
+/// assistant reply **with actual text**. Agentic turns produce assistant (and
+/// occasionally user) messages whose content is empty (tool-only / attachment-
+/// only); the old find-then-filter bailed whenever the newest message of a
+/// role happened to be empty, so long agentic sessions never got auto-named.
+pub(super) fn naming_inputs(
+    messages: &[ChatMessage],
+) -> (Option<String>, Option<String>, Option<String>) {
+    let text_of = |message: &ChatMessage| {
+        let trimmed = message.content.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+    let first_user = messages
+        .iter()
+        .filter(|m| matches!(m.role, MessageRole::User))
+        .find_map(text_of);
+    let last_user = messages
+        .iter()
+        .rev()
+        .filter(|m| matches!(m.role, MessageRole::User))
+        .find_map(text_of)
+        .or_else(|| first_user.clone());
+    let last_assistant = messages
+        .iter()
+        .rev()
+        .filter(|m| matches!(m.role, MessageRole::Assistant))
+        .find_map(text_of);
+    (first_user, last_user, last_assistant)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use blazer_core::SessionIndexEntry;
+
+    fn msg(role: MessageRole, content: &str) -> ChatMessage {
+        ChatMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            role,
+            content: content.to_string(),
+            thinking: None,
+            tools: vec![],
+            attachments: vec![],
+            timestamp: chrono::Utc::now(),
+        }
+    }
+
+    /// An agentic turn often ends in a tool-only assistant message (empty
+    /// content). Naming must fall back to the newest assistant message that
+    /// actually has text, not bail because the very last one is empty.
+    #[test]
+    fn naming_inputs_skip_tool_only_tail_messages() {
+        let messages = vec![
+            msg(MessageRole::User, "hola, arregla el bug"),
+            msg(MessageRole::Assistant, "voy a mirar el código"),
+            msg(MessageRole::Assistant, ""), // tool-only turn, no text
+            msg(MessageRole::User, ""),      // e.g. attachment-only
+        ];
+        let (first_user, last_user, last_assistant) = naming_inputs(&messages);
+        assert_eq!(first_user.as_deref(), Some("hola, arregla el bug"));
+        assert_eq!(last_user.as_deref(), Some("hola, arregla el bug"));
+        assert_eq!(last_assistant.as_deref(), Some("voy a mirar el código"));
+    }
+
+    #[test]
+    fn naming_inputs_prefer_newest_non_empty_messages() {
+        let messages = vec![
+            msg(MessageRole::User, "primera"),
+            msg(MessageRole::Assistant, "respuesta vieja"),
+            msg(MessageRole::User, "última pregunta"),
+            msg(MessageRole::Assistant, "respuesta nueva"),
+        ];
+        let (first_user, last_user, last_assistant) = naming_inputs(&messages);
+        assert_eq!(first_user.as_deref(), Some("primera"));
+        assert_eq!(last_user.as_deref(), Some("última pregunta"));
+        assert_eq!(last_assistant.as_deref(), Some("respuesta nueva"));
+    }
+
+    #[test]
+    fn naming_inputs_all_none_when_nothing_has_text() {
+        let messages = vec![
+            msg(MessageRole::User, "  "),
+            msg(MessageRole::Assistant, ""),
+        ];
+        let (first_user, last_user, last_assistant) = naming_inputs(&messages);
+        assert_eq!(first_user, None);
+        assert_eq!(last_user, None);
+        assert_eq!(last_assistant, None);
+    }
 
     /// Reproduces T4: a session's `self.sessions` map key (TuiSessionState.id)
     /// differs from its inner `SessionIndexEntry.id` (ensure_session mints a fresh
