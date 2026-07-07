@@ -7,14 +7,12 @@ describe('defaultAgentTab', () => {
   });
 
   test('selects the single agent when there is exactly one', () => {
-    expect(defaultAgentTab([{ slug: 'a', name: 'A', description: '' }]))
+    expect(defaultAgentTab([{ slug: 'a' }]))
       .toEqual({ kind: 'agent', slug: 'a' });
   });
 
   test('selects project tab (not the first agent) when there are 2+', () => {
-    expect(defaultAgentTab([
-      { slug: 'a', name: 'A', description: '' },
-      { slug: 'b', name: 'B', description: '' },
-    ])).toEqual({ kind: 'project' });
+    expect(defaultAgentTab([{ slug: 'a' }, { slug: 'b' }]))
+      .toEqual({ kind: 'project' });
   });
 });
