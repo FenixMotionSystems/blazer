@@ -303,6 +303,8 @@ enter-send-esc-cancel = Enter enviar  Esc cancelar
 esc-cancel = Esc Cancel
 user-question-hint-options = ↑↓ o 1..9 para elegir · Enter enviar · Esc cancelar
 user-question-hint-freeform = Escribe tu respuesta · Enter enviar · Esc cancelar
+user-question-need-answer = Necesito una respuesta antes de continuar.
+user-question-from-agent = Pregunta del agente: { $question }
 agent-fallback = agent
 subagent-type-fallback = sub-agente
 
@@ -624,6 +626,10 @@ model-no-active-provider = No se pudo resolver el provider activo del server.
 model-active-saved = Modelo activo: { $model }  —  guardado en { $path }
 model-save-failed = No se pudo guardar el modelo: { $error }
 model-context-unknown = { $msg }\n\nEl contexto de '{ $model }' es desconocido. Decláralo con: /context <tokens>
+context-command-usage = Uso: /context <tokens>  |  /context clear
+effort-none-match-filter = No hay efforts que coincidan con el filtro actual.
+mode-changed-to = Modo cambiado a: { $mode }
+goal-activated = 🎯 Goal activado: { $objective }
 
 # ==============================================================================
 # Slash command descriptions (command menu)

@@ -471,7 +471,8 @@ impl App {
             return false;
         };
         let Some(&option_idx) = modal.filtered_indices.get(modal.selected) else {
-            self.push_system_message("No hay efforts que coincidan con el filtro actual.");
+            let msg = tr!(self, "effort-none-match-filter").into_owned();
+            self.push_system_message(msg);
             return true;
         };
         let value = modal.options[option_idx].value.clone();
@@ -493,7 +494,8 @@ impl App {
             if let Some(s) = self.active_session_mut() {
                 s.mode = new_mode.to_string();
             }
-            self.push_system_message(&format!("Modo cambiado a: {}", self.display_mode_name()));
+            let msg = tr!(self, "mode-changed-to", mode = self.display_mode_name()).into_owned();
+            self.push_system_message(msg);
         }
         self.mode_menu_selected = None;
     }

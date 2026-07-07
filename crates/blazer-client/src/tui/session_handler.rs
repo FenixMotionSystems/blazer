@@ -722,7 +722,8 @@ impl App {
             }
             AgentMessage::GoalActivated { objective } => {
                 self.active_goal_objective = Some(objective.clone());
-                self.push_system_message(format!("🎯 Goal activado: {}", objective));
+                let msg = tr!(self, "goal-activated", objective = objective).into_owned();
+                self.push_system_message(msg);
             }
             AgentMessage::SwarmMemberAdded {
                 session_id: child_session_id,

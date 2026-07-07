@@ -115,7 +115,8 @@ impl App {
                         }
                     }
                     ContextCommand::Invalid => {
-                        self.push_system_message("Uso: /context <tokens>  |  /context clear");
+                        let msg = tr!(self, "context-command-usage").into_owned();
+                        self.push_system_message(msg);
                     }
                 }
             }

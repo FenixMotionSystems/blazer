@@ -186,4 +186,28 @@ mod tests {
             assert!(msg.contains("404"), "expected the status code in the message: {msg}");
         }
     }
+
+    // Keys added when the last hardcoded system-message strings were migrated
+    // to Fluent (2026-07-08): each must resolve in both languages, and the
+    // parameterized ones must interpolate their argument.
+    #[test]
+    fn migrated_system_message_keys_resolve_in_both_languages() {
+        let simple = ["user-question-need-answer", "context-command-usage", "effort-none-match-filter"];
+        let with_arg: [(&str, &str); 3] = [
+            ("user-question-from-agent", "question"),
+            ("mode-changed-to", "mode"),
+            ("goal-activated", "objective"),
+        ];
+        for lang in [lang_es(), lang_en()] {
+            for key in simple {
+                let msg = t_simple(&lang, key);
+                assert!(!msg.starts_with("{missing"), "{key} missing for {lang:?}: {msg}");
+            }
+            for (key, arg) in with_arg {
+                let msg = t(&lang, key, &[(arg, &"XYZ123")]);
+                assert!(!msg.starts_with("{missing"), "{key} missing for {lang:?}: {msg}");
+                assert!(msg.contains("XYZ123"), "{key} must interpolate ${arg} for {lang:?}: {msg}");
+            }
+        }
+    }
 }

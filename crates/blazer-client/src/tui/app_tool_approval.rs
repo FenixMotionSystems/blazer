@@ -389,7 +389,8 @@ impl App {
         };
 
         if answer.trim().is_empty() {
-            self.push_system_message("Necesito una respuesta antes de continuar.");
+            let msg = tr!(self, "user-question-need-answer").into_owned();
+            self.push_system_message(msg);
             return;
         }
 
@@ -414,7 +415,8 @@ impl App {
             }
         }
 
-        self.push_system_message(format!("Pregunta del agente: {}", question_text));
+        let msg = tr!(self, "user-question-from-agent", question = question_text).into_owned();
+        self.push_system_message(msg);
         self.push_user_message(answer);
         if let Some(s) = self.active_session_mut() {
             s.pending_user_question = None;

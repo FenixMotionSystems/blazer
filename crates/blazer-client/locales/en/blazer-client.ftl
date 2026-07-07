@@ -303,6 +303,8 @@ enter-send-esc-cancel = Enter send  Esc cancel
 esc-cancel = Esc Cancel
 user-question-hint-options = ↑↓ or 1..9 to choose · Enter send · Esc cancel
 user-question-hint-freeform = Type your response · Enter send · Esc cancel
+user-question-need-answer = I need an answer before continuing.
+user-question-from-agent = Agent question: { $question }
 agent-fallback = agent
 subagent-type-fallback = sub-agent
 
@@ -624,6 +626,10 @@ model-no-active-provider = Could not resolve the server's active provider.
 model-active-saved = Active model: { $model }  —  saved to { $path }
 model-save-failed = Could not save the model: { $error }
 model-context-unknown = { $msg }\n\nThe context of '{ $model }' is unknown. Declare it with: /context <tokens>
+context-command-usage = Usage: /context <tokens>  |  /context clear
+effort-none-match-filter = No efforts match the current filter.
+mode-changed-to = Mode changed to: { $mode }
+goal-activated = 🎯 Goal set: { $objective }
 
 # ==============================================================================
 # Slash command descriptions (command menu)
