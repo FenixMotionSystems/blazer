@@ -21,6 +21,7 @@ use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io::{self, BufWriter};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
+mod logrotate;
 mod tui;
 mod workspace;
 
@@ -39,6 +40,9 @@ async fn main() -> Result<()> {
     if let Some(parent) = log_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    // Debug-level logging grows without bound (488MB observed); keep at most
+    // one ~10MB previous generation.
+    logrotate::rotate_if_large(&log_path, 10 * 1024 * 1024);
     if let Ok(log_file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
