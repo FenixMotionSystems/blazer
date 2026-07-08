@@ -490,8 +490,8 @@ impl App {
                         attachments: vec![],
                         timestamp: chrono::Local::now().into(),
                     });
-                    s.scroll_offset = usize::MAX;
                 }
+                self.pin_session_to_bottom_unless_reading(session_id);
             }
             AgentMessage::SwarmNotification {
                 sender_id,
@@ -531,8 +531,8 @@ impl App {
                         attachments: vec![],
                         timestamp: chrono::Local::now().into(),
                     });
-                    s.scroll_offset = usize::MAX;
                 }
+                self.pin_session_to_bottom_unless_reading(session_id);
             }
             AgentMessage::AskUserQuestion {
                 question,

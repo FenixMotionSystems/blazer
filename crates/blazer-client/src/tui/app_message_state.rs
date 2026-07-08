@@ -26,7 +26,6 @@ impl App {
                 if !suppress_warning {
                     self.push_system_message(Self::empty_stream_diagnostic(&self.lang, &stream));
                 }
-                self.scroll_to_bottom();
                 self.save_history();
                 return;
             }
@@ -59,7 +58,12 @@ impl App {
             s.active_tool_catalog.clear();
             s.tool_start_times.clear();
         }
-        self.scroll_to_bottom();
+        // Follow the finalized message only if the view is already at the
+        // bottom — finishing a turn must not yank the user out of whatever
+        // they scrolled up to read (2026-07-05 live finding).
+        if self.is_scrolled_to_bottom() {
+            self.scroll_to_bottom();
+        }
         self.maybe_generate_local_session_metadata();
         self.save_history();
     }

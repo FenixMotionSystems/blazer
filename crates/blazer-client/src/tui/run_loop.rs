@@ -1708,6 +1708,17 @@ where
                                         };
                                     } else if app.move_input_cursor_vertical(-1) {
                                         app.scroll_to_bottom();
+                                    } else if app.modal.is_none()
+                                        && !app.is_scrolled_to_bottom()
+                                        && app
+                                            .active_session()
+                                            .map_or(true, |s| s.input.trim().is_empty())
+                                    {
+                                        // Reading mode (scrolled up, empty input):
+                                        // arrows nudge the transcript one line at a
+                                        // time (2026-07-05 live finding). At the
+                                        // bottom, Up keeps recalling input history.
+                                        app.scroll_up_by(1);
                                     } else {
                                         let at_start =
                                             app.active_session().map_or(false, |s| s.input_cursor == 0);
@@ -1775,6 +1786,15 @@ where
                                         app.approval_selected = (app.approval_selected + 1) % 3;
                                     } else if app.move_input_cursor_vertical(1) {
                                         app.scroll_to_bottom();
+                                    } else if app.modal.is_none()
+                                        && !app.is_scrolled_to_bottom()
+                                        && app
+                                            .active_session()
+                                            .map_or(true, |s| s.input.trim().is_empty())
+                                    {
+                                        // Reading mode: symmetric one-line nudge down;
+                                        // reaching the bottom restores history-recall.
+                                        app.scroll_down_by(1);
                                     } else {
                                         let at_end = app
                                             .active_session()
