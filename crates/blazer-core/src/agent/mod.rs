@@ -2124,6 +2124,86 @@ pub fn build_plans_prompt(plans_dir: &std::path::Path) -> Option<String> {
 }
 
 #[cfg(test)]
+mod host_reminder_tests {
+    use super::*;
+    use crate::agent::goal_judge_test_support::FakeLlmProvider;
+    use crate::protocol::HostMessage;
+
+    // Ctrl+Enter reminders / runtime context / steer: tracing was added long
+    // ago to *observe* whether these reach the agent, but delivery itself was
+    // never pinned by a test. This locks the drain contract: Reminder and
+    // RuntimeContext land (wrapped) in pending_system_reminders — which the
+    // run loop injects verbatim into the next iteration's <system_reminders>
+    // block — and Steer lands in steer_pending.
+    #[tokio::test]
+    async fn reminders_runtime_context_and_steer_are_drained_into_turn_state() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("reminder-delivery-test".into())
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("agent builds");
+
+        host_tx
+            .send(HostMessage::Reminder {
+                text: "no toques main".into(),
+            })
+            .unwrap();
+        host_tx
+            .send(HostMessage::RuntimeContext {
+                text: "canvas abierto".into(),
+            })
+            .unwrap();
+        host_tx
+            .send(HostMessage::Steer {
+                text: "cambia de plan".into(),
+            })
+            .unwrap();
+
+        agent.drain_host_reminders();
+
+        assert!(
+            agent
+                .pending_system_reminders
+                .iter()
+                .any(|r| r.contains("no toques main")),
+            "Ctrl+Enter reminder must be queued for <system_reminders> injection"
+        );
+        assert!(
+            agent
+                .pending_system_reminders
+                .iter()
+                .any(|r| r.contains("canvas abierto")),
+            "runtime context must be queued for <system_reminders> injection"
+        );
+        assert_eq!(agent.steer_pending.as_deref(), Some("cambia de plan"));
+    }
+
+    #[tokio::test]
+    async fn drain_without_host_channel_is_a_noop() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("reminder-noop-test".into())
+            .build(event_tx)
+            .expect("agent builds");
+        agent.drain_host_reminders();
+        assert!(agent.pending_system_reminders.is_empty());
+        assert!(agent.steer_pending.is_none());
+    }
+}
+
+#[cfg(test)]
 mod plans_prompt_tests {
     use super::build_plans_prompt;
 
