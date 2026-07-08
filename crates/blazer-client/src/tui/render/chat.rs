@@ -18,6 +18,16 @@ use ratatui::{
     Frame,
 };
 
+/// A clickable region expressed as an absolute y_offset from transcript top,
+/// before the final scroll offset is known. Converted to screen Rects after
+/// scroll math in a second pass.
+#[derive(Clone)]
+struct PendingClickable {
+    y_offset: u16,
+    height: u16,
+    action: ClickAction,
+}
+
 pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     let session_id = app.active_session_id.clone();
     let session = session_id.as_ref().and_then(|id| app.sessions.get(id));
@@ -48,7 +58,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     let empty_messages: Vec<ChatMessage> = Vec::new();
     let messages = session.map(|s| &s.messages).unwrap_or(&empty_messages);
 
-    let mut clickable_regions = Vec::new();
+    let mut pending_clickables: Vec<PendingClickable> = Vec::new();
     let frame_count = app.frame_count;
     let approval_selected = app.approval_selected;
     let deny_input = app.deny_input.clone();
@@ -117,14 +127,11 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     tr!(app, "thinking-expanded")
                 };
 
-                let scroll_offset = session.map_or(0, |s| s.scroll_offset);
-                let screen_y = current_y as i32 - scroll_offset as i32;
-                if screen_y >= 0 && (screen_y as u16) < inner.height {
-                    clickable_regions.push(ClickableRegion {
-                        rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
-                        action: ClickAction::ToggleThinking(msg.id.clone()),
-                    });
-                }
+                pending_clickables.push(PendingClickable {
+                    y_offset: current_y,
+                    height: 1,
+                    action: ClickAction::ToggleThinking(msg.id.clone()),
+                });
 
                 let thinking_header = Line::from(vec![
                     Span::styled("▌ ", Style::default().fg(theme.accent)),
@@ -226,27 +233,19 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
 
             let tool_line = Line::from(header_spans);
 
-            // Clickable regions at actual character positions (not hardcoded to right edge)
-            let screen_y = current_y as i32 - session.map_or(0, |s| s.scroll_offset) as i32;
-            if screen_y >= 0 && (screen_y as u16) < inner.height {
-                // All tool results are clickable to open the full modal
-                clickable_regions.push(ClickableRegion {
-                    rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
-                    action: ClickAction::OpenToolModal(tool.clone()),
+            // All tool results are clickable to open the full modal
+            pending_clickables.push(PendingClickable {
+                y_offset: current_y,
+                height: 1,
+                action: ClickAction::OpenToolModal(tool.clone()),
+            });
+            // Non-read-only tools also get a toggle region for inline expand
+            if !is_read_only {
+                pending_clickables.push(PendingClickable {
+                    y_offset: current_y,
+                    height: 1,
+                    action: ClickAction::ToggleTool(tool.id.clone()),
                 });
-                // Non-read-only tools also get a toggle region for inline expand
-                if !is_read_only {
-                    let toggle_width = diff_x_offset.saturating_sub(2);
-                    clickable_regions.push(ClickableRegion {
-                        rect: Rect::new(
-                            inner.x,
-                            inner.y + screen_y as u16,
-                            toggle_width.max(10),
-                            1,
-                        ),
-                        action: ClickAction::ToggleTool(tool.id.clone()),
-                    });
-                }
             }
 
             current_y += visual_height_of(&tool_line, inner.width as usize);
@@ -432,14 +431,11 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                                     .add_modifier(Modifier::ITALIC),
                             ),
                         ]);
-                        let screen_y =
-                            current_y as i32 - session.map_or(0, |s| s.scroll_offset) as i32;
-                        if screen_y >= 0 && (screen_y as u16) < inner.height {
-                            clickable_regions.push(ClickableRegion {
-                                rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
-                                action: ClickAction::OpenImagePreview(img_path),
-                            });
-                        }
+                        pending_clickables.push(PendingClickable {
+                            y_offset: current_y,
+                            height: 1,
+                            action: ClickAction::OpenImagePreview(img_path),
+                        });
                         current_y += visual_height_of(&indicator_line, inner.width as usize);
                         lines.push(indicator_line);
                     } else {
@@ -528,13 +524,12 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     label.clone(),
                     Style::default().fg(theme.bg).bg(theme.accent),
                 ));
-                if on_screen {
-                    if let Some(path) = att.relative_path.clone() {
-                        clickable_regions.push(ClickableRegion {
-                            rect: Rect::new(x_offset, inner.y + screen_y as u16, label_width, 1),
-                            action: ClickAction::OpenImagePreview(path),
-                        });
-                    }
+                if let Some(path) = att.relative_path.clone() {
+                    pending_clickables.push(PendingClickable {
+                        y_offset: current_y,
+                        height: 1,
+                        action: ClickAction::OpenImagePreview(path),
+                    });
                 }
                 x_offset += label_width;
                 spans.push(Span::raw(" "));
@@ -664,14 +659,11 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                                     .add_modifier(Modifier::ITALIC),
                             ),
                         ]);
-                        let screen_y =
-                            current_y as i32 - session.map_or(0, |s| s.scroll_offset) as i32;
-                        if screen_y >= 0 && (screen_y as u16) < inner.height {
-                            clickable_regions.push(ClickableRegion {
-                                rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
-                                action: ClickAction::OpenImagePreview(img_path),
-                            });
-                        }
+                        pending_clickables.push(PendingClickable {
+                            y_offset: current_y,
+                            height: 1,
+                            action: ClickAction::OpenImagePreview(img_path),
+                        });
                         current_y += visual_height_of(&indicator_line, inner.width as usize);
                         lines.push(indicator_line);
                     }
@@ -790,13 +782,11 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 )])
             };
             // Register click region for this option
-            let screen_y = current_y as i32 - session.map_or(0, |s| s.scroll_offset) as i32;
-            if screen_y >= 0 && (screen_y as u16) < inner.height {
-                clickable_regions.push(ClickableRegion {
-                    rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
-                    action: ClickAction::SelectApproval(i),
-                });
-            }
+            pending_clickables.push(PendingClickable {
+                y_offset: current_y,
+                height: 1,
+                action: ClickAction::SelectApproval(i),
+            });
             lines.push(line);
             current_y += 1;
         }
@@ -875,13 +865,11 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     Style::default().fg(theme.fg),
                 )])
             };
-            let screen_y = current_y as i32 - scroll_offset as i32;
-            if screen_y >= 0 && (screen_y as u16) < inner.height {
-                clickable_regions.push(ClickableRegion {
-                    rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
-                    action: ClickAction::SelectUserQuestionOption(idx),
-                });
-            }
+            pending_clickables.push(PendingClickable {
+                y_offset: current_y,
+                height: 1,
+                action: ClickAction::SelectUserQuestionOption(idx),
+            });
             lines.push(line);
             current_y += 1;
         }
@@ -907,13 +895,11 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     Style::default().fg(theme.fg),
                 )])
             };
-            let screen_y = current_y as i32 - scroll_offset as i32;
-            if screen_y >= 0 && (screen_y as u16) < inner.height {
-                clickable_regions.push(ClickableRegion {
-                    rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1),
-                    action: ClickAction::SelectUserQuestionOption(freeform_idx),
-                });
-            }
+            pending_clickables.push(PendingClickable {
+                y_offset: current_y,
+                height: 1,
+                action: ClickAction::SelectUserQuestionOption(freeform_idx),
+            });
             lines.push(option_line);
 
             // Show text input below when freeform option is selected
@@ -992,7 +978,20 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         max_scroll,
     });
 
-    app.clickable_regions = clickable_regions;
+    app.clickable_regions = pending_clickables
+        .into_iter()
+        .filter_map(|pc| {
+            let screen_y = pc.y_offset as i32 - final_scroll as i32;
+            if screen_y >= 0 && (screen_y as u16) < inner.height {
+                Some(ClickableRegion {
+                    rect: Rect::new(inner.x, inner.y + screen_y as u16, inner.width, pc.height),
+                    action: pc.action,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
 
     // ── Scrollbar proporcional (custom) ───────────────────────────────
     if total_visual_lines > visible_height {
