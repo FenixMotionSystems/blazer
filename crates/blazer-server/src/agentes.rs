@@ -384,7 +384,27 @@ pub fn list_project_agents(project_dir: &Path) -> Vec<AgentSummary> {
 /// `agent.md`; any other slug reads `agents/<slug>.md`.
 pub fn load_project_agent_by_slug(project_dir: &Path, agent_slug: Option<&str>) -> Option<AgentDefinition> {
     match agent_slug {
-        None | Some(DEFAULT_AGENT_SLUG) => load_project_agent(project_dir),
+        None | Some(DEFAULT_AGENT_SLUG) => load_project_agent(project_dir).or_else(|| {
+            // Zero-friction single-agent projects: the sidebar's agent picker
+            // only appears with 2+ agents, so sessions in a one-agent project
+            // arrive with no slug. If there's no legacy default agent.md and
+            // EXACTLY one specialist, bind to it — otherwise a freshly saved
+            // first agent was silently ignored and project chats ran with the
+            // generic prompt (live finding 2026-07-08). With 2+ specialists
+            // there is no right guess; stay generic.
+            let specialists: Vec<PathBuf> = std::fs::read_dir(agents_dir(project_dir))
+                .ok()?
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("md"))
+                .collect();
+            match specialists.as_slice() {
+                [only] => std::fs::read_to_string(only)
+                    .ok()
+                    .and_then(|content| parse_agent_md(&content).ok()),
+                _ => None,
+            }
+        }),
         Some(slug) => {
             let path = agents_dir(project_dir).join(format!("{slug}.md"));
             std::fs::read_to_string(&path)
@@ -1131,6 +1151,59 @@ mod tests {
             created_at: last_updated.to_string(),
             last_updated: last_updated.to_string(),
         }
+    }
+
+    // Live repro (2026-07-08): the user saved their FIRST agent as a
+    // specialist (agents/<uuid>.md) — no legacy default agent.md exists. A
+    // new project chat sends agent_slug=None (the sidebar picker only appears
+    // with 2+ agents), and resolution only looked at agent.md → None → the
+    // chat ran with the GENERIC prompt, silently ignoring the saved agent.
+    // Zero-friction rule: exactly one agent ⇒ unpicked sessions bind to it.
+    #[test]
+    fn no_slug_falls_back_to_the_projects_single_specialist() {
+        let dir = tempdir().unwrap();
+        let def = AgentDefinition {
+            name: "film making".into(),
+            description: "asesor creativo".into(),
+            system_prompt: "Eres el asesor creativo de Fenix.".into(),
+            permission_mode: PermissionMode::Default,
+            max_iterations: None,
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
+            generation: GenerationConfig::default(),
+        };
+        save_project_agent_by_slug(dir.path(), "417dfff1", &def).unwrap();
+
+        let resolved = load_project_agent_by_slug(dir.path(), None)
+            .expect("the single specialist must be auto-bound when no slug is given");
+        assert_eq!(resolved.name, "film making");
+        assert_eq!(resolved.system_prompt, "Eres el asesor creativo de Fenix.");
+    }
+
+    #[test]
+    fn no_slug_with_multiple_specialists_and_no_default_stays_none() {
+        // With 2+ specialists there is no single "right" agent to guess — the
+        // picker chooses; unpicked sessions stay generic.
+        let dir = tempdir().unwrap();
+        let def = AgentDefinition {
+            name: "a".into(),
+            description: String::new(),
+            system_prompt: "A".into(),
+            permission_mode: PermissionMode::Default,
+            max_iterations: None,
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
+            generation: GenerationConfig::default(),
+        };
+        save_project_agent_by_slug(dir.path(), "one", &def).unwrap();
+        save_project_agent_by_slug(dir.path(), "two", &def).unwrap();
+        assert!(load_project_agent_by_slug(dir.path(), None).is_none());
     }
 
     #[test]
