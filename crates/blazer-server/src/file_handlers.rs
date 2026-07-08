@@ -182,11 +182,20 @@ pub(crate) async fn download_artifact_handler(
     {
         Ok(record) => match tokio::fs::read(&record.absolute_path).await {
             Ok(bytes) => {
+                // Download under the human label the agent chose (fallback:
+                // stored name) — not the uuid-prefixed filename.
+                let download_name = record
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(record.original_name.as_str())
+                    .replace('"', "");
                 let headers = [
                     ("content-type", record.mime_type.as_str()),
                     (
                         "content-disposition",
-                        &format!("inline; filename=\"{}\"", record.original_name),
+                        &format!("inline; filename=\"{}\"", download_name),
                     ),
                 ];
                 (StatusCode::OK, headers, bytes).into_response()

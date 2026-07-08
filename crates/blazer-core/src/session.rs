@@ -1602,9 +1602,11 @@ fn protocol_session_from_entries(
             SessionEntry::Artifact {
                 artifact_id,
                 original_name,
+                stored_path,
                 mime_type,
                 kind,
                 size_bytes,
+                label,
                 ts,
                 ..
             } => {
@@ -1616,10 +1618,20 @@ fn protocol_session_from_entries(
                 {
                     last_assistant.attachments.push(ProtocolChatAttachment {
                         id: artifact_id,
-                        name: original_name,
+                        // The human label the agent chose, not the
+                        // uuid-prefixed stored filename.
+                        name: label
+                            .map(|value| value.trim().to_string())
+                            .filter(|value| !value.is_empty())
+                            .unwrap_or(original_name),
                         mime_type: Some(mime_type),
                         kind: Some(kind),
-                        relative_path: None,
+                        // Must be present: the web client tells artifacts from
+                        // plain attachments by "/artifacts/" in this path and
+                        // routes downloads to /api/artifacts accordingly —
+                        // None sent every artifact to /api/files, which 404s
+                        // ("Attachment metadata not found").
+                        relative_path: Some(stored_path),
                         size_bytes: Some(size_bytes),
                     });
                 }
@@ -1863,6 +1875,102 @@ fn truncate(content: &str, max_chars: usize) -> String {
             .collect::<String>()
             .trim()
     )
+}
+
+#[cfg(test)]
+mod artifact_attachment_tests {
+    use super::*;
+
+    // Live bug (2026-07-08, web): artifact chips misrouted to
+    // /api/files/download and errored "Attachment metadata not found" —
+    // reconstructed sessions emitted artifact attachments with
+    // relative_path: None, so the client couldn't tell artifacts from
+    // attachments (its discriminator is relativePath containing
+    // "/artifacts/"). Also: the visible name should be the human label the
+    // agent chose, not the uuid-prefixed stored filename.
+    #[test]
+    fn artifact_entries_carry_stored_path_and_prefer_the_label() {
+        let entries = vec![
+            SessionEntry::User {
+                content: "hazme un pdf".into(),
+                ts: "2026-07-08T10:00:00Z".into(),
+            },
+            SessionEntry::Assistant {
+                content: "hecho".into(),
+                ts: "2026-07-08T10:00:01Z".into(),
+                thinking: None,
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+            },
+            SessionEntry::Artifact {
+                artifact_id: "bf99a283".into(),
+                original_name: "bf99a283-ec13-prueba-docs.pdf".into(),
+                stored_path: "workspaces/opt-blazer/sessions/s1/artifacts/bf99a283-ec13-prueba-docs.pdf"
+                    .into(),
+                mime_type: "application/pdf".into(),
+                kind: "pdf".into(),
+                size_bytes: 1234,
+                preview: None,
+                label: Some("prueba-docs.pdf".into()),
+                publication_mode: Some("copy".into()),
+                ts: "2026-07-08T10:00:02Z".into(),
+            },
+        ];
+        let (_, messages) = protocol_session_from_entries("s1", entries);
+        let attachment = messages
+            .iter()
+            .rev()
+            .find_map(|m| m.attachments.first())
+            .expect("artifact attachment present");
+        assert!(
+            attachment
+                .relative_path
+                .as_deref()
+                .is_some_and(|p| p.contains("/artifacts/")),
+            "artifact attachments must carry their stored path so the client routes to /api/artifacts, got {:?}",
+            attachment.relative_path
+        );
+        assert_eq!(
+            attachment.name, "prueba-docs.pdf",
+            "display name must be the label, not the uuid-prefixed filename"
+        );
+    }
+
+    #[test]
+    fn artifact_without_label_falls_back_to_original_name() {
+        let entries = vec![
+            SessionEntry::Assistant {
+                content: "hecho".into(),
+                ts: "2026-07-08T10:00:01Z".into(),
+                thinking: None,
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+            },
+            SessionEntry::Artifact {
+                artifact_id: "a1".into(),
+                original_name: "salida.txt".into(),
+                stored_path: "workspaces/w/sessions/s1/artifacts/salida.txt".into(),
+                mime_type: "text/plain".into(),
+                kind: "doc".into(),
+                size_bytes: 10,
+                preview: None,
+                label: None,
+                publication_mode: None,
+                ts: "2026-07-08T10:00:02Z".into(),
+            },
+        ];
+        let (_, messages) = protocol_session_from_entries("s1", entries);
+        let attachment = messages
+            .iter()
+            .rev()
+            .find_map(|m| m.attachments.first())
+            .expect("artifact attachment present");
+        assert_eq!(attachment.name, "salida.txt");
+    }
 }
 
 #[cfg(test)]
