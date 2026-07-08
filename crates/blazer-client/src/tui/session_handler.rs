@@ -751,6 +751,19 @@ impl App {
                         created_at: now.clone(),
                         last_updated: now,
                     });
+                    // Open the child transcript with the parent's prompt so the
+                    // panel reads like a normal conversation from the start
+                    // (ROADMAP 2026-07-05 idea) instead of beginning abruptly
+                    // with the child's own output.
+                    child_state.messages.push(ChatMessage {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        role: MessageRole::User,
+                        content: objective.clone(),
+                        thinking: None,
+                        tools: vec![],
+                        attachments: vec![],
+                        timestamp: chrono::Local::now().into(),
+                    });
                     self.sessions.insert(child_session_id.clone(), child_state);
                 }
             }
@@ -838,6 +851,38 @@ mod routing_id_tests {
         assert!(
             !delivered,
             "sanity: routing by the inner id is the exact mismatch that caused the bug"
+        );
+    }
+}
+
+#[cfg(test)]
+mod swarm_member_transcript_tests {
+    use super::*;
+
+    // ROADMAP 2026-07-05 idea: a session born from a subagent spawn should
+    // open with the parent's prompt as its first message, so reading the
+    // panel feels like a normal conversation from the start (previously the
+    // transcript began abruptly with the child's own output).
+    #[test]
+    fn swarm_member_transcript_opens_with_the_parents_objective() {
+        let mut app = App::default();
+        let parent_id = app.active_session_id.clone().unwrap();
+
+        app.handle_session_agent_message(
+            &parent_id,
+            AgentMessage::SwarmMemberAdded {
+                session_id: "child-1".into(),
+                agent_type: "explore".into(),
+                objective: "Investiga el módulo de scroll y reporta hallazgos".into(),
+            },
+        );
+
+        let child = app.sessions.get("child-1").expect("child session created");
+        let first = child.messages.first().expect("transcript must not start empty");
+        assert!(matches!(first.role, MessageRole::User));
+        assert_eq!(
+            first.content,
+            "Investiga el módulo de scroll y reporta hallazgos"
         );
     }
 }
