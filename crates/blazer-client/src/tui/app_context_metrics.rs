@@ -96,7 +96,10 @@ impl App {
             DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
             Some(self.last_response_tokens_used),
         );
-        let pct = metrics.auto_compact_percent_of_threshold.min(999);
+        // Same denominator as the real-count path above (% of the FULL max):
+        // showing percent-of-threshold under the same "%" label made
+        // 169k/1M read as 21% instead of 17% (live finding 2026-07-06).
+        let pct = metrics.percent_of_max.min(999);
         format!(
             "{}/{} ctx est · {}%",
             compact_token_count(metrics.estimated_context_tokens as u64),

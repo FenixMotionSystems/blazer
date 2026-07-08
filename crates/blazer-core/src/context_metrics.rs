@@ -14,6 +14,13 @@ pub struct ContextWindowMetrics {
     pub estimated_tool_tokens: usize,
     pub auto_compact_threshold_tokens: usize,
     pub auto_compact_percent_of_threshold: usize,
+    /// Percent of the FULL max context in use — the number a header should
+    /// display. Distinct from `auto_compact_percent_of_threshold` (percent of
+    /// the 82% compaction threshold): showing that one under the same "%"
+    /// label made 169k/1M read as 21% instead of 17%. serde(default) so
+    /// pre-field payloads still deserialize.
+    #[serde(default)]
+    pub percent_of_max: usize,
     pub last_response_tokens_used: Option<usize>,
 }
 
@@ -127,6 +134,8 @@ pub fn compute_context_window_metrics(
         estimated_tool_tokens,
         auto_compact_threshold_tokens,
         auto_compact_percent_of_threshold,
+        percent_of_max: ((estimated_context_tokens as f32 / max_context_tokens as f32) * 100.0)
+            .round() as usize,
         last_response_tokens_used: last_response_tokens_used.filter(|value| *value > 0),
     }
 }
@@ -271,6 +280,44 @@ mod tests {
                 ts: "2026-01-01T00:00:04Z".into(),
             },
         ]
+    }
+
+    // Live UX bug (2026-07-06): the header "%" meant two different things —
+    // the real-count path showed % of the full max context, the estimated
+    // path showed % of the 82% compaction THRESHOLD (169k/1M rendered as 21%
+    // instead of 17%). percent_of_max is the single consistent denominator.
+    #[test]
+    fn percent_of_max_uses_the_full_context_as_denominator() {
+        let metrics = compute_context_window_metrics(
+            &demo_entries(),
+            1_000_000,
+            None,
+            None,
+            DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+            None,
+        );
+        let expected =
+            ((metrics.estimated_context_tokens as f32 / 1_000_000.0) * 100.0).round() as usize;
+        assert_eq!(metrics.percent_of_max, expected);
+        // The threshold-relative number is always the larger of the two
+        // (same numerator, smaller denominator) — they must not be conflated.
+        assert!(metrics.auto_compact_percent_of_threshold >= metrics.percent_of_max);
+    }
+
+    #[test]
+    fn metrics_deserialize_without_percent_of_max_for_old_payloads() {
+        let old = r#"{
+            "estimated_context_tokens": 170000,
+            "max_context_tokens": 1000000,
+            "remaining_context_tokens": 830000,
+            "estimated_system_prompt_tokens": 0,
+            "estimated_tool_tokens": 0,
+            "auto_compact_threshold_tokens": 820000,
+            "auto_compact_percent_of_threshold": 21,
+            "last_response_tokens_used": null
+        }"#;
+        let metrics: super::ContextWindowMetrics = serde_json::from_str(old).unwrap();
+        assert_eq!(metrics.percent_of_max, 0, "old payloads default to 0");
     }
 
     #[test]
