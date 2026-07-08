@@ -3,7 +3,7 @@
   import { copyFor } from '$lib/i18n';
   import { app, fetchProjects, deleteProject } from '$lib/stores/app.svelte';
   import { serverFetch } from '$lib/stores/connection.svelte';
-  import { ws, sendBuilderChatMessage, approveTool, rejectTool } from '$lib/stores/ws.svelte';
+  import { ws, sendBuilderChatMessage, approveTool, rejectTool, stopGeneration } from '$lib/stores/ws.svelte';
   import ChatPane from '$lib/components/chat/ChatPane.svelte';
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
   import { createBuilderDesignerController, createBuilderPreviewController } from '$lib/chat/builderController.svelte';
@@ -78,8 +78,8 @@
 
   let newStarter = $state('');
 
-  function applyAgentDraftPatch(targetForm: AgentDef, args: any) {
-    if (!args || typeof args !== 'object') return;
+  function applyAgentDraftPatch(targetForm: AgentDef, args: any): boolean {
+    if (!args || typeof args !== 'object') return false;
     let updated = false;
 
     if (typeof args.name === 'string') { targetForm.name = args.name; updated = true; }
@@ -101,14 +101,28 @@
       targetForm.knowledge = args.knowledge.filter((t: any) => typeof t === 'string');
       updated = true;
     }
-    if (updated) dirty = true;
+    if (updated) {
+      dirty = true;
+      // Keep the global copy fresh so the draft survives panel remounts.
+      ws.agentDraft = $state.snapshot(targetForm);
+    }
+    return updated;
   }
 
   $effect(() => {
-    if (slug) {
+    // Fresh builder state only when a DIFFERENT project's builder opens.
+    // Remounting the same project's panel (user visited another tab and came
+    // back) must RESUME: the draft form and designer chat used to die with
+    // the component ("el borrador se ha perdido", 2026-07-08).
+    if (slug && ws.builderSlug !== slug) {
+      ws.builderSlug = slug;
       ws.builderSessionId = crypto.randomUUID();
       ws.builderMessages = [];
       ws.builderGenerating = false;
+      ws.agentDraft = null;
+    } else if (slug && ws.agentDraft) {
+      form = { ...emptyAgentDef(), ...ws.agentDraft };
+      dirty = true;
     }
   });
 
@@ -126,10 +140,15 @@
     ws.onUpdateAgentDraft = (args) => applyAgentDraftPatch(form, args);
 
     return () => {
+      // Leaving the panel mid-generation must CANCEL the designer's stream:
+      // orphaned builder chunks used to fall through the router and print
+      // into the normal chat view (live finding 2026-07-08).
+      if (ws.builderGenerating) stopGeneration();
+      // Detach the callback but PRESERVE the builder session, chat and draft
+      // in the global store — the panel resumes them on remount (the reset
+      // happens only when a different project's builder opens).
       ws.onUpdateAgentDraft = null;
-      ws.builderSessionId = null;
-      ws.builderMessages = [];
-      ws.builderGenerating = false;
+      ws.agentDraft = $state.snapshot(form);
     };
   });
 
@@ -224,6 +243,7 @@
         return;
       }
       dirty = false;
+      ws.agentDraft = null; // saved — nothing left to resume
       await fetchProjects();
       await loadAgentList();
       if (selectedTab.kind === 'new') {
@@ -236,7 +256,11 @@
     }
   }
 
-  function markDirty() { dirty = true; }
+  function markDirty() {
+    dirty = true;
+    // Manual edits survive panel remounts too, same as designer patches.
+    ws.agentDraft = $state.snapshot(form);
+  }
 
   function addConversationStarter() {
     const text = newStarter.trim();

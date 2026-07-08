@@ -24,8 +24,16 @@ export const ws = $state({
   status: 'idle' as WsStatus,
   builderSessionId: null as string | null,
   builderMessages: [] as ChatMessage[],
+  /// Which project slug the current builder session/draft belongs to. Lets the
+  /// panel RESUME (instead of restart) when it remounts after the user visits
+  /// another tab — the draft form used to be component-local state and died
+  /// with the component (live finding 2026-07-08: "el borrador se ha perdido").
+  builderSlug: null as string | null,
+  /// The in-progress agent draft form, survives panel remounts. Cleared on
+  /// save or when a different project's builder opens.
+  agentDraft: null as any | null,
   builderGenerating: false,
-  onUpdateAgentDraft: null as ((args: any) => void) | null,
+  onUpdateAgentDraft: null as ((args: any) => boolean) | null,
 });
 
 let _socket: WebSocket | null = null;
@@ -1049,14 +1057,17 @@ function handleMessage(msg: Record<string, unknown>): void {
         
         if (msg.name === 'update_agent_draft') {
           const args = msg.args as any;
-          if (args) {
-            ws.onUpdateAgentDraft?.(args);
-          }
+          const applied = args ? (ws.onUpdateAgentDraft?.(args) ?? false) : false;
+          // An empty/unrecognized call must FAIL loudly: answering success to
+          // `{}` taught the model nothing and it looped re-calling the tool
+          // every ~2s (live finding 2026-07-08, aura logs: 4× keys=[]).
           sendSocketMessage({
             type: 'tool_result',
             id: msg.id,
-            output: 'Agent draft updated.',
-            is_error: false,
+            output: applied
+              ? 'Agent draft updated.'
+              : 'No recognized fields — nothing was updated. Pass at least one of: name, description, instructions, recommended_model, tools_blocked, conversation_starters, knowledge. Send the ACTUAL values in this same call.',
+            is_error: !applied,
             approval_origin: 'builder',
             session_id: msgSessionId ?? ws.builderSessionId ?? '',
           });
