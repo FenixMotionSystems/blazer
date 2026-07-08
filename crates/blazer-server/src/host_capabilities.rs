@@ -154,10 +154,20 @@ fn available_host_tools_json(
     let restrict_web_chat =
         matches!(surface, ClientSurface::Web) && workload == PromptWorkload::Chat;
     let tools = if restrict_web_chat {
-        // Web chat: no oracle (requires interactive agent session)
+        // Web chat: no oracle (requires interactive agent session). File tools
+        // are path-confined by HostPathPolicy (write_roots = repo/artifacts/
+        // scratch/logs; attachments stay read-only), and the runner workspace
+        // is volume-shared into this container at the same /workspaces path —
+        // so write_file/edit_file give a direct, structured way to create and
+        // patch workspace files without going through bash heredocs in
+        // workspace_exec. Mirror: system_prompt.rs `should_expose_in_prompt`.
         vec![
             ToolType::ReadFile,
+            ToolType::WriteFile,
+            ToolType::EditFile,
             ToolType::ListDir,
+            ToolType::Grep,
+            ToolType::Glob,
             ToolType::WorkspaceExec,
             ToolType::WorkspacePersist,
             ToolType::WorkspaceManage,
@@ -826,7 +836,7 @@ pub fn build_host_capabilities_manifest(
                 "lifecycle": "This workspace is EPHEMERAL — it is garbage-collected when idle. If it turns out reusable (configured repo, installed toolchain, useful state), propose keeping it to the user, then call workspace_persist(name?) — the approval prompt is their accept. When you persist, first bring WORKSPACE.md (the workspace's skill doc) up to date so it reflects the kept state, and also save a short reusable recipe with skill_write(category='workspace') describing what it's for and its setup steps.",
                 "switching": "This is the session's BASIC workspace, for simple stuff. For something more involved, switch with workspace_manage: action='list' shows the cooked templates and any promoted workspaces (with status: idle / in_use / executing); action='attach' template=<id> spins up a fresh cooked workspace and switches to it; action='attach' workspace_id=<id> joins an existing promoted one; action='reset' returns here. Switches take effect on your NEXT turn. Promote a workspace with workspace_persist so other sessions can see and attach it.",
                 "heavyToolsNote": "Heavy/specialised tools (LaTeX, KiCad/EDA, FreeCAD/OpenSCAD CAD) are not preinstalled; they are separate ephemeral recipes — mention them to the user rather than trying to apt-install inside the jail (the system is read-only there).",
-                "readTools": "read_file/list_dir/grep target uploaded attachments on the server, NOT this workspace. To read or search the cloned code, always use workspace_exec (cat/ls/rg/bat/tree).",
+                "fileTools": "read_file/write_file/edit_file/list_dir/grep/glob operate DIRECTLY on this workspace (it is volume-shared with the host at the same path) and are confined to its dirs. PREFER them over bash heredocs in workspace_exec for creating, patching and searching files — use workspace_exec for running programs (compilers, interpreters, converters). Uploaded attachments are read-only.",
                 // The workspace's own skill document — treat it like a SKILL.md.
                 "skill": {
                     "file": "WORKSPACE.md",

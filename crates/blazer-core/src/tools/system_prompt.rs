@@ -79,7 +79,11 @@ fn should_expose_in_prompt(
                 | ToolType::CanvasEdit
                 | ToolType::UpdateAgentDraft
                 | ToolType::ReadFile
+                | ToolType::WriteFile
+                | ToolType::EditFile
                 | ToolType::ListDir
+                | ToolType::Grep
+                | ToolType::Glob
                 | ToolType::WorkspaceExec
                 | ToolType::WorkspacePersist
                 | ToolType::WorkspaceManage
@@ -401,6 +405,8 @@ mod tests {
             "runtime": { "surface": "web", "workload": "chat" },
             "tools": { "available": [
                 {"id": "read_file"}, {"id": "list_dir"},
+                {"id": "write_file"}, {"id": "edit_file"},
+                {"id": "grep"}, {"id": "glob"},
                 {"id": "workspace_exec"}, {"id": "workspace_persist"},
                 {"id": "workspace_manage"}, {"id": "artifact_list"},
                 {"id": "artifact_read"}, {"id": "artifact_publish"},
@@ -422,7 +428,11 @@ mod tests {
             ToolType::ArtifactRead,
             ToolType::ArtifactPublish,
             ToolType::ReadFile,
+            ToolType::WriteFile,
+            ToolType::EditFile,
             ToolType::ListDir,
+            ToolType::Grep,
+            ToolType::Glob,
             ToolType::AskUser,
             ToolType::MemorySave,
             ToolType::SkillWrite,
