@@ -9,6 +9,15 @@ use regex::RegexBuilder;
 impl App {
     pub(super) fn open_session_picker(&mut self) -> String {
         let sessions_dir = Self::local_sessions_dir();
+        // Heal "Blazer Session" entries whose generated title only made it to
+        // the .jsonl (broken-apply era): the auto-namer skips them forever
+        // (session_has_generated_meta), so the index is repaired here instead.
+        // Cheap when healthy — only default-titled entries read their jsonl.
+        if let Ok(repaired) = blazer_core::reconcile_index_titles_from_meta(&sessions_dir) {
+            if repaired > 0 {
+                tracing::info!(repaired, "adopted jsonl titles into default-titled index entries");
+            }
+        }
         match blazer_core::load_session_index_in_dir(&sessions_dir) {
             Ok(mut entries) => {
                 entries.sort_by(|a, b| b.last_updated.cmp(&a.last_updated));

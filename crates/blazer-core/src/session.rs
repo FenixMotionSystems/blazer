@@ -588,6 +588,70 @@ pub fn load_session_index_in_dir(
     Ok(serde_json::from_str(&data).unwrap_or_default())
 }
 
+/// One-shot repair for sessions whose auto-generated title never reached the
+/// index (the broken-apply era, pre 2026-07-02): the .jsonl carries a real
+/// `SessionMeta` title, but the index entry still shows a default/empty one —
+/// and `session_has_generated_meta()` makes the auto-namer skip those sessions
+/// forever, so they can never heal on their own. Adopts the newest sanitizable
+/// jsonl title (and preview, if the index has none) into every index entry
+/// lacking a real title. Returns the number of repaired entries. Cheap when
+/// healthy (only default-titled entries read their jsonl).
+pub fn reconcile_index_titles_from_meta(base_dir: impl AsRef<Path>) -> anyhow::Result<usize> {
+    let base_dir = base_dir.as_ref();
+    let index_path = base_dir.join("index.json");
+    if !index_path.exists() {
+        return Ok(0);
+    }
+    let data = std::fs::read_to_string(&index_path)?;
+    let mut entries: Vec<SessionIndexEntry> = serde_json::from_str(&data).unwrap_or_default();
+    let mut repaired = 0usize;
+    for entry in entries.iter_mut() {
+        let has_real_title = entry
+            .title
+            .as_deref()
+            .and_then(sanitize_session_title)
+            .is_some();
+        if has_real_title {
+            continue;
+        }
+        let path = session_file_path(base_dir, &entry.id);
+        if !path.exists() {
+            continue;
+        }
+        let Ok(jsonl_entries) = load_entries_from_path(&path) else {
+            continue;
+        };
+        let mut title = None;
+        let mut preview = None;
+        for e in &jsonl_entries {
+            if let SessionEntry::SessionMeta {
+                title: t,
+                preview: p,
+                ..
+            } = e
+            {
+                if let Some(t) = t.as_deref().and_then(sanitize_session_title) {
+                    title = Some(t);
+                }
+                if let Some(p) = p.as_deref().and_then(sanitize_session_preview) {
+                    preview = Some(p);
+                }
+            }
+        }
+        if let Some(title) = title {
+            entry.title = Some(title);
+            if entry.preview.is_none() {
+                entry.preview = preview;
+            }
+            repaired += 1;
+        }
+    }
+    if repaired > 0 {
+        write_index_atomic(&index_path, &entries)?;
+    }
+    Ok(repaired)
+}
+
 /// Returns sessions for the given project directory (exact match).
 pub fn sessions_for_project(project_dir: &str) -> anyhow::Result<Vec<SessionIndexEntry>> {
     Ok(load_session_index()?
@@ -1799,6 +1863,94 @@ fn truncate(content: &str, max_chars: usize) -> String {
             .collect::<String>()
             .trim()
     )
+}
+
+#[cfg(test)]
+mod index_title_reconcile_tests {
+    use super::*;
+
+    fn tmp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("blazer-reconcile-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_session_with_meta(dir: &Path, id: &str, title: &str) {
+        let path = session_file_path(dir, id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let meta = serde_json::to_string(&SessionEntry::SessionMeta {
+            title: Some(title.to_string()),
+            preview: Some("un preview real".into()),
+            mode: None,
+            ephemeral: None,
+            title_locked: None,
+            ts: "2026-07-01T00:00:00Z".into(),
+        })
+        .unwrap();
+        std::fs::write(&path, format!("{meta}\n")).unwrap();
+    }
+
+    fn index_entry(id: &str, title: Option<&str>) -> SessionIndexEntry {
+        SessionIndexEntry {
+            id: id.to_string(),
+            title: title.map(str::to_string),
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            created_at: "2026-07-01T00:00:00Z".into(),
+            last_updated: "2026-07-01T00:00:00Z".into(),
+        }
+    }
+
+    // Sessions named during the broken-apply era have a real SessionMeta title
+    // in the .jsonl but a default title in the index — and because
+    // session_has_generated_meta() sees the jsonl meta, the auto-namer skips
+    // them FOREVER. The reconcile adopts the jsonl title into the index.
+    #[test]
+    fn adopts_jsonl_meta_title_into_default_titled_index_entries() {
+        let dir = tmp_dir();
+        write_session_with_meta(&dir, "poisoned", "Diseño del hypercar");
+        write_session_with_meta(&dir, "healthy", "Título que no debe usarse");
+        let index = vec![
+            index_entry("poisoned", Some("Blazer Session")),
+            index_entry("healthy", Some("Título correcto existente")),
+        ];
+        std::fs::write(
+            dir.join("index.json"),
+            serde_json::to_string(&index).unwrap(),
+        )
+        .unwrap();
+
+        let repaired = reconcile_index_titles_from_meta(&dir).unwrap();
+
+        assert_eq!(repaired, 1, "only the poisoned entry needs repair");
+        let after = load_session_index_in_dir(&dir).unwrap();
+        let poisoned = after.iter().find(|e| e.id == "poisoned").unwrap();
+        assert_eq!(poisoned.title.as_deref(), Some("Diseño del hypercar"));
+        assert_eq!(poisoned.preview.as_deref(), Some("un preview real"));
+        let healthy = after.iter().find(|e| e.id == "healthy").unwrap();
+        assert_eq!(
+            healthy.title.as_deref(),
+            Some("Título correcto existente"),
+            "entries with a real title must not be touched"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn noop_when_nothing_to_repair_or_index_missing() {
+        let dir = tmp_dir();
+        assert_eq!(reconcile_index_titles_from_meta(&dir).unwrap(), 0);
+        // Entry with default title but no jsonl meta either: left alone.
+        let index = vec![index_entry("no-meta", Some("Blazer Session"))];
+        std::fs::write(
+            dir.join("index.json"),
+            serde_json::to_string(&index).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reconcile_index_titles_from_meta(&dir).unwrap(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(test)]

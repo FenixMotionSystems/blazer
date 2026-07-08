@@ -880,6 +880,24 @@ async fn main() -> Result<()> {
                 Ok(_) => {}
                 Err(e) => warn!("Session pruning failed: {}", e),
             }
+            // Heal index entries whose generated title only made it to the
+            // .jsonl (broken-apply era): the auto-namer skips them forever,
+            // so adopt the jsonl title into every surface's index once here.
+            if let Some(surfaces_root) = sess_dir.parent() {
+                if let Ok(entries) = std::fs::read_dir(surfaces_root) {
+                    for surface in entries.flatten().filter(|e| e.path().is_dir()) {
+                        match blazer_core::reconcile_index_titles_from_meta(surface.path()) {
+                            Ok(n) if n > 0 => info!(
+                                "Session title repair: adopted {} jsonl titles in {}",
+                                n,
+                                surface.path().display()
+                            ),
+                            Ok(_) => {}
+                            Err(e) => warn!("Session title repair failed: {}", e),
+                        }
+                    }
+                }
+            }
         });
     }
 
