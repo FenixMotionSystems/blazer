@@ -192,7 +192,14 @@ mod tests {
     // parameterized ones must interpolate their argument.
     #[test]
     fn migrated_system_message_keys_resolve_in_both_languages() {
-        let simple = ["user-question-need-answer", "context-command-usage", "effort-none-match-filter"];
+        let simple = [
+            "user-question-need-answer",
+            "context-command-usage",
+            "effort-none-match-filter",
+            "server-routes-header",
+            "route-not-configured",
+            "server-routes-unavailable",
+        ];
         let with_arg: [(&str, &str); 3] = [
             ("user-question-from-agent", "question"),
             ("mode-changed-to", "mode"),

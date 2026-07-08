@@ -148,6 +148,65 @@ impl App {
                             }
                         }
                     }
+                    ("server", Some("routes")) => {
+                        // A2 parity: show the server's full workload routing
+                        // (agent/title/vision/oracle/ocr/fim/embeddings) — the
+                        // TUI used to discard all of it on deserialize.
+                        let server_url = Self::resolved_server_url();
+                        match Self::fetch_server_backend_state(&server_url) {
+                            Ok(state) => {
+                                self.update_server_backend_cache(state.clone());
+                                match state.routes {
+                                    Some(routes) => {
+                                        let fmt = |name: &str,
+                                                   route: &Option<ServerBackendRouteView>|
+                                         -> String {
+                                            match route {
+                                                Some(r) => {
+                                                    let model = r
+                                                        .model
+                                                        .as_deref()
+                                                        .filter(|m| !m.trim().is_empty())
+                                                        .map(|m| format!(" ({m})"))
+                                                        .unwrap_or_default();
+                                                    let pinned = if r.configured_provider_id.is_some()
+                                                    {
+                                                        ""
+                                                    } else {
+                                                        " · fallback=agent"
+                                                    };
+                                                    format!(
+                                                        "  {name:<11} → {}{model}{pinned}",
+                                                        r.provider_id
+                                                    )
+                                                }
+                                                None => {
+                                                    let none = tr!(self, "route-not-configured");
+                                                    format!("  {name:<11} → {none}")
+                                                }
+                                            }
+                                        };
+                                        let header = tr!(self, "server-routes-header").into_owned();
+                                        [
+                                            header,
+                                            fmt("agent", &routes.agent),
+                                            fmt("title", &routes.title),
+                                            fmt("vision", &routes.vision),
+                                            fmt("oracle", &routes.oracle),
+                                            fmt("ocr", &routes.ocr),
+                                            fmt("fim", &routes.fim),
+                                            fmt("embeddings", &routes.embeddings),
+                                        ]
+                                        .join("\n")
+                                    }
+                                    None => tr!(self, "server-routes-unavailable").into_owned(),
+                                }
+                            }
+                            Err(error) => {
+                                format!("No se pudo leer el estado del server: {}", error)
+                            }
+                        }
+                    }
                     ("server", Some("oracle")) => {
                         let server_url = Self::resolved_server_url();
                         let oracle_id = parts.get(2).copied();

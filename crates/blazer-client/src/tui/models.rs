@@ -215,6 +215,45 @@ impl ServerBackendProviderView {
     }
 }
 
+/// One workload route as the server reports it (A2 parity: mirror of the
+/// server's `BackendRouteView`, minus fields the TUI has no use for yet).
+#[derive(Clone, Deserialize, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerBackendRouteView {
+    #[serde(default)]
+    pub route: String,
+    #[serde(default)]
+    pub configured_provider_id: Option<String>,
+    #[serde(default)]
+    pub provider_id: String,
+    #[serde(default)]
+    pub provider_label: String,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// The server's full workload routing table (`BackendRoutesView`). Every route
+/// is optional so payloads from older servers keep deserializing.
+#[derive(Clone, Deserialize, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerBackendRoutesView {
+    #[serde(default)]
+    pub agent: Option<ServerBackendRouteView>,
+    #[serde(default)]
+    pub fim: Option<ServerBackendRouteView>,
+    #[serde(default)]
+    pub vision: Option<ServerBackendRouteView>,
+    #[serde(default)]
+    pub oracle: Option<ServerBackendRouteView>,
+    #[serde(default)]
+    pub ocr: Option<ServerBackendRouteView>,
+    #[serde(default)]
+    pub title: Option<ServerBackendRouteView>,
+    /// Dedicated embeddings (RAG) route — absent when not configured.
+    #[serde(default)]
+    pub embeddings: Option<ServerBackendRouteView>,
+}
+
 #[derive(Clone, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerBackendStateView {
@@ -231,6 +270,21 @@ pub struct ServerBackendStateView {
     pub configured_oracle_provider_id: Option<String>,
     #[serde(default)]
     pub configured_ocr_provider_id: Option<String>,
+    // A2 parity: these used to be silently discarded by Deserialize.
+    #[serde(default)]
+    pub configured_title_provider_id: Option<String>,
+    #[serde(default)]
+    pub configured_fim_model: Option<String>,
+    #[serde(default)]
+    pub configured_vision_model: Option<String>,
+    #[serde(default)]
+    pub configured_oracle_model: Option<String>,
+    #[serde(default)]
+    pub configured_ocr_model: Option<String>,
+    #[serde(default)]
+    pub configured_title_model: Option<String>,
+    #[serde(default)]
+    pub routes: Option<ServerBackendRoutesView>,
     pub providers: Vec<ServerBackendProviderView>,
 }
 
@@ -431,6 +485,60 @@ pub enum ClickAction {
 
 #[cfg(test)]
 mod tests {
+    // A2 parity: the server's BackendStateView sends the full workload routing
+    // (title route, per-workload configured models, embeddings) — the TUI's
+    // Deserialize used to silently DISCARD all of it, so none of these could
+    // ever be shown. This pins that a real server payload arrives intact.
+    #[test]
+    fn backend_state_view_keeps_title_route_models_and_embeddings() {
+        let payload = serde_json::json!({
+            "activeProviderId": "local",
+            "activeProviderLabel": "Local",
+            "activeProviderKind": "openai",
+            "activeModel": "ornith-1.0-35b",
+            "configuredTitleProviderId": "gemma-title",
+            "configuredVisionModel": "gemma4-e4b",
+            "configuredTitleModel": "gemma-title-270m",
+            "routes": {
+                "agent": {"route": "agent", "providerId": "local", "providerLabel": "Local",
+                           "providerKind": "openai", "baseUrl": "http://x", "model": "ornith-1.0-35b",
+                           "visionSupported": true, "configuredProviderId": null},
+                "title": {"route": "title", "providerId": "gemma-title", "providerLabel": "Gemma Title",
+                           "providerKind": "openai", "baseUrl": "http://y", "model": "gemma-title-270m",
+                           "visionSupported": false, "configuredProviderId": "gemma-title"},
+                "embeddings": {"route": "embeddings", "providerId": "granite-embed",
+                           "providerLabel": "Granite", "providerKind": "openai", "baseUrl": "http://z",
+                           "model": null, "visionSupported": false, "configuredProviderId": "granite-embed"}
+            },
+            "providers": []
+        });
+        let state: super::ServerBackendStateView = serde_json::from_value(payload).unwrap();
+        assert_eq!(state.configured_title_provider_id.as_deref(), Some("gemma-title"));
+        assert_eq!(state.configured_vision_model.as_deref(), Some("gemma4-e4b"));
+        assert_eq!(state.configured_title_model.as_deref(), Some("gemma-title-270m"));
+        let routes = state.routes.expect("routes must not be discarded");
+        assert_eq!(routes.title.as_ref().unwrap().provider_id, "gemma-title");
+        assert_eq!(
+            routes.embeddings.as_ref().unwrap().provider_id,
+            "granite-embed"
+        );
+        assert_eq!(routes.agent.as_ref().unwrap().model.as_deref(), Some("ornith-1.0-35b"));
+    }
+
+    // Older servers without these fields must keep deserializing.
+    #[test]
+    fn backend_state_view_tolerates_old_servers() {
+        let payload = serde_json::json!({
+            "activeProviderId": "local",
+            "activeProviderLabel": "Local",
+            "activeModel": null,
+            "providers": []
+        });
+        let state: super::ServerBackendStateView = serde_json::from_value(payload).unwrap();
+        assert!(state.routes.is_none());
+        assert!(state.configured_title_provider_id.is_none());
+    }
+
     #[test]
     fn legacy_workspace_max_context_is_ignored_not_error() {
         let toml = r#"

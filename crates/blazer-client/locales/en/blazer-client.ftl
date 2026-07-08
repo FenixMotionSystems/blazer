@@ -630,6 +630,9 @@ context-command-usage = Usage: /context <tokens>  |  /context clear
 effort-none-match-filter = No efforts match the current filter.
 mode-changed-to = Mode changed to: { $mode }
 goal-activated = 🎯 Goal set: { $objective }
+server-routes-header = Server workload routes:
+route-not-configured = not configured
+server-routes-unavailable = The server does not expose routes (old version) — update blazer-server.
 
 # ==============================================================================
 # Slash command descriptions (command menu)
