@@ -1755,4 +1755,78 @@ mod scroll_bottom_tests {
             "streaming content appended to last message must be visible"
         );
     }
+
+    // Direct regression lock for the windowed-render optimization: after a
+    // first draw warms the cache, a SECOND draw must exercise the cache-HIT
+    // path for at least one earlier message (Pass 1 skips building it, Pass
+    // 2 rebuilds it only because it's on-screen) and still land with the
+    // tail marker visible pinned to the bottom. This is exactly the
+    // scenario the previous attempt broke: cache hits must not desync
+    // `total_visual_lines` from what's actually drawn.
+    #[test]
+    fn second_draw_exercises_cache_hit_and_still_shows_tail_pinned_to_bottom() {
+        let mut app = App::default();
+        if let Some(s) = app.active_session_mut() {
+            for i in 0..30 {
+                s.messages.push(ChatMessage {
+                    id: format!("hit{i}"),
+                    role: MessageRole::Assistant,
+                    content: format!("stable message body number {i} with a bit of text"),
+                    thinking: None,
+                    tools: vec![],
+                    attachments: vec![],
+                    timestamp: chrono::Utc::now(),
+                });
+            }
+            s.messages.push(ChatMessage {
+                id: "hit-last".into(),
+                role: MessageRole::Assistant,
+                content: "TAIL-MARKER-AFTER-CACHE-HIT".into(),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                timestamp: chrono::Utc::now(),
+            });
+            s.scroll_offset = usize::MAX;
+        }
+        let theme = Theme::default();
+        let backend = TestBackend::new(64, 12); // small viewport: only a few messages visible
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // First draw: cold cache, every cacheable message is a miss and gets stored.
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+            .unwrap();
+
+        // Confirm message 0 (far off-screen once pinned to the bottom of 31
+        // messages in a 12-row viewport) is now cached — this is the message
+        // whose cache-HIT path draw 2 must exercise.
+        let empty_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let msg0 = app.active_session().unwrap().messages[0].clone();
+        let show_thinking = app.active_session().unwrap().show_thinking;
+        let key0 = message_render_key(&msg0, 62, &empty_set, &empty_set, show_thinking);
+        assert!(
+            app.transcript_height_cache.get(&key0).is_some(),
+            "message 0 must be cached after the first draw"
+        );
+
+        // Second draw: still pinned to the bottom. Message 0's cache entry
+        // is now a HIT in Pass 1 (height only, no lines built) — this is the
+        // exact path the previous attempt's `continue` broke. The tail must
+        // still be reachable.
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            screen.contains("TAIL-MARKER-AFTER-CACHE-HIT"),
+            "the tail marker must still be visible pinned to the bottom on a draw that hits the cache for earlier messages"
+        );
+    }
 }
