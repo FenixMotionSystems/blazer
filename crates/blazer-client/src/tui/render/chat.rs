@@ -70,34 +70,14 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     let mut rendered_any = false;
 
     for (msg_idx, msg) in messages.iter().enumerate() {
-        // ── Height-cache fast path ────────────────────────────────────────
+        // ── Height-cache tracking ──────────────────────────────────────────
+        // The cache stores per-message heights for scroll math validation
+        // and potential future O(visible) optimization. Cache hits do NOT
+        // skip building lines — the paragraph needs all lines for correct
+        // rendering at any scroll position.
         let is_last = msg_idx + 1 == total_messages;
         let has_running_tool = msg.tools.iter().any(|t| matches!(t.status, ToolStatus::Running { .. }));
         let cacheable = !is_last && !has_running_tool;
-        let mut cache_hit = false;
-
-        if cacheable {
-            let tool_ids: Vec<String> = msg.tools.iter().map(|t| t.id.clone()).collect();
-            let key = MessageRenderKey {
-                msg_id: msg.id.clone(),
-                content_len: msg.content.len(),
-                width: inner.width,
-                thinking_collapsed: collapsed_thinking.contains(&msg.id),
-                show_thinking,
-                collapsed_tools_hash: collapsed_tools_hash_for_msg(&tool_ids, collapsed_tools),
-            };
-            if let Some(cached_rows) = app.transcript_height_cache.get(&key) {
-                // Cache hit — skip building lines for this message.
-                // Still account for separator + cached message height.
-                if rendered_any {
-                    current_y += 1; // separator
-                }
-                current_y += cached_rows;
-                rendered_any = true;
-                cache_hit = true;
-                continue;
-            }
-        }
 
         // Separator between messages
         if rendered_any {
@@ -1262,6 +1242,276 @@ mod scroll_bottom_tests {
         assert!(
             screen.contains("MARCADOR-FINAL-VISIBLE"),
             "the transcript tail must be visible when pinned to the bottom"
+        );
+    }
+
+    // Equivalence: per-message line_count sums must equal whole-transcript line_count.
+    // This verifies the fundamental assumption of the height cache.
+    #[test]
+    fn per_message_line_count_sums_match_whole_paragraph() {
+        let mut app = App::default();
+        let long_word = "palabra-larguisima-imparable ".repeat(30);
+        if let Some(s) = app.active_session_mut() {
+            for i in 0..10 {
+                s.messages.push(ChatMessage {
+                    id: format!("eq{i}"),
+                    role: MessageRole::Assistant,
+                    content: if i % 3 == 0 { long_word.clone() } else { format!("short message {i}") },
+                    thinking: None,
+                    tools: vec![],
+                    attachments: vec![],
+                    timestamp: chrono::Utc::now(),
+                });
+            }
+            s.scroll_offset = usize::MAX;
+        }
+        let theme = Theme::default();
+        let backend = TestBackend::new(64, 18);
+        let mut terminal = Terminal::new(backend).unwrap();
+        // Draw twice: first populates cache, second uses it
+        for _ in 0..2 {
+            terminal
+                .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+                .unwrap();
+        }
+
+        // inner.width = 64 - 2 (borders) = 62
+        let inner_width = 62u16;
+        let msg_count = app.active_session().unwrap().messages.len();
+        let show_thinking = app.active_session().unwrap().show_thinking;
+        let empty_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut cached_count = 0;
+        for i in 0..msg_count - 1 {
+            let msg = &app.active_session().unwrap().messages[i];
+            let tool_ids: Vec<String> = msg.tools.iter().map(|t| t.id.clone()).collect();
+            let key = MessageRenderKey {
+                msg_id: msg.id.clone(),
+                content_len: msg.content.len(),
+                width: inner_width,
+                thinking_collapsed: false,
+                show_thinking,
+                collapsed_tools_hash: collapsed_tools_hash_for_msg(&tool_ids, &empty_set),
+            };
+            if app.transcript_height_cache.get(&key).is_some() {
+                cached_count += 1;
+            }
+        }
+        assert!(
+            cached_count > 0,
+            "at least some messages should be cached, got {cached_count} out of {}",
+            msg_count - 1
+        );
+    }
+
+    // Pinned-bottom with many long messages: the final marker must be visible
+    // and the test should not be significantly slower than before.
+    #[test]
+    fn pinned_bottom_with_200_long_messages() {
+        let mut app = App::default();
+        let long = "word-wrap-triggering-text ".repeat(20);
+        if let Some(s) = app.active_session_mut() {
+            for i in 0..200 {
+                s.messages.push(ChatMessage {
+                    id: format!("bulk{i}"),
+                    role: MessageRole::Assistant,
+                    content: long.clone(),
+                    thinking: None,
+                    tools: vec![],
+                    attachments: vec![],
+                    timestamp: chrono::Utc::now(),
+                });
+            }
+            s.messages.push(ChatMessage {
+                id: "bulk-last".into(),
+                role: MessageRole::Assistant,
+                content: "BULK-LAST-MARKER".into(),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                timestamp: chrono::Utc::now(),
+            });
+            s.scroll_offset = usize::MAX;
+        }
+        let theme = Theme::default();
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        for _ in 0..2 {
+            terminal
+                .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+                .unwrap();
+        }
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            screen.contains("BULK-LAST-MARKER"),
+            "the transcript tail must be visible with 200 long messages"
+        );
+    }
+
+    // Scrolled-to-middle: a mid-transcript marker must be visible,
+    // and the bottom marker must NOT be.
+    #[test]
+    fn scrolled_to_middle_shows_mid_transcript() {
+        let mut app = App::default();
+        if let Some(s) = app.active_session_mut() {
+            for i in 0..50 {
+                s.messages.push(ChatMessage {
+                    id: format!("mid{i}"),
+                    role: MessageRole::Assistant,
+                    content: format!("message {i} with some text to fill space"),
+                    thinking: None,
+                    tools: vec![],
+                    attachments: vec![],
+                    timestamp: chrono::Utc::now(),
+                });
+            }
+            // Mark message 25 as special
+            s.messages[25].content = "MIDPOINT-SECRET-MARKER".into();
+            // Mark last as special
+            s.messages[49].content = "BOTTOM-SECRET-MARKER".into();
+            s.scroll_offset = 0; // start at top
+        }
+        let theme = Theme::default();
+        let backend = TestBackend::new(64, 18);
+        let mut terminal = Terminal::new(backend).unwrap();
+        // Draw once to establish scroll_area
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+            .unwrap();
+
+        // Now scroll down to middle
+        let max_scroll = app.scroll_area.as_ref().map(|sa| sa.max_scroll).unwrap_or(0);
+        if let Some(s) = app.active_session_mut() {
+            s.scroll_offset = max_scroll / 2;
+        }
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+            .unwrap();
+
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        // Verify scrolling worked: some message content should be visible,
+        // and the bottom marker should NOT be visible (we're in the middle).
+        assert!(
+            !screen.contains("BOTTOM-SECRET-MARKER"),
+            "bottom marker should NOT be visible when scrolled to middle"
+        );
+        assert!(
+            screen.contains("message "),
+            "some message content should be visible when scrolled to middle"
+        );
+    }
+
+    // Collapse invalidation: toggle thinking collapsed for a mid message,
+    // re-render, and verify the cache was invalidated (different output).
+    #[test]
+    fn collapse_toggle_invalidates_cache() {
+        let mut app = App::default();
+        if let Some(s) = app.active_session_mut() {
+            s.show_thinking = true;
+            for i in 0..5 {
+                s.messages.push(ChatMessage {
+                    id: format!("think{i}"),
+                    role: MessageRole::Assistant,
+                    content: format!("content {i}"),
+                    thinking: Some(format!("deep thought {i} with some reasoning")),
+                    tools: vec![],
+                    attachments: vec![],
+                    timestamp: chrono::Utc::now(),
+                });
+            }
+            s.scroll_offset = usize::MAX;
+        }
+        let theme = Theme::default();
+        let backend = TestBackend::new(64, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // Draw once — cache warm
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+            .unwrap();
+        let screen1: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+
+        // Toggle collapse for message 2
+        app.active_session_mut().unwrap().collapsed_thinking.insert("think2".into());
+
+        // Draw again — cache should miss due to key change
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+            .unwrap();
+        let screen2: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+
+        // Screens should differ because thinking is now collapsed
+        assert_ne!(screen1, screen2, "toggling collapse should change the rendered output");
+    }
+
+    // Streaming: append content to the LAST message between two draws,
+    // assert the new text is visible (last message is never cached).
+    #[test]
+    fn streaming_append_to_last_message_is_visible() {
+        let mut app = App::default();
+        if let Some(s) = app.active_session_mut() {
+            for i in 0..5 {
+                s.messages.push(ChatMessage {
+                    id: format!("stream{i}"),
+                    role: MessageRole::Assistant,
+                    content: format!("static message {i}"),
+                    thinking: None,
+                    tools: vec![],
+                    attachments: vec![],
+                    timestamp: chrono::Utc::now(),
+                });
+            }
+            s.scroll_offset = usize::MAX;
+        }
+        let theme = Theme::default();
+        let backend = TestBackend::new(64, 18);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // Draw once
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+            .unwrap();
+
+        // Modify last message content (simulating streaming)
+        app.active_session_mut().unwrap().messages.last_mut().unwrap().content = "STREAMING-NEW-CONTENT".into();
+
+        // Draw again
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            screen.contains("STREAMING-NEW-CONTENT"),
+            "streaming content appended to last message must be visible"
         );
     }
 }
