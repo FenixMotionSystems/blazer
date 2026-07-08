@@ -2,6 +2,7 @@
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
   import { conn, serverFetch } from '$lib/stores/connection.svelte';
+  import Dropdown from '$lib/components/ui/Dropdown.svelte';
 
   let {
     provider = $bindable(''),
@@ -74,8 +75,7 @@
     }
   }
 
-  function onSelectChange(event: Event) {
-    const v = (event.currentTarget as HTMLSelectElement).value;
+  function onSelectChange(v: string) {
     if (v === CUSTOM) {
       showCustom = true;
       value = '';
@@ -93,14 +93,17 @@
 <div class="mp-wrap">
   {#if displayModels.length > 0 && !showCustom}
     <div class="select-wrap">
-      <select class="finput fselect" value={selectValue} onchange={onSelectChange}>
-        {#each displayModels as model}
-          <option value={model}>
-            {model}{#if modelContext(model)} ({(modelContext(model)! / 1000).toFixed(0)}k){/if}
-          </option>
-        {/each}
-        <option value={CUSTOM}>{copy.custom}</option>
-      </select>
+      <Dropdown
+        options={[
+          ...displayModels.map(model => ({
+            value: model,
+            label: modelContext(model) ? `${model} (${(modelContext(model)! / 1000).toFixed(0)}k)` : model
+          })),
+          { value: CUSTOM, label: copy.custom }
+        ]}
+        value={selectValue}
+        onchange={onSelectChange}
+      />
     </div>
   {:else}
     <input

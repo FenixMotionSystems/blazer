@@ -8,6 +8,7 @@
     removeProvider,
   } from '$lib/stores/connection.svelte';
   import ProviderLogo from '../ProviderLogo.svelte';
+  import Dropdown from '$lib/components/ui/Dropdown.svelte';
 
   const copy = $derived(copyFor(app.locale));
 
@@ -251,11 +252,15 @@
     <div class="field">
       <label class="flabel" for="new-provider-source">{copy.source}</label>
       <div class="select-wrap">
-        <select id="new-provider-source" class="finput" bind:value={newProviderSource}>
-          <option value="local">{copy.sourceLocal}</option>
-          <option value="lan">{copy.sourceLan}</option>
-          <option value="cloud">{copy.sourceCloud}</option>
-        </select>
+        <Dropdown
+          options={[
+            { value: 'local', label: copy.sourceLocal },
+            { value: 'lan', label: copy.sourceLan },
+            { value: 'cloud', label: copy.sourceCloud }
+          ]}
+          value={newProviderSource}
+          onchange={(v) => newProviderSource = v as 'local' | 'lan' | 'cloud'}
+        />
       </div>
     </div>
 

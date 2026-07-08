@@ -12,6 +12,7 @@
     effectiveServerUrl,
   } from '$lib/stores/connection.svelte';
   import ModelPicker from './ModelPicker.svelte';
+  import Dropdown from '$lib/components/ui/Dropdown.svelte';
 
   const copy = $derived(copyFor(app.locale));
 
@@ -109,12 +110,6 @@
     titleProviderDraft = conn.backend?.configuredTitleProviderId ?? '';
     titleModelDraft = conn.backend?.configuredTitleModel ?? '';
   });
-
-  function onBackendModelPresetChange(event: Event) {
-    const value = (event.currentTarget as HTMLSelectElement).value;
-    if (value === BACKEND_CUSTOM_MODEL) return;
-    backendModelDraft = value;
-  }
 
   async function applyBackendSelection() {
     if (!backendProviderDraft) return;
@@ -345,13 +340,14 @@
   {#if conn.backend}
     <div class="field">
       <label class="flabel" for="backend-provider">Provider activo</label>
-      <select id="backend-provider" class="finput" bind:value={backendProviderDraft}>
-        {#each configuredBackendProviders as provider}
-          <option value={provider.id}>
-            {provider.label} · {provider.source}
-          </option>
-        {/each}
-      </select>
+      <Dropdown
+        options={configuredBackendProviders.map(provider => ({
+          value: provider.id,
+          label: `${provider.label} · ${provider.source}`
+        }))}
+        value={backendProviderDraft}
+        onchange={(v) => backendProviderDraft = v}
+      />
     </div>
 
     <div class="field">
@@ -359,17 +355,16 @@
       {#if selectedBackendModels.length > 0}
         <div class="preset-row">
           <div class="select-wrap">
-            <select
-              id="backend-model-preset"
-              class="finput fselect"
+            <Dropdown
+              options={[
+                ...selectedBackendModels.map(model => ({ value: model, label: model })),
+                { value: BACKEND_CUSTOM_MODEL, label: 'Custom / manual…' }
+              ]}
               value={backendModelPresetValue}
-              onchange={onBackendModelPresetChange}
-            >
-              {#each selectedBackendModels as model}
-                <option value={model}>{model}</option>
-              {/each}
-              <option value={BACKEND_CUSTOM_MODEL}>Custom / manual…</option>
-            </select>
+              onchange={(v) => {
+                if (v !== BACKEND_CUSTOM_MODEL) backendModelDraft = v;
+              }}
+            />
           </div>
           <button
             class="preset-btn"
@@ -429,14 +424,18 @@
     <div class="field">
       <label class="flabel" for="backend-engine">{copy.providerEngine}</label>
       <div class="select-wrap">
-        <select id="backend-engine" class="finput" bind:value={backendEngineDraft}>
-          <option value="openai_compat">OpenAI-compatible</option>
-          <option value="anthropic_compat">Anthropic-compatible</option>
-          <option value="ollama">Ollama</option>
-          <option value="llamacpp">llama.cpp</option>
-          <option value="lmstudio">LM Studio</option>
-          <option value="openrouter">OpenRouter</option>
-        </select>
+        <Dropdown
+          options={[
+            { value: 'openai_compat', label: 'OpenAI-compatible' },
+            { value: 'anthropic_compat', label: 'Anthropic-compatible' },
+            { value: 'ollama', label: 'Ollama' },
+            { value: 'llamacpp', label: 'llama.cpp' },
+            { value: 'lmstudio', label: 'LM Studio' },
+            { value: 'openrouter', label: 'OpenRouter' }
+          ]}
+          value={backendEngineDraft}
+          onchange={(v) => backendEngineDraft = v}
+        />
       </div>
     </div>
 
@@ -575,16 +574,17 @@
     <div class="field">
       <label class="flabel" for="oracle-provider-select">Provider</label>
       <div class="select-wrap">
-        <select
-          id="oracle-provider-select"
-          class="finput"
-          bind:value={oracleProviderDraft}
-        >
-          <option value="">{copy.disabled}</option>
-          {#each configuredBackendProviders as p}
-            <option value={p.id}>{p.label} ({p.id})</option>
-          {/each}
-        </select>
+        <Dropdown
+          options={[
+            { value: '', label: copy.disabled },
+            ...configuredBackendProviders.map(p => ({
+              value: p.id,
+              label: `${p.label} (${p.id})`
+            }))
+          ]}
+          value={oracleProviderDraft}
+          onchange={(v) => oracleProviderDraft = v}
+        />
       </div>
     </div>
     {#if oracleProviderDraft}
@@ -622,12 +622,17 @@
     <div class="field">
       <label class="flabel" for="vision-provider-select">{copy.pickModelForVision}</label>
       <div class="select-wrap">
-        <select id="vision-provider-select" class="finput" bind:value={visionProviderDraft}>
-          <option value="">{copy.autoUseAgent}</option>
-          {#each visionCapableProviders as p}
-            <option value={p.id}>{p.label} ({p.id})</option>
-          {/each}
-        </select>
+        <Dropdown
+          options={[
+            { value: '', label: copy.autoUseAgent },
+            ...visionCapableProviders.map(p => ({
+              value: p.id,
+              label: `${p.label} (${p.id})`
+            }))
+          ]}
+          value={visionProviderDraft}
+          onchange={(v) => visionProviderDraft = v}
+        />
       </div>
     </div>
     {#if visionProviderDraft}
@@ -644,12 +649,17 @@
     <div class="field">
       <label class="flabel" for="ocr-provider-select">{copy.pickModelForOcr}</label>
       <div class="select-wrap">
-        <select id="ocr-provider-select" class="finput" bind:value={ocrProviderDraft}>
-          <option value="">{copy.autoUseAgent}</option>
-          {#each configuredBackendProviders as p}
-            <option value={p.id}>{p.label} ({p.id})</option>
-          {/each}
-        </select>
+        <Dropdown
+          options={[
+            { value: '', label: copy.autoUseAgent },
+            ...configuredBackendProviders.map(p => ({
+              value: p.id,
+              label: `${p.label} (${p.id})`
+            }))
+          ]}
+          value={ocrProviderDraft}
+          onchange={(v) => ocrProviderDraft = v}
+        />
       </div>
     </div>
     {#if ocrProviderDraft}
@@ -666,12 +676,17 @@
     <div class="field">
       <label class="flabel" for="title-provider-select">{copy.pickModelForTitle}</label>
       <div class="select-wrap">
-        <select id="title-provider-select" class="finput" bind:value={titleProviderDraft}>
-          <option value="">{copy.autoUseAgent}</option>
-          {#each configuredBackendProviders as p}
-            <option value={p.id}>{p.label} ({p.id})</option>
-          {/each}
-        </select>
+        <Dropdown
+          options={[
+            { value: '', label: copy.autoUseAgent },
+            ...configuredBackendProviders.map(p => ({
+              value: p.id,
+              label: `${p.label} (${p.id})`
+            }))
+          ]}
+          value={titleProviderDraft}
+          onchange={(v) => titleProviderDraft = v}
+        />
       </div>
     </div>
     {#if titleProviderDraft}

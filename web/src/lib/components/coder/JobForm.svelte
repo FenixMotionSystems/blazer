@@ -5,6 +5,7 @@
   import { onMount } from 'svelte';
   import { copyFor } from '$lib/i18n';
   import type { AttachType, Attachment } from '$lib/types';
+  import Dropdown from '$lib/components/ui/Dropdown.svelte';
 
   const copy = $derived(copyFor(app.locale));
 
@@ -274,11 +275,11 @@
     <div class="field">
       <label class="flabel">{copy.repository}</label>
       {#if app.githubRepos.length > 0}
-        <select class="finput" bind:value={repo}>
-          {#each app.githubRepos as r}
-            <option value={r}>{r}</option>
-          {/each}
-        </select>
+        <Dropdown
+          options={app.githubRepos.map(r => ({ value: r, label: r }))}
+          value={repo}
+          onchange={(v) => repo = v}
+        />
       {:else}
         <input class="finput" bind:value={repo} placeholder="github.com/user/repo" />
       {/if}
@@ -289,11 +290,11 @@
         <span class="flabel-hint">{copy.baseBranchHint} {branch}-coder</span>
       </label>
       {#if app.githubBranches.length > 0}
-        <select class="finput" bind:value={branch}>
-          {#each app.githubBranches as b}
-            <option value={b}>{b}</option>
-          {/each}
-        </select>
+        <Dropdown
+          options={app.githubBranches.map(b => ({ value: b, label: b }))}
+          value={branch}
+          onchange={(v) => branch = v}
+        />
       {:else}
         <input class="finput" bind:value={branch} placeholder="main" />
       {/if}
@@ -305,21 +306,23 @@
   <div class="row-grid" style="margin-top: 10px">
     <div class="field">
       <label class="flabel">{copy.providerOptional}</label>
-      <select class="finput" bind:value={providerId}>
-        <option value={undefined}>{copy.serverDefault}</option>
-        {#each backendProviders as p}
-          <option value={p.id}>{p.label}</option>
-        {/each}
-      </select>
+      <Dropdown
+        options={[
+          { value: '', label: copy.serverDefault },
+          ...backendProviders.map(p => ({ value: p.id, label: p.label }))
+        ]}
+        value={providerId ?? ''}
+        onchange={(v) => providerId = v || undefined}
+      />
     </div>
     <div class="field">
       <label class="flabel">{copy.model}</label>
       {#if availableModels.length > 0}
-        <select class="finput" bind:value={model}>
-          {#each availableModels as m}
-            <option value={m}>{formatModelLabel(m)}</option>
-          {/each}
-        </select>
+        <Dropdown
+          options={availableModels.map(m => ({ value: m, label: formatModelLabel(m) }))}
+          value={model}
+          onchange={(v) => model = v}
+        />
       {:else}
         <input class="finput" bind:value={model} placeholder="e.g. gpt-4o, qwen3:35b" />
       {/if}
