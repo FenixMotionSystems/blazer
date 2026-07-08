@@ -1,4 +1,5 @@
 pub mod chat;
+pub mod height_cache;
 pub mod input;
 pub mod splash;
 pub mod subagents;

@@ -373,6 +373,9 @@ pub struct App {
         tokio::sync::mpsc::UnboundedSender<std::result::Result<ServerBackendStateView, String>>,
     >,
     pub(crate) refreshing_backend: bool,
+
+    // --- Windowed transcript render cache ---
+    pub(crate) transcript_height_cache: crate::tui::render::height_cache::TranscriptHeightCache,
 }
 
 /// Resolve the project root for the current working directory and render it as
@@ -491,6 +494,7 @@ impl Default for App {
             cached_system_prompt_session_mode: None,
             backend_refresh_tx: None,
             refreshing_backend: false,
+            transcript_height_cache: crate::tui::render::height_cache::TranscriptHeightCache::default(),
         }
     }
 }
