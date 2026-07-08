@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 /// Key that fully describes a message's render inputs for cache purposes.
 /// A cached height is valid only when ALL fields match.
@@ -10,6 +11,23 @@ pub struct MessageRenderKey {
     pub thinking_collapsed: bool,
     pub show_thinking: bool,
     pub collapsed_tools_hash: u64,
+}
+
+/// Compute a hash of the collapsed tool IDs for a given message.
+/// This is used as part of the cache key to detect when a tool fold changes.
+pub fn collapsed_tools_hash_for_msg(
+    tool_ids: &[String],
+    collapsed_tools: &std::collections::HashSet<String>,
+) -> u64 {
+    use std::collections::BTreeSet;
+    let relevant: BTreeSet<&str> = tool_ids
+        .iter()
+        .filter(|id| collapsed_tools.contains(id.as_str()))
+        .map(|s| s.as_str())
+        .collect();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    relevant.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Per-message height cache. Maps msg_id → (key, rows).

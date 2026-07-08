@@ -5,6 +5,7 @@ use crate::tui::messages::{
     visual_height_of,
 };
 use crate::tui::models::*;
+use crate::tui::render::height_cache::{collapsed_tools_hash_for_msg, MessageRenderKey};
 use crate::tui::render::utils::format_tool_args_summary;
 use crate::tui::theme::Theme;
 use crate::tui::utils::*;
@@ -64,15 +65,51 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     let deny_input = app.deny_input.clone();
     let deny_input_cursor = app.deny_input_cursor;
 
-    for msg in messages {
+    let show_thinking = session.map_or(false, |s| s.show_thinking);
+    let total_messages = messages.len();
+    let mut rendered_any = false;
+
+    for (msg_idx, msg) in messages.iter().enumerate() {
+        // ── Height-cache fast path ────────────────────────────────────────
+        let is_last = msg_idx + 1 == total_messages;
+        let has_running_tool = msg.tools.iter().any(|t| matches!(t.status, ToolStatus::Running { .. }));
+        let cacheable = !is_last && !has_running_tool;
+        let mut cache_hit = false;
+
+        if cacheable {
+            let tool_ids: Vec<String> = msg.tools.iter().map(|t| t.id.clone()).collect();
+            let key = MessageRenderKey {
+                msg_id: msg.id.clone(),
+                content_len: msg.content.len(),
+                width: inner.width,
+                thinking_collapsed: collapsed_thinking.contains(&msg.id),
+                show_thinking,
+                collapsed_tools_hash: collapsed_tools_hash_for_msg(&tool_ids, collapsed_tools),
+            };
+            if let Some(cached_rows) = app.transcript_height_cache.get(&key) {
+                // Cache hit — skip building lines for this message.
+                // Still account for separator + cached message height.
+                if rendered_any {
+                    current_y += 1; // separator
+                }
+                current_y += cached_rows;
+                rendered_any = true;
+                cache_hit = true;
+                continue;
+            }
+        }
+
         // Separator between messages
-        if !lines.is_empty() {
+        if rendered_any {
             lines.push(Line::from(Span::styled(
                 "─".repeat(inner.width as usize),
                 Style::default().fg(theme.bg_alt),
             )));
             current_y += 1;
         }
+
+        // Track start position for height measurement
+        let msg_start_y = current_y;
 
         let is_user = matches!(msg.role, MessageRole::User);
         let is_assistant = matches!(msg.role, MessageRole::Assistant);
@@ -539,7 +576,26 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             current_y += visual_height_of(&chip_line, inner.width as usize);
             lines.push(chip_line);
         }
+
+        // Mark rendered and cache the height for this message
+        rendered_any = true;
+        if cacheable {
+            let msg_height = current_y - msg_start_y;
+            let tool_ids: Vec<String> = msg.tools.iter().map(|t| t.id.clone()).collect();
+            let key = MessageRenderKey {
+                msg_id: msg.id.clone(),
+                content_len: msg.content.len(),
+                width: inner.width,
+                thinking_collapsed: collapsed_thinking.contains(&msg.id),
+                show_thinking,
+                collapsed_tools_hash: collapsed_tools_hash_for_msg(&tool_ids, collapsed_tools),
+            };
+            app.transcript_height_cache.put(key, msg_height as u16);
+        }
     }
+
+    // Prune cache entries for messages that no longer exist
+    app.transcript_height_cache.retain_ids(messages.iter().map(|m| m.id.as_str()));
 
     // Streaming — only show block when there is actually something to display
     if let Some(stream) = session.and_then(|s| s.streaming_response.as_ref()) {
