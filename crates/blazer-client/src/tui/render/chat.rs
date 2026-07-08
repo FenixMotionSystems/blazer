@@ -945,12 +945,16 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         )]));
     }
 
-    // Calculate actual visual lines (accounting for wrap)
-    let line_width = inner.width as usize;
-    let total_visual_lines: usize = lines
-        .iter()
-        .map(|line| visual_height_of(line, line_width) as usize)
-        .sum();
+    // Build the paragraph first and ask ratatui itself how many rows the
+    // wrapped text occupies. Summing visual_height_of() here was a
+    // character-fill approximation that undercounts real word-wrap (a word
+    // that doesn't fit jumps whole to the next row, adding a line the
+    // estimate missed) — max_scroll came out 1-2 lines short and the
+    // transcript's last lines were unreachable (the chronic "1-2 líneas se
+    // escapan por abajo"). line_count uses the same WordWrapper as render,
+    // so the count matches the drawn output by construction.
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total_visual_lines: usize = paragraph.line_count(inner.width);
 
     let visible_height = inner.height as usize;
     let max_scroll = total_visual_lines.saturating_sub(visible_height);
@@ -971,9 +975,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     }
 
     f.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((final_scroll.min(u16::MAX as usize) as u16, 0)),
+        paragraph.scroll((final_scroll.min(u16::MAX as usize) as u16, 0)),
         inner,
     );
 
@@ -1143,5 +1145,68 @@ pub fn render_subagent_cards(
             ]));
             f.render_widget(content, inner);
         }
+    }
+}
+
+#[cfg(test)]
+mod scroll_bottom_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    // Chronic live bug: "1-2 líneas se escapan por abajo". total_visual_lines
+    // was a character-fill estimate (sum of visual_height_of) that undercounts
+    // ratatui's word-wrap — a word that doesn't fit jumps whole to the next
+    // row — so max_scroll came out short and the transcript's last rows were
+    // unreachable even pinned at the bottom. The render now asks ratatui's own
+    // line_count(); this drives the full real render and asserts the final
+    // marker is on screen.
+    #[test]
+    fn last_line_is_reachable_at_bottom_with_word_wrapped_content() {
+        let mut app = App::default();
+        let long = "palabra-larguisima-imparable ".repeat(30);
+        if let Some(s) = app.active_session_mut() {
+            for i in 0..25 {
+                s.messages.push(ChatMessage {
+                    id: format!("m{i}"),
+                    role: MessageRole::Assistant,
+                    content: long.clone(),
+                    thinking: None,
+                    tools: vec![],
+                    attachments: vec![],
+                    timestamp: chrono::Utc::now(),
+                });
+            }
+            s.messages.push(ChatMessage {
+                id: "last".into(),
+                role: MessageRole::Assistant,
+                content: "MARCADOR-FINAL-VISIBLE".into(),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                timestamp: chrono::Utc::now(),
+            });
+            s.scroll_offset = usize::MAX; // pinned to bottom
+        }
+        let theme = Theme::default();
+        let backend = TestBackend::new(64, 18);
+        let mut terminal = Terminal::new(backend).unwrap();
+        // Two draws: the first primes scroll_area/prev_max exactly like a live
+        // frame sequence would; the second must land with the tail visible.
+        for _ in 0..2 {
+            terminal
+                .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+                .unwrap();
+        }
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            screen.contains("MARCADOR-FINAL-VISIBLE"),
+            "the transcript tail must be visible when pinned to the bottom"
+        );
     }
 }
