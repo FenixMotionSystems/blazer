@@ -620,12 +620,34 @@ impl App {
 
     pub(crate) fn sub_agent_parent_session_id(&self) -> Option<String> {
         let active_id = self.active_session_id.as_deref()?;
-        let active = self.sessions.get(active_id)?;
-        if active.is_subagent {
-            active.parent_session_id.clone()
-        } else {
-            Some(active_id.to_string())
+        let mut current = self.sessions.get(active_id)?;
+        let mut current_id = active_id.to_string();
+        // Climb to the TOP-LEVEL ancestor, not one hop up: panel rotation uses
+        // this as its anchor, and anchoring on an intermediate subagent
+        // collapses the rotation list to that branch's siblings — landing on a
+        // nested subagent then cycles in place forever (live finding,
+        // ROADMAP 2026-07-05 "Alt+Tab deja de rotar"). Depth-capped in case
+        // corrupt state ever forms a parent cycle.
+        for _ in 0..32 {
+            if !current.is_subagent {
+                return Some(current_id);
+            }
+            match current
+                .parent_session_id
+                .as_ref()
+                .and_then(|pid| self.sessions.get(pid).map(|s| (pid.clone(), s)))
+            {
+                Some((pid, parent)) => {
+                    current_id = pid;
+                    current = parent;
+                }
+                // Parent unknown/missing: the swarm coordinator is the most
+                // useful stable anchor left (an orphaned subagent otherwise
+                // rotates within itself).
+                None => return self.swarm_coordinator_id.clone().or(Some(current_id)),
+            }
         }
+        Some(current_id)
     }
 
     pub(crate) fn return_to_sub_agent_parent(&mut self) {
@@ -1518,6 +1540,76 @@ mod session_switch_token_counter_tests {
             app.last_response_tokens_used, 0,
             "stale response-token count from the previous session leaked into the header"
         );
+    }
+}
+
+#[cfg(test)]
+mod sub_agent_rotation_tests {
+    use super::{session_state, App};
+
+    fn subagent(id: &str, parent: Option<&str>) -> session_state::TuiSessionState {
+        let mut s = session_state::TuiSessionState::new(id.to_string());
+        s.is_subagent = true;
+        s.parent_session_id = parent.map(str::to_string);
+        s.spawned_at = Some(std::time::Instant::now());
+        s
+    }
+
+    // Live-test finding (ROADMAP 2026-07-05): panel cycling "deja de rotar" once
+    // it lands on a session born from another subagent. The rotation anchor was
+    // re-derived ONE hop up from whatever session is focused, so focusing a
+    // nested subagent collapsed the rotation list to that branch's siblings —
+    // often just itself, and (0+1) % 1 == 0 cycles in place forever.
+    #[test]
+    fn rotation_anchor_climbs_to_top_level_parent_from_nested_subagent() {
+        let mut app = App::default();
+        let coord = app.active_session_id.clone().expect("default active session");
+        app.sessions
+            .insert("sub-a".into(), subagent("sub-a", Some(&coord)));
+        app.sessions
+            .insert("sub-b".into(), subagent("sub-b", Some(&coord)));
+        app.sessions
+            .insert("nested-c".into(), subagent("nested-c", Some("sub-a")));
+
+        app.active_session_id = Some("nested-c".into());
+
+        assert_eq!(
+            app.sub_agent_parent_session_id().as_deref(),
+            Some(coord.as_str()),
+            "anchor must climb to the top-level session, not stop one hop up at 'sub-a'"
+        );
+        let ids = app.sub_agents_ordered();
+        assert!(
+            ids.contains(&"sub-a".to_string()) && ids.contains(&"sub-b".to_string()),
+            "rotation list must be the top-level swarm members, got {ids:?}"
+        );
+    }
+
+    #[test]
+    fn orphan_subagent_falls_back_to_swarm_coordinator() {
+        let mut app = App::default();
+        app.swarm_coordinator_id = Some("coordinator-1".into());
+        app.sessions
+            .insert("coordinator-1".into(), session_state::TuiSessionState::new("coordinator-1".into()));
+        app.sessions
+            .insert("orphan".into(), subagent("orphan", None));
+        app.sessions
+            .insert("sub-x".into(), subagent("sub-x", Some("coordinator-1")));
+
+        app.active_session_id = Some("orphan".into());
+
+        assert_eq!(
+            app.sub_agent_parent_session_id().as_deref(),
+            Some("coordinator-1"),
+            "a subagent with no recorded parent must anchor to the swarm coordinator"
+        );
+    }
+
+    #[test]
+    fn top_level_session_still_anchors_to_itself() {
+        let mut app = App::default();
+        let coord = app.active_session_id.clone().expect("default active session");
+        assert_eq!(app.sub_agent_parent_session_id().as_deref(), Some(coord.as_str()));
     }
 }
 
