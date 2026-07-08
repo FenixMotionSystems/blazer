@@ -61,6 +61,13 @@ fn should_expose_in_prompt(
     }
 
     if surface == Some("web") && workload.unwrap_or_default() == PromptWorkload::Chat {
+        // Mirror of the server's curated web-chat tool list
+        // (host_capabilities.rs `restrict_web_chat`) — that manifest is the
+        // source of truth for what web chat may run. This filter once kept a
+        // smaller stale subset; after the parser allowlist hardening that
+        // silently dropped every manifest-advertised call it didn't cover
+        // (workspace_exec/artifact_publish "did nothing" from web chat).
+        // Update BOTH lists together when the web toolset changes.
         return matches!(
             tool,
             ToolType::HostCapabilities
@@ -71,6 +78,23 @@ fn should_expose_in_prompt(
                 | ToolType::Canvas
                 | ToolType::CanvasEdit
                 | ToolType::UpdateAgentDraft
+                | ToolType::ReadFile
+                | ToolType::ListDir
+                | ToolType::WorkspaceExec
+                | ToolType::WorkspacePersist
+                | ToolType::WorkspaceManage
+                | ToolType::ArtifactList
+                | ToolType::ArtifactRead
+                | ToolType::ArtifactPublish
+                | ToolType::AskUser
+                | ToolType::MemoryIndex
+                | ToolType::MemoryRead
+                | ToolType::MemorySave
+                | ToolType::SkillIndex
+                | ToolType::SkillRead
+                | ToolType::SkillWrite
+                | ToolType::SkillRefine
+                | ToolType::KnowledgeSearch
         );
     }
 
@@ -363,6 +387,68 @@ fn specialized_tool_guides(tool_list: &[ToolType]) -> String {
 mod tests {
     use super::*;
 
+    // Regression: the server's curated web-chat manifest (host_capabilities.rs
+    // `restrict_web_chat`) advertises the runner-sandbox tools — but this
+    // module's web+chat branch kept a STALE hardcoded subset without them, so
+    // prompt_tools_from_host_manifest stripped workspace_exec/artifact_publish
+    // from the parser allowlist. Harmless while the parser executed anything
+    // it could parse; after the allowlist hardening (3354c10) every such call
+    // was silently dropped: the model announced "voy a crear el archivo…" and
+    // nothing ever reached the runner (live repro 2026-07-08).
+    #[test]
+    fn web_chat_manifest_tools_survive_the_prompt_filter() {
+        let manifest = r#"{
+            "runtime": { "surface": "web", "workload": "chat" },
+            "tools": { "available": [
+                {"id": "read_file"}, {"id": "list_dir"},
+                {"id": "workspace_exec"}, {"id": "workspace_persist"},
+                {"id": "workspace_manage"}, {"id": "artifact_list"},
+                {"id": "artifact_read"}, {"id": "artifact_publish"},
+                {"id": "canvas"}, {"id": "tool_search"},
+                {"id": "host_capabilities"}, {"id": "ask_user"},
+                {"id": "web_fetch"}, {"id": "web_search"},
+                {"id": "memory_index"}, {"id": "memory_read"},
+                {"id": "memory_save"}, {"id": "skill_index"},
+                {"id": "skill_read"}, {"id": "skill_write"},
+                {"id": "skill_refine"}, {"id": "knowledge_search"}
+            ] }
+        }"#;
+        let tools = prompt_tools_from_host_manifest(Some(manifest));
+        for expected in [
+            ToolType::WorkspaceExec,
+            ToolType::WorkspacePersist,
+            ToolType::WorkspaceManage,
+            ToolType::ArtifactList,
+            ToolType::ArtifactRead,
+            ToolType::ArtifactPublish,
+            ToolType::ReadFile,
+            ToolType::ListDir,
+            ToolType::AskUser,
+            ToolType::MemorySave,
+            ToolType::SkillWrite,
+            ToolType::KnowledgeSearch,
+        ] {
+            assert!(
+                tools.contains(&expected),
+                "{expected:?} is advertised by the curated web-chat manifest but was stripped from the parser allowlist"
+            );
+        }
+    }
+
+    // The manifest is the curation, not a suggestion: tools it does NOT
+    // advertise must still be absent even if a model hallucinates them.
+    #[test]
+    fn web_chat_manifest_filter_still_excludes_unadvertised_tools() {
+        let manifest = r#"{
+            "runtime": { "surface": "web", "workload": "chat" },
+            "tools": { "available": [ {"id": "workspace_exec"} ] }
+        }"#;
+        let tools = prompt_tools_from_host_manifest(Some(manifest));
+        assert!(!tools.contains(&ToolType::Bash));
+        assert!(!tools.contains(&ToolType::OracleCall));
+        assert!(!tools.contains(&ToolType::SubAgent));
+    }
+
     #[test]
     fn default_direct_tools_include_ask_user() {
         let tools = default_prompt_tools(None, Some(PromptWorkload::Coding));
@@ -370,9 +456,15 @@ mod tests {
     }
 
     #[test]
-    fn web_chat_tools_exclude_ask_user() {
+    fn web_chat_tools_include_ask_user() {
+        // The curated web-chat manifest advertises ask_user
+        // (host_capabilities.rs `restrict_web_chat`) and the server enables it
+        // (`with_ask_user_tool_enabled(true)`); the prompt filter excluding it
+        // was drift from before the web ask-user flow existed — the mismatch
+        // meant the parser allowlist silently dropped a tool the model was
+        // told it has.
         let tools = default_prompt_tools(Some("web"), Some(PromptWorkload::Chat));
-        assert!(!tools.contains(&ToolType::AskUser));
+        assert!(tools.contains(&ToolType::AskUser));
     }
 
     #[test]

@@ -27,7 +27,11 @@ services:
       - path: .env.local
         required: false
     environment:
-      RUST_LOG: blazer_server=info,tower_http=warn
+      # blazer_core MUST be included: the agent loop, the tool-call parser and
+      # its allowlist live there — filtering it out made parser-dropped tool
+      # calls completely invisible (the 2026-07-08 "workspace_exec does
+      # nothing" regression produced zero log lines with the old filter).
+      RUST_LOG: blazer_server=info,blazer_core=info,tower_http=warn
       # Protect every API route and /ws/chat. Generate with: openssl rand -hex 32
       BLAZER_API_TOKEN: ${BLAZER_API_TOKEN:-}
       # Web-chat workspaces: route workspace_exec into the blazer-runner sidecar's
