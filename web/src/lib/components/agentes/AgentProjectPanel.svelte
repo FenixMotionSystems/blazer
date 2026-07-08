@@ -541,7 +541,7 @@
             </div>
 
             <label class="field-label">Modelo recomendado
-              <input type="text" bind:value={form.recommended_model} oninput={markDirty} placeholder="La usuaria elige (por defecto)" />
+              <input type="text" bind:value={form.recommended_model} oninput={markDirty} placeholder="El usuario elige (por defecto)" />
             </label>
 
             <div class="field-label">

@@ -5,6 +5,11 @@ enum ParseState {
     Normal,
     InThink,
     InToolCall,
+    /// Inside a `<tool_result>…</tool_result>` block the MODEL echoed into its
+    /// visible answer (some templates — mimo/opencode-go — restate the fed-back
+    /// tool results verbatim). The real results already render as tool cards,
+    /// so the echo is dropped like a tool-call payload.
+    InEchoedToolResult,
 }
 
 /// Stateful parser that:
@@ -74,16 +79,25 @@ impl ThinkingParser {
                             .filter(|&pos| self.pending[..pos].trim().is_empty())
                     };
                     let cp = self.pending.find("<tool_call>");
-                    match (tp, cp) {
-                        (None, None) => {
+                    let rp = self.pending.find("<tool_result>");
+                    let earliest = [
+                        tp.map(|p| (p, "<think>", ParseState::InThink)),
+                        cp.map(|p| (p, "<tool_call>", ParseState::InToolCall)),
+                        rp.map(|p| (p, "<tool_result>", ParseState::InEchoedToolResult)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min_by_key(|(p, _, _)| *p);
+                    match earliest {
+                        None => {
                             // Hold back a potential partial tag at the tail. Only
                             // hold a partial <think> while we'd still honor one.
                             // Also hold back a partial ``` fence marker so fence
                             // toggles are always computed on a complete marker.
                             let tags: &[&str] = if self.answer_started {
-                                &["<tool_call>", "```"]
+                                &["<tool_call>", "<tool_result>", "```"]
                             } else {
-                                &["<think>", "<tool_call>", "```"]
+                                &["<think>", "<tool_call>", "<tool_result>", "```"]
                             };
                             let hold = max_suffix_prefix(&self.pending, tags);
                             let safe = self.pending.len() - hold;
@@ -98,13 +112,7 @@ impl ThinkingParser {
                             }
                             break;
                         }
-                        _ => {
-                            let (pos, tag, next) = match (tp, cp) {
-                                (Some(t), Some(c)) if t <= c => (t, "<think>", ParseState::InThink),
-                                (Some(t), None) => (t, "<think>", ParseState::InThink),
-                                (_, Some(c)) => (c, "<tool_call>", ParseState::InToolCall),
-                                _ => unreachable!(),
-                            };
+                        Some((pos, tag, next)) => {
                             self.apply_fence_toggles(&self.pending[..pos].to_string());
                             if self.in_code_fence {
                                 // Inside an unclosed code fence: this tag is a
@@ -184,6 +192,21 @@ impl ThinkingParser {
                         break;
                     }
                 }
+                ParseState::InEchoedToolResult => {
+                    if let Some(pos) = self.pending.find("</tool_result>") {
+                        // drop the echoed result silently — the real result
+                        // already renders as a tool card
+                        self.pending = self.pending[pos + "</tool_result>".len()..].to_string();
+                        self.state = ParseState::Normal;
+                    } else {
+                        let hold = suffix_prefix_len(&self.pending, "</tool_result>");
+                        let safe = self.pending.len() - hold;
+                        if safe > 0 {
+                            self.pending = self.pending[safe..].to_string();
+                        }
+                        break;
+                    }
+                }
             }
         }
         out
@@ -198,6 +221,7 @@ impl ThinkingParser {
             ParseState::Normal => vec![AgentMessage::ResponseChunk(content)],
             ParseState::InThink => vec![AgentMessage::ThinkingChunk(content)],
             ParseState::InToolCall => vec![], // drop incomplete tool call
+            ParseState::InEchoedToolResult => vec![], // drop incomplete echoed result
         }
     }
 }
@@ -226,6 +250,72 @@ fn suffix_prefix_len(s: &str, tag: &str) -> usize {
 mod tests {
     use super::*;
     use crate::protocol::AgentMessage;
+
+    fn joined_response(all: &[AgentMessage]) -> String {
+        all.iter()
+            .filter_map(|m| match m {
+                AgentMessage::ResponseChunk(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // Live repro (web, 2026-07-08, mimo-v2.5/opencode-go): after tool results
+    // are fed back as history, the model ECHOES them into its visible answer
+    // wrapped in its template's <tool_result>…</tool_result> tags — the user
+    // saw raw result JSON duplicated inside the reply (the real results
+    // already render as tool cards). Echoed blocks must be stripped from the
+    // visible stream, same as <tool_call> payloads.
+    #[test]
+    fn echoed_tool_result_blocks_are_stripped() {
+        let mut p = ThinkingParser::new();
+        let mut all = Vec::new();
+        all.extend(p.feed(
+            "Perfecto. <tool_result>\nCommand ran successfully.\n</tool_result> Listo, publicado.",
+        ));
+        all.extend(p.flush());
+        let visible = joined_response(&all);
+        assert!(!visible.contains("Command ran successfully"));
+        assert!(visible.contains("Perfecto."));
+        assert!(visible.contains("Listo, publicado."));
+    }
+
+    #[test]
+    fn echoed_tool_result_split_across_chunks_is_stripped() {
+        let mut p = ThinkingParser::new();
+        let mut all = Vec::new();
+        all.extend(p.feed("hola <tool_res"));
+        all.extend(p.feed("ult>{\"secreto\":1}</tool_re"));
+        all.extend(p.feed("sult> adiós"));
+        all.extend(p.flush());
+        let visible = joined_response(&all);
+        assert!(!visible.contains("secreto"));
+        assert!(visible.contains("hola"));
+        assert!(visible.contains("adiós"));
+    }
+
+    #[test]
+    fn tool_result_inside_code_fence_is_literal() {
+        // A model ILLUSTRATING the format inside a fence keeps its example.
+        let mut p = ThinkingParser::new();
+        let mut all = Vec::new();
+        all.extend(p.feed("mira:\n```\n<tool_result>ejemplo</tool_result>\n```\nfin"));
+        all.extend(p.flush());
+        let visible = joined_response(&all);
+        assert!(visible.contains("<tool_result>ejemplo</tool_result>"));
+        assert!(visible.contains("fin"));
+    }
+
+    #[test]
+    fn unterminated_tool_result_is_dropped_on_flush() {
+        let mut p = ThinkingParser::new();
+        let mut all = Vec::new();
+        all.extend(p.feed("ok <tool_result>a medias sin cerrar"));
+        all.extend(p.flush());
+        let visible = joined_response(&all);
+        assert!(visible.contains("ok"));
+        assert!(!visible.contains("a medias"));
+    }
 
     #[test]
     fn plain_text_passthrough() {
