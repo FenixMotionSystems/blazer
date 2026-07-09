@@ -495,7 +495,7 @@ impl ToolType {
             Self::ReadFile => "Read file contents with optional offset/limit for large files",
             Self::WriteFile => "Create or overwrite a file with full content",
             Self::EditFile => {
-                "Edit a file precisely using exact string replacement or explicit line ranges"
+                "Edit a file precisely using exact string replacement (old_string must match exactly one place — add surrounding context to disambiguate, or replace_all) or explicit line ranges"
             }
             Self::ListDir => "List directory contents with name, size, modified date, and type",
             Self::MoveFile => "Move or rename a file or directory (src → dst)",
@@ -935,7 +935,7 @@ impl ToolType {
                             },
                             "old_string": {
                                 "type": "string",
-                                "description": "Exact string to find and replace. Prefer copying it exactly from a prior read_file result."
+                                "description": "Exact string to find and replace. Copy it verbatim from a prior read_file result. Must match EXACTLY ONE place in the file: if the bare text repeats, include enough surrounding lines (context above and/or below) so old_string is unique — otherwise the edit is refused. Use replace_all to change every occurrence instead."
                             },
                             "new_string": {
                                 "type": "string",
@@ -2209,8 +2209,10 @@ impl ToolType {
                     "You have not inspected the exact lines or string you plan to change.",
                     "You need to regenerate most of the file; use write_file instead."
                 ],
+                "disambiguation": "old_string must match EXACTLY ONE location. If the text repeats, include surrounding lines so the match is unique (the edit is refused otherwise); or set replace_all to change every occurrence.",
                 "examples": [
                     { "path": "src/main.rs", "old_string": "fn old()", "new_string": "fn new()" },
+                    { "path": "src/main.rs", "old_string": "    let x = 1;\n    return x;", "new_string": "    let x = 2;\n    return x;" },
                     { "path": "src/main.rs", "edits": [{ "start_line": 12, "end_line": 14, "new_content": "let answer = 42;" }] }
                 ]
             }),

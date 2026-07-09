@@ -241,7 +241,7 @@ pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
     }
     if occurrences > 1 && !replace_all {
         anyhow::bail!(
-            "Target string appears {} times; inspect the file and use a more specific string or set replace_all=true",
+            "Target string appears {} times. To edit ONE occurrence, extend old_string with enough surrounding lines (context above and/or below) to make it match uniquely. To change every occurrence, set replace_all=true.",
             occurrences
         );
     }
@@ -481,6 +481,39 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("blazer-tmp"))
             .collect();
         assert!(leftovers.is_empty(), "temp file left behind: {leftovers:?}");
+    }
+
+    // When old_string is ambiguous the tool must refuse (never guess which
+    // occurrence) AND tell the model how to fix it: include surrounding
+    // context to make the match unique, or set replace_all. Otherwise the
+    // model burns a round-trip discovering it should have added context.
+    #[tokio::test]
+    async fn edit_file_ambiguous_string_errors_with_actionable_guidance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("code.rs");
+        std::fs::write(&path, "let x = 1;\nlet x = 1;\n").unwrap();
+        let path_str = path.to_string_lossy().to_string();
+
+        let err = edit_file(&json!({
+            "path": path_str,
+            "old_string": "let x = 1;",
+            "new_string": "let x = 2;",
+        }))
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(err.contains("3 times") || err.contains("2 times"), "{err}");
+        assert!(
+            err.to_lowercase().contains("context"),
+            "error must tell the model to add surrounding context: {err}"
+        );
+        assert!(err.contains("replace_all"), "{err}");
+        // The file must be untouched — no occurrence silently replaced.
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "let x = 1;\nlet x = 1;\n"
+        );
     }
 
     #[tokio::test]
