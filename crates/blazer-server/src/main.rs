@@ -16,8 +16,7 @@ use axum::{
     Router,
 };
 use blazer_common::llm::{
-    create_provider, load_direct_provider_catalog, ChatInput, ChatMessage as LlmChatMessage,
-    ImageAttachment, StreamEvent,
+    create_provider, ChatInput, ChatMessage as LlmChatMessage, ImageAttachment, StreamEvent,
 };
 use blazer_common::{
     build_memory_prompt_with_roots, build_system_prompt_with_options, ClientContext, ClientMessage,
@@ -2054,36 +2053,25 @@ async fn handle_client_message(
                 }
             }
 
-            // Build provider config override if requested
-            let provider_override = provider_id.as_deref().map(|pid| {
-                let anchor = std::env::current_dir().ok();
-                let catalog = load_direct_provider_catalog(anchor.as_deref());
-                let mut cfg = blazer_common::llm::ProviderConfig::default();
-                let entry = catalog.iter().find(|e| e.id == pid).cloned();
-                if let Some(entry) = &entry {
-                    cfg.base_url = entry.base_url.clone();
-                    cfg.model_name = entry.default_model.clone();
-                    cfg.api_key = entry.api_key.clone();
-                    cfg.temperature = entry.temperature.unwrap_or(0.7);
-                    cfg.max_tokens = entry.max_tokens.unwrap_or(4096);
-                    cfg.top_p = entry.top_p.unwrap_or(0.95);
-                    cfg.stop_sequences = entry.stop_sequences.clone();
-                    cfg.vision_supported = entry.vision_supported.unwrap_or(true);
+            // Build the provider override the SAME way chat does — via the
+            // configured provider HANDLE, which resolves the API key from
+            // auth.json/namespaces (and model/effort/vision per active model).
+            // The old path built this from load_direct_provider_catalog and
+            // read entry.api_key, but server-configured providers (e.g.
+            // opencode-go) keep their key in auth.json, NOT the direct catalog
+            // → the job failed with HTTP 401 "Missing API key" even though
+            // chat through the same provider worked. (live repro 2026-07-09)
+            let provider_override = if let Some(pid) = provider_id.as_deref() {
+                match state.backend.provider_handle_for(pid, model.as_deref()).await {
+                    Ok(handle) => Some(handle.config.to_provider_config_for(pid)),
+                    Err(e) => {
+                        warn!("coder provider '{pid}' unresolved ({e}); using server default");
+                        None
+                    }
                 }
-                if let Some(m) = model {
-                    cfg.model_name = Some(m);
-                }
-                // Reasoning effort is stored per-model now (a provider like
-                // OpenRouter hosts many models with different effort support),
-                // so resolve it against whichever model ended up active above.
-                cfg.reasoning_effort = entry.as_ref().and_then(|entry| {
-                    cfg.model_name
-                        .as_deref()
-                        .and_then(|active_model| entry.model_reasoning_efforts.get(active_model))
-                        .cloned()
-                });
-                cfg
-            });
+            } else {
+                None
+            };
 
             match coder::launch_coder_job(
                 Arc::clone(state),

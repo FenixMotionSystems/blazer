@@ -32,8 +32,14 @@
     globalThis.crypto?.randomUUID?.()
     ?? `coder-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
-  // Server-configured providers (the real list with full model arrays)
-  const backendProviders = $derived(conn.backend?.providers ?? []);
+  // Only providers actually configured (or the active one) — same filter as
+  // Settings' RoutingSection. The dropdown used to list ALL known providers,
+  // most without a key, so picking one 401'd (live 2026-07-09).
+  const backendProviders = $derived(
+    (conn.backend?.providers ?? []).filter(
+      (p) => p.configured !== false || p.id === conn.backend?.activeProviderId
+    )
+  );
 
   const activeBackendProvider = $derived(
     backendProviders.find(p => p.id === providerId) ?? null

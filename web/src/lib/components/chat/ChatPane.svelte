@@ -103,9 +103,12 @@
     />
     <slot name="aside" />
   </div>
+  <!-- Stop only while something is actually running (coder cloning→running).
+       `mode === 'observe'` was ALWAYS true for the coder controller, so a
+       finished job kept showing a dead "cancel" button (live 2026-07-09). -->
   <ChatInput
     showAttachments={showAttachments}
-    showStop={controller.mode === 'observe' || controller.status === 'running'}
+    showStop={controller.status === 'running'}
     placeholder={controller.pendingQuestion
       ? copy.answerAgent
       : controller.mode === 'observe'
