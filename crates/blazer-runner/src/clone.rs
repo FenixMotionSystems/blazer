@@ -40,12 +40,7 @@ pub fn clone(
         .clone()
         .unwrap_or_else(|| manifest.workspace_root.join("repo"));
     // Clone into repo/<name>; cwd is repo/ (inside the jail).
-    let name = repo_url
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or("repo")
-        .trim_end_matches(".git");
+    let name = safe_clone_name(repo_url);
     // Build: git [-c http.…extraHeader=Basic …] clone --depth 1 [-b <branch>] <url> <name>
     let mut cmd = String::from("git");
     if let Some(t) = token {
@@ -73,8 +68,53 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Derive the `git clone <url> <name>` destination directory NAME (relative
+/// to `repo/`, inside the jail) from a repo URL's last path segment.
+///
+/// Rejects traversal-shaped results — a crafted URL ending in e.g. "/.."
+/// would otherwise yield `name == ".."`, aiming the clone at repo/'s PARENT
+/// instead of a subdirectory of it. Defense in depth: don't rely on the
+/// jail's mount layout happening to already block a write there (unverified
+/// either way, see docs/audit-2026-07-11.md) — same convention
+/// `workspace::Store::ensure_valid_id` uses for workspace ids.
+fn safe_clone_name(repo_url: &str) -> &str {
+    let name = repo_url
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("repo")
+        .trim_end_matches(".git");
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        "repo"
+    } else {
+        name
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::safe_clone_name;
+
+    #[test]
+    fn safe_clone_name_extracts_the_last_path_segment() {
+        assert_eq!(safe_clone_name("https://github.com/foo/bar.git"), "bar");
+        assert_eq!(safe_clone_name("https://github.com/foo/bar"), "bar");
+        assert_eq!(safe_clone_name("https://github.com/foo/bar/"), "bar");
+    }
+
+    // A repo_url crafted to end in "/.." (or "/.") would otherwise make
+    // `name == ".."`, aiming `git clone <url> <name>` at repo/'s PARENT
+    // instead of a subdirectory of it. Must fall back to a safe literal name
+    // instead — regardless of whether the jail's mount layout happens to
+    // already block a write there.
+    #[test]
+    fn safe_clone_name_rejects_traversal_and_empty_segments() {
+        assert_eq!(safe_clone_name("https://x/foo/.."), "repo");
+        assert_eq!(safe_clone_name("https://x/foo/."), "repo");
+        assert_eq!(safe_clone_name("https://x/.."), "repo");
+        assert_eq!(safe_clone_name(""), "repo");
+    }
+
     #[test]
     fn basic_auth_header_uses_x_access_token_not_bearer() {
         use base64::Engine as _;
