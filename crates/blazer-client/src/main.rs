@@ -28,6 +28,51 @@ mod workspace;
 #[cfg(feature = "demo")]
 mod demo;
 
+/// Kitty keyboard protocol flags pushed on startup when the terminal supports
+/// them. See the comment at the call site for why DISAMBIGUATE_ESCAPE_CODES
+/// and REPORT_ALL_KEYS_AS_ESCAPE_CODES are both needed for Ctrl/Shift+Enter.
+///
+/// REPORT_ALTERNATE_KEYS matters for plain typing, not just those shortcuts:
+/// once REPORT_ALL_KEYS_AS_ESCAPE_CODES is on, every key — including a plain
+/// shifted character — arrives as a CSI-u sequence instead of pre-translated
+/// UTF-8 text. Per crossterm's own parser (event/sys/unix/parse.rs), the
+/// PRIMARY codepoint in that sequence is the base/unshifted key; the
+/// layout-correct shifted character only rides along as a SECOND codepoint,
+/// and only if REPORT_ALTERNATE_KEYS was requested. Without it, Shift+7 on a
+/// Spanish layout (which should type "/") arrives as base-key "7" + a Shift
+/// modifier crossterm can't resolve, and the plain-text input handler in
+/// run_loop.rs inserts "7" literally. REPORT_ALL_KEYS_AS_ESCAPE_CODES alone
+/// (added 2026-07-06 for the steer gesture) silently broke this for every
+/// non-US layout where Shift changes the character rather than just casing.
+fn keyboard_enhancement_flags() -> KeyboardEnhancementFlags {
+    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+        | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+        | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Regression lock (2026-07-11 live report: Shift+7 typed "7" instead of
+    // "/" on a Spanish keyboard layout). See the doc comment on
+    // `keyboard_enhancement_flags` for the full root-cause trace through
+    // crossterm's own CSI-u parser.
+    #[test]
+    fn keyboard_enhancement_flags_requests_alternate_keys_for_non_us_layouts() {
+        let flags = keyboard_enhancement_flags();
+        assert!(
+            flags.contains(KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS),
+            "without this flag, Shift+<key> on non-US layouts loses the \
+             layout-correct character once REPORT_ALL_KEYS_AS_ESCAPE_CODES \
+             forces every key through the CSI-u path"
+        );
+        // Don't regress the two flags the 2026-07-06 fix already established.
+        assert!(flags.contains(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
+        assert!(flags.contains(KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES));
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // File logger — writes to ~/.blazer/tui.log so the TUI screen isn't polluted.
@@ -117,15 +162,13 @@ async fn main() -> Result<()> {
     // disambiguation-on-demand. Terminals that don't support the Kitty
     // protocol at all (e.g. VSCode's integrated terminal) still won't see
     // this — `!steer`/`!reminder` text prefixes are the reliable fallback
-    // there, unrelated to this flag.
+    // there, unrelated to this flag. See `keyboard_enhancement_flags`'s doc
+    // comment for why REPORT_ALTERNATE_KEYS has to ride along with it.
     let keyboard_enhancement_supported = supports_keyboard_enhancement().unwrap_or(false);
     if keyboard_enhancement_supported {
         execute!(
             stdout,
-            PushKeyboardEnhancementFlags(
-                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                    | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
-            )
+            PushKeyboardEnhancementFlags(keyboard_enhancement_flags())
         )?;
     }
     // Wrap stdout in a large BufWriter so a whole frame is written in a single
