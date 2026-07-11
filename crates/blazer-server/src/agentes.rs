@@ -406,6 +406,9 @@ pub fn load_project_agent_by_slug(project_dir: &Path, agent_slug: Option<&str>) 
             }
         }),
         Some(slug) => {
+            if !is_safe_slug(slug) {
+                return None;
+            }
             let path = agents_dir(project_dir).join(format!("{slug}.md"));
             std::fs::read_to_string(&path)
                 .ok()
@@ -1159,6 +1162,51 @@ mod tests {
     // with 2+ agents), and resolution only looked at agent.md → None → the
     // chat ran with the GENERIC prompt, silently ignoring the saved agent.
     // Zero-friction rule: exactly one agent ⇒ unpicked sessions bind to it.
+    // Security: `agent_slug` arrives verbatim from the client WS message
+    // (main.rs's ClientMessage::Message handler passes it straight to
+    // `load_project_agent_by_slug` with no validation, unlike every other
+    // slug consumer in this file — get/put/delete_agent_by_slug_handler all
+    // call `is_safe_slug` first). A crafted slug containing ".." can escape
+    // `<project>/​.blazer/agents/` and read ANOTHER project's agent
+    // definition (system prompt, tools_blocked, mcp config) — a cross-tenant
+    // data leak in a multi-project deployment.
+    #[test]
+    fn load_by_slug_rejects_traversal_and_does_not_leak_another_projects_agent() {
+        let root = tempdir().unwrap();
+        let victim_dir = root.path().join("victim-project");
+        let attacker_dir = root.path().join("attacker-project");
+        // The traversal slug's ".." segments only cancel out path components
+        // that the kernel must still walk THROUGH — `.blazer/agents` under
+        // the attacker project has to exist on disk for resolution to reach
+        // the ".." at all, even though they get cancelled out afterwards.
+        std::fs::create_dir_all(agents_dir(&attacker_dir)).unwrap();
+
+        let secret_def = AgentDefinition {
+            name: "victim's private advisor".into(),
+            description: "should never be readable from another project".into(),
+            system_prompt: "SECRET SYSTEM PROMPT".into(),
+            permission_mode: PermissionMode::Default,
+            max_iterations: None,
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
+            generation: GenerationConfig::default(),
+        };
+        save_project_agent_by_slug(&victim_dir, "secret", &secret_def).unwrap();
+
+        // From `attacker-project/.blazer/agents/`, three `..` reach `root/`,
+        // then descend into the sibling victim project.
+        let traversal_slug = "../../../victim-project/.blazer/agents/secret";
+        let resolved = load_project_agent_by_slug(&attacker_dir, Some(traversal_slug));
+
+        assert!(
+            resolved.is_none(),
+            "traversal slug must not resolve to the victim project's agent, got: {resolved:?}"
+        );
+    }
+
     #[test]
     fn no_slug_falls_back_to_the_projects_single_specialist() {
         let dir = tempdir().unwrap();
