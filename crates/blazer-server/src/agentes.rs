@@ -98,6 +98,21 @@ pub struct ProjectMemoryIndexEntry {
     pub updated_at: String,
 }
 
+/// Sanitize an uploaded file's client-supplied name before it's joined onto
+/// the knowledge dir. Stripping `/`/`\` alone still leaves a bare `".."` (no
+/// separator) intact, which would target the knowledge dir's PARENT —
+/// harmless today only because `fs::write` fails cleanly against a directory
+/// (see docs/audit-2026-07-11.md), not because the input was rejected.
+/// Falls back to a safe literal, same convention as `safe_clone_name`.
+fn sanitize_upload_filename(filename: &str) -> String {
+    let replaced = filename.replace(['/', '\\'], "_");
+    if replaced.is_empty() || replaced == "." || replaced == ".." {
+        "upload.bin".to_string()
+    } else {
+        replaced
+    }
+}
+
 fn safe_memory_file_name(name: &str) -> Result<&str, StatusCode> {
     if name.is_empty()
         || name.contains('/')
@@ -990,7 +1005,7 @@ pub async fn upload_knowledge_handler(
             .into_response()
     })? {
         let filename = field.file_name().unwrap_or("upload.bin").to_string();
-        let safe_name = filename.replace(['/', '\\'], "_");
+        let safe_name = sanitize_upload_filename(&filename);
 
         let data = field.bytes().await.map_err(|e| {
             (
@@ -1205,6 +1220,15 @@ mod tests {
             resolved.is_none(),
             "traversal slug must not resolve to the victim project's agent, got: {resolved:?}"
         );
+    }
+
+    #[test]
+    fn sanitize_upload_filename_rejects_bare_traversal_and_empty() {
+        assert_eq!(sanitize_upload_filename("notes.md"), "notes.md");
+        assert_eq!(sanitize_upload_filename("a/b/notes.md"), "a_b_notes.md");
+        assert_eq!(sanitize_upload_filename(".."), "upload.bin");
+        assert_eq!(sanitize_upload_filename("."), "upload.bin");
+        assert_eq!(sanitize_upload_filename(""), "upload.bin");
     }
 
     #[test]
