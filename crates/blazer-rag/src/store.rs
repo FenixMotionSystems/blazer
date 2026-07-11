@@ -236,6 +236,41 @@ mod tests {
         assert_eq!(results[0].source, "b.md");
     }
 
+    // `delete()` builds its filter via string interpolation with manual
+    // `'` → `''` escaping (store.rs, upsert/delete_source), not a
+    // parameterized query — the classic injection-risk shape. `source`
+    // values may come from user-uploaded filenames. Prove empirically
+    // (against a REAL LanceDB, not a mock) whether the escaping actually
+    // holds against LanceDB's filter parser, rather than assume either way.
+    #[tokio::test]
+    async fn delete_source_with_sql_special_characters_only_deletes_that_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VectorStore::open(tmp.path()).await.unwrap();
+
+        let evil_source = "a.md' OR '1'='1";
+        let items = vec![
+            (make_chunk("alpha", evil_source, 0), vec![1.0, 0.0, 0.0, 0.0]),
+            (make_chunk("beta", "safe.md", 0), vec![0.0, 1.0, 0.0, 0.0]),
+        ];
+        store.upsert("proj", &items, 4).await.unwrap();
+
+        store.delete_source("proj", evil_source).await.unwrap();
+
+        // If escaping holds: only the evil-sourced row is gone, safe.md survives.
+        // If injection succeeds via the OR clause: safe.md would ALSO be deleted
+        // (or the malformed filter would error differently).
+        let results = store
+            .query("proj", &[0.0, 1.0, 0.0, 0.0], 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            results.len(),
+            1,
+            "the unrelated 'safe.md' row must survive deleting the crafted source"
+        );
+        assert_eq!(results[0].source, "safe.md");
+    }
+
     #[tokio::test]
     async fn reupsert_replaces_source() {
         let tmp = tempfile::tempdir().unwrap();
