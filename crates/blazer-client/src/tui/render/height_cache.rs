@@ -11,6 +11,12 @@ pub struct MessageRenderKey {
     pub thinking_collapsed: bool,
     pub show_thinking: bool,
     pub collapsed_tools_hash: u64,
+    /// Hash of each tool's (id, status-discriminant, has_result) in order.
+    /// Needed because a tool going AwaitingApproval -> Running -> Success
+    /// changes the rendered lines (inline result block appears) without
+    /// changing `content_len` or `collapsed_tools_hash` — without this field
+    /// a message could serve a stale cache hit across that transition.
+    pub tools_state_hash: u64,
 }
 
 /// Compute a hash of the collapsed tool IDs for a given message.
@@ -27,6 +33,21 @@ pub fn collapsed_tools_hash_for_msg(
         .collect();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     relevant.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Compute a hash over each tool's (id, status-discriminant, has_result)
+/// signature, in the message's own tool order (order matters: it affects
+/// tool-card layout). See `MessageRenderKey::tools_state_hash` for why this
+/// exists. Kept generic (no `ToolStatus` dependency) so this module stays a
+/// pure, `blazer_common`-free type — callers compute the discriminant.
+pub fn tools_state_hash_for_msg(signatures: &[(String, u8, bool)]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (id, variant, has_result) in signatures {
+        id.hash(&mut hasher);
+        variant.hash(&mut hasher);
+        has_result.hash(&mut hasher);
+    }
     hasher.finish()
 }
 
@@ -80,6 +101,7 @@ mod tests {
             thinking_collapsed: false,
             show_thinking: true,
             collapsed_tools_hash: 0,
+            tools_state_hash: 0,
         }
     }
 
@@ -129,6 +151,26 @@ mod tests {
         key2.collapsed_tools_hash = 99;
         cache.put(key1.clone(), 12);
         assert_eq!(cache.get(&key2), None);
+    }
+
+    #[test]
+    fn miss_on_tools_state_hash_change() {
+        let mut cache = TranscriptHeightCache::new();
+        let mut key1 = make_key("msg1", 100, 80);
+        key1.tools_state_hash = 42;
+        let mut key2 = make_key("msg1", 100, 80);
+        key2.tools_state_hash = 99;
+        cache.put(key1.clone(), 12);
+        assert_eq!(cache.get(&key2), None);
+    }
+
+    #[test]
+    fn tools_state_hash_changes_when_a_tool_gains_a_result() {
+        // Same id, same status discriminant would be equal, but flipping
+        // has_result (e.g. AwaitingApproval -> Success) must change the hash.
+        let no_result = tools_state_hash_for_msg(&[("t1".to_string(), 1, false)]);
+        let with_result = tools_state_hash_for_msg(&[("t1".to_string(), 3, true)]);
+        assert_ne!(no_result, with_result);
     }
 
     #[test]

@@ -5,7 +5,9 @@ use crate::tui::messages::{
     visual_height_of,
 };
 use crate::tui::models::*;
-use crate::tui::render::height_cache::{collapsed_tools_hash_for_msg, MessageRenderKey};
+use crate::tui::render::height_cache::{
+    collapsed_tools_hash_for_msg, tools_state_hash_for_msg, MessageRenderKey,
+};
 use crate::tui::render::utils::format_tool_args_summary;
 use crate::tui::theme::Theme;
 use crate::tui::utils::*;
@@ -18,6 +20,7 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph, Wrap},
     Frame,
 };
+use std::collections::{HashMap, HashSet};
 
 /// A clickable region expressed as an absolute y_offset from transcript top,
 /// before the final scroll offset is known. Converted to screen Rects after
@@ -29,68 +32,99 @@ struct PendingClickable {
     action: ClickAction,
 }
 
-pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
-    let session_id = app.active_session_id.clone();
-    let session = session_id.as_ref().and_then(|id| app.sessions.get(id));
-    app.chat_area = Some(area);
-    app.selectable_chat_area = None;
-    app.clickable_regions.clear();
+/// Everything `build_message_lines` needs to render ONE message in
+/// isolation. All fields are references or Copy scalars, so the whole
+/// struct is Copy — cheap to construct fresh at each call site (Pass 1
+/// height measurement, Pass 2 windowed build) without fighting the borrow
+/// checker over a long-lived `&App` borrow.
+#[derive(Clone, Copy)]
+struct MessageRenderInput<'a> {
+    app: &'a App,
+    theme: &'a Theme,
+    msg: &'a ChatMessage,
+    show_thinking: bool,
+    collapsed_thinking: &'a HashSet<String>,
+    collapsed_tools: &'a HashSet<String>,
+    inner: Rect,
+    /// Absolute y offset (from transcript top) where this message's own
+    /// content starts, i.e. AFTER any separator line that precedes it. Used
+    /// to convert the relative clickable offsets built up during this call
+    /// into transcript-absolute offsets, so the existing post-scroll
+    /// conversion pass (screen_y = y_offset - final_scroll) keeps working
+    /// unchanged.
+    base_y: u16,
+}
 
-    let inner = Block::default()
-        .borders(Borders::LEFT | Borders::RIGHT)
-        .border_style(Style::default().fg(theme.bg_alt))
-        .inner(area);
+fn tool_status_variant(status: &ToolStatus) -> u8 {
+    match status {
+        ToolStatus::Pending => 0,
+        ToolStatus::AwaitingApproval => 1,
+        ToolStatus::Running { .. } => 2,
+        ToolStatus::Success { .. } => 3,
+        ToolStatus::Error { .. } => 4,
+        ToolStatus::Rejected => 5,
+    }
+}
 
-    f.render_widget(
-        Block::default()
-            .borders(Borders::LEFT | Borders::RIGHT)
-            .border_style(Style::default().fg(theme.bg_alt)),
-        area,
-    );
+/// Build the full cache key for a message. Must cover every input that
+/// changes the message's rendered lines. `tools_state_hash` exists because a
+/// tool going AwaitingApproval -> Running -> Success adds a whole inline
+/// result block to the rendered lines without changing `content_len` or
+/// `collapsed_tools_hash` — omitting it would let a stale cache hit survive
+/// that transition (see commit history: this bit the previous attempt at
+/// this optimization).
+fn message_render_key(
+    msg: &ChatMessage,
+    width: u16,
+    collapsed_thinking: &HashSet<String>,
+    collapsed_tools: &HashSet<String>,
+    show_thinking: bool,
+) -> MessageRenderKey {
+    let tool_ids: Vec<String> = msg.tools.iter().map(|t| t.id.clone()).collect();
+    let tool_signatures: Vec<(String, u8, bool)> = msg
+        .tools
+        .iter()
+        .map(|t| {
+            (
+                t.id.clone(),
+                tool_status_variant(&t.status),
+                t.result.is_some(),
+            )
+        })
+        .collect();
+    MessageRenderKey {
+        msg_id: msg.id.clone(),
+        content_len: msg.content.len(),
+        width,
+        thinking_collapsed: collapsed_thinking.contains(&msg.id),
+        show_thinking,
+        collapsed_tools_hash: collapsed_tools_hash_for_msg(&tool_ids, collapsed_tools),
+        tools_state_hash: tools_state_hash_for_msg(&tool_signatures),
+    }
+}
 
-    let mut lines: Vec<Line> = Vec::new();
+/// Render one message's lines + clickable regions in isolation. Called
+/// during Pass 1 on a cache miss (to measure the height) and during Pass 2
+/// to materialize the visible window — never for a message whose cached
+/// height is simply being reused.
+fn build_message_lines(
+    input: MessageRenderInput<'_>,
+    lines: &mut Vec<Line<'static>>,
+    pending_clickables: &mut Vec<PendingClickable>,
+) {
+    let MessageRenderInput {
+        app,
+        theme,
+        msg,
+        show_thinking,
+        collapsed_thinking,
+        collapsed_tools,
+        inner,
+        base_y,
+    } = input;
     let mut current_y: u16 = 0;
-    app.selectable_chat_area = Some(inner);
 
-    let empty_set: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let collapsed_thinking = session.map(|s| &s.collapsed_thinking).unwrap_or(&empty_set);
-    let collapsed_tools = session.map(|s| &s.collapsed_tools).unwrap_or(&empty_set);
-
-    let empty_messages: Vec<ChatMessage> = Vec::new();
-    let messages = session.map(|s| &s.messages).unwrap_or(&empty_messages);
-
-    let mut pending_clickables: Vec<PendingClickable> = Vec::new();
-    let frame_count = app.frame_count;
-    let approval_selected = app.approval_selected;
-    let deny_input = app.deny_input.clone();
-    let deny_input_cursor = app.deny_input_cursor;
-
-    let show_thinking = session.map_or(false, |s| s.show_thinking);
-    let total_messages = messages.len();
-    let mut rendered_any = false;
-
-    for (msg_idx, msg) in messages.iter().enumerate() {
-        // ── Height-cache tracking ──────────────────────────────────────────
-        // The cache stores per-message heights for scroll math validation
-        // and potential future O(visible) optimization. Cache hits do NOT
-        // skip building lines — the paragraph needs all lines for correct
-        // rendering at any scroll position.
-        let is_last = msg_idx + 1 == total_messages;
-        let has_running_tool = msg.tools.iter().any(|t| matches!(t.status, ToolStatus::Running { .. }));
-        let cacheable = !is_last && !has_running_tool;
-
-        // Separator between messages
-        if rendered_any {
-            lines.push(Line::from(Span::styled(
-                "─".repeat(inner.width as usize),
-                Style::default().fg(theme.bg_alt),
-            )));
-            current_y += 1;
-        }
-
-        // Track start position for height measurement
-        let msg_start_y = current_y;
-
+    {
         let is_user = matches!(msg.role, MessageRole::User);
         let is_assistant = matches!(msg.role, MessageRole::Assistant);
 
@@ -135,7 +169,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         current_y += 1;
 
         // Thinking (collapsible) - only add clickable region if visible on screen
-        if session.map_or(false, |s| s.show_thinking) {
+        if show_thinking {
             if let Some(thinking) = &msg.thinking {
                 let is_collapsed = collapsed_thinking.contains(&msg.id);
                 let header_text = if is_collapsed {
@@ -145,7 +179,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 };
 
                 pending_clickables.push(PendingClickable {
-                    y_offset: current_y,
+                    y_offset: base_y + current_y,
                     height: 1,
                     action: ClickAction::ToggleThinking(msg.id.clone()),
                 });
@@ -171,7 +205,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                             lines.push(blank);
                         } else {
                             push_wrapped_prefixed_lines(
-                                &mut lines,
+                                lines,
                                 &mut current_y,
                                 "▌ ",
                                 Style::default().fg(theme.accent),
@@ -252,14 +286,14 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
 
             // All tool results are clickable to open the full modal
             pending_clickables.push(PendingClickable {
-                y_offset: current_y,
+                y_offset: base_y + current_y,
                 height: 1,
                 action: ClickAction::OpenToolModal(tool.clone()),
             });
             // Non-read-only tools also get a toggle region for inline expand
             if !is_read_only {
                 pending_clickables.push(PendingClickable {
-                    y_offset: current_y,
+                    y_offset: base_y + current_y,
                     height: 1,
                     action: ClickAction::ToggleTool(tool.id.clone()),
                 });
@@ -287,7 +321,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     } else {
                         for line in preview.visible_text.lines() {
                             push_wrapped_prefixed_lines(
-                                &mut lines,
+                                lines,
                                 &mut current_y,
                                 "  │ ",
                                 Style::default().fg(theme.bg_alt),
@@ -399,7 +433,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                                                 Style::default().fg(theme.diff_added),
                                             ),
                                             Span::styled(
-                                                new_line,
+                                                new_line.to_string(),
                                                 Style::default().fg(theme.diff_added),
                                             ),
                                         ]);
@@ -449,7 +483,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                             ),
                         ]);
                         pending_clickables.push(PendingClickable {
-                            y_offset: current_y,
+                            y_offset: base_y + current_y,
                             height: 1,
                             action: ClickAction::OpenImagePreview(img_path),
                         });
@@ -461,7 +495,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                             preview_text_block(&result.output, GENERIC_TOOL_PREVIEW_LINES);
                         for line in preview.visible_text.lines() {
                             push_wrapped_prefixed_lines(
-                                &mut lines,
+                                lines,
                                 &mut current_y,
                                 "  │ ",
                                 Style::default().fg(theme.bg_alt),
@@ -529,55 +563,186 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         // carries a local path is clickable → opens the image preview modal,
         // mirroring the input-area chips and the tool-result image chip.
         if is_user && !msg.attachments.is_empty() {
-            let screen_y = current_y as i32 - session.map_or(0, |s| s.scroll_offset) as i32;
-            let on_screen = screen_y >= 0 && (screen_y as u16) < inner.height;
             let lead = "  ";
-            let mut x_offset = inner.x + display_width(lead) as u16;
             let mut spans = vec![Span::styled(lead, Style::default())];
             for att in &msg.attachments {
                 let label = format!(" 🖼 {} ", att.name);
-                let label_width = display_width(&label) as u16;
                 spans.push(Span::styled(
                     label.clone(),
                     Style::default().fg(theme.bg).bg(theme.accent),
                 ));
                 if let Some(path) = att.relative_path.clone() {
                     pending_clickables.push(PendingClickable {
-                        y_offset: current_y,
+                        y_offset: base_y + current_y,
                         height: 1,
                         action: ClickAction::OpenImagePreview(path),
                     });
                 }
-                x_offset += label_width;
                 spans.push(Span::raw(" "));
-                x_offset += 1;
             }
             let chip_line = Line::from(spans);
             current_y += visual_height_of(&chip_line, inner.width as usize);
             lines.push(chip_line);
         }
+    }
+    // `current_y`'s final value is unused: Pass 1 measures the authoritative
+    // row count via `Paragraph::line_count` instead of trusting this
+    // running estimate (see the wrap-undercount note above `render_chat_area`).
+    // Kept for the intermediate clickable-offset math throughout this fn.
+    let _ = current_y;
+}
 
-        // Mark rendered and cache the height for this message
-        rendered_any = true;
-        if cacheable {
-            let msg_height = current_y - msg_start_y;
-            let tool_ids: Vec<String> = msg.tools.iter().map(|t| t.id.clone()).collect();
-            let key = MessageRenderKey {
-                msg_id: msg.id.clone(),
-                content_len: msg.content.len(),
-                width: inner.width,
-                thinking_collapsed: collapsed_thinking.contains(&msg.id),
-                show_thinking,
-                collapsed_tools_hash: collapsed_tools_hash_for_msg(&tool_ids, collapsed_tools),
-            };
-            app.transcript_height_cache.put(key, msg_height as u16);
+/// Per-message layout computed by Pass 1: where the message's own content
+/// starts (absolute, transcript-top-relative) and how many rows it takes.
+/// `has_separator` records whether a 1-row separator immediately precedes
+/// `y_offset` (i.e. this isn't the first rendered message).
+struct MsgLayout {
+    y_offset: u16,
+    rows: u16,
+    has_separator: bool,
+}
+
+pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
+    let session_id = app.active_session_id.clone();
+    let session = session_id.as_ref().and_then(|id| app.sessions.get(id));
+    app.chat_area = Some(area);
+    app.selectable_chat_area = None;
+    app.clickable_regions.clear();
+
+    let inner = Block::default()
+        .borders(Borders::LEFT | Borders::RIGHT)
+        .border_style(Style::default().fg(theme.bg_alt))
+        .inner(area);
+
+    f.render_widget(
+        Block::default()
+            .borders(Borders::LEFT | Borders::RIGHT)
+            .border_style(Style::default().fg(theme.bg_alt)),
+        area,
+    );
+
+    app.selectable_chat_area = Some(inner);
+
+    let empty_set: HashSet<String> = HashSet::new();
+    let collapsed_thinking = session.map(|s| &s.collapsed_thinking).unwrap_or(&empty_set);
+    let collapsed_tools = session.map(|s| &s.collapsed_tools).unwrap_or(&empty_set);
+
+    let empty_messages: Vec<ChatMessage> = Vec::new();
+    let messages = session.map(|s| &s.messages).unwrap_or(&empty_messages);
+
+    let mut pending_clickables: Vec<PendingClickable> = Vec::new();
+    let frame_count = app.frame_count;
+    let approval_selected = app.approval_selected;
+    let deny_input = app.deny_input.clone();
+    let deny_input_cursor = app.deny_input_cursor;
+
+    let show_thinking = session.map_or(false, |s| s.show_thinking);
+    let total_messages = messages.len();
+
+    // ── Pass 1: heights only ────────────────────────────────────────────
+    // Cache hits contribute only their cached row count — no lines built,
+    // no clone, no clickable-region work. Misses (and the always-uncacheable
+    // last message / any message with a Running tool, since those animate)
+    // build into a scratch Vec, get measured with ratatui's own
+    // Paragraph::line_count (single source of truth for wrapping, matching
+    // commit 1f83d7e's fix), and the built lines + clickables are kept
+    // around so Pass 2 doesn't redo the work if that message is on-screen.
+    let mut layouts: Vec<MsgLayout> = Vec::with_capacity(total_messages);
+    let mut built_lines: HashMap<usize, Vec<Line<'static>>> = HashMap::new();
+    let mut built_clickables: HashMap<usize, Vec<PendingClickable>> = HashMap::new();
+    let mut current_y: u16 = 0;
+    let mut rendered_any = false;
+
+    for (msg_idx, msg) in messages.iter().enumerate() {
+        let is_last = msg_idx + 1 == total_messages;
+        let has_running_tool = msg
+            .tools
+            .iter()
+            .any(|t| matches!(t.status, ToolStatus::Running { .. }));
+        let cacheable = !is_last && !has_running_tool;
+
+        let has_separator = rendered_any;
+        if has_separator {
+            current_y += 1;
         }
+        let msg_start_y = current_y;
+
+        let rows: u16 = if cacheable {
+            let key = message_render_key(
+                msg,
+                inner.width,
+                collapsed_thinking,
+                collapsed_tools,
+                show_thinking,
+            );
+            if let Some(cached_rows) = app.transcript_height_cache.get(&key) {
+                cached_rows
+            } else {
+                let input = MessageRenderInput {
+                    app: &*app,
+                    theme,
+                    msg,
+                    show_thinking,
+                    collapsed_thinking,
+                    collapsed_tools,
+                    inner,
+                    base_y: msg_start_y,
+                };
+                let mut scratch: Vec<Line<'static>> = Vec::new();
+                let mut scratch_clicks: Vec<PendingClickable> = Vec::new();
+                build_message_lines(input, &mut scratch, &mut scratch_clicks);
+                let measured = Paragraph::new(scratch.clone())
+                    .wrap(Wrap { trim: false })
+                    .line_count(inner.width) as u16;
+                app.transcript_height_cache.put(key, measured);
+                built_lines.insert(msg_idx, scratch);
+                built_clickables.insert(msg_idx, scratch_clicks);
+                measured
+            }
+        } else {
+            let input = MessageRenderInput {
+                app: &*app,
+                theme,
+                msg,
+                show_thinking,
+                collapsed_thinking,
+                collapsed_tools,
+                inner,
+                base_y: msg_start_y,
+            };
+            let mut scratch: Vec<Line<'static>> = Vec::new();
+            let mut scratch_clicks: Vec<PendingClickable> = Vec::new();
+            build_message_lines(input, &mut scratch, &mut scratch_clicks);
+            let measured = Paragraph::new(scratch.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(inner.width) as u16;
+            built_lines.insert(msg_idx, scratch);
+            built_clickables.insert(msg_idx, scratch_clicks);
+            measured
+        };
+
+        layouts.push(MsgLayout {
+            y_offset: msg_start_y,
+            rows,
+            has_separator,
+        });
+        current_y += rows;
+        rendered_any = true;
     }
 
     // Prune cache entries for messages that no longer exist
-    app.transcript_height_cache.retain_ids(messages.iter().map(|m| m.id.as_str()));
+    app.transcript_height_cache
+        .retain_ids(messages.iter().map(|m| m.id.as_str()));
 
-    // Streaming — only show block when there is actually something to display
+    // ── Tail: streaming placeholder / approval prompt / user question ───
+    // Always rebuilt fresh every frame — bounded, single-instance content,
+    // not the O(messages) cost this change targets. Built into its own
+    // buffer (not `lines`, which no longer exists) so it can be measured
+    // and conditionally included in the visible window like any message.
+    let tail_start_y = current_y;
+    let mut tail_lines: Vec<Line<'static>> = Vec::new();
+    let mut current_y: u16 = 0;
+    let lines = &mut tail_lines;
     if let Some(stream) = session.and_then(|s| s.streaming_response.as_ref()) {
         let has_content = !stream.thinking.is_empty()
             || !stream.tool_results.is_empty()
@@ -585,7 +750,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         if !has_content {
             // Nothing to show yet — skip rendering (avoids blank separator flash)
         } else {
-            if !lines.is_empty() {
+            if total_messages > 0 {
                 lines.push(Line::from(Span::styled(
                     "─".repeat(inner.width as usize),
                     Style::default().fg(theme.bg_alt),
@@ -603,7 +768,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             ]));
             current_y += 1;
 
-            if session.map_or(false, |s| s.show_thinking) && !stream.thinking.is_empty() {
+            if show_thinking && !stream.thinking.is_empty() {
                 lines.push(Line::from(vec![
                     Span::styled("▌ ", Style::default().fg(theme.accent)),
                     Span::styled(
@@ -624,7 +789,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                         current_y += 1;
                     } else {
                         push_wrapped_prefixed_lines(
-                            &mut lines,
+                            lines,
                             &mut current_y,
                             "▌ ",
                             Style::default().fg(theme.accent),
@@ -696,7 +861,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                             ),
                         ]);
                         pending_clickables.push(PendingClickable {
-                            y_offset: current_y,
+                            y_offset: tail_start_y + current_y,
                             height: 1,
                             action: ClickAction::OpenImagePreview(img_path),
                         });
@@ -722,7 +887,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             };
 
             if let Some(tool_start) = content.find("<tool") {
-                push_stream_lines(&mut lines, &mut current_y, &content[..tool_start]);
+                push_stream_lines(lines, &mut current_y, &content[..tool_start]);
                 lines.push(Line::from(vec![
                     Span::styled("▌ ⚙ ", Style::default().fg(theme.warning)),
                     Span::styled(
@@ -734,7 +899,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 ]));
                 current_y += 1;
             } else {
-                push_stream_lines(&mut lines, &mut current_y, content);
+                push_stream_lines(lines, &mut current_y, content);
             }
 
             let (cursor_char, cursor_style) = if frame_count % 20 < 10 {
@@ -819,7 +984,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             };
             // Register click region for this option
             pending_clickables.push(PendingClickable {
-                y_offset: current_y,
+                y_offset: tail_start_y + current_y,
                 height: 1,
                 action: ClickAction::SelectApproval(i),
             });
@@ -875,7 +1040,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
 
         for question_line in question.question.lines() {
             push_wrapped_prefixed_lines(
-                &mut lines,
+                lines,
                 &mut current_y,
                 "  ? ",
                 Style::default().fg(theme.warning),
@@ -884,8 +1049,6 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 inner.width as usize,
             );
         }
-
-        let scroll_offset = session.map_or(0, |s| s.scroll_offset);
 
         // Predefined options
         for (idx, option) in question.options.iter().enumerate() {
@@ -902,7 +1065,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 )])
             };
             pending_clickables.push(PendingClickable {
-                y_offset: current_y,
+                y_offset: tail_start_y + current_y,
                 height: 1,
                 action: ClickAction::SelectUserQuestionOption(idx),
             });
@@ -932,7 +1095,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 )])
             };
             pending_clickables.push(PendingClickable {
-                y_offset: current_y,
+                y_offset: tail_start_y + current_y,
                 height: 1,
                 action: ClickAction::SelectUserQuestionOption(freeform_idx),
             });
@@ -967,17 +1130,21 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         )]));
     }
 
-    // Build the paragraph first and ask ratatui itself how many rows the
-    // wrapped text occupies. Summing visual_height_of() here was a
-    // character-fill approximation that undercounts real word-wrap (a word
-    // that doesn't fit jumps whole to the next row, adding a line the
-    // estimate missed) — max_scroll came out 1-2 lines short and the
-    // transcript's last lines were unreachable (the chronic "1-2 líneas se
-    // escapan por abajo"). line_count uses the same WordWrapper as render,
-    // so the count matches the drawn output by construction.
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let total_visual_lines: usize = paragraph.line_count(inner.width);
+    // Measure the tail exactly like a message: ratatui's own line_count is
+    // the single source of truth for wrapping (commit 1f83d7e). Per-message
+    // sums + this tail measurement equal a single combined-Paragraph count
+    // because line_count has no cross-line wrap state — any partition of
+    // the same Line sequence sums to the same total (see the
+    // `per_message_line_count_sums_match_whole_paragraph` equivalence test).
+    let tail_rows: u16 = if tail_lines.is_empty() {
+        0
+    } else {
+        Paragraph::new(tail_lines.clone())
+            .wrap(Wrap { trim: false })
+            .line_count(inner.width) as u16
+    };
 
+    let total_visual_lines: usize = tail_start_y as usize + tail_rows as usize;
     let visible_height = inner.height as usize;
     let max_scroll = total_visual_lines.saturating_sub(visible_height);
 
@@ -996,12 +1163,94 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         final_scroll = final_scroll.min(max_scroll);
     }
 
+    // ── Pass 2: window ───────────────────────────────────────────────────
+    // Find the message range whose absolute row span intersects the visible
+    // viewport and build ONLY those messages' lines (reusing Pass 1's build
+    // for misses; building fresh — just for this window — for cache hits
+    // that happen to be on-screen). Off-screen messages never get a
+    // Vec<Line> materialized for them at all.
+    let viewport_start = final_scroll;
+    let viewport_end = final_scroll + visible_height;
+
+    let mut first_visible: Option<usize> = None;
+    let mut last_visible: Option<usize> = None;
+    for (i, layout) in layouts.iter().enumerate() {
+        let block_start = layout.y_offset as usize - if layout.has_separator { 1 } else { 0 };
+        let block_end = layout.y_offset as usize + layout.rows as usize;
+        if block_end > viewport_start && block_start < viewport_end {
+            if first_visible.is_none() {
+                first_visible = Some(i);
+            }
+            last_visible = Some(i);
+        }
+    }
+
+    let tail_block_start = tail_start_y as usize;
+    let tail_visible = tail_rows > 0
+        && tail_block_start + tail_rows as usize > viewport_start
+        && tail_block_start < viewport_end;
+
+    let mut window_lines: Vec<Line<'static>> = Vec::new();
+    let mut window_start_y: usize = 0;
+    let mut window_has_content = false;
+
+    if let (Some(fi), Some(li)) = (first_visible, last_visible) {
+        window_start_y =
+            layouts[fi].y_offset as usize - if layouts[fi].has_separator { 1 } else { 0 };
+        window_has_content = true;
+        for i in fi..=li {
+            if layouts[i].has_separator {
+                window_lines.push(Line::from(Span::styled(
+                    "─".repeat(inner.width as usize),
+                    Style::default().fg(theme.bg_alt),
+                )));
+            }
+            if let Some(msg_lines) = built_lines.remove(&i) {
+                window_lines.extend(msg_lines);
+                if let Some(clicks) = built_clickables.remove(&i) {
+                    pending_clickables.extend(clicks);
+                }
+            } else {
+                // Cache hit in Pass 1 (no lines were built) but this message
+                // is on-screen now — build it, just this once, for the window.
+                let input = MessageRenderInput {
+                    app: &*app,
+                    theme,
+                    msg: &messages[i],
+                    show_thinking,
+                    collapsed_thinking,
+                    collapsed_tools,
+                    inner,
+                    base_y: layouts[i].y_offset,
+                };
+                let mut msg_lines: Vec<Line<'static>> = Vec::new();
+                let mut msg_clicks: Vec<PendingClickable> = Vec::new();
+                build_message_lines(input, &mut msg_lines, &mut msg_clicks);
+                window_lines.extend(msg_lines);
+                pending_clickables.extend(msg_clicks);
+            }
+        }
+    }
+
+    if tail_visible {
+        if !window_has_content {
+            window_start_y = tail_block_start;
+        }
+        window_lines.extend(tail_lines);
+    }
+    // Tail clickables were already pushed straight into `pending_clickables`
+    // while the tail was being built (it isn't windowed/deferred like the
+    // per-message ones) — the final screen_y filter below gates visibility.
+
+    let relative_scroll = final_scroll.saturating_sub(window_start_y);
+    let paragraph = Paragraph::new(window_lines).wrap(Wrap { trim: false });
     f.render_widget(
-        paragraph.scroll((final_scroll.min(u16::MAX as usize) as u16, 0)),
+        paragraph.scroll((relative_scroll.min(u16::MAX as usize) as u16, 0)),
         inner,
     );
 
-    // Now that lines are dropped, we can mutably borrow app to persist the final scroll offset
+    // Now that window_lines are dropped, we can mutably borrow app to
+    // persist the final scroll offset.
     if let Some(s) = app.active_session_mut() {
         s.scroll_offset = final_scroll;
     }
@@ -1283,15 +1532,7 @@ mod scroll_bottom_tests {
         let mut cached_count = 0;
         for i in 0..msg_count - 1 {
             let msg = &app.active_session().unwrap().messages[i];
-            let tool_ids: Vec<String> = msg.tools.iter().map(|t| t.id.clone()).collect();
-            let key = MessageRenderKey {
-                msg_id: msg.id.clone(),
-                content_len: msg.content.len(),
-                width: inner_width,
-                thinking_collapsed: false,
-                show_thinking,
-                collapsed_tools_hash: collapsed_tools_hash_for_msg(&tool_ids, &empty_set),
-            };
+            let key = message_render_key(msg, inner_width, &empty_set, &empty_set, show_thinking);
             if app.transcript_height_cache.get(&key).is_some() {
                 cached_count += 1;
             }
@@ -1512,6 +1753,80 @@ mod scroll_bottom_tests {
         assert!(
             screen.contains("STREAMING-NEW-CONTENT"),
             "streaming content appended to last message must be visible"
+        );
+    }
+
+    // Direct regression lock for the windowed-render optimization: after a
+    // first draw warms the cache, a SECOND draw must exercise the cache-HIT
+    // path for at least one earlier message (Pass 1 skips building it, Pass
+    // 2 rebuilds it only because it's on-screen) and still land with the
+    // tail marker visible pinned to the bottom. This is exactly the
+    // scenario the previous attempt broke: cache hits must not desync
+    // `total_visual_lines` from what's actually drawn.
+    #[test]
+    fn second_draw_exercises_cache_hit_and_still_shows_tail_pinned_to_bottom() {
+        let mut app = App::default();
+        if let Some(s) = app.active_session_mut() {
+            for i in 0..30 {
+                s.messages.push(ChatMessage {
+                    id: format!("hit{i}"),
+                    role: MessageRole::Assistant,
+                    content: format!("stable message body number {i} with a bit of text"),
+                    thinking: None,
+                    tools: vec![],
+                    attachments: vec![],
+                    timestamp: chrono::Utc::now(),
+                });
+            }
+            s.messages.push(ChatMessage {
+                id: "hit-last".into(),
+                role: MessageRole::Assistant,
+                content: "TAIL-MARKER-AFTER-CACHE-HIT".into(),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                timestamp: chrono::Utc::now(),
+            });
+            s.scroll_offset = usize::MAX;
+        }
+        let theme = Theme::default();
+        let backend = TestBackend::new(64, 12); // small viewport: only a few messages visible
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // First draw: cold cache, every cacheable message is a miss and gets stored.
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+            .unwrap();
+
+        // Confirm message 0 (far off-screen once pinned to the bottom of 31
+        // messages in a 12-row viewport) is now cached — this is the message
+        // whose cache-HIT path draw 2 must exercise.
+        let empty_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let msg0 = app.active_session().unwrap().messages[0].clone();
+        let show_thinking = app.active_session().unwrap().show_thinking;
+        let key0 = message_render_key(&msg0, 62, &empty_set, &empty_set, show_thinking);
+        assert!(
+            app.transcript_height_cache.get(&key0).is_some(),
+            "message 0 must be cached after the first draw"
+        );
+
+        // Second draw: still pinned to the bottom. Message 0's cache entry
+        // is now a HIT in Pass 1 (height only, no lines built) — this is the
+        // exact path the previous attempt's `continue` broke. The tail must
+        // still be reachable.
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            screen.contains("TAIL-MARKER-AFTER-CACHE-HIT"),
+            "the tail marker must still be visible pinned to the bottom on a draw that hits the cache for earlier messages"
         );
     }
 }
