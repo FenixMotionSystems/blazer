@@ -1,5 +1,6 @@
 use anyhow::Result;
 use blazer_common::sandbox::{build_bwrap_command, WorkspaceManifest};
+use std::io::Read;
 use std::path::Path;
 
 pub struct ExecOutput {
@@ -9,6 +10,41 @@ pub struct ExecOutput {
 }
 
 const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 300;
+
+/// Hard cap on how much of a single stream (stdout or stderr) we buffer in
+/// the runner's own memory. Matches the order of magnitude of the existing
+/// MCP-stdout cap (`MAX_MCP_LINE_BYTES`, 16MB) — same OOM class, same fix
+/// shape, different subsystem.
+const MAX_EXEC_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read up to `cap` bytes from `reader` into memory, then keep draining
+/// (discarding) whatever follows so a writer on the other end of a pipe never
+/// blocks on a full OS buffer — a jailed command that ignores the cap and
+/// keeps writing must still be able to exit on its own (or be killed by the
+/// wall-clock `timeout` wrapper) instead of hanging on a full pipe forever.
+/// Returns `(captured, was_truncated)`.
+fn read_capped(mut reader: impl Read, cap: usize) -> (Vec<u8>, bool) {
+    let mut chunk = [0u8; 64 * 1024];
+    let mut out = Vec::new();
+    let mut truncated = false;
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if out.len() < cap {
+            let take = (cap - out.len()).min(n);
+            out.extend_from_slice(&chunk[..take]);
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+    (out, truncated)
+}
 
 /// Wall-clock budget for a single exec, overridable via env. 0/invalid → default.
 fn exec_timeout_secs() -> u64 {
@@ -51,11 +87,40 @@ pub fn run_with_timeout(
     for a in inner.get_args() {
         cmd.arg(a);
     }
-    let out = cmd.output()?;
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    // Drain both streams concurrently (not sequentially — reading stdout to
+    // completion before starting stderr would deadlock a command that fills
+    // the stderr pipe buffer while blazer-runner is still stuck reading
+    // stdout) into capped buffers on their own threads, so this thread can
+    // just wait() while they work.
+    let stdout_pipe = child.stdout.take().expect("piped stdout");
+    let stderr_pipe = child.stderr.take().expect("piped stderr");
+    let stdout_thread =
+        std::thread::spawn(move || read_capped(stdout_pipe, MAX_EXEC_OUTPUT_BYTES));
+    let stderr_thread =
+        std::thread::spawn(move || read_capped(stderr_pipe, MAX_EXEC_OUTPUT_BYTES));
+    let status = child.wait()?;
+    let (stdout_bytes, stdout_truncated) = stdout_thread.join().expect("stdout reader thread");
+    let (stderr_bytes, stderr_truncated) = stderr_thread.join().expect("stderr reader thread");
+
+    let mut stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    if stdout_truncated {
+        stdout.push_str(&format!(
+            "\n[output truncated at {MAX_EXEC_OUTPUT_BYTES} bytes]"
+        ));
+    }
+    let mut stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    if stderr_truncated {
+        stderr.push_str(&format!(
+            "\n[output truncated at {MAX_EXEC_OUTPUT_BYTES} bytes]"
+        ));
+    }
     Ok(ExecOutput {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        exit_code: out.status.code(),
+        stdout,
+        stderr,
+        exit_code: status.code(),
     })
 }
 
@@ -63,6 +128,78 @@ pub fn run_with_timeout(
 mod tests {
     use super::*;
     use blazer_common::sandbox::bubblewrap_supported;
+
+    // Bug: `Command::output()` buffers stdout/stderr fully in memory with no
+    // cap. A jailed command that writes gigabytes before the wall-clock
+    // `timeout` kills it (e.g. `cat /dev/urandom | base64`, no network
+    // needed) can OOM the shared runner process — affecting every workspace
+    // on that runner, not just the offending one. Same bug class already
+    // fixed for MCP stdout (`read_capped_lines`, 16MB cap) but the exec path
+    // never got the equivalent treatment.
+    #[test]
+    fn read_capped_truncates_and_fully_drains_the_source() {
+        // 3x the cap, so both truncation AND full-drain (no deadlock on a
+        // producer that keeps writing past the cap) are exercised.
+        let cap = 1024;
+        let total = cap * 3;
+        let data = vec![b'x'; total];
+        let (captured, truncated) = read_capped(&data[..], cap);
+        assert_eq!(captured.len(), cap);
+        assert!(truncated);
+        assert!(captured.iter().all(|&b| b == b'x'));
+    }
+
+    #[test]
+    fn read_capped_reports_no_truncation_when_under_the_cap() {
+        let data = b"hello world";
+        let (captured, truncated) = read_capped(&data[..], 1024);
+        assert_eq!(captured, data);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn jailed_command_that_floods_output_is_capped_not_oom() {
+        if !bubblewrap_supported() {
+            eprintln!("skip: no bwrap");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for sub in [
+            "repo",
+            "scratch",
+            "scratch/tmp",
+            "artifacts",
+            "logs",
+            "attachments",
+        ] {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        let m = WorkspaceManifest {
+            surface: Some("web".into()),
+            workspace_root: dir.path().to_path_buf(),
+            repo_dir: Some(dir.path().join("repo")),
+            attachments_dir: dir.path().join("attachments"),
+            artifacts_dir: dir.path().join("artifacts"),
+            scratch_dir: dir.path().join("scratch"),
+            logs_dir: dir.path().join("logs"),
+        };
+        // Writes ~5x the exec output cap, then exits on its own well inside
+        // the 30s timeout budget — proves the pipeline drains fully and
+        // returns promptly instead of hanging or ballooning memory.
+        let cmd = format!("head -c {} /dev/zero | tr '\\0' 'x'", MAX_EXEC_OUTPUT_BYTES * 5);
+        let out = run_with_timeout(&m, "general", &cmd, &dir.path().join("scratch"), 30).unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        assert!(
+            out.stdout.len() <= MAX_EXEC_OUTPUT_BYTES + 200,
+            "stdout must be capped near the limit, got {} bytes",
+            out.stdout.len()
+        );
+        assert!(
+            out.stdout.contains("[output truncated"),
+            "truncation must be signalled to the caller, got tail: {:?}",
+            &out.stdout[out.stdout.len().saturating_sub(200)..]
+        );
+    }
 
     #[test]
     fn echo_runs_in_jail_when_bwrap_available() {
