@@ -13,7 +13,16 @@ pub struct SkillStats {
 }
 
 /// Find an existing skill dir by name across categories (names are unique per scope).
+///
+/// `name` reaches here straight from LLM tool-call args in some callers
+/// (`skill_refine`, `bump_skill_stats`) that — unlike `skill_write` — never
+/// slugify it first. Reject any traversal-shaped name up front instead of
+/// letting `cat.path().join(name)` walk out of `scope_dir` into a sibling
+/// scope (workspace/global/platform) that this call has no business touching.
 fn find_skill_dir(scope_dir: &Path, name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return None;
+    }
     let skills_root = scope_dir.join("skills");
     let cats = std::fs::read_dir(&skills_root).ok()?;
     for cat in cats.flatten() {
@@ -453,6 +462,52 @@ mod tests {
         let index = std::fs::read_to_string(dir.path().join("SKILLS.md")).unwrap();
         assert_eq!(index.matches("- a —").count(), 1); // no duplicate line
         assert!(index.contains("Skill A v2."));
+    }
+
+    // Security: unlike `skill_write` (which slugifies `name` via
+    // `validate_skill_fields` before it ever touches the filesystem),
+    // `refine_skill_at`/`bump_stats_at` pass the LLM-supplied `name` straight
+    // to `find_skill_dir`, which does `category_dir.join(name)`. A crafted
+    // name containing ".." can escape the category dir and reach a skill in
+    // ANOTHER scope (e.g. platform/global) that this call wasn't meant to
+    // touch — this requires an existing SKILL.md at the target (so it's
+    // narrower than an arbitrary read/write), but it's a real cross-scope
+    // leak reachable via prompt injection on the `notes`/`name` tool args.
+    #[test]
+    fn refine_rejects_traversal_and_does_not_reach_another_scopes_skill() {
+        let root = tempdir().unwrap();
+        let victim_scope = root.path().join("global-scope");
+        let attacker_scope = root.path().join("workspace-scope");
+
+        write_skill_at(
+            &victim_scope,
+            "general",
+            "secret-skill",
+            "should never be reachable from another scope.",
+            "SECRET BODY",
+        )
+        .unwrap();
+        // `refine_skill_at`/`find_skill_dir` must be able to walk through
+        // `attacker_scope/skills/<cat>/` on disk for the ".." segments to even
+        // be reachable — create at least one real category dir there.
+        std::fs::create_dir_all(attacker_scope.join("skills").join("general")).unwrap();
+
+        // Three ".." to climb from `attacker_scope/skills/<cat>/` back to
+        // `root/`, then descend into the sibling victim scope.
+        let traversal_name = "../../../global-scope/skills/general/secret-skill";
+        let result = refine_skill_at(&attacker_scope, traversal_name, "pwned");
+
+        assert!(
+            result.is_err(),
+            "traversal name must not resolve to another scope's skill, got: {result:?}"
+        );
+        let victim_body =
+            std::fs::read_to_string(victim_scope.join("skills/general/secret-skill/SKILL.md"))
+                .unwrap();
+        assert!(
+            !victim_body.contains("pwned"),
+            "the victim scope's skill must be untouched"
+        );
     }
 
     #[test]
