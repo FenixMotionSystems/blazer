@@ -120,14 +120,25 @@
       ws.builderMessages = [];
       ws.builderGenerating = false;
       ws.agentDraft = null;
-    } else if (slug && ws.agentDraft) {
-      form = { ...emptyAgentDef(), ...ws.agentDraft };
-      dirty = true;
+      ws.agentDrafts = []; // a different project's drafts don't carry over
+    } else if (slug && !hasUserNavigated) {
+      // Same project remount → resume the draft that was active (matched by its
+      // chat session), so leaving a tab and coming back doesn't lose it.
+      const active = ws.agentDrafts.find((d) => d.sessionId === ws.builderSessionId);
+      if (active) {
+        hasUserNavigated = true;
+        selectedTab = { kind: 'draft', id: active.id };
+        form = { ...emptyAgentDef(), ...(ws.agentDraft ?? active.form) };
+        selectedAgentSlug = active.id;
+        builderSubTab = 'create';
+        dirty = draftHasContent(form, ws.builderMessages.length);
+      }
     }
   });
 
   $effect(() => {
-    if (builderSubTab === 'create' && ws.builderSessionId && ws.builderMessages.length === 0 && !loading) {
+    // Only auto-greet inside an actual draft (not the project/agent views).
+    if (selectedTab.kind === 'draft' && builderSubTab === 'create' && ws.builderSessionId && ws.builderMessages.length === 0 && !loading) {
       const prompt = project?.hasAgent ? copy.agentEditHello : copy.agentCreateHello;
       sendBuilderChatMessage(prompt, $state.snapshot(form));
     }
@@ -144,10 +155,12 @@
       // orphaned builder chunks used to fall through the router and print
       // into the normal chat view (live finding 2026-07-08).
       if (ws.builderGenerating) stopGeneration();
-      // Detach the callback but PRESERVE the builder session, chat and draft
+      // Detach the callback but PRESERVE the builder session, chat and drafts
       // in the global store — the panel resumes them on remount (the reset
-      // happens only when a different project's builder opens).
+      // happens only when a different project's builder opens). Snapshot the
+      // active draft so its parked copy is current when the user comes back.
       ws.onUpdateAgentDraft = null;
+      parkActiveDraft();
       ws.agentDraft = $state.snapshot(form);
     };
   });
@@ -159,9 +172,8 @@
   $effect(() => {
     if (app.pendingAgentCreate) {
       app.pendingAgentCreate = false;
-      selectedTab = { kind: 'new' };
       hasUserNavigated = true;
-      startCreatingNewAgent();
+      createNewDraft();
       return;
     }
     if (!hasUserNavigated) {
@@ -203,11 +215,15 @@
 
   function selectTab(tab: AgentTab) {
     hasUserNavigated = true;
+    if (tab.kind === 'draft') {
+      selectDraft(tab.id);
+      return;
+    }
+    // Leaving a draft for the project/an agent: snapshot it so it survives.
+    parkActiveDraft();
     selectedTab = tab;
     if (tab.kind === 'agent') {
       selectAgent(tab.slug);
-    } else if (tab.kind === 'new') {
-      startCreatingNewAgent();
     }
   }
 
@@ -216,14 +232,99 @@
     loadAgent();
   }
 
-  function startCreatingNewAgent() {
-    selectedAgentSlug = crypto.randomUUID().slice(0, 8);
-    form = emptyAgentDef();
+  // --- Multi-draft management -----------------------------------------------
+  // "+ Nuevo agente" opens a DRAFT tab (pre-confirmation), each discardable
+  // with an X. The ACTIVE draft's live state is `form` + ws.builderMessages/
+  // builderSessionId (so the WS router is untouched); parked drafts are
+  // snapshots in ws.agentDrafts. The active draft is identified by matching
+  // ws.builderSessionId to a draft's sessionId, so it survives panel remounts.
+  function activeDraftId(): string | null {
+    return selectedTab.kind === 'draft' ? selectedTab.id : null;
+  }
+
+  // The active draft's live name lives in `form` (its parked snapshot is stale
+  // until the user switches away), so read from `form` for the active tab.
+  function draftTabLabel(draft: { id: string; form: any }): string {
+    const name = (activeDraftId() === draft.id ? form.name : draft.form?.name) ?? '';
+    return name.trim() || copy.draftUnnamed;
+  }
+
+  // Snapshot the currently-active draft's live form/chat back into its parked
+  // entry, so switching away never loses edits (this is the bug: the old
+  // "Nuevo agente" wiped the form outright).
+  function parkActiveDraft() {
+    const id = activeDraftId();
+    if (!id) return;
+    const entry = ws.agentDrafts.find((d) => d.id === id);
+    if (entry) {
+      entry.form = $state.snapshot(form);
+      entry.messages = [...ws.builderMessages];
+      entry.sessionId = ws.builderSessionId ?? entry.sessionId;
+    }
+  }
+
+  function loadDraftIntoActive(draft: { id: string; form: any; messages: ChatMessage[]; sessionId: string }) {
+    form = { ...emptyAgentDef(), ...draft.form };
+    ws.builderMessages = [...draft.messages];
+    ws.builderSessionId = draft.sessionId;
+    ws.agentDraft = $state.snapshot(form);
+    selectedAgentSlug = draft.id;
     builderSubTab = 'create';
+    dirty = draftHasContent(form, ws.builderMessages.length);
+  }
+
+  function createNewDraft() {
+    if (ws.builderGenerating) stopGeneration();
+    parkActiveDraft();
+    const draft = {
+      id: crypto.randomUUID().slice(0, 8),
+      form: emptyAgentDef(),
+      messages: [] as ChatMessage[],
+      sessionId: crypto.randomUUID(),
+    };
+    ws.agentDrafts.push(draft);
+    selectedTab = { kind: 'draft', id: draft.id };
+    loadDraftIntoActive(draft);
+  }
+
+  function selectDraft(id: string) {
+    if (id === activeDraftId()) return;
+    if (ws.builderGenerating) stopGeneration();
+    parkActiveDraft();
+    const draft = ws.agentDrafts.find((d) => d.id === id);
+    if (!draft) return;
+    selectedTab = { kind: 'draft', id };
+    loadDraftIntoActive(draft);
+  }
+
+  function discardDraft(id: string) {
+    const draft = ws.agentDrafts.find((d) => d.id === id);
+    if (!draft) return;
+    const isActive = id === activeDraftId();
+    const hasContent = isActive
+      ? draftHasContent(form, ws.builderMessages.length)
+      : draftHasContent(draft.form, draft.messages.length);
+    if (hasContent && !confirm(copy.discardDraftConfirm)) return;
+    if (isActive && ws.builderGenerating) stopGeneration();
+    ws.agentDrafts = ws.agentDrafts.filter((d) => d.id !== id);
+    if (isActive) {
+      const next = ws.agentDrafts[0];
+      if (next) {
+        selectedTab = { kind: 'draft', id: next.id };
+        loadDraftIntoActive(next);
+      } else {
+        selectedTab = { kind: 'project' };
+        ws.agentDraft = null;
+        ws.builderMessages = [];
+        ws.builderSessionId = null;
+      }
+    }
   }
 
   async function saveAgent() {
-    if (selectedTab.kind === 'new' && agentList.length >= 1 && !agentList.some((a) => a.slug === selectedAgentSlug)) {
+    const draftId = activeDraftId();
+    const isDraft = selectedTab.kind === 'draft';
+    if (isDraft && agentList.length >= 1 && !agentList.some((a) => a.slug === selectedAgentSlug)) {
       selectedAgentSlug = form.name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || selectedAgentSlug;
     }
     saving = true;
@@ -246,7 +347,9 @@
       ws.agentDraft = null; // saved — nothing left to resume
       await fetchProjects();
       await loadAgentList();
-      if (selectedTab.kind === 'new') {
+      if (isDraft) {
+        // Promote: drop the draft tab, land on the new agent's tab.
+        if (draftId) ws.agentDrafts = ws.agentDrafts.filter((d) => d.id !== draftId);
         selectedTab = { kind: 'agent', slug: selectedAgentSlug };
       }
     } catch (e) {
@@ -429,10 +532,17 @@
         {agent.name}
       </button>
     {/each}
+    {#each ws.agentDrafts as draft (draft.id)}
+      <span class="strip-tab strip-tab-draft" class:active={selectedTab.kind === 'draft' && selectedTab.id === draft.id}>
+        <button type="button" class="draft-label" onclick={() => selectTab({ kind: 'draft', id: draft.id })}>
+          {draftTabLabel(draft)}
+        </button>
+        <button type="button" class="draft-x" title={copy.discardDraft} aria-label={copy.discardDraft} onclick={() => discardDraft(draft.id)}>×</button>
+      </span>
+    {/each}
     <button
       class="strip-tab strip-tab-new"
-      class:active={selectedTab.kind === 'new'}
-      onclick={() => selectTab({ kind: 'new' })}
+      onclick={createNewDraft}
     >
       + {copy.newAgentSpecialist}
     </button>
@@ -480,12 +590,12 @@
         </button>
       </div>
     </div>
-  {:else if agentList.length === 0 && selectedTab.kind !== 'new'}
+  {:else if agentList.length === 0 && selectedTab.kind !== 'draft'}
     <div class="panel-empty-state">
       <div class="empty-icon">🤖</div>
       <p class="empty-title">{copy.noAgentConfigured}</p>
       <p class="empty-hint">{copy.noAgentConfiguredHint}</p>
-      <button class="create-agent-btn" onclick={() => selectTab({ kind: 'new' })}>
+      <button class="create-agent-btn" onclick={createNewDraft}>
         + {copy.createAgent}
       </button>
     </div>
@@ -1117,6 +1227,53 @@
   }
   .strip-tab-new {
     border-style: dashed;
+  }
+
+  /* A draft tab: a label button + a discard "×", styled as one pill so it
+     matches the other strip tabs while carrying its own close affordance. */
+  .strip-tab-draft {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 0 4px 0 0;
+    border-style: dashed;
+  }
+  .strip-tab-draft .draft-label {
+    padding: 6px 4px 6px 12px;
+    background: none;
+    border: none;
+    color: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    max-width: 160px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .strip-tab-draft .draft-x {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border: none;
+    border-radius: 4px;
+    background: none;
+    color: inherit;
+    font-size: 15px;
+    line-height: 1;
+    cursor: pointer;
+    opacity: 0.6;
+  }
+  .strip-tab-draft .draft-x:hover {
+    opacity: 1;
+    background: rgba(255, 255, 255, 0.15);
+  }
+  .strip-tab-draft.active {
+    background: var(--accent);
+    color: white;
+    border-color: var(--accent);
   }
 
   /* Project settings tab */

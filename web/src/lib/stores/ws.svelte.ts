@@ -29,9 +29,16 @@ export const ws = $state({
   /// another tab — the draft form used to be component-local state and died
   /// with the component (live finding 2026-07-08: "el borrador se ha perdido").
   builderSlug: null as string | null,
-  /// The in-progress agent draft form, survives panel remounts. Cleared on
-  /// save or when a different project's builder opens.
+  /// The ACTIVE agent draft form, survives panel remounts. Cleared on save or
+  /// when a different project's builder opens. The active draft's chat lives in
+  /// builderMessages/builderSessionId above; parked (non-active) drafts are
+  /// snapshotted into `agentDrafts` below.
   agentDraft: null as any | null,
+  /// All open agent drafts for the current builder project, each shown as a
+  /// discardable tab. Snapshots (not live refs) — the active draft's snapshot
+  /// is refreshed from the live form/chat whenever the user switches away.
+  /// In-memory only (lost on full reload), reset when a different project opens.
+  agentDrafts: [] as Array<{ id: string; form: any; messages: ChatMessage[]; sessionId: string }>,
   builderGenerating: false,
   onUpdateAgentDraft: null as ((args: any) => boolean) | null,
 });
