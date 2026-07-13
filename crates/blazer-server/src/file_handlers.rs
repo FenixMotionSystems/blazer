@@ -183,14 +183,13 @@ pub(crate) async fn download_artifact_handler(
         Ok(record) => match tokio::fs::read(&record.absolute_path).await {
             Ok(bytes) => {
                 // Download under the human label the agent chose (fallback:
-                // stored name) — not the uuid-prefixed filename.
-                let download_name = record
-                    .label
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or(record.original_name.as_str())
-                    .replace('"', "");
+                // stored name) — not the uuid-prefixed filename — but always
+                // carrying the stored file's real extension so it doesn't land
+                // as an extension-less file on Windows/macOS (bug 2026-07-12).
+                let download_name = blazer_common::artifact_download_name(
+                    record.label.as_deref(),
+                    record.original_name.as_str(),
+                );
                 let headers = [
                     ("content-type", record.mime_type.as_str()),
                     (

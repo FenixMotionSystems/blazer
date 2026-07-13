@@ -1619,11 +1619,18 @@ fn protocol_session_from_entries(
                     last_assistant.attachments.push(ProtocolChatAttachment {
                         id: artifact_id,
                         // The human label the agent chose, not the
-                        // uuid-prefixed stored filename.
-                        name: label
-                            .map(|value| value.trim().to_string())
-                            .filter(|value| !value.is_empty())
-                            .unwrap_or(original_name),
+                        // uuid-prefixed stored filename — but always carrying
+                        // the stored file's real extension. The web client
+                        // feeds this straight into `a.download`, so a label
+                        // without an extension (e.g. "PowerToys Components
+                        // Overview") otherwise downloaded extension-less on
+                        // Windows/macOS (bug 2026-07-12). Shared with the
+                        // download Content-Disposition path so they can't
+                        // diverge.
+                        name: blazer_common::artifact_download_name(
+                            label.as_deref(),
+                            &original_name,
+                        ),
                         mime_type: Some(mime_type),
                         kind: Some(kind),
                         // Must be present: the web client tells artifacts from

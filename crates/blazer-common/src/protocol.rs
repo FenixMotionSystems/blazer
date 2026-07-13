@@ -471,6 +471,43 @@ pub struct ChatAttachment {
     pub size_bytes: Option<u64>,
 }
 
+/// The user-facing name a published artifact should carry: the human label the
+/// agent chose, but always ending in the stored file's real extension.
+///
+/// The label is frequently chosen with no extension (e.g. "PowerToys
+/// Components Overview"), while the stored file always keeps one. A name built
+/// from the bare label dropped the extension and landed on Windows/macOS as an
+/// extension-less "file of unknown type" (live bug 2026-07-12). Two separate
+/// code paths compute this name — the download `Content-Disposition` header
+/// (blazer-server) and the wire attachment `name` that drives the browser's
+/// `a.download` (blazer-core) — so it lives here, in the shared crate, to keep
+/// them from diverging. `stored_name` is the on-disk filename (uuid-prefixed,
+/// with the real extension); `label` is the agent's chosen name, if any.
+pub fn artifact_download_name(label: Option<&str>, stored_name: &str) -> String {
+    let base = label
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(stored_name)
+        .replace('"', "");
+    let ext = std::path::Path::new(stored_name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    if ext.is_empty() {
+        return base;
+    }
+    let already_has_ext = std::path::Path::new(&base)
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.eq_ignore_ascii_case(ext))
+        .unwrap_or(false);
+    if already_has_ext {
+        base
+    } else {
+        format!("{base}.{ext}")
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,
@@ -574,6 +611,65 @@ impl ChatMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Live bug (2026-07-12): an artifact whose agent-chosen label had no file
+    // extension ("PowerToys Components Overview") downloaded on Windows as an
+    // extension-less "file of unknown type". The download name must always
+    // carry the stored file's real extension.
+    #[test]
+    fn download_name_appends_stored_extension_when_label_has_none() {
+        assert_eq!(
+            artifact_download_name(
+                Some("PowerToys Components Overview"),
+                "e5f1a2b3-PowerToys Components Overview.md",
+            ),
+            "PowerToys Components Overview.md",
+        );
+    }
+
+    #[test]
+    fn download_name_does_not_double_an_extension_the_label_already_has() {
+        assert_eq!(
+            artifact_download_name(Some("prueba_artefacto.md"), "uuid-prueba_artefacto.md"),
+            "prueba_artefacto.md",
+        );
+    }
+
+    #[test]
+    fn download_name_extension_match_is_case_insensitive() {
+        assert_eq!(
+            artifact_download_name(Some("Notes.MD"), "uuid-Notes.MD"),
+            "Notes.MD",
+        );
+    }
+
+    #[test]
+    fn download_name_falls_back_to_stored_name_when_label_is_blank() {
+        assert_eq!(
+            artifact_download_name(None, "uuid-report.pdf"),
+            "uuid-report.pdf",
+        );
+        assert_eq!(
+            artifact_download_name(Some("   "), "uuid-report.pdf"),
+            "uuid-report.pdf",
+        );
+    }
+
+    #[test]
+    fn download_name_strips_quotes_that_would_break_the_header() {
+        assert_eq!(
+            artifact_download_name(Some("weird\"name"), "uuid-weird name.txt"),
+            "weirdname.txt",
+        );
+    }
+
+    #[test]
+    fn download_name_handles_a_stored_file_with_no_extension() {
+        assert_eq!(
+            artifact_download_name(Some("My Notes"), "uuid-My Notes"),
+            "My Notes",
+        );
+    }
 
     #[test]
     fn server_skill_notice_serializes_with_snake_case_tag() {
