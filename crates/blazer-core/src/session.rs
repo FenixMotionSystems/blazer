@@ -507,6 +507,18 @@ pub fn update_session_index_in_dir(
     preview: Option<&str>,
     agent_slug: Option<&str>,
 ) -> anyhow::Result<()> {
+    // `project_dir` in the index is ALWAYS a bare project slug ("film-making"),
+    // never a filesystem path — that's how the sidebar groups sessions. But the
+    // ephemeral→permanent promotion path passes the session's own workspace
+    // PATH here for an unrelated purpose; once updates started applying
+    // project_dir (the 2026-07-01 fix so newly-created-in-project sessions
+    // stick), that path-write began CLOBBERING a real slug on the next update,
+    // silently ejecting the session into "Recientes" (live 2026-07-13). Drop
+    // anything that isn't slug-shaped: a path becomes None, so it can neither
+    // poison a fresh entry nor overwrite a good slug (the `is_some()` guard
+    // below then preserves the existing value).
+    let project_dir = project_dir.filter(|&s| is_safe_session_id(s));
+
     let index_path = base_dir.as_ref().join("index.json");
 
     let mut entries: Vec<SessionIndexEntry> = if index_path.exists() {
@@ -2166,6 +2178,50 @@ mod asset_dir_tests {
             Some("zorro"),
             "project_dir must be updatable on an existing entry, not just set at creation"
         );
+    }
+
+    // Live 2026-07-13: a session correctly filed under "film-making" jumped out
+    // into "Recientes". Root cause is the REVERSE order of the test above — the
+    // real slug is written first (session created inside the project), then the
+    // promotion/metadata path writes the session's WORKSPACE PATH, which used
+    // to clobber the slug. A path is not a slug, so it must never overwrite one.
+    #[test]
+    fn a_path_shaped_project_dir_never_clobbers_a_real_slug() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = dir.path();
+
+        // Correctly filed under the project.
+        update_session_index_in_dir(base, "s1", Some("film-making"), Some("Saludo"), None, None)
+            .unwrap();
+
+        // A later update carries the session's workspace path + a new title.
+        let workspace_path = "/opt/blazer/data/worktrees/workspaces/opt-blazer/sessions/79872313";
+        update_session_index_in_dir(base, "s1", Some(workspace_path), Some("Saludo v2"), None, None)
+            .unwrap();
+
+        let entries = load_session_index_in_dir(base).unwrap();
+        let s1 = entries.iter().find(|e| e.id == "s1").unwrap();
+        assert_eq!(
+            s1.project_dir.as_deref(),
+            Some("film-making"),
+            "a path-shaped project_dir must not clobber the real slug"
+        );
+        assert_eq!(s1.title.as_deref(), Some("Saludo v2"), "the title still updates");
+
+        // And a brand-new entry whose only project_dir is a path starts with no
+        // project (None), never with the garbage path.
+        update_session_index_in_dir(base, "s2", Some(workspace_path), Some("otra"), None, None)
+            .unwrap();
+        let s2 = entries_after(base, "s2");
+        assert_eq!(s2.project_dir, None);
+    }
+
+    fn entries_after(base: &Path, id: &str) -> SessionIndexEntry {
+        load_session_index_in_dir(base)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == id)
+            .unwrap()
     }
 }
 
