@@ -42,9 +42,9 @@
           class:active={(m.id === 'direct' && conn.config.mode === 'direct') || (m.id === 'server' && conn.config.mode !== 'direct')}
           onclick={() => {
             conn.config.mode = m.id === 'direct' ? 'direct' : 'server';
-            if (conn.config.mode === 'server' && !conn.config.serverUrl?.trim()) {
-              conn.config.serverUrl = 'http://localhost:8080';
-            }
+            // Leave serverUrl empty on purpose: empty means same-origin (talk
+            // to the server that served this page), which is the right default.
+            // Forcing localhost here re-broke every non-localhost access.
           }}
         >
           <div class="mc-label">{m.label}</div>
@@ -108,7 +108,7 @@
               id="srv-url"
               class="finput"
               bind:value={conn.config.serverUrl}
-              placeholder="http://localhost:8080"
+              placeholder={copy.serverUrlPlaceholder}
             />
             <button
               class="test-btn"

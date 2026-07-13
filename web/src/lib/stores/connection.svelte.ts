@@ -1,5 +1,6 @@
 import type { BackendState, ServerCapabilities, ConnectionConfig } from '$lib/types';
 import { SUPPORTS_DIRECT_PROVIDER } from '$lib/runtime';
+import { migrateLegacyServerUrl, pickServerUrl } from '$lib/serverUrl';
 
 export type ConnStatus = 'idle' | 'connecting' | 'connected' | 'error';
 
@@ -78,7 +79,10 @@ export const DIRECT_PROVIDER_PRESETS = $state<DirectProviderPreset[]>([
 
 const DEFAULT_CONFIG: ConnectionConfig = {
   mode:      'server',
-  serverUrl: 'http://localhost:8080',
+  // Empty = same-origin (talk to whatever host:port served this page). The web
+  // is normally served by the blazer server, so that's the right default; a
+  // baked-in localhost broke every non-localhost access. See `$lib/serverUrl`.
+  serverUrl: '',
   serverProviderId: undefined,
   serverModel: undefined,
   providerKind: 'openrouter',
@@ -100,6 +104,9 @@ function loadConfig(): ConnectionConfig {
       ...DEFAULT_CONFIG,
       ...parsed,
       mode: normalizeConnectionMode(parsed.mode),
+      // Persisted configs from before same-origin defaulting carry the old
+      // hardcoded localhost default; drop it so same-origin wins.
+      serverUrl: migrateLegacyServerUrl(parsed.serverUrl),
     };
   } catch {
     return { ...DEFAULT_CONFIG };
@@ -341,12 +348,11 @@ export function applyDirectPreset(presetId: string): void {
 /** Effective server base URL: an explicit override wins, else the page origin
  *  (the web is served by the server, so same-origin is the default). */
 export function effectiveServerUrl(): string {
-  const override = conn.config.serverUrl?.trim();
-  if (override) return override.replace(/\/$/, '');
-  if (typeof window !== 'undefined' && window.location?.origin) {
-    return window.location.origin;
-  }
-  return '';
+  const origin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : undefined;
+  return pickServerUrl(conn.config.serverUrl, origin);
 }
 
 function serverBaseUrl(): string | null {

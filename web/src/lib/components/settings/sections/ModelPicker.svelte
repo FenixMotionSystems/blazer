@@ -1,7 +1,7 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
-  import { conn, serverFetch } from '$lib/stores/connection.svelte';
+  import { conn, serverFetch, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
 
   let {
@@ -62,7 +62,9 @@
     liveLoading = true;
     liveError = '';
     try {
-      const base = conn.config.serverUrl.replace(/\/$/, '');
+      // Same-origin aware: empty serverUrl means "the server that served the
+      // web", not localhost — go through effectiveServerUrl, not the raw field.
+      const base = effectiveServerUrl();
       const res = await serverFetch(`${base}/api/providers/${encodeURIComponent(provider)}/models`);
       const data = await res.json();
       liveModels = data.models ?? [];

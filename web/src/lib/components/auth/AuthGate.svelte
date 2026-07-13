@@ -1,6 +1,6 @@
 <script lang="ts">
   import { app } from '$lib/stores/app.svelte';
-  import { conn } from '$lib/stores/connection.svelte';
+  import { conn, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import { auth, login, setupAdmin } from '$lib/stores/auth.svelte';
 
   const isSetup = $derived(auth.gate === 'setup');
@@ -120,7 +120,7 @@
       {auth.busy ? '…' : t.submit}
     </button>
 
-    <div class="server">{t.server}: <code>{conn.config.serverUrl}</code></div>
+    <div class="server">{t.server}: <code>{effectiveServerUrl()}</code></div>
   </form>
 </div>
 
