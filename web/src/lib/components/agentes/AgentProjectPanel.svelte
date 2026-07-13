@@ -7,7 +7,8 @@
   import ChatPane from '$lib/components/chat/ChatPane.svelte';
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
   import { createBuilderDesignerController, createBuilderPreviewController } from '$lib/chat/builderController.svelte';
-  import { defaultAgentTab, type AgentTab } from '$lib/agentProjectPanel';
+  import { defaultAgentTab, draftHasContent, type AgentTab } from '$lib/agentProjectPanel';
+  import type { ChatMessage } from '$lib/types';
 
   let { slug }: { slug: string } = $props();
 
