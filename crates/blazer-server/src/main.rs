@@ -2575,6 +2575,11 @@ async fn handle_client_message(
                                 "id": "update_agent_draft",
                                 "summary": "Updates the agent draft under construction with the provided fields live in real-time.",
                                 "schemaHint": "update_agent_draft(name?: str, description?: str, instructions?: str, recommended_model?: str, tools_blocked?: [str], conversation_starters?: [str], knowledge?: [str])",
+                            },
+                            {
+                                "id": "get_agent_draft",
+                                "summary": "Returns the agent draft currently under construction so you can review its fields. Takes no arguments.",
+                                "schemaHint": "get_agent_draft()",
                             }
                         ]
                     }

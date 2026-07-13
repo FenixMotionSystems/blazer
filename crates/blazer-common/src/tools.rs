@@ -289,6 +289,9 @@ pub enum ToolType {
     /// Update the agent draft under construction.
     UpdateAgentDraft,
 
+    /// Read back the agent draft currently under construction (no arguments).
+    GetAgentDraft,
+
     /// Activates a Goal Mode objective — sets the agent's active goal and
     /// starts the already-built completion-check/stagnation loop.
     ActivateGoal,
@@ -382,6 +385,7 @@ impl ToolType {
             Self::Canvas => "canvas",
             Self::CanvasEdit => "canvas_edit",
             Self::UpdateAgentDraft => "update_agent_draft",
+            Self::GetAgentDraft => "get_agent_draft",
             Self::ActivateGoal => "activate_goal",
             Self::KnowledgeSearch => "knowledge_search",
             Self::Search => "grep", // Legacy → maps to grep
@@ -484,6 +488,7 @@ impl ToolType {
             "canvas" | "Canvas" => Some(Self::Canvas),
             "canvas_edit" | "CanvasEdit" | "edit_canvas" => Some(Self::CanvasEdit),
             "update_agent_draft" | "UpdateAgentDraft" => Some(Self::UpdateAgentDraft),
+            "get_agent_draft" | "GetAgentDraft" | "read_agent_draft" => Some(Self::GetAgentDraft),
             "activate_goal" | "ActivateGoal" => Some(Self::ActivateGoal),
             "knowledge_search" | "KnowledgeSearch" => Some(Self::KnowledgeSearch),
             _ => None,
@@ -594,6 +599,7 @@ impl ToolType {
             Self::Canvas => "Open or update the Canvas live preview panel",
             Self::CanvasEdit => "Patch an existing Canvas using streamed SEARCH/REPLACE edits",
             Self::UpdateAgentDraft => "Updates the agent draft under construction with the provided fields live in real-time.",
+            Self::GetAgentDraft => "Returns the agent draft currently under construction (its fields as they stand now) so you can review it. Takes no arguments. The same draft is also shown in the '## Current draft' section of your instructions.",
             Self::ActivateGoal => "Activates a Goal Mode objective once the user has confirmed the proposed hard conditions (real commands) and soft criteria (judged). Starts an unattended loop that keeps working until the conditions are verifiably met or the agent gets stuck.",
             Self::KnowledgeSearch => "Search project knowledge documents using semantic vector retrieval. Returns relevant chunks with source attribution.",
         }
@@ -678,6 +684,7 @@ impl ToolType {
             Self::Canvas => "📐",
             Self::CanvasEdit => "📝",
             Self::UpdateAgentDraft => "📝",
+            Self::GetAgentDraft => "📋",
             Self::ActivateGoal => "🎯",
             Self::KnowledgeSearch => "📚",
             Self::Search => "🔍", // Legacy alias
@@ -718,6 +725,7 @@ impl ToolType {
                 | Self::Canvas
                 | Self::CanvasEdit
                 | Self::UpdateAgentDraft
+                | Self::GetAgentDraft
                 | Self::KnowledgeSearch
                 | Self::BrowserSnapshot
                 | Self::BrowserNetwork
@@ -876,6 +884,7 @@ impl ToolType {
             Self::Canvas,
             Self::CanvasEdit,
             Self::UpdateAgentDraft,
+            Self::GetAgentDraft,
             Self::ActivateGoal,
             Self::KnowledgeSearch,
         ]
@@ -2108,6 +2117,11 @@ impl ToolType {
                 },
                 "required": []
             }),
+            Self::GetAgentDraft => serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
             Self::UpdateAgentDraft => serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -2656,6 +2670,7 @@ impl ToolType {
             Self::Canvas => "action?: open|close, type?: html|markdown|code|slides, title?: str",
             Self::CanvasEdit => "title?: str, type?: html|markdown|code|slides, mode?: search_replace|insert",
             Self::UpdateAgentDraft => "name?: str, description?: str, instructions?: str, recommended_model?: str, tools_blocked?: [str], conversation_starters?: [str], knowledge?: [str]",
+            Self::GetAgentDraft => "(no arguments)",
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::SwarmSpawn => "objective: str, workspace: str, agent_type: str, profile?: str, description: str",
@@ -2746,6 +2761,7 @@ impl ToolType {
             Self::Canvas => "action?: open|close, type?: html|markdown|code|slides, title?: str",
             Self::CanvasEdit => "title?: str, type?: html|markdown|code|slides, mode?: search_replace|insert",
             Self::UpdateAgentDraft => "name?: str, description?: str, instructions?: str, recommended_model?: str, tools_blocked?: [str], conversation_starters?: [str], knowledge?: [str]",
+            Self::GetAgentDraft => "(no arguments)",
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::SwarmSpawn => "objective: str, workspace: str, agent_type: plan|investigate|execute|build|review|explore, profile?: str, description: str",
@@ -2870,6 +2886,20 @@ mod tests {
         assert!(props.contains_key("tools_blocked"));
         assert!(props.contains_key("conversation_starters"));
         assert!(props.contains_key("knowledge"));
+    }
+
+    #[test]
+    fn get_agent_draft_tool_roundtrips_and_takes_no_args() {
+        assert_eq!(ToolType::GetAgentDraft.name(), "get_agent_draft");
+        let t: ToolType = serde_json::from_str("\"get_agent_draft\"").unwrap();
+        assert_eq!(t, ToolType::GetAgentDraft);
+        // Accepts the read_agent_draft alias too (weak models improvise names).
+        assert_eq!(ToolType::from_name("read_agent_draft"), Some(ToolType::GetAgentDraft));
+        // No-args tool: empty properties, so a bare call is valid.
+        let schema = ToolType::GetAgentDraft.parameters_schema();
+        assert!(schema["properties"].as_object().unwrap().is_empty());
+        // Read-only (no approval gate) — like update_agent_draft.
+        assert!(ToolType::GetAgentDraft.is_read_only());
     }
 
     #[test]

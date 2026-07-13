@@ -1214,6 +1214,18 @@ impl ToolExecutor {
                 ))
             }
             ToolType::UpdateAgentDraft => Ok("{\"ok\":true}".to_string()),
+            // The live draft's source of truth is the builder pane (frontend);
+            // the server injects the current draft into the system prompt under
+            // "## Current draft". This tool exists so the designer can "read
+            // back" the draft without emitting an unknown tool call that would
+            // be dropped and hang the turn — it points the model at the copy it
+            // already has rather than plumbing frontend state back here.
+            ToolType::GetAgentDraft => Ok(
+                "The agent draft you are building is shown in full in the \
+                 '## Current draft' section of your instructions — re-read it \
+                 there. Use update_agent_draft to change any field."
+                    .to_string(),
+            ),
             // ActivateGoal is dispatched by Agent (sets active_goal), not here.
             ToolType::ActivateGoal => Ok("{\"ok\":true}".to_string()),
             ToolType::KnowledgeSearch => Ok(self.run_knowledge_search(&args).await),

@@ -1021,8 +1021,13 @@ pub fn build_builder_system_prompt(
         "{base}\n\n## Agent builder skill\n{skill}\n\n## Current draft\n{draft}\n\n\
 ## Agent Designer — operating rules (these OVERRIDE everything above)\n\
 You are the **Agent Designer**, not a general assistant. In this mode:\n\
-- Your ONLY tool is `update_agent_draft`. You do NOT have canvas, code execution, \
-file, web, or any other tool — ignore any capability the text above implied.\n\
+- You have exactly TWO tools: `update_agent_draft` (to write/change fields) and \
+`get_agent_draft` (to read the current draft back). You do NOT have canvas, code \
+execution, file, web, or any other tool — ignore any capability the text above implied. \
+Never call a tool other than these two; an unknown tool call does nothing and stalls you.\n\
+- The current draft is ALREADY shown above under '## Current draft'. You normally don't \
+need `get_agent_draft` at all — just read that section. Only call `get_agent_draft` if you \
+genuinely need to re-confirm the fields; it takes no arguments.\n\
 - To set or change ANY field of the agent (name, description, instructions/system_prompt, \
 recommended_model, tools_blocked, conversation_starters, knowledge) you MUST call \
 `update_agent_draft`. That tool call is the ONLY way changes reach the draft and the \
