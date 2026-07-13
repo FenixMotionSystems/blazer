@@ -4,6 +4,7 @@
   import { app } from '$lib/stores/app.svelte';
   import { conn, isServerMode as isServerConnectionMode, serverAssetUrl, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import type { ChatMessage, Attachment, CanvasType } from '$lib/types';
+  import { matchArtifactLink } from '$lib/artifactLinks';
   import { renderMarkdown as renderContent, escHtml } from '$lib/markdown';
   import { formatToolArgsSummary } from '$lib/toolArgs';
   import 'katex/dist/katex.min.css';
@@ -74,6 +75,20 @@
         a.click();
       }
     }
+  }
+
+  // The model writes a "download here" markdown link built from the artifact's
+  // internal path, which 404s (and even the real download route needs an auth
+  // token it can't include). Intercept clicks on those links and route them to
+  // the SAME authenticated download the chip uses. Delegated so it covers the
+  // {@html}-rendered anchors. See $lib/artifactLinks.
+  function handleContentClick(event: MouseEvent, msg: ChatMessage) {
+    const anchor = (event.target as HTMLElement | null)?.closest?.('a') as HTMLAnchorElement | null;
+    if (!anchor) return;
+    const match = matchArtifactLink(anchor.getAttribute('href'), msg.attachments);
+    if (!match) return;
+    event.preventDefault();
+    clickAtt(match);
   }
 
   type CanvasCardInfo = {
@@ -206,7 +221,8 @@
           <div class="ask-card">
             <div class="ask-label">❓ {copy.agentAsks}</div>
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-            <p>{@html renderContent(msg.content)}</p>
+            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+            <p onclick={(e) => handleContentClick(e, msg)}>{@html renderContent(msg.content)}</p>
             <div class="ask-hint">{copy.answerBelow}</div>
           </div>
         {:else if msg.kind === 'stopped'}
@@ -220,7 +236,8 @@
           </div>
         {:else}
           {#if displayContent(msg)}
-            <div class="bubble">
+            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+            <div class="bubble" onclick={(e) => handleContentClick(e, msg)}>
               <!-- eslint-disable-next-line svelte/no-at-html-tags -->
               {@html renderContent(displayContent(msg))}
             </div>
