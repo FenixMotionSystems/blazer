@@ -522,7 +522,7 @@ impl ToolType {
                 "Copy one of the session's uploaded files into the active workspace so you can read/process it with workspace_exec. Args: { \"attachment_id\": \"<id from the attachments catalog>\" }. The file lands in attachments/ inside the workspace (a relative path). Only pull files you actually need."
             }
             Self::Ocr => {
-                "Runs OCR (glmocr) on an uploaded attachment (PDF or image) and returns its text as Markdown. Use for scanned/image-only PDFs that have no extractable text layer, or when the user explicitly asks for an OCR of a document. Argument: attachment_id (from the available_attachments catalog)."
+                "Runs OCR (glmocr) on an uploaded attachment (PDF) and returns its text as Markdown. Use for scanned/image-only PDFs that have no extractable text layer, or when the user explicitly asks for an OCR of a document. Argument: attachment_id (from the available_attachments catalog)."
             }
             Self::WorkspaceManage => {
                 "Manage the session's runner workspace. action=\"list\": show attachable workspaces (cooked templates + promoted ones, with status: idle / in use by another session / executing). action=\"attach\" with template=\"<id>\" creates a fresh workspace from that template and switches to it (for something more involved); with workspace_id=\"<id>\" attaches to an existing promoted one. action=\"reset\" goes back to the session's basic workspace. Takes effect from the next turn. Use workspace_persist to promote the current one so other sessions can see/attach it."

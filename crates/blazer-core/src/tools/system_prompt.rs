@@ -99,6 +99,7 @@ fn should_expose_in_prompt(
                 | ToolType::SkillWrite
                 | ToolType::SkillRefine
                 | ToolType::KnowledgeSearch
+                | ToolType::Ocr
         );
     }
 
@@ -475,6 +476,15 @@ mod tests {
         // told it has.
         let tools = default_prompt_tools(Some("web"), Some(PromptWorkload::Chat));
         assert!(tools.contains(&ToolType::AskUser));
+    }
+
+    #[test]
+    fn web_chat_tools_include_ocr() {
+        assert!(should_expose_in_prompt(
+            &ToolType::Ocr,
+            Some("web"),
+            Some(PromptWorkload::Chat)
+        ));
     }
 
     #[test]

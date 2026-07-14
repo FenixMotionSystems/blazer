@@ -356,6 +356,52 @@ pub async fn put_attachment(args: &Value, manifest: Option<&str>) -> Result<Stri
     Ok(output.to_string())
 }
 
+/// Run OCR (glmocr) on a session attachment, server-side. Unlike put_attachment
+/// this needs no runner — glmocr lives on the server — so there is no runner guard.
+pub async fn ocr(args: &Value, manifest: Option<&str>) -> Result<String> {
+    let attachment_id = args
+        .get("attachment_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("ocr requires an attachment_id"))?;
+
+    let value: Value = serde_json::from_str(manifest.unwrap_or("{}"))?;
+    let session_id = value
+        .get("workspace")
+        .and_then(|w| w.get("sessionId"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("ocr: sessionId not found in manifest"))?;
+
+    let server_base = std::env::var("BLAZER_SERVER_URL")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("BLAZER_SERVER_URL not set — cannot reach server for ocr"))?;
+
+    let client = reqwest::Client::new();
+    let body = serde_json::json!({
+        "tool_name": "ocr",
+        "args": { "session_id": session_id, "attachment_id": attachment_id }
+    });
+    let mut request = client
+        .post(format!("{server_base}/api/tools/execute"))
+        .timeout(Duration::from_secs(180))
+        .json(&body);
+    if let Some(token) = crate::tools::internal_server_token() {
+        request = request.bearer_auth(token);
+    }
+    let resp = request.send().await.context("failed to reach server for ocr")?;
+    let status = resp.status();
+    let payload: Value = resp.json().await.context("server returned non-JSON")?;
+    if !status.is_success() {
+        let err = payload.get("error").and_then(|e| e.as_str()).unwrap_or("unknown server error");
+        bail!("ocr failed: {err}");
+    }
+    Ok(payload.get("output").and_then(|v| v.as_str()).unwrap_or("done").to_string())
+}
+
 /// Manage the session's runner workspace (list / attach / reset). Like
 /// `put_attachment`, this is server-coordinated: the active-workspace binding and
 /// the cross-session status live on the server, so the tool forwards to it. Only

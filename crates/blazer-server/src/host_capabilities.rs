@@ -189,6 +189,7 @@ fn available_host_tools_json(
             ToolType::SkillWrite,
             ToolType::SkillRefine,
             ToolType::KnowledgeSearch,
+            ToolType::Ocr,
         ]
     } else {
         let is_tui_or_fenixpad = matches!(surface, ClientSurface::Tui | ClientSurface::FenixPad);

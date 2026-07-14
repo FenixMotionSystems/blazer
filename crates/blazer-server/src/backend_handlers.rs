@@ -477,6 +477,7 @@ pub(crate) async fn available_server_tools(state: &AppState) -> Vec<ToolType> {
         ToolType::AskUser,
         ToolType::McpCall,
         ToolType::KnowledgeSearch,
+        ToolType::Ocr,
     ]
     .iter()
     .filter(|tool| match *tool {
