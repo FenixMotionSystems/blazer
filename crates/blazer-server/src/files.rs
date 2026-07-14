@@ -1153,12 +1153,15 @@ mod tests {
         let session = "22222222-2222-4222-8222-222222222222";
         let id = write_test_attachment(base, session, "a.txt", "text/plain", "hello world").await;
 
-        let note = attachment_context_note(base, session, &[id], false)
+        let note = attachment_context_note(base, session, &[id.clone()], false)
             .await
             .unwrap()
             .expect("note");
 
-        assert!(note.contains("/assets/") || note.contains("a.txt"),
-            "local path must still surface the absolute path: {note}");
+        let record = load_session_file(base, session, &id).await.unwrap();
+        assert!(
+            note.contains(&format!(" at {}", record.absolute_path)),
+            "local (non-runner) note must print the absolute path: {note}"
+        );
     }
 }
