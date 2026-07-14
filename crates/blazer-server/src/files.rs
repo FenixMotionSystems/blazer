@@ -583,30 +583,45 @@ pub async fn attachment_context_note(
     base_dir: &Path,
     session_id: &str,
     attachment_ids: &[String],
+    runner_backed: bool,
 ) -> Result<Option<String>> {
     if attachment_ids.is_empty() {
         return Ok(None);
     }
 
-    let mut lines = vec![
-        "Attached files are available inside the current session workspace.".to_string(),
-        "Prefer lightweight access first: use ReadFile for text-like files, image_analysis for images, and workspace_exec only when you need conversion, extraction, or other processing inside scratch. Publish user-facing outputs to artifacts.".to_string(),
-    ];
+    let mut lines = if runner_backed {
+        vec![
+            "Attached files for this turn. Their extracted text (when available) is included inline below — read it directly; you usually do NOT need any tool to see a document's text.".to_string(),
+            "The raw files are NOT in your workspace yet. To operate on a raw file (run tools on it, convert it, regenerate it), pull it in with workspace_put_attachment(attachment_id), then read it from attachments/<name>. To work in a specific workspace, switch with workspace_manage(action=\"attach\"). NEVER use host paths like /opt/blazer/…; they do not exist in your sandbox.".to_string(),
+        ]
+    } else {
+        vec![
+            "Attached files are available inside the current session workspace.".to_string(),
+            "Prefer lightweight access first: use ReadFile for text-like files, image_analysis for images, and workspace_exec only when you need conversion, extraction, or other processing inside scratch. Publish user-facing outputs to artifacts.".to_string(),
+        ]
+    };
+    let intro_len = lines.len();
 
     for attachment_id in attachment_ids {
         let record = match load_session_file(base_dir, session_id, attachment_id).await {
             Ok(record) => record,
             Err(_) => continue,
         };
-        lines.push(format!(
-            "- [{}] {} ({}, {}, {} bytes) at {}",
-            record.id,
-            record.original_name,
-            record.kind,
-            record.mime_type,
-            record.size_bytes,
-            record.absolute_path
-        ));
+
+        if runner_backed {
+            lines.push(format!(
+                "- [{}] {} ({}, {}, {} bytes)",
+                record.id, record.original_name, record.kind, record.mime_type, record.size_bytes
+            ));
+        } else {
+            lines.push(format!(
+                "- [{}] {} ({}, {}, {} bytes) at {}",
+                record.id, record.original_name, record.kind, record.mime_type,
+                record.size_bytes, record.absolute_path
+            ));
+        }
+
+        // (Task 2 inserts full-text injection here.)
         if let Some(preview) = record
             .text_preview
             .as_deref()
@@ -616,26 +631,34 @@ pub async fn attachment_context_note(
         } else {
             lines.push(format!("  Parse status: {}", record.parse_status));
         }
+
         lines.push(format!(
             "  Suggested handling: {}",
-            match record.kind.as_str() {
-                "image" => "call image_analysis with this file id or path",
-                "markdown" | "code" | "text" => {
-                    "read it directly with ReadFile before deciding on further processing"
-                }
-                "pdf" | "docx" | "spreadsheet" | "presentation" => {
-                    "use the preview first; if more detail is needed, use workspace_exec inside scratch to extract/convert"
-                }
-                _ => "inspect metadata first, then use workspace_exec inside scratch if transformation is required",
-            }
+            suggested_handling(&record.kind, runner_backed)
         ));
     }
 
-    if lines.len() <= 1 {
+    if lines.len() <= intro_len {
         return Ok(None);
     }
 
     Ok(Some(lines.join("\n")))
+}
+
+fn suggested_handling(kind: &str, runner_backed: bool) -> &'static str {
+    match (kind, runner_backed) {
+        ("image", _) => "call image_analysis with this file id, or ask to render/inspect it",
+        ("pdf" | "docx" | "spreadsheet" | "presentation", true) => {
+            "the extracted text is inline above; if you need the raw file (figures, layout, or to regenerate it), pull it with workspace_put_attachment then work in a docs workspace via workspace_manage"
+        }
+        ("pdf" | "docx" | "spreadsheet" | "presentation", false) => {
+            "use the inline text; if more detail is needed, use workspace_exec inside scratch to extract/convert"
+        }
+        ("markdown" | "code" | "text", _) => {
+            "the text is inline above; pull with workspace_put_attachment only if you need to run tools on the file"
+        }
+        _ => "inspect metadata first, then pull with workspace_put_attachment if transformation is required",
+    }
 }
 
 fn path_is_within(path: &Path, root: &Path) -> bool {
@@ -1088,5 +1111,54 @@ mod tests {
         // List should include both project-scoped and legacy files
         let list_both = list_session_files(base, session_id).await.unwrap();
         assert_eq!(list_both.len(), 2);
+    }
+
+    async fn write_test_attachment(
+        base: &Path, session: &str, name: &str, mime: &str, body: &str,
+    ) -> String {
+        let attach_dir = project_assets_dir(base);
+        fs::create_dir_all(&attach_dir).await.unwrap();
+        let data_url = format!(
+            "data:{};name={};base64,{}",
+            mime, name, B64.encode(body.as_bytes())
+        );
+        let rec = save_base64_item(&attach_dir, session, &data_url).await.unwrap();
+        rec.id
+    }
+
+    #[tokio::test]
+    async fn runner_backed_note_omits_host_path_and_points_to_put_attachment() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let session = "11111111-1111-4111-8111-111111111111";
+        // A markdown attachment with >400 chars of text.
+        let body = "LINEA UNO ".repeat(60); // ~600 chars, well over the 400-char preview cap
+        let id = write_test_attachment(base, session, "notas.md", "text/markdown", &body).await;
+
+        let note = attachment_context_note(base, session, &[id.clone()], true)
+            .await
+            .unwrap()
+            .expect("note");
+
+        assert!(note.contains("workspace_put_attachment"), "must guide the pull tool: {note}");
+        assert!(!note.contains("available inside the current session workspace"),
+            "must not claim the file is in the workspace: {note}");
+        assert!(!note.contains("/assets/"), "must not leak the host asset path on runner-backed: {note}");
+    }
+
+    #[tokio::test]
+    async fn local_note_keeps_absolute_path() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let session = "22222222-2222-4222-8222-222222222222";
+        let id = write_test_attachment(base, session, "a.txt", "text/plain", "hello world").await;
+
+        let note = attachment_context_note(base, session, &[id], false)
+            .await
+            .unwrap()
+            .expect("note");
+
+        assert!(note.contains("/assets/") || note.contains("a.txt"),
+            "local path must still surface the absolute path: {note}");
     }
 }

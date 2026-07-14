@@ -1672,9 +1672,13 @@ async fn handle_client_message(
                 let worktrees_root = PathBuf::from(&state.config.storage.worktrees_dir);
                 let mut injected_content = content.clone();
                 if !attachment_ids.is_empty() {
-                    if let Some(note) =
-                        attachment_context_note(&worktrees_root, &session_id, &attachment_ids)
-                            .await?
+                    if let Some(note) = attachment_context_note(
+                        &worktrees_root,
+                        &session_id,
+                        &attachment_ids,
+                        crate::runner::runner_base_url().is_some(),
+                    )
+                    .await?
                     {
                         injected_content = if injected_content.trim().is_empty() {
                             format!(
@@ -2775,9 +2779,13 @@ async fn handle_client_message(
             let agent = builder.cancel_token(agent_cancel).build(agent_tx)?;
             let mut full_content = content;
             if !effective_attachment_ids.is_empty() {
-                if let Some(note) =
-                    attachment_context_note(&worktrees_root, &session_id, &effective_attachment_ids)
-                        .await?
+                if let Some(note) = attachment_context_note(
+                    &worktrees_root,
+                    &session_id,
+                    &effective_attachment_ids,
+                    runner_workspace.is_some(),
+                )
+                .await?
                 {
                     if full_content.trim().is_empty() {
                         full_content = format!(
