@@ -663,8 +663,35 @@ async fn inject_full_text(record: &SessionFileRecord) -> Option<String> {
         crate::doc_convert::ConvertOutcome::Text(t) if !t.trim().is_empty() => {
             Some(bound_injected_text(&t))
         }
+        crate::doc_convert::ConvertOutcome::NeedsOcr if record.kind == "pdf" => {
+            pdf_ocr_text(record, &bytes).await
+        }
         _ => None,
     }
+}
+
+fn ocr_sidecar_path(record: &SessionFileRecord) -> std::path::PathBuf {
+    std::path::Path::new(&record.absolute_path).with_extension("ocr.md")
+}
+
+/// OCR a scanned/image-only PDF via glmocr, caching the markdown in a sidecar so
+/// the same attachment is never OCR'd twice. None if glmocr is unreachable/empty.
+async fn pdf_ocr_text(record: &SessionFileRecord, bytes: &[u8]) -> Option<String> {
+    let sidecar = ocr_sidecar_path(record);
+    if let Ok(cached) = tokio::fs::read_to_string(&sidecar).await {
+        if !cached.trim().is_empty() {
+            return Some(bound_injected_text(&cached));
+        }
+    }
+    let (staged, url) = crate::ocr_handlers::stage_pdf_for_glmocr(bytes).await.ok()?;
+    let result = crate::ocr_handlers::glmocr_parse(vec![url]).await;
+    let _ = tokio::fs::remove_file(&staged).await;
+    let md = result.ok().map(|o| o.markdown_result)?;
+    if md.trim().is_empty() {
+        return None;
+    }
+    let _ = tokio::fs::write(&sidecar, &md).await;
+    Some(bound_injected_text(&md))
 }
 
 fn bound_injected_text(text: &str) -> String {
@@ -1150,11 +1177,17 @@ mod tests {
     async fn write_test_attachment(
         base: &Path, session: &str, name: &str, mime: &str, body: &str,
     ) -> String {
+        write_test_attachment_bytes(base, session, name, mime, body.as_bytes()).await
+    }
+
+    async fn write_test_attachment_bytes(
+        base: &Path, session: &str, name: &str, mime: &str, body: &[u8],
+    ) -> String {
         let attach_dir = project_assets_dir(base);
         fs::create_dir_all(&attach_dir).await.unwrap();
         let data_url = format!(
             "data:{};name={};base64,{}",
-            mime, name, B64.encode(body.as_bytes())
+            mime, name, B64.encode(body)
         );
         let rec = save_base64_item(&attach_dir, session, &data_url).await.unwrap();
         rec.id
@@ -1233,5 +1266,41 @@ mod tests {
 
         assert!(note.contains("truncated"), "over-cap text must carry a truncation marker: {note}");
         assert!(note.contains("workspace_put_attachment"), "and how to get the rest: {note}");
+    }
+
+    #[tokio::test]
+    async fn uses_cached_ocr_sidecar_when_present() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let session = "55555555-5555-4555-8555-555555555555";
+        // Minimal valid PDF with no text content — same bytes as
+        // doc_convert::pdf::tests::empty_pdf_is_needs_ocr, known to yield
+        // ConvertOutcome::NeedsOcr without panicking pdf-extract.
+        let pdf_bytes: &[u8] = b"%PDF-1.0
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [] /Count 0 >>
+endobj
+xref
+0 3
+0000000000 65535 f
+0000000009 00000 n
+0000000058 00000 n
+trailer
+<< /Size 3 /Root 1 0 R >>
+startxref
+109
+%%EOF";
+        let id = write_test_attachment_bytes(base, session, "scan.pdf", "application/pdf", pdf_bytes).await;
+
+        // Seed the OCR sidecar at the SAME path the code reads.
+        let record = load_session_file(base, session, &id).await.unwrap();
+        let sidecar = std::path::Path::new(&record.absolute_path).with_extension("ocr.md");
+        tokio::fs::write(&sidecar, "OCR-CACHED-CONTENT").await.unwrap();
+
+        let note = attachment_context_note(base, session, &[id], true).await.unwrap().expect("note");
+        assert!(note.contains("OCR-CACHED-CONTENT"), "must use the cached OCR sidecar: {note}");
     }
 }
