@@ -541,11 +541,12 @@ export async function addBackendProvider(input: {
   modelName?: string;
   apiKey?: string;
   apiKeyEnv?: string;
+  visionSupported?: boolean;
 }): Promise<void> {
   const baseUrl = serverBaseUrl();
   if (!baseUrl) return;
 
-  const payload: Record<string, string> = {
+  const payload: Record<string, string | boolean> = {
     id: input.id.trim(),
   };
   if (input.label?.trim()) payload.label = input.label.trim();
@@ -555,6 +556,7 @@ export async function addBackendProvider(input: {
   if (input.modelName?.trim()) payload.modelName = input.modelName.trim();
   if (input.apiKey !== undefined) payload.apiKey = input.apiKey;
   if (input.apiKeyEnv !== undefined) payload.apiKeyEnv = input.apiKeyEnv;
+  if (input.visionSupported) payload.visionSupported = true;
 
   const res = await serverFetch(`${baseUrl}/api/backend/add-provider`, {
     method: 'POST',

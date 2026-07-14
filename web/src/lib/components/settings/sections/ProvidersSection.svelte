@@ -41,6 +41,7 @@
   let newProviderApiKey = $state('');
   let newProviderApiKeyEnv = $state('');
   let newProviderSecretMode = $state<'none' | 'inline' | 'env'>('none');
+  let newProviderVision = $state(false);
 
   let removeBusy = $state(false);
   let removeMsg = $state('');
@@ -156,11 +157,13 @@
         modelName: model,
         apiKey: newProviderSecretMode === 'inline' ? newProviderApiKey : undefined,
         apiKeyEnv: newProviderSecretMode === 'env' ? newProviderApiKeyEnv : undefined,
+        visionSupported: newProviderVision,
       });
       newProviderMsg = 'Provider añadido y activado';
       newProviderMsgKind = 'ok';
       newProviderApiKey = '';
       if (newProviderSecretMode !== 'env') newProviderApiKeyEnv = '';
+      newProviderVision = false;
     } catch (error) {
       newProviderMsg = (error as Error).message;
       newProviderMsgKind = 'error';
@@ -287,6 +290,13 @@
     </div>
 
     <div class="field">
+      <label class="check-row">
+        <input type="checkbox" bind:checked={newProviderVision} />
+        {copy.providerHasVision}
+      </label>
+    </div>
+
+    <div class="field">
       <div class="flabel">{copy.authentication}</div>
       <div class="preset-row">
         <button
@@ -357,6 +367,16 @@
 <style>
   .prov-id-cell { display: flex; align-items: center; gap: 10px; }
   .preset-btn-logo { display: inline-flex; align-items: center; gap: 6px; }
+  .check-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--text-2);
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .check-row input[type="checkbox"] { accent-color: var(--accent); }
   .prov-badge {
     display: inline-block;
     font-size: 9.5px;
