@@ -230,6 +230,8 @@ pub struct AddProviderRequest {
     pub api_key: Option<String>,
     #[serde(default)]
     pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub vision_supported: Option<bool>,
 }
 
 fn deserialize_provider_source_hint<'de, D>(
@@ -1166,6 +1168,7 @@ impl BackendManager {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned);
+        let vision_supported = request.vision_supported.unwrap_or(false);
 
         let manual_provider = label.is_some()
             || provider_kind.is_some()
@@ -1204,7 +1207,7 @@ impl BackendManager {
                 top_p: 0.95,
                 stop_sequences: vec!["<|im_end|>".into()],
                 model_reasoning_efforts: BTreeMap::new(),
-                vision_supported: false,
+                vision_supported,
             };
 
             if config.api_key.is_some() {
@@ -1235,7 +1238,7 @@ impl BackendManager {
                 top_p: 0.95,
                 stop_sequences: vec![],
                 model_reasoning_efforts: BTreeMap::new(),
-                vision_supported: false,
+                vision_supported,
             }
         };
 
@@ -1561,6 +1564,17 @@ mod tests {
         .unwrap();
 
         assert_eq!(request.source, None);
+    }
+
+    #[test]
+    fn add_provider_request_accepts_vision_flag() {
+        // AddProviderRequest is #[serde(rename_all = "camelCase")], matching the
+        // camelCase payload the web client actually sends (see
+        // web/src/lib/stores/connection.svelte.ts `addBackendProvider`), so the
+        // wire key is `visionSupported`, not `vision_supported`.
+        let json = r#"{"id":"mylocal","baseUrl":"http://x/v1","modelName":"m","visionSupported":true}"#;
+        let req: AddProviderRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.vision_supported, Some(true));
     }
 
     fn catalog_entry(
