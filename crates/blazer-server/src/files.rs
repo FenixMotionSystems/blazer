@@ -13,6 +13,11 @@ use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 use zip::ZipArchive;
 
+/// Upper bound (in chars) on how much extracted document text we inline directly
+/// into the attachment context note for the model. Beyond this we truncate and
+/// point the model at `workspace_put_attachment` to pull the full file.
+const ATTACHMENT_TEXT_INJECTION_CAP: usize = 12_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionFileKind {
@@ -621,8 +626,9 @@ pub async fn attachment_context_note(
             ));
         }
 
-        // (Task 2 inserts full-text injection here.)
-        if let Some(preview) = record
+        if let Some(text) = inject_full_text(&record).await {
+            lines.push(format!("  Extracted text:\n{}", text));
+        } else if let Some(preview) = record
             .text_preview
             .as_deref()
             .filter(|value| !value.trim().is_empty())
@@ -643,6 +649,34 @@ pub async fn attachment_context_note(
     }
 
     Ok(Some(lines.join("\n")))
+}
+
+/// For text-bearing document kinds, re-run the shared converter and return the FULL
+/// text, bounded. Returns None for non-text kinds or when extraction yields nothing.
+async fn inject_full_text(record: &SessionFileRecord) -> Option<String> {
+    match record.kind.as_str() {
+        "pdf" | "docx" | "spreadsheet" | "text" | "markdown" | "code" => {}
+        _ => return None,
+    }
+    let bytes = tokio::fs::read(&record.absolute_path).await.ok()?;
+    match crate::doc_convert::convert(&bytes, &record.original_name) {
+        crate::doc_convert::ConvertOutcome::Text(t) if !t.trim().is_empty() => {
+            Some(bound_injected_text(&t))
+        }
+        _ => None,
+    }
+}
+
+fn bound_injected_text(text: &str) -> String {
+    let total = text.chars().count();
+    if total <= ATTACHMENT_TEXT_INJECTION_CAP {
+        return text.trim().to_string();
+    }
+    let head: String = text.chars().take(ATTACHMENT_TEXT_INJECTION_CAP).collect();
+    format!(
+        "{}\n…[truncated; {total} chars total — pull the file with workspace_put_attachment to read the rest]",
+        head.trim()
+    )
 }
 
 fn suggested_handling(kind: &str, runner_backed: bool) -> &'static str {
@@ -1163,5 +1197,41 @@ mod tests {
             note.contains(&format!(" at {}", record.absolute_path)),
             "local (non-runner) note must print the absolute path: {note}"
         );
+    }
+
+    #[tokio::test]
+    async fn injects_full_document_text_beyond_the_400_char_preview() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let session = "33333333-3333-4333-8333-333333333333";
+        // 500 unique numbered lines so we can assert content past the 400-char preview.
+        let body: String = (0..500).map(|i| format!("linea-{i}\n")).collect();
+        let id = write_test_attachment(base, session, "temario.md", "text/markdown", &body).await;
+
+        let note = attachment_context_note(base, session, &[id], true)
+            .await
+            .unwrap()
+            .expect("note");
+
+        assert!(note.contains("Extracted text:"), "should inline extracted text: {note}");
+        // "linea-300" sits well past the first 400 chars — proves we didn't stop at the preview.
+        assert!(note.contains("linea-300"), "must inject text beyond the 400-char preview: {note}");
+    }
+
+    #[tokio::test]
+    async fn bounds_injected_text_with_a_truncation_marker() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let session = "44444444-4444-4444-8444-444444444444";
+        let body = "x".repeat(20_000); // over the 12k cap
+        let id = write_test_attachment(base, session, "big.txt", "text/plain", &body).await;
+
+        let note = attachment_context_note(base, session, &[id], true)
+            .await
+            .unwrap()
+            .expect("note");
+
+        assert!(note.contains("truncated"), "over-cap text must carry a truncation marker: {note}");
+        assert!(note.contains("workspace_put_attachment"), "and how to get the rest: {note}");
     }
 }
