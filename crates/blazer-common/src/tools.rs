@@ -63,6 +63,10 @@ pub enum ToolType {
     /// can read/process it with workspace_exec.
     WorkspacePutAttachment,
 
+    /// Run OCR (glmocr) on an uploaded attachment (PDF or image) and return its
+    /// text as Markdown. Read-only.
+    Ocr,
+
     /// Manage which runner workspace the session is attached to: list attachable
     /// workspaces (templates + promoted ones, with status), attach to a new
     /// template-based workspace or an existing promoted one, or reset back to the
@@ -321,6 +325,7 @@ impl ToolType {
             Self::WorkspaceExec => "workspace_exec",
             Self::WorkspacePersist => "workspace_persist",
             Self::WorkspacePutAttachment => "workspace_put_attachment",
+            Self::Ocr => "ocr",
             Self::WorkspaceManage => "workspace_manage",
             Self::ArtifactList => "artifact_list",
             Self::ArtifactRead => "artifact_read",
@@ -412,6 +417,7 @@ impl ToolType {
             "workspace_put_attachment" | "WorkspacePutAttachment" | "put_attachment" => {
                 Some(Self::WorkspacePutAttachment)
             }
+            "ocr" | "Ocr" | "ocr_pdf" => Some(Self::Ocr),
             "workspace_exec" | "WorkspaceExec" | "workspace" | "sandbox_exec" => {
                 Some(Self::WorkspaceExec)
             }
@@ -514,6 +520,9 @@ impl ToolType {
             }
             Self::WorkspacePutAttachment => {
                 "Copy one of the session's uploaded files into the active workspace so you can read/process it with workspace_exec. Args: { \"attachment_id\": \"<id from the attachments catalog>\" }. The file lands in attachments/ inside the workspace (a relative path). Only pull files you actually need."
+            }
+            Self::Ocr => {
+                "Runs OCR (glmocr) on an uploaded attachment (PDF or image) and returns its text as Markdown. Use for scanned/image-only PDFs that have no extractable text layer, or when the user explicitly asks for an OCR of a document. Argument: attachment_id (from the available_attachments catalog)."
             }
             Self::WorkspaceManage => {
                 "Manage the session's runner workspace. action=\"list\": show attachable workspaces (cooked templates + promoted ones, with status: idle / in use by another session / executing). action=\"attach\" with template=\"<id>\" creates a fresh workspace from that template and switches to it (for something more involved); with workspace_id=\"<id>\" attaches to an existing promoted one. action=\"reset\" goes back to the session's basic workspace. Takes effect from the next turn. Use workspace_persist to promote the current one so other sessions can see/attach it."
@@ -620,6 +629,7 @@ impl ToolType {
             Self::WorkspaceExec => "🧪",
             Self::WorkspacePersist => "📌",
             Self::WorkspacePutAttachment => "📎",
+            Self::Ocr => "🔤",
             Self::WorkspaceManage => "🗃",
             Self::ArtifactList => "🗂",
             Self::ArtifactRead => "📖",
@@ -729,6 +739,7 @@ impl ToolType {
                 | Self::KnowledgeSearch
                 | Self::BrowserSnapshot
                 | Self::BrowserNetwork
+                | Self::Ocr
         )
     }
 
@@ -820,6 +831,7 @@ impl ToolType {
             Self::WorkspaceExec,
             Self::WorkspacePersist,
             Self::WorkspacePutAttachment,
+            Self::Ocr,
             Self::WorkspaceManage,
             Self::ArtifactList,
             Self::ArtifactRead,
@@ -1086,6 +1098,17 @@ impl ToolType {
                     "attachment_id": {
                         "type": "string",
                         "description": "The id of the attachment from the available_attachments catalog."
+                    }
+                },
+                "required": ["attachment_id"]
+            }),
+
+            Self::Ocr => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "attachment_id": {
+                        "type": "string",
+                        "description": "The id of the attachment to OCR, from the available_attachments catalog."
                     }
                 },
                 "required": ["attachment_id"]
@@ -2606,6 +2629,7 @@ impl ToolType {
             Self::WorkspaceExec => "command: str, profile?: str, cwd?: str",
             Self::WorkspacePersist => "name?: str",
             Self::WorkspacePutAttachment => "attachment_id: str",
+            Self::Ocr => "attachment_id: str",
             Self::WorkspaceManage => "action: list|attach|reset, template?: str, workspace_id?: str, name?: str",
             Self::ArtifactList => "path_prefix?: str, kind?: str",
             Self::ArtifactRead => "path: str, offset?: int, limit?: int",
@@ -2695,6 +2719,7 @@ impl ToolType {
             Self::WorkspaceExec => "command: str, profile?: str, cwd?: str, timeout_ms?: int",
             Self::WorkspacePersist => "name?: str",
             Self::WorkspacePutAttachment => "attachment_id: str",
+            Self::Ocr => "attachment_id: str",
             Self::WorkspaceManage => "action: list|attach|reset, template?: str, workspace_id?: str, name?: str",
             Self::ArtifactList => "path_prefix?: str, kind?: str, limit?: int",
             Self::ArtifactRead => "path: str, offset?: int, limit?: int",
@@ -2812,6 +2837,13 @@ mod tests {
         assert_eq!(t, ToolType::SwarmMessage);
         let t = ToolType::from_name("switch_mode").unwrap();
         assert_eq!(t, ToolType::SwitchMode);
+    }
+
+    #[test]
+    fn ocr_tool_roundtrip() {
+        assert_eq!(ToolType::from_name("ocr"), Some(ToolType::Ocr));
+        assert_eq!(ToolType::Ocr.name(), "ocr");
+        assert!(ToolType::Ocr.is_read_only());
     }
 
     #[test]

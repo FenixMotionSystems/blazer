@@ -766,6 +766,8 @@ impl ToolExecutor {
             ToolType::WorkspacePutAttachment => {
                 workspace::put_attachment(&args, self.host_capabilities_manifest.as_deref()).await
             }
+            // Registered in Phase 2 Task 1; wiring to glmocr lands in a later Phase-2 task.
+            ToolType::Ocr => Err(anyhow::anyhow!("OCR tool not yet implemented")),
             ToolType::WorkspaceManage => {
                 workspace::manage(&args, self.host_capabilities_manifest.as_deref()).await
             }
