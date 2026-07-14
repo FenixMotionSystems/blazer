@@ -341,6 +341,53 @@ pub(crate) async fn handle_put_attachment_tool(
     }
 }
 
+pub(crate) async fn handle_ocr_tool(
+    state: &AppState,
+    request: &RemoteToolExecuteRequest,
+) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+    let args = &request.args;
+    let session_id = args.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+    let attachment_id = args.get("attachment_id").and_then(|v| v.as_str()).unwrap_or("");
+    if session_id.is_empty() || attachment_id.is_empty() {
+        return (StatusCode::BAD_REQUEST, axum::Json(RemoteToolExecuteResponse {
+            success: false, output: String::new(),
+            error: Some("ocr needs session_id and attachment_id".to_string()),
+        }));
+    }
+    let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+    let record = match crate::files::load_session_file(&worktrees_dir, session_id, attachment_id).await {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::NOT_FOUND, axum::Json(RemoteToolExecuteResponse {
+            success: false, output: String::new(), error: Some(format!("attachment not found: {e}")),
+        })),
+    };
+    let bytes = match std::fs::read(&record.absolute_path) {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(RemoteToolExecuteResponse {
+            success: false, output: String::new(), error: Some(format!("cannot read attachment: {e}")),
+        })),
+    };
+    let (staged, url) = match crate::stage_pdf_for_glmocr(&bytes).await {
+        Ok(pair) => pair,
+        Err(e) => return (StatusCode::BAD_GATEWAY, axum::Json(RemoteToolExecuteResponse {
+            success: false, output: String::new(), error: Some(format!("could not stage for OCR: {e}")),
+        })),
+    };
+    let result = crate::glmocr_parse(vec![url]).await;
+    let _ = tokio::fs::remove_file(&staged).await;
+    match result {
+        Ok(ocr) if !ocr.markdown_result.trim().is_empty() => (StatusCode::OK, axum::Json(RemoteToolExecuteResponse {
+            success: true, output: ocr.markdown_result.trim().to_string(), error: None,
+        })),
+        Ok(_) => (StatusCode::UNPROCESSABLE_ENTITY, axum::Json(RemoteToolExecuteResponse {
+            success: false, output: String::new(), error: Some("OCR returned an empty result".to_string()),
+        })),
+        Err(e) => (StatusCode::BAD_GATEWAY, axum::Json(RemoteToolExecuteResponse {
+            success: false, output: String::new(), error: Some(format!("OCR failed: {e}")),
+        })),
+    }
+}
+
 pub(crate) async fn handle_runner_artifact_tool(
     state: &AppState,
     tool_type: super::ToolType,
@@ -686,6 +733,10 @@ pub(crate) async fn remote_tool_execute_handler(
 
     if tool_type == ToolType::WorkspacePutAttachment {
         return handle_put_attachment_tool(&state, &request).await;
+    }
+
+    if tool_type == ToolType::Ocr {
+        return handle_ocr_tool(&state, &request).await;
     }
 
     if tool_type == ToolType::KnowledgeSearch {
