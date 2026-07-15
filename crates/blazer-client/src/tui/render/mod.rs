@@ -256,6 +256,9 @@ fn render_modals(f: &mut Frame, app: &mut App, theme: &crate::tui::theme::Theme)
         Some(AppModal::Sync(_)) => {
             render_sync_modal(f, app, &theme);
         }
+        Some(AppModal::Help(_)) => {
+            // Rendered later in modals/mod.rs — placeholder until Task 4
+        }
         None => {}
     }
 }

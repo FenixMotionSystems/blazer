@@ -35,6 +35,7 @@ pub enum AppModal {
         return_to: Box<AgentsListModal>,
     },
     Sync(crate::tui::app_sync_modal::SyncModal),
+    Help(HelpModal),
 }
 
 /// One field in the custom provider form. Order here defines Tab traversal.
@@ -738,6 +739,65 @@ pub struct ModelPickerModal {
     pub regex_error: Option<String>,
     pub selected: usize,
     pub scroll: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HelpCategory {
+    Comando,
+    Modo,
+    Atajo,
+    Herramienta,
+    Concepto,
+}
+
+impl HelpCategory {
+    pub fn tag_key(&self) -> &'static str {
+        match self {
+            HelpCategory::Comando => "help-cat-comando",
+            HelpCategory::Modo => "help-cat-modo",
+            HelpCategory::Atajo => "help-cat-atajo",
+            HelpCategory::Herramienta => "help-cat-herramienta",
+            HelpCategory::Concepto => "help-cat-concepto",
+        }
+    }
+
+    pub fn filter_token(&self) -> &'static str {
+        match self {
+            HelpCategory::Comando => "comando",
+            HelpCategory::Modo => "modo",
+            HelpCategory::Atajo => "atajo",
+            HelpCategory::Herramienta => "herramienta",
+            HelpCategory::Concepto => "concepto",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct HelpEntry {
+    pub category: HelpCategory,
+    pub title_key: &'static str,
+    pub summary_key: &'static str,
+    pub detail_key: &'static str,
+}
+
+#[derive(Clone)]
+pub struct HelpModal {
+    pub all: Vec<HelpEntry>,
+    pub filtered_indices: Vec<usize>,
+    pub filter: String,
+    pub regex_error: Option<String>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub detail_open: bool,
+}
+
+pub fn help_entries() -> Vec<HelpEntry> {
+    vec![HelpEntry {
+        category: HelpCategory::Comando,
+        title_key: "help-cmd-help-title",
+        summary_key: "help-cmd-help-summary",
+        detail_key: "help-cmd-help-detail",
+    }]
 }
 
 #[derive(Clone)]
@@ -3336,4 +3396,20 @@ pub fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_y) / 2),
         ])
 // Removed from this history: it came from another project and was rewritten later.
+}
+
+#[cfg(test)]
+mod help_tests {
+    use super::*;
+
+    #[test]
+    fn help_table_is_nonempty_and_keys_are_unique() {
+        let entries = help_entries();
+        assert!(!entries.is_empty(), "help table must have entries");
+        let mut titles: Vec<&str> = entries.iter().map(|e| e.title_key).collect();
+        titles.sort_unstable();
+        let before = titles.len();
+        titles.dedup();
+        assert_eq!(before, titles.len(), "duplicate title_key in help table");
+    }
 }
