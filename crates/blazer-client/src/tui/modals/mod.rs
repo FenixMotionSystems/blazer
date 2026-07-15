@@ -1243,6 +1243,78 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     f.render_stateful_widget(List::new(items), chunks[2], &mut state);
 }
 
+pub fn render_help_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
+    let lang = app.lang.clone();
+    let modal = match app.modal.as_ref() {
+        Some(AppModal::Help(m)) => m.clone(),
+        _ => return,
+    };
+    let resolve = |k: &str| crate::tui::i18n::t_simple(&lang, k).to_string();
+
+    let area = centered_rect(80, 80, f.area());
+    app.modal_rendered_area = Some(area);
+    f.render_widget(Clear, area);
+
+    if modal.detail_open {
+        let idx = modal
+            .filtered_indices
+            .get(modal.selected)
+            .copied()
+            .unwrap_or(0);
+        let entry = &modal.all[idx];
+        let title = resolve(entry.title_key);
+        let body = resolve(entry.detail_key);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .title(format!(" {} ", title))
+            .border_style(Style::default().fg(theme.primary));
+        let para = Paragraph::new(body)
+            .block(block)
+            .wrap(Wrap { trim: false })
+            .style(Style::default().fg(theme.fg));
+        f.render_widget(para, area);
+        return;
+    }
+
+    let rows: Vec<ListItem> = modal
+        .filtered_indices
+        .iter()
+        .map(|&i| {
+            let e = &modal.all[i];
+            let tag = resolve(e.category.tag_key());
+            let title = resolve(e.title_key);
+            let summary = resolve(e.summary_key);
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("[{}] ", tag), Style::default().fg(theme.accent)),
+                Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
+                Span::raw("  "),
+                Span::styled(summary, Style::default().fg(theme.fg_dim)),
+            ]))
+        })
+        .collect();
+
+    let mut state = ListState::default();
+    if !modal.filtered_indices.is_empty() {
+        state.select(Some(modal.selected));
+    }
+    let title = if let Some(err) = &modal.regex_error {
+        format!(" /help — filtro inválido: {} ", err)
+    } else {
+        format!(" /help — {} ", modal.filter)
+    };
+    let list = List::new(rows)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .title(title)
+                .border_style(Style::default().fg(theme.primary)),
+        )
+        .highlight_style(Style::default().bg(theme.primary).fg(theme.bg));
+    f.render_stateful_widget(list, area, &mut state);
+}
+
 pub fn render_effort_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = centered_rect(50, 45, f.area());
     app.modal_rendered_area = Some(area);
