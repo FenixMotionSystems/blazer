@@ -36,6 +36,7 @@ mod app_mcp_picker;
 mod app_message_state;
 mod app_model_picker;
 mod app_model_selection;
+mod app_help;
 mod app_provider_picker;
 mod app_revert_picker;
 mod app_scroll;
