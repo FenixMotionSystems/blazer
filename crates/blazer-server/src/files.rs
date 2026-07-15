@@ -684,9 +684,16 @@ async fn pdf_ocr_text(record: &SessionFileRecord, bytes: &[u8]) -> Option<String
         }
     }
     let (staged, url) = crate::ocr_handlers::stage_pdf_for_glmocr(bytes).await.ok()?;
-    let result = crate::ocr_handlers::glmocr_parse(vec![url]).await;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(25),
+        crate::ocr_handlers::glmocr_parse(vec![url]),
+    )
+    .await;
     let _ = tokio::fs::remove_file(&staged).await;
-    let md = result.ok().map(|o| o.markdown_result)?;
+    let md = match result {
+        Ok(Ok(ocr)) => ocr.markdown_result,
+        _ => return None, // timeout or glmocr error → graceful fallback to the preview line
+    };
     if md.trim().is_empty() {
         return None;
     }

@@ -1676,7 +1676,7 @@ async fn handle_client_message(
                         &worktrees_root,
                         &session_id,
                         &attachment_ids,
-                        crate::runner::runner_base_url().is_some(),
+                        crate::runner::get_binding(&worktrees_root, &session_id).is_some(),
                     )
                     .await?
                     {

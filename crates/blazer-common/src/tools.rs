@@ -63,7 +63,7 @@ pub enum ToolType {
     /// can read/process it with workspace_exec.
     WorkspacePutAttachment,
 
-    /// Run OCR (glmocr) on an uploaded attachment (PDF or image) and return its
+    /// Run OCR (glmocr) on an uploaded attachment (PDF) and return its
     /// text as Markdown. Read-only.
     Ocr,
 
