@@ -714,3 +714,325 @@ mcp-usage-restart = Use /mcp restart <server>
 mcp-restart-error = Could not restart MCP '{ $name }': { $error }
 mcp-resources-fetch-error = Could not read MCP resources: { $error }
 mcp-prompts-fetch-error = Could not read MCP prompts: { $error }
+
+# ==============================================================================
+# Help Modal
+# ==============================================================================
+help-cat-comando = Command
+help-cat-modo = Mode
+help-cat-atajo = Shortcut
+help-cat-herramienta = Tool
+help-cat-concepto = Concept
+
+# Commands
+help-cmd-clear-title = /clear, /c
+help-cmd-clear-summary = Clear the visual buffer (agent keeps its context).
+help-cmd-clear-detail = Clears the terminal display but the agent retains its full conversation context. Useful when the screen gets cluttered.
+
+help-cmd-new-title = /new, /n
+help-cmd-new-summary = Create a new session (asks for confirmation if messages exist).
+help-cmd-new-detail = Starts a fresh session. If the current session has messages, you'll be asked to confirm before losing unsaved work.
+
+help-cmd-sessions-title = /sessions, /ls
+help-cmd-sessions-summary = Open the saved sessions picker.
+help-cmd-sessions-detail = Opens a filterable list of all saved sessions. Select one to resume that conversation.
+
+help-cmd-compact-title = /compact, /cmp
+help-cmd-compact-summary = Compact history and jump to a new session.
+help-cmd-compact-detail = Summarizes older messages to free up context space, then starts a new session that continues from the compacted state.
+
+help-cmd-mcp-title = /mcp
+help-cmd-mcp-summary = MCP hub with picker, registry, and server actions.
+help-cmd-mcp-detail = Manages Model Context Protocol servers. Subcommands: status, connect, disconnect, restart, registry, resources, prompts.
+
+help-cmd-mode-title = /mode
+help-cmd-mode-summary = Change mode or open the mode picker.
+help-cmd-mode-detail = Switches the agent's permission mode: chat, ask, edit, auto, or plan. Without arguments opens the mode picker. Current mode affects what tools require approval.
+
+help-cmd-model-title = /model
+help-cmd-model-summary = Change the LLM model on the fly.
+help-cmd-model-detail = Opens a filterable model picker to switch the active LLM model without restarting.
+
+help-cmd-effort-title = /effort
+help-cmd-effort-summary = View/change thinking effort level.
+help-cmd-effort-detail = Controls reasoning depth: auto, minimal, low, medium, high, max. Higher effort uses more tokens but produces better reasoning.
+
+help-cmd-provider-title = /provider
+help-cmd-provider-summary = Open the provider selector.
+help-cmd-provider-detail = Manages LLM providers. Subcommands: models (list), api-key (set/clear), disconnect, oracle. Opens the provider picker without arguments.
+
+help-cmd-server-title = /server
+help-cmd-server-summary = Save the blazer-server URL.
+help-cmd-server-detail = Configures the remote blazer-server endpoint for server-mode operation.
+
+help-cmd-login-title = /login
+help-cmd-login-summary = Log in to blazer-server (saves the JWT).
+help-cmd-login-detail = Authenticates with the blazer-server and stores the JWT token for subsequent requests.
+
+help-cmd-link-title = /link
+help-cmd-link-summary = Link the project to a remote slug.
+help-cmd-link-detail = Links the current project to a remote slug for sync. Without args lists slugs; /link clear unlinks.
+
+help-cmd-sync-title = /sync
+help-cmd-sync-summary = Sync sessions with the linked slug.
+help-cmd-sync-detail = Subcommands: list, pull <ids|all>, push <ids|all>. Synchronizes sessions with the remote slug configured via /link.
+
+help-cmd-thinking-title = /thinking, /t
+help-cmd-thinking-summary = Toggle thinking/reasoning display.
+help-cmd-thinking-detail = Shows or hides the model's internal reasoning process when using reasoning-capable models.
+
+help-cmd-attach-title = /attach, /att
+help-cmd-attach-summary = Attach an image from clipboard or file path.
+help-cmd-attach-detail = Attaches an image to the next message. Without args pastes from clipboard; with a path loads from file.
+
+help-cmd-revert-title = /revert, /rv
+help-cmd-revert-summary = Restore files to a previous snapshot.
+help-cmd-revert-detail = Opens a picker showing available file snapshots. Select one to revert changed files to their previous state.
+
+help-cmd-ask-title = /ask, /a
+help-cmd-ask-summary = Query an oracle (sub-agent) without writing the tool call.
+help-cmd-ask-detail = Sends a question to the oracle provider as a sub-agent query. Requires a profile and question text.
+
+help-cmd-computer-use-title = /computer-use, /cu
+help-cmd-computer-use-summary = Toggle computer-use tools (screenshot, mouse, keyboard).
+help-cmd-computer-use-detail = Enables or disables desktop automation tools. Also available as --computer-use flag at launch.
+
+help-cmd-goal-title = /goal, /g
+help-cmd-goal-summary = Set an objective the agent works toward until it's verifiably met.
+help-cmd-goal-detail = Give a goal in free text. The agent inspects the project and proposes hard conditions (real shell commands, checked by exit code) and soft criteria (judged). You confirm in a normal chat reply; it then calls the activate_goal tool and works unattended until the contract is met or it gets stuck. Goal Mode is independent of /mode: it changes what "done" means, not tool-approval permissiveness.
+
+help-cmd-browser-title = /browser, /br
+help-cmd-browser-summary = Toggle browser tools (headed Chromium automation).
+help-cmd-browser-detail = Enables or disables browser automation tools. Also available as --browser flag at launch.
+
+help-cmd-lang-title = /lang
+help-cmd-lang-summary = Switch language between English and Spanish.
+help-cmd-lang-detail = Changes the UI language. Use /lang en for English or /lang es for Spanish.
+
+help-cmd-help-title = /help, /h, /?
+help-cmd-help-summary = Show this help modal.
+help-cmd-help-detail = Opens the filterable help modal with all commands, modes, shortcuts, tools, and concepts.
+
+help-cmd-rename-title = /rename, /rn
+help-cmd-rename-summary = Rename the current session (fixed, not overwritten).
+help-cmd-rename-detail = Sets a permanent title for the current session. The title is stored and not overwritten by auto-generated titles.
+
+help-cmd-exa-title = /exa
+help-cmd-exa-summary = Manage Exa API key (set, clear, status).
+help-cmd-exa-detail = Subcommands: set <key> (saves key), clear (deletes key), status (shows masked key). Exa is used for web search and retrieval.
+
+# Modes
+help-mode-chat-title = chat
+help-mode-chat-summary = Default mode: follows tool_permissions.json rules.
+help-mode-chat-detail = The standard mode. Tool permissions are determined by the tool_permissions.json configuration file.
+
+help-mode-ask-title = ask
+help-mode-ask-summary = Asks for UI confirmation on every tool use.
+help-mode-ask-detail = Every tool invocation requires explicit user approval through the UI. safest mode for exploration.
+
+help-mode-edit-title = edit
+help-mode-edit-summary = Auto reads and edits; bash/git with UI review.
+help-mode-edit-detail = File reads and edits happen automatically. Bash and git commands still require UI review before execution.
+
+help-mode-auto-title = auto
+help-mode-auto-summary = Bypass all permissions.
+help-mode-auto-detail = All tools execute without any approval. Use with caution — the agent can modify files and run commands freely.
+
+help-mode-plan-title = plan
+help-mode-plan-summary = Read-only and planning mode.
+help-mode-plan-detail = The agent can only read files and plan. No modifications are allowed. Useful for analysis and architecture discussions.
+
+# Shortcuts
+help-key-enter-title = Enter
+help-key-enter-summary = Send the current input.
+help-key-enter-detail = Submits the current input text to the agent. If a modal is open, confirms the selection.
+
+help-key-shift-enter-title = Shift+Enter
+help-key-shift-enter-summary = Insert a newline in the input.
+help-key-shift-enter-detail = Adds a line break without sending. Useful for multi-line messages.
+
+help-key-ctrl-enter-title = Ctrl+Enter
+help-key-ctrl-enter-summary = Send as a reminder (non-interrupting).
+help-key-ctrl-enter-detail = Sends the input as a HostMessage::Reminder that doesn't interrupt the current generation. Useful for adding context while the agent is working.
+
+help-key-ctrl-shift-enter-title = Ctrl+Shift+Enter
+help-key-ctrl-shift-enter-summary = Steer: cancel and reorient the current task.
+help-key-ctrl-shift-enter-detail = Cancels the current generation and injects your new text as an explicit direction change. Requires a terminal that supports the Kitty keyboard protocol; in VSCode's integrated terminal it may not register — use "!steer <text>" as normal text instead, which always works.
+
+help-key-bang-steer-title = !steer <text>
+help-key-bang-steer-summary = Prefix your message to steer the agent's current task.
+help-key-bang-steer-detail = Wraps your text in a direction-change marker. The agent stops its current approach and follows your new instruction. Works even when the agent is busy.
+
+help-key-bang-reminder-title = !reminder <text>
+help-key-bang-reminder-summary = Prefix your message to send a non-interrupting reminder.
+help-key-bang-reminder-detail = Sends your text as a reminder that doesn't interrupt the current generation. The agent sees it but continues its current work.
+
+help-key-esc-title = Esc
+help-key-esc-summary = Close modal/menu, cancel approval, or back out of detail.
+help-key-esc-detail = Context-dependent: closes open modals, cancels tool approvals, clears the input, or in the help modal backs out of detail view before closing.
+
+help-key-ctrl-c-title = Ctrl+C
+help-key-ctrl-c-summary = Quit the application (press twice).
+help-key-ctrl-c-detail = First press shows an exit confirmation. Second press within 2 seconds exits the application.
+
+help-key-up-down-title = Up/Down arrows
+help-key-up-down-summary = Navigate menus and lists.
+help-key-up-down-detail = Moves the selection up or down in any open menu, picker, or list.
+
+help-key-1-2-3-title = 1 / 2 / 3
+help-key-1-2-3-summary = Approve / Approve session / Deny tool.
+help-key-1-2-3-detail = During tool approval: 1 allows once, 2 allows for the entire session, 3 denies and optionally sends an explanation.
+
+help-key-alt-w-title = Alt+W
+help-key-alt-w-summary = Toggle sub-agent grid view / go back.
+help-key-alt-w-detail = Opens or closes the sub-agent panel grid. When in a sub-agent panel, returns to the coordinator.
+
+help-key-tab-backtab-title = Tab / Shift+Tab
+help-key-tab-backtab-summary = Cycle between sub-agent panels.
+help-key-tab-backtab-detail = When the sub-agent grid is open, cycles keyboard focus between sub-agent panels.
+
+help-key-pageup-pagedown-title = PageUp/PageDown, Home/End
+help-key-pageup-pagedown-summary = Scroll the conversation view.
+help-key-pageup-pagedown-detail = Scrolls the chat transcript up or down. Home goes to the top, End goes to the bottom.
+
+# Tools
+help-tool-read-file-title = read_file
+help-tool-read-file-summary = Read file contents with optional offset/limit.
+help-tool-read-file-detail = Reads a file from the workspace. Supports offset and limit parameters for large files. Read-only and safe to auto-execute.
+
+help-tool-write-file-title = write_file
+help-tool-write-file-summary = Write/create a file (full content replacement).
+help-tool-write-file-detail = Creates or overwrites a file with the given content. Destructive operation — replaces the entire file.
+
+help-tool-edit-file-title = edit_file
+help-tool-edit-file-summary = Edit a file by exact string replacement or line ranges.
+help-tool-edit-file-detail = Precise file editing using string replacement or explicit line ranges. Safer than write_file as it only changes what's specified.
+
+help-tool-list-dir-title = list_dir
+help-tool-list-dir-summary = List directory contents with metadata.
+help-tool-list-dir-detail = Shows directory contents including name, size, modified date, and file/dir type. Read-only.
+
+help-tool-move-file-title = move_file
+help-tool-move-file-summary = Move or rename a file or directory.
+help-tool-move-file-detail = Moves or renames a filesystem entry from source to destination. Destructive — changes filesystem structure.
+
+help-tool-copy-file-title = copy_file
+help-tool-copy-file-summary = Copy a file to a new path.
+help-tool-copy-file-detail = Creates a copy of a file at a new location. May overwrite the destination if it exists.
+
+help-tool-grep-title = grep
+help-tool-grep-summary = Search file contents using regex patterns.
+help-tool-grep-detail = Uses ripgrep for fast content search with regex support. Read-only.
+
+help-tool-glob-title = glob
+help-tool-glob-summary = Find files by glob pattern.
+help-tool-glob-detail = Finds files matching patterns like "**/*.rs" or "src/**/mod.rs". Read-only.
+
+help-tool-bash-title = bash
+help-tool-bash-summary = Execute a shell command with timeout.
+help-tool-bash-detail = Runs a shell command. Danger level varies by command. Supports timeout configuration.
+
+help-tool-git-title = git
+help-tool-git-summary = Execute git operations.
+help-tool-git-detail = Read operations (status, log, diff) are safe. Write operations (commit, push) need approval.
+
+help-tool-web-fetch-title = web_fetch
+help-tool-web-fetch-summary = Fetch a URL and process its content.
+help-tool-web-fetch-detail = Downloads and processes a URL. Content is returned as text. Requires network access.
+
+help-tool-web-search-title = web_search
+help-tool-web-search-summary = Search the web and return results.
+help-tool-web-search-detail = Performs a web search and returns structured results. Requires network access.
+
+help-tool-sub-agent-title = sub_agent
+help-tool-sub-agent-summary = Spawn a specialized sub-agent for complex tasks.
+help-tool-sub-agent-detail = Creates a sub-agent with the same model for focused work. Uses a volatile session with structured output.
+
+help-tool-swarm-spawn-title = swarm_spawn
+help-tool-swarm-spawn-summary = Propose a new specialized sub-agent (requires approval).
+help-tool-swarm-spawn-detail = Available to coordinator only when swarm mode is active. Each spawn requires user approval.
+
+help-tool-swarm-message-title = swarm_message
+help-tool-swarm-message-summary = Peer-to-peer inter-agent message.
+help-tool-swarm-message-detail = Sends a message between agents in a swarm with coordinator notification. Available to all swarm agents.
+
+help-tool-lsp-title = lsp
+help-tool-lsp-summary = Query LSP for hover, definitions, references.
+help-tool-lsp-detail = Language Server Protocol queries. Read-only — provides code intelligence without modifications.
+
+help-tool-ask-user-title = ask_user
+help-tool-ask-user-summary = Ask the user a question.
+help-tool-ask-user-detail = Allows the LLM to ask questions without breaking its chain of thought.
+
+help-tool-oracle-call-title = oracle_call
+help-tool-oracle-call-summary = Consult a powerful cloud oracle model.
+help-tool-oracle-call-detail = Consults a powerful cloud model when stuck on a complex problem. Always requires user approval — costs tokens/money.
+
+help-tool-todo-create-title = todo_create
+help-tool-todo-create-summary = Add new items to the todo list.
+help-tool-todo-create-detail = Creates new todo items with text, priority, and status.
+
+help-tool-todo-read-title = todo_read
+help-tool-todo-read-summary = Read the current todo list state.
+help-tool-todo-read-detail = Returns the current state of all todo items. Read-only.
+
+help-tool-memory-save-title = memory_save
+help-tool-memory-save-summary = Write or update a memory file.
+help-tool-memory-save-detail = Writes markdown content to a memory file in workspace, platform, or global scope.
+
+help-tool-memory-read-title = memory_read
+help-tool-memory-read-summary = Read a memory file.
+help-tool-memory-read-detail = Reads content from a memory file, optionally scoped to a specific section.
+
+help-tool-skill-write-title = skill_write
+help-tool-skill-write-summary = Write or overwrite a skill file.
+help-tool-skill-write-detail = Creates or updates a skill procedural markdown file.
+
+help-tool-mcp-call-title = mcp_call
+help-tool-mcp-call-summary = Call an external tool provided by an MCP server.
+help-tool-mcp-call-detail = Invokes a tool from a connected Model Context Protocol server.
+
+help-tool-activate-goal-title = activate_goal
+help-tool-activate-goal-summary = Activate Goal Mode with a verifiable objective.
+help-tool-activate-goal-detail = Sets the agent's active goal and starts the completion-check/stagnation loop. The agent works until hard conditions are met or stagnation is detected.
+
+help-tool-ocr-title = ocr
+help-tool-ocr-summary = Run OCR on an uploaded PDF attachment.
+help-tool-ocr-detail = Extracts text from PDF documents using OCR and returns it as Markdown.
+
+help-tool-super-shell-spawn-title = super_shell_spawn
+help-tool-super-shell-spawn-summary = Spawn an interactive PTY-backed shell.
+help-tool-super-shell-spawn-detail = Creates a new interactive bash shell behind a pseudo-terminal for persistent command execution.
+
+help-tool-screenshot-title = screenshot
+help-tool-screenshot-summary = Capture a screenshot of the entire screen.
+help-tool-screenshot-detail = Takes a screenshot of the desktop. Requires the computer-use feature.
+
+help-tool-browser-open-title = browser_open
+help-tool-browser-open-summary = Open a headed Chromium browser.
+help-tool-browser-open-detail = Launches a Chromium browser session. Requires the browser feature. Session persists across calls.
+
+# Concepts
+help-concept-goal-mode-title = Goal Mode
+help-concept-goal-mode-summary = A verifiable completion contract, not just a single prompt.
+help-concept-goal-mode-detail = Instead of responding once, the agent iterates until hard conditions (commands with exit codes) and soft criteria (judged by a reviewer with limited context) are met. Activated with /goal. Stops when the contract is fulfilled or stagnation is detected (same tool repeated, diff unchanged, recurring error). Doesn't change tool permissions.
+
+help-concept-mode-vs-goal-title = /mode vs /goal
+help-concept-mode-vs-goal-summary = Orthogonal axes: tool permissions vs work objective.
+help-concept-mode-vs-goal-detail = /mode (chat/ask/edit/auto/plan) controls how much tool approval is needed. /goal sets a work objective with a completion contract. They are independent: you can have a goal in ask mode (asked for every tool but the loop doesn't stop until done) or in auto (unsupervised).
+
+help-concept-swarm-title = Swarm / Sub-agents
+help-concept-swarm-summary = Multiple parallel agents coordinated, each with its own session.
+help-concept-swarm-detail = The agent can spawn sub-agents (or a coordinated swarm) that work in parallel, each with its own session and context. Alt+W shows the sub-agent grid; Tab/Shift+Tab cycles between panels. Useful for splitting large tasks or exploring multiple approaches simultaneously.
+
+help-concept-compaction-title = Session Compaction
+help-concept-compaction-summary = When context fills up, old messages are summarized and work continues.
+help-concept-compaction-detail = When context approaches the model's limit, blazer automatically summarizes older messages into a summary while keeping recent ones, leaving a persistent "Session compacted" marker. The original is not lost on disk (linked to the parent session). This allows conversations to continue without hitting the model's context limit.
+
+help-concept-providers-routing-title = Providers and Routing
+help-concept-providers-routing-summary = Different models/endpoints per role (chat, oracle, OCR, titles...).
+help-concept-providers-routing-detail = A provider is a model endpoint (local, LAN, or cloud). Routing assigns which provider/model is used for each role: main chat, oracle (queries), OCR, title generation, embeddings. Configured with /provider and in Settings→Routing. Model context (e.g. 262k for a local model) is declared by the user and persists.
+
+help-concept-projects-memory-title = Projects and Memory
+help-concept-projects-memory-summary = Group sessions by project; shared or separate memory.
+help-concept-projects-memory-detail = A project groups related sessions and can have its own agent (instructions, tools, knowledge) and memory. A session created within a project is linked to it. Memory can be project-specific or shared with another (e.g. "zorro").
