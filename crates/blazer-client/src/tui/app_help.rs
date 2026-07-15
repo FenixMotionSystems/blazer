@@ -47,6 +47,87 @@ impl App {
             modal.selected = modal.filtered_indices.len() - 1;
         }
     }
+
+    fn help_resolve(&self, key: &str) -> String {
+        crate::tui::i18n::t_simple(&self.lang, key).to_string()
+    }
+
+    pub(super) fn open_help_modal(&mut self) {
+        let all = crate::tui::modals::help_entries();
+        let mut modal = crate::tui::modals::HelpModal {
+            filtered_indices: (0..all.len()).collect(),
+            all,
+            filter: String::new(),
+            regex_error: None,
+            selected: 0,
+            scroll: 0,
+            detail_open: false,
+        };
+        let lang = self.lang.clone();
+        Self::refilter_help(&mut modal, |k| {
+            crate::tui::i18n::t_simple(&lang, k).to_string()
+        });
+        self.modal = Some(crate::tui::modals::AppModal::Help(modal));
+        self.modal_scroll = 0;
+    }
+
+    pub(super) fn help_detail_open(&self) -> bool {
+        matches!(&self.modal, Some(crate::tui::modals::AppModal::Help(m)) if m.detail_open)
+    }
+
+    pub(super) fn open_help_detail(&mut self) -> bool {
+        if let Some(crate::tui::modals::AppModal::Help(m)) = self.modal.as_mut() {
+            if !m.filtered_indices.is_empty() {
+                m.detail_open = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn close_help_detail(&mut self) -> bool {
+        if let Some(crate::tui::modals::AppModal::Help(m)) = self.modal.as_mut() {
+            if m.detail_open {
+                m.detail_open = false;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn move_help_selection(&mut self, delta: isize) -> bool {
+        if let Some(crate::tui::modals::AppModal::Help(m)) = self.modal.as_mut() {
+            if m.detail_open || m.filtered_indices.is_empty() {
+                return false;
+            }
+            let len = m.filtered_indices.len() as isize;
+            let next = (m.selected as isize + delta).clamp(0, len - 1);
+            m.selected = next as usize;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn update_help_filter(&mut self, ch: Option<char>, backspace: bool) -> bool {
+        let lang = self.lang.clone();
+        if let Some(crate::tui::modals::AppModal::Help(m)) = self.modal.as_mut() {
+            if m.detail_open {
+                return false;
+            }
+            if backspace {
+                m.filter.pop();
+            } else if let Some(c) = ch {
+                m.filter.push(c);
+            } else {
+                return false;
+            }
+            Self::refilter_help(m, |k| {
+                crate::tui::i18n::t_simple(&lang, k).to_string()
+            });
+            return true;
+        }
+        false
+    }
 }
 
 #[cfg(test)]
