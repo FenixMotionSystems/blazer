@@ -1079,57 +1079,7 @@ impl App {
                 }
             }
             "/help" | "/h" | "/?" => {
-                let mode_name = {
-                    let n = self.display_mode_name();
-                    n
-                };
-                let content = format!(
-                        "Comandos:\n\
-                        /clear /c      — Limpiar buffer visual (el agente conserva su contexto)\n\
-                        /new /n        — Crear una sesión nueva (pide confirmación si hay mensajes)\n\
-                         /sessions /ls  — Abrir selector de sesiones guardadas\n\
-                         /compact /cmp  — Compactar historial y saltar de sesión\n\
-                         /mcp ...       — Hub MCP con picker, registry y acciones del server\n\
-                         /mode [modo]   — Cambiar modo o abrir el picker (actual: {})\n\
-                           /model <id>    — Cambiar modelo LLM en caliente\n\
-                           /effort [nivel] — Ver/cambiar thinking effort (auto|minimal|low|medium|high|max)\n\
-                           /provider      — Abrir selector de providers\n\
-                          /provider ...  — Configurar provider / credenciales\n\
-                          /provider models — Listar modelos del provider activo\n\
-                          /provider api-key <token|clear> — Cambiar la key del provider activo\n\
-                          /provider disconnect [id] — Desconectar un provider del server\n\
-                          /provider oracle [id|clear] — Ver/cambiar oracle provider (server mode)\n\
-                          /server <url>  — Guardar URL del blazer-server\n\
-                          /login <user> <pass> — Iniciar sesión en el blazer-server (guarda el JWT)\n\
-                          /link [slug]   — Vincular el proyecto a un slug remoto (sin arg: lista slugs; /link clear desvincula)\n\
-                          /sync ...      — list | pull <ids|all> | push <ids|all> de sesiones con el slug vinculado\n\
-                          /thinking /t   — Toggle pensamiento\n\
-                          /attach /att   — Adjuntar imagen del portapapeles\n\
-                          /attach <ruta> — Adjuntar imagen desde ruta de archivo\n\
-                          /revert /rv    — Restaurar archivos a un snapshot anterior\n\
-                          /ask /a <profile> <pregunta> — Consultar a un oráculo (subagente) sin escribir la tool call\n\
-                          /computer-use /cu — Toggle computer-use tools (screenshot, mouse, keyboard); también --computer-use al lanzar\n\
-                          /goal /g <objetivo> — Activar Goal Mode: define un objetivo real con condiciones verificables\n\
-                          /browser /br      — Toggle browser tools (headed Chromium automation); también --browser al lanzar\n\
-                          /lang [en|es]  — Cambiar idioma entre español e inglés\n\
-                          /help /h /?    — Este mensaje\n\
-                          /rename <title> — Renombrar la sesión actual (fijo, no se sobreescribe)\n\n\
-                          Modos:\n\
-                          chat           — Según tool_permissions.json\n\
-                          ask            — Pide confirmación UI para cada herramienta\n\
-                          edit           — Lecturas y ediciones automáticas; bash/git con revisión UI\n\
-                          auto           — Bypass permissions\n\
-                          plan           — Solo lectura y planificación\n\n\
-                          Atajos:\n\
-                          Ctrl+C         — Salir\n\
-                          Esc            — Cerrar modal / menu / cancelar approval\n\
-                          ↑↓             — Navegar menu\n\
-                          1/2/3          — Aprobar / Aprobar sesión / Denegar tool\n\
-                          Alt+W          — Vista de sub-agentes (grid) / volver\n\
-                          Shift+Tab      — Ciclar entre paneles de sub-agentes",
-                          mode_name
-                       );
-                self.push_system_message(content);
+                self.open_help_modal();
             }
             "/rename" | "/rn" => {
                 let new_title = if parts.len() > 1 {

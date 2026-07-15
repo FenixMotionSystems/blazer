@@ -627,6 +627,10 @@ where
                                             // delete-confirm Esc → back to list, modal stays open
                                         } else if app.sync_modal_close_bind_picker() {
                                             // Bind-memory picker Esc → back to Target screen
+                                        } else if matches!(app.modal, Some(AppModal::Help(_))) {
+                                            if !app.close_help_detail() {
+                                                app.modal = None;
+                                            }
                                         } else {
                                             app.close_modal();
                                         }
@@ -822,6 +826,10 @@ where
                                             continue;
                                         }
                                         if app.confirm_model_picker().await {
+                                            continue;
+                                        }
+                                        if matches!(app.modal.as_ref(), Some(AppModal::Help(_))) {
+                                            app.open_help_detail();
                                             continue;
                                         }
                                         if app.confirm_effort_picker() {
@@ -1023,6 +1031,9 @@ where
                                         if app.update_mcp_picker_filter(Some(c), false) {
                                             continue;
                                         }
+                                        if app.update_help_filter(Some(c), false) {
+                                            continue;
+                                        }
                                         // Swallow stray chars when revert picker (list) is open.
                                         if matches!(app.modal.as_ref(), Some(AppModal::RevertPicker(_))) {
                                             continue;
@@ -1222,6 +1233,9 @@ where
                                         continue;
                                     }
                                     if app.update_mcp_picker_filter(None, true) {
+                                        continue;
+                                    }
+                                    if app.update_help_filter(None, true) {
                                         continue;
                                     }
                                     if app.modal.is_none() && app.deny_input.is_some() {
@@ -1659,6 +1673,8 @@ where
                                         continue;
                                     } else if app.move_agents_list_selection(-1) {
                                         continue;
+                                    } else if app.move_help_selection(-1) {
+                                        continue;
                                     } else if app.mention_popup_selected.is_some() {
                                         let mentions = app.filtered_mentions();
                                         if !mentions.is_empty() {
@@ -1750,6 +1766,8 @@ where
                                     } else if app.move_revert_picker_selection(1) {
                                         continue;
                                     } else if app.move_agents_list_selection(1) {
+                                        continue;
+                                    } else if app.move_help_selection(1) {
                                         continue;
                                     } else if app.mention_popup_selected.is_some() {
                                         let mentions = app.filtered_mentions();
