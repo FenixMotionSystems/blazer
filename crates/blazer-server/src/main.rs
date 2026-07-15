@@ -2777,6 +2777,11 @@ async fn handle_client_message(
                 builder = builder.project_slug(slug);
             }
             let agent = builder.cancel_token(agent_cancel).build(agent_tx)?;
+            // `display_content` is the user's own text — what the transcript shows.
+            // `full_content` may additionally carry the (invisible) attachment context
+            // note that only the model should see. Keep them separate so the injected
+            // text never lands in the visible/persisted user turn (any surface).
+            let display_content = content.clone();
             let mut full_content = content;
             if !effective_attachment_ids.is_empty() {
                 if let Some(note) = attachment_context_note(
@@ -2804,10 +2809,16 @@ async fn handle_client_message(
                 tokio::spawn(async move {
                     let mut agent = agent;
                     let run_result = if native_vision_images.is_empty() {
-                        agent.run_autonomous_loop(full_content).await
+                        agent
+                            .run_autonomous_loop_with_display(full_content, display_content)
+                            .await
                     } else {
                         agent
-                            .run_with_images(full_content, native_vision_images)
+                            .run_with_images_with_display(
+                                full_content,
+                                display_content,
+                                native_vision_images,
+                            )
                             .await
                     };
                     if let Err(e) = run_result {

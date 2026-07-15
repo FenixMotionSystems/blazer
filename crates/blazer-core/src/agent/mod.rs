@@ -860,6 +860,18 @@ impl Agent {
         user_input: String,
         images: Vec<blazer_common::llm::ImageAttachment>,
     ) -> anyhow::Result<()> {
+        self.run_with_images_with_display(user_input.clone(), user_input, images)
+            .await
+    }
+
+    /// Native-vision counterpart of [`run_autonomous_loop_with_display`]: the visible
+    /// user turn is `display`, the model sees `model_input` (plus the images).
+    pub async fn run_with_images_with_display(
+        &mut self,
+        model_input: String,
+        display: String,
+        images: Vec<blazer_common::llm::ImageAttachment>,
+    ) -> anyhow::Result<()> {
         let ts = now_ts();
         let assets_dir = self.session.assets_dir();
         let _ = std::fs::create_dir_all(&assets_dir);
@@ -890,30 +902,47 @@ impl Agent {
         }
 
         let _ = self.append_session_entry(&SessionEntry::User {
-            content: user_input.clone(),
+            content: display.clone(),
             ts,
         });
         if resolved_images.is_empty() {
-            self.history.push(ChatMessage::text("user", &user_input));
+            self.history.push(ChatMessage::text("user", &model_input));
         } else {
             self.history.push(ChatMessage::with_images(
                 "user",
-                &user_input,
+                &model_input,
                 resolved_images,
             ));
         }
-        self.run_loop_from_history(&user_input).await
+        self.run_loop_from_history(display.as_str()).await
     }
 
     pub async fn run_autonomous_loop(&mut self, user_input: String) -> anyhow::Result<()> {
-        // 1. Persist + add to history
+        self.run_autonomous_loop_with_display(user_input.clone(), user_input)
+            .await
+    }
+
+    /// Like [`run_autonomous_loop`], but the visible/persisted user turn is `display`
+    /// while the MODEL sees `model_input`. Use this when the turn carries per-turn
+    /// context (e.g. injected attachment text) that must reach the model but must NOT
+    /// appear in the transcript the user sees. When they are equal this behaves
+    /// exactly like [`run_autonomous_loop`].
+    pub async fn run_autonomous_loop_with_display(
+        &mut self,
+        model_input: String,
+        display: String,
+    ) -> anyhow::Result<()> {
+        // 1. Persist + add to history — `display` is what the transcript/session shows;
+        //    `model_input` is what the model actually reads this turn.
         let ts = now_ts();
         let _ = self.append_session_entry(&SessionEntry::User {
-            content: user_input.clone(),
+            content: display.clone(),
             ts,
         });
-        self.history.push(ChatMessage::text("user", &user_input));
-        self.run_loop_from_history(user_input.as_str()).await
+        self.history.push(ChatMessage::text("user", &model_input));
+        // Auxiliary uses of the turn text (plan markdown, events) get the clean
+        // `display` — never the injected context.
+        self.run_loop_from_history(display.as_str()).await
     }
 
     // -------------------------------------------------------------------------
