@@ -690,6 +690,32 @@ impl App {
 /// E.g. "hace 2h", "hace 3d", "hace 1s", "ahora mismo".
 
 impl App {
+    /// Cancel the running generation and requeue `steer_msg` at Interrupt priority,
+    /// freeing the agent to act on the redirect immediately. Shared by the
+    /// Ctrl+Shift+Enter keybind and the `!steer` text prefix (the fallback for
+    /// terminals like VSCode/xterm where the key combo never reaches the app) so
+    /// both actually interrupt mid-turn instead of one silently enqueuing behind
+    /// the turn (the "En cola:[User has steered...]" bug).
+    fn interrupt_and_queue_steer(&mut self, steer_msg: String) {
+        if let Some(s) = self.active_session_mut() {
+            if let Some(tx) = &s.agent_host_tx {
+                let _ = tx.send(HostMessage::Cancel);
+            }
+            s.agent_host_tx = None;
+            if let Some(f) = s.agent_run_active.take() {
+                f.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            s.streaming_response = None;
+            s.pending_approvals.clear();
+            s.suppress_next_empty_stream_warning = true;
+        }
+        self.status = AppStatus::Ready;
+        self.command_queue.push(
+            QueuedCommand::UserMessage(steer_msg),
+            CommandPriority::Interrupt,
+        );
+    }
+
     async fn handle_submit(&mut self) {
         // In swarm mode, input to a sub-agent panel goes via sub_agent_inject on the coordinator.
         if self.swarm_mode {
@@ -774,11 +800,23 @@ impl App {
                      Stop the current approach. New instruction follows.]\n{}",
                     clean
                 );
+                if self.is_agent_busy() {
+                    // Busy: interrupt NOW (cancel + Interrupt-priority requeue), exactly
+                    // like the Ctrl+Shift+Enter keybind — do NOT fall through to the
+                    // Normal-priority enqueue below, which merely waited for the turn to
+                    // end (the "En cola:[User has steered...]" bug in VSCode/xterm).
+                    self.interrupt_and_queue_steer(steer_msg);
+                    if let Some(s) = self.active_session_mut() {
+                        s.input.clear();
+                        s.input_cursor = 0;
+                    }
+                    return;
+                }
+                // Agent idle: set the wrapped message and fall through to normal submit.
                 if let Some(s) = self.active_session_mut() {
                     s.input = steer_msg;
                     s.input_cursor = s.input.len();
                 }
-                // Fall through to normal submit — the wrapped text is the message
             }
         }
 
@@ -1465,7 +1503,7 @@ fn open_image_externally(path: &str) {
 
 #[cfg(test)]
 mod is_agent_busy_tests {
-    use super::{App, AppStatus};
+    use super::{App, AppStatus, CommandPriority, QueuedCommand};
 
     // Regression: is_agent_busy() is the single source of truth for "busy" now
     // (Ctrl+Enter, Ctrl+Shift+Enter, the "!reminder" prefix, /ask priority,
@@ -1502,6 +1540,34 @@ mod is_agent_busy_tests {
                 app.status
             );
         }
+    }
+
+    // Regression: the `!steer` text prefix (the fallback for terminals like
+    // VSCode/xterm where Ctrl+Shift+Enter never arrives) must actually interrupt
+    // the running turn — cancel + requeue at Interrupt priority + free the agent —
+    // NOT enqueue behind the turn at Normal priority (which just waited until the
+    // turn ended: the "En cola:[User has steered...]" bug). Both the keybind and
+    // the text prefix now route through interrupt_and_queue_steer.
+    #[test]
+    fn steer_helper_interrupts_and_preempts_the_queue() {
+        let mut app = App::default();
+        app.status = AppStatus::Generating;
+        // Something already waiting at High priority must NOT come out before the steer.
+        app.command_queue.push(
+            QueuedCommand::UserMessage("earlier".into()),
+            CommandPriority::High,
+        );
+
+        app.interrupt_and_queue_steer("STEERED".into());
+
+        // Agent freed to run the redirect now (not left busy), and the steer preempts
+        // even a High-priority item → it went in at Interrupt.
+        assert_eq!(app.status, AppStatus::Ready);
+        assert_eq!(
+            app.command_queue.pop(),
+            Some(QueuedCommand::UserMessage("STEERED".into())),
+            "steer must preempt the queue (Interrupt priority), not wait behind it"
+        );
     }
 }
 

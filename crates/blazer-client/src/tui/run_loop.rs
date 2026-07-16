@@ -782,23 +782,7 @@ where
                                     // instead of actually cancelling+redirecting.
                                     let is_busy = app.is_agent_busy();
                                     if is_busy {
-                                        if let Some(s) = app.active_session_mut() {
-                                            if let Some(tx) = &s.agent_host_tx {
-                                                let _ = tx.send(HostMessage::Cancel);
-                                            }
-                                            s.agent_host_tx = None;
-                                            if let Some(f) = s.agent_run_active.take() {
-                                                f.store(false, std::sync::atomic::Ordering::Relaxed);
-                                            }
-                                            s.streaming_response = None;
-                                            s.pending_approvals.clear();
-                                            s.suppress_next_empty_stream_warning = true;
-                                        }
-                                        app.status = AppStatus::Ready;
-                                        app.command_queue.push(
-                                            QueuedCommand::UserMessage(steer_msg),
-                                            CommandPriority::Interrupt,
-                                        );
+                                        app.interrupt_and_queue_steer(steer_msg);
                                     } else {
                                         if let Some(s) = app.active_session_mut() {
                                             s.input = steer_msg;
