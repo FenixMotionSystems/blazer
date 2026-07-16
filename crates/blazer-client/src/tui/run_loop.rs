@@ -1728,11 +1728,13 @@ where
                                     }
                                 }
                                 (KeyCode::PageUp, _) => {
-                                    app.scroll_up_by(if app.modal.is_some() {
-                                        app.modal_scroll_step().saturating_mul(2)
-                                    } else {
-                                        app.page_scroll_step()
-                                    });
+                                    if !app.move_help_selection(-10) {
+                                        app.scroll_up_by(if app.modal.is_some() {
+                                            app.modal_scroll_step().saturating_mul(2)
+                                        } else {
+                                            app.page_scroll_step()
+                                        });
+                                    }
                                 }
                                 (KeyCode::Down, _) => {
                                     if app.move_model_picker_selection(1) {
@@ -1807,11 +1809,13 @@ where
                                     }
                                 }
                                 (KeyCode::PageDown, _) => {
-                                    app.scroll_down_by(if app.modal.is_some() {
-                                        app.modal_scroll_step().saturating_mul(2)
-                                    } else {
-                                        app.page_scroll_step()
-                                    });
+                                    if !app.move_help_selection(10) {
+                                        app.scroll_down_by(if app.modal.is_some() {
+                                            app.modal_scroll_step().saturating_mul(2)
+                                        } else {
+                                            app.page_scroll_step()
+                                        });
+                                    }
                                 }
                                 // Ctrl+Shift+N = new session
                                 (KeyCode::Char('N'), modifiers)
@@ -1890,8 +1894,16 @@ where
                             }
                         }
                         Event::Mouse(mouse) => match mouse.kind {
-                            MouseEventKind::ScrollUp => app.scroll_up(),
-                            MouseEventKind::ScrollDown => app.scroll_down(),
+                            MouseEventKind::ScrollUp => {
+                                if !app.move_help_selection(-3) {
+                                    app.scroll_up();
+                                }
+                            }
+                            MouseEventKind::ScrollDown => {
+                                if !app.move_help_selection(3) {
+                                    app.scroll_down();
+                                }
+                            }
                             MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
                                 if app.modal.is_none() {
                                     app.mouse_dragged = false;
