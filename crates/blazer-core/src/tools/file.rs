@@ -110,9 +110,23 @@ pub async fn read_file(args: &Value) -> anyhow::Result<String> {
 
     let selected = &total_lines[start..end];
 
+    // Whether the requested window ran past the end of the file (fewer lines
+    // returned than asked for) — call it out explicitly so the model doesn't try
+    // to read further expecting more content.
+    let hit_eof = matches!(limit, Some(lim) if start + lim > total);
+
     // Header tells the model where it is and how big the file is
     let header = if start == 0 && end == total {
         format!("[{} lines total]\n", total)
+    } else if hit_eof {
+        format!(
+            "[Lines {}-{} of {} total — reached end of file: it ends at line {}, so fewer lines were returned than requested; there is nothing after line {}.]\n",
+            start + 1,
+            end,
+            total,
+            total,
+            total
+        )
     } else {
         format!(
             "[Lines {}-{} of {} total — use offset/limit to read other ranges]\n",
@@ -427,6 +441,34 @@ mod tests {
         assert!(
             out.to_lowercase().contains("end of file"),
             "expected an explicit end-of-file message, got:\n{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_file_partial_window_hitting_eof_warns_end_of_file() {
+        // offset IS within the file, but limit extends past the end: the window is
+        // truncated by EOF. The header must say so explicitly (not just the range),
+        // so the model doesn't try to read further expecting more content.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.txt");
+        std::fs::write(&path, "l1\nl2\nl3\nl4\nl5\n").unwrap();
+        let path_str = path.to_string_lossy().to_string();
+
+        let out = read_file(&json!({
+            "path": path_str,
+            "offset": 3,
+            "limit": 100,
+        }))
+        .await
+        .unwrap();
+
+        assert!(
+            out.to_lowercase().contains("end of file"),
+            "partial window hitting EOF should warn, got:\n{out}"
+        );
+        assert!(
+            out.contains("Lines 3-5 of 5"),
+            "range should be 3-5 of 5, got:\n{out}"
         );
     }
 
