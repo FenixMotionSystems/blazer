@@ -257,6 +257,7 @@ pub async fn spawn_supershell_in_dir(
 
     // Tee task: read PTY output → write to log file
     let log_path_tee = log_path.clone();
+    let id_tee = id.clone();
     let tee_handle = tokio::task::spawn_blocking(move || {
         use std::io::{BufReader, Read};
         let mut reader = BufReader::new(reader);
@@ -277,6 +278,19 @@ pub async fn spawn_supershell_in_dir(
                     let _ = log_file.flush();
                 }
             }
+        }
+        // PTY closed → the shell process ended. If it wasn't already torn down by
+        // `supershell_kill` (which removes it from the registry FIRST), this is a
+        // NATURAL exit (the user typed `exit`, or a script finished): clean up now so
+        // the handle doesn't leak and the blocking watcher self-terminates on its next
+        // tick (it breaks when `registry.get()` is `None`). Still being present in the
+        // registry is the guard against emitting a duplicate `Exited` after a kill.
+        if global_shell_registry().get(&id_tee).is_some() {
+            global_shell_registry().remove(&id_tee);
+            global_shell_registry().broadcast(SuperShellEvent::Exited {
+                shell_id: id_tee,
+                exit_code: 0,
+            });
         }
     });
 
@@ -451,6 +465,17 @@ const PROMPT_KEYWORDS: &[&str] = &[
     "press any key",
 ];
 
+/// New content appended since a byte offset carried from a previous scan tick.
+///
+/// `last_read_pos` is a byte offset saved on a prior tick. If the log was
+/// truncated/rotated, or a read returned a shorter string than before (e.g. a
+/// partial-UTF-8 read failed and defaulted to `""`), a raw `content[pos..]` slice
+/// would PANIC ("byte index out of bounds" / not a char boundary) and silently kill
+/// the watcher task. `get()` turns a stale/invalid offset into a harmless no-op.
+fn content_since(content: &str, last_read_pos: usize) -> &str {
+    content.get(last_read_pos..).unwrap_or("")
+}
+
 /// Strip ANSI/VT100 escape sequences from a string.
 /// Handles the common `\x1b[...m` (SGR) and `\x1b[...J/K/H` (cursor) forms.
 fn strip_ansi(s: &str) -> String {
@@ -573,7 +598,7 @@ pub(crate) fn start_blocking_watcher(
                     .await
                     .unwrap_or_default();
                 let content_bytes = content.len();
-                let new_lines: Vec<&str> = content[last_read_pos..].lines().collect();
+                let new_lines: Vec<&str> = content_since(&content, last_read_pos).lines().collect();
 
                 // Get current watch_patterns from handle
                 let patterns = handle.watch_patterns.lock().unwrap().clone();
@@ -821,6 +846,17 @@ pub async fn supershell_kill(shell_id: &str) -> anyhow::Result<String> {
     // Give it 500ms to exit cleanly
     tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
+    // Force-kill if `exit` didn't take. A shell BLOCKED on a foreground process (or
+    // waiting on stdin) never processes the `exit` above and would survive — dropping
+    // the PTY master alone does not guarantee the child dies. Escalate to SIGKILL.
+    {
+        let mut child = handle._child.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.kill();
+        }
+        let _ = child.try_wait(); // best-effort reap; final reap happens on drop
+    }
+
     // Remove from registry first — watcher task will exit on its next tick.
     // After this point the only Arc clone keeping _master alive is the local `handle`.
     global_shell_registry().remove(shell_id);
@@ -977,5 +1013,85 @@ mod tests {
             global_shell_registry().get(&id).is_none(),
             "shell still in registry after kill"
         );
+    }
+
+    // Fix #5: a stale/invalid byte offset must not panic the watcher.
+    #[test]
+    fn content_since_is_panic_safe_on_stale_offset() {
+        assert_eq!(content_since("abcdef", 3), "def"); // normal
+        assert_eq!(content_since("abc", 3), ""); // offset == len
+        assert_eq!(content_since("abc", 10), ""); // offset past end (truncated/rotated)
+        assert_eq!(content_since("", 5), ""); // empty read after a prior non-empty tick
+        assert_eq!(content_since("áé", 1), ""); // offset mid multi-byte char → no panic
+    }
+
+    // Fix #8: a shell that exits on its own (not via kill) must be removed from the
+    // registry and emit an Exited event, so the handle + watcher don't leak.
+    #[tokio::test]
+    async fn natural_exit_removes_from_registry_and_broadcasts() {
+        let handle = spawn_supershell(None, None).await.unwrap();
+        let id = handle.id.clone();
+        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+
+        let mut events = global_shell_registry().subscribe();
+        // Shell exits on its own — deliberately NOT calling supershell_kill.
+        supershell_write(&id, "exit\n", None).await.unwrap();
+        // Allow bash to exit + the tee task to observe PTY EOF and run cleanup.
+        tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
+
+        assert!(
+            global_shell_registry().get(&id).is_none(),
+            "shell not cleaned up on natural exit"
+        );
+
+        let mut saw_exit = false;
+        while let Ok(ev) = events.try_recv() {
+            if let SuperShellEvent::Exited { shell_id, .. } = ev {
+                if shell_id == id {
+                    saw_exit = true;
+                }
+            }
+        }
+        assert!(saw_exit, "no Exited event broadcast on natural exit");
+    }
+
+    // Fix #7: killing a shell BLOCKED on a foreground process must SIGKILL it, not
+    // just write `exit` (which the blocked shell can't process) — the bash process
+    // itself must be gone, not orphaned. Linux-only (checks /proc).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn kill_sigkills_shell_blocked_on_foreground_process() {
+        let handle = spawn_supershell(None, None).await.unwrap();
+        let id = handle.id.clone();
+        let pid = handle
+            ._child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .process_id();
+        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+
+        // Block the shell on a long foreground process; `exit` alone can't free it.
+        supershell_write(&id, "sleep 300\n", None).await.unwrap();
+        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+
+        let killed = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            supershell_kill(&id),
+        )
+        .await;
+        assert!(killed.is_ok(), "supershell_kill hung on a blocked shell");
+        assert!(killed.unwrap().is_ok(), "supershell_kill returned an error");
+        assert!(
+            global_shell_registry().get(&id).is_none(),
+            "blocked shell not removed after kill"
+        );
+
+        if let Some(pid) = pid {
+            tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+            assert!(
+                !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+                "bash process {pid} survived kill (not SIGKILLed)"
+            );
+        }
     }
 }
