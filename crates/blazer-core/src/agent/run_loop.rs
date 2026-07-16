@@ -70,26 +70,42 @@ impl Agent {
                     tracing::info!("Injected user message into active agent turn");
                 }
 
-                // Run pre-turn hooks
-                let mut dynamic_reminders = std::mem::take(&mut self.pending_system_reminders);
+                // User reminders (Ctrl+Enter / !reminder / RuntimeContext) are injected as a
+                // strong USER-role message wrapped in <system_reminder>, NOT appended to the
+                // system prompt. A mid-turn system-prompt append was one-shot and too easy for
+                // local models (ornith) to ignore; a user message the model must read is
+                // reliable. It is pushed to model history ONLY — no UI event, no SessionEntry —
+                // so the user's transcript stays clean (same display-decouple as attachments).
+                let user_reminders = std::mem::take(&mut self.pending_system_reminders);
+                if !user_reminders.is_empty() {
+                    tracing::info!(
+                        target: "blazer::reminders",
+                        count = user_reminders.len(),
+                        "injecting user reminders as a <system_reminder> user message"
+                    );
+                    let mut block = String::from("<system_reminder>\n");
+                    for rem in &user_reminders {
+                        block.push_str(rem);
+                        block.push('\n');
+                    }
+                    block.push_str("</system_reminder>");
+                    self.history.push(ChatMessage::text("user", &block));
+                }
+
+                // Run pre-turn hooks (LSP/workspace notices) — these stay system-level.
+                let mut hook_reminders: Vec<String> = Vec::new();
                 let ws_dir = self.workspace_dir.as_deref();
                 for hook in &self.hooks {
                     if let Ok(Some(rem)) = hook.pre_turn(ws_dir) {
-                        dynamic_reminders.push(rem);
+                        hook_reminders.push(rem);
                     }
                 }
 
                 // 2. Build ChatInput
                 let mut system = self.combined_system_prompt();
-                if !dynamic_reminders.is_empty() {
-                    tracing::info!(
-                        target: "blazer::reminders",
-                        count = dynamic_reminders.len(),
-                        reminders = ?dynamic_reminders,
-                        "injecting <system_reminders> into this iteration's system prompt"
-                    );
+                if !hook_reminders.is_empty() {
                     system.push_str("\n\n<system_reminders>\n");
-                    for rem in dynamic_reminders {
+                    for rem in hook_reminders {
                         system.push_str(&rem);
                         system.push('\n');
                     }
