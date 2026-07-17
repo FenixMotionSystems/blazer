@@ -87,13 +87,18 @@ fn check_ssrf(url: &reqwest::Url) -> anyhow::Result<()> {
 fn extract_title(html: &str) -> Option<String> {
     let lower = html.to_lowercase();
     let start = lower.find("<title>")?;
-    let end = lower[start + 7..].find("</title>")?;
-    Some(
-        html[start + 7..start + 7 + end]
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    let end_rel = lower[start + 7..].find("</title>")?;
+    let content_start = start + 7;
+    let content_end = content_start + end_rel;
+    // These byte offsets are into `lower`. to_lowercase() can change a string's byte
+    // length (e.g. 'İ' U+0130 → "i̇"), so with such a char before/in the title they
+    // may not align to `html` — a raw slice could land mid-char and panic on a real
+    // web page. Prefer the original-case slice when it lines up; fall back to the
+    // boundary-safe lowercased slice otherwise.
+    let content = html
+        .get(content_start..content_end)
+        .unwrap_or(&lower[content_start..content_end]);
+    Some(content.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 pub(crate) fn truncate_chars(value: String, max_chars: usize) -> String {
@@ -463,6 +468,24 @@ pub async fn web_search(args: &Value, exa_key: Option<&str>) -> anyhow::Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Bug: extract_title located <title>…</title> on `html.to_lowercase()` but sliced
+    // the ORIGINAL `html` with those byte offsets. to_lowercase() can change byte
+    // length ('İ' U+0130 → "i̇"), so a length-changing char before/in the title made
+    // the raw slice land mid-char and panic on real web pages.
+    #[test]
+    fn extract_title_no_panic_when_lowercase_changes_byte_length() {
+        let html = "İ<title>áéíóú</title>";
+        let got = extract_title(html);
+        assert!(got.is_some(), "should extract without panicking: {got:?}");
+        assert!(got.unwrap().contains('á'));
+    }
+
+    #[test]
+    fn extract_title_common_case_preserves_original_case() {
+        let html = "<html><head><title>Hola Mundo</title></head></html>";
+        assert_eq!(extract_title(html).as_deref(), Some("Hola Mundo"));
+    }
 
     #[test]
     fn blocked_ip_loopback_v4() {
