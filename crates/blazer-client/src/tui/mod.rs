@@ -1467,20 +1467,40 @@ fn attach_image(path_arg: Option<&str>) -> Result<String, String> {
 /// Strip !reminder or !steer prefix (case-insensitive) from input text.
 fn strip_type_prefix(text: &str) -> String {
     let lower = text.to_lowercase();
-    if let Some(rest) = lower
-        .strip_prefix("!reminder ")
-        .or_else(|| lower.strip_prefix("!reminder\n"))
-    {
-        text[text.len() - rest.len()..].trim_start().to_string()
-    } else if let Some(rest) = lower
-        .strip_prefix("!steer ")
-        .or_else(|| lower.strip_prefix("!steer\n"))
-    {
-        text[text.len() - rest.len()..].trim_start().to_string()
-    } else {
-        text.to_string()
+    // The prefixes are ASCII, so their byte length is identical in `text` and `lower`
+    // — slice `text` at the FIXED prefix length. Deriving the offset from the lowercased
+    // suffix (`text.len() - rest.len()`) was fragile and could underflow: to_lowercase()
+    // can lengthen the content ('İ' U+0130 → "i̇", +1 byte each), and enough such chars
+    // made `text.len() < rest.len()` → usize underflow panic.
+    for prefix in ["!reminder ", "!reminder\n", "!steer ", "!steer\n"] {
+        if lower.starts_with(prefix) {
+            return text[prefix.len()..].trim_start().to_string();
+        }
+    }
+    text.to_string()
+}
+
+#[cfg(test)]
+mod strip_type_prefix_tests {
+    use super::strip_type_prefix;
+
+    #[test]
+    fn strips_reminder_and_steer_case_insensitively() {
+        assert_eq!(strip_type_prefix("!reminder hola"), "hola");
+        assert_eq!(strip_type_prefix("!STEER do it"), "do it");
+        assert_eq!(strip_type_prefix("normal text"), "normal text");
+    }
+
+    // Bug: the old code sliced `text` at `text.len() - rest.len()`, where `rest` was the
+    // lowercased suffix; enough length-expanding chars ('İ' → "i̇") made rest.len() >
+    // text.len() → usize underflow panic.
+    #[test]
+    fn no_underflow_panic_when_lowercase_lengthens_the_content() {
+        let text = format!("!reminder {}", "İ".repeat(15));
+        assert_eq!(strip_type_prefix(&text), "İ".repeat(15));
     }
 }
+
 fn open_image_externally(path: &str) {
     #[cfg(target_os = "linux")]
     let program = "xdg-open";
