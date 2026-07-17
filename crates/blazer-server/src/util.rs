@@ -106,7 +106,15 @@ pub(crate) fn extract_meta_tag(raw: &str, tag: &str) -> Option<String> {
 
     let (_open_lt, open_end) = find_tag(0, false)?;
     let (close_lt, _close_end) = find_tag(open_end, true)?;
-    let content = normalize_inline_text(&raw[open_end..close_lt]);
+    // `open_end`/`close_lt` are byte offsets into `lower`. `to_lowercase()` can
+    // change a string's byte length (e.g. 'İ' U+0130 → "i̇", +1 byte), so those
+    // offsets may not line up with `raw` — a raw slice there could land mid-char
+    // and panic. Use the original-case slice when the offsets still align; fall
+    // back to the (boundary-safe) lowercased slice otherwise, never panicking.
+    let content = match raw.get(open_end..close_lt) {
+        Some(s) => normalize_inline_text(s),
+        None => normalize_inline_text(&lower[open_end..close_lt]),
+    };
     if content.is_empty() {
         None
     } else {
@@ -230,4 +238,31 @@ pub(crate) fn git_branch(path: &std::path::Path) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Bug: extract_meta_tag computed byte offsets on `raw.to_lowercase()` but sliced
+    // `raw` with them. to_lowercase() can change byte length ('İ' U+0130 → "i̇", +1
+    // byte), so with multi-byte content after the tag the raw slice landed mid-char
+    // and panicked. Must not panic.
+    #[test]
+    fn extract_meta_tag_no_panic_when_lowercase_changes_byte_length() {
+        let raw = "İ<title>áéíóú</title>";
+        let got = extract_meta_tag(raw, "title");
+        assert!(got.is_some(), "should extract without panicking: {got:?}");
+        assert!(got.unwrap().contains('á'));
+    }
+
+    #[test]
+    fn extract_meta_tag_common_case_preserves_original_case() {
+        // No length-changing chars → original case is preserved (not lowercased).
+        let raw = "<title>Hola Mundo</title>";
+        assert_eq!(
+            extract_meta_tag(raw, "title").as_deref(),
+            Some("Hola Mundo")
+        );
+    }
 }
