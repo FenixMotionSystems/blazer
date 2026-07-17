@@ -555,7 +555,17 @@ fn extract_tag(xml: &str, tag: &str) -> Result<String, String> {
         ));
     }
 
-    Ok(xml[content_start..end].trim().to_string())
+    // `content_start`/`end` are byte offsets into `xml_lower`. The tags are ASCII,
+    // but `to_lowercase()` can still change the byte length of the CONTENT before
+    // the closing tag (e.g. 'İ' U+0130 → "i̇", +1 byte), so those offsets may not
+    // align to `xml` — a raw slice could land mid-char and panic during compaction.
+    // Prefer the original-case slice when offsets line up; else use the
+    // boundary-safe lowercased slice.
+    let content = match xml.get(content_start..end) {
+        Some(s) => s,
+        None => &xml_lower[content_start..end],
+    };
+    Ok(content.trim().to_string())
 }
 
 // =============================================================================
@@ -633,6 +643,24 @@ pub fn emergency_compact_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Bug: extract_tag found the tag span on `xml.to_lowercase()` but sliced the
+    // ORIGINAL `xml` with those offsets. The tags are ASCII, but to_lowercase() can
+    // change the byte length of the CONTENT ('İ' U+0130 → "i̇"), so with multi-byte
+    // content the raw slice landed mid-char and panicked during compaction.
+    #[test]
+    fn extract_tag_no_panic_when_lowercase_changes_byte_length() {
+        let xml = "İ<brief>áéíóú resumen</brief>";
+        let got = extract_tag(xml, "brief");
+        assert!(got.is_ok(), "should not panic/err: {got:?}");
+        assert!(got.unwrap().contains('á'));
+    }
+
+    #[test]
+    fn extract_tag_common_case_extracts_original_content() {
+        let xml = "<brief>Hola Mundo</brief>";
+        assert_eq!(extract_tag(xml, "brief").unwrap(), "Hola Mundo");
+    }
 
     #[test]
     fn test_estimate_tokens() {
