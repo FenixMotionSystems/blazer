@@ -177,8 +177,10 @@ pub async fn execute_bash_with_log_and_notify(
     };
 
     // Spawn the child and wait with a timeout. On timeout, kill the child
-    // explicitly so it doesn't become an orphan process.
-    match spawn_shell_child(&shell_cmd, args.cwd.as_deref()) {
+    // explicitly so it doesn't become an orphan process, and remember that it
+    // timed out — otherwise a killed command is indistinguishable from one that
+    // finished, and the model reads the partial log as if the command completed.
+    let timed_out = match spawn_shell_child(&shell_cmd, args.cwd.as_deref()) {
         Ok(mut child) => {
             match tokio::time::timeout(
                 tokio::time::Duration::from_secs(timeout_seconds),
@@ -186,17 +188,30 @@ pub async fn execute_bash_with_log_and_notify(
             )
             .await
             {
-                Ok(_) => {}
+                Ok(_) => false,
                 Err(_) => {
                     // Timeout: kill the child to avoid orphaning it.
                     let _ = child.kill().await;
+                    true
                 }
             }
         }
         Err(e) => {
             return Err(e);
         }
-    }
+    };
+
+    // Prepended to the result when the command was killed for exceeding its
+    // timeout, so the model doesn't mistake partial output for a clean finish
+    // (the `[exit $?]` marker is never written in that case — bash is killed
+    // before it runs).
+    let timeout_note = if timed_out {
+        format!(
+            "[\u{23f1} TIMED OUT after {timeout_seconds}s — the process was killed; the command did NOT finish and the output below is partial.]\n"
+        )
+    } else {
+        String::new()
+    };
 
     if let Some(ref read_cmd) = args.read_after {
         let result = {
@@ -246,7 +261,12 @@ pub async fn execute_bash_with_log_and_notify(
                 Err(e) => format!("[read_after error: {}]", e),
             }
         };
-        Ok(format!("{}\n[Full log: {}]", result, log_path.display()))
+        Ok(format!(
+            "{}{}\n[Full log: {}]",
+            timeout_note,
+            result,
+            log_path.display()
+        ))
     } else {
         let content = tokio::fs::read_to_string(&log_path)
             .await
@@ -255,7 +275,8 @@ pub async fn execute_bash_with_log_and_notify(
         let tail_start = lines.len().saturating_sub(20);
         let tail = lines[tail_start..].join("\n");
         Ok(format!(
-            "{}\n[Log: {} ({} total lines). Use Bash with read_after to filter.]",
+            "{}{}\n[Log: {} ({} total lines). Use Bash with read_after to filter.]",
+            timeout_note,
             tail,
             log_path.display(),
             lines.len()
@@ -700,6 +721,26 @@ mod tests {
         assert!(
             result.contains("task_id"),
             "should return task_id: {result}"
+        );
+    }
+
+    // Bug: a foreground command that exceeded its timeout was killed but the
+    // result was returned as Ok with only the partial log — no signal that it
+    // timed out — so the model could mistake a killed build/test for a finished
+    // one. The result must now flag the timeout explicitly.
+    #[tokio::test]
+    async fn timed_out_command_is_flagged_not_silently_returned() {
+        let args = BashArgs {
+            command: "sleep 3".to_string(),
+            read_after: None,
+            background: false,
+            cwd: None,
+            description: None,
+        };
+        let result = execute_bash_with_log(&args, 1).await.unwrap();
+        assert!(
+            result.contains("TIMED OUT"),
+            "timed-out command must be flagged, got: {result}"
         );
     }
 
