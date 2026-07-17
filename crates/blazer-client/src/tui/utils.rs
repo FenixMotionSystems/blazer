@@ -315,7 +315,14 @@ pub fn extract_meta_tag(raw: &str, tag: &str) -> Option<String> {
 
     let (_open_lt, open_end) = find_tag(0, false)?;
     let (close_lt, _close_end) = find_tag(open_end, true)?;
-    let content = normalize_inline_text(&raw[open_end..close_lt]);
+    // `open_end`/`close_lt` index into `lower`; to_lowercase() can change byte length
+    // ('İ' U+0130 → "i̇"), so with multi-byte content the raw slice could land mid-char
+    // and panic the TUI. Prefer the original slice when offsets align, else the
+    // boundary-safe lowercased one. (Kept in sync with blazer-server::util, fixed in 649509b.)
+    let content = match raw.get(open_end..close_lt) {
+        Some(s) => normalize_inline_text(s),
+        None => normalize_inline_text(&lower[open_end..close_lt]),
+    };
     if content.is_empty() {
         None
     } else {
@@ -596,6 +603,16 @@ mod meta_tag_tests {
             Some("Real")
         );
         assert_eq!(extract_meta_tag("no tags here", "TITLE"), None);
+    }
+
+    // Bug: extract_meta_tag found the tag span on `raw.to_lowercase()` but sliced `raw`
+    // with those offsets. to_lowercase() can change byte length ('İ' U+0130 → "i̇"), so
+    // with multi-byte content the raw slice landed mid-char and panicked the TUI.
+    #[test]
+    fn no_panic_when_lowercase_changes_byte_length() {
+        let got = extract_meta_tag("İ<title>áéíóú</title>", "title");
+        assert!(got.is_some(), "should extract without panicking: {got:?}");
+        assert!(got.unwrap().contains('á'));
     }
 }
 
