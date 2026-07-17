@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test';
-import { renderMarkdown } from './markdown';
+import { renderMarkdown, escHtml } from './markdown';
 
 test('renders #### as an h4 heading', () => {
   const html = renderMarkdown('#### Section title');
@@ -76,6 +76,24 @@ test('neutralizes a javascript: image url via safeUrl', () => {
   const html = renderMarkdown('![x](javascript:alert(1))');
   expect(html).not.toContain('javascript:');
   expect(html).toContain('src="#"');
+});
+
+// --- XSS: attribute-injection via unescaped quotes (escHtml used for href/src/alt) ---
+test('escHtml escapes double and single quotes', () => {
+  expect(escHtml('a"b')).toBe('a&quot;b');
+  expect(escHtml("a'b")).toBe('a&#39;b');
+});
+
+test('a link URL cannot break out of the href attribute', () => {
+  const html = renderMarkdown('[x](http://a" onmouseover="alert(1))');
+  // The bare `"` that would close href="…" and inject an event handler must be
+  // encoded — the raw breakout sequence must not survive to the DOM.
+  expect(html).not.toContain('" onmouseover="');
+});
+
+test('an image alt cannot break out of the alt attribute', () => {
+  const html = renderMarkdown('![x" onerror="alert(1)](http://ok/img.png)');
+  expect(html).not.toContain('" onerror="');
 });
 
 // --- Feature 4: auto-links ---

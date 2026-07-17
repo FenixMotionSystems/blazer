@@ -1,7 +1,16 @@
 import katex from 'katex';
 
+// Escapes the five HTML-significant characters. The quotes MUST be escaped:
+// escHtml is used for attribute VALUES (href/src/alt) built from untrusted model
+// output, so a bare `"` would break out of `href="…"` and inject an event handler
+// (e.g. `[x](http://a" onmouseover="alert(1))`) — a DOM XSS in the app's origin.
 export function escHtml(s: string) {
-  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 // Markdown link targets come from untrusted model output. Allow only safe
