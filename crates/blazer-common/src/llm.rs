@@ -37,6 +37,45 @@ use tracing::{debug, warn};
 // Provider error normalization (free functions, shared across clients)
 // =============================================================================
 
+/// Appends `chunk` to any bytes carried over from a previous call, decodes every
+/// complete UTF-8 character now available into `out`, and keeps only an incomplete
+/// trailing multi-byte character in `carry` for the next call. Prevents streaming
+/// corruption: a raw `from_utf8_lossy` on each network chunk turns a multi-byte char
+/// split across a chunk boundary (á, ñ, ¿, emoji…) into `�`.
+fn push_utf8_streaming(carry: &mut Vec<u8>, chunk: &[u8], out: &mut String) {
+    carry.extend_from_slice(chunk);
+    loop {
+        match std::str::from_utf8(carry) {
+            Ok(s) => {
+                out.push_str(s);
+                carry.clear();
+                return;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    // Bytes [..valid] are valid UTF-8 by definition of valid_up_to.
+                    out.push_str(std::str::from_utf8(&carry[..valid]).unwrap_or(""));
+                }
+                match e.error_len() {
+                    // A genuinely invalid sequence (not just a boundary split):
+                    // emit one replacement char, skip the bad bytes, keep decoding.
+                    Some(bad_len) => {
+                        out.push('\u{FFFD}');
+                        carry.drain(..valid + bad_len);
+                    }
+                    // Valid so far, but the tail is an incomplete char needing more
+                    // bytes — keep it for the next chunk.
+                    None => {
+                        carry.drain(..valid);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn normalize_stream_error_impl(error: &str) -> String {
     use crate::provider_error::{classify, ProviderErrorKind};
 
@@ -1265,6 +1304,7 @@ impl LlmProvider for OpenAiCompatClient {
 
                 let mut stream = resp.bytes_stream();
                 let mut buf = String::new();
+                let mut byte_carry: Vec<u8> = Vec::new();
                 let mut reasoning_open = false;
                 let mut done = false;
                 let mut finish_reason: Option<String> = None;
@@ -1282,7 +1322,7 @@ impl LlmProvider for OpenAiCompatClient {
                         }
                         item = stream.next() => match item {
                             Some(Ok(bytes)) => {
-                                buf.push_str(&String::from_utf8_lossy(&bytes));
+                                push_utf8_streaming(&mut byte_carry, &bytes, &mut buf);
                                 while let Some(nl) = buf.find('\n') {
                                     let line = buf[..nl].trim_end_matches('\r').to_string();
                                     buf = buf[nl + 1..].to_string();
@@ -1548,6 +1588,51 @@ mod openai_compat_tests {
             .iter()
             .any(|e| e.id == "lmstudio" && e.base_url.contains("1234")));
     }
+
+    // Bug: each SSE network chunk was decoded independently with from_utf8_lossy,
+    // so a multi-byte char split across a chunk boundary became `�`. These verify
+    // the carry-buffer reassembly.
+    #[test]
+    fn utf8_streaming_reassembles_multibyte_split_across_chunks() {
+        // Every multi-byte char fed ONE byte at a time — the most adversarial
+        // chunking — must reassemble losslessly, with no U+FFFD.
+        let original = "café ☕ ñoño ¿qué tal? 🚀🔥 端末 fin";
+        let mut carry = Vec::new();
+        let mut out = String::new();
+        for b in original.as_bytes() {
+            push_utf8_streaming(&mut carry, &[*b], &mut out);
+        }
+        assert_eq!(out, original);
+        assert!(carry.is_empty(), "carry should be drained: {carry:?}");
+        assert!(!out.contains('\u{FFFD}'), "no replacement chars: {out}");
+    }
+
+    #[test]
+    fn utf8_streaming_split_mid_char_matches_whole() {
+        // Splitting mid-'é' must yield the same text as decoding the whole input.
+        let original = "áéíóú 🌙 español";
+        let bytes = original.as_bytes();
+        let mut carry = Vec::new();
+        let mut out = String::new();
+        push_utf8_streaming(&mut carry, &bytes[..3], &mut out); // 'á' + first byte of 'é'
+        push_utf8_streaming(&mut carry, &bytes[3..], &mut out);
+        assert_eq!(out, original);
+        assert!(carry.is_empty());
+    }
+
+    #[test]
+    fn utf8_streaming_invalid_byte_does_not_stall() {
+        // A genuinely invalid byte is replaced and skipped, not retained forever
+        // in the carry (which would swallow the rest of the stream).
+        let mut carry = Vec::new();
+        let mut out = String::new();
+        push_utf8_streaming(&mut carry, b"ok", &mut out);
+        push_utf8_streaming(&mut carry, &[0xFF], &mut out);
+        push_utf8_streaming(&mut carry, b"go", &mut out);
+        assert!(out.starts_with("ok"), "out: {out}");
+        assert!(out.ends_with("go"), "out: {out}");
+        assert!(carry.is_empty(), "bad byte must not be retained: {carry:?}");
+    }
 }
 
 // =============================================================================
@@ -1751,6 +1836,7 @@ impl LlmProvider for AnthropicCompatClient {
                 let mut stream = resp.bytes_stream();
                 // Buffer to accumulate partial lines across chunks.
                 let mut buf = String::new();
+                let mut byte_carry: Vec<u8> = Vec::new();
                 // Track open content blocks: index → "text" | "thinking"
                 let mut block_types: std::collections::HashMap<u32, String> =
                     std::collections::HashMap::new();
@@ -1771,7 +1857,7 @@ impl LlmProvider for AnthropicCompatClient {
                                 None => break,
                             };
 
-                            buf.push_str(&String::from_utf8_lossy(&bytes));
+                            push_utf8_streaming(&mut byte_carry, &bytes, &mut buf);
 
                             // Process all complete lines in the buffer.
                             while let Some(nl) = buf.find('\n') {
