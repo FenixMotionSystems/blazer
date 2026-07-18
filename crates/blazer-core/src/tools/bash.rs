@@ -138,6 +138,15 @@ pub async fn execute_bash_with_log_and_notify(
     timeout_seconds: u64,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> anyhow::Result<String> {
+    // Reject empty/whitespace-only commands up front. Wrapping an empty command
+    // as `( )` produces a bash syntax error ("...cerca del elemento inesperado
+    // `)'") that spams the session and can't be recovered from cleanly. This
+    // single chokepoint covers both the foreground and background paths.
+    if args.command.trim().is_empty() {
+        return Err(anyhow::anyhow!(
+            "bash: empty command — nothing to run. Provide a non-empty `command`."
+        ));
+    }
     let log_path = blazer_tmp_log_path()?;
     if let Some(parent) = log_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
@@ -741,6 +750,49 @@ mod tests {
         assert!(
             result.contains("TIMED OUT"),
             "timed-out command must be flagged, got: {result}"
+        );
+    }
+
+    // Bug: an empty (or whitespace-only) command was wrapped as `( )` in the
+    // bash subshell → shell syntax error ("...cerca del elemento inesperado `)'")
+    // that spammed the session and could not be recovered from cleanly. An empty
+    // command must be rejected up front with a clear signal instead of executing
+    // invalid shell.
+    #[tokio::test]
+    async fn empty_command_is_rejected_not_run_as_empty_subshell() {
+        let args = BashArgs {
+            command: "   ".to_string(),
+            read_after: None,
+            background: false,
+            cwd: None,
+            description: None,
+        };
+        let err = execute_bash_with_log(&args, 30)
+            .await
+            .expect_err("empty command must be rejected, not run as `( )`");
+        let msg = err.to_string().to_lowercase();
+        assert!(
+            msg.contains("empty"),
+            "expected an 'empty command' error, got: {msg}"
+        );
+    }
+
+    // Background path must reject empty commands too (same chokepoint).
+    #[tokio::test]
+    async fn empty_command_is_rejected_in_background_too() {
+        let args = BashArgs {
+            command: "".to_string(),
+            read_after: None,
+            background: true,
+            cwd: None,
+            description: None,
+        };
+        let err = execute_bash_with_log(&args, 30)
+            .await
+            .expect_err("empty background command must be rejected");
+        assert!(
+            err.to_string().to_lowercase().contains("empty"),
+            "expected an 'empty command' error, got: {err}"
         );
     }
 
