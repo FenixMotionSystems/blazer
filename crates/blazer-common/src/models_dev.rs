@@ -76,6 +76,9 @@ struct MdModel {
     limit: MdLimit,
     #[serde(default)]
     reasoning: bool,
+    /// Native tool-calling support flag from models.dev (`tool_call`).
+    #[serde(default)]
+    tool_call: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -124,6 +127,7 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
         let mut model_context_sizes = BTreeMap::new();
         let mut model_vision_support = BTreeMap::new();
         let mut model_reasoning_support = BTreeMap::new();
+        let mut model_tool_call = BTreeMap::new();
         for (mid, m) in &p.models {
             models.push(mid.clone());
             if let Some(ctx) = m.limit.context {
@@ -132,6 +136,7 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             let vision = m.modalities.input.iter().any(|i| i == "image");
             model_vision_support.insert(mid.clone(), vision);
             model_reasoning_support.insert(mid.clone(), m.reasoning);
+            model_tool_call.insert(mid.clone(), m.tool_call);
         }
         models.sort();
 
@@ -160,6 +165,8 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             vision_supported: None,
             model_vision_support,
             model_reasoning_support,
+            model_tool_modes: BTreeMap::new(),
+            model_tool_call,
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -172,7 +179,24 @@ use crate::llm::parse_provider_catalog_bytes;
 /// `examples/gen_models_catalog.rs`, refreshed by CI). Always available offline.
 pub fn baked_snapshot() -> Vec<DirectProviderCatalogEntry> {
     const SNAPSHOT: &str = include_str!("../data/models_dev_catalog.json");
-    parse_provider_catalog_bytes(SNAPSHOT)
+    let mut entries = parse_provider_catalog_bytes(SNAPSHOT);
+    apply_baked_tool_mode_overrides(&mut entries);
+    entries
+}
+
+/// Per-model tool-mode overrides applied on top of any models.dev data (baked
+/// snapshot or refreshed cache): model ids smoke-tested against the native
+/// tool-calling API. Everything else stays on the text protocol. `or_insert`
+/// keeps any mode the user already set for that model.
+fn apply_baked_tool_mode_overrides(entries: &mut [DirectProviderCatalogEntry]) {
+    for entry in entries.iter_mut() {
+        if entry.id == "kimi-for-coding" {
+            entry
+                .model_tool_modes
+                .entry("k3".to_string())
+                .or_insert(crate::llm::ToolMode::Native);
+        }
+    }
 }
 
 use std::path::PathBuf;
@@ -212,9 +236,11 @@ pub fn cached_entries() -> Vec<DirectProviderCatalogEntry> {
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Vec::new();
     };
-    serde_json::from_str::<CacheFile>(&text)
+    let mut entries = serde_json::from_str::<CacheFile>(&text)
         .map(|c| c.providers)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    apply_baked_tool_mode_overrides(&mut entries);
+    entries
 }
 
 fn cached_fetched_at() -> u64 {
@@ -321,7 +347,7 @@ mod tests {
             .find_map(|e| e.model_context_sizes.keys().next().cloned());
         if let Some(model) = any {
             assert!(
-                context_window_for_model(&model).map_or(false, |w| w > 0),
+                context_window_for_model(&model).is_some_and(|w| w > 0),
                 "baked model {model} should resolve to a window"
             );
         }
@@ -427,6 +453,43 @@ mod tests {
             anthropic.model_reasoning_support.get("claude-haiku-4"),
             Some(&false)
         );
+    }
+
+    #[test]
+    fn maps_tool_call_capability_per_model() {
+        let entries = map_models_dev(sample()).expect("parse");
+        let anthropic = entries
+            .iter()
+            .find(|e| e.id == "anthropic")
+            .expect("anthropic entry");
+        // The fixture marks both claude models tool_call:true.
+        assert_eq!(
+            anthropic.model_tool_call.get("claude-sonnet-4"),
+            Some(&true)
+        );
+        let groq = entries.iter().find(|e| e.id == "groq").expect("groq entry");
+        // The fixture omits `tool_call` for llama-3.3-70b → defaults to false.
+        assert_eq!(groq.model_tool_call.get("llama-3.3-70b"), Some(&false));
+    }
+
+    #[test]
+    fn baked_snapshot_carries_the_k3_native_override() {
+        // Smoke-tested override: only k3 gets native tool calling baked in;
+        // the rest of the catalog stays on the text protocol.
+        let entries = baked_snapshot();
+        let kfc = entries
+            .iter()
+            .find(|e| e.id == "kimi-for-coding")
+            .expect("baked snapshot should contain the kimi-for-coding entry");
+        assert_eq!(
+            kfc.model_tool_modes.get("k3"),
+            Some(&crate::llm::ToolMode::Native)
+        );
+        assert!(!kfc.model_tool_modes.contains_key("k2p5"));
+        assert!(entries
+            .iter()
+            .filter(|e| e.id != "kimi-for-coding")
+            .all(|e| e.model_tool_modes.is_empty()));
     }
 
     #[test]

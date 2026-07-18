@@ -18,11 +18,13 @@ use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
 use async_openai::types::chat::{
+    ChatCompletionMessageToolCall, ChatCompletionMessageToolCalls,
     ChatCompletionRequestAssistantMessageArgs, ChatCompletionRequestMessage,
     ChatCompletionRequestMessageContentPartImage, ChatCompletionRequestMessageContentPartText,
-    ChatCompletionRequestSystemMessageArgs, ChatCompletionRequestUserMessageArgs,
-    ChatCompletionRequestUserMessageContent, ChatCompletionRequestUserMessageContentPart,
-    CreateChatCompletionRequestArgs, ImageUrl, StopConfiguration,
+    ChatCompletionRequestSystemMessageArgs, ChatCompletionRequestToolMessageArgs,
+    ChatCompletionRequestUserMessageArgs, ChatCompletionRequestUserMessageContent,
+    ChatCompletionRequestUserMessageContentPart, CreateChatCompletionRequestArgs, FunctionCall,
+    ImageUrl, StopConfiguration,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures::StreamExt;
@@ -148,7 +150,7 @@ impl ImageAttachment {
 /// A single turn in the conversation (text + optional image attachments).
 #[derive(Clone, Debug)]
 pub struct ChatMessage {
-    /// "user" | "assistant"
+    /// "user" | "assistant" | "tool"
     pub role: String,
     /// Main text content.
     pub content: String,
@@ -156,6 +158,10 @@ pub struct ChatMessage {
     pub thinking: Option<String>,
     /// Images attached to this message (empty for most turns).
     pub images: Vec<ImageAttachment>,
+    /// Native tool calls requested by the assistant (native function-calling mode only).
+    pub tool_calls: Option<Vec<NativeToolCall>>,
+    /// Id of the native tool call this message answers (role == "tool").
+    pub tool_call_id: Option<String>,
 }
 
 impl ChatMessage {
@@ -166,6 +172,8 @@ impl ChatMessage {
             content: content.into(),
             thinking: None,
             images: vec![],
+            tool_calls: None,
+            tool_call_id: None,
         }
     }
 
@@ -180,8 +188,72 @@ impl ChatMessage {
             content: content.into(),
             thinking: None,
             images,
+            tool_calls: None,
+            tool_call_id: None,
         }
     }
+
+    /// Create an assistant turn carrying native tool calls (content may be empty).
+    pub fn assistant_tool_calls(
+        content: impl Into<String>,
+        tool_calls: Vec<NativeToolCall>,
+    ) -> Self {
+        Self {
+            role: "assistant".into(),
+            content: content.into(),
+            thinking: None,
+            images: vec![],
+            tool_calls: Some(tool_calls),
+            tool_call_id: None,
+        }
+    }
+
+    /// Create a tool-result turn answering a native tool call.
+    pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: "tool".into(),
+            content: content.into(),
+            thinking: None,
+            images: vec![],
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id.into()),
+        }
+    }
+}
+
+/// A tool definition advertised through the provider's native function-calling API.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NativeToolDef {
+    /// Wire tool name (e.g. "read_file").
+    pub name: String,
+    /// Short description shown to the model.
+    pub description: String,
+    /// JSON Schema for the tool's arguments.
+    pub parameters: serde_json::Value,
+}
+
+impl NativeToolDef {
+    /// Build a native definition from a `ToolType`: wire name + short
+    /// description + `parameters_schema()`.
+    pub fn from_tool_type(tool: &crate::tools::ToolType) -> Self {
+        Self {
+            name: tool.name().to_string(),
+            description: tool.description().to_string(),
+            parameters: tool.parameters_schema(),
+        }
+    }
+}
+
+/// A tool call requested by the model through the native function-calling API.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NativeToolCall {
+    /// Provider-assigned call id (echoed back in the tool-result message).
+    pub id: String,
+    /// Tool name.
+    pub name: String,
+    /// Parsed arguments. Kept as a raw `Value::String` when the provider
+    /// emitted invalid JSON (nothing is silently dropped).
+    pub arguments: serde_json::Value,
 }
 
 /// Conversation input — provider-independent.
@@ -203,6 +275,13 @@ pub struct ChatInput {
     pub min_p: Option<f32>,
     /// Per-request chat_template_kwargs override (e.g. enable_thinking).
     pub chat_template_kwargs: Option<serde_json::Value>,
+    /// Tools to advertise via the provider's native function-calling API.
+    /// `None` (default) keeps the text protocol and the exact request shape
+    /// from before native support existed.
+    pub tools: Option<Vec<NativeToolDef>>,
+    /// Provider-native tool-choice directive (OpenAI "auto"/"required"/…).
+    /// Only sent alongside `tools`; `None` defaults to "auto".
+    pub tool_choice: Option<serde_json::Value>,
 }
 
 /// Health status from a provider's health check.
@@ -219,6 +298,9 @@ pub enum StreamEvent {
     Token {
         content: String,
     },
+    /// Native tool calls requested by the model (function-calling mode).
+    /// Emitted right before `Done` when the model answered with tool calls.
+    ToolCalls(Vec<NativeToolCall>),
     Done {
         tokens_predicted: usize,
         tokens_evaluated: usize,
@@ -244,12 +326,31 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
+    // Inherent (rather than the `FromStr` trait) so existing call sites keep
+    // working without importing the trait.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s.to_lowercase().replace('-', "_").as_str() {
             "anthropic_compat" | "anthropic" => Self::AnthropicCompat,
             _ => Self::OpenAiCompat,
         }
     }
+}
+
+/// How tool calling is exposed to a model: the classic text protocol
+/// (`<tool_call>` blocks driven by the system prompt) or the provider's native
+/// function-calling API (`tools` request field, `tool_calls` stream deltas).
+/// `Auto` defers the choice to the models.dev per-model `tool_call` flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolMode {
+    /// Text protocol (the current behavior) — default everywhere.
+    #[default]
+    Text,
+    /// Native function calling (OpenAI `tools` / Anthropic `tool_use`).
+    Native,
+    /// Native only when the catalog says the model supports tool calls.
+    Auto,
 }
 
 /// All fields needed to instantiate any provider.
@@ -279,6 +380,9 @@ pub struct ProviderConfig {
     /// When false, attached images generate a warning text instead of being sent.
     /// Set true only for models like GLM-4V, Gemma3n, Qwen-VL, etc.
     pub vision_supported: bool,
+    /// Tool-calling mode for this provider. `None` behaves as `ToolMode::Text`
+    /// (the current text protocol); native mode must be opted into.
+    pub tool_mode: Option<ToolMode>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -336,6 +440,14 @@ pub struct DirectProviderCatalogEntry {
     /// Per-model reasoning capability from models.dev (`reasoning: bool`).
     #[serde(default)]
     pub model_reasoning_support: BTreeMap<String, bool>,
+    /// Per-model tool-calling mode override ("text" | "native" | "auto"),
+    /// keyed by model id. Same per-model pattern as `model_vision_support`.
+    #[serde(default)]
+    pub model_tool_modes: BTreeMap<String, ToolMode>,
+    /// Per-model native tool-calling capability from models.dev (`tool_call: bool`).
+    /// Only consulted when the resolved mode is `ToolMode::Auto`.
+    #[serde(default)]
+    pub model_tool_call: BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -514,6 +626,8 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             vision_supported: None,
             model_vision_support: BTreeMap::new(),
             model_reasoning_support: BTreeMap::new(),
+            model_tool_modes: BTreeMap::new(),
+            model_tool_call: BTreeMap::new(),
         })
         .collect()
 }
@@ -689,6 +803,34 @@ pub fn resolve_direct_provider(
         .find(|entry| entry.id == alias)
 }
 
+/// Resolve the effective tool-calling mode for `(provider, model)`.
+///
+/// Precedence, highest first:
+///   1. Per-model override in the catalog entry (`model_tool_modes`).
+///   2. Provider-level default (`ProviderConfig::tool_mode`).
+///   3. The mode resolved so far being `Auto` + the models.dev `tool_call`
+///      flag for the model → `Native`.
+///   4. `Text` otherwise.
+///
+/// `Text` is always the fallback, so existing providers keep the text
+/// protocol unless native calling is explicitly opted into.
+pub fn resolve_tool_mode(
+    catalog_entry: Option<&DirectProviderCatalogEntry>,
+    provider_default: Option<ToolMode>,
+    catalog_tool_call_flag: Option<bool>,
+    model: &str,
+) -> ToolMode {
+    let resolved = catalog_entry
+        .and_then(|entry| entry.model_tool_modes.get(model))
+        .copied()
+        .or(provider_default);
+    match resolved {
+        Some(ToolMode::Native) => ToolMode::Native,
+        Some(ToolMode::Auto) if catalog_tool_call_flag == Some(true) => ToolMode::Native,
+        _ => ToolMode::Text,
+    }
+}
+
 impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
@@ -702,6 +844,7 @@ impl Default for ProviderConfig {
             stop_sequences: vec!["<|im_end|>".into()],
             reasoning_effort: None,
             vision_supported: true,
+            tool_mode: None,
         }
     }
 }
@@ -868,6 +1011,57 @@ pub fn create_provider(config: ProviderConfig) -> Arc<dyn LlmProvider> {
 }
 
 // =============================================================================
+// Native tool-call assembly (shared by both clients)
+// =============================================================================
+
+/// Incremental assembly of one streamed tool call: the id/name arrive on the
+/// first chunk of each call, the arguments payload is a JSON string fragment
+/// concatenated across chunks (OpenAI deltas / Anthropic `input_json_delta`).
+#[derive(Default)]
+struct PendingToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+/// Parse a streamed tool-call argument payload as JSON. Empty payloads become
+/// `{}`; invalid JSON is kept as a raw string (with a warning) so the model's
+/// output is never silently dropped.
+fn parse_tool_arguments(raw: &str, tool_name: &str) -> serde_json::Value {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return serde_json::json!({});
+    }
+    match serde_json::from_str(trimmed) {
+        Ok(value) => value,
+        Err(e) => {
+            warn!(
+                "native tool call '{}': arguments are not valid JSON ({}); passing raw string",
+                tool_name, e
+            );
+            serde_json::Value::String(raw.to_string())
+        }
+    }
+}
+
+/// Convert a wire `NativeToolCall` into the async-openai request shape
+/// (`{"id", "type": "function", "function": {name, arguments}}`). Arguments
+/// travel as stringified JSON; a raw-string fallback round-trips unescaped.
+fn native_tool_call_to_openai(call: &NativeToolCall) -> ChatCompletionMessageToolCalls {
+    let arguments = match &call.arguments {
+        serde_json::Value::String(raw) => raw.clone(),
+        other => other.to_string(),
+    };
+    ChatCompletionMessageToolCalls::Function(ChatCompletionMessageToolCall {
+        id: call.id.clone(),
+        function: FunctionCall {
+            name: call.name.clone(),
+            arguments,
+        },
+    })
+}
+
+// =============================================================================
 // OpenAiCompatClient — /v1/chat/completions via async-openai
 // Supports: LM Studio, Ollama, vLLM, SGLang, Lemonade, llama.cpp /v1, …
 // =============================================================================
@@ -1008,13 +1202,39 @@ impl OpenAiCompatClient {
 
         for msg in &input.messages {
             let built: Option<ChatCompletionRequestMessage> = match msg.role.as_str() {
-                "assistant" => {
-                    // Assistant turns are always text-only
-                    ChatCompletionRequestAssistantMessageArgs::default()
+                "tool" => {
+                    // Native tool-result turn (only produced in native mode).
+                    ChatCompletionRequestToolMessageArgs::default()
                         .content(msg.content.clone())
+                        .tool_call_id(msg.tool_call_id.clone().unwrap_or_default())
                         .build()
                         .ok()
-                        .map(ChatCompletionRequestMessage::Assistant)
+                        .map(ChatCompletionRequestMessage::Tool)
+                }
+                "assistant" => {
+                    if let Some(calls) = msg.tool_calls.as_ref().filter(|c| !c.is_empty()) {
+                        // Native function-calling turn: tool_calls + optional text.
+                        let mut args = ChatCompletionRequestAssistantMessageArgs::default();
+                        if !msg.content.is_empty() {
+                            args.content(msg.content.clone());
+                        }
+                        args.tool_calls(
+                            calls
+                                .iter()
+                                .map(native_tool_call_to_openai)
+                                .collect::<Vec<_>>(),
+                        );
+                        args.build()
+                            .ok()
+                            .map(ChatCompletionRequestMessage::Assistant)
+                    } else {
+                        // Assistant turns are always text-only
+                        ChatCompletionRequestAssistantMessageArgs::default()
+                            .content(msg.content.clone())
+                            .build()
+                            .ok()
+                            .map(ChatCompletionRequestMessage::Assistant)
+                    }
                 }
                 _ => {
                     if msg.images.is_empty() {
@@ -1223,6 +1443,40 @@ impl LlmProvider for OpenAiCompatClient {
                     if let Some(ref kwargs) = input.chat_template_kwargs {
                         body["chat_template_kwargs"] = kwargs.clone();
                     }
+                    if let Some(tools) = input.tools.as_ref().filter(|tools| !tools.is_empty()) {
+                        body["tools"] = serde_json::json!(tools
+                            .iter()
+                            .map(|tool| {
+                                serde_json::json!({
+                                    "type": "function",
+                                    "function": {
+                                        "name": tool.name,
+                                        "description": tool.description,
+                                        "parameters": tool.parameters,
+                                    }
+                                })
+                            })
+                            .collect::<Vec<_>>());
+                        body["tool_choice"] = input
+                            .tool_choice
+                            .clone()
+                            .unwrap_or_else(|| serde_json::json!("auto"));
+                    }
+                    if input.messages.iter().any(|m| m.tool_calls.is_some()) {
+                        // OpenAI expects explicit `content: null` (not a missing
+                        // key) on assistant turns that only carry tool_calls.
+                        if let Some(messages) =
+                            body.get_mut("messages").and_then(|m| m.as_array_mut())
+                        {
+                            for message in messages.iter_mut() {
+                                if message.get("tool_calls").is_some()
+                                    && message.get("content").is_none()
+                                {
+                                    message["content"] = serde_json::Value::Null;
+                                }
+                            }
+                        }
+                    }
                     Ok(body)
                 };
 
@@ -1312,6 +1566,8 @@ impl LlmProvider for OpenAiCompatClient {
                 let mut saw_visible_delta = false;
                 let mut saw_done_marker = false;
                 let mut last_stream_detail: Option<String> = None;
+                // Native tool-call deltas indexed by their `index` field.
+                let mut tool_calls_acc: BTreeMap<u64, PendingToolCall> = BTreeMap::new();
 
                 loop {
                     tokio::select! {
@@ -1389,6 +1645,44 @@ impl LlmProvider for OpenAiCompatClient {
                                                 }
                                                 let _ = tx.send(StreamEvent::Token { content: content.to_string() }).await;
                                             }
+                                            // Native function-calling deltas: id/name arrive on
+                                            // the first chunk of each index; arguments is a
+                                            // fragmented JSON string concatenated here.
+                                            if let Some(tool_calls) =
+                                                delta.get("tool_calls").and_then(|v| v.as_array())
+                                            {
+                                                for call in tool_calls {
+                                                    saw_visible_delta = true;
+                                                    let index = call
+                                                        .get("index")
+                                                        .and_then(|v| v.as_u64())
+                                                        .unwrap_or(0);
+                                                    let pending =
+                                                        tool_calls_acc.entry(index).or_default();
+                                                    if let Some(id) = call
+                                                        .get("id")
+                                                        .and_then(|v| v.as_str())
+                                                        .filter(|s| !s.is_empty())
+                                                    {
+                                                        pending.id = id.to_string();
+                                                    }
+                                                    if let Some(function) = call.get("function") {
+                                                        if let Some(name) = function
+                                                            .get("name")
+                                                            .and_then(|v| v.as_str())
+                                                            .filter(|s| !s.is_empty())
+                                                        {
+                                                            pending.name = name.to_string();
+                                                        }
+                                                        if let Some(args) = function
+                                                            .get("arguments")
+                                                            .and_then(|v| v.as_str())
+                                                        {
+                                                            pending.arguments.push_str(args);
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             if let Some(reason) = choice
                                                 .get("finish_reason")
                                                 .and_then(|v| v.as_str())
@@ -1417,6 +1711,18 @@ impl LlmProvider for OpenAiCompatClient {
                 }
                 if reasoning_open {
                     let _ = tx.send(StreamEvent::Token { content: "</think>".into() }).await;
+                }
+                if !tool_calls_acc.is_empty() {
+                    // Native tool calls are emitted right before `Done`.
+                    let calls = tool_calls_acc
+                        .into_values()
+                        .map(|pending| NativeToolCall {
+                            id: pending.id,
+                            arguments: parse_tool_arguments(&pending.arguments, &pending.name),
+                            name: pending.name,
+                        })
+                        .collect::<Vec<_>>();
+                    let _ = tx.send(StreamEvent::ToolCalls(calls)).await;
                 }
                 if !saw_visible_delta && finish_reason.is_none() {
                     let trailing = buf.trim();
@@ -1669,6 +1975,9 @@ struct AnthropicSseEvent {
 struct AnthropicContentBlockInfo {
     #[serde(rename = "type")]
     kind: String,
+    // tool_use blocks carry id + name on content_block_start.
+    id: Option<String>,
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1677,6 +1986,8 @@ struct AnthropicDelta {
     kind: String,
     text: Option<String>,
     thinking: Option<String>,
+    // input_json_delta carries a fragment of a tool_use input JSON string.
+    partial_json: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1707,7 +2018,38 @@ struct AnthropicRequest<'a> {
 #[derive(Serialize)]
 struct AnthropicMessage<'a> {
     role: &'a str,
-    content: &'a str,
+    /// Bare string for plain turns (unchanged request shape); a content-block
+    /// array for native tool turns (`tool_use` / `tool_result`).
+    content: serde_json::Value,
+}
+
+/// Build the Anthropic `content` value for one outgoing message. Plain turns
+/// keep the bare string form; native tool turns become content-block arrays:
+/// assistant tool calls → `tool_use` blocks, tool results → `tool_result`.
+fn anthropic_message_content(msg: &ChatMessage) -> serde_json::Value {
+    if msg.role == "tool" {
+        return serde_json::json!([{
+            "type": "tool_result",
+            "tool_use_id": msg.tool_call_id.clone().unwrap_or_default(),
+            "content": msg.content,
+        }]);
+    }
+    if let Some(calls) = msg.tool_calls.as_ref().filter(|c| !c.is_empty()) {
+        let mut blocks = Vec::new();
+        if !msg.content.is_empty() {
+            blocks.push(serde_json::json!({ "type": "text", "text": msg.content }));
+        }
+        for call in calls {
+            blocks.push(serde_json::json!({
+                "type": "tool_use",
+                "id": call.id,
+                "name": call.name,
+                "input": call.arguments,
+            }));
+        }
+        return serde_json::Value::Array(blocks);
+    }
+    serde_json::Value::String(msg.content.clone())
 }
 
 // ── Implementation ────────────────────────────────────────────────────────────
@@ -1776,8 +2118,10 @@ impl LlmProvider for AnthropicCompatClient {
                 .messages
                 .iter()
                 .map(|m| AnthropicMessage {
-                    role: &m.role,
-                    content: &m.content,
+                    // Anthropic has no "tool" role: tool results travel as a
+                    // user message carrying tool_result content blocks.
+                    role: if m.role == "tool" { "user" } else { &m.role },
+                    content: anthropic_message_content(m),
                 })
                 .collect();
 
@@ -1807,6 +2151,18 @@ impl LlmProvider for AnthropicCompatClient {
                 &crate::reasoning::ReasoningCaps::default(),
                 max_tokens,
             );
+            if let Some(tools) = input.tools.as_ref().filter(|tools| !tools.is_empty()) {
+                body["tools"] = serde_json::json!(tools
+                    .iter()
+                    .map(|tool| {
+                        serde_json::json!({
+                            "name": tool.name,
+                            "description": tool.description,
+                            "input_schema": tool.parameters,
+                        })
+                    })
+                    .collect::<Vec<_>>());
+            }
 
             let res: Result<(), String> = async {
                 let mut req = http
@@ -1840,6 +2196,10 @@ impl LlmProvider for AnthropicCompatClient {
                 // Track open content blocks: index → "text" | "thinking"
                 let mut block_types: std::collections::HashMap<u32, String> =
                     std::collections::HashMap::new();
+                // In-progress native tool_use blocks: index → (id, name, input JSON).
+                let mut tool_blocks: std::collections::HashMap<u32, (String, String, String)> =
+                    std::collections::HashMap::new();
+                let mut tool_calls: Vec<NativeToolCall> = Vec::new();
                 let mut tok_out: u64 = 0;
                 let mut tok_in: u64 = 0;
 
@@ -1896,10 +2256,20 @@ impl LlmProvider for AnthropicCompatClient {
                                                         content: "<think>".into(),
                                                     })
                                                     .await;
+                                            } else if block.kind == "tool_use" {
+                                                tool_blocks.insert(
+                                                    idx,
+                                                    (
+                                                        block.id.unwrap_or_default(),
+                                                        block.name.unwrap_or_default(),
+                                                        String::new(),
+                                                    ),
+                                                );
                                             }
                                         }
                                     }
                                     "content_block_delta" => {
+                                        let index = event.index;
                                         if let Some(delta) = event.delta {
                                             match delta.kind.as_str() {
                                                 "text_delta" => {
@@ -1924,6 +2294,18 @@ impl LlmProvider for AnthropicCompatClient {
                                                         }
                                                     }
                                                 }
+                                                "input_json_delta" => {
+                                                    // Fragment of a tool_use input JSON string.
+                                                    if let (Some(idx), Some(fragment)) =
+                                                        (index, delta.partial_json)
+                                                    {
+                                                        if let Some((_, _, json)) =
+                                                            tool_blocks.get_mut(&idx)
+                                                        {
+                                                            json.push_str(&fragment);
+                                                        }
+                                                    }
+                                                }
                                                 _ => {}
                                             }
                                         }
@@ -1936,6 +2318,15 @@ impl LlmProvider for AnthropicCompatClient {
                                                         content: "</think>".into(),
                                                     })
                                                     .await;
+                                            }
+                                            // A closed tool_use block becomes a native tool call.
+                                            if let Some((id, name, json)) = tool_blocks.remove(&idx)
+                                            {
+                                                tool_calls.push(NativeToolCall {
+                                                    id,
+                                                    arguments: parse_tool_arguments(&json, &name),
+                                                    name,
+                                                });
                                             }
                                             block_types.remove(&idx);
                                         }
@@ -1953,6 +2344,10 @@ impl LlmProvider for AnthropicCompatClient {
                 }
 
                 let dur = start.elapsed().as_millis() as u64;
+                if !tool_calls.is_empty() {
+                    // Native tool calls are emitted right before `Done`.
+                    let _ = tx.send(StreamEvent::ToolCalls(tool_calls)).await;
+                }
                 let _ = tx
                     .send(StreamEvent::Done {
                         tokens_predicted: tok_out as usize,
@@ -1972,5 +2367,673 @@ impl LlmProvider for AnthropicCompatClient {
         });
 
         rx
+    }
+}
+
+// =============================================================================
+// Native tool-calling tests: mode resolution, wire shapes, and SSE assembly
+// driven end-to-end through a one-shot local HTTP server.
+// =============================================================================
+
+#[cfg(test)]
+mod native_tool_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // ── Test HTTP server ─────────────────────────────────────────────────────
+
+    /// Spin up a one-shot HTTP server that answers any probe (the OpenAI client
+    /// issues a GET /props before streaming) with a 404 and the first POST it
+    /// receives with the given SSE fixture. Returns the base URL and a handle
+    /// resolving to the captured POST body.
+    async fn spawn_sse_server(sse: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut captured = String::new();
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (head, body) = read_http_request(&mut socket).await;
+                if head.starts_with("POST") {
+                    captured = body;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{sse}"
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    let _ = socket.shutdown().await;
+                    break;
+                }
+                socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                let _ = socket.shutdown().await;
+            }
+            captured
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    /// Read one HTTP request: returns (head, body) — head covers everything up
+    /// to the blank line, body is Content-Length bytes after it.
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> (String, String) {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let head_end = loop {
+            match socket.read(&mut chunk).await {
+                Ok(0) => break buf.len(),
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                }
+                Err(_) => break buf.len(),
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+        let content_length: usize = head
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|v| v.trim().parse().ok())
+            })
+            .unwrap_or(0);
+        while buf.len() < head_end + content_length {
+            match socket.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        let body_end = (head_end + content_length).min(buf.len());
+        let body = String::from_utf8_lossy(&buf[head_end..body_end]).to_string();
+        (head, body)
+    }
+
+    /// Drain the event channel until the terminal Done/Error event.
+    async fn collect_events(mut rx: mpsc::Receiver<StreamEvent>) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        loop {
+            let event = match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
+                Ok(Some(event)) => event,
+                Ok(None) => break,
+                Err(_) => panic!("timed out waiting for stream event"),
+            };
+            let terminal = matches!(event, StreamEvent::Done { .. } | StreamEvent::Error { .. });
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+        events
+    }
+
+    async fn captured_body(server: tokio::task::JoinHandle<String>) -> serde_json::Value {
+        let raw = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("server timed out")
+            .expect("server task panicked");
+        serde_json::from_str(&raw).expect("request body is valid JSON")
+    }
+
+    fn test_config(base_url: String) -> ProviderConfig {
+        ProviderConfig {
+            base_url,
+            model_name: Some("test-model".into()),
+            ..ProviderConfig::default()
+        }
+    }
+
+    fn sample_tools() -> Vec<NativeToolDef> {
+        vec![
+            NativeToolDef {
+                name: "read_file".into(),
+                description: "Read a file".into(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"]
+                }),
+            },
+            NativeToolDef {
+                name: "bash".into(),
+                description: "Run a command".into(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": { "command": { "type": "string" } },
+                    "required": ["command"]
+                }),
+            },
+        ]
+    }
+
+    // ── ToolMode / resolve_tool_mode ─────────────────────────────────────────
+
+    fn catalog_with_tool_modes(modes: &[(&str, ToolMode)]) -> DirectProviderCatalogEntry {
+        DirectProviderCatalogEntry {
+            id: "provider".into(),
+            base_url: "http://localhost".into(),
+            model_tool_modes: modes
+                .iter()
+                .map(|(model, mode)| (model.to_string(), *mode))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tool_mode_serde_is_snake_case_and_defaults_to_text() {
+        assert_eq!(ToolMode::default(), ToolMode::Text);
+        assert_eq!(serde_json::to_string(&ToolMode::Text).unwrap(), "\"text\"");
+        assert_eq!(
+            serde_json::to_string(&ToolMode::Native).unwrap(),
+            "\"native\""
+        );
+        assert_eq!(serde_json::to_string(&ToolMode::Auto).unwrap(), "\"auto\"");
+        assert_eq!(
+            serde_json::from_str::<ToolMode>("\"auto\"").unwrap(),
+            ToolMode::Auto
+        );
+    }
+
+    #[test]
+    fn resolve_tool_mode_prefers_per_model_override() {
+        let entry = catalog_with_tool_modes(&[("m1", ToolMode::Native), ("m2", ToolMode::Text)]);
+        // Per-model override beats the provider default, in both directions.
+        assert_eq!(
+            resolve_tool_mode(Some(&entry), Some(ToolMode::Text), None, "m1"),
+            ToolMode::Native
+        );
+        assert_eq!(
+            resolve_tool_mode(Some(&entry), Some(ToolMode::Native), None, "m2"),
+            ToolMode::Text
+        );
+        // A model without an override falls through to the provider default.
+        assert_eq!(
+            resolve_tool_mode(Some(&entry), Some(ToolMode::Native), None, "other"),
+            ToolMode::Native
+        );
+    }
+
+    #[test]
+    fn resolve_tool_mode_provider_default_applies_without_override() {
+        assert_eq!(
+            resolve_tool_mode(None, Some(ToolMode::Native), None, "m"),
+            ToolMode::Native
+        );
+        assert_eq!(
+            resolve_tool_mode(None, Some(ToolMode::Text), Some(true), "m"),
+            ToolMode::Text
+        );
+        assert_eq!(resolve_tool_mode(None, None, None, "m"), ToolMode::Text);
+    }
+
+    #[test]
+    fn resolve_tool_mode_auto_needs_the_catalog_flag() {
+        // Auto + flag true → Native.
+        assert_eq!(
+            resolve_tool_mode(None, Some(ToolMode::Auto), Some(true), "m"),
+            ToolMode::Native
+        );
+        // Auto + flag false or unknown → Text.
+        assert_eq!(
+            resolve_tool_mode(None, Some(ToolMode::Auto), Some(false), "m"),
+            ToolMode::Text
+        );
+        assert_eq!(
+            resolve_tool_mode(None, Some(ToolMode::Auto), None, "m"),
+            ToolMode::Text
+        );
+        // The flag alone never enables native mode without an Auto anywhere.
+        assert_eq!(
+            resolve_tool_mode(None, None, Some(true), "m"),
+            ToolMode::Text
+        );
+        // A per-model Auto override also resolves through the flag.
+        let entry = catalog_with_tool_modes(&[("m", ToolMode::Auto)]);
+        assert_eq!(
+            resolve_tool_mode(Some(&entry), None, Some(true), "m"),
+            ToolMode::Native
+        );
+        assert_eq!(
+            resolve_tool_mode(Some(&entry), None, Some(false), "m"),
+            ToolMode::Text
+        );
+    }
+
+    // ── Wire types ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn chat_message_constructors_cover_tool_turns() {
+        let plain = ChatMessage::text("user", "hi");
+        assert!(plain.tool_calls.is_none());
+        assert!(plain.tool_call_id.is_none());
+
+        let calls = vec![NativeToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({}),
+        }];
+        let assistant = ChatMessage::assistant_tool_calls("", calls);
+        assert_eq!(assistant.role, "assistant");
+        assert_eq!(assistant.tool_calls.as_ref().map(Vec::len), Some(1));
+        assert!(assistant.tool_call_id.is_none());
+
+        let result = ChatMessage::tool_result("c1", "ok");
+        assert_eq!(result.role, "tool");
+        assert_eq!(result.tool_call_id.as_deref(), Some("c1"));
+        assert!(result.tool_calls.is_none());
+    }
+
+    #[test]
+    fn native_tool_def_from_tool_type_uses_wire_name_and_schema() {
+        let def = NativeToolDef::from_tool_type(&crate::tools::ToolType::ReadFile);
+        assert_eq!(def.name, "read_file");
+        assert!(!def.description.is_empty());
+        assert_eq!(def.parameters["type"], "object");
+        assert!(def.parameters["properties"].get("path").is_some());
+    }
+
+    #[test]
+    fn parse_tool_arguments_handles_empty_valid_and_invalid() {
+        assert_eq!(parse_tool_arguments("", "t"), serde_json::json!({}));
+        assert_eq!(parse_tool_arguments("   ", "t"), serde_json::json!({}));
+        assert_eq!(
+            parse_tool_arguments("{\"a\": 1}", "t"),
+            serde_json::json!({"a": 1})
+        );
+        // Invalid JSON is kept as a raw string, not dropped.
+        assert_eq!(
+            parse_tool_arguments("not json{", "t"),
+            serde_json::Value::String("not json{".into())
+        );
+    }
+
+    #[test]
+    fn native_tool_call_to_openai_stringifies_arguments() {
+        let object_call = NativeToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "ls"}),
+        };
+        let ChatCompletionMessageToolCalls::Function(call) =
+            native_tool_call_to_openai(&object_call)
+        else {
+            panic!("expected a function tool call");
+        };
+        assert_eq!(call.id, "c1");
+        assert_eq!(call.function.name, "bash");
+        assert_eq!(call.function.arguments, "{\"command\":\"ls\"}");
+
+        // Raw-string arguments (invalid-JSON fallback) round-trip unescaped.
+        let raw_call = NativeToolCall {
+            id: "c2".into(),
+            name: "bash".into(),
+            arguments: serde_json::Value::String("not json{".into()),
+        };
+        let ChatCompletionMessageToolCalls::Function(call) = native_tool_call_to_openai(&raw_call)
+        else {
+            panic!("expected a function tool call");
+        };
+        assert_eq!(call.function.arguments, "not json{");
+    }
+
+    // ── OpenAI-compatible client ─────────────────────────────────────────────
+
+    const OPENAI_TOOL_SSE: &str = concat!(
+        r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","content":null,"tool_calls":[{"index":0,"id":"call_read","type":"function","function":{"name":"read_file","arguments":"{\"pa"}}]}}]}"#,
+        "\n\n",
+        r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\": \"/tmp/x.txt\"}"}}]}}]}"#,
+        "\n\n",
+        r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_bash","type":"function","function":{"name":"bash","arguments":"{\"command\":"}}]}}]}"#,
+        "\n\n",
+        r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"ls -la\"}"}}]}}]}"#,
+        "\n\n",
+        r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":11}}"#,
+        "\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    const OPENAI_PLAIN_SSE: &str = concat!(
+        r#"data: {"choices":[{"index":0,"delta":{"content":"Hello"}}]}"#,
+        "\n\n",
+        r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#,
+        "\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    const OPENAI_BAD_ARGS_SSE: &str = concat!(
+        r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"bash","arguments":"not json{"}}]}}]}"#,
+        "\n\n",
+        r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+        "\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    #[tokio::test]
+    async fn openai_tools_are_sent_and_tool_call_deltas_accumulate() {
+        let (base_url, server) = spawn_sse_server(OPENAI_TOOL_SSE).await;
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![
+                ChatMessage::text("user", "hi"),
+                ChatMessage::assistant_tool_calls(
+                    "",
+                    vec![NativeToolCall {
+                        id: "call_1".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": "/a"}),
+                    }],
+                ),
+                ChatMessage::tool_result("call_1", "file contents"),
+            ],
+            tools: Some(sample_tools()),
+            ..Default::default()
+        };
+
+        let client = OpenAiCompatClient::new(test_config(base_url));
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        // Fragmented deltas assemble into calls (index order) emitted before Done.
+        assert_eq!(events.len(), 2, "expected ToolCalls + Done: {events:?}");
+        let calls = match &events[0] {
+            StreamEvent::ToolCalls(calls) => calls,
+            other => panic!("expected ToolCalls, got {other:?}"),
+        };
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_read");
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(
+            calls[0].arguments,
+            serde_json::json!({"path": "/tmp/x.txt"})
+        );
+        assert_eq!(calls[1].id, "call_bash");
+        assert_eq!(calls[1].name, "bash");
+        assert_eq!(calls[1].arguments, serde_json::json!({"command": "ls -la"}));
+        match &events[1] {
+            StreamEvent::Done {
+                finish_reason,
+                tokens_evaluated,
+                tokens_predicted,
+                ..
+            } => {
+                assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
+                assert_eq!(*tokens_evaluated, 42);
+                assert_eq!(*tokens_predicted, 11);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        // Request body: tools advertised, tool_choice auto, tool turns shaped right.
+        let body = captured_body(server).await;
+        let tools = body["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["type"], "function");
+        assert_eq!(tools[0]["function"]["name"], "read_file");
+        assert_eq!(tools[0]["function"]["description"], "Read a file");
+        assert_eq!(tools[0]["function"]["parameters"]["type"], "object");
+        assert_eq!(body["tool_choice"], "auto");
+
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[1]["content"], "hi");
+        let assistant = &messages[2];
+        assert_eq!(assistant["role"], "assistant");
+        // content must be present and explicitly null (not a missing key).
+        assert!(assistant
+            .get("content")
+            .expect("content key present")
+            .is_null());
+        assert_eq!(assistant["tool_calls"][0]["id"], "call_1");
+        assert_eq!(assistant["tool_calls"][0]["type"], "function");
+        assert_eq!(assistant["tool_calls"][0]["function"]["name"], "read_file");
+        assert_eq!(
+            assistant["tool_calls"][0]["function"]["arguments"],
+            "{\"path\":\"/a\"}"
+        );
+        assert_eq!(messages[3]["role"], "tool");
+        assert_eq!(messages[3]["tool_call_id"], "call_1");
+        assert_eq!(messages[3]["content"], "file contents");
+    }
+
+    #[tokio::test]
+    async fn openai_body_without_tools_keeps_legacy_shape() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![
+                ChatMessage::text("user", "hi"),
+                ChatMessage::text("assistant", "hello"),
+                ChatMessage::text("user", "again"),
+            ],
+            ..Default::default()
+        };
+
+        let client = OpenAiCompatClient::new(test_config(base_url));
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        assert_eq!(events.len(), 2, "expected Token + Done: {events:?}");
+        match &events[0] {
+            StreamEvent::Token { content } => assert_eq!(content, "Hello"),
+            other => panic!("expected Token, got {other:?}"),
+        }
+        assert!(matches!(events[1], StreamEvent::Done { .. }));
+
+        let body = captured_body(server).await;
+        assert!(body.get("tools").is_none(), "no tools key without tools");
+        assert!(
+            body.get("tool_choice").is_none(),
+            "no tool_choice key without tools"
+        );
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[2]["role"], "assistant");
+        assert_eq!(messages[2]["content"], "hello");
+        assert!(messages[2].get("tool_calls").is_none());
+    }
+
+    #[tokio::test]
+    async fn openai_invalid_tool_arguments_fall_back_to_raw_string() {
+        let (base_url, _server) = spawn_sse_server(OPENAI_BAD_ARGS_SSE).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "hi")],
+            tools: Some(sample_tools()),
+            ..Default::default()
+        };
+
+        let client = OpenAiCompatClient::new(test_config(base_url));
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let calls = match &events[0] {
+            StreamEvent::ToolCalls(calls) => calls,
+            other => panic!("expected ToolCalls, got {other:?}"),
+        };
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "bash");
+        assert_eq!(
+            calls[0].arguments,
+            serde_json::Value::String("not json{".into())
+        );
+    }
+
+    // ── Anthropic-compatible client ──────────────────────────────────────────
+
+    const ANTHROPIC_TOOL_SSE: &str = concat!(
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"usage":{"input_tokens":15}}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Reading that file."}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":0}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_01","name":"read_file"}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"/etc/hosts\"}"}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":1}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","usage":{"output_tokens":9}}"#,
+        "\n\n",
+        "event: message_stop\n",
+        r#"data: {"type":"message_stop"}"#,
+        "\n\n",
+    );
+
+    const ANTHROPIC_PLAIN_SSE: &str = concat!(
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"usage":{"input_tokens":3}}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi there"}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":0}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","usage":{"output_tokens":4}}"#,
+        "\n\n",
+        "event: message_stop\n",
+        r#"data: {"type":"message_stop"}"#,
+        "\n\n",
+    );
+
+    #[tokio::test]
+    async fn anthropic_tools_are_sent_and_tool_use_blocks_accumulate() {
+        let (base_url, server) = spawn_sse_server(ANTHROPIC_TOOL_SSE).await;
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![
+                ChatMessage::text("user", "hi"),
+                ChatMessage::assistant_tool_calls(
+                    "Sure.",
+                    vec![NativeToolCall {
+                        id: "toolu_prev".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": "/a"}),
+                    }],
+                ),
+                ChatMessage::tool_result("toolu_prev", "file contents"),
+            ],
+            tools: Some(sample_tools()),
+            ..Default::default()
+        };
+
+        let client = AnthropicCompatClient::new(test_config(base_url));
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        // Text token first, then the assembled tool call right before Done.
+        assert_eq!(
+            events.len(),
+            3,
+            "expected Token + ToolCalls + Done: {events:?}"
+        );
+        match &events[0] {
+            StreamEvent::Token { content } => assert_eq!(content, "Reading that file."),
+            other => panic!("expected Token, got {other:?}"),
+        }
+        let calls = match &events[1] {
+            StreamEvent::ToolCalls(calls) => calls,
+            other => panic!("expected ToolCalls, got {other:?}"),
+        };
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "toolu_01");
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(
+            calls[0].arguments,
+            serde_json::json!({"path": "/etc/hosts"})
+        );
+        match &events[2] {
+            StreamEvent::Done {
+                tokens_evaluated,
+                tokens_predicted,
+                ..
+            } => {
+                assert_eq!(*tokens_evaluated, 15);
+                assert_eq!(*tokens_predicted, 9);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        // Request body: input_schema tools and content-block tool turns.
+        let body = captured_body(server).await;
+        let tools = body["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["name"], "read_file");
+        assert_eq!(tools[0]["description"], "Read a file");
+        assert_eq!(tools[0]["input_schema"]["type"], "object");
+
+        let messages = body["messages"].as_array().unwrap();
+        // Plain turns keep the bare string content form.
+        assert_eq!(messages[0]["content"], "hi");
+        let assistant_blocks = messages[1]["content"]
+            .as_array()
+            .expect("assistant content blocks");
+        assert_eq!(
+            assistant_blocks[0],
+            serde_json::json!({"type": "text", "text": "Sure."})
+        );
+        assert_eq!(assistant_blocks[1]["type"], "tool_use");
+        assert_eq!(assistant_blocks[1]["id"], "toolu_prev");
+        assert_eq!(assistant_blocks[1]["name"], "read_file");
+        assert_eq!(
+            assistant_blocks[1]["input"],
+            serde_json::json!({"path": "/a"})
+        );
+        // Tool results travel as a user message with tool_result blocks.
+        assert_eq!(messages[2]["role"], "user");
+        let result_blocks = messages[2]["content"]
+            .as_array()
+            .expect("tool_result blocks");
+        assert_eq!(result_blocks[0]["type"], "tool_result");
+        assert_eq!(result_blocks[0]["tool_use_id"], "toolu_prev");
+        assert_eq!(result_blocks[0]["content"], "file contents");
+    }
+
+    #[tokio::test]
+    async fn anthropic_body_without_tools_keeps_legacy_shape() {
+        let (base_url, server) = spawn_sse_server(ANTHROPIC_PLAIN_SSE).await;
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![ChatMessage::text("user", "hi")],
+            ..Default::default()
+        };
+
+        let client = AnthropicCompatClient::new(test_config(base_url));
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        assert_eq!(events.len(), 2, "expected Token + Done: {events:?}");
+        match &events[0] {
+            StreamEvent::Token { content } => assert_eq!(content, "Hi there"),
+            other => panic!("expected Token, got {other:?}"),
+        }
+        assert!(matches!(events[1], StreamEvent::Done { .. }));
+
+        let body = captured_body(server).await;
+        assert!(body.get("tools").is_none(), "no tools key without tools");
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(body["messages"][0]["content"], "hi");
     }
 }

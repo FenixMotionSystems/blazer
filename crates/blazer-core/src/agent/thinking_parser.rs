@@ -113,7 +113,10 @@ impl ThinkingParser {
                             break;
                         }
                         Some((pos, tag, next)) => {
-                            self.apply_fence_toggles(&self.pending[..pos].to_string());
+                            // Owned copy: `apply_fence_toggles` needs &mut self,
+                            // so it cannot borrow self.pending directly.
+                            let pending_prefix = self.pending[..pos].to_string();
+                            self.apply_fence_toggles(&pending_prefix);
                             if self.in_code_fence {
                                 // Inside an unclosed code fence: this tag is a
                                 // literal example (e.g. the model illustrating

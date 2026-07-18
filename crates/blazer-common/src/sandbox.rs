@@ -421,7 +421,7 @@ pub fn create_seccomp_fd() -> Option<i32> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::FromRawFd;
-        let fd = unsafe { libc::memfd_create(b"blazer-seccomp\0".as_ptr() as *const _, 0) };
+        let fd = unsafe { libc::memfd_create(c"blazer-seccomp".as_ptr(), 0) };
         if fd < 0 {
             tracing::warn!("memfd_create failed, continuing without seccomp");
             return None;

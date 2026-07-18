@@ -14,7 +14,9 @@ use crate::protocol::{AgentMessage, HostMessage};
 use crate::session::{SessionEntry, SessionStore};
 use crate::todo::TodoList;
 use crate::tools::search::McpToolEntry;
-use crate::tools::system_prompt::{build_tool_definitions, prompt_tools_from_host_manifest};
+use crate::tools::system_prompt::{
+    build_tool_definitions_for_mode, prompt_tools_from_host_manifest,
+};
 use crate::tools::ToolExecutor;
 use crate::tools::ToolType;
 use crate::{AgentDefinition, GenerationConfig, UserAgentGenerationConfig};
@@ -57,6 +59,7 @@ pub struct AgentBuilder {
     swarm_events_tx: Option<mpsc::UnboundedSender<(String, AgentMessage)>>,
     provider_catalog: std::collections::HashMap<String, blazer_common::llm::ProviderConfig>,
     profile_generation_override: Option<GenerationConfig>,
+    tool_mode: Option<blazer_common::llm::ToolMode>,
 }
 
 impl AgentBuilder {
@@ -95,6 +98,7 @@ impl AgentBuilder {
             swarm_events_tx: None,
             provider_catalog: std::collections::HashMap::new(),
             profile_generation_override: None,
+            tool_mode: None,
         }
     }
 
@@ -309,6 +313,14 @@ impl AgentBuilder {
         self
     }
 
+    /// Tool-calling mode resolved by the surface for (provider, model).
+    /// Defaults to the text protocol when unset and the provider catalog
+    /// carries no mode for `provider_id`.
+    pub fn tool_mode(mut self, mode: blazer_common::llm::ToolMode) -> Self {
+        self.tool_mode = Some(mode);
+        self
+    }
+
     pub fn build(self, event_tx: mpsc::Sender<AgentMessage>) -> anyhow::Result<Agent> {
         let AgentBuilder {
             config,
@@ -344,6 +356,7 @@ impl AgentBuilder {
             swarm_events_tx,
             provider_catalog,
             profile_generation_override,
+            tool_mode,
         } = self;
         let main_provider =
             main_provider.ok_or_else(|| anyhow::anyhow!("main_provider is required"))?;
@@ -506,9 +519,20 @@ impl AgentBuilder {
             system_prompt
         };
 
+        // Surface-provided mode wins; otherwise fall back to the resolved mode
+        // the provider catalog carries for (provider_id), else the text protocol.
+        let tool_mode = tool_mode
+            .or_else(|| {
+                provider_id
+                    .as_deref()
+                    .and_then(|pid| provider_catalog.get(pid))
+                    .and_then(|cfg| cfg.tool_mode)
+            })
+            .unwrap_or_default();
+
         let full_system_prompt = format!(
             "{}\n\n{}",
-            build_tool_definitions(tool_runtime_hint.as_deref(), &prompt_tools),
+            build_tool_definitions_for_mode(tool_runtime_hint.as_deref(), &prompt_tools, tool_mode),
             system_prompt
         );
         let current_tokens = estimate_context_window_tokens(
@@ -576,6 +600,7 @@ impl AgentBuilder {
             system_prompt,
             tool_runtime_hint,
             prompt_tools,
+            tool_mode,
             workspace_dir,
             session,
             permission_mode,
@@ -603,6 +628,8 @@ impl AgentBuilder {
             model_name,
             provider_id,
             native_vision_supported,
+            history_len_at_turn_start: 0,
+            native_turn_tail: Vec::new(),
             generation,
             user_profiles: user_generation
                 .as_ref()

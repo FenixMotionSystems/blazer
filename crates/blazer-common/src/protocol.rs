@@ -266,6 +266,13 @@ pub enum ServerMessage {
         text: String,
         session_id: String,
     },
+    // Permission mode changed mid-session via the switch_mode tool —
+    // { "type": "permission_mode_changed", "mode": "plan", "previous": "default", "session_id": "..." }
+    PermissionModeChanged {
+        mode: String,
+        previous: String,
+        session_id: String,
+    },
     SessionDeleted {
         id: String,
     },

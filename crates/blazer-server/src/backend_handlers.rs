@@ -740,6 +740,8 @@ pub(crate) async fn backend_complete_handler(
                     axum::Json(serde_json::json!({ "error": message })),
                 );
             }
+            // Text protocol here — backend_complete never requests native tool calls.
+            StreamEvent::ToolCalls(_) => {}
         }
     }
 

@@ -15,6 +15,13 @@ impl Agent {
         let mut last_finish_reason: Option<String> = None;
         let mut thinking_only_retries: usize = 0;
         let mut overflow_retries: u32 = 0;
+        let native = matches!(self.tool_mode, blazer_common::llm::ToolMode::Native);
+
+        // Native mode: the canonical history keeps its text rendering, but the
+        // wire for THIS turn uses native tool messages held in a per-turn
+        // buffer (reset on every new user input).
+        self.history_len_at_turn_start = self.history.len();
+        self.native_turn_tail.clear();
 
         // Reset per-turn skills tracking
         self.skills_used_this_turn.clear();
@@ -39,7 +46,10 @@ impl Agent {
                         content: wrapped.clone(),
                         ts,
                     });
-                    self.history.push(ChatMessage::text("user", wrapped));
+                    self.history.push(ChatMessage::text("user", &wrapped));
+                    if native {
+                        self.native_turn_tail.push(ChatMessage::text("user", &wrapped));
+                    }
                 }
 
                 // Check for injected user messages (external channel + tool-generated channel)
@@ -63,10 +73,12 @@ impl Agent {
                         content: format!("[Injected] {}", injected),
                         ts,
                     });
-                    self.history.push(ChatMessage::text(
-                        "user",
-                        format!("[Injected mid-session] {}", injected),
-                    ));
+                    let content = format!("[Injected mid-session] {}", injected);
+                    self.history.push(ChatMessage::text("user", &content));
+                    if native {
+                        self.native_turn_tail
+                            .push(ChatMessage::text("user", &content));
+                    }
                     tracing::info!("Injected user message into active agent turn");
                 }
 
@@ -90,6 +102,9 @@ impl Agent {
                     }
                     block.push_str("</system_reminder>");
                     self.history.push(ChatMessage::text("user", &block));
+                    if native {
+                        self.native_turn_tail.push(ChatMessage::text("user", &block));
+                    }
                 }
 
                 // Run pre-turn hooks (LSP/workspace notices) — these stay system-level.
@@ -114,7 +129,14 @@ impl Agent {
 
                 let input = ChatInput {
                     system,
-                    messages: self.windowed_history(),
+                    // Native mode: canonical text history for old turns + the
+                    // per-turn native tail (assistant tool_calls + tool
+                    // results) for the in-flight turn.
+                    messages: if native {
+                        self.native_wire_messages()
+                    } else {
+                        self.windowed_history()
+                    },
                     temperature: self.generation.temperature,
                     top_p: self.generation.top_p,
                     top_k: self.generation.top_k,
@@ -124,6 +146,17 @@ impl Agent {
                         .generation
                         .enable_thinking
                         .map(|t| serde_json::json!({"enable_thinking": t})),
+                    tools: if native {
+                        Some(
+                            self.prompt_tools
+                                .iter()
+                                .map(blazer_common::llm::NativeToolDef::from_tool_type)
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    },
+                    tool_choice: None,
                 };
 
                 // 3. Stream completion
@@ -134,6 +167,7 @@ impl Agent {
 
                 let mut full_response = String::new();
                 let mut full_thinking = String::new();
+                let mut native_calls: Vec<blazer_common::llm::NativeToolCall> = Vec::new();
                 let mut parser = ThinkingParser::new();
                 // Take host_rx so we can poll it for Cancel during streaming.
                 let mut host_rx = self.host_rx.take();
@@ -284,6 +318,11 @@ impl Agent {
                             }
                             return Ok(());
                         }
+                        // Native mode: the provider's tool requests for this
+                        // iteration — converted to the same pipeline after Done.
+                        StreamEvent::ToolCalls(calls) => {
+                            native_calls.extend(calls);
+                        }
                     }
                 }
                 self.host_rx = host_rx;
@@ -341,22 +380,77 @@ impl Agent {
                     return Ok(());
                 }
 
-                let tool_calls = parse_tool_calls(&full_response, &self.prompt_tools);
+                // Native mode: tool requests arrive as stream events instead
+                // of <tool_call> text. Filter them through the same prompt
+                // allowlist the text parser applies, then enter the SAME
+                // pipeline below (approval, hooks, dispatch) unchanged.
+                let effective_native_calls: Vec<blazer_common::llm::NativeToolCall> = if native {
+                    filter_native_calls(&native_calls, &self.prompt_tools)
+                } else {
+                    Vec::new()
+                };
+                let tool_calls: Vec<crate::tools::parser::ToolCallRequest> = if native {
+                    effective_native_calls
+                        .iter()
+                        .map(|call| crate::tools::parser::ToolCallRequest {
+                            name: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                        })
+                        .collect()
+                } else {
+                    parse_tool_calls(&full_response, &self.prompt_tools)
+                };
                 let visible_response = strip_model_internal_blocks(&full_response);
+                let internal_only = is_model_internal_only_response(&visible_response);
+                // A prose reply that merely ANNOUNCES an action ("déjame mirar…",
+                // "let me check…") ends the turn with nothing executed — nudge the
+                // model exactly like a user would, instead of dying silently.
+                let announced_action = !internal_only
+                    && !self.prompt_tools.is_empty()
+                    && looks_like_announced_action(&visible_response);
                 if tool_calls.is_empty()
-                    && is_model_internal_only_response(&visible_response)
+                    && (internal_only || announced_action)
                     && (!full_thinking.trim().is_empty() || !full_response.trim().is_empty())
                     && thinking_only_retries < 2
                 {
                     thinking_only_retries += 1;
-                    self.history.push(ChatMessage::text(
-                        "user",
-                        "[System note: your previous assistant turn contained only internal reasoning or a no-response placeholder, with no visible answer and no valid tool_call. Continue now. If the user asked for an action, emit exactly one valid <tool_call> outside any <think> block; otherwise answer visibly in natural language.]",
-                    ));
+                    let note = if announced_action {
+                        if native {
+                            format!(
+                                "[System note: your previous reply ANNOUNCED an action in prose (\"{}\") but called no tool, so nothing was executed and the turn would have ended. If you intended to act, call the tool via the native tool-calling API now, with no surrounding text; if no tool is needed, give the complete final answer in natural language.]",
+                                crate::char_safe_prefix(visible_response.trim(), 180)
+                            )
+                        } else {
+                            format!(
+                                "[System note: your previous reply ANNOUNCED an action in prose (\"{}\") but contained no <tool_call>, so nothing was executed and the turn would have ended. If you intended to act, emit exactly one valid <tool_call> block now, with no surrounding text; if no tool is needed, give the complete final answer in natural language.]",
+                                crate::char_safe_prefix(visible_response.trim(), 180)
+                            )
+                        }
+                    } else if native {
+                        "[System note: your previous assistant turn contained only internal reasoning or a no-response placeholder, with no visible answer and no tool call. Continue now. If the user asked for an action, call the tool via the native tool-calling API; otherwise answer visibly in natural language.]".to_string()
+                    } else {
+                        "[System note: your previous assistant turn contained only internal reasoning or a no-response placeholder, with no visible answer and no valid tool_call. Continue now. If the user asked for an action, emit exactly one valid <tool_call> outside any <think> block; otherwise answer visibly in natural language.]".to_string()
+                    };
+                    self.history.push(ChatMessage::text("user", &note));
+                    if native {
+                        self.native_turn_tail.push(ChatMessage::text("user", &note));
+                    }
                     continue;
                 }
 
-                // 4. Persist assistant response
+                // 4. Persist assistant response — canonical text form. In native
+                // mode the tool calls are rendered as <tool_call> blocks, exactly
+                // what the text protocol would have produced, so the persisted
+                // session and the UI stay mode-agnostic.
+                let canonical_response = if native && !effective_native_calls.is_empty() {
+                    let mut rendered = full_response.clone();
+                    for call in &effective_native_calls {
+                        rendered.push_str(&render_tool_call_block(&call.name, &call.arguments));
+                    }
+                    rendered
+                } else {
+                    full_response.clone()
+                };
                 let ts = now_ts();
                 let thinking_opt = if full_thinking.trim().is_empty() {
                     None
@@ -364,7 +458,7 @@ impl Agent {
                     Some(full_thinking.clone())
                 };
                 let _ = self.append_session_entry(&SessionEntry::Assistant {
-                    content: full_response.clone(),
+                    content: canonical_response.clone(),
                     thinking: thinking_opt.clone(),
                     ts,
                     input_tokens: Some(total_input_tokens as u64),
@@ -372,9 +466,16 @@ impl Agent {
                     model: self.model_name.clone(),
                     provider: self.provider_id.clone(),
                 });
-                let mut history_msg = ChatMessage::text("assistant", &full_response);
+                let mut history_msg = ChatMessage::text("assistant", &canonical_response);
                 history_msg.thinking = thinking_opt;
                 self.history.push(history_msg);
+                // Native wire tail: the assistant turn carrying its native calls.
+                if native && !effective_native_calls.is_empty() {
+                    self.native_turn_tail.push(ChatMessage::assistant_tool_calls(
+                        full_response.clone(),
+                        effective_native_calls.clone(),
+                    ));
+                }
 
                 // 5. Parse tool calls
                 if tool_calls.is_empty() {
@@ -504,16 +605,23 @@ impl Agent {
                 // 6. Execute each tool call, collect results
                 let mut tool_results_block = String::new();
 
-                for call in tool_calls {
+                for (call_index, call) in tool_calls.into_iter().enumerate() {
                     let tool_id = uuid::Uuid::new_v4().to_string();
+                    // Native mode: the provider call id answering this request
+                    // (its tool_result joins the wire tail).
+                    let native_call_id = effective_native_calls
+                        .get(call_index)
+                        .map(|call| call.id.clone());
 
                     let tool_type = match tool_type_from_name(&call.name) {
                         Some(t) => t,
                         None => {
-                            tool_results_block.push_str(&format!(
-                                "[Tool: {}]\nError: unknown tool\n\n",
-                                call.name
-                            ));
+                            self.record_tool_outcome(
+                                &mut tool_results_block,
+                                &call.name,
+                                "Error: unknown tool",
+                                native_call_id.as_deref(),
+                            );
                             continue;
                         }
                     };
@@ -544,8 +652,12 @@ impl Agent {
                                 },
                             })
                             .await;
-                        tool_results_block
-                            .push_str(&format!("[Tool: {}]\nError: {}\n\n", call.name, reason));
+                        self.record_tool_outcome(
+                            &mut tool_results_block,
+                            &call.name,
+                            &format!("Error: {reason}"),
+                            native_call_id.as_deref(),
+                        );
                         continue;
                     }
 
@@ -676,10 +788,12 @@ impl Agent {
                                         },
                                     })
                                     .await;
-                                tool_results_block.push_str(&format!(
-                                    "[Tool: {}]\nError: {}\n\n",
-                                    call.name, reason
-                                ));
+                                self.record_tool_outcome(
+                                    &mut tool_results_block,
+                                    &call.name,
+                                    &format!("Error: {reason}"),
+                                    native_call_id.as_deref(),
+                                );
                                 self.set_state(AgentState::Processing).await?;
                                 continue;
                             }
@@ -740,10 +854,12 @@ impl Agent {
                                     },
                                 })
                                 .await;
-                            tool_results_block.push_str(&format!(
-                                "[Tool: {}]\nBlocked by hook: {}\n\n",
-                                call.name, reason
-                            ));
+                            self.record_tool_outcome(
+                                &mut tool_results_block,
+                                &call.name,
+                                &format!("Blocked by hook: {reason}"),
+                                native_call_id.as_deref(),
+                            );
                             self.set_state(AgentState::Processing).await?;
                             continue;
                         }
@@ -935,10 +1051,12 @@ impl Agent {
                                                 },
                                             })
                                             .await;
-                                        tool_results_block.push_str(&format!(
-                                            "[Tool: {}]\nError: {}\n\n",
-                                            call.name, message
-                                        ));
+                                        self.record_tool_outcome(
+                                            &mut tool_results_block,
+                                            &call.name,
+                                            &format!("Error: {message}"),
+                                            native_call_id.as_deref(),
+                                        );
                                         continue;
                                     } else if !self.files_read_this_session.contains(path) {
                                         let message = format!(
@@ -956,10 +1074,12 @@ impl Agent {
                                                 },
                                             })
                                             .await;
-                                        tool_results_block.push_str(&format!(
-                                            "[Tool: {}]\nError: {}\n\n",
-                                            call.name, message
-                                        ));
+                                        self.record_tool_outcome(
+                                            &mut tool_results_block,
+                                            &call.name,
+                                            &format!("Error: {message}"),
+                                            native_call_id.as_deref(),
+                                        );
                                         continue;
                                     }
                                 }
@@ -1124,10 +1244,12 @@ impl Agent {
                         }
                     }
 
-                    tool_results_block.push_str(&format!(
-                        "[Tool: {}]\nApproval: {}\n{}\n\n",
-                        call.name, approval_origin, result_str
-                    ));
+                    self.record_tool_outcome(
+                        &mut tool_results_block,
+                        &call.name,
+                        &format!("Approval: {}\n{}", approval_origin, result_str),
+                        native_call_id.as_deref(),
+                    );
                 }
 
                 if self.active_goal.is_some() {
@@ -1216,5 +1338,224 @@ impl Agent {
                 .await?;
             return Ok(());
         } // end outer loop
+    }
+}
+
+// =============================================================================
+// Native tool-calling loop tests: a scripted provider drives the agent through
+// a native tool turn end-to-end (wire shapes, canonical history, same pipeline).
+// =============================================================================
+
+#[cfg(test)]
+mod native_loop_tests {
+    use super::*;
+    use blazer_common::llm::{ChatInput, LlmHealth, NativeToolCall, StreamEvent};
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    /// A scripted provider: records every ChatInput it receives and answers
+    /// each call with the next pre-scripted batch of stream events.
+    struct ScriptedProvider {
+        inputs: Mutex<Vec<ChatInput>>,
+        scripts: Mutex<VecDeque<Vec<StreamEvent>>>,
+    }
+
+    impl ScriptedProvider {
+        fn new(scripts: Vec<Vec<StreamEvent>>) -> Self {
+            Self {
+                inputs: Mutex::new(Vec::new()),
+                scripts: Mutex::new(VecDeque::from(scripts)),
+            }
+        }
+    }
+
+    impl LlmProvider for ScriptedProvider {
+        fn health(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            input: ChatInput,
+            _cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            self.inputs.lock().unwrap().push(input);
+            let events = self.scripts.lock().unwrap().pop_front().unwrap_or_else(|| {
+                vec![StreamEvent::Done {
+                    tokens_predicted: 0,
+                    tokens_evaluated: 0,
+                    duration_ms: 0,
+                    finish_reason: None,
+                }]
+            });
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                for event in events {
+                    let _ = tx.send(event).await;
+                }
+            });
+            rx
+        }
+    }
+
+    fn done() -> StreamEvent {
+        StreamEvent::Done {
+            tokens_predicted: 1,
+            tokens_evaluated: 1,
+            duration_ms: 1,
+            finish_reason: None,
+        }
+    }
+
+    /// Native mode end-to-end: the model answers with a native tool call, the
+    /// agent runs it through the regular pipeline (ToolRequest/ToolCompleted),
+    /// persists the canonical text rendering, and wires the next iteration
+    /// with fully native assistant/tool messages.
+    #[tokio::test]
+    async fn native_mode_runs_native_calls_through_the_same_pipeline() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("note.txt");
+        std::fs::write(&target, "file-body").unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: "Reading the file.".into(),
+                },
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "call_1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": target.display().to_string()}),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "The file says file-body.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("native-loop-test".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("read note.txt".to_string(), vec![])
+            .await
+            .expect("turn completes");
+
+        // ── Wire: first iteration carried native tool defs; second carried the
+        //    fully native turn (assistant tool_calls + tool result).
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 2, "one tool round-trip expected");
+
+        let first_tools = inputs[0].tools.as_ref().expect("native tools sent");
+        assert!(first_tools.iter().any(|t| t.name == "read_file"));
+        assert!(inputs[0]
+            .messages
+            .iter()
+            .all(|m| m.tool_calls.is_none() && m.tool_call_id.is_none()));
+
+        let second = &inputs[1].messages;
+        let assistant = second
+            .iter()
+            .find(|m| m.role == "assistant" && m.tool_calls.is_some())
+            .expect("native assistant turn on the wire");
+        let calls = assistant.tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(assistant.content, "Reading the file.");
+        let result = second
+            .iter()
+            .find(|m| m.role == "tool")
+            .expect("native tool result on the wire");
+        assert_eq!(result.tool_call_id.as_deref(), Some("call_1"));
+        assert!(result.content.contains("[Tool: read_file]"));
+        assert!(result.content.contains("file-body"));
+        // No text-protocol artifact leaks into the native wire.
+        assert!(!second.iter().any(|m| m.content.contains("<tool_call>")));
+        drop(inputs);
+
+        // ── Canonical history: text rendering with <tool_call> + [Tool:] result,
+        //    exactly what the text protocol would have produced.
+        let canonical_assistant = agent
+            .history
+            .iter()
+            .find(|m| m.role == "assistant" && m.content.contains("<tool_call>"))
+            .expect("canonical assistant render");
+        assert!(canonical_assistant
+            .content
+            .contains(r#"<tool_call>{"name": "read_file", "arguments": {"path":"#));
+        assert!(agent
+            .history
+            .iter()
+            .any(|m| m.role == "user" && m.content.contains("[Tool: read_file]")));
+
+        // ── Same pipeline: ToolRequest + ToolCompleted + ResponseComplete events.
+        let mut events = Vec::new();
+        while let Ok(msg) = event_rx.try_recv() {
+            events.push(msg);
+        }
+        assert!(events.iter().any(|msg| matches!(
+            msg,
+            AgentMessage::ToolRequest { tool_name, .. } if tool_name == "read_file"
+        )));
+        assert!(events
+            .iter()
+            .any(|msg| matches!(msg, AgentMessage::ToolCompleted { .. })));
+        assert!(events
+            .iter()
+            .any(|msg| matches!(msg, AgentMessage::ResponseComplete { .. })));
+    }
+
+    /// Native mode with a prose-only answer: no tool calls, turn closes after
+    /// one iteration and no native tool messages are built.
+    #[tokio::test]
+    async fn native_mode_plain_answer_sends_tools_but_ends_turn() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "Just an answer.".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("native-plain-test".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("hi".to_string(), vec![])
+            .await
+            .expect("turn completes");
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert!(inputs[0].tools.as_ref().is_some_and(|t| !t.is_empty()));
+        assert!(agent
+            .history
+            .iter()
+            .all(|m| !m.content.contains("<tool_call>")));
     }
 }

@@ -111,9 +111,8 @@ fn load_all_memory_files_from(
     let mut seen = HashSet::new();
 
     if let Some(home) = home {
-        for dir in [home.join(".blazer").join("rules")] {
-            push_markdown_dir(&mut files, &mut seen, &dir, MemoryScope::Managed);
-        }
+        let managed_rules = home.join(".blazer").join("rules");
+        push_markdown_dir(&mut files, &mut seen, &managed_rules, MemoryScope::Managed);
 
         for candidate in [
             home.join(".blazer").join("AGENTS.md"),

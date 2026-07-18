@@ -154,6 +154,11 @@ pub enum AgentMessage {
     /// Swarm mode activated on this session (coordinator role).
     SwarmModeActivated { coordinator_session_id: String },
 
+    /// Permission mode changed mid-session (via the `switch_mode` tool).
+    /// Surfaces update their mode indicator; `previous` holds the mode that was
+    /// active before the change (same naming as `mode`).
+    PermissionModeChanged { mode: String, previous: String },
+
     /// Goal Mode activated — agent has a new active goal.
     GoalActivated { objective: String },
 
@@ -216,5 +221,26 @@ mod tests {
         let value = serde_json::to_value(&msg).expect("serialize");
         assert_eq!(value["type"], "skill_notice");
         assert_eq!(value["text"], "💡 learned X");
+    }
+
+    #[test]
+    fn permission_mode_changed_serializes_with_mode_and_previous() {
+        let msg = AgentMessage::PermissionModeChanged {
+            mode: "plan".to_string(),
+            previous: "default".to_string(),
+        };
+        let value = serde_json::to_value(&msg).expect("serialize");
+        assert_eq!(value["type"], "permission_mode_changed");
+        assert_eq!(value["mode"], "plan");
+        assert_eq!(value["previous"], "default");
+        let roundtrip: AgentMessage =
+            serde_json::from_value(value).expect("deserialize roundtrip");
+        match roundtrip {
+            AgentMessage::PermissionModeChanged { mode, previous } => {
+                assert_eq!(mode, "plan");
+                assert_eq!(previous, "default");
+            }
+            other => panic!("unexpected variant: {:?}", other),
+        }
     }
 }

@@ -720,6 +720,28 @@ impl App {
                 self.swarm_mode = true;
                 self.swarm_coordinator_id = Some(coordinator_session_id);
             }
+            AgentMessage::PermissionModeChanged { mode, previous: _ } => {
+                // switch_mode speaks permission-mode names; the TUI indicator
+                // uses its own vocabulary (ask/edit/auto/plan/chat).
+                let tui_mode = match mode.as_str() {
+                    "plan" => "plan",
+                    "accept_edits" => "edit",
+                    "ask" => "ask",
+                    "bypass_permissions" => "auto",
+                    "swarm" => {
+                        self.swarm_mode = true;
+                        "swarm"
+                    }
+                    _ => "chat",
+                };
+                if tui_mode != "swarm" {
+                    if let Some(s) = self.active_session_mut() {
+                        s.mode = tui_mode.to_string();
+                    }
+                }
+                let msg = tr!(self, "mode-changed-to", mode = tui_mode).into_owned();
+                self.push_system_message(msg);
+            }
             AgentMessage::GoalActivated { objective } => {
                 self.active_goal_objective = Some(objective.clone());
                 let msg = tr!(self, "goal-activated", objective = objective).into_owned();

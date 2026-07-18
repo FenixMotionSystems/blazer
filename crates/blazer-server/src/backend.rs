@@ -51,6 +51,16 @@ fn enrich_provider_metadata(config: &mut LlmConfig, entry: Option<DirectProvider
     if config.model_vision_support.is_empty() {
         config.model_vision_support = entry.model_vision_support;
     }
+    if config.model_tool_call.is_empty() {
+        config.model_tool_call = entry.model_tool_call;
+    }
+    if config.model_tool_modes.is_empty() {
+        config.model_tool_modes = entry
+            .model_tool_modes
+            .into_iter()
+            .map(|(model, mode)| (model, crate::config::tool_mode_str(mode).to_string()))
+            .collect();
+    }
 }
 
 #[derive(Clone)]
@@ -1208,6 +1218,9 @@ impl BackendManager {
                 stop_sequences: vec!["<|im_end|>".into()],
                 model_reasoning_efforts: BTreeMap::new(),
                 vision_supported,
+                tool_mode: None,
+                model_tool_modes: BTreeMap::new(),
+                model_tool_call: BTreeMap::new(),
             };
 
             if config.api_key.is_some() {
@@ -1239,6 +1252,9 @@ impl BackendManager {
                 stop_sequences: vec![],
                 model_reasoning_efforts: BTreeMap::new(),
                 vision_supported,
+                tool_mode: None,
+                model_tool_modes: BTreeMap::new(),
+                model_tool_call: BTreeMap::new(),
             }
         };
 

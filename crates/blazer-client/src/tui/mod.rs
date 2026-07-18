@@ -965,6 +965,15 @@ impl App {
         };
         let native_vision_supported = config.vision_supported;
         let provider = create_provider(config);
+        // Direct mode: resolve the tool-calling mode for (provider, model) from
+        // the direct-provider catalog (k3 → native). In server mode the server
+        // resolves the mode for its active provider — the text protocol is the
+        // safe default here.
+        let tool_mode = if connection_mode == "server" {
+            blazer_common::llm::ToolMode::Text
+        } else {
+            Self::resolved_tool_mode(&llm.model)
+        };
         let workspace_dir = Self::current_workspace_dir();
         let mode_str = self
             .active_session()
@@ -1056,6 +1065,7 @@ impl App {
             .exa_api_key(exa_api_key)
             .model_name(llm.model.clone())
             .native_vision_supported(native_vision_supported)
+            .tool_mode(tool_mode)
             .session_store_dir(session_store_dir.clone())
             .workspace_root(workspace_root)
             .workspace_dir(workspace_dir.clone())

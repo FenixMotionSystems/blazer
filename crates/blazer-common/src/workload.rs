@@ -39,6 +39,9 @@ impl Workload {
         }
     }
 
+    // Inherent (rather than the `FromStr` trait) so existing call sites keep
+    // working without importing the trait.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Workload> {
         Workload::ALL.into_iter().find(|w| w.as_str() == value)
     }

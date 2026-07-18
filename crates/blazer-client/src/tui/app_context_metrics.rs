@@ -223,6 +223,29 @@ impl App {
         DEFAULT_UNDECLARED_CONTEXT_FLOOR
     }
 
+    /// Resolve the tool-calling mode for the direct-mode (provider, model):
+    /// per-model override from the direct-provider catalog (e.g. k3 → native),
+    /// otherwise the text protocol. Server mode leaves the resolution to the
+    /// server side, so this only applies to direct connections.
+    pub(super) fn resolved_tool_mode(model: &str) -> blazer_common::llm::ToolMode {
+        let Some(pid) = Self::current_client_direct_provider_id() else {
+            return blazer_common::llm::ToolMode::Text;
+        };
+        let cwd = std::env::current_dir().ok();
+        let Some(entry) = load_direct_provider_catalog(cwd.as_deref())
+            .into_iter()
+            .find(|entry| entry.id == pid)
+        else {
+            return blazer_common::llm::ToolMode::Text;
+        };
+        blazer_common::llm::resolve_tool_mode(
+            Some(&entry),
+            None,
+            entry.model_tool_call.get(model).copied(),
+            model,
+        )
+    }
+
     /// True when the active (provider, model) has a known context (user-declared or
     /// models.dev/server). When false, the UI must force the user to declare it.
     pub(super) fn context_is_declared(&self) -> bool {

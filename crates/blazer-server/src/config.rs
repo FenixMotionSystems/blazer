@@ -161,6 +161,18 @@ pub struct LlmConfig {
     /// Set true for vision-capable models (GLM-4V, Gemma3n, Qwen-VL…)
     #[serde(default)]
     pub vision_supported: bool,
+    /// Provider-level tool-calling mode: "text" (default) | "native" | "auto".
+    /// Parsed leniently — an unknown value degrades to "text", never breaks load.
+    #[serde(default)]
+    pub tool_mode: Option<String>,
+    /// Per-model tool-calling mode overrides, keyed by model id (same pattern
+    /// as `model_reasoning_efforts`). Values: "text" | "native" | "auto".
+    #[serde(default)]
+    pub model_tool_modes: BTreeMap<String, String>,
+    /// Per-model native tool-call capability, gap-filled from the models.dev
+    /// catalog (`tool_call` flag). Only consulted when the mode is "auto".
+    #[serde(default)]
+    pub model_tool_call: BTreeMap<String, bool>,
 }
 
 impl LlmConfig {
@@ -258,6 +270,34 @@ impl LlmConfig {
         Self::lookup_model_value(&self.model_reasoning_efforts, model)
     }
 
+    /// Effective tool-calling mode for the active model: per-model override
+    /// (`model_tool_modes`) > provider default (`tool_mode`) > catalog flag
+    /// under Auto > Text. Same precedence as
+    /// `blazer_common::llm::resolve_tool_mode`, but reading this config's own
+    /// (catalog-enriched) maps with suffix-insensitive lookup.
+    pub fn tool_mode_for_active_model(&self) -> blazer_common::llm::ToolMode {
+        use blazer_common::llm::ToolMode;
+        let provider_default = self.tool_mode.as_deref().and_then(parse_tool_mode);
+        let model = self
+            .model_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let (model_override, catalog_flag) = match model {
+            Some(model) => (
+                Self::lookup_model_value(&self.model_tool_modes, model)
+                    .and_then(|value| parse_tool_mode(&value)),
+                Self::lookup_model_value(&self.model_tool_call, model),
+            ),
+            None => (None, None),
+        };
+        match model_override.or(provider_default) {
+            Some(ToolMode::Native) => ToolMode::Native,
+            Some(ToolMode::Auto) if catalog_flag == Some(true) => ToolMode::Native,
+            _ => ToolMode::Text,
+        }
+    }
+
     fn lookup_model_value<T: Clone>(values: &BTreeMap<String, T>, model: &str) -> Option<T> {
         values.get(model).cloned().or_else(|| {
             values.iter().find_map(|(known_model, value)| {
@@ -327,6 +367,7 @@ impl LlmConfig {
             stop_sequences: self.stop_sequences.clone(),
             reasoning_effort: self.reasoning_effort_for_active_model(),
             vision_supported: self.vision_supported_for_active_model(),
+            tool_mode: Some(self.tool_mode_for_active_model()),
         }
     }
 
@@ -388,6 +429,31 @@ impl LlmConfig {
             })
             .filter(|(model, effort)| !model.is_empty() && !effort.is_empty())
             .collect();
+        self.tool_mode = self
+            .tool_mode
+            .take()
+            .map(|value| expand_env_placeholders(&value))
+            .filter(|value| !value.trim().is_empty());
+        self.model_tool_modes = std::mem::take(&mut self.model_tool_modes)
+            .into_iter()
+            .map(|(model, mode)| {
+                (
+                    expand_env_placeholders(&model).trim().to_string(),
+                    expand_env_placeholders(&mode).trim().to_string(),
+                )
+            })
+            .filter(|(model, mode)| !model.is_empty() && !mode.is_empty())
+            .collect();
+        self.model_tool_call = std::mem::take(&mut self.model_tool_call)
+            .into_iter()
+            .map(|(model, supported)| {
+                (
+                    expand_env_placeholders(&model).trim().to_string(),
+                    supported,
+                )
+            })
+            .filter(|(model, _)| !model.is_empty())
+            .collect();
     }
 
     fn from_catalog_entry(
@@ -417,11 +483,42 @@ impl LlmConfig {
         config.max_tokens = entry.max_tokens.unwrap_or(defaults.max_tokens);
         config.top_p = entry.top_p.unwrap_or(defaults.top_p);
         config.model_reasoning_efforts = entry.model_reasoning_efforts;
+        config.model_tool_call = entry.model_tool_call;
+        config.model_tool_modes = entry
+            .model_tool_modes
+            .into_iter()
+            .map(|(model, mode)| (model, tool_mode_str(mode).to_string()))
+            .collect();
         if !entry.stop_sequences.is_empty() {
             config.stop_sequences = entry.stop_sequences;
         }
         config.vision_supported = entry.vision_supported.unwrap_or(defaults.vision_supported);
         config
+    }
+}
+
+/// Parse a TOML tool-mode value ("text" | "native" | "auto"). Unknown values
+/// degrade to `None` with a warning so a typo never breaks the config load.
+fn parse_tool_mode(value: &str) -> Option<blazer_common::llm::ToolMode> {
+    match value.trim().to_lowercase().as_str() {
+        "text" => Some(blazer_common::llm::ToolMode::Text),
+        "native" => Some(blazer_common::llm::ToolMode::Native),
+        "auto" => Some(blazer_common::llm::ToolMode::Auto),
+        _ => {
+            tracing::warn!(
+                "ignoring unknown tool_mode value '{value}' (expected text|native|auto)"
+            );
+            None
+        }
+    }
+}
+
+/// Canonical string form of a `ToolMode` for the TOML-shaped maps.
+pub(crate) fn tool_mode_str(mode: blazer_common::llm::ToolMode) -> &'static str {
+    match mode {
+        blazer_common::llm::ToolMode::Text => "text",
+        blazer_common::llm::ToolMode::Native => "native",
+        blazer_common::llm::ToolMode::Auto => "auto",
     }
 }
 
@@ -445,6 +542,9 @@ impl Default for LlmConfig {
             stop_sequences: vec!["<|im_end|>".into()],
             model_reasoning_efforts: BTreeMap::new(),
             vision_supported: true,
+            tool_mode: None,
+            model_tool_modes: BTreeMap::new(),
+            model_tool_call: BTreeMap::new(),
         }
     }
 }
@@ -1132,5 +1232,77 @@ base = "execute"
         let with_model: BackendConfig =
             toml::from_str("vision_provider = \"p1\"\nvision_model = \"glm-4.6v\"").unwrap();
         assert_eq!(with_model.vision_model.as_deref(), Some("glm-4.6v"));
+    }
+
+    #[test]
+    fn tool_mode_toml_parses_and_resolves_for_active_model() {
+        // Provider-level default flows into the resolved ProviderConfig.
+        let cfg: LlmConfig = toml::from_str(
+            r#"
+base_url = "http://localhost:8081"
+context_size = 8192
+temperature = 0.2
+max_tokens = 4096
+top_p = 0.95
+stop_sequences = []
+model_name = "m1"
+tool_mode = "native"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.tool_mode_for_active_model(),
+            blazer_common::llm::ToolMode::Native
+        );
+        assert_eq!(
+            cfg.to_provider_config().tool_mode,
+            Some(blazer_common::llm::ToolMode::Native)
+        );
+
+        // Unknown values degrade to Text (never break the config load).
+        let mut bad = LlmConfig::default();
+        bad.tool_mode = Some("bogus".into());
+        assert_eq!(
+            bad.tool_mode_for_active_model(),
+            blazer_common::llm::ToolMode::Text
+        );
+
+        // No tool_mode anywhere → Text (the default protocol).
+        assert_eq!(
+            LlmConfig::default().tool_mode_for_active_model(),
+            blazer_common::llm::ToolMode::Text
+        );
+    }
+
+    #[test]
+    fn tool_mode_per_model_override_and_auto_flag() {
+        use blazer_common::llm::ToolMode;
+
+        // Per-model override beats the provider default, both directions.
+        let mut cfg = LlmConfig {
+            model_name: Some("m-native".into()),
+            tool_mode: Some("text".into()),
+            ..LlmConfig::default()
+        };
+        cfg.model_tool_modes
+            .insert("m-native".into(), "native".into());
+        assert_eq!(cfg.tool_mode_for_active_model(), ToolMode::Native);
+
+        cfg.model_name = Some("m-text".into());
+        cfg.model_tool_modes.insert("m-text".into(), "text".into());
+        cfg.tool_mode = Some("native".into());
+        assert_eq!(cfg.tool_mode_for_active_model(), ToolMode::Text);
+
+        // Auto resolves through the catalog tool_call flag (gap-filled map) —
+        // needs a model WITHOUT a per-model override, which would win instead.
+        let mut auto = LlmConfig {
+            model_name: Some("m-auto".into()),
+            tool_mode: Some("auto".into()),
+            ..LlmConfig::default()
+        };
+        auto.model_tool_call.insert("m-auto".into(), true);
+        assert_eq!(auto.tool_mode_for_active_model(), ToolMode::Native);
+        auto.model_tool_call.insert("m-auto".into(), false);
+        assert_eq!(auto.tool_mode_for_active_model(), ToolMode::Text);
     }
 }

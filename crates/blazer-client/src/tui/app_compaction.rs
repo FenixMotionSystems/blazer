@@ -55,6 +55,8 @@ impl App {
                         StreamEvent::Token { content: chunk } => content.push_str(&chunk),
                         StreamEvent::Done { .. } => break,
                         StreamEvent::Error { message } => return Err(message),
+                        // Text protocol here — title/summary never requests native tool calls.
+                        StreamEvent::ToolCalls(_) => {}
                     }
                 }
                 Ok(content)

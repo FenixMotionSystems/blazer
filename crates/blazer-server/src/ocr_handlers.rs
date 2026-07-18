@@ -238,6 +238,8 @@ pub(crate) async fn ocr_handler(
                         ),
                     );
                 }
+                // Text protocol here — OCR never requests native tool calls.
+                Some(StreamEvent::ToolCalls(_)) => {}
             }
         }
         pages.push(OcrPageOut {

@@ -1275,6 +1275,25 @@ function handleMessage(msg: Record<string, unknown>): void {
       break;
     }
 
+    case 'permission_mode_changed': {
+      // switch_mode tool flipped the session's permission mode — surface it as
+      // an info bubble (same rendering as skill notices).
+      const sid = msgSessionId;
+      if (!sid) break;
+      const mode = String(msg.mode ?? '').trim();
+      if (!mode) break;
+      const buf = (app.chatMessages[sid] ??= []);
+      buf.push({
+        id: crypto.randomUUID(),
+        role: 'assistant',
+        content: `${copyFor(app.locale).modeChangedTo} ${mode}`,
+        timestamp: new Date().toISOString(),
+        done: true,
+        kind: 'skill_notice',
+      } as any);
+      break;
+    }
+
     case 'compacting': {
       // Auto-compaction started — flag the session so the chat shows a
       // transient "compacting to keep chatting…" affordance.

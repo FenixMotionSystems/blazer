@@ -497,6 +497,8 @@ async fn complete_with_handle(
             StreamEvent::Token { content: chunk } => content.push_str(&chunk),
             StreamEvent::Done { .. } => break,
             StreamEvent::Error { message } => return Err(anyhow::anyhow!(message)),
+            // Text protocol here — title generation never requests native tool calls.
+            StreamEvent::ToolCalls(_) => {}
         }
     }
 
@@ -2672,6 +2674,9 @@ async fn handle_client_message(
                 builder = builder.model_name(mn.clone());
             }
             builder = builder.provider_id(active_backend.id.clone());
+            // Tool-calling mode resolved for (active provider, active model):
+            // catalog per-model override > TOML default > Auto+catalog flag > text.
+            builder = builder.tool_mode(active_backend.config.tool_mode_for_active_model());
             // Enable ImageAnalysis only when the vision route explicitly supports vision
             // AND the main agent model does NOT have native vision (or a dedicated vision
             // provider is configured). If the agent already handles images natively there
@@ -2950,6 +2955,13 @@ async fn handle_client_message(
                             text,
                             session_id: sid,
                         }),
+                        AgentMessage::PermissionModeChanged { mode, previous } => {
+                            Some(ServerMessage::PermissionModeChanged {
+                                mode,
+                                previous,
+                                session_id: sid,
+                            })
+                        }
                         AgentMessage::Compacting => {
                             Some(ServerMessage::Compacting { session_id: sid })
                         }

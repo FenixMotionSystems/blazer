@@ -238,7 +238,6 @@ pub fn build_prompt_context(files: &[FileContent], max_tokens: usize) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     #[test]
     fn test_detect_language() {

@@ -3437,7 +3437,6 @@ impl AppToolConfig {
                 persistent_memory: false,
                 image_analysis_enabled: false,
                 tree_sitter_context: false,
-                ..Default::default()
             },
         }
     }
@@ -3498,7 +3497,6 @@ impl AppToolConfig {
                 persistent_memory: false,
                 image_analysis_enabled: false,
                 tree_sitter_context: true,
-                ..Default::default()
             },
         }
     }
@@ -3562,7 +3560,6 @@ impl AppToolConfig {
                 persistent_memory: true,
                 image_analysis_enabled: true,
                 tree_sitter_context: false,
-                ..Default::default()
             },
         }
     }
@@ -3572,6 +3569,7 @@ impl AppToolConfig {
     /// - WebFetch/WebSearch enabled but domain-gated via SecurityRules
     /// - No ImageAnalysis (no vision model in remote mode)
     /// - AskUser disabled (nobody to ask)
+    ///
     /// Pair with SecurityRules { web_block_unknown_domains: true } for safety.
     pub fn blazer_remote() -> Self {
         Self {
@@ -3637,7 +3635,6 @@ impl AppToolConfig {
                 persistent_memory: true,
                 image_analysis_enabled: false,
                 tree_sitter_context: true,
-                ..Default::default()
             },
         }
     }

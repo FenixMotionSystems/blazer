@@ -170,15 +170,49 @@ pub(super) fn is_model_internal_only_response(visible_response: &str) -> bool {
         || normalized == "no response needed for internal thought"
 }
 
+/// Detects an assistant reply that ANNOUNCES a tool action in prose instead of
+/// emitting a `<tool_call>` block (observed with chatty models, e.g. "déjame
+/// mirar cómo están montados…" — the turn then ends with nothing executed and
+/// the user has to nudge the model manually).
+/// Deliberately conservative: an intent phrase AND an action verb must both
+/// appear, and questions to the user or conversational closers never match.
+/// A false positive costs one extra model round-trip; a false negative leaves
+/// the turn silently dead.
+pub(super) fn looks_like_announced_action(visible_response: &str) -> bool {
+    static INTENT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static ACTION_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+
+    let text = visible_response.trim();
+    if text.is_empty() || text.ends_with('?') {
+        // Asking the user something is a legitimate final answer.
+        return false;
+    }
+    let lower = text.to_lowercase();
+    if lower.contains("let me know") || lower.contains("let you know") {
+        // Conversational closer, not an announced action.
+        return false;
+    }
+    let intent = INTENT_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"\b(?:let me|i'll|i will|i'm going to|i am going to|voy a|déjame|dejame|permíteme|permiteme|procedo a|ahora voy|primero voy)(?:\s|$)",
+        )
+        .expect("intent regex compiles")
+    });
+    let action = ACTION_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"\b(?:check|look|inspect|read|search|explor\w*|run|list|open|examin\w*|review|verif\w*|fetch|find|grep|analy\w*|mirar|revis\w*|leer|buscar|ejecut\w*|listar|abrir|comprobar|ver)\b",
+        )
+        .expect("action regex compiles")
+    });
+    intent.is_match(&lower) && action.is_match(&lower)
+}
+
 pub(super) fn strip_named_tag_blocks(content: &str, tag: &str) -> String {
     let open = format!("<{}>", tag);
     let close = format!("</{}>", tag);
     let mut output = content.to_string();
 
-    loop {
-        let Some(start) = output.find(&open) else {
-            break;
-        };
+    while let Some(start) = output.find(&open) {
         let search_from = start + open.len();
         let Some(end_rel) = output[search_from..].find(&close) else {
             output.truncate(start);
@@ -216,6 +250,43 @@ pub(super) fn extract_xml_tag(s: &str, tag: &str) -> Option<String> {
     let start = s.find(&open)? + open.len();
     let end = s[start..].find(&close)? + start;
     Some(s[start..end].trim().to_string())
+}
+
+// =============================================================================
+// Native tool-calling helpers
+// =============================================================================
+
+/// Keep only the native tool calls whose name is in the prompt allowlist —
+/// the same policy the text-protocol parser applies. Dropped calls are
+/// logged; they never reach the wire tail (every wire call must get exactly
+/// one tool result back).
+pub(super) fn filter_native_calls(
+    calls: &[blazer_common::llm::NativeToolCall],
+    prompt_tools: &[crate::tools::ToolType],
+) -> Vec<blazer_common::llm::NativeToolCall> {
+    calls
+        .iter()
+        .filter(|call| {
+            let name = call.name.trim();
+            let allowed = prompt_tools.iter().any(|tool| tool.name() == name);
+            if !allowed {
+                tracing::warn!("native tool call '{name}' not in prompt allowlist — dropped");
+            }
+            allowed
+        })
+        .cloned()
+        .collect()
+}
+
+/// Render one native tool call as a canonical `<tool_call>` text block — the
+/// exact shape the text protocol produces, so persisted sessions reparse
+/// identically and older turns stay valid text in native mode.
+pub(super) fn render_tool_call_block(name: &str, arguments: &serde_json::Value) -> String {
+    format!(
+        "<tool_call>{{\"name\": {}, \"arguments\": {}}}</tool_call>",
+        serde_json::Value::String(name.to_string()),
+        arguments
+    )
 }
 
 pub(super) fn build_profile_listing(
@@ -394,6 +465,46 @@ mod tests {
     }
 
     #[test]
+    fn announced_action_detection() {
+        // Real k3-style failures: prose announcing intent, no <tool_call> emitted.
+        assert!(looks_like_announced_action(
+            "déjame mirar cómo están montados los dos proyectos"
+        ));
+        assert!(looks_like_announced_action(
+            "Perfecto, voy a mirar cómo están montados…"
+        ));
+        assert!(looks_like_announced_action(
+            "Let me first check what plan_write accepts and what the plans directory looks like."
+        ));
+        assert!(looks_like_announced_action("I'll run the tests now."));
+        assert!(looks_like_announced_action(
+            "I'm going to inspect the relay handler before changing it."
+        ));
+        assert!(looks_like_announced_action(
+            "Ahora voy a ejecutar los tests."
+        ));
+
+        // Legitimate final answers must NOT be nudged.
+        assert!(!looks_like_announced_action(
+            "Voy a explicarte cómo funciona el sistema."
+        ));
+        assert!(!looks_like_announced_action(
+            "La estructura del proyecto es la siguiente: crates/ y web/."
+        ));
+        assert!(!looks_like_announced_action("¿Quieres que lo revise?"));
+        assert!(!looks_like_announced_action(
+            "Let me know if you need more details."
+        ));
+        assert!(!looks_like_announced_action(
+            "I said I'd look but I didn't include the tool calls."
+        ));
+        assert!(!looks_like_announced_action(""));
+        assert!(!looks_like_announced_action(
+            "The parser lives in crates/blazer-core/src/tools/parser.rs."
+        ));
+    }
+
+    #[test]
     fn switch_mode_notification_format() {
         let sender_id = "abc12345";
         let target_id = "def67890";
@@ -408,5 +519,39 @@ mod tests {
         assert!(notification.contains("abc12345"));
         assert!(notification.contains("def67890"));
         assert!(notification.contains("Sending API schema"));
+    }
+
+    #[test]
+    fn filter_native_calls_applies_the_prompt_allowlist() {
+        let calls = vec![
+            blazer_common::llm::NativeToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "/a"}),
+            },
+            blazer_common::llm::NativeToolCall {
+                id: "c2".into(),
+                name: "not_a_real_tool".into(),
+                arguments: serde_json::json!({}),
+            },
+        ];
+        let allowed = filter_native_calls(&calls, &[crate::tools::ToolType::ReadFile]);
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(allowed[0].id, "c1");
+        assert_eq!(allowed[0].name, "read_file");
+    }
+
+    #[test]
+    fn render_tool_call_block_reparses_with_the_text_parser() {
+        let block = render_tool_call_block("bash", &serde_json::json!({"command": "ls -la"}));
+        assert_eq!(
+            block,
+            r#"<tool_call>{"name": "bash", "arguments": {"command":"ls -la"}}</tool_call>"#
+        );
+        // The canonical render must be indistinguishable from model-emitted text.
+        let parsed = crate::tools::parse_tool_calls(&block, &[crate::tools::ToolType::Bash]);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "bash");
+        assert_eq!(parsed[0].arguments["command"], "ls -la");
     }
 }

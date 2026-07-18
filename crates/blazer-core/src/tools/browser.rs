@@ -671,7 +671,7 @@ pub async fn browser_open(
     session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> anyhow::Result<String> {
-    let mut slot = session_arc.lock().await;
+    let slot = session_arc.lock().await;
     if slot.session.is_some() {
         return Err(anyhow::anyhow!(
             "Browser already open. Use browser_close first or navigate with browser_navigate."

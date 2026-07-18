@@ -165,6 +165,8 @@ pub async fn run_goal_judge(
                     feedback: format!("judge call failed: {message}"),
                 };
             }
+            // Text protocol here — the judge never requests native tool calls.
+            blazer_common::llm::StreamEvent::ToolCalls(_) => {}
         }
     }
 

@@ -23,6 +23,21 @@ use crate::AppState;
 pub(crate) struct OpenAiChatRequest {
     #[serde(default)]
     messages: Vec<OpenAiChatMessage>,
+    /// Optional routing hint: a configured provider id, or
+    /// "provider_id/model-name" to also override the model. Unknown values
+    /// fall back to the active provider (previous behavior).
+    #[serde(default)]
+    model: Option<String>,
+    /// OpenAI tool definitions: [{"type":"function","function":{…}}]
+    /// (the flat {name,description,parameters} shape is tolerated too).
+    #[serde(default)]
+    tools: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    tool_choice: Option<serde_json::Value>,
+    /// `false` aggregates the whole completion into one JSON response.
+    /// Absent/true keeps the historical SSE streaming behavior.
+    #[serde(default)]
+    stream: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,13 +69,20 @@ pub async fn relay_chat_completions(
     State(state): State<Arc<AppState>>,
     Json(request): Json<OpenAiChatRequest>,
 ) -> Response {
+    let aggregate = request.stream == Some(false);
+    let tools = request
+        .tools
+        .as_deref()
+        .map(openai_tools_to_native)
+        .filter(|tools| !tools.is_empty());
+    let tool_choice = request.tool_choice;
     let (system, messages) = split_messages(request.messages);
     if system.trim().is_empty() && messages.is_empty() {
         return (StatusCode::BAD_REQUEST, "no messages").into_response();
     }
 
-    let provider = match state.backend.active_provider_handle().await {
-        Ok(handle) => handle.client,
+    let provider = match resolve_relay_provider(&state, request.model.as_deref()).await {
+        Ok(client) => client,
         Err(error) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -73,66 +95,39 @@ pub async fn relay_chat_completions(
     let input = ChatInput {
         system,
         messages,
+        tools,
+        tool_choice,
         ..Default::default()
     };
     let rx = stream_with_retry(provider, input).await;
 
-    let sse = stream::unfold((rx, false), |(mut rx, mut finished)| async move {
-        if finished {
-            return None;
-        }
+    if aggregate {
+        return aggregate_completion(rx).await;
+    }
 
-        let payload = match rx.recv().await {
-            Some(StreamEvent::Token { content }) => {
-                let chunk = serde_json::json!({
-                    "object": "chat.completion.chunk",
-                    "choices": [{
-                        "index": 0,
-                        "delta": { "content": content },
-                        "finish_reason": null
-                    }]
-                });
-                format!("data: {chunk}\n\n")
+    // Tracks whether any native tool call was emitted so the terminal chunk
+    // can carry finish_reason "tool_calls" instead of "stop".
+    let sse = stream::unfold(
+        (rx, false, false),
+        |(mut rx, mut finished, mut had_tool_calls)| async move {
+            if finished {
+                return None;
             }
-            Some(StreamEvent::Done {
-                tokens_predicted,
-                tokens_evaluated,
-                ..
-            }) => {
-                finished = true;
-                let chunk = serde_json::json!({
-                    "object": "chat.completion.chunk",
-                    "choices": [{
-                        "index": 0,
-                        "delta": {},
-                        "finish_reason": "stop"
-                    }],
-                    "usage": {
-                        "prompt_tokens": tokens_evaluated,
-                        "completion_tokens": tokens_predicted,
-                        "total_tokens": tokens_evaluated + tokens_predicted
-                    }
-                });
-                format!("data: {chunk}\n\ndata: [DONE]\n\n")
-            }
-            Some(StreamEvent::Error { message }) => {
-                finished = true;
-                let chunk = serde_json::json!({
-                    "error": { "message": message }
-                });
-                format!("data: {chunk}\n\ndata: [DONE]\n\n")
-            }
-            None => {
-                finished = true;
-                "data: [DONE]\n\n".to_string()
-            }
-        };
 
-        Some((
-            Ok::<Bytes, Infallible>(Bytes::from(payload)),
-            (rx, finished),
-        ))
-    });
+            let payload = match sse_payload_for_event(rx.recv().await, &mut had_tool_calls) {
+                SsePayload::Chunk(chunk) => chunk,
+                SsePayload::Terminal(chunk) => {
+                    finished = true;
+                    chunk
+                }
+            };
+
+            Some((
+                Ok::<Bytes, Infallible>(Bytes::from(payload)),
+                (rx, finished, had_tool_calls),
+            ))
+        },
+    );
 
     Response::builder()
         .status(StatusCode::OK)
@@ -147,6 +142,233 @@ pub async fn relay_chat_completions(
             )
                 .into_response()
         })
+}
+
+/// Resolve the upstream client for a relay request: an explicit `model`
+/// selects a configured provider by id — "provider_id" or
+/// "provider_id/model-name" (which also rebuilds the client with the
+/// requested model) — without changing the global active provider. Anything
+/// else falls back to the active provider (previous behavior).
+async fn resolve_relay_provider(
+    state: &AppState,
+    model: Option<&str>,
+) -> Result<Arc<dyn blazer_common::llm::LlmProvider>, String> {
+    if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        let (provider_id, model_override) = match model.split_once('/') {
+            Some((pid, rest)) if !rest.is_empty() => (pid, Some(rest)),
+            _ => (model, None),
+        };
+        if let Ok(handle) = state
+            .backend
+            .provider_handle_for(provider_id, model_override)
+            .await
+        {
+            if model_override.is_some() {
+                // The shared client carries the provider's active model;
+                // rebuild one carrying the requested model.
+                let config = handle.config.to_provider_config_for(provider_id);
+                return Ok(blazer_common::llm::create_provider(config));
+            }
+            return Ok(handle.client);
+        }
+        warn!("relay: model '{model}' did not resolve to a provider; using the active provider");
+    }
+    state
+        .backend
+        .active_provider_handle()
+        .await
+        .map(|handle| handle.client)
+        .map_err(|error| error.to_string())
+}
+
+/// Convert OpenAI-shaped tool definitions into provider-agnostic native defs.
+/// Accepts the canonical {"type":"function","function":{…}} shape and the
+/// flat {name,description,parameters} variant; entries without a name are
+/// dropped.
+fn openai_tools_to_native(tools: &[serde_json::Value]) -> Vec<blazer_common::llm::NativeToolDef> {
+    tools
+        .iter()
+        .filter_map(|tool| {
+            let function = tool.get("function").unwrap_or(tool);
+            let name = function.get("name")?.as_str()?.trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let description = function
+                .get("description")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .to_string();
+            let parameters = function
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
+            Some(blazer_common::llm::NativeToolDef {
+                name,
+                description,
+                parameters,
+            })
+        })
+        .collect()
+}
+
+/// Serialize one native tool call back into the OpenAI wire shape
+/// ({id, type:"function", function:{name, arguments:<stringified JSON>}}).
+/// Raw-string arguments (invalid-JSON fallback) round-trip unescaped.
+fn native_call_to_openai_tool_call(call: &blazer_common::llm::NativeToolCall) -> serde_json::Value {
+    let arguments = match &call.arguments {
+        serde_json::Value::String(raw) => raw.clone(),
+        other => other.to_string(),
+    };
+    serde_json::json!({
+        "id": call.id,
+        "type": "function",
+        "function": {
+            "name": call.name,
+            "arguments": arguments,
+        }
+    })
+}
+
+/// One provider event mapped to an SSE payload (kept separate from the
+/// `stream::unfold` plumbing so the mapping is unit-testable).
+enum SsePayload {
+    Chunk(String),
+    Terminal(String),
+}
+
+/// Map one provider stream event to its SSE chunk. `had_tool_calls` flips the
+/// terminal chunk's finish_reason from "stop" to "tool_calls".
+fn sse_payload_for_event(event: Option<StreamEvent>, had_tool_calls: &mut bool) -> SsePayload {
+    match event {
+        Some(StreamEvent::Token { content }) => {
+            let chunk = serde_json::json!({
+                "object": "chat.completion.chunk",
+                "choices": [{
+                    "index": 0,
+                    "delta": { "content": content },
+                    "finish_reason": null
+                }]
+            });
+            SsePayload::Chunk(format!("data: {chunk}\n\n"))
+        }
+        Some(StreamEvent::ToolCalls(calls)) => {
+            *had_tool_calls = true;
+            let tool_calls: Vec<serde_json::Value> = calls
+                .iter()
+                .enumerate()
+                .map(|(index, call)| {
+                    let mut value = native_call_to_openai_tool_call(call);
+                    value["index"] = serde_json::json!(index);
+                    value
+                })
+                .collect();
+            let chunk = serde_json::json!({
+                "object": "chat.completion.chunk",
+                "choices": [{
+                    "index": 0,
+                    "delta": { "tool_calls": tool_calls },
+                    "finish_reason": null
+                }]
+            });
+            SsePayload::Chunk(format!("data: {chunk}\n\n"))
+        }
+        Some(StreamEvent::Done {
+            tokens_predicted,
+            tokens_evaluated,
+            ..
+        }) => {
+            let finish_reason = if *had_tool_calls {
+                "tool_calls"
+            } else {
+                "stop"
+            };
+            let chunk = serde_json::json!({
+                "object": "chat.completion.chunk",
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": finish_reason
+                }],
+                "usage": {
+                    "prompt_tokens": tokens_evaluated,
+                    "completion_tokens": tokens_predicted,
+                    "total_tokens": tokens_evaluated + tokens_predicted
+                }
+            });
+            SsePayload::Terminal(format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+        }
+        Some(StreamEvent::Error { message }) => {
+            let chunk = serde_json::json!({
+                "error": { "message": message }
+            });
+            SsePayload::Terminal(format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+        }
+        None => SsePayload::Terminal("data: [DONE]\n\n".to_string()),
+    }
+}
+
+/// `stream: false` path: drain the provider events and answer with a single
+/// aggregated (non-SSE) chat.completion JSON.
+async fn aggregate_completion(mut rx: mpsc::Receiver<StreamEvent>) -> Response {
+    let mut content = String::new();
+    let mut tool_calls: Vec<blazer_common::llm::NativeToolCall> = Vec::new();
+    let mut prompt_tokens = 0usize;
+    let mut completion_tokens = 0usize;
+
+    while let Some(event) = rx.recv().await {
+        match event {
+            StreamEvent::Token { content: chunk } => content.push_str(&chunk),
+            StreamEvent::ToolCalls(calls) => tool_calls.extend(calls),
+            StreamEvent::Done {
+                tokens_predicted,
+                tokens_evaluated,
+                ..
+            } => {
+                prompt_tokens = tokens_evaluated;
+                completion_tokens = tokens_predicted;
+            }
+            StreamEvent::Error { message } => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({ "error": { "message": message } })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let finish_reason = if tool_calls.is_empty() {
+        "stop"
+    } else {
+        "tool_calls"
+    };
+    let mut message = serde_json::json!({
+        "role": "assistant",
+        "content": content,
+    });
+    if !tool_calls.is_empty() {
+        let calls: Vec<serde_json::Value> = tool_calls
+            .iter()
+            .map(native_call_to_openai_tool_call)
+            .collect();
+        message["tool_calls"] = serde_json::Value::Array(calls);
+    }
+
+    Json(serde_json::json!({
+        "object": "chat.completion",
+        "choices": [{
+            "index": 0,
+            "message": message,
+            "finish_reason": finish_reason
+        }],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens
+        }
+    }))
+    .into_response()
 }
 
 /// Attempt `stream_completion`, retrying the initial request when the provider
@@ -325,4 +547,147 @@ fn split_messages(messages: Vec<OpenAiChatMessage>) -> (String, Vec<ChatMessage>
     }
 
     (system_parts.join("\n\n"), turns)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blazer_common::llm::NativeToolCall;
+
+    #[test]
+    fn openai_tools_to_native_parses_function_and_flat_shapes() {
+        let tools = vec![
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file",
+                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+                }
+            }),
+            // Tolerated flat shape without the "function" wrapper.
+            serde_json::json!({
+                "name": "bash",
+                "description": "Run a command",
+                "parameters": {"type": "object"}
+            }),
+            // Nameless entries are dropped.
+            serde_json::json!({"type": "function", "function": {"description": "no name"}}),
+        ];
+
+        let native = openai_tools_to_native(&tools);
+        assert_eq!(native.len(), 2);
+        assert_eq!(native[0].name, "read_file");
+        assert_eq!(native[0].description, "Read a file");
+        assert_eq!(native[0].parameters["properties"]["path"]["type"], "string");
+        assert_eq!(native[1].name, "bash");
+        assert_eq!(native[1].parameters["type"], "object");
+    }
+
+    #[test]
+    fn openai_tools_to_native_defaults_missing_fields() {
+        let tools = vec![serde_json::json!({"name": "glob"})];
+        let native = openai_tools_to_native(&tools);
+        assert_eq!(native.len(), 1);
+        assert_eq!(native[0].description, "");
+        assert_eq!(
+            native[0].parameters,
+            serde_json::json!({"type": "object", "properties": {}})
+        );
+    }
+
+    fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> NativeToolCall {
+        NativeToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments,
+        }
+    }
+
+    #[test]
+    fn sse_stream_with_tool_calls_emits_chunks_and_tool_calls_finish_reason() {
+        let mut had_tool_calls = false;
+
+        // Token chunk — same shape as before native support.
+        let chunk = match sse_payload_for_event(
+            Some(StreamEvent::Token {
+                content: "hi".into(),
+            }),
+            &mut had_tool_calls,
+        ) {
+            SsePayload::Chunk(c) => c,
+            SsePayload::Terminal(_) => panic!("token must be a plain chunk"),
+        };
+        assert!(chunk.contains("\"delta\":{\"content\":\"hi\"}"));
+        assert!(!had_tool_calls);
+
+        // ToolCalls chunk: indexed OpenAI deltas with stringified arguments.
+        let chunk = match sse_payload_for_event(
+            Some(StreamEvent::ToolCalls(vec![
+                tool_call("call_1", "read_file", serde_json::json!({"path": "/a"})),
+                tool_call(
+                    "call_2",
+                    "bash",
+                    serde_json::Value::String("not json{".into()),
+                ),
+            ])),
+            &mut had_tool_calls,
+        ) {
+            SsePayload::Chunk(c) => c,
+            SsePayload::Terminal(_) => panic!("tool calls must be a plain chunk"),
+        };
+        let payload: serde_json::Value =
+            serde_json::from_str(chunk.trim_start_matches("data:").trim()).unwrap();
+        let deltas = &payload["choices"][0]["delta"]["tool_calls"];
+        assert_eq!(deltas[0]["index"], 0);
+        assert_eq!(deltas[0]["id"], "call_1");
+        assert_eq!(deltas[0]["type"], "function");
+        assert_eq!(deltas[0]["function"]["name"], "read_file");
+        // Arguments travel as a STRING (OpenAI wire format).
+        assert_eq!(deltas[0]["function"]["arguments"], "{\"path\":\"/a\"}");
+        assert_eq!(deltas[1]["index"], 1);
+        // Raw-string arguments round-trip unescaped.
+        assert_eq!(deltas[1]["function"]["arguments"], "not json{");
+        assert!(had_tool_calls);
+
+        // Terminal chunk: finish_reason flips to tool_calls, usage included.
+        let terminal = match sse_payload_for_event(
+            Some(StreamEvent::Done {
+                tokens_predicted: 7,
+                tokens_evaluated: 42,
+                duration_ms: 1,
+                finish_reason: None,
+            }),
+            &mut had_tool_calls,
+        ) {
+            SsePayload::Terminal(c) => c,
+            SsePayload::Chunk(_) => panic!("done must be terminal"),
+        };
+        assert!(terminal.contains("\"finish_reason\":\"tool_calls\""));
+        assert!(terminal.contains("\"prompt_tokens\":42"));
+        assert!(terminal.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn sse_stream_without_tool_calls_keeps_legacy_stop_reason() {
+        let mut had_tool_calls = false;
+        let terminal = match sse_payload_for_event(
+            Some(StreamEvent::Done {
+                tokens_predicted: 1,
+                tokens_evaluated: 2,
+                duration_ms: 0,
+                finish_reason: None,
+            }),
+            &mut had_tool_calls,
+        ) {
+            SsePayload::Terminal(c) => c,
+            SsePayload::Chunk(_) => panic!("done must be terminal"),
+        };
+        assert!(terminal.contains("\"finish_reason\":\"stop\""));
+        // And a closed channel maps to a bare [DONE] marker.
+        match sse_payload_for_event(None, &mut had_tool_calls) {
+            SsePayload::Terminal(c) => assert_eq!(c, "data: [DONE]\n\n"),
+            SsePayload::Chunk(_) => panic!("closed stream must be terminal"),
+        }
+    }
 }

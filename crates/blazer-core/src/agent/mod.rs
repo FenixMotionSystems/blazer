@@ -12,14 +12,15 @@ mod thinking_parser;
 use thinking_parser::ThinkingParser;
 mod helpers;
 use helpers::{
-    elapsed_ms_u64, extract_tool_result_images, fold_subagent_result,
-    is_model_internal_only_response, mcp_arguments_without_transport_fields,
-    parse_agent_completion_injection, parse_json_string_value, parse_swarm_message_injection,
+    elapsed_ms_u64, extract_tool_result_images, filter_native_calls, fold_subagent_result,
+    is_model_internal_only_response, looks_like_announced_action,
+    mcp_arguments_without_transport_fields, parse_agent_completion_injection,
+    parse_json_string_value, parse_swarm_message_injection, render_tool_call_block,
     split_mcp_tool_reference, string_field, strip_model_internal_blocks, tool_name_field,
 };
-mod skill_reflection;
 mod builder;
 mod run_loop;
+mod skill_reflection;
 pub use builder::AgentBuilder;
 
 use std::collections::BTreeMap;
@@ -46,8 +47,7 @@ use crate::session::{
 };
 use crate::todo::{TodoItem, TodoList, TodoPriority, TodoStatus};
 use crate::tools::{
-    build_tool_definitions, is_read_only, parse_tool_calls, tool_type_from_name, McpToolEntry,
-    ToolExecutor, ToolType,
+    is_read_only, parse_tool_calls, tool_type_from_name, McpToolEntry, ToolExecutor, ToolType,
 };
 use crate::GenerationConfig;
 use crate::{builtin_agent_definition, AgentDefinition, PermissionMode};
@@ -85,6 +85,9 @@ pub struct Agent {
     system_prompt: String, // per-app, set at construction
     tool_runtime_hint: Option<String>,
     prompt_tools: Vec<ToolType>,
+    /// Tool-calling mode for this agent: text protocol (default) or the
+    /// provider's native function-calling API (resolved per provider+model).
+    tool_mode: blazer_common::llm::ToolMode,
     workspace_dir: Option<PathBuf>,
     session: SessionStore,
     permission_mode: PermissionMode,
@@ -142,6 +145,13 @@ pub struct Agent {
     model_name: Option<String>,
     provider_id: Option<String>,
     native_vision_supported: Option<bool>,
+
+    // Native tool-calling wire state for the in-flight turn (Native mode only):
+    // history length when the current turn started, and the native
+    // (assistant tool_calls + tool result) messages that replace the current
+    // turn's text-rendered suffix on the wire. Reset per turn.
+    history_len_at_turn_start: usize,
+    native_turn_tail: Vec<ChatMessage>,
 
     // Final merged generation config (builtin + user defaults + user per-type).
     generation: GenerationConfig,
@@ -397,8 +407,11 @@ impl Agent {
     }
 
     fn combined_system_prompt(&self) -> String {
-        let tool_block =
-            build_tool_definitions(self.tool_runtime_hint.as_deref(), &self.prompt_tools);
+        let tool_block = crate::tools::build_tool_definitions_for_mode(
+            self.tool_runtime_hint.as_deref(),
+            &self.prompt_tools,
+            self.tool_mode,
+        );
         let mcp_block = self
             .mcp_summary_hint
             .as_deref()
@@ -1172,6 +1185,8 @@ impl Agent {
                     eprintln!("Automatic compaction failed: {}", message);
                     return Ok(false);
                 }
+                // Text protocol here — compaction never requests native tool calls.
+                StreamEvent::ToolCalls(_) => {}
             }
         }
 
@@ -1380,6 +1395,15 @@ impl Agent {
         let running_ref = Arc::clone(&self.running_subagents);
         let parent_tx = self.parent_injection_tx.clone();
 
+        // The child inherits the parent's mode, unless its profile routes it to
+        // a provider with its own resolved mode in the catalog.
+        let child_tool_mode = profile_name
+            .and_then(|pn| self.user_profiles.get(pn))
+            .and_then(|p| p.provider.as_deref())
+            .and_then(|pid| self.provider_catalog.get(pid))
+            .and_then(|cfg| cfg.tool_mode)
+            .unwrap_or(self.tool_mode);
+
         let mut builder = AgentBuilder::new()
             .main_provider(child_provider)
             .session_store_dir(subagent_dir)
@@ -1390,6 +1414,7 @@ impl Agent {
             .injection_receiver(inject_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
             .provider_catalog(self.provider_catalog.clone())
+            .tool_mode(child_tool_mode)
             // Give the child its model's REAL context window (read from the
             // models.dev catalog when it runs a different model; the parent's
             // otherwise). Fixes the 32k default that produced a bogus "context near
@@ -1659,6 +1684,8 @@ impl Agent {
                 blazer_common::llm::StreamEvent::Error { message } => {
                     return format!("oracle_call error: {}", message);
                 }
+                // Text protocol here — the oracle never requests native tool calls.
+                blazer_common::llm::StreamEvent::ToolCalls(_) => {}
             }
         }
 
@@ -1769,8 +1796,9 @@ impl Agent {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let previous = self.permission_mode.as_str().to_string();
 
-        match mode {
+        let applied = match mode {
             "swarm" => {
                 self.permission_mode = PermissionMode::Swarm;
                 let coordinator_id = self.session.session_id().to_string();
@@ -1800,20 +1828,39 @@ impl Agent {
                         coordinator_session_id: coordinator_id,
                     })
                     .await;
-                format!("{{\"mode\": \"swarm\", \"reason\": \"{}\"}}", reason)
+                true
             }
             "plan" => {
                 self.permission_mode = PermissionMode::Plan;
-                format!("{{\"mode\": \"plan\"}}")
+                true
             }
             "accept_edits" => {
                 self.permission_mode = PermissionMode::AcceptEdits;
-                format!("{{\"mode\": \"accept_edits\"}}")
+                true
             }
-            other => {
-                format!("switch_mode: unknown mode '{}'", other)
-            }
+            _ => false,
+        };
+
+        if !applied {
+            return format!("switch_mode: unknown mode '{}'", mode);
         }
+
+        // Surfaces (TUI/web) track the mode locally — tell them it changed or
+        // their mode indicator keeps showing the old one.
+        let _ = self
+            .event_tx
+            .send(AgentMessage::PermissionModeChanged {
+                mode: mode.to_string(),
+                previous: previous.clone(),
+            })
+            .await;
+        serde_json::json!({
+            "mode": mode,
+            "previous": previous,
+            "changed": previous != mode,
+            "reason": reason,
+        })
+        .to_string()
     }
 
     async fn handle_swarm_message(&self, args: &serde_json::Value) -> String {
@@ -1910,6 +1957,15 @@ impl Agent {
         let (child_tx, mut child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
         let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
+        // The child inherits the parent's mode, unless its profile routes it to
+        // a provider with its own resolved mode in the catalog.
+        let child_tool_mode = profile_name
+            .and_then(|pn| self.user_profiles.get(pn))
+            .and_then(|p| p.provider.as_deref())
+            .and_then(|pid| self.provider_catalog.get(pid))
+            .and_then(|cfg| cfg.tool_mode)
+            .unwrap_or(self.tool_mode);
+
         let mut builder = AgentBuilder::new()
             .main_provider(child_provider)
             .session_store_dir(subagent_dir)
@@ -1920,6 +1976,7 @@ impl Agent {
             .injection_receiver(inject_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
             .provider_catalog(self.provider_catalog.clone())
+            .tool_mode(child_tool_mode)
             // Give the child its model's REAL context window (read from the
             // models.dev catalog when it runs a different model; the parent's
             // otherwise). Fixes the 32k default that produced a bogus "context near
@@ -2445,11 +2502,45 @@ impl Agent {
         Some(ChatMessage::text("user", lines.join("\n")))
     }
 
+    /// Wire messages for native tool-calling mode: the windowed canonical
+    /// history WITHOUT the current turn's text-rendered suffix, replaced by
+    /// the native (assistant tool_calls + tool result) messages accumulated
+    /// this turn. Older turns always travel as canonical text — valid in both
+    /// provider APIs.
+    fn native_wire_messages(&self) -> Vec<ChatMessage> {
+        let turn_msgs = self
+            .history
+            .len()
+            .saturating_sub(self.history_len_at_turn_start);
+        let full = self.windowed_history();
+        let prefix_len = full.len().saturating_sub(turn_msgs);
+        let mut messages = full[..prefix_len].to_vec();
+        messages.extend(self.native_turn_tail.iter().cloned());
+        messages
+    }
+
+    /// Append one tool outcome to the canonical text block AND, in native
+    /// mode, to the per-turn native wire tail as a `tool` message keyed by the
+    /// provider call id (every native call must get exactly one result).
+    fn record_tool_outcome(
+        &mut self,
+        block: &mut String,
+        name: &str,
+        body: &str,
+        native_call_id: Option<&str>,
+    ) {
+        let text = format!("[Tool: {name}]\n{body}\n\n");
+        block.push_str(&text);
+        if let Some(id) = native_call_id {
+            self.native_turn_tail
+                .push(ChatMessage::tool_result(id, text));
+        }
+    }
+
     fn windowed_history(&self) -> Vec<ChatMessage> {
         if self.history.is_empty() {
             return Vec::new();
         }
-
         let threshold = self.compaction_config.trigger_threshold();
         let total_tokens = estimate_conversation_tokens(
             &self
@@ -2521,8 +2612,7 @@ impl Agent {
 
 #[cfg(test)]
 mod lsp_force_turn_tests {
-    use super::*;
-    use crate::hooks::{AgentHook, HookPostModelTurnResult, HookPreToolUseResult, HookToolContext};
+    use crate::hooks::{AgentHook, HookPostModelTurnResult};
 
     struct ForceNewTurnHook;
     impl AgentHook for ForceNewTurnHook {

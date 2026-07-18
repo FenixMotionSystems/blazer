@@ -422,6 +422,7 @@ async fn run_coder_job_pipeline(
         .tool_runtime_hint(host_capabilities_prompt_hint)
         .host_capabilities_manifest(host_manifest_str)
         .system_prompt(system_prompt)
+        .tool_mode(backend_routes.agent.config.tool_mode_for_active_model())
         // Interactive controls: Stop (cancel token + host Cancel), clarifications
         // (injection channel, non-interrupting), and the agent asking the user
         // (ask tool + host UserInputResponse).

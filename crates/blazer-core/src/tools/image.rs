@@ -250,6 +250,8 @@ pub async fn analyze(
             StreamEvent::Error { message } => {
                 return Err(anyhow::anyhow!("image_analysis failed: {}", message));
             }
+            // Text protocol here — vision analysis never requests native tool calls.
+            StreamEvent::ToolCalls(_) => {}
         }
     }
 

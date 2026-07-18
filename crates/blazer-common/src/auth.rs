@@ -105,7 +105,7 @@ pub fn write_secret_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn write_auth_store(path: &PathBuf, store: &AuthStore) -> Result<()> {
+fn write_auth_store(path: &Path, store: &AuthStore) -> Result<()> {
     let payload = serde_json::to_string_pretty(store).context("serializing auth store to json")?;
     write_secret_file(path, payload.as_bytes())
         .with_context(|| format!("writing auth store {}", path.display()))?;
@@ -153,7 +153,7 @@ impl AuthStore {
         Ok(path)
     }
 
-    pub fn save_to_path(&self, path: &PathBuf) -> Result<()> {
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
         write_auth_store(path, self)
     }
 

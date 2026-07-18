@@ -1,6 +1,7 @@
 use super::bash::environment_info;
 use super::browser::is_browser_enabled;
 use super::computer_use::is_computer_use_enabled;
+use blazer_common::llm::ToolMode;
 use blazer_common::{PromptWorkload, ToolType};
 
 fn is_computer_use_tool(tool: &ToolType) -> bool {
@@ -260,6 +261,21 @@ pub fn filter_image_analysis_tool(
 /// Teaches the model the <tool_call> format, lists all available tools,
 /// and injects OS/shell context so commands are generated correctly.
 pub fn build_tool_definitions(runtime_hint: Option<&str>, available_tools: &[ToolType]) -> String {
+    build_tool_definitions_for_mode(runtime_hint, available_tools, ToolMode::Text)
+}
+
+/// Mode-aware variant of [`build_tool_definitions`].
+///
+/// Text mode (the default): teaches the `<tool_call>` syntax and lists the
+/// tools in prose. Native mode: the provider's function-calling API already
+/// carries the tool schemas, so the prompt only states the calling
+/// convention — no `<tool_call>` syntax, no prose tool list. Both modes share
+/// the date/environment, tooling rules, canvas rules and specialized guides.
+pub fn build_tool_definitions_for_mode(
+    runtime_hint: Option<&str>,
+    available_tools: &[ToolType],
+    mode: ToolMode,
+) -> String {
     let env = environment_info();
     let today = chrono::Local::now().format("%Y-%m-%d");
     let tool_list = if available_tools.is_empty() {
@@ -267,6 +283,7 @@ pub fn build_tool_definitions(runtime_hint: Option<&str>, available_tools: &[Too
     } else {
         available_tools.to_vec()
     };
+    let native = matches!(mode, ToolMode::Native);
     let canvas_rules = if tool_list.iter().any(is_canvas_tool) {
         r#"
 ## Canvas (live preview panel)
@@ -322,15 +339,21 @@ Rules for `canvas_edit`:
         .map(|value| format!("\n## Host Runtime Hints\n{}\n", value))
         .unwrap_or_default();
 
-    format!(
-        r#"## Runtime Context
-Current local date: {today}
+    // The tool-calling convention differs per mode: the text protocol teaches
+    // the <tool_call> syntax and lists the tools in prose; native mode defers
+    // to the provider's function-calling API and only states the convention.
+    let tools_section = if native {
+        r#"## Tools
 
-## Environment
-{env}
-{runtime_hint_block}
-
-## Tools
+Tools are provided through the native tool-calling API of this model. Call them
+directly through that API — never write tool calls as text or XML-like blocks,
+and never narrate intentions in prose: a reply without tool calls is shown to
+the user as your FINAL answer and the turn ends immediately.
+"#
+        .to_string()
+    } else {
+        format!(
+            r#"## Tools
 
 You have access to the following tools. To call a tool, output EXACTLY this format
 (the JSON must be on one line, no extra text before or after the tag):
@@ -340,8 +363,35 @@ You have access to the following tools. To call a tool, output EXACTLY this form
 After a tool call you will receive the result and can continue reasoning.
 When you are done and have no more tool calls to make, respond normally without any `<tool_call>` tags.
 
+CRITICAL — never ANNOUNCE a tool call in prose. When you intend to use a tool, the
+`<tool_call>` block IS your entire response for that turn: no "let me check…", no
+"I'm going to read…", no explanation before or after the tag. Any text outside a
+`<tool_call>` block is shown to the user as your FINAL answer and the turn ends
+immediately — narrated intentions execute nothing.
+
+Wrong: "Let me look at how the project is structured." (nothing runs; the turn is over)
+Right: <tool_call>{{"name": "list_dir", "arguments": {{"path": "."}}}}</tool_call>
+
 Core starter tools in this runtime:
 {tools}
+"#
+        )
+    };
+    let final_reminder = if native {
+        "- FINAL REMINDER: to take an action, call the tool through the native tool-calling API and nothing else in that turn. Prose about what you \"are going to\" do is treated as your final answer — the turn ends and nothing executes."
+    } else {
+        "- FINAL REMINDER: to take an action, emit the `<tool_call>` block and nothing else in that turn. Prose about what you \"are going to\" do is treated as your final answer — the turn ends and nothing executes."
+    };
+
+    format!(
+        r#"## Runtime Context
+Current local date: {today}
+
+## Environment
+{env}
+{runtime_hint_block}
+
+{tools_section}
 
 ## Tooling rules
 - IMPORTANT: Every tool call MUST include a "description" field in its arguments. This is a short, human-readable sentence explaining what this specific call does and why. Example: {{"command": "cargo build", "description": "Building the project to check for compile errors"}}. The description is shown to the user in the UI.
@@ -357,6 +407,7 @@ Core starter tools in this runtime:
 - Advanced host features such as artifact publishing, workspace profiles, MCP tools, or specialized server workflows are intentionally discoverable on demand through `host_capabilities` and `tool_search` instead of being exhaustively preloaded here.
 - SuperShell is strictly sequential. First call `super_shell_spawn` by itself, wait for its result, then use the exact returned `shell_id` for `super_shell_write`, then call `super_shell_read` to observe output before deciding the next write. Never invent a shell_id and never bundle spawn/write/read as one planned block.
 - `read_task_output`, `wait_task`, and `kill_task` operate on background task IDs, not `sub_agent` session IDs. Async sub-agent results arrive as injected notifications or through `sub_agent_inject`; do not poll them with task tools.
+{final_reminder}
 {canvas_rules}
 {specialized_tool_guides}
 
@@ -391,6 +442,43 @@ fn specialized_tool_guides(tool_list: &[ToolType]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The anti-announcement rules exist to stop chatty models (e.g. k3) from
+    // narrating "let me look…" in prose instead of emitting a <tool_call>.
+    #[test]
+    fn tool_prompt_forbids_announcing_tool_calls_in_prose() {
+        let prompt = build_tool_definitions(None, &[]);
+        assert!(prompt.contains("never ANNOUNCE a tool call in prose"));
+        assert!(prompt.contains("narrated intentions execute nothing"));
+        assert!(prompt.contains("Wrong:") && prompt.contains("Right:"));
+        // Recency: the rule is repeated at the end of the tooling rules.
+        assert!(prompt.contains("FINAL REMINDER: to take an action"));
+    }
+
+    // Native mode slims the prompt: the provider's function-calling API carries
+    // the tool schemas, so no <tool_call> syntax and no prose tool list — but
+    // the environment, tooling rules and specialized guides stay.
+    #[test]
+    fn native_prompt_is_slim_and_keeps_shared_sections() {
+        let prompt = build_tool_definitions_for_mode(
+            None,
+            &[ToolType::ReadFile, ToolType::Canvas],
+            ToolMode::Native,
+        );
+        assert!(prompt.contains("native tool-calling API"));
+        assert!(!prompt.contains("<tool_call>"));
+        assert!(!prompt.contains("Core starter tools"));
+        // Shared sections survive the mode switch.
+        assert!(prompt.contains("## Runtime Context"));
+        assert!(prompt.contains("## Environment"));
+        assert!(prompt.contains("## Tooling rules"));
+        assert!(prompt.contains("## Canvas (live preview panel)"));
+        assert!(prompt.contains("FINAL REMINDER: to take an action"));
+        // The text-mode default is untouched by the new variant.
+        let text = build_tool_definitions(None, &[ToolType::ReadFile]);
+        assert!(text.contains("<tool_call>"));
+        assert!(text.contains("Core starter tools"));
+    }
 
     // Regression: the server's curated web-chat manifest (host_capabilities.rs
     // `restrict_web_chat`) advertises the runner-sandbox tools — but this
