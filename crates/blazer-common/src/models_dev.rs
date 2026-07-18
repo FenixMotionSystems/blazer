@@ -390,6 +390,28 @@ mod tests {
     }
 
     #[test]
+    fn baked_snapshot_has_kimi_for_coding_served_model_windows() {
+        // The kimi-for-coding endpoint serves k2p5/k2p6/k2p7, kimi-for-coding,
+        // kimi-for-coding-highspeed and k3. All must carry a context window so the
+        // TUI never falls back to the 8k floor for them. k3 gets the 1M window; the
+        // K2.x coding models get 256k. (Hermetic: reads the baked snapshot directly,
+        // not the merged catalog, which the user's ~/.blazer/models.json cache can
+        // shadow.)
+        let entries = baked_snapshot();
+        let kfc = entries
+            .iter()
+            .find(|e| e.id == "kimi-for-coding")
+            .expect("baked snapshot should contain the kimi-for-coding entry");
+        assert_eq!(kfc.model_context_sizes.get("k3"), Some(&1_048_576));
+        assert_eq!(kfc.model_context_sizes.get("kimi-for-coding"), Some(&262_144));
+        assert_eq!(
+            kfc.model_context_sizes.get("kimi-for-coding-highspeed"),
+            Some(&262_144)
+        );
+        assert_eq!(kfc.model_context_sizes.get("k2p5"), Some(&262_144));
+    }
+
+    #[test]
     fn maps_reasoning_capability_per_model() {
         let entries = map_models_dev(sample()).expect("parse");
         let anthropic = entries

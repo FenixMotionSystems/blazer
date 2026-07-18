@@ -8121,6 +8121,9 @@
         "k2p5": 262144,
         "k2p6": 262144,
         "k2p7": 262144,
+        "k3": 1048576,
+        "kimi-for-coding": 262144,
+        "kimi-for-coding-highspeed": 262144,
         "kimi-k2-thinking": 262144
       },
       "modelReasoningEfforts": {},
