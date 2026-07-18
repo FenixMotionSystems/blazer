@@ -17,20 +17,31 @@ const DEFAULT_UNDECLARED_CONTEXT_FLOOR: usize = 8192;
 ///   1. user/server per-model map value (`map`)
 ///   2. server-provided context — only when it's a REAL per-model value, not
 ///      the generic fallback (`server_is_default`)
+///   3. `catalog_fallback` — the baked models.dev per-model window, so a live
+///      provider carrying only a flat/default context_size still resolves (e.g.
+///      kimi-for-coding's k2p5 -> 262144 instead of the 8k floor).
 /// Returns None when nothing declares it → the UI must prompt. Pure — unit-tested.
 pub(crate) fn declared_context_for_with_default(
     server_ctx: Option<usize>,
     server_is_default: bool,
     map: &std::collections::BTreeMap<String, u32>,
     model: &str,
+    catalog_fallback: Option<usize>,
 ) -> Option<usize> {
+    // 1. Explicit user/server per-model map value.
     if let Some(v) = resolve_context_from_map(map, model) {
         return Some(v);
     }
-    if server_is_default {
-        return None;
+    // 2. Server-provided context — only when it's a REAL per-model value, not the
+    //    generic fallback.
+    if !server_is_default {
+        if let Some(v) = server_ctx.filter(|v| *v > 0) {
+            return Some(v);
+        }
     }
-    server_ctx.filter(|v| *v > 0)
+    // 3. Baked models.dev catalog (e.g. kimi-for-coding's k2p5 -> 262144), so a live
+    //    provider carrying only a flat/default context_size still resolves.
+    catalog_fallback
 }
 
 impl App {
@@ -238,6 +249,7 @@ impl App {
                     provider.context_is_default,
                     &provider.model_context_sizes,
                     model,
+                    Self::catalog_model_context_tokens(&provider.id, Some(model)),
                 );
             }
         }
@@ -373,19 +385,53 @@ mod context_resolution_tests {
         // → must NOT count as declared (gate should fire).
         let m = std::collections::BTreeMap::new();
         assert_eq!(
-            declared_context_for_with_default(Some(16384), true, &m, "any"),
+            declared_context_for_with_default(Some(16384), true, &m, "any", None),
             None
         );
         // a real per-model server context (context_is_default=false) DOES count.
         assert_eq!(
-            declared_context_for_with_default(Some(1_048_576), false, &m, "any"),
+            declared_context_for_with_default(Some(1_048_576), false, &m, "any", None),
             Some(1_048_576)
         );
         // user-declared in the map always wins regardless of the default flag.
         let mut m2 = std::collections::BTreeMap::new();
         m2.insert("any".to_string(), 262_144u32);
         assert_eq!(
-            declared_context_for_with_default(Some(16384), true, &m2, "any"),
+            declared_context_for_with_default(Some(16384), true, &m2, "any", None),
+            Some(262_144)
+        );
+    }
+
+    #[test]
+    fn falls_back_to_catalog_when_server_only_has_generic_default() {
+        // Bug: in server mode a provider carrying only the generic default context
+        // (context_is_default=true) with no per-model map rendered at the 8k floor,
+        // even though the baked catalog knows the real per-model window (e.g.
+        // kimi-for-coding/k2p5 -> 262144). The catalog value must be used before None.
+        let m = std::collections::BTreeMap::new();
+        assert_eq!(
+            declared_context_for_with_default(Some(16384), true, &m, "k2p5", Some(262_144)),
+            Some(262_144)
+        );
+        // A real per-model server value still wins over the catalog.
+        assert_eq!(
+            declared_context_for_with_default(Some(200_000), false, &m, "k2p5", Some(262_144)),
+            Some(200_000)
+        );
+        // No catalog value and only the generic default -> still None (gate fires).
+        assert_eq!(
+            declared_context_for_with_default(Some(16384), true, &m, "k2p5", None),
+            None
+        );
+    }
+
+    // Regression anchor for the fix's data dependency: the bundled models.dev
+    // catalog must carry kimi-for-coding's real k2p5 window so server mode can
+    // fall back to it instead of the 8k floor.
+    #[test]
+    fn baked_catalog_knows_kimi_for_coding_k2p5_window() {
+        assert_eq!(
+            super::App::catalog_model_context_tokens("kimi-for-coding", Some("k2p5")),
             Some(262_144)
         );
     }
