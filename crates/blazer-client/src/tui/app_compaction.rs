@@ -16,27 +16,21 @@ impl App {
                     .timeout(std::time::Duration::from_secs(45))
                     .build()
                     .map_err(|error| error.to_string())?;
-                let mut request = client.post(format!("{}/api/backend/complete", base)).json(
-                    &serde_json::json!({
-                        "system": system,
-                        "prompt": prompt,
-                        "maxTokens": max_tokens,
-                        "temperature": 0.2,
-                    }),
-                );
+                let body = serde_json::json!({
+                    "system": system,
+                    "prompt": prompt,
+                    "maxTokens": max_tokens,
+                    "temperature": 0.2,
+                });
                 // /api/backend/complete is behind the API-token middleware; this
                 // path builds its own client (for the 45s timeout) so it must add
                 // the bearer token itself or it 401s once BLAZER_API_TOKEN is set
-                // (silently breaking session-title generation).
-                if let Some(token) = Self::server_api_token() {
-                    request = request.bearer_auth(token);
-                }
-                let response = request.send().await.map_err(|error| error.to_string())?;
-
-                if !response.status().is_success() {
-                    return Err(format!("HTTP {}", response.status()));
-                }
-
+                // (silently breaking session-title generation). Retries transient
+                // 502/503/504 so a gateway hiccup doesn't abort auto-compaction and
+                // leave the context over the limit.
+                let url = format!("{}/api/backend/complete", base);
+                let response =
+                    backend_post_with_retry(&client, &url, &body, Self::server_api_token()).await?;
                 let payload = response
                     .json::<BackendCompletionResponse>()
                     .await
@@ -76,16 +70,10 @@ impl App {
                     .timeout(std::time::Duration::from_secs(45))
                     .build()
                     .map_err(|error| error.to_string())?;
-                let mut request = client
-                    .post(format!("{}/api/backend/title", base))
-                    .json(&serde_json::json!({ "message": message }));
-                if let Some(token) = Self::server_api_token() {
-                    request = request.bearer_auth(token);
-                }
-                let response = request.send().await.map_err(|e| e.to_string())?;
-                if !response.status().is_success() {
-                    return Err(format!("HTTP {}", response.status()));
-                }
+                let body = serde_json::json!({ "message": message });
+                let url = format!("{}/api/backend/title", base);
+                let response =
+                    backend_post_with_retry(&client, &url, &body, Self::server_api_token()).await?;
                 let payload: serde_json::Value =
                     response.json().await.map_err(|e| e.to_string())?;
                 payload
@@ -287,5 +275,79 @@ impl App {
         }
         self.push_system_message(tr!(self, "compact-emergency-done-sysmsg").to_string());
         Ok(tr!(self, "compact-emergency-done").to_string())
+    }
+}
+
+/// Total attempts (initial + retries) for backend HTTP calls before giving up.
+const BACKEND_MAX_ATTEMPTS: u32 = 3;
+
+/// Transient gateway/overload statuses worth retrying — the upstream or a proxy
+/// hiccuped, not a real client error. 502/503/504 = gateway/unavailable/timeout;
+/// 429 = rate-limit. A 500 is a real server error and is NOT retried (hammering
+/// it won't help).
+fn is_retryable_http_status(status: u16) -> bool {
+    matches!(status, 429 | 502 | 503 | 504)
+}
+
+/// POST a JSON body to a backend endpoint, retrying transient gateway hiccups
+/// (retryable statuses above, plus network/timeout errors) up to
+/// `BACKEND_MAX_ATTEMPTS` with a short linear backoff. Returns the successful
+/// response or the last error as a string. This is what keeps a transient 502
+/// from aborting auto-compaction (which would leave the context over the limit)
+/// or session-title generation.
+async fn backend_post_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    body: &serde_json::Value,
+    token: Option<String>,
+) -> std::result::Result<reqwest::Response, String> {
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let mut request = client.post(url).json(body);
+        if let Some(ref t) = token {
+            request = request.bearer_auth(t);
+        }
+        match request.send().await {
+            Ok(response) => {
+                let status = response.status();
+                if status.is_success() {
+                    return Ok(response);
+                }
+                if is_retryable_http_status(status.as_u16()) && attempt < BACKEND_MAX_ATTEMPTS {
+                    tokio::time::sleep(std::time::Duration::from_millis(400 * attempt as u64)).await;
+                    continue;
+                }
+                return Err(format!("HTTP {}", status));
+            }
+            Err(error) => {
+                if attempt < BACKEND_MAX_ATTEMPTS {
+                    tokio::time::sleep(std::time::Duration::from_millis(400 * attempt as u64)).await;
+                    continue;
+                }
+                return Err(error.to_string());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod compaction_retry_tests {
+    use super::is_retryable_http_status;
+
+    #[test]
+    fn transient_gateway_statuses_are_retried() {
+        for s in [429u16, 502, 503, 504] {
+            assert!(is_retryable_http_status(s), "{s} should be retryable");
+        }
+    }
+
+    #[test]
+    fn real_errors_and_success_are_not_retried() {
+        // 500 is a real server error; hammering it won't help. 4xx are client
+        // errors. 200 is success. None should be retried.
+        for s in [200u16, 400, 401, 403, 404, 500] {
+            assert!(!is_retryable_http_status(s), "{s} should NOT be retryable");
+        }
     }
 }
