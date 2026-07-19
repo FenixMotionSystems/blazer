@@ -215,7 +215,14 @@ impl AgentBuilder {
     }
 
     pub fn permission_mode(mut self, mode: PermissionMode) -> Self {
-        self.config.permission_mode = mode;
+        self.config.permission_mode = mode.clone();
+        // An explicit mode set AFTER a definition must win: `build()` resolves
+        // the final mode from `agent_definition` first, so patch the definition
+        // in place as well. Sub-agent/swarm children rely on this to run
+        // autonomous while keeping the definition's system prompt.
+        if let Some(definition) = self.agent_definition.as_mut() {
+            definition.permission_mode = mode;
+        }
         self
     }
 
@@ -620,9 +627,15 @@ impl AgentBuilder {
             oracle_call_count: 0,
             rewind_store: crate::tools::rewind::RewindStore::new(),
             parent_injection_tx: Some(parent_injection_tx),
-            running_subagents: std::sync::Arc::new(std::sync::Mutex::new(
-                std::collections::HashMap::new(),
-            )),
+            // Member registry: scoped to the COORDINATOR session (stable across
+            // turns) for top-level agents, so live members stay reachable after
+            // the coordinator's turn closes and its per-turn Agent is dropped.
+            // Sub-agents never coordinate, so they get a private fresh registry.
+            running_subagents: if is_subagent {
+                std::sync::Arc::new(crate::swarm_registry::SwarmRegistry::new())
+            } else {
+                crate::swarm_registry::registry_for_session(&sid)
+            },
             swarm_events_tx,
             swarm_context: None,
             model_name,

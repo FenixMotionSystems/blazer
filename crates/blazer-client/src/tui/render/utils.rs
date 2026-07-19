@@ -316,6 +316,9 @@ pub fn format_tool_args_summary(args: &serde_json::Value) -> String {
             Some(k) => format!("{} · {}", k, task),
             None => task.to_string(),
         }
+    } else if let Some(title) = args.get("title").and_then(|v| v.as_str()) {
+        // plan_write and other title-bearing tools: the title is the summary.
+        title.to_string()
     } else {
         String::new()
     }

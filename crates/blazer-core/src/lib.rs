@@ -19,6 +19,7 @@ pub mod snapshot;
 pub mod subagent;
 pub mod swarm;
 pub use swarm::*;
+pub mod swarm_registry;
 pub mod todo;
 pub mod tool_output_log;
 pub mod tools;

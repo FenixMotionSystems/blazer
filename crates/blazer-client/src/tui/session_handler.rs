@@ -441,6 +441,9 @@ impl App {
                 tool_name,
             } => {
                 let success = status != "error";
+                // Wake text for the closed-coordinator path, captured before
+                // `output` moves into the rendered tool result below.
+                let wake_text = output.clone();
                 let tool_name = tool_name.unwrap_or_else(|| "sub_agent_result".to_string());
                 let description = if tool_name == "swarm_member_result" {
                     i18n::t_simple(&self.lang, "subagent-swarm-member-result").to_string()
@@ -492,6 +495,24 @@ impl App {
                     });
                 }
                 self.pin_session_to_bottom_unless_reading(session_id);
+                // Wake the coordinator (subagent/swarm redesign): this event came
+                // over the swarm bridge because the parent session's turn had
+                // already closed when the member completed. If that session has no
+                // live agent, enqueue the notification as its next input so a
+                // fresh coordinator turn opens and synthesizes the result. When
+                // the parent is mid-turn this same event is emitted by the parent
+                // itself, but then the session is running and we skip — no double
+                // delivery. Core's run-start outbox drain skips this exact text.
+                let session_idle = self
+                    .sessions
+                    .get(session_id)
+                    .map(|s| !s.is_agent_running && s.agent_host_tx.is_none())
+                    .unwrap_or(false);
+                if session_idle {
+                    self.active_session_id = Some(session_id.to_string());
+                    self.command_queue
+                        .push(QueuedCommand::UserMessage(wake_text), CommandPriority::Normal);
+                }
             }
             AgentMessage::SwarmNotification {
                 sender_id,

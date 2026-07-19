@@ -150,6 +150,8 @@ fn should_expose_in_prompt(
             | ToolType::SubAgentInject
             | ToolType::SwarmSpawn
             | ToolType::SwarmMessage
+            | ToolType::SwarmClose
+            | ToolType::SwarmList
             | ToolType::SwitchMode
             | ToolType::BrowserOpen
             | ToolType::BrowserNavigate

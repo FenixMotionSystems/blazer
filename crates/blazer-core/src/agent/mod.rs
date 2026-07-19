@@ -127,12 +127,10 @@ pub struct Agent {
 
     // For subagent async completion notifications
     parent_injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-    // Map of session_id -> injection sender for running async subagents
-    running_subagents: std::sync::Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>,
-        >,
-    >,
+    // Registry of subagent/swarm members and their lifecycle (replaces the old
+    // flat session_id → inject_tx map). Swarm members stay Idle-but-reachable
+    // until the coordinator closes them; normal subagents close on completion.
+    running_subagents: std::sync::Arc<crate::swarm_registry::SwarmRegistry>,
     // Bridge channel: child swarm agent events are forwarded here for TUI routing.
     // Tagged as (child_session_id, AgentMessage) to match session_events_tx format.
     swarm_events_tx:
@@ -321,6 +319,114 @@ pub(crate) fn should_compact_and_retry(
         && history_len > keep_recent
 }
 
+/// Spawn the completion watcher for a freshly spawned member. It forwards the
+/// member's events to the swarm bridge (TUI panels), folds its final answer,
+/// and — on EVERY turn completion — flips the member to `Idle` (swarm) or
+/// closes it (normal subagent) and notifies the coordinator. This is the V1-e
+/// fix: the coordinator is woken with the result even when the member just
+/// goes idle instead of dying.
+#[allow(clippy::too_many_arguments)]
+fn spawn_member_monitor(
+    mut child_rx: mpsc::Receiver<AgentMessage>,
+    sid: String,
+    parent_sid: String,
+    is_swarm: bool,
+    registry: std::sync::Arc<crate::swarm_registry::SwarmRegistry>,
+    bridge_tx: Option<tokio::sync::mpsc::UnboundedSender<(String, AgentMessage)>>,
+    parent_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) {
+    let _ = tokio::task::spawn(async move {
+        let mut last_msg = String::new();
+        while let Some(msg) = child_rx.recv().await {
+            if let Some(tx) = &bridge_tx {
+                let _ = tx.send((sid.clone(), msg.clone()));
+            }
+            let completion: Option<(String, bool)> = match &msg {
+                // A turn finished: deliver the accumulated final answer.
+                AgentMessage::ResponseComplete { .. } => {
+                    Some((std::mem::take(&mut last_msg), false))
+                }
+                AgentMessage::Error { .. } => {
+                    fold_subagent_result(&mut last_msg, &msg).map(|err| (err, true))
+                }
+                _ => {
+                    let _ = fold_subagent_result(&mut last_msg, &msg);
+                    None
+                }
+            };
+            if let Some((result, is_error)) = completion {
+                registry.mark_idle(&sid);
+                notify_member_completion(
+                    &sid, &parent_sid, is_swarm, &registry, &bridge_tx, &parent_tx, result,
+                    is_error,
+                );
+            }
+        }
+        // The member's event channel closed → its agent is gone for good.
+        // (For a swarm member this only happens after a close; the removal is
+        // idempotent.)
+        registry.close(&sid);
+    });
+}
+
+/// Deliver a member's turn result to the coordinator. The notification is
+/// ALWAYS parked in the session registry's outbox first; then:
+/// 1. Mid-turn: the coordinator's agent is alive → send to its tool-injection
+///    channel; the run loop drains it on the next iteration (or at turn end)
+///    and removes the parked copy. If the turn closes before draining, the
+///    parked copy survives for the next run.
+/// 2. Wake (send failed → coordinator's per-turn agent already dropped): over
+///    the swarm bridge tagged with the COORDINATOR session id the TUI sees a
+///    `SubAgentResult` and enqueues a fresh coordinator turn with this exact
+///    text; the run-start outbox drain then skips it (it IS the new input).
+///    Without a bridge (server), the outbox copy alone is drained by the next
+///    agent built for the session at run start.
+#[allow(clippy::too_many_arguments)]
+fn notify_member_completion(
+    sid: &str,
+    parent_sid: &str,
+    is_swarm: bool,
+    registry: &crate::swarm_registry::SwarmRegistry,
+    bridge_tx: &Option<tokio::sync::mpsc::UnboundedSender<(String, AgentMessage)>>,
+    parent_tx: &Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    result: String,
+    is_error: bool,
+) {
+    let kind = if is_swarm { "swarm member" } else { "subagent" };
+    let body = if result.is_empty() {
+        "(no output)"
+    } else {
+        result.as_str()
+    };
+    let notification = format!("[{kind} {sid} completed]\n{body}");
+    registry.push_pending_wake(notification.clone());
+    let delivered_mid_turn = parent_tx
+        .as_ref()
+        .map(|tx| tx.send(notification.clone()).is_ok())
+        .unwrap_or(false);
+    if delivered_mid_turn {
+        return;
+    }
+    if let Some(tx) = bridge_tx {
+        let _ = tx.send((
+            parent_sid.to_string(),
+            AgentMessage::SubAgentResult {
+                session_id: sid.to_string(),
+                output: notification,
+                status: if is_error { "error" } else { "success" }.to_string(),
+                tool_name: Some(
+                    if is_swarm {
+                        "swarm_member_result"
+                    } else {
+                        "sub_agent_result"
+                    }
+                    .to_string(),
+                ),
+            },
+        ));
+    }
+}
+
 // =============================================================================
 // impl Agent
 // =============================================================================
@@ -366,6 +472,7 @@ impl Agent {
                 "You are in swarm coordination mode. You manage a team of sub-agents.\n",
                 "Use swarm_spawn to create new sub-agents for parallel task execution.\n",
                 "Use swarm_message for peer-to-peer communication between agents.\n",
+                "Use swarm_list to see live members and their status; use swarm_close to shut a member down when its work is done.\n",
                 "Use switch_mode to transition between modes when needed.\n",
                 "All tools execute automatically — you have full agent autonomy.\n",
                 "Work decisively and efficiently. Coordinate the swarm and synthesize results."
@@ -850,7 +957,9 @@ impl Agent {
                 let filename = format!("{}.md", slug);
                 let path = self.plans_dir.join(&filename);
                 std::fs::write(&path, content)?;
-                Ok(format!("Plan written to {}", filename))
+                // Echo the plan back: the result doubles as the model's own copy
+                // of what was stored (and surfaces in the UI's tool detail).
+                Ok(format!("Plan written to {}\n\n{}", filename, content))
             }
             _ => Err(anyhow::anyhow!(
                 "Unsupported plan tool {}",
@@ -1053,11 +1162,11 @@ impl Agent {
         tracing::info!("Injected user message into active agent turn");
     }
 
-    fn has_running_subagents(&self) -> bool {
-        self.running_subagents
-            .lock()
-            .map(|running| !running.is_empty())
-            .unwrap_or(false)
+    /// True while at least one member is actively working (`MemberStatus::Running`).
+    /// `Idle` swarm members are reachable but NOT working — they must not hold
+    /// the coordinator's turn open nor count as in-flight background work.
+    pub(crate) fn has_running_subagents(&self) -> bool {
+        self.running_subagents.has_running()
     }
 
     async fn wait_for_background_injection(&mut self, should_wait: bool) -> bool {
@@ -1083,9 +1192,22 @@ impl Agent {
 
         let had_messages = !messages.is_empty();
         for injected in messages {
+            // Consumed mid-turn: drop any parked outbox copy (dedupe).
+            self.running_subagents.remove_pending_wake(&injected);
             self.append_injected_message(injected);
         }
         had_messages
+    }
+
+    /// Swarm-member live-idle support: after a member's turn closes, park on the
+    /// injection channel until the coordinator (or a peer) sends more work.
+    /// Returns `None` once every sender is gone (the member was closed), which
+    /// ends the member's loop.
+    pub(crate) async fn wait_for_next_injection(&mut self) -> Option<String> {
+        match self.injection_rx.as_mut() {
+            Some(rx) => rx.recv().await,
+            None => None,
+        }
     }
 
     async fn check_and_trigger_compaction(&mut self) -> anyhow::Result<()> {
@@ -1392,7 +1514,6 @@ impl Agent {
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let _main_provider = Arc::clone(&self.main_provider);
-        let running_ref = Arc::clone(&self.running_subagents);
         let parent_tx = self.parent_injection_tx.clone();
 
         // The child inherits the parent's mode, unless its profile routes it to
@@ -1411,6 +1532,13 @@ impl Agent {
             .workspace_dir(workspace)
             .is_subagent(true)
             .use_builtin_agent(agent_type)
+            // Children always run autonomous (bypass-permissions). The gate is the
+            // SPAWN approval (swarm_spawn always requires approval outside bypass);
+            // the member's own approval prompts are already silent no-ops without a
+            // host (see wait_for_tool_approval), and the restrictive modes inherited
+            // from the definition (plan/explore/review are read-only) would stop the
+            // member from doing its work. The definition's system_prompt is kept.
+            .permission_mode(PermissionMode::BypassPermissions)
             .injection_receiver(inject_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
             .provider_catalog(self.provider_catalog.clone())
@@ -1446,45 +1574,52 @@ impl Agent {
             .await;
 
         if mode == "async" {
+            let is_swarm = self.swarm_context.is_some();
             {
-                let mut running = self.running_subagents.lock().unwrap();
-                running.insert(session_id.clone(), inject_tx);
+                let handle = if is_swarm {
+                    crate::swarm_registry::MemberHandle::new_swarm(
+                        &session_id,
+                        agent_type,
+                        &task,
+                        inject_tx,
+                    )
+                } else {
+                    crate::swarm_registry::MemberHandle::new_subagent(
+                        &session_id,
+                        agent_type,
+                        &task,
+                        inject_tx,
+                    )
+                };
+                self.running_subagents.insert(handle);
             }
-            let sid = session_id.clone();
-            let bridge_tx = self.swarm_events_tx.clone();
-            let monitor = async move {
-                let mut last_msg = String::new();
-                while let Some(msg) = child_rx.recv().await {
-                    if let Some(tx) = &bridge_tx {
-                        let _ = tx.send((sid.clone(), msg.clone()));
-                    }
-                    if let Some(err) = fold_subagent_result(&mut last_msg, &msg) {
-                        last_msg = err;
-                        break;
-                    }
-                }
-                {
-                    let mut running = running_ref.lock().unwrap();
-                    running.remove(&sid);
-                }
-                if let Some(tx) = parent_tx {
-                    let notification = format!(
-                        "[subagent {} completed]\n{}",
-                        sid,
-                        if last_msg.is_empty() {
-                            "(no output)"
-                        } else {
-                            &last_msg
-                        }
-                    );
-                    let _ = tx.send(notification);
-                }
-            };
-            let _ = tokio::task::spawn(monitor);
-            // Agent is !Send so we run it on a blocking thread with block_on
+            spawn_member_monitor(
+                child_rx,
+                session_id.clone(),
+                self.session.session_id().to_string(),
+                is_swarm,
+                std::sync::Arc::clone(&self.running_subagents),
+                self.swarm_events_tx.clone(),
+                parent_tx,
+            );
+            // Agent is !Send so we run it on a blocking thread with block_on.
+            // Swarm members stay LIVE-IDLE after each turn: the loop parks on the
+            // injection channel until the coordinator (or a peer) sends more work,
+            // and exits only when every sender is gone (the member was closed).
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = tokio::runtime::Handle::current()
-                    .block_on(child.run_autonomous_loop(user_message));
+                let _ = tokio::runtime::Handle::current().block_on(async move {
+                    let mut input = user_message;
+                    loop {
+                        let _ = child.run_autonomous_loop(input).await;
+                        if !is_swarm {
+                            break;
+                        }
+                        match child.wait_for_next_injection().await {
+                            Some(msg) => input = msg,
+                            None => break,
+                        }
+                    }
+                });
             });
             format!("{{\"session_id\": \"{}\"}}", session_id)
         } else {
@@ -1523,17 +1658,19 @@ impl Agent {
             None => return "sub_agent_inject: missing message".to_string(),
         };
 
-        let tx = {
-            let running = self.running_subagents.lock().unwrap();
-            running.get(&session_id).cloned()
-        };
+        let tx = self.running_subagents.get_inject_tx(&session_id);
 
         match tx {
             Some(tx) => match tx.send(message) {
-                Ok(_) => format!("Message queued for subagent {session_id}"),
+                Ok(_) => {
+                    // A successful send wakes an Idle member for another turn.
+                    self.running_subagents
+                        .set_status(&session_id, crate::swarm_registry::MemberStatus::Running);
+                    format!("Message queued for subagent {session_id}")
+                }
                 Err(_) => format!("sub_agent_inject: subagent {session_id} is no longer running"),
             },
-            None => format!("sub_agent_inject: no running async subagent with id {session_id}"),
+            None => format!("sub_agent_inject: no reachable subagent with id {session_id}"),
         }
     }
 
@@ -1814,6 +1951,7 @@ impl Agent {
                         "- Use swarm_spawn to propose each sub-agent (user approves each individually).\n",
                         "- Monitor progress via swarm_message notifications. Curate updates for the user.\n",
                         "- Sub-agents communicate peer-to-peer via swarm_message. You receive all notifications.\n",
+                        "- Members stay live after finishing a turn: message them again with sub_agent_inject, check them with swarm_list, and free them with swarm_close when done.\n",
                         "- If a sub-agent is blocked, use sub_agent_inject to redirect or inform the user.\n",
                         "- When all sub-agents complete, synthesise findings into a single coherent summary.\n",
                         "- Track progress explicitly: list pending / running / done agents in each response.\n\n",
@@ -1879,14 +2017,17 @@ impl Agent {
             .unwrap_or("")
             .to_string();
 
-        {
-            let running = self.running_subagents.lock().unwrap();
-            if let Some(tx) = running.get(&target_id) {
+        match self.running_subagents.get_inject_tx(&target_id) {
+            Some(tx) => {
                 if tx.send(message).is_err() {
                     return format!("swarm_message: agent {target_id} channel closed");
                 }
-            } else {
-                return format!("swarm_message: no running swarm agent with id {target_id}");
+                // A successful send wakes an Idle member for another turn.
+                self.running_subagents
+                    .set_status(&target_id, crate::swarm_registry::MemberStatus::Running);
+            }
+            None => {
+                return format!("swarm_message: no reachable swarm agent with id {target_id}");
             }
         }
 
@@ -1954,7 +2095,7 @@ impl Agent {
             return format!("swarm_spawn: could not create session dir: {e}");
         }
 
-        let (child_tx, mut child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
+        let (child_tx, child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
         let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
         // The child inherits the parent's mode, unless its profile routes it to
@@ -1973,6 +2114,13 @@ impl Agent {
             .workspace_dir(workspace.clone())
             .is_subagent(true)
             .use_builtin_agent(agent_type)
+            // Children always run autonomous (bypass-permissions). The gate is the
+            // SPAWN approval (swarm_spawn always requires approval outside bypass);
+            // the member's own approval prompts are already silent no-ops without a
+            // host (see wait_for_tool_approval), and the restrictive modes inherited
+            // from the definition (plan/explore/review are read-only) would stop the
+            // member from doing its work. The definition's system_prompt is kept.
+            .permission_mode(PermissionMode::BypassPermissions)
             .injection_receiver(inject_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
             .provider_catalog(self.provider_catalog.clone())
@@ -1996,10 +2144,13 @@ impl Agent {
             Err(e) => return format!("swarm_spawn: failed to build agent: {e}"),
         };
 
-        {
-            let mut running = self.running_subagents.lock().unwrap();
-            running.insert(session_id.clone(), inject_tx);
-        }
+        self.running_subagents
+            .insert(crate::swarm_registry::MemberHandle::new_swarm(
+                &session_id,
+                agent_type,
+                &objective,
+                inject_tx,
+            ));
 
         if let Some(ref mut ctx) = self.swarm_context {
             ctx.members.push(crate::swarm::SwarmMember {
@@ -2020,37 +2171,76 @@ impl Agent {
             })
             .await;
 
-        if let Some(swarm_tx) = self.swarm_events_tx.clone() {
-            let sid = session_id.clone();
-            let running_ref = Arc::clone(&self.running_subagents);
-            let parent_tx = self.parent_injection_tx.clone();
-            tokio::spawn(async move {
-                let mut result = String::new();
-                while let Some(msg) = child_rx.recv().await {
-                    // Accumulate the member's final answer for the parent, then
-                    // forward the event to the swarm bridge (TUI). Fold first —
-                    // the send moves `msg`.
-                    let _ = fold_subagent_result(&mut result, &msg);
-                    let _ = swarm_tx.send((sid.clone(), msg));
-                }
-                running_ref.lock().unwrap().remove(&sid);
-                if let Some(tx) = parent_tx {
-                    let body = if result.trim().is_empty() {
-                        "(no output)".to_string()
-                    } else {
-                        result
-                    };
-                    let _ = tx.send(format!("[swarm member {} completed]\n{}", sid, body));
-                }
-            });
-        }
+        // Completion watcher: ALWAYS spawned (with or without a TUI bridge) so the
+        // coordinator is notified on every member turn completion (V1-e).
+        spawn_member_monitor(
+            child_rx,
+            session_id.clone(),
+            self.session.session_id().to_string(),
+            true, // always a swarm member
+            std::sync::Arc::clone(&self.running_subagents),
+            self.swarm_events_tx.clone(),
+            self.parent_injection_tx.clone(),
+        );
 
+        // Live-idle loop: after each turn the member parks on its injection
+        // channel until the coordinator (or a peer) sends more work; it exits
+        // only when every sender is gone (swarm_close).
         let obj = objective.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = tokio::runtime::Handle::current().block_on(child.run_autonomous_loop(obj));
+            let _ = tokio::runtime::Handle::current().block_on(async move {
+                let mut input = obj;
+                loop {
+                    let _ = child.run_autonomous_loop(input).await;
+                    match child.wait_for_next_injection().await {
+                        Some(msg) => input = msg,
+                        None => break,
+                    }
+                }
+            });
         });
 
         format!("{{\"session_id\": \"{}\"}}", session_id)
+    }
+
+    async fn handle_swarm_close(&mut self, args: &serde_json::Value) -> String {
+        let Some(sid) = args.get("session_id").and_then(|v| v.as_str()) else {
+            return "swarm_close: missing session_id".to_string();
+        };
+        self.running_subagents.close(sid);
+        // Dropping the member's handle drops the registry's inject_tx clone; the
+        // member's injection_rx then ends and its live-idle loop exits after any
+        // in-flight turn.
+        if let Some(ref mut ctx) = self.swarm_context {
+            for member in ctx.members.iter_mut() {
+                if member.session_id == sid {
+                    member.status = crate::swarm::SwarmMemberStatus::Done;
+                }
+            }
+        }
+        format!("Closed member {sid}.")
+    }
+
+    async fn handle_swarm_list(&self, _args: &serde_json::Value) -> String {
+        let members = self.running_subagents.list();
+        if members.is_empty() {
+            return "No active members.".to_string();
+        }
+        let mut out = if self.has_running_subagents() {
+            format!("Swarm members ({} total, work in flight):\n", members.len())
+        } else {
+            format!("Swarm members ({} total, none running):\n", members.len())
+        };
+        for m in members {
+            out.push_str(&format!(
+                "  {} [{}] {:?} — {}\n",
+                &m.session_id[..8.min(m.session_id.len())],
+                m.agent_type,
+                m.status,
+                m.objective
+            ));
+        }
+        out
     }
 
     fn generate_escalation_prompt(

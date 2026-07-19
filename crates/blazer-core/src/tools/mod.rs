@@ -1168,7 +1168,11 @@ impl ToolExecutor {
             }
 
             // Swarm tools — handled by the Agent directly, not the tool executor.
-            ToolType::SwarmSpawn | ToolType::SwarmMessage | ToolType::SwitchMode => {
+            ToolType::SwarmSpawn
+            | ToolType::SwarmMessage
+            | ToolType::SwarmClose
+            | ToolType::SwarmList
+            | ToolType::SwitchMode => {
                 Err(anyhow::anyhow!(
                     "{} is handled by the Agent; it should never reach the tool executor.",
                     tool.name()

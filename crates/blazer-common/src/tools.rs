@@ -110,6 +110,12 @@ pub enum ToolType {
     /// Peer-to-peer inter-agent message with coordinator notification.
     /// Available to all agents in a swarm.
     SwarmMessage,
+    /// Coordinator closes a swarm member, ending its session.
+    /// Available to the swarm coordinator.
+    SwarmClose,
+    /// List live swarm members and their lifecycle status.
+    /// Read-only; available to the swarm coordinator.
+    SwarmList,
     /// Agent-initiated mode transition (swarm / plan / accept_edits).
     /// Always requires user approval for swarm target.
     SwitchMode,
@@ -337,6 +343,8 @@ impl ToolType {
             Self::SubAgentInject => "sub_agent_inject",
             Self::SwarmSpawn => "swarm_spawn",
             Self::SwarmMessage => "swarm_message",
+            Self::SwarmClose => "swarm_close",
+            Self::SwarmList => "swarm_list",
             Self::SwitchMode => "switch_mode",
             Self::Lsp => "lsp",
             Self::AskUser => "ask_user",
@@ -436,6 +444,8 @@ impl ToolType {
             "sub_agent_inject" | "SubAgentInject" => Some(Self::SubAgentInject),
             "swarm_spawn" | "SwarmSpawn" => Some(Self::SwarmSpawn),
             "swarm_message" | "SwarmMessage" => Some(Self::SwarmMessage),
+            "swarm_close" | "SwarmClose" => Some(Self::SwarmClose),
+            "swarm_list" | "SwarmList" => Some(Self::SwarmList),
             "switch_mode" | "SwitchMode" => Some(Self::SwitchMode),
             "lsp" | "Lsp" => Some(Self::Lsp),
             "ask_user" | "AskUser" | "question" => Some(Self::AskUser),
@@ -548,6 +558,8 @@ impl ToolType {
             Self::SubAgentInject => "Send a message to a running async sub-agent",
             Self::SwarmSpawn => "Propose a new specialized sub-agent to join the swarm (requires user approval)",
             Self::SwarmMessage => "Send a peer-to-peer message to another swarm agent",
+            Self::SwarmClose => "Close a swarm member agent, ending its session and removing it from the swarm",
+            Self::SwarmList => "List the swarm's live members with their lifecycle status (running/idle/crashed)",
             Self::SwitchMode => "Request a mode transition (swarm / plan / accept_edits)",
             Self::Lsp => "Query LSP for code intelligence (hover, definitions, references)",
             Self::Search => "Search file contents (legacy alias for grep)",
@@ -641,6 +653,8 @@ impl ToolType {
             Self::SubAgentInject => "📨",
             Self::SwarmSpawn => "🐝",
             Self::SwarmMessage => "📡",
+            Self::SwarmClose => "🛑",
+            Self::SwarmList => "📋",
             Self::SwitchMode => "⚙️",
             Self::Lsp => "💡",
             Self::AskUser => "💬",
@@ -739,6 +753,7 @@ impl ToolType {
                 | Self::KnowledgeSearch
                 | Self::BrowserSnapshot
                 | Self::BrowserNetwork
+                | Self::SwarmList
                 | Self::Ocr
         )
     }
@@ -763,6 +778,7 @@ impl ToolType {
                 | Self::SubAgentInject
                 | Self::SwarmSpawn
                 | Self::SwarmMessage
+                | Self::SwarmClose
                 | Self::McpCall // Depending on the MCP server, this might be destructive, err on side of caution
                 | Self::Screenshot   // leaks screen content
                 | Self::MouseMove    // moves physical mouse
@@ -806,6 +822,8 @@ impl ToolType {
                 | Self::AskUser
                 | Self::SwarmSpawn
                 | Self::SwarmMessage
+                | Self::SwarmClose
+                | Self::SwarmList
                 | Self::SwitchMode
         )
     }
@@ -843,6 +861,8 @@ impl ToolType {
             Self::SubAgentInject,
             Self::SwarmSpawn,
             Self::SwarmMessage,
+            Self::SwarmClose,
+            Self::SwarmList,
             Self::SwitchMode,
             Self::Lsp,
             Self::AskUser,
@@ -1352,6 +1372,23 @@ impl ToolType {
                     }
                 },
                 "required": ["target_session_id", "message", "description"]
+            }),
+
+            Self::SwarmClose => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "session_id of the swarm member to close. Its agent loop ends and it is removed from the swarm."
+                    }
+                },
+                "required": ["session_id"]
+            }),
+
+            Self::SwarmList => serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "required": []
             }),
 
             Self::SwitchMode => serde_json::json!({
@@ -2699,6 +2736,8 @@ impl ToolType {
             Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::SwarmSpawn => "objective: str, workspace: str, agent_type: str, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str",
+            Self::SwarmClose => "session_id: str",
+            Self::SwarmList => "(no params)",
             Self::SwitchMode => "mode: str, reason: str",
         }
     }
@@ -2791,6 +2830,8 @@ impl ToolType {
             Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::SwarmSpawn => "objective: str, workspace: str, agent_type: plan|investigate|execute|build|review|explore, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str",
+            Self::SwarmClose => "session_id: str",
+            Self::SwarmList => "(no params)",
             Self::SwitchMode => "mode: plan|swarm|accept_edits, reason: str",
         };
         format!("{}({}) — {}", self.name(), params, self.description())
@@ -2837,6 +2878,21 @@ mod tests {
         assert_eq!(t, ToolType::SwarmMessage);
         let t = ToolType::from_name("switch_mode").unwrap();
         assert_eq!(t, ToolType::SwitchMode);
+    }
+
+    #[test]
+    fn swarm_close_list_names_roundtrip() {
+        assert_eq!(ToolType::SwarmClose.name(), "swarm_close");
+        assert_eq!(ToolType::SwarmList.name(), "swarm_list");
+        assert_eq!(ToolType::from_name("swarm_close"), Some(ToolType::SwarmClose));
+        assert_eq!(ToolType::from_name("swarm_list"), Some(ToolType::SwarmList));
+        // swarm_close kills a member session (destructive); swarm_list is read-only.
+        assert!(ToolType::SwarmClose.is_destructive());
+        assert!(ToolType::SwarmList.is_read_only());
+        assert!(!ToolType::SwarmList.is_destructive());
+        // Both are agent-handled internal tools, like the other swarm tools.
+        assert!(ToolType::SwarmClose.is_internal());
+        assert!(ToolType::SwarmList.is_internal());
     }
 
     #[test]
@@ -3387,6 +3443,8 @@ impl AppToolConfig {
                 ToolType::SubAgentInject,
                 ToolType::SwarmSpawn,
                 ToolType::SwarmMessage,
+                ToolType::SwarmClose,
+                ToolType::SwarmList,
                 ToolType::SwitchMode,
                 ToolType::Lsp,
                 ToolType::OracleCall,
@@ -3465,6 +3523,8 @@ impl AppToolConfig {
                 ToolType::SubAgentInject,
                 ToolType::SwarmSpawn,
                 ToolType::SwarmMessage,
+                ToolType::SwarmClose,
+                ToolType::SwarmList,
                 ToolType::SwitchMode,
                 ToolType::Lsp,
                 ToolType::OracleCall,

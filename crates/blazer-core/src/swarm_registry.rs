@@ -1,0 +1,287 @@
+//! Live registry of subagent/swarm members and their lifecycle.
+//!
+//! Evolves the old flat `running_subagents: HashMap<session_id, inject_tx>` into a
+//! per-member state machine. Swarm members stay `Idle` (loop alive, reachable) until
+//! the coordinator `close`s them; normal subagents close as soon as they finish.
+//! Lifecycle model adapted from OpenAI Codex (Apache-2.0): `core/src/agent/{control,registry}.rs`.
+//!
+//! Registries are scoped to the COORDINATOR session, not to a single `Agent`
+//! instance: both surfaces (TUI and server) build a fresh `Agent` per turn, so a
+//! per-agent registry would orphan every live member the moment the coordinator's
+//! turn closes. [`registry_for_session`] hands out the shared `Arc<SwarmRegistry>`
+//! for a session id; member monitors hold their own `Arc` clone, keeping members
+//! (and their inject channels) alive across coordinator turns.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::mpsc::UnboundedSender;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberStatus {
+    Spawning,
+    Running,
+    Idle,
+    Closed,
+    Crashed,
+}
+
+#[derive(Clone)]
+pub struct MemberHandle {
+    pub session_id: String,
+    pub agent_type: String,
+    pub objective: String,
+    pub status: MemberStatus,
+    /// Live channel to inject messages into the member's running loop.
+    pub inject_tx: UnboundedSender<String>,
+    /// True for swarm members (kept live-idle until closed); false for normal sub_agent
+    /// members (closed on completion).
+    pub is_swarm: bool,
+    pub spawned_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl MemberHandle {
+    fn new(
+        session_id: &str,
+        agent_type: &str,
+        objective: &str,
+        inject_tx: UnboundedSender<String>,
+        is_swarm: bool,
+    ) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            agent_type: agent_type.to_string(),
+            objective: objective.to_string(),
+            status: MemberStatus::Running,
+            inject_tx,
+            is_swarm,
+            spawned_at: chrono::Utc::now(),
+        }
+    }
+    pub fn new_swarm(
+        session_id: &str,
+        agent_type: &str,
+        objective: &str,
+        inject_tx: UnboundedSender<String>,
+    ) -> Self {
+        Self::new(session_id, agent_type, objective, inject_tx, true)
+    }
+    pub fn new_subagent(
+        session_id: &str,
+        agent_type: &str,
+        objective: &str,
+        inject_tx: UnboundedSender<String>,
+    ) -> Self {
+        Self::new(session_id, agent_type, objective, inject_tx, false)
+    }
+}
+
+#[derive(Default)]
+pub struct SwarmRegistry {
+    members: Mutex<HashMap<String, MemberHandle>>,
+    /// Completion notifications that could not be delivered to a live coordinator
+    /// turn (the coordinator's agent had already closed). Drained by the next
+    /// agent built for the session at run start.
+    pending_wakes: Mutex<Vec<String>>,
+}
+
+impl SwarmRegistry {
+    pub fn new() -> Self {
+        Self {
+            members: Mutex::new(HashMap::new()),
+            pending_wakes: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, MemberHandle>> {
+        self.members.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn insert(&self, handle: MemberHandle) {
+        self.lock().insert(handle.session_id.clone(), handle);
+    }
+
+    /// Live inject channel for a member, if it is present and reachable (not Closed).
+    pub fn get_inject_tx(&self, session_id: &str) -> Option<UnboundedSender<String>> {
+        self.lock().get(session_id).map(|m| m.inject_tx.clone())
+    }
+
+    pub fn status(&self, session_id: &str) -> Option<MemberStatus> {
+        self.lock().get(session_id).map(|m| m.status)
+    }
+
+    pub fn set_status(&self, session_id: &str, status: MemberStatus) {
+        if let Some(m) = self.lock().get_mut(session_id) {
+            m.status = status;
+        }
+    }
+
+    /// A member finished a turn. Swarm members go `Idle` (stay reachable). Normal
+    /// subagents `close` (removed) — they are not kept alive indefinitely.
+    pub fn mark_idle(&self, session_id: &str) {
+        let is_swarm = self
+            .lock()
+            .get(session_id)
+            .map(|m| m.is_swarm)
+            .unwrap_or(false);
+        if is_swarm {
+            self.set_status(session_id, MemberStatus::Idle);
+        } else {
+            self.close(session_id);
+        }
+    }
+
+    /// Coordinator explicitly closes a member: drop it from the registry, which drops
+    /// the last `inject_tx` clone here (the loop's `injection_rx` then ends).
+    pub fn close(&self, session_id: &str) {
+        self.lock().remove(session_id);
+    }
+
+    pub fn list(&self) -> Vec<MemberHandle> {
+        self.lock().values().cloned().collect()
+    }
+
+    /// Reachable = present and not Closed. (Closed members are removed, so presence == reachable.)
+    pub fn is_reachable(&self, session_id: &str) -> bool {
+        self.lock().contains_key(session_id)
+    }
+
+    /// True while at least one member is actively working (`Running`). `Idle`
+    /// members are reachable but NOT working — callers must not treat them as
+    /// in-flight background work.
+    pub fn has_running(&self) -> bool {
+        self.lock().values().any(|m| m.status == MemberStatus::Running)
+    }
+
+    /// Park a completion notification for the next agent turn of this session.
+    /// Pushed UNCONDITIONALLY on every member completion; whichever delivery
+    /// path lands first (mid-turn injection drain, TUI-wake input, or the
+    /// run-start outbox drain) wins, and the others remove/skip the copy.
+    pub fn push_pending_wake(&self, notification: String) {
+        self.pending_wakes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(notification);
+    }
+
+    /// Remove one parked copy of `notification` (dedupe after mid-turn delivery).
+    pub fn remove_pending_wake(&self, notification: &str) {
+        let mut wakes = self.pending_wakes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = wakes.iter().position(|w| w == notification) {
+            wakes.remove(pos);
+        }
+    }
+
+    /// Take every parked wake notification (leaves the outbox empty).
+    pub fn drain_pending_wakes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.pending_wakes.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// Process-global store of per-session registries. Keyed by the COORDINATOR
+/// session id, which is stable across turns on every surface.
+static SESSION_REGISTRIES: OnceLock<Mutex<HashMap<String, Arc<SwarmRegistry>>>> = OnceLock::new();
+
+/// Shared registry for a coordinator session. Created on first use; the same
+/// `Arc` is returned for every agent built for that session, so members stay
+/// reachable across coordinator turns. Empty entries for finished sessions are
+/// tiny (an empty map + empty outbox) and bounded by the number of sessions.
+pub fn registry_for_session(session_id: &str) -> Arc<SwarmRegistry> {
+    SESSION_REGISTRIES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(session_id.to_string())
+        .or_insert_with(|| Arc::new(SwarmRegistry::new()))
+        .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_tx() -> tokio::sync::mpsc::UnboundedSender<String> {
+        tokio::sync::mpsc::unbounded_channel().0
+    }
+
+    #[test]
+    fn swarm_member_stays_reachable_until_closed() {
+        let reg = SwarmRegistry::new();
+        reg.insert(MemberHandle::new_swarm(
+            "s1",
+            "execute",
+            "do the thing",
+            dummy_tx(),
+        ));
+        // Running → reachable
+        assert!(reg.is_reachable("s1"));
+        // Finishing a turn goes Idle (NOT removed) → still reachable (the bug fix)
+        reg.mark_idle("s1");
+        assert_eq!(reg.status("s1"), Some(MemberStatus::Idle));
+        assert!(reg.is_reachable("s1"), "an idle swarm member must stay reachable");
+        // Coordinator closes → gone
+        reg.close("s1");
+        assert_eq!(reg.status("s1"), None);
+        assert!(!reg.is_reachable("s1"));
+    }
+
+    #[test]
+    fn normal_subagent_closes_on_done() {
+        let reg = SwarmRegistry::new();
+        reg.insert(MemberHandle::new_subagent("n1", "execute", "task", dummy_tx()));
+        assert!(reg.is_reachable("n1"));
+        // A normal (non-swarm) subagent marking idle == closing (not kept alive)
+        reg.mark_idle("n1");
+        assert_eq!(reg.status("n1"), None, "a normal subagent must close on done");
+        assert!(!reg.is_reachable("n1"));
+    }
+
+    #[test]
+    fn crashed_member_is_listed_for_relaunch() {
+        let reg = SwarmRegistry::new();
+        reg.insert(MemberHandle::new_swarm("s2", "investigate", "look", dummy_tx()));
+        reg.set_status("s2", MemberStatus::Crashed);
+        let crashed: Vec<_> = reg
+            .list()
+            .into_iter()
+            .filter(|m| m.status == MemberStatus::Crashed)
+            .collect();
+        assert_eq!(crashed.len(), 1);
+        assert_eq!(crashed[0].session_id, "s2");
+    }
+
+    #[test]
+    fn has_running_counts_running_not_idle() {
+        let reg = SwarmRegistry::new();
+        assert!(!reg.has_running());
+        reg.insert(MemberHandle::new_swarm("s1", "execute", "work", dummy_tx()));
+        assert!(reg.has_running(), "a Running member counts");
+        reg.mark_idle("s1");
+        assert!(!reg.has_running(), "an Idle member must NOT count as running");
+        reg.insert(MemberHandle::new_subagent("n1", "execute", "work", dummy_tx()));
+        assert!(reg.has_running());
+        reg.mark_idle("n1");
+        assert!(!reg.has_running(), "a finished subagent must NOT count as running");
+    }
+
+    #[test]
+    fn pending_wakes_roundtrip() {
+        let reg = SwarmRegistry::new();
+        assert!(reg.drain_pending_wakes().is_empty());
+        reg.push_pending_wake("wake-1".to_string());
+        reg.push_pending_wake("wake-2".to_string());
+        // Mid-turn delivery removes its parked copy (dedupe).
+        reg.remove_pending_wake("wake-1");
+        reg.remove_pending_wake("never-parked");
+        assert_eq!(reg.drain_pending_wakes(), vec!["wake-2"]);
+        assert!(reg.drain_pending_wakes().is_empty(), "drain leaves it empty");
+    }
+
+    #[test]
+    fn registry_for_session_returns_same_arc_per_session() {
+        let a = registry_for_session("test-session-shared-registry");
+        let b = registry_for_session("test-session-shared-registry");
+        assert!(Arc::ptr_eq(&a, &b), "same session → same registry");
+        let c = registry_for_session("test-session-other-registry");
+        assert!(!Arc::ptr_eq(&a, &c), "different session → different registry");
+    }
+}

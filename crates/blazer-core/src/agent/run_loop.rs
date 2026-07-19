@@ -7,6 +7,19 @@ impl Agent {
     pub(crate) async fn run_loop_from_history(&mut self, user_input: &str) -> anyhow::Result<()> {
         let loop_started = std::time::Instant::now();
         let max_iter = self.config.max_iterations;
+
+        // Member completions that arrived while NO agent turn was alive for this
+        // session (coordinator was closed) are parked in the session registry's
+        // outbox. Deliver them now so the model sees them as ordinary injected
+        // completions. Skip the one that IS this turn's input (the TUI wake path
+        // submits the parked notification as the user message that opened this
+        // turn — injecting it again would duplicate it in history).
+        for wake in self.running_subagents.drain_pending_wakes() {
+            if wake.trim() == user_input.trim() {
+                continue;
+            }
+            self.append_injected_message(wake);
+        }
         let mut total_output_tokens: usize = 0;
         let mut total_input_tokens: usize = 0;
         let mut total_duration_ms: u64 = 0;
@@ -68,6 +81,9 @@ impl Agent {
                     messages
                 };
                 for injected in injected_messages {
+                    // Consumed mid-turn: drop any parked outbox copy so the next
+                    // run doesn't deliver the same notification twice.
+                    self.running_subagents.remove_pending_wake(&injected);
                     let ts = now_ts();
                     let _ = self.append_session_entry(&SessionEntry::User {
                         content: format!("[Injected] {}", injected),
@@ -537,10 +553,13 @@ impl Agent {
                     }
                     self.skills_used_this_turn.clear();
 
-                    if self
-                        .wait_for_background_injection(self.has_running_subagents())
-                        .await
-                    {
+                    // Drain pending injections (user steering, member completion
+                    // notifications) but do NOT wait: the coordinator's turn closes
+                    // even while members are still Running. Members stay alive on
+                    // the session-scoped registry; when one completes, its monitor
+                    // wakes the coordinator with the result (new turn via the TUI
+                    // bridge, or the session outbox drained at the next run start).
+                    if self.wait_for_background_injection(false).await {
                         continue;
                     }
 
@@ -963,6 +982,10 @@ impl Agent {
                         self.handle_swarm_spawn(&call.arguments).await
                     } else if tool_type == ToolType::SwarmMessage {
                         self.handle_swarm_message(&call.arguments).await
+                    } else if tool_type == ToolType::SwarmClose {
+                        self.handle_swarm_close(&call.arguments).await
+                    } else if tool_type == ToolType::SwarmList {
+                        self.handle_swarm_list(&call.arguments).await
                     } else if tool_type == ToolType::SwitchMode {
                         self.handle_switch_mode(&call.arguments).await
                     } else if tool_type == ToolType::ActivateGoal {
@@ -1557,5 +1580,169 @@ mod native_loop_tests {
             .history
             .iter()
             .all(|m| !m.content.contains("<tool_call>")));
+    }
+
+    /// EXTRA A: an explicit `.permission_mode()` AFTER `.use_builtin_agent()`
+    /// must win over the definition's own mode (sub_agent/swarm_spawn children
+    /// rely on this to run autonomous), while the definition's system prompt
+    /// is kept.
+    #[test]
+    fn explicit_permission_mode_overrides_builtin_definition() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("perm-override-test".into())
+            .use_builtin_agent("plan") // the plan definition is read-only (Plan mode)
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        assert_eq!(
+            agent.permission_mode,
+            PermissionMode::BypassPermissions,
+            "explicit mode set after the definition must win"
+        );
+        assert!(
+            agent.system_prompt.contains("You are the plan agent."),
+            "the definition's system prompt must be kept, got: {}",
+            &agent.system_prompt[..agent.system_prompt.len().min(200)]
+        );
+    }
+
+    /// `has_running_subagents` must count members with status Running — an Idle
+    /// swarm member (alive, reachable) is NOT in-flight work.
+    #[test]
+    fn has_running_subagents_counts_running_not_idle() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("has-running-test".into())
+            .build(event_tx)
+            .expect("agent builds");
+        assert!(!agent.has_running_subagents());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        agent
+            .running_subagents
+            .insert(crate::swarm_registry::MemberHandle::new_swarm(
+                "s1", "execute", "obj", tx,
+            ));
+        assert!(agent.has_running_subagents(), "a Running member counts");
+        agent.running_subagents.mark_idle("s1");
+        assert_eq!(
+            agent.running_subagents.status("s1"),
+            Some(crate::swarm_registry::MemberStatus::Idle)
+        );
+        assert!(
+            !agent.has_running_subagents(),
+            "an Idle swarm member must NOT count as running"
+        );
+    }
+
+    /// Plan phase 2, step 6: an async swarm member that finishes its turn goes
+    /// Idle but stays injectable, and the coordinator is notified on EVERY turn
+    /// completion (V1-e). Also covers the member's live-idle loop: a message
+    /// sent to the Idle member wakes it for a second turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn idle_swarm_member_stays_injectable_and_notifies_parent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // handle_subagent_call writes the child's session under ~/.blazer —
+        // redirect HOME so the test does not touch the real one.
+        let home = tempfile::TempDir::new().unwrap();
+        let prev_home = std::env::var("HOME").ok();
+        std::env::set_var("HOME", home.path());
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            // Member turn 1: one chunk + done.
+            vec![
+                StreamEvent::Token {
+                    content: "member-result-1".into(),
+                },
+                done(),
+            ],
+            // Member turn 2 (woken by the inject): one chunk + done.
+            vec![
+                StreamEvent::Token {
+                    content: "member-result-2".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = format!("coord-{}", uuid::Uuid::new_v4());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .build(event_tx)
+            .expect("coordinator builds");
+        // Swarm context ON so spawned members get the live-idle lifecycle.
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+
+        let result = agent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "execute",
+                "task": "do the thing",
+                "mode": "async",
+            }))
+            .await;
+        let sid = serde_json::from_str::<serde_json::Value>(&result)
+            .expect("spawn returns json")["session_id"]
+            .as_str()
+            .expect("session_id present")
+            .to_string();
+
+        // First completion notification reaches the parent's injection channel.
+        // The monitor marks the member Idle BEFORE notifying, so the status
+        // assertion below is already settled when we receive this.
+        let rx = agent
+            .tool_injection_rx
+            .as_mut()
+            .expect("tool injection channel");
+        let notif1 = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
+            .await
+            .expect("first completion notification arrives")
+            .expect("channel open");
+        assert!(
+            notif1.contains(&format!("[swarm member {sid} completed]")),
+            "unexpected notification: {notif1}"
+        );
+        assert!(notif1.contains("member-result-1"), "got: {notif1}");
+
+        // The member is Idle but STILL reachable and injectable (the core fix).
+        assert_eq!(
+            agent.running_subagents.status(&sid),
+            Some(crate::swarm_registry::MemberStatus::Idle)
+        );
+        let inject = agent
+            .running_subagents
+            .get_inject_tx(&sid)
+            .expect("an idle swarm member stays injectable");
+        inject.send("more work".to_string()).unwrap();
+
+        // The member wakes for a second turn and its completion notifies again
+        // (the live-idle loop, not a one-shot child).
+        let notif2 = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
+            .await
+            .expect("second completion notification arrives")
+            .expect("channel open");
+        assert!(notif2.contains("member-result-2"), "got: {notif2}");
+
+        // Coordinator closes the member → gone.
+        agent.running_subagents.close(&sid);
+        assert_eq!(agent.running_subagents.status(&sid), None);
+
+        if let Some(v) = prev_home {
+            std::env::set_var("HOME", v);
+        }
     }
 }
