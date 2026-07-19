@@ -127,6 +127,9 @@ fn build_message_lines(
     {
         let is_user = matches!(msg.role, MessageRole::User);
         let is_assistant = matches!(msg.role, MessageRole::Assistant);
+        // Task 14: emergency compaction notes are stored as User entries but
+        // must render as system markers, never as "You" messages.
+        let is_compaction_note = is_user && msg.content.starts_with("[emergency compaction:");
 
         let timestamp = chrono::DateTime::<chrono::Local>::from(msg.timestamp)
             .format("%H:%M")
@@ -134,6 +137,11 @@ fn build_message_lines(
 
         // Header line — different layout per role
         let header = match msg.role {
+            // Task 14: emergency compaction notes render as system dividers
+            MessageRole::User if is_compaction_note => Line::from(vec![Span::styled(
+                "--- compactación de emergencia ---",
+                Style::default().fg(theme.fg_dim).add_modifier(Modifier::ITALIC),
+            )]),
             MessageRole::User => Line::from(vec![
                 Span::styled("▶ ", Style::default().fg(theme.primary)),
                 Span::styled(
@@ -528,7 +536,17 @@ fn build_message_lines(
             }
         }
 
-        let rendered_body = if is_assistant {
+        // Task 14: compaction notes render with system (dim) styling.
+        let rendered_body = if is_compaction_note {
+            render_markdown_prefixed(
+                &msg.content,
+                inner.width as usize,
+                "  ",
+                Style::default(),
+                Style::default().fg(theme.fg_dim),
+                theme,
+            )
+        } else if is_assistant {
             render_markdown_prefixed(
                 &msg.content,
                 inner.width as usize,
@@ -1829,6 +1847,48 @@ mod scroll_bottom_tests {
         assert!(
             screen.contains("TAIL-MARKER-AFTER-CACHE-HIT"),
             "the tail marker must still be visible pinned to the bottom on a draw that hits the cache for earlier messages"
+        );
+    }
+
+    /// Task 14: compaction notes render as system markers, not user turns.
+    #[test]
+    fn emergency_compaction_note_renders_as_system_marker() {
+        let mut app = App::default();
+        if let Some(s) = app.active_session_mut() {
+            s.messages.push(ChatMessage {
+                id: "compaction-note".into(),
+                role: MessageRole::User,
+                content: "[emergency compaction: 56 messages discarded, keeping the 10 most recent.]"
+                    .into(),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                timestamp: chrono::Utc::now(),
+            });
+        }
+        let theme = Theme::default();
+        let backend = TestBackend::new(80, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        // Must NOT show the user-label ("You") for a compaction note.
+        let you_label = crate::tui::i18n::t_simple(&app.lang, "you-label").into_owned();
+        assert!(
+            !screen.contains(&you_label),
+            "emergency compaction note must not render as a user message"
+        );
+        // Must render as a system/divider style (the content should still be visible)
+        assert!(
+            screen.contains("emergency compaction"),
+            "the compaction note text must still be visible"
         );
     }
 }
