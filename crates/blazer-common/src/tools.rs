@@ -102,6 +102,9 @@ pub enum ToolType {
     SubAgent,
     /// Send a message to a running async sub-agent session.
     SubAgentInject,
+    /// Relaunch a CLOSED sub-agent session from disk: the agent is rebuilt with
+    /// its full prior history and starts a new turn with the given task.
+    SubAgentResume,
 
     // --- Swarm Mode ---
     /// Coordinator proposes a batch of specialized sub-agents (one user approval
@@ -346,6 +349,7 @@ impl ToolType {
             Self::ImageAnalysis => "image_analysis",
             Self::SubAgent => "sub_agent",
             Self::SubAgentInject => "sub_agent_inject",
+            Self::SubAgentResume => "sub_agent_resume",
             Self::SwarmSpawn => "swarm_spawn",
             Self::SwarmAdd => "swarm_add",
             Self::SwarmMessage => "swarm_message",
@@ -449,6 +453,7 @@ impl ToolType {
             "image_analysis" | "vision" | "ImageAnalysis" => Some(Self::ImageAnalysis),
             "sub_agent" | "SubAgent" | "agent" => Some(Self::SubAgent),
             "sub_agent_inject" | "SubAgentInject" => Some(Self::SubAgentInject),
+            "sub_agent_resume" | "SubAgentResume" => Some(Self::SubAgentResume),
             "swarm_spawn" | "SwarmSpawn" => Some(Self::SwarmSpawn),
             "swarm_add" | "SwarmAdd" => Some(Self::SwarmAdd),
             "swarm_message" | "SwarmMessage" => Some(Self::SwarmMessage),
@@ -565,11 +570,14 @@ impl ToolType {
             }
             Self::SubAgent => "Spawn a specialized sub-agent for a focused task",
             Self::SubAgentInject => "Send a message to a running async sub-agent",
+            Self::SubAgentResume => {
+                "Resume a closed sub-agent session from disk with its full prior context"
+            }
             Self::SwarmSpawn => "Propose the full swarm team in ONE batch call (members array); the user approves the batch once",
             Self::SwarmAdd => "Add one more member to the running swarm; every living member is notified",
             Self::SwarmMessage => "Send a peer-to-peer message to another swarm agent",
             Self::SwarmClose => "Close a swarm member agent, ending its session and removing it from the swarm",
-            Self::SwarmList => "List the swarm's live members with their lifecycle status (running/idle/crashed)",
+            Self::SwarmList => "List the swarm's live members with their lifecycle status ([running]/[idle]/[crashed]) plus closed sub-agent sessions that can be relaunched with sub_agent_resume ([closed-resumable])",
             Self::SwitchMode => "Request a mode transition (swarm / plan / accept_edits)",
             Self::Lsp => "Query LSP for code intelligence (hover, definitions, references)",
             Self::Search => "Search file contents (legacy alias for grep)",
@@ -662,6 +670,7 @@ impl ToolType {
             Self::ImageAnalysis => "👁",
             Self::SubAgent => "🤖",
             Self::SubAgentInject => "📨",
+            Self::SubAgentResume => "♻️",
             Self::SwarmSpawn => "🐝",
             Self::SwarmAdd => "🐣",
             Self::SwarmMessage => "📡",
@@ -789,6 +798,7 @@ impl ToolType {
                 | Self::ArtifactPublish
                 |                 Self::SubAgent
                 | Self::SubAgentInject
+                | Self::SubAgentResume
                 | Self::SwarmSpawn
                 | Self::SwarmAdd
                 | Self::SwarmMessage
@@ -833,6 +843,7 @@ impl ToolType {
             self,
             Self::SubAgent
                 | Self::SubAgentInject
+                | Self::SubAgentResume
                 | Self::AskUser
                 | Self::SwarmSpawn
                 | Self::SwarmAdd
@@ -874,6 +885,7 @@ impl ToolType {
             Self::ImageAnalysis,
             Self::SubAgent,
             Self::SubAgentInject,
+            Self::SubAgentResume,
             Self::SwarmSpawn,
             Self::SwarmAdd,
             Self::SwarmMessage,
@@ -1342,6 +1354,25 @@ impl ToolType {
                     }
                 },
                 "required": ["session_id", "message"]
+            }),
+
+            Self::SubAgentResume => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "The session_id of a CLOSED sub-agent session (see the [closed-resumable] entries in swarm_list). Short prefixes are accepted when unambiguous. If the id is still live, use sub_agent_inject instead."
+                    },
+                    "task": {
+                        "type": "string",
+                        "description": "The new instruction for the resumed agent. It wakes up with its full prior conversation history, so only describe the NEW work — no need to repeat what it already knows."
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Short human-readable summary of this call, shown to the user in the UI."
+                    }
+                },
+                "required": ["session_id", "task"]
             }),
 
             Self::SwarmSpawn => serde_json::json!({
@@ -2776,6 +2807,7 @@ impl ToolType {
             Self::ImageAnalysis => "prompt: str, file_id?: str",
            Self::SubAgent => "type: str, task: str, mode: str, profile?: str, context?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: str",
+            Self::SubAgentResume => "session_id: str, task: str, description?: str",
             Self::Lsp => "action: str, path: str, line?: int",
             Self::AskUser => "question: str, options?: [str] (use ['none'] for freeform-only)",
             Self::OracleCall => "stuck_on: str, question: str",
@@ -2870,6 +2902,7 @@ impl ToolType {
             Self::ImageAnalysis => "prompt: str, file_id?: str, image_path?: str",
           Self::SubAgent => "type: plan|investigate|execute, task: str, mode: blocking|async, profile?: str, context?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: queue|steer",
+            Self::SubAgentResume => "session_id: str (closed session, see swarm_list), task: str, description?: str",
             Self::Lsp => "action: str, path: str, line?: int, column?: int",
             Self::AskUser => "question: str, options?: [str], allow_freeform?: bool (typed input is always available; use ['none'] for freeform-only)",
             Self::OracleCall => {
@@ -3036,6 +3069,34 @@ mod tests {
         assert_eq!(ToolType::SubAgentInject.name(), "sub_agent_inject");
         let t: ToolType = serde_json::from_str("\"sub_agent_inject\"").unwrap();
         assert_eq!(t, ToolType::SubAgentInject);
+    }
+
+    #[test]
+    fn subagent_resume_name_roundtrip_and_flags() {
+        assert_eq!(ToolType::SubAgentResume.name(), "sub_agent_resume");
+        let t: ToolType = serde_json::from_str("\"sub_agent_resume\"").unwrap();
+        assert_eq!(t, ToolType::SubAgentResume);
+        assert_eq!(
+            ToolType::from_name("sub_agent_resume"),
+            Some(ToolType::SubAgentResume)
+        );
+        // Relaunching a session spawns autonomous work (like inject/spawn),
+        // and it is agent-handled, never user-callable directly.
+        assert!(ToolType::SubAgentResume.is_destructive());
+        assert!(ToolType::SubAgentResume.is_internal());
+    }
+
+    #[test]
+    fn sub_agent_resume_schema_requires_session_id_and_task() {
+        let schema = ToolType::SubAgentResume.parameters_schema();
+        let props = schema["properties"].as_object().unwrap();
+        assert!(props.contains_key("session_id"));
+        assert!(props.contains_key("task"));
+        assert!(props.contains_key("description"));
+        let required = schema["required"].as_array().unwrap();
+        assert!(required.iter().any(|v| v == "session_id"));
+        assert!(required.iter().any(|v| v == "task"));
+        assert!(!required.iter().any(|v| v == "description"));
     }
 
     #[test]
@@ -3751,6 +3812,7 @@ impl AppToolConfig {
                 ToolType::ToolSearch,
                 ToolType::SubAgent,
                 ToolType::SubAgentInject,
+                ToolType::SubAgentResume,
                 ToolType::SwarmSpawn,
                 ToolType::SwarmAdd,
                 ToolType::SwarmMessage,
@@ -3833,6 +3895,7 @@ impl AppToolConfig {
                 ToolType::ToolSearch,
                 ToolType::SubAgent,
                 ToolType::SubAgentInject,
+                ToolType::SubAgentResume,
                 ToolType::SwarmSpawn,
                 ToolType::SwarmAdd,
                 ToolType::SwarmMessage,

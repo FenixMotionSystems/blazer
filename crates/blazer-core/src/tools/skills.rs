@@ -542,45 +542,8 @@ pub fn migrate_global_skills_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::blazer_home_guard;
     use tempfile::tempdir;
-
-    /// Serializes tests that point `blazer_dir()` at a tempdir via `BLAZER_HOME`
-    /// (restored on Drop, even on panic) so they never touch the real
-    /// `~/.blazer/skills`. Same pattern as `agent/run_loop.rs`'s guard.
-    static BLAZER_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct BlazerHomeGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        dir: tempfile::TempDir,
-        prev: Option<std::ffi::OsString>,
-    }
-
-    impl BlazerHomeGuard {
-        fn new() -> Self {
-            let lock = BLAZER_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let dir = tempdir().unwrap();
-            let prev = std::env::var_os("BLAZER_HOME");
-            std::env::set_var("BLAZER_HOME", dir.path());
-            Self {
-                _lock: lock,
-                dir,
-                prev,
-            }
-        }
-
-        fn path(&self) -> &Path {
-            self.dir.path()
-        }
-    }
-
-    impl Drop for BlazerHomeGuard {
-        fn drop(&mut self) {
-            match &self.prev {
-                Some(v) => std::env::set_var("BLAZER_HOME", v),
-                None => std::env::remove_var("BLAZER_HOME"),
-            }
-        }
-    }
 
     #[test]
     fn write_creates_skill_dir_and_index_line() {
@@ -676,7 +639,7 @@ mod tests {
 
     #[test]
     fn bump_skill_stats_finds_skill_in_global_scope() {
-        let home = BlazerHomeGuard::new();
+        let home = blazer_home_guard();
         // Global skills base is <blazer_dir()> — the manifest's memory.global
         // dir is deliberately ignored for skills.
         write_skill_at(home.path(), "general", "x", "X skill.", "body").unwrap();
@@ -693,7 +656,7 @@ mod tests {
 
     #[test]
     fn bump_skill_stats_noop_for_unknown_skill() {
-        let _home = BlazerHomeGuard::new(); // hermetic: don't scan the real ~/.blazer
+        let _home = blazer_home_guard(); // hermetic: don't scan the real ~/.blazer
         // Should not error even if the skill doesn't exist
         let result = bump_skill_stats(None, "nonexistent-skill", true);
         assert!(result.is_ok());
@@ -706,7 +669,7 @@ mod tests {
 
     #[test]
     fn build_skills_prompt_none_when_scope_dirs_have_no_skills() {
-        let _home = BlazerHomeGuard::new(); // empty canonical global tree
+        let _home = blazer_home_guard(); // empty canonical global tree
         let dir = tempdir().unwrap();
         let manifest = serde_json::json!({ "memory": { "global": dir.path() } }).to_string();
         assert!(build_skills_prompt(Some(&manifest)).is_none());
@@ -714,7 +677,7 @@ mod tests {
 
     #[test]
     fn build_skills_prompt_lists_a_global_skill() {
-        let home = BlazerHomeGuard::new();
+        let home = blazer_home_guard();
         write_skill_at(home.path(), "general", "x", "X skill.", "body").unwrap();
         // No memory dirs in the manifest: global skills resolve via blazer_dir().
         let manifest = serde_json::json!({ "memory": {} }).to_string();
@@ -726,7 +689,7 @@ mod tests {
 
     #[test]
     fn build_skills_prompt_merges_global_and_workspace_skills() {
-        let home = BlazerHomeGuard::new();
+        let home = blazer_home_guard();
         let workspace = tempdir().unwrap();
         write_skill_at(home.path(), "general", "from-global", "Global skill.", "body").unwrap();
         write_skill_at(workspace.path(), "general", "from-workspace", "Workspace skill.", "body").unwrap();
@@ -742,7 +705,7 @@ mod tests {
 
     #[test]
     fn build_skills_prompt_workspace_shadows_global_on_name_collision() {
-        let home = BlazerHomeGuard::new();
+        let home = blazer_home_guard();
         let workspace = tempdir().unwrap();
         write_skill_at(home.path(), "general", "shared", "Global version.", "body").unwrap();
         write_skill_at(workspace.path(), "general", "shared", "Workspace version.", "body").unwrap();
@@ -758,7 +721,7 @@ mod tests {
 
     #[test]
     fn global_scope_resolves_to_blazer_dir_not_manifest_memory_global() {
-        let home = BlazerHomeGuard::new();
+        let home = blazer_home_guard();
         let memory_global = tempdir().unwrap();
         let manifest =
             serde_json::json!({ "memory": { "global": memory_global.path() } }).to_string();
@@ -776,7 +739,7 @@ mod tests {
 
     #[tokio::test]
     async fn skill_write_global_writes_to_canonical_blazer_dir() {
-        let home = BlazerHomeGuard::new();
+        let home = blazer_home_guard();
         let memory_global = tempdir().unwrap();
         let manifest =
             serde_json::json!({ "memory": { "global": memory_global.path() } }).to_string();
@@ -799,7 +762,7 @@ mod tests {
 
     #[test]
     fn build_skills_prompt_sees_the_installed_agent_builder_seed() {
-        let home = BlazerHomeGuard::new();
+        let home = blazer_home_guard();
         // The server installs the seed at <blazer_dir()>/skills — it must be
         // visible to the agent (this was the bug: the seed was invisible when
         // global skills resolved under the memory scope dir).

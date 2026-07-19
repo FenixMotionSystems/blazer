@@ -37,6 +37,11 @@ pub struct MemberHandle {
     /// members (closed on completion).
     pub is_swarm: bool,
     pub spawned_at: chrono::DateTime<chrono::Utc>,
+    /// Unique-per-spawn nonce. A session id can be re-registered (sub_agent_resume
+    /// relaunches a closed session) while the PREVIOUS spawn's monitor is still
+    /// draining its dead child's channel; the monitor's final cleanup must only
+    /// evict its OWN generation, never the fresh one (see `close_if_token`).
+    pub spawn_token: String,
 }
 
 impl MemberHandle {
@@ -55,6 +60,7 @@ impl MemberHandle {
             inject_tx,
             is_swarm,
             spawned_at: chrono::Utc::now(),
+            spawn_token: uuid::Uuid::new_v4().to_string(),
         }
     }
     pub fn new_swarm(
@@ -134,6 +140,21 @@ impl SwarmRegistry {
     /// the last `inject_tx` clone here (the loop's `injection_rx` then ends).
     pub fn close(&self, session_id: &str) {
         self.lock().remove(session_id);
+    }
+
+    /// Remove the member ONLY if the registered handle is still the spawn the
+    /// caller speaks for (same `spawn_token`). A dead member's monitor uses
+    /// this for its final cleanup so it can't evict a fresh handle registered
+    /// under the same session id by `sub_agent_resume`.
+    pub fn close_if_token(&self, session_id: &str, spawn_token: &str) {
+        let mut members = self.lock();
+        if members
+            .get(session_id)
+            .map(|m| m.spawn_token == spawn_token)
+            .unwrap_or(false)
+        {
+            members.remove(session_id);
+        }
     }
 
     pub fn list(&self) -> Vec<MemberHandle> {
@@ -247,6 +268,26 @@ mod tests {
             .collect();
         assert_eq!(crashed.len(), 1);
         assert_eq!(crashed[0].session_id, "s2");
+    }
+
+    #[test]
+    fn stale_generation_close_does_not_evict_respawned_member() {
+        let reg = SwarmRegistry::new();
+        let old = MemberHandle::new_subagent("r1", "execute", "task", dummy_tx());
+        let old_token = old.spawn_token.clone();
+        reg.insert(old);
+        // Member closes, then the SAME session id is resumed (new generation).
+        reg.close("r1");
+        let fresh = MemberHandle::new_subagent("r1", "execute", "task", dummy_tx());
+        let fresh_token = fresh.spawn_token.clone();
+        reg.insert(fresh);
+        // The dead spawn's monitor finishes draining and cleans up: it must NOT
+        // evict the fresh handle registered under the same session id.
+        reg.close_if_token("r1", &old_token);
+        assert!(reg.is_reachable("r1"), "the resumed member must survive");
+        // Its own generation still cleans up normally.
+        reg.close_if_token("r1", &fresh_token);
+        assert!(!reg.is_reachable("r1"));
     }
 
     #[test]

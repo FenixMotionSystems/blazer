@@ -282,6 +282,10 @@ const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
         keywords: &["agent", "inject", "message", "steer", "async"],
     },
     ToolSearchEntry {
+        tool: ToolType::SubAgentResume,
+        keywords: &["agent", "resume", "relaunch", "closed", "session", "context"],
+    },
+    ToolSearchEntry {
         tool: ToolType::Lsp,
         keywords: &["lsp", "hover", "definition", "references", "diagnostics"],
     },

@@ -305,7 +305,10 @@ fn allows_tool_without_host_approval_pure(
                 // force approval for the cost-bearing / autonomous ones
                 // (oracle always; swarm/switch bypass-only); sub_agent is gated
                 // here too as defense in depth even though it isn't web-exposed.
-                !matches!(tool_type, ToolType::SubAgent | ToolType::SubAgentInject)
+                !matches!(
+                    tool_type,
+                    ToolType::SubAgent | ToolType::SubAgentInject | ToolType::SubAgentResume
+                )
             } else {
                 auto_approve_read_only && is_read_only(tool_type)
             }
@@ -347,6 +350,7 @@ fn spawn_member_monitor(
     registry: std::sync::Arc<crate::swarm_registry::SwarmRegistry>,
     bridge_tx: Option<tokio::sync::mpsc::UnboundedSender<(String, AgentMessage)>>,
     parent_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    spawn_token: String,
 ) {
     let _ = tokio::task::spawn(async move {
         let mut last_msg = String::new();
@@ -377,8 +381,9 @@ fn spawn_member_monitor(
         }
         // The member's event channel closed → its agent is gone for good.
         // (For a swarm member this only happens after a close; the removal is
-        // idempotent.)
-        registry.close(&sid);
+        // idempotent.) Only evict OUR generation: the session id may already
+        // have been re-registered by sub_agent_resume.
+        registry.close_if_token(&sid, &spawn_token);
     });
 }
 
@@ -438,6 +443,172 @@ fn notify_member_completion(
             },
         ));
     }
+}
+
+// =============================================================================
+// Sub-agent session metadata (closed-session listing & resume)
+// =============================================================================
+
+/// One closed sub-agent session found on disk, with cheap metadata only —
+/// reading it must NEVER parse a whole history file.
+pub(crate) struct ResumableSubagentSession {
+    pub session_id: String,
+    pub agent_type: Option<String>,
+    pub objective: Option<String>,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// Persist lightweight spawn metadata next to the child's session file
+/// (`<subagent_dir>/<session_id>/agent.json`) so a CLOSED session can later be
+/// listed (`swarm_list`) and faithfully resumed (`sub_agent_resume`) without
+/// parsing the whole history. Best-effort: a failure must never fail a spawn.
+fn write_subagent_meta_sidecar(
+    subagent_dir: &std::path::Path,
+    session_id: &str,
+    agent_type: &str,
+    objective: &str,
+) {
+    let dir = subagent_dir.join(session_id);
+    let meta = serde_json::json!({
+        "agent_type": agent_type,
+        "objective": objective,
+    });
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(
+            dir.join("agent.json"),
+            serde_json::to_string_pretty(&meta).unwrap_or_default(),
+        );
+    }
+}
+
+/// Read the spawn sidecar, if present. Returns (agent_type, objective).
+fn read_subagent_meta_sidecar(
+    subagent_dir: &std::path::Path,
+    session_id: &str,
+) -> (Option<String>, Option<String>) {
+    let path = subagent_dir.join(session_id).join("agent.json");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return (None, None);
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return (None, None);
+    };
+    let get = |key: &str| {
+        value
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    (get("agent_type"), get("objective"))
+}
+
+/// Resolve a user-supplied session id (possibly the 8-char short id shown by
+/// `swarm_list`) to a full on-disk sub-agent session id: exact directory match
+/// first, then a unique-prefix scan. Clear errors otherwise.
+fn resolve_closed_subagent_session(
+    subagent_dir: &std::path::Path,
+    raw_id: &str,
+) -> Result<String, String> {
+    // The id comes from model-generated tool args — reject anything that
+    // could escape the subagent sessions dir before touching the filesystem.
+    if raw_id.contains('/') || raw_id.contains('\\') || raw_id.contains("..") {
+        return Err(format!("sub_agent_resume: invalid session id '{raw_id}'"));
+    }
+    if subagent_dir.join(raw_id).is_dir() {
+        return Ok(raw_id.to_string());
+    }
+    let mut matches: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(subagent_dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if entry.path().is_dir() && name.starts_with(raw_id) {
+                matches.push(name);
+            }
+        }
+    }
+    match matches.len() {
+        0 => Err(format!(
+            "sub_agent_resume: no closed sub-agent session matches '{raw_id}'. Run swarm_list to see the resumable ones ([closed-resumable])."
+        )),
+        1 => Ok(matches.pop().unwrap_or_default()),
+        n => Err(format!(
+            "sub_agent_resume: '{raw_id}' is ambiguous ({n} sessions match); use a longer prefix"
+        )),
+    }
+}
+
+/// List CLOSED sub-agent sessions on disk (dirs under `subagent_dir` not in
+/// `live_ids`), newest first, with metadata only: the spawn sidecar when
+/// present, a head-scan of the first few JSONL lines for the objective
+/// otherwise, and the history file's mtime. Never loads a full history.
+pub(crate) fn list_resumable_subagent_sessions(
+    subagent_dir: &std::path::Path,
+    live_ids: &std::collections::HashSet<String>,
+) -> Vec<ResumableSubagentSession> {
+    let mut out: Vec<ResumableSubagentSession> = Vec::new();
+    let Ok(rd) = std::fs::read_dir(subagent_dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let session_id = entry.file_name().to_string_lossy().to_string();
+        if live_ids.contains(&session_id) {
+            continue;
+        }
+        let jsonl = dir.join("conversation.jsonl");
+        if !jsonl.is_file() {
+            continue;
+        }
+        let (agent_type, sidecar_objective) = read_subagent_meta_sidecar(subagent_dir, &session_id);
+        let objective = sidecar_objective.or_else(|| first_user_objective(&jsonl));
+        let modified = std::fs::metadata(&jsonl).and_then(|m| m.modified()).ok();
+        out.push(ResumableSubagentSession {
+            session_id,
+            agent_type,
+            objective,
+            modified,
+        });
+    }
+    out.sort_by_key(|s| std::cmp::Reverse(s.modified));
+    out
+}
+
+/// Fallback objective for sessions spawned before the sidecar existed: the
+/// first non-injected user message within the first few lines of the history
+/// (the original task), truncated. Head-scan only — never a full parse.
+fn first_user_objective(jsonl: &std::path::Path) -> Option<String> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(jsonl).ok()?;
+    let reader = std::io::BufReader::new(file);
+    for line in reader.lines().take(32) {
+        let Ok(line) = line else { continue };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(SessionEntry::User { content, .. }) = serde_json::from_str::<SessionEntry>(&line)
+        else {
+            continue;
+        };
+        if crate::session::is_hidden_injected_user_content(&content) {
+            continue;
+        }
+        let clean = crate::session::sanitize_user_content(&content);
+        let first_line = clean.lines().next().unwrap_or("").trim();
+        if !first_line.is_empty() {
+            let truncated = crate::char_safe_prefix(first_line, 100);
+            return Some(if truncated.len() < first_line.len() {
+                format!("{truncated}…")
+            } else {
+                truncated.to_string()
+            });
+        }
+    }
+    None
 }
 
 // =============================================================================
@@ -1502,6 +1673,11 @@ impl Agent {
             return format!("sub_agent: could not create session dir: {e}");
         }
 
+        // Persist lightweight spawn metadata next to the session file so the
+        // CLOSED session can later be listed (swarm_list) and faithfully
+        // resumed (sub_agent_resume) without parsing the whole history.
+        write_subagent_meta_sidecar(&subagent_dir, &session_id, agent_type, &task);
+
         let (child_tx, mut child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
         let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
@@ -1572,7 +1748,7 @@ impl Agent {
 
         if mode == "async" {
             let is_swarm = self.swarm_context.is_some();
-            {
+            let spawn_token = {
                 let handle = if is_swarm {
                     crate::swarm_registry::MemberHandle::new_swarm(
                         &session_id,
@@ -1588,8 +1764,10 @@ impl Agent {
                         inject_tx,
                     )
                 };
+                let token = handle.spawn_token.clone();
                 self.running_subagents.insert(handle);
-            }
+                token
+            };
             spawn_member_monitor(
                 child_rx,
                 session_id.clone(),
@@ -1598,6 +1776,7 @@ impl Agent {
                 std::sync::Arc::clone(&self.running_subagents),
                 self.swarm_events_tx.clone(),
                 parent_tx,
+                spawn_token,
             );
             // Agent is !Send so we run it on a blocking thread with block_on.
             // Swarm members stay LIVE-IDLE after each turn: the loop parks on the
@@ -1669,6 +1848,180 @@ impl Agent {
             },
             None => format!("sub_agent_inject: no reachable subagent with id {session_id}"),
         }
+    }
+
+    /// `sub_agent_resume`: relaunch a CLOSED sub-agent session from disk. The
+    /// child is rebuilt with the SAME session id, so `AgentBuilder::build`
+    /// reloads its full prior history from the persisted JSONL — the agent
+    /// wakes up with everything it already knew and starts a new turn on the
+    /// given `task`. Inspired by Codex's `resume_agent`: the parent decides
+    /// spawn-new vs resume-old; a resumed agent keeps its loaded context
+    /// (better and cheaper than starting from zero on related work).
+    async fn handle_sub_agent_resume(&self, args: &serde_json::Value) -> String {
+        let raw_id = match args.get("session_id").and_then(|v| v.as_str()) {
+            Some(id) if !id.trim().is_empty() => id.trim().to_string(),
+            _ => return "sub_agent_resume: missing session_id".to_string(),
+        };
+        let task = match args.get("task").and_then(|v| v.as_str()) {
+            Some(t) if !t.trim().is_empty() => t.to_string(),
+            _ => return "sub_agent_resume: missing task".to_string(),
+        };
+
+        // A LIVE member (exact or unique-prefix match) must be driven through
+        // its inject channel, not relaunched — two agents on one session id
+        // would corrupt the registry and the session file.
+        if let Some(live) = self
+            .running_subagents
+            .list()
+            .into_iter()
+            .find(|m| m.session_id == raw_id || m.session_id.starts_with(raw_id.as_str()))
+        {
+            return format!(
+                "sub_agent_resume: {} is still live ([{:?}]) — send new work with sub_agent_inject (or swarm_message); resume is only for CLOSED sessions",
+                live.session_id, live.status
+            );
+        }
+
+        // Resolve the persisted session: exact id, or an unambiguous prefix
+        // (swarm_list displays 8-char short ids, so those must work here).
+        let subagent_dir = crate::session::blazer_dir()
+            .join("sessions")
+            .join("subagent");
+        let session_id = match resolve_closed_subagent_session(&subagent_dir, &raw_id) {
+            Ok(id) => id,
+            Err(e) => return e,
+        };
+
+        // Validate the persisted history up front: missing/corrupt files get a
+        // clear error instead of a silent empty-context agent.
+        let store = match SessionStore::new_in_dir(&subagent_dir, &session_id) {
+            Ok(s) => s,
+            Err(e) => return format!("sub_agent_resume: invalid session id '{session_id}': {e}"),
+        };
+        let entries = match store.load() {
+            Ok(e) => e,
+            Err(e) => {
+                return format!(
+                    "sub_agent_resume: session {} is corrupt (history unreadable: {e}); spawn a fresh sub_agent instead",
+                    &session_id[..8.min(session_id.len())]
+                )
+            }
+        };
+        if entries.is_empty() {
+            return format!(
+                "sub_agent_resume: session {} has no usable history (empty or fully corrupt); spawn a fresh sub_agent instead",
+                &session_id[..8.min(session_id.len())]
+            );
+        }
+
+        // The sidecar written at spawn time remembers the member's type, so
+        // the resume keeps the same specialist definition (system prompt).
+        // Older sessions without a sidecar fall back to `execute`.
+        let (agent_type_sidecar, _objective) = read_subagent_meta_sidecar(&subagent_dir, &session_id);
+        let agent_type = agent_type_sidecar.unwrap_or_else(|| "execute".to_string());
+        let agent_type = agent_type.as_str();
+
+        let (child_tx, child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
+        let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+        let workspace = self
+            .workspace_dir
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let parent_tx = self.parent_injection_tx.clone();
+
+        // Same builder as handle_subagent_call — but with the EXISTING session
+        // id, so build() loads the persisted history. Children always run
+        // autonomous (bypass-permissions): the gate is the parent's decision
+        // to resume, same as the spawn approval.
+        let builder = AgentBuilder::new()
+            .main_provider(Arc::clone(&self.main_provider))
+            .session_store_dir(subagent_dir)
+            .session_id(session_id.clone())
+            .workspace_dir(workspace)
+            .is_subagent(true)
+            .use_builtin_agent(agent_type)
+            .permission_mode(PermissionMode::BypassPermissions)
+            .injection_receiver(inject_rx)
+            .native_vision_supported(self.native_vision_supported.unwrap_or(false))
+            .provider_catalog(self.provider_catalog.clone())
+            .tool_mode(self.tool_mode)
+            // No profile on resume → the child runs the parent's model, so it
+            // inherits the parent's context window (resolve_child_context_window
+            // with no profile provider).
+            .context_window_tokens(self.compaction_config.max_context_tokens);
+        let mut child = match builder.build(child_tx) {
+            Ok(c) => c,
+            Err(e) => return format!("sub_agent_resume: failed to rebuild agent: {e}"),
+        };
+
+        let _ = self
+            .event_tx
+            .send(AgentMessage::SwarmMemberAdded {
+                session_id: session_id.clone(),
+                agent_type: agent_type.to_string(),
+                objective: task.clone(),
+            })
+            .await;
+
+        // Same lifecycle as an async sub_agent spawn: swarm-coordinated parents
+        // get a live-idle member, everyone else a close-on-completion subagent.
+        let is_swarm = self.swarm_context.is_some();
+        let spawn_token = {
+            let handle = if is_swarm {
+                crate::swarm_registry::MemberHandle::new_swarm(
+                    &session_id,
+                    agent_type,
+                    &task,
+                    inject_tx,
+                )
+            } else {
+                crate::swarm_registry::MemberHandle::new_subagent(
+                    &session_id,
+                    agent_type,
+                    &task,
+                    inject_tx,
+                )
+            };
+            let token = handle.spawn_token.clone();
+            self.running_subagents.insert(handle);
+            token
+        };
+        // A resumed swarm member's history predates its (never persisted)
+        // original swarm briefing — reseed it so it wakes knowing the team.
+        if is_swarm {
+            let briefing = self.swarm_briefing(&session_id, agent_type, &[]);
+            child.pending_system_reminders.push(briefing);
+        }
+        spawn_member_monitor(
+            child_rx,
+            session_id.clone(),
+            self.session.session_id().to_string(),
+            is_swarm,
+            std::sync::Arc::clone(&self.running_subagents),
+            self.swarm_events_tx.clone(),
+            parent_tx,
+            spawn_token,
+        );
+        // Agent is !Send so we run it on a blocking thread with block_on
+        // (same pattern as handle_subagent_call's async path). Dropping the
+        // JoinHandle detaches the task — it outlives this tool call.
+        drop(tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(async move {
+                let mut input = task;
+                loop {
+                    let _ = child.run_autonomous_loop(input).await;
+                    if !is_swarm {
+                        break;
+                    }
+                    match child.wait_for_next_injection().await {
+                        Some(msg) => input = msg,
+                        None => break,
+                    }
+                }
+            });
+        }));
+        serde_json::json!({"session_id": session_id, "resumed": true}).to_string()
     }
 
     // -------------------------------------------------------------------------
@@ -2147,6 +2500,11 @@ impl Agent {
             return Err(format!("could not create session dir: {e}"));
         }
 
+        // Persist lightweight spawn metadata next to the session file so the
+        // CLOSED session can later be listed (swarm_list) and faithfully
+        // resumed (sub_agent_resume) without parsing the whole history.
+        write_subagent_meta_sidecar(&subagent_dir, &session_id, agent_type, &member.objective);
+
         let (child_tx, child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
         let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
@@ -2202,13 +2560,17 @@ impl Agent {
         // and every sibling from the start.
         child.pending_system_reminders.push(briefing);
 
-        self.running_subagents
-            .insert(crate::swarm_registry::MemberHandle::new_swarm(
+        let spawn_token = {
+            let handle = crate::swarm_registry::MemberHandle::new_swarm(
                 &session_id,
                 agent_type,
                 &member.objective,
                 inject_tx,
-            ));
+            );
+            let token = handle.spawn_token.clone();
+            self.running_subagents.insert(handle);
+            token
+        };
 
         if let Some(ref mut ctx) = self.swarm_context {
             ctx.members.push(crate::swarm::SwarmMember {
@@ -2239,6 +2601,7 @@ impl Agent {
             std::sync::Arc::clone(&self.running_subagents),
             self.swarm_events_tx.clone(),
             self.parent_injection_tx.clone(),
+            spawn_token,
         );
 
         // Live-idle loop: after each turn the member parks on its injection
@@ -2437,22 +2800,65 @@ impl Agent {
 
     async fn handle_swarm_list(&self, _args: &serde_json::Value) -> String {
         let members = self.running_subagents.list();
+        let mut out = String::new();
         if members.is_empty() {
-            return "No active members.".to_string();
-        }
-        let mut out = if self.has_running_subagents() {
-            format!("Swarm members ({} total, work in flight):\n", members.len())
+            out.push_str("No active members.\n");
         } else {
-            format!("Swarm members ({} total, none running):\n", members.len())
-        };
-        for m in members {
+            out.push_str(&if self.has_running_subagents() {
+                format!("Swarm members ({} total, work in flight):\n", members.len())
+            } else {
+                format!("Swarm members ({} total, none running):\n", members.len())
+            });
+            for m in &members {
+                let marker = match m.status {
+                    crate::swarm_registry::MemberStatus::Spawning => "[spawning]",
+                    crate::swarm_registry::MemberStatus::Running => "[running]",
+                    crate::swarm_registry::MemberStatus::Idle => "[idle]",
+                    crate::swarm_registry::MemberStatus::Closed => "[closed]",
+                    crate::swarm_registry::MemberStatus::Crashed => "[crashed]",
+                };
+                out.push_str(&format!(
+                    "  {} [{}] {} — {}\n",
+                    &m.session_id[..8.min(m.session_id.len())],
+                    m.agent_type,
+                    marker,
+                    m.objective
+                ));
+            }
+        }
+
+        // CLOSED sub-agent sessions that can be relaunched with their saved
+        // context (sub_agent_resume). Metadata only — no history is parsed.
+        let subagent_dir = crate::session::blazer_dir()
+            .join("sessions")
+            .join("subagent");
+        let live_ids: std::collections::HashSet<String> = members
+            .iter()
+            .map(|m| m.session_id.clone())
+            .collect();
+        let resumable = list_resumable_subagent_sessions(&subagent_dir, &live_ids);
+        if !resumable.is_empty() {
             out.push_str(&format!(
-                "  {} [{}] {:?} — {}\n",
-                &m.session_id[..8.min(m.session_id.len())],
-                m.agent_type,
-                m.status,
-                m.objective
+                "Resumable closed sub-agent sessions ({} — relaunch with sub_agent_resume, newest first):\n",
+                resumable.len()
             ));
+            for s in resumable {
+                let when = s
+                    .modified
+                    .map(|t| {
+                        chrono::DateTime::<chrono::Local>::from(t)
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| "unknown".to_string());
+                out.push_str(&format!(
+                    "  {} [{}] [closed-resumable] — {} (last active {})\n",
+                    &s.session_id[..8.min(s.session_id.len())],
+                    s.agent_type.as_deref().unwrap_or("unknown"),
+                    s.objective.as_deref().unwrap_or("(no recorded objective)"),
+                    when
+                ));
+            }
         }
         out
     }

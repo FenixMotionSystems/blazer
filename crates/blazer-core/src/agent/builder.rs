@@ -483,6 +483,7 @@ impl AgentBuilder {
                     t,
                     ToolType::SubAgent
                         | ToolType::SubAgentInject
+                        | ToolType::SubAgentResume
                         | ToolType::AskUser
                         | ToolType::OracleCall
                         | ToolType::SwarmSpawn

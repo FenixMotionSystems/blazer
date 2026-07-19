@@ -1034,6 +1034,8 @@ impl Agent {
                         self.handle_subagent_call(&call.arguments).await
                     } else if tool_type == ToolType::SubAgentInject {
                         self.handle_subagent_inject(&call.arguments).await
+                    } else if tool_type == ToolType::SubAgentResume {
+                        self.handle_sub_agent_resume(&call.arguments).await
                     } else if tool_type == ToolType::SwarmSpawn {
                         self.handle_swarm_spawn(&call.arguments).await
                     } else if tool_type == ToolType::SwarmAdd {
@@ -1507,36 +1509,11 @@ mod native_loop_tests {
         }
     }
 
-    /// Serializes the swarm-spawn tests and points `blazer_dir()` at a tempdir
-    /// via `BLAZER_HOME` (restored on Drop, even on panic). Swarm children
-    /// write their sessions under `blazer_dir()`; mutating the process-global
-    /// `HOME` instead raced with other parallel tests that read it (e.g. the
-    /// bash-with-log tests) — a mid-test HOME swap could send their log into a
-    /// tempdir another test was about to delete.
-    static BLAZER_HOME_LOCK: Mutex<()> = Mutex::new(());
-
-    struct BlazerHomeGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        _dir: tempfile::TempDir,
-    }
-
-    impl BlazerHomeGuard {
-        fn new() -> Self {
-            let lock = BLAZER_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let dir = tempfile::TempDir::new().unwrap();
-            std::env::set_var("BLAZER_HOME", dir.path());
-            Self {
-                _lock: lock,
-                _dir: dir,
-            }
-        }
-    }
-
-    impl Drop for BlazerHomeGuard {
-        fn drop(&mut self) {
-            std::env::remove_var("BLAZER_HOME");
-        }
-    }
+    /// Swarm children write their sessions under `blazer_dir()`, so these tests
+    /// redirect `BLAZER_HOME` at a tempdir via the crate-wide shared guard
+    /// (`test_support::blazer_home_guard`) — one lock for every module, so
+    /// parallel tests can't race the process-global env var.
+    use crate::test_support::blazer_home_guard;
 
     /// Native mode end-to-end: the model answers with a native tool call, the
     /// agent runs it through the regular pipeline (ToolRequest/ToolCompleted),
@@ -1752,7 +1729,7 @@ mod native_loop_tests {
         let dir = tempfile::TempDir::new().unwrap();
         // handle_subagent_call writes the child's session under blazer_dir() —
         // redirect BLAZER_HOME so the test does not touch the real one.
-        let _blazer_home = BlazerHomeGuard::new();
+        let _blazer_home = blazer_home_guard();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             // Member turn 1: one chunk + done.
@@ -1849,7 +1826,7 @@ mod native_loop_tests {
         let dir = tempfile::TempDir::new().unwrap();
         // handle_swarm_spawn writes the child's session under blazer_dir() —
         // redirect BLAZER_HOME so the test does not touch the real one.
-        let _blazer_home = BlazerHomeGuard::new();
+        let _blazer_home = blazer_home_guard();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![
@@ -1957,7 +1934,7 @@ mod native_loop_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn swarm_spawn_legacy_single_still_works() {
         let dir = tempfile::TempDir::new().unwrap();
-        let _blazer_home = BlazerHomeGuard::new();
+        let _blazer_home = blazer_home_guard();
 
         let provider = Arc::new(ScriptedProvider::new(vec![vec![
             StreamEvent::Token {
@@ -2011,7 +1988,7 @@ mod native_loop_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn swarm_spawn_spawns_only_approved_subset() {
         let dir = tempfile::TempDir::new().unwrap();
-        let _blazer_home = BlazerHomeGuard::new();
+        let _blazer_home = blazer_home_guard();
 
         let provider = Arc::new(ScriptedProvider::new(vec![vec![
             StreamEvent::Token {
@@ -2082,7 +2059,7 @@ mod native_loop_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn swarm_add_injects_reminder_to_living_members() {
         let dir = tempfile::TempDir::new().unwrap();
-        let _blazer_home = BlazerHomeGuard::new();
+        let _blazer_home = blazer_home_guard();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             // Member A turn 1 (from the initial spawn).
@@ -2203,5 +2180,328 @@ mod native_loop_tests {
 
         agent.running_subagents.close(&sid_a);
         agent.running_subagents.close(&sid_b);
+    }
+
+    /// `sub_agent_resume` happy path: a normal (non-swarm) async subagent
+    /// closes on completion; resuming its persisted session relaunches an
+    /// agent that wakes up WITH its prior history and answers the new task.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sub_agent_resume_relaunches_closed_session_with_history() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            // Original subagent turn.
+            vec![
+                StreamEvent::Token {
+                    content: "first-result".into(),
+                },
+                done(),
+            ],
+            // Resumed turn.
+            vec![
+                StreamEvent::Token {
+                    content: "resumed-result".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = format!("coord-{}", uuid::Uuid::new_v4());
+        // NO swarm_context: plain sub_agent lifecycle (closes on completion).
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Default)
+            .build(event_tx)
+            .expect("coordinator builds");
+
+        let result = agent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "execute",
+                "task": "original-task-xyz",
+                "mode": "async",
+            }))
+            .await;
+        let sid = serde_json::from_str::<serde_json::Value>(&result).expect("spawn returns json")
+            ["session_id"]
+            .as_str()
+            .expect("session_id present")
+            .to_string();
+
+        // The subagent completes and — being a normal subagent — CLOSES.
+        {
+            let rx = agent
+                .tool_injection_rx
+                .as_mut()
+                .expect("tool injection channel");
+            let notif = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
+                .await
+                .expect("first completion notification arrives")
+                .expect("channel open");
+            assert!(notif.contains("first-result"), "got: {notif}");
+        }
+        assert!(
+            !agent.running_subagents.is_reachable(&sid),
+            "a finished normal subagent must be closed (resumable, not live)"
+        );
+
+        // Resume it with a new task.
+        let resumed = agent
+            .handle_sub_agent_resume(&serde_json::json!({
+                "session_id": sid,
+                "task": "follow-up-abc",
+                "description": "resume the closed subagent",
+            }))
+            .await;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&resumed).expect("resume returns json");
+        assert_eq!(parsed["resumed"], serde_json::json!(true));
+        assert_eq!(parsed["session_id"], serde_json::json!(sid.clone()));
+        // Registered synchronously; the DEAD spawn's monitor finishing its
+        // drain must not evict this fresh handle (close_if_token).
+        assert!(agent.running_subagents.is_reachable(&sid));
+
+        // The resumed agent completes its new turn.
+        {
+            let rx = agent
+                .tool_injection_rx
+                .as_mut()
+                .expect("tool injection channel");
+            let notif = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
+                .await
+                .expect("resumed completion notification arrives")
+                .expect("channel open");
+            assert!(notif.contains("resumed-result"), "got: {notif}");
+        }
+
+        // The resumed turn ran with the PRIOR history loaded: the provider saw
+        // the original task, the original answer, and the new task.
+        let inputs = provider.inputs.lock().unwrap();
+        let resume_input = inputs.last().expect("the resume turn hit the provider");
+        let wire: String = resume_input
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            wire.contains("original-task-xyz"),
+            "resumed agent must wake with its prior task in history: {wire}"
+        );
+        assert!(
+            wire.contains("first-result"),
+            "resumed agent must wake with its prior answer in history: {wire}"
+        );
+        assert!(
+            wire.contains("follow-up-abc"),
+            "resumed agent must receive the new task: {wire}"
+        );
+        drop(inputs);
+    }
+
+    /// `sub_agent_resume` on a LIVE member is an error that points at
+    /// sub_agent_inject — also when using the short id shown by swarm_list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sub_agent_resume_rejects_live_member() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "member done".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = format!("coord-{}", uuid::Uuid::new_v4());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+
+        let result = agent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "execute",
+                "task": "do the thing",
+                "mode": "async",
+            }))
+            .await;
+        let sid = serde_json::from_str::<serde_json::Value>(&result).expect("spawn returns json")
+            ["session_id"]
+            .as_str()
+            .expect("session_id present")
+            .to_string();
+        {
+            let rx = agent
+                .tool_injection_rx
+                .as_mut()
+                .expect("tool injection channel");
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
+                .await
+                .expect("member completion notification arrives")
+                .expect("channel open");
+        }
+        assert!(agent.running_subagents.is_reachable(&sid));
+
+        // Full id → error guiding to inject.
+        let err = agent
+            .handle_sub_agent_resume(&serde_json::json!({
+                "session_id": sid,
+                "task": "more work",
+            }))
+            .await;
+        assert!(
+            err.contains("sub_agent_inject"),
+            "live member must be driven via inject: {err}"
+        );
+        // Short (8-char) id → same guard (the member is still live).
+        let err = agent
+            .handle_sub_agent_resume(&serde_json::json!({
+                "session_id": &sid[..8],
+                "task": "more work",
+            }))
+            .await;
+        assert!(
+            err.contains("sub_agent_inject"),
+            "short id of a live member must also hit the guard: {err}"
+        );
+
+        agent.running_subagents.close(&sid);
+    }
+
+    /// `sub_agent_resume` with an unknown id fails clearly and points at
+    /// swarm_list; missing args get their own errors.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sub_agent_resume_unknown_session_id_errors() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(format!("coord-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Default)
+            .build(event_tx)
+            .expect("coordinator builds");
+
+        let err = agent
+            .handle_sub_agent_resume(&serde_json::json!({
+                "session_id": uuid::Uuid::new_v4().to_string(),
+                "task": "anything",
+            }))
+            .await;
+        assert!(
+            err.contains("no closed sub-agent session"),
+            "unknown id must say so: {err}"
+        );
+        assert!(err.contains("swarm_list"), "error must guide to swarm_list: {err}");
+
+        let err = agent
+            .handle_sub_agent_resume(&serde_json::json!({"task": "anything"}))
+            .await;
+        assert!(err.contains("missing session_id"), "got: {err}");
+        let err = agent
+            .handle_sub_agent_resume(&serde_json::json!({
+                "session_id": uuid::Uuid::new_v4().to_string(),
+            }))
+            .await;
+        assert!(err.contains("missing task"), "got: {err}");
+    }
+
+    /// `swarm_list` marks live members ([idle]/[running]) AND lists closed
+    /// sub-agent sessions from disk as [closed-resumable] with cheap metadata
+    /// (short id, agent_type, objective from the spawn sidecar, last activity).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn swarm_list_marks_live_idle_and_closed_resumable_sessions() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "mapping done".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = format!("coord-{}", uuid::Uuid::new_v4());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+
+        let result = agent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "explore",
+                "task": "map-the-repo",
+                "mode": "async",
+            }))
+            .await;
+        let sid = serde_json::from_str::<serde_json::Value>(&result).expect("spawn returns json")
+            ["session_id"]
+            .as_str()
+            .expect("session_id present")
+            .to_string();
+        {
+            let rx = agent
+                .tool_injection_rx
+                .as_mut()
+                .expect("tool injection channel");
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
+                .await
+                .expect("member completion notification arrives")
+                .expect("channel open");
+        }
+
+        // While the member is live-idle: shown as [idle], NOT as resumable.
+        let list = agent.handle_swarm_list(&serde_json::json!({})).await;
+        assert!(list.contains("[idle]"), "live idle member listed: {list}");
+        assert!(list.contains("[explore]"), "agent_type shown: {list}");
+        assert!(list.contains("map-the-repo"), "objective shown: {list}");
+        assert!(
+            !list.contains("[closed-resumable]"),
+            "a live member must not appear as resumable: {list}"
+        );
+
+        // After the coordinator closes it: it leaves the live section and
+        // appears as a closed-resumable session with its sidecar metadata.
+        agent.running_subagents.close(&sid);
+        let list = agent.handle_swarm_list(&serde_json::json!({})).await;
+        assert!(list.contains("No active members."), "got: {list}");
+        assert!(
+            list.contains("[closed-resumable]"),
+            "closed session must be listed as resumable: {list}"
+        );
+        assert!(
+            list.contains(&sid[..8]),
+            "short id shown for copy-paste into sub_agent_resume: {list}"
+        );
+        assert!(list.contains("[explore]"), "sidecar agent_type shown: {list}");
+        assert!(
+            list.contains("map-the-repo"),
+            "sidecar objective shown: {list}"
+        );
+        assert!(list.contains("(last active "), "activity time shown: {list}");
     }
 }
