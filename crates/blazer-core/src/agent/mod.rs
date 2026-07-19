@@ -2399,6 +2399,8 @@ impl Agent {
             .unwrap_or("")
             .to_string();
 
+        // Phase 5: auto-classify the message type.
+        let msg_type = crate::swarm_registry::classify_message_type(&message);
         match self.running_subagents.get_inject_tx(&target_id) {
             Some(tx) => {
                 if tx.send(message).is_err() {
@@ -2407,6 +2409,10 @@ impl Agent {
                 // A successful send wakes an Idle member for another turn.
                 self.running_subagents
                     .set_status(&target_id, crate::swarm_registry::MemberStatus::Running);
+                // Queue = do-not-close guard.
+                if matches!(msg_type, crate::swarm_registry::MessageType::Queue) {
+                    self.running_subagents.mark_queued(&target_id);
+                }
             }
             None => {
                 return format!("swarm_message: no reachable swarm agent with id {target_id}");
@@ -2415,10 +2421,12 @@ impl Agent {
 
         let sender_id = self.session.session_id().to_string();
         if let Some(ref tx) = self.parent_injection_tx {
+            let type_label = format!("{:?}", msg_type).to_lowercase();
             let notification = format!(
-                "[swarm_message: {} \u{2192} {}]\n{}",
+                "[swarm_message: {} \u{2192} {} ({})]\n{}",
                 &sender_id[..sender_id.len().min(8)],
                 &target_id[..target_id.len().min(8)],
+                type_label,
                 description
             );
             let _ = tx.send(notification);

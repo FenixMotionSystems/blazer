@@ -16,6 +16,44 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::mpsc::UnboundedSender;
 
+/// Auto-detected message type for user→member messaging.
+/// Maps to Codex's Interrupt/Steer/Queue but keeps blazer's names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageType {
+    /// Abrupt turn — change direction NOW (cuts the loop).
+    Steer,
+    /// Gentle correction — changes the outcome without a hard turn.
+    Reminder,
+    /// Extra task appended AFTER the current work.
+    Queue,
+}
+
+/// Auto-flag the message type based on content heuristics.
+pub fn classify_message_type(text: &str) -> MessageType {
+    let lower = text.to_lowercase();
+    if lower.contains("wrong")
+        || lower.contains("mistake")
+        || lower.contains("error")
+        || lower.contains("must be")
+        || lower.contains("stop")
+        || lower.starts_with("you're")
+        || lower.starts_with("you are")
+        || lower.starts_with("no,")
+        || lower.starts_with("no!")
+    {
+        MessageType::Steer
+    } else if lower.contains("when you finish")
+        || lower.contains("also ")
+        || lower.contains("after that")
+        || lower.contains("additionally")
+        || lower.contains("queue")
+    {
+        MessageType::Queue
+    } else {
+        MessageType::Reminder
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemberStatus {
     Spawning,
@@ -88,6 +126,8 @@ pub struct SwarmRegistry {
     /// turn (the coordinator's agent had already closed). Drained by the next
     /// agent built for the session at run start.
     pending_wakes: Mutex<Vec<String>>,
+    /// Members that have received queued (do-not-close) messages.
+    queued: Mutex<HashMap<String, bool>>,
 }
 
 impl SwarmRegistry {
@@ -95,6 +135,7 @@ impl SwarmRegistry {
         Self {
             members: Mutex::new(HashMap::new()),
             pending_wakes: Mutex::new(Vec::new()),
+            queued: Mutex::new(HashMap::new()),
         }
     }
 
@@ -140,6 +181,7 @@ impl SwarmRegistry {
     /// the last `inject_tx` clone here (the loop's `injection_rx` then ends).
     pub fn close(&self, session_id: &str) {
         self.lock().remove(session_id);
+        self.clear_queued(session_id);
     }
 
     /// Remove the member ONLY if the registered handle is still the spawn the
@@ -195,6 +237,33 @@ impl SwarmRegistry {
     /// Take every parked wake notification (leaves the outbox empty).
     pub fn drain_pending_wakes(&self) -> Vec<String> {
         std::mem::take(&mut *self.pending_wakes.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// True if the member has received a queued (do-not-close) message.
+    /// The coordinator must NOT close a member with queued input.
+    pub fn has_queued(&self, session_id: &str) -> bool {
+        self.queued
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Flag a member as having queued input (do-not-close guard).
+    pub fn mark_queued(&self, session_id: &str) {
+        self.queued
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id.to_string(), true);
+    }
+
+    /// Clear the queued flag (e.g. after the member processes the queued input).
+    pub fn clear_queued(&self, session_id: &str) {
+        self.queued
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
     }
 }
 
@@ -324,5 +393,34 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &b), "same session → same registry");
         let c = registry_for_session("test-session-other-registry");
         assert!(!Arc::ptr_eq(&a, &c), "different session → different registry");
+    }
+
+    // ── Phase 5: messaging + has_queued ──
+
+    #[test]
+    fn has_queued_true_after_queue_message() {
+        let reg = SwarmRegistry::new();
+        reg.insert(MemberHandle::new_swarm("m1", "execute", "work", dummy_tx()));
+        assert!(!reg.has_queued("m1"));
+        reg.mark_queued("m1");
+        assert!(reg.has_queued("m1"), "after queue message, has_queued must be true");
+    }
+
+    #[test]
+    fn has_queued_resets_on_close() {
+        let reg = SwarmRegistry::new();
+        reg.insert(MemberHandle::new_swarm("m2", "execute", "work", dummy_tx()));
+        reg.mark_queued("m2");
+        reg.close("m2");
+        // After close, member is gone — has_queued returns false (not found).
+        assert!(!reg.has_queued("m2"));
+    }
+
+    #[test]
+    fn classify_swarm_message_types() {
+        assert_eq!(classify_message_type("You're wrong: the button must be red"), MessageType::Steer);
+        assert_eq!(classify_message_type("Not pure blue, a pastel one"), MessageType::Reminder);
+        assert_eq!(classify_message_type("When you finish, also research X"), MessageType::Queue);
+        assert_eq!(classify_message_type("hello there"), MessageType::Reminder); // default
     }
 }

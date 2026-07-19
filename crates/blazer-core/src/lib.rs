@@ -20,6 +20,7 @@ pub mod subagent;
 pub mod swarm;
 pub use swarm::*;
 pub mod swarm_registry;
+pub use swarm_registry::{classify_message_type, MessageType};
 pub mod todo;
 pub mod tool_output_log;
 pub mod tools;
