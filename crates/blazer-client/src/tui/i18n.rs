@@ -148,7 +148,9 @@ pub fn t<'a>(
 
     let mut errors = vec![];
     let result = bundle.format_pattern(pattern, Some(&fluent_args), &mut errors);
-    Cow::Owned(result.into_owned())
+    // Fluent FTL treats `\n` as literal text, not a newline escape.
+    // Normalize to real newlines so multi-line locale strings render correctly.
+    Cow::Owned(result.into_owned().replace("\\n", "\n"))
 }
 
 /// Translate without args.
