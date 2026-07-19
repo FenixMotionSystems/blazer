@@ -796,6 +796,7 @@ impl App {
                     preview: None,
                     project_dir: Some(Self::current_workspace_dir().to_string_lossy().to_string()),
                     agent_slug: None,
+                    parent_session_id: None,
                     created_at: now.clone(),
                     last_updated: now,
                 });
@@ -1030,6 +1031,7 @@ impl App {
                 preview: None,
                 project_dir: Some(Self::current_workspace_dir().to_string_lossy().to_string()),
                 agent_slug: None,
+                parent_session_id: None,
                 created_at: now.clone(),
                 last_updated: now,
             });

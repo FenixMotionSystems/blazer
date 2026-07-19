@@ -264,6 +264,7 @@ impl App {
                 preview: session.preview.clone(),
                 project_dir: Some(session.workspace.clone()),
                 agent_slug: None,
+                parent_session_id: None,
                 created_at: session.created_at.to_rfc3339(),
                 last_updated: session.updated_at.to_rfc3339(),
             });

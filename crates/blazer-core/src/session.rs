@@ -475,6 +475,8 @@ pub struct SessionIndexEntry {
     pub project_dir: Option<String>,
     #[serde(default)]
     pub agent_slug: Option<String>,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
     pub created_at: String,
     pub last_updated: String,
 }
@@ -553,6 +555,7 @@ pub fn update_session_index_in_dir(
             preview,
             project_dir: project_dir.map(|s| s.to_string()),
             agent_slug: agent_slug.map(|s| s.to_string()),
+            parent_session_id: None,
             created_at: ts.clone(),
             last_updated: ts,
         });
@@ -2031,6 +2034,7 @@ mod index_title_reconcile_tests {
             preview: None,
             project_dir: None,
             agent_slug: None,
+            parent_session_id: None,
             created_at: "2026-07-01T00:00:00Z".into(),
             last_updated: "2026-07-01T00:00:00Z".into(),
         }
@@ -2343,5 +2347,24 @@ mod locked_title_tests {
         // Empty title should be a no-op
         store.append_locked_title("  ").unwrap();
         assert!(!session_has_locked_title(dir.path(), session_id));
+    }
+}
+
+#[cfg(test)]
+mod parent_session_id_tests {
+    use super::*;
+
+    #[test]
+    fn session_index_entry_defaults_parent_to_none_and_roundtrips() {
+        // Legacy JSON without the field must still deserialize (parent = None).
+        let legacy = r#"{"id":"a","project_dir":null,"created_at":"t","last_updated":"t"}"#;
+        let e: SessionIndexEntry = serde_json::from_str(legacy).unwrap();
+        assert_eq!(e.parent_session_id, None);
+        // And a set parent round-trips.
+        let mut e2 = e.clone();
+        e2.parent_session_id = Some("parent-1".into());
+        let s = serde_json::to_string(&e2).unwrap();
+        let back: SessionIndexEntry = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.parent_session_id.as_deref(), Some("parent-1"));
     }
 }

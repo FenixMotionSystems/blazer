@@ -953,6 +953,7 @@ mod tests {
             preview: None,
             project_dir: None,
             agent_slug: None,
+            parent_session_id: None,
             created_at: last_updated.into(),
             last_updated: last_updated.into(),
         }
