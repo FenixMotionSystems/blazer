@@ -147,6 +147,11 @@ pub enum ClientMessage {
     StopGeneration,
     ApproveToolExecution {
         id: String,
+        /// Optional approval payload (batch approval: which `swarm_spawn`
+        /// members the user selected). `None` = approve everything — old
+        /// clients and the web auto-approval send no payload.
+        #[serde(default)]
+        payload: Option<serde_json::Value>,
     },
     RejectToolExecution {
         id: String,

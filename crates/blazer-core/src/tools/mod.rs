@@ -1169,6 +1169,7 @@ impl ToolExecutor {
 
             // Swarm tools — handled by the Agent directly, not the tool executor.
             ToolType::SwarmSpawn
+            | ToolType::SwarmAdd
             | ToolType::SwarmMessage
             | ToolType::SwarmClose
             | ToolType::SwarmList

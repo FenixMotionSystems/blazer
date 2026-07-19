@@ -306,36 +306,58 @@ impl App {
                         if is_active {
                             s.scroll_offset = usize::MAX;
                         }
-                        if tool_name == "swarm_spawn" {
-                            let agent_type = args
-                                .get("agent_type")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("execute")
-                                .to_string();
-                            let objective = args
-                                .get("objective")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let workspace = args
-                                .get("workspace")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let description = args
-                                .get("description")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
+                        if tool_name == "swarm_spawn" || tool_name == "swarm_add" {
+                            // Batch modal: parse the members array (the shared
+                            // parser also maps the legacy single-member shape to
+                            // a batch of one). Fall back to one spec built from
+                            // the top-level fields if the args are malformed, so
+                            // the user can still approve/reject instead of the
+                            // approval hanging forever.
+                            let specs: Vec<SwarmSpawnMemberSpec> =
+                                blazer_common::tools::parse_swarm_spawn_members(&args)
+                                    .map(|members| {
+                                        members
+                                            .into_iter()
+                                            .map(|m| SwarmSpawnMemberSpec {
+                                                agent_type: m
+                                                    .agent_type
+                                                    .unwrap_or_else(|| "execute".into()),
+                                                objective: m.objective,
+                                                workspace: m.workspace.unwrap_or_default(),
+                                                description: m.description,
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_else(|_| {
+                                        vec![SwarmSpawnMemberSpec {
+                                            agent_type: args
+                                                .get("agent_type")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("execute")
+                                                .to_string(),
+                                            objective: args
+                                                .get("objective")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("")
+                                                .to_string(),
+                                            workspace: args
+                                                .get("workspace")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("")
+                                                .to_string(),
+                                            description: args
+                                                .get("description")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("")
+                                                .to_string(),
+                                        }]
+                                    });
                             self.modal =
-                                Some(AppModal::SwarmSpawnApproval(SwarmSpawnApprovalModal {
-                                    tool_id: tool_id.clone(),
-                                    agent_type,
-                                    objective,
-                                    workspace,
-                                    description,
-                                    session_id: session_id.to_string(),
-                                }));
+                                Some(AppModal::SwarmSpawnApproval(SwarmSpawnApprovalModal::new(
+                                    tool_id.clone(),
+                                    session_id.to_string(),
+                                    specs,
+                                )));
                             return;
                         }
                         s.pending_approvals.push(PendingApproval {

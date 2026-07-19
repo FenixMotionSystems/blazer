@@ -297,7 +297,9 @@ fn tool_status_label(tool_name: &str, app: &App) -> String {
         "canvas" | "canvas_edit" => "tool-canvas",
         "artifact_publish" | "artifact_read" | "artifact_list" => "tool-artifact",
         // Sub-agents / swarm
-        "sub_agent" | "sub_agent_inject" | "swarm_spawn" | "swarm_message" => "tool-coordinating",
+        "sub_agent" | "sub_agent_inject" | "swarm_spawn" | "swarm_add" | "swarm_message" => {
+            "tool-coordinating"
+        }
         // Misc
         "ask_user" => "tool-ask-user",
         "mcp_call" => "tool-mcp",

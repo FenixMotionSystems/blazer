@@ -149,6 +149,7 @@ fn should_expose_in_prompt(
             | ToolType::SubAgent
             | ToolType::SubAgentInject
             | ToolType::SwarmSpawn
+            | ToolType::SwarmAdd
             | ToolType::SwarmMessage
             | ToolType::SwarmClose
             | ToolType::SwarmList
@@ -611,6 +612,7 @@ mod tests {
     #[test]
     fn swarm_tools_exposed_in_prompt() {
         assert!(should_expose_in_prompt(&ToolType::SwarmSpawn, None, None));
+        assert!(should_expose_in_prompt(&ToolType::SwarmAdd, None, None));
         assert!(should_expose_in_prompt(&ToolType::SwarmMessage, None, None));
         assert!(should_expose_in_prompt(&ToolType::SwitchMode, None, None));
     }

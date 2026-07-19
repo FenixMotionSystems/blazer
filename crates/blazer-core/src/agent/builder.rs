@@ -620,6 +620,7 @@ impl AgentBuilder {
             hooks,
             pending_system_reminders: Vec::new(),
             steer_pending: None,
+            pending_approval_payload: None,
             cancel: cancel_token.unwrap_or_else(CancellationToken::new),
             injection_rx,
             tool_injection_rx: Some(tool_rx),

@@ -301,6 +301,18 @@ pub fn format_tool_args_summary(args: &serde_json::Value) -> String {
             .and_then(|v| v.as_str())
             .unwrap_or("sub-agent result");
         format!("{} · {}", short_id, description)
+    } else if let Some(members) = args.get("members").and_then(|v| v.as_array()) {
+        // swarm_spawn batch: surface the team size plus the first objective.
+        let first = members
+            .first()
+            .and_then(|m| m.get("objective"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if members.len() > 1 {
+            format!("{} agents · {}…", members.len(), first)
+        } else {
+            first.to_string()
+        }
     } else if let Some(task) = args
         .get("task")
         .or_else(|| args.get("objective"))

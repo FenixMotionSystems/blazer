@@ -995,8 +995,15 @@ pub fn workspace_id_from_path(path: &Path) -> String {
         .join("-")
 }
 
-/// `~/.blazer/` root
+/// `~/.blazer/` root. `BLAZER_HOME` overrides the location entirely (tests and
+/// side-by-side isolated installs); when unset it is `<home>/.blazer`.
 pub fn blazer_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("BLAZER_HOME") {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".blazer")

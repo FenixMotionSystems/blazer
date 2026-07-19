@@ -1212,14 +1212,79 @@ impl ProviderPickerModal {
     }
 }
 
-#[derive(Clone)]
-pub struct SwarmSpawnApprovalModal {
-    pub tool_id: String,
+/// One proposed swarm member in the batch approval modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwarmSpawnMemberSpec {
     pub agent_type: String,
     pub objective: String,
     pub workspace: String,
     pub description: String,
+}
+
+/// Batch approval for `swarm_spawn` (and the single-member `swarm_add`).
+///
+/// Multi-select: the user moves with ↑/↓, toggles members with Space, approves
+/// the SELECTED subset with Enter and rejects the whole batch with Esc. With a
+/// single spec the render keeps the old compact view (no checkboxes) and Enter
+/// sends a plain payload-less approve (full backwards compatibility).
+#[derive(Clone)]
+pub struct SwarmSpawnApprovalModal {
+    pub tool_id: String,
     pub session_id: String,
+    pub specs: Vec<SwarmSpawnMemberSpec>,
+    pub selected: Vec<bool>,
+    pub cursor: usize,
+}
+
+impl SwarmSpawnApprovalModal {
+    pub fn new(tool_id: String, session_id: String, specs: Vec<SwarmSpawnMemberSpec>) -> Self {
+        let n = specs.len();
+        Self {
+            tool_id,
+            session_id,
+            specs,
+            // Everything starts selected: the coordinator proposed the team,
+            // the user deselects what they don't want. Matches the old modal,
+            // where Enter approved the (single) proposal.
+            selected: vec![true; n],
+            cursor: 0,
+        }
+    }
+
+    /// Multi-select is only meaningful with 2+ members; a single member keeps
+    /// the legacy approve/reject UX.
+    pub fn is_batch(&self) -> bool {
+        self.specs.len() > 1
+    }
+
+    /// Move the cursor with wrap-around. No-op with fewer than 2 members.
+    pub fn move_cursor(&mut self, delta: isize) {
+        let n = self.specs.len();
+        if n < 2 {
+            return;
+        }
+        let cur = self.cursor as isize;
+        self.cursor = (cur + delta).rem_euclid(n as isize) as usize;
+    }
+
+    /// Toggle the member under the cursor. No-op with fewer than 2 members.
+    pub fn toggle_cursor(&mut self) {
+        if !self.is_batch() {
+            return;
+        }
+        if let Some(sel) = self.selected.get_mut(self.cursor) {
+            *sel = !*sel;
+        }
+    }
+
+    /// Indices the user left selected — the subset the tool handler spawns.
+    pub fn approved_indices(&self) -> Vec<usize> {
+        self.selected
+            .iter()
+            .enumerate()
+            .filter_map(|(i, sel)| if *sel { Some(i) } else { None })
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3561,5 +3626,65 @@ mod help_tests {
         let before = titles.len();
         titles.dedup();
         assert_eq!(before, titles.len(), "duplicate title_key in help table");
+    }
+}
+
+#[cfg(test)]
+mod swarm_spawn_approval_tests {
+    use super::*;
+
+    fn spec(objective: &str) -> SwarmSpawnMemberSpec {
+        SwarmSpawnMemberSpec {
+            agent_type: "execute".into(),
+            objective: objective.into(),
+            workspace: "/tmp/w".into(),
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn all_selected_by_default_and_cursor_wraps() {
+        let mut m = SwarmSpawnApprovalModal::new(
+            "t1".into(),
+            "s1".into(),
+            vec![spec("a"), spec("b"), spec("c")],
+        );
+        assert!(m.is_batch());
+        assert_eq!(m.approved_indices(), vec![0, 1, 2]);
+        m.move_cursor(-1);
+        assert_eq!(m.cursor, 2, "up from the first row wraps to the last");
+        m.move_cursor(1);
+        assert_eq!(m.cursor, 0);
+    }
+
+    #[test]
+    fn toggle_selects_the_subset() {
+        let mut m = SwarmSpawnApprovalModal::new(
+            "t1".into(),
+            "s1".into(),
+            vec![spec("a"), spec("b"), spec("c")],
+        );
+        m.toggle_cursor(); // deselect 0
+        m.move_cursor(1);
+        m.move_cursor(1);
+        m.toggle_cursor(); // deselect 2
+        assert_eq!(m.approved_indices(), vec![1]);
+        // Toggling everything off is allowed: approve-with-empty-subset is a
+        // valid answer (distinct from Esc's reject-all).
+        m.move_cursor(-1);
+        m.toggle_cursor();
+        assert_eq!(m.approved_indices(), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn single_member_keeps_legacy_behaviour() {
+        let mut m = SwarmSpawnApprovalModal::new("t1".into(), "s1".into(), vec![spec("a")]);
+        assert!(!m.is_batch());
+        // Cursor/toggle are inert: the compact view has no checkboxes and
+        // Enter sends a plain payload-less approval.
+        m.move_cursor(1);
+        assert_eq!(m.cursor, 0);
+        m.toggle_cursor();
+        assert_eq!(m.approved_indices(), vec![0]);
     }
 }

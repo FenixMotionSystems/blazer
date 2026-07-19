@@ -104,9 +104,12 @@ pub enum ToolType {
     SubAgentInject,
 
     // --- Swarm Mode ---
-    /// Coordinator proposes a new specialized sub-agent (requires user approval per spawn).
-    /// Available to coordinator only when swarm mode is active.
+    /// Coordinator proposes a batch of specialized sub-agents (one user approval
+    /// covers the whole batch). Available to coordinator only when swarm mode is active.
     SwarmSpawn,
+    /// Coordinator adds one more member to an already-running swarm; all living
+    /// members are notified so their swarm context stays current.
+    SwarmAdd,
     /// Peer-to-peer inter-agent message with coordinator notification.
     /// Available to all agents in a swarm.
     SwarmMessage,
@@ -342,6 +345,7 @@ impl ToolType {
             Self::SubAgent => "sub_agent",
             Self::SubAgentInject => "sub_agent_inject",
             Self::SwarmSpawn => "swarm_spawn",
+            Self::SwarmAdd => "swarm_add",
             Self::SwarmMessage => "swarm_message",
             Self::SwarmClose => "swarm_close",
             Self::SwarmList => "swarm_list",
@@ -443,6 +447,7 @@ impl ToolType {
             "sub_agent" | "SubAgent" | "agent" => Some(Self::SubAgent),
             "sub_agent_inject" | "SubAgentInject" => Some(Self::SubAgentInject),
             "swarm_spawn" | "SwarmSpawn" => Some(Self::SwarmSpawn),
+            "swarm_add" | "SwarmAdd" => Some(Self::SwarmAdd),
             "swarm_message" | "SwarmMessage" => Some(Self::SwarmMessage),
             "swarm_close" | "SwarmClose" => Some(Self::SwarmClose),
             "swarm_list" | "SwarmList" => Some(Self::SwarmList),
@@ -556,7 +561,8 @@ impl ToolType {
             }
             Self::SubAgent => "Spawn a specialized sub-agent for a focused task",
             Self::SubAgentInject => "Send a message to a running async sub-agent",
-            Self::SwarmSpawn => "Propose a new specialized sub-agent to join the swarm (requires user approval)",
+            Self::SwarmSpawn => "Propose the full swarm team in ONE batch call (members array); the user approves the batch once",
+            Self::SwarmAdd => "Add one more member to the running swarm; every living member is notified",
             Self::SwarmMessage => "Send a peer-to-peer message to another swarm agent",
             Self::SwarmClose => "Close a swarm member agent, ending its session and removing it from the swarm",
             Self::SwarmList => "List the swarm's live members with their lifecycle status (running/idle/crashed)",
@@ -652,6 +658,7 @@ impl ToolType {
             Self::SubAgent => "🤖",
             Self::SubAgentInject => "📨",
             Self::SwarmSpawn => "🐝",
+            Self::SwarmAdd => "🐣",
             Self::SwarmMessage => "📡",
             Self::SwarmClose => "🛑",
             Self::SwarmList => "📋",
@@ -777,6 +784,7 @@ impl ToolType {
                 |                 Self::SubAgent
                 | Self::SubAgentInject
                 | Self::SwarmSpawn
+                | Self::SwarmAdd
                 | Self::SwarmMessage
                 | Self::SwarmClose
                 | Self::McpCall // Depending on the MCP server, this might be destructive, err on side of caution
@@ -821,6 +829,7 @@ impl ToolType {
                 | Self::SubAgentInject
                 | Self::AskUser
                 | Self::SwarmSpawn
+                | Self::SwarmAdd
                 | Self::SwarmMessage
                 | Self::SwarmClose
                 | Self::SwarmList
@@ -860,6 +869,7 @@ impl ToolType {
             Self::SubAgent,
             Self::SubAgentInject,
             Self::SwarmSpawn,
+            Self::SwarmAdd,
             Self::SwarmMessage,
             Self::SwarmClose,
             Self::SwarmList,
@@ -1330,29 +1340,89 @@ impl ToolType {
             Self::SwarmSpawn => serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "members": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "PREFERRED: the full team in ONE call. Every member is born knowing all its siblings' session ids. Each member: {objective, workspace?, agent_type?|profile?, description}.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "objective": {
+                                    "type": "string",
+                                    "description": "Self-contained task for this sub-agent. Include all context it needs — no shared history."
+                                },
+                                "workspace": {
+                                    "type": "string",
+                                    "description": "Absolute path to the workspace this agent works in. Defaults to the coordinator's workspace."
+                                },
+                                "agent_type": {
+                                    "type": "string",
+                                    "enum": ["plan", "investigate", "execute", "build", "review", "explore"],
+                                    "description": "Type of specialized agent to spawn. Ignored when `profile` is set."
+                                },
+                                "profile": {
+                                    "type": "string",
+                                    "description": "Optional user-defined profile name from config. If set, overrides `agent_type` and routes to that profile's provider."
+                                },
+                                "description": {
+                                    "type": "string",
+                                    "description": "Human-readable explanation shown to the user in the approval dialog."
+                                }
+                            },
+                            "required": ["objective", "description"]
+                        }
+                    },
                     "objective": {
                         "type": "string",
-                        "description": "Self-contained task for the sub-agent. Include all context it needs — no shared history."
+                        "description": "LEGACY single-member form: self-contained task for the sub-agent. Use `members` instead for new calls. Do NOT combine both."
                     },
                     "workspace": {
                         "type": "string",
-                        "description": "Absolute path to the workspace this agent will work in."
+                        "description": "LEGACY single-member form: absolute workspace path. Defaults to the coordinator's workspace."
+                    },
+                    "agent_type": {
+                        "type": "string",
+                        "enum": ["plan", "investigate", "execute", "build", "review", "explore"],
+                        "description": "LEGACY single-member form: type of specialized agent to spawn. Ignored when `profile` is set."
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "LEGACY single-member form: human-readable explanation shown to the user."
+                    },
+                    "profile": {
+                        "type": "string",
+                        "description": "LEGACY single-member form: optional user-defined profile name from config. Overrides `agent_type`."
+                    }
+                },
+                "required": []
+            }),
+
+            Self::SwarmAdd => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "objective": {
+                        "type": "string",
+                        "description": "Self-contained task for the new sub-agent. Include all context it needs — no shared history."
+                    },
+                    "workspace": {
+                        "type": "string",
+                        "description": "Absolute path to the workspace this agent works in. Defaults to the coordinator's workspace."
                     },
                     "agent_type": {
                         "type": "string",
                         "enum": ["plan", "investigate", "execute", "build", "review", "explore"],
                         "description": "Type of specialized agent to spawn. Ignored when `profile` is set."
                     },
-                    "description": {
-                        "type": "string",
-                        "description": "Human-readable explanation shown to the user in the approval dialog."
-                    },
                     "profile": {
                         "type": "string",
                         "description": "Optional user-defined profile name from config. If set, overrides `agent_type` and routes to that profile's provider."
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Human-readable explanation shown to the user in the approval dialog."
                     }
                 },
-                "required": ["objective", "workspace", "agent_type", "description"]
+                "required": ["objective", "description"]
             }),
 
             Self::SwarmMessage => serde_json::json!({
@@ -2734,7 +2804,8 @@ impl ToolType {
             Self::GetAgentDraft => "(no arguments)",
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
-            Self::SwarmSpawn => "objective: str, workspace: str, agent_type: str, profile?: str, description: str",
+            Self::SwarmSpawn => "members: [{objective: str, workspace?: str, agent_type?: str, profile?: str, description: str}] (min 1)",
+            Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: str, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str",
             Self::SwarmClose => "session_id: str",
             Self::SwarmList => "(no params)",
@@ -2828,13 +2899,82 @@ impl ToolType {
             Self::GetAgentDraft => "(no arguments)",
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
-            Self::SwarmSpawn => "objective: str, workspace: str, agent_type: plan|investigate|execute|build|review|explore, profile?: str, description: str",
+            Self::SwarmSpawn => "members: [{objective: str, workspace?: str, agent_type?: plan|investigate|execute|build|review|explore, profile?: str, description: str}] — spawn the FULL team in one call",
+            Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: plan|investigate|execute|build|review|explore, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str",
             Self::SwarmClose => "session_id: str",
             Self::SwarmList => "(no params)",
             Self::SwitchMode => "mode: plan|swarm|accept_edits, reason: str",
         };
         format!("{}({}) — {}", self.name(), params, self.description())
+    }
+}
+
+/// One member of a `swarm_spawn` batch (or the single member of `swarm_add`).
+/// Parsed from tool arguments by [`parse_swarm_spawn_members`]; `workspace` /
+/// `agent_type` fall back to the coordinator's workspace / `"execute"` when unset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwarmSpawnMember {
+    pub objective: String,
+    pub workspace: Option<String>,
+    pub agent_type: Option<String>,
+    pub profile: Option<String>,
+    pub description: String,
+}
+
+/// Parse `swarm_spawn` arguments into the member list. Batch-native: the
+/// `members` array is the preferred form. Backwards compatible: the legacy
+/// single-member shape (`objective`/`workspace`/`agent_type`/`profile`/
+/// `description` at top level, no `members`) is treated as a batch of one, so
+/// older models and prompts keep working. Passing BOTH forms is an error.
+pub fn parse_swarm_spawn_members(
+    args: &serde_json::Value,
+) -> Result<Vec<SwarmSpawnMember>, String> {
+    fn member_from_value(v: &serde_json::Value, what: &str) -> Result<SwarmSpawnMember, String> {
+        let objective = v
+            .get("objective")
+            .and_then(|o| o.as_str())
+            .map(str::trim)
+            .filter(|o| !o.is_empty())
+            .ok_or_else(|| format!("swarm_spawn: {what} is missing a non-empty 'objective'"))?
+            .to_string();
+        let string_field = |key: &str| {
+            v.get(key)
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        Ok(SwarmSpawnMember {
+            objective,
+            workspace: string_field("workspace"),
+            agent_type: string_field("agent_type"),
+            profile: string_field("profile"),
+            description: string_field("description").unwrap_or_default(),
+        })
+    }
+
+    match args.get("members") {
+        Some(members) => {
+            if args.get("objective").and_then(|o| o.as_str()).is_some() {
+                return Err(
+                    "swarm_spawn: pass either 'members' (batch) or the legacy single-member fields, not both"
+                        .to_string(),
+                );
+            }
+            let items = members
+                .as_array()
+                .ok_or_else(|| "swarm_spawn: 'members' must be an array".to_string())?;
+            if items.is_empty() {
+                return Err("swarm_spawn: 'members' must contain at least one member".to_string());
+            }
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| member_from_value(item, &format!("members[{i}]")))
+                .collect()
+        }
+        None => Ok(vec![member_from_value(args, "member")?]),
     }
 }
 
@@ -2920,6 +3060,111 @@ mod tests {
             props.contains_key("profile"),
             "swarm_spawn schema must have 'profile' field"
         );
+    }
+
+    #[test]
+    fn swarm_spawn_schema_has_members_array() {
+        let schema = ToolType::SwarmSpawn.parameters_schema();
+        let props = schema["properties"].as_object().unwrap();
+        let members = props
+            .get("members")
+            .expect("swarm_spawn schema must have a 'members' array");
+        assert_eq!(members["type"], "array");
+        let item_props = members["items"]["properties"].as_object().unwrap();
+        for key in [
+            "objective",
+            "workspace",
+            "agent_type",
+            "profile",
+            "description",
+        ] {
+            assert!(item_props.contains_key(key), "member missing '{key}'");
+        }
+    }
+
+    #[test]
+    fn swarm_add_registered_everywhere() {
+        assert_eq!(ToolType::SwarmAdd.name(), "swarm_add");
+        assert_eq!(ToolType::from_name("swarm_add"), Some(ToolType::SwarmAdd));
+        assert!(ToolType::SwarmAdd.is_destructive());
+        assert!(ToolType::SwarmAdd.is_internal());
+        assert!(ToolType::all().contains(&ToolType::SwarmAdd));
+        assert!(AppToolConfig::tui()
+            .enabled_tools
+            .contains(&ToolType::SwarmAdd));
+        assert!(AppToolConfig::editor()
+            .enabled_tools
+            .contains(&ToolType::SwarmAdd));
+        // Same single-member shape as one swarm_spawn member.
+        let schema = ToolType::SwarmAdd.parameters_schema();
+        let props = schema["properties"].as_object().unwrap();
+        for key in [
+            "objective",
+            "workspace",
+            "agent_type",
+            "profile",
+            "description",
+        ] {
+            assert!(props.contains_key(key), "swarm_add missing '{key}'");
+        }
+    }
+
+    #[test]
+    fn parse_swarm_spawn_members_batch() {
+        let args = serde_json::json!({
+            "members": [
+                {"objective": "scan the repo", "agent_type": "explore", "description": "explorer"},
+                {"objective": "fix the bug", "workspace": "/tmp/w", "profile": "fast", "description": "fixer"}
+            ]
+        });
+        let members = parse_swarm_spawn_members(&args).expect("batch parses");
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].objective, "scan the repo");
+        assert_eq!(members[0].agent_type.as_deref(), Some("explore"));
+        assert_eq!(members[0].workspace, None);
+        assert_eq!(members[1].profile.as_deref(), Some("fast"));
+        assert_eq!(members[1].workspace.as_deref(), Some("/tmp/w"));
+    }
+
+    #[test]
+    fn parse_swarm_spawn_members_legacy_single() {
+        // Old shape (pre-batch): single member fields at top level, no `members`.
+        let args = serde_json::json!({
+            "objective": "do it",
+            "workspace": "/tmp/w",
+            "agent_type": "execute",
+            "description": "one agent"
+        });
+        let members = parse_swarm_spawn_members(&args).expect("legacy parses");
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].objective, "do it");
+        assert_eq!(members[0].agent_type.as_deref(), Some("execute"));
+    }
+
+    #[test]
+    fn parse_swarm_spawn_members_mixed_is_invalid() {
+        let args = serde_json::json!({
+            "members": [{"objective": "a", "description": "b"}],
+            "objective": "legacy too"
+        });
+        let err = parse_swarm_spawn_members(&args).expect_err("mixed forms must fail");
+        assert!(
+            err.contains("members"),
+            "error should name the conflict: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_swarm_spawn_members_rejects_empty_and_missing() {
+        // Empty batch.
+        let args = serde_json::json!({"members": []});
+        assert!(parse_swarm_spawn_members(&args).is_err());
+        // Batch item without objective.
+        let args = serde_json::json!({"members": [{"description": "no objective"}]});
+        assert!(parse_swarm_spawn_members(&args).is_err());
+        // Nothing at all.
+        let args = serde_json::json!({});
+        assert!(parse_swarm_spawn_members(&args).is_err());
     }
 
     #[test]
@@ -3442,6 +3687,7 @@ impl AppToolConfig {
                 ToolType::SubAgent,
                 ToolType::SubAgentInject,
                 ToolType::SwarmSpawn,
+                ToolType::SwarmAdd,
                 ToolType::SwarmMessage,
                 ToolType::SwarmClose,
                 ToolType::SwarmList,
@@ -3522,6 +3768,7 @@ impl AppToolConfig {
                 ToolType::SubAgent,
                 ToolType::SubAgentInject,
                 ToolType::SwarmSpawn,
+                ToolType::SwarmAdd,
                 ToolType::SwarmMessage,
                 ToolType::SwarmClose,
                 ToolType::SwarmList,

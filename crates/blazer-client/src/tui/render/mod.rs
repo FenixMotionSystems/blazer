@@ -144,7 +144,11 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     render_modals(f, app, &theme);
 }
 
-fn render_swarm_spawn_approval_modal(f: &mut Frame, app: &mut App, theme: &crate::tui::theme::Theme) {
+fn render_swarm_spawn_approval_modal(
+    f: &mut Frame,
+    app: &mut App,
+    theme: &crate::tui::theme::Theme,
+) {
     use ratatui::{
         style::Modifier,
         text::{Line, Span},
@@ -159,8 +163,13 @@ fn render_swarm_spawn_approval_modal(f: &mut Frame, app: &mut App, theme: &crate
         _ => return,
     };
 
+    let title = if m.is_batch() {
+        format!(" Swarm Spawn Approval — {} agents ", m.specs.len())
+    } else {
+        " Swarm Spawn Approval ".to_string()
+    };
     let block = Block::default()
-        .title(" Swarm Spawn Approval ")
+        .title(title)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(ratatui::style::Style::default().fg(theme.accent));
@@ -169,25 +178,69 @@ fn render_swarm_spawn_approval_modal(f: &mut Frame, app: &mut App, theme: &crate
 
     let inner = Block::default().borders(Borders::NONE).inner(area);
 
-    let lines = vec![
-        Line::from(Span::styled(
-            format!(" Agent: {}", m.agent_type),
-            ratatui::style::Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::raw(format!(" Workspace: {}", m.workspace))),
-        Line::from(Span::raw("")),
-        Line::from(Span::raw(" Objective:")),
-        Line::from(Span::raw(format!("  {}", m.objective))),
-        Line::from(Span::raw("")),
-        Line::from(Span::raw(format!(" {}", m.description))),
-        Line::from(Span::raw("")),
-        Line::from(Span::styled(
-            " [Enter] Approve    [Esc] Reject",
+    let lines: Vec<Line> = if m.is_batch() {
+        // Batch view: checkbox list; Enter approves the SELECTED subset.
+        let mut lines = vec![];
+        for (i, spec) in m.specs.iter().enumerate() {
+            let checkbox = if m.selected.get(i).copied().unwrap_or(false) {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            let cursor = if i == m.cursor { ">" } else { " " };
+            let head_style = if i == m.cursor {
+                ratatui::style::Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                ratatui::style::Style::default()
+            };
+            lines.push(Line::from(Span::styled(
+                format!(" {cursor} {checkbox} [{}]", spec.agent_type),
+                head_style,
+            )));
+            let mut detail = format!("      {}", spec.objective);
+            if !spec.workspace.is_empty() {
+                detail.push_str(&format!("  ({})", spec.workspace));
+            }
+            lines.push(Line::from(Span::styled(
+                detail,
+                ratatui::style::Style::default().add_modifier(Modifier::DIM),
+            )));
+        }
+        lines.push(Line::from(Span::raw("")));
+        lines.push(Line::from(Span::styled(
+            " [↑/↓] Move   [Space] Toggle   [Enter] Approve selected   [Esc] Reject all",
             ratatui::style::Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::DIM),
-        )),
-    ];
+        )));
+        lines
+    } else {
+        // Single-member view: the legacy compact card (Enter approves, Esc rejects).
+        let spec = m.specs.first();
+        let empty = String::new();
+        let (agent_type, objective, workspace, description) = spec
+            .map(|s| (&s.agent_type, &s.objective, &s.workspace, &s.description))
+            .unwrap_or((&empty, &empty, &empty, &empty));
+        vec![
+            Line::from(Span::styled(
+                format!(" Agent: {agent_type}"),
+                ratatui::style::Style::default().add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::raw(format!(" Workspace: {workspace}"))),
+            Line::from(Span::raw("")),
+            Line::from(Span::raw(" Objective:")),
+            Line::from(Span::raw(format!("  {objective}"))),
+            Line::from(Span::raw("")),
+            Line::from(Span::raw(format!(" {description}"))),
+            Line::from(Span::raw("")),
+            Line::from(Span::styled(
+                " [Enter] Approve    [Esc] Reject",
+                ratatui::style::Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::DIM),
+            )),
+        ]
+    };
 
     let text = ratatui::text::Text::from(lines);
     f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);

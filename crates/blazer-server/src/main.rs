@@ -1794,16 +1794,25 @@ async fn handle_client_message(
             }
         }
 
-        ClientMessage::ApproveToolExecution { id } => {
+        ClientMessage::ApproveToolExecution { id, payload } => {
             // Find the active session — the id here is the tool_id, not a session_id.
             // We broadcast to all active sessions; only the one awaiting this tool_id will act.
+            // A payload (batch approval: chosen swarm_spawn members) rides along as
+            // ApproveToolWithPayload; without one, a plain approve-all ApproveTool.
             let active_ids = state.session_manager.active_ids().await;
             for session_id in active_ids {
                 if let Some(handle) = state.session_manager.get(&session_id).await {
                     if let Some(tx) = &handle.host_tx {
-                        let _ = tx.send(blazer_core::protocol::HostMessage::ApproveTool {
-                            tool_id: id.clone(),
-                        });
+                        let msg = match &payload {
+                            Some(p) => blazer_core::protocol::HostMessage::ApproveToolWithPayload {
+                                tool_id: id.clone(),
+                                payload: p.clone(),
+                            },
+                            None => blazer_core::protocol::HostMessage::ApproveTool {
+                                tool_id: id.clone(),
+                            },
+                        };
+                        let _ = tx.send(msg);
                     }
                 }
             }

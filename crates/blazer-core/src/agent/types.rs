@@ -10,6 +10,10 @@ use crate::PermissionMode;
 pub(crate) enum ToolApprovalDecision {
     /// User (or policy) approved — server should execute the tool.
     Approved,
+    /// User approved AND attached a payload (batch approval: which members of
+    /// a `swarm_spawn` batch to actually spawn). Server executes the tool; the
+    /// handler consumes the payload via `Agent::pending_approval_payload`.
+    ApprovedWithPayload { payload: serde_json::Value },
     /// Client executed the tool locally and is providing the result.
     ApprovedWithResult {
         result: String,

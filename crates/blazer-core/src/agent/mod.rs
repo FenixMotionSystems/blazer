@@ -107,6 +107,13 @@ pub struct Agent {
     pending_system_reminders: Vec<String>,
     steer_pending: Option<String>,
 
+    // Payload attached to the most recent tool approval (batch approval modal:
+    // which `swarm_spawn` members the user selected). Stashed by the run loop
+    // when the host approves via `ApproveToolWithPayload`; consumed (taken) by
+    // the tool handler — `handle_swarm_spawn` reads `approved_indices` /
+    // `rejected_indices` from it. `None` = approve everything (compat).
+    pending_approval_payload: Option<serde_json::Value>,
+
     // Cancellation
     cancel: CancellationToken,
 
@@ -223,8 +230,12 @@ fn allows_tool_without_host_approval_pure(
         return true;
     }
     // SwitchMode to swarm ALWAYS requires approval regardless of permission mode.
-    // SwarmSpawn also always requires approval unless in bypass mode.
-    if matches!(tool_type, ToolType::SwitchMode | ToolType::SwarmSpawn) {
+    // SwarmSpawn / SwarmAdd also always require approval unless in bypass mode
+    // (one approval covers the whole swarm_spawn batch).
+    if matches!(
+        tool_type,
+        ToolType::SwitchMode | ToolType::SwarmSpawn | ToolType::SwarmAdd
+    ) {
         return matches!(permission_mode, PermissionMode::BypassPermissions);
     }
 
@@ -470,7 +481,8 @@ impl Agent {
             PermissionMode::Swarm => concat!(
                 "## Permission mode: swarm\n",
                 "You are in swarm coordination mode. You manage a team of sub-agents.\n",
-                "Use swarm_spawn to create new sub-agents for parallel task execution.\n",
+                "Use swarm_spawn with the FULL team in ONE call (members array) — every member is born knowing all its siblings.\n",
+                "Use swarm_add to add a late member later; living members get notified automatically.\n",
                 "Use swarm_message for peer-to-peer communication between agents.\n",
                 "Use swarm_list to see live members and their status; use swarm_close to shut a member down when its work is done.\n",
                 "Use switch_mode to transition between modes when needed.\n",
@@ -583,6 +595,12 @@ impl Agent {
                             tool_id: approved_id,
                         }) if approved_id == tool_id => {
                             break Ok(ToolApprovalDecision::Approved);
+                        }
+                        Some(HostMessage::ApproveToolWithPayload {
+                            tool_id: approved_id,
+                            payload,
+                        }) if approved_id == tool_id => {
+                            break Ok(ToolApprovalDecision::ApprovedWithPayload { payload });
                         }
                         Some(HostMessage::ApproveWithResult {
                             tool_id: approved_id,
@@ -1948,7 +1966,8 @@ impl Agent {
                         "## Swarm Mode Active\n\n",
                         "You are now the swarm coordinator. Your responsibilities:\n",
                         "- Decompose the task into independent sub-tasks. Prefer parallel execution.\n",
-                        "- Use swarm_spawn to propose each sub-agent (user approves each individually).\n",
+                        "- Use swarm_spawn with the FULL team in ONE call (members array): one approval covers the whole batch and every member is born knowing all its siblings' session ids.\n",
+                        "- Use swarm_add later to add a late member; every living member is notified automatically.\n",
                         "- Monitor progress via swarm_message notifications. Curate updates for the user.\n",
                         "- Sub-agents communicate peer-to-peer via swarm_message. You receive all notifications.\n",
                         "- Members stay live after finishing a turn: message them again with sub_agent_inject, check them with swarm_list, and free them with swarm_close when done.\n",
@@ -2045,29 +2064,77 @@ impl Agent {
         "Message delivered".into()
     }
 
-    async fn handle_swarm_spawn(&mut self, args: &serde_json::Value) -> String {
-        let objective = match args.get("objective").and_then(|v| v.as_str()) {
-            Some(o) => o.to_string(),
-            None => return "swarm_spawn: missing objective".into(),
-        };
-        let workspace_str = match args.get("workspace").and_then(|v| v.as_str()) {
-            Some(w) => w.to_string(),
-            None => return "swarm_spawn: missing workspace".into(),
-        };
+    /// Build the swarm-membership briefing seeded into every member BEFORE its
+    /// first turn (via `pending_system_reminders`, drained as a
+    /// `<system_reminder>` user message). Lists the coordinator and EVERY
+    /// teammate — the members already alive in the registry plus all the
+    /// siblings of the new batch — so a member is born knowing the full team
+    /// (the sequential-spawn ID bug fix). Full session ids are included
+    /// because `swarm_message`/`swarm_close` resolve by exact id.
+    fn swarm_briefing(
+        &self,
+        self_session_id: &str,
+        self_type: &str,
+        batch: &[(String, blazer_common::tools::SwarmSpawnMember)],
+    ) -> String {
+        let coordinator_id = self.session.session_id().to_string();
+        let mut out = format!(
+            "## Swarm Membership\nYou are swarm member {self_session_id} [{self_type}], spawned by coordinator {coordinator_id}.\n"
+        );
+        out.push_str(
+            "Your teammates (reach them with swarm_message using their exact session id):\n",
+        );
+        for m in self.running_subagents.list() {
+            if m.session_id == self_session_id {
+                continue;
+            }
+            // Skip siblings already covered by the batch list below.
+            if batch.iter().any(|(sid, _)| sid == &m.session_id) {
+                continue;
+            }
+            out.push_str(&format!(
+                "- {} [{}] — {}\n",
+                m.session_id, m.agent_type, m.objective
+            ));
+        }
+        for (sid, member) in batch {
+            if sid == self_session_id {
+                continue;
+            }
+            out.push_str(&format!(
+                "- {} [{}] — {}\n",
+                sid,
+                member.agent_type.as_deref().unwrap_or("execute"),
+                member.objective
+            ));
+        }
+        out.push_str(
+            "When your turn ends the coordinator is woken automatically with your result; stay available for follow-up messages.",
+        );
+        out
+    }
 
-        let profile_name = args.get("profile").and_then(|v| v.as_str());
+    /// Spawn ONE swarm member with a pre-assigned session id and the swarm
+    /// briefing seeded before its first turn. Shared by the batch
+    /// `handle_swarm_spawn` and `handle_swarm_add`.
+    async fn spawn_swarm_member(
+        &mut self,
+        member: &blazer_common::tools::SwarmSpawnMember,
+        session_id: String,
+        briefing: String,
+    ) -> Result<(), String> {
+        let profile_name = member.profile.as_deref();
         let (agent_type_str, child_provider, profile_gen_override): (
             String,
             Arc<dyn LlmProvider>,
             Option<GenerationConfig>,
         ) = if let Some(pname) = profile_name {
             match self.user_profiles.get(pname) {
-                None => return format!("swarm_spawn: unknown profile '{pname}'"),
+                None => return Err(format!("unknown profile '{pname}'")),
                 Some(profile) => {
-                    let provider = match self.resolve_profile_provider(profile) {
-                        Ok(p) => p,
-                        Err(e) => return format!("swarm_spawn: {e} (profile '{pname}')"),
-                    };
+                    let provider = self
+                        .resolve_profile_provider(profile)
+                        .map_err(|e| format!("{e} (profile '{pname}')"))?;
                     (
                         profile.base.clone(),
                         provider,
@@ -2076,23 +2143,29 @@ impl Agent {
                 }
             }
         } else {
-            let t = args
-                .get("agent_type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("execute")
-                .to_string();
-            (t, Arc::clone(&self.main_provider), None)
+            (
+                member
+                    .agent_type
+                    .clone()
+                    .unwrap_or_else(|| "execute".to_string()),
+                Arc::clone(&self.main_provider),
+                None,
+            )
         };
         let agent_type = agent_type_str.as_str();
 
-        let session_id = uuid::Uuid::new_v4().to_string();
-        let workspace = std::path::PathBuf::from(&workspace_str);
+        let workspace = member
+            .workspace
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .or_else(|| self.workspace_dir.clone())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
 
         let subagent_dir = crate::session::blazer_dir()
             .join("sessions")
             .join("subagent");
         if let Err(e) = tokio::fs::create_dir_all(&subagent_dir).await {
-            return format!("swarm_spawn: could not create session dir: {e}");
+            return Err(format!("could not create session dir: {e}"));
         }
 
         let (child_tx, child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
@@ -2115,11 +2188,12 @@ impl Agent {
             .is_subagent(true)
             .use_builtin_agent(agent_type)
             // Children always run autonomous (bypass-permissions). The gate is the
-            // SPAWN approval (swarm_spawn always requires approval outside bypass);
-            // the member's own approval prompts are already silent no-ops without a
-            // host (see wait_for_tool_approval), and the restrictive modes inherited
-            // from the definition (plan/explore/review are read-only) would stop the
-            // member from doing its work. The definition's system_prompt is kept.
+            // SPAWN approval (swarm_spawn/swarm_add always require approval outside
+            // bypass); the member's own approval prompts are already silent no-ops
+            // without a host (see wait_for_tool_approval), and the restrictive
+            // modes inherited from the definition (plan/explore/review are
+            // read-only) would stop the member from doing its work. The
+            // definition's system_prompt is kept.
             .permission_mode(PermissionMode::BypassPermissions)
             .injection_receiver(inject_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
@@ -2141,14 +2215,19 @@ impl Agent {
         }
         let mut child = match builder.build(child_tx) {
             Ok(c) => c,
-            Err(e) => return format!("swarm_spawn: failed to build agent: {e}"),
+            Err(e) => return Err(format!("failed to build agent: {e}")),
         };
+
+        // Seed the FULL swarm context at birth — drained as a <system_reminder>
+        // user message on the member's first turn, so it knows the coordinator
+        // and every sibling from the start.
+        child.pending_system_reminders.push(briefing);
 
         self.running_subagents
             .insert(crate::swarm_registry::MemberHandle::new_swarm(
                 &session_id,
                 agent_type,
-                &objective,
+                &member.objective,
                 inject_tx,
             ));
 
@@ -2157,7 +2236,7 @@ impl Agent {
                 session_id: session_id.clone(),
                 agent_type: agent_type.to_string(),
                 workspace: workspace.clone(),
-                objective: objective.clone(),
+                objective: member.objective.clone(),
                 status: crate::swarm::SwarmMemberStatus::Running,
             });
         }
@@ -2167,7 +2246,7 @@ impl Agent {
             .send(AgentMessage::SwarmMemberAdded {
                 session_id: session_id.clone(),
                 agent_type: agent_type.to_string(),
-                objective: objective.clone(),
+                objective: member.objective.clone(),
             })
             .await;
 
@@ -2186,7 +2265,7 @@ impl Agent {
         // Live-idle loop: after each turn the member parks on its injection
         // channel until the coordinator (or a peer) sends more work; it exits
         // only when every sender is gone (swarm_close).
-        let obj = objective.clone();
+        let obj = member.objective.clone();
         let _ = tokio::task::spawn_blocking(move || {
             let _ = tokio::runtime::Handle::current().block_on(async move {
                 let mut input = obj;
@@ -2199,8 +2278,164 @@ impl Agent {
                 }
             });
         });
+        Ok(())
+    }
 
-        format!("{{\"session_id\": \"{}\"}}", session_id)
+    async fn handle_swarm_spawn(&mut self, args: &serde_json::Value) -> String {
+        let members = match blazer_common::tools::parse_swarm_spawn_members(args) {
+            Ok(m) => m,
+            Err(e) => return e,
+        };
+
+        // Phase 4: a batch approval modal may have deselected members. The
+        // approval payload carries `approved_indices` (spawn only those) or
+        // `rejected_indices` (spawn all but those). No payload = approve all
+        // (old TUI, web auto-approval, bypass mode).
+        let payload = self.pending_approval_payload.take();
+        let parse_indices = |key: &str| -> Option<std::collections::HashSet<usize>> {
+            payload
+                .as_ref()
+                .and_then(|p| p.get(key))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_u64().map(|i| i as usize))
+                        .collect()
+                })
+        };
+        let approved_idx = parse_indices("approved_indices");
+        let rejected_idx = parse_indices("rejected_indices");
+
+        let mut approved: Vec<blazer_common::tools::SwarmSpawnMember> = Vec::new();
+        let mut rejected: Vec<blazer_common::tools::SwarmSpawnMember> = Vec::new();
+        for (i, m) in members.into_iter().enumerate() {
+            let keep = match (&approved_idx, &rejected_idx) {
+                (Some(set), _) => set.contains(&i),
+                (None, Some(set)) => !set.contains(&i),
+                (None, None) => true,
+            };
+            if keep {
+                approved.push(m);
+            } else {
+                rejected.push(m);
+            }
+        }
+
+        // Pre-assign every session id BEFORE spawning anyone, so each member's
+        // briefing can name all its siblings (the sequential-spawn ID bug fix).
+        // The per-member spawns are cheap builds; each member's real work runs
+        // on its own blocking task, so the team starts ~concurrently.
+        let plan: Vec<(String, blazer_common::tools::SwarmSpawnMember)> = approved
+            .into_iter()
+            .map(|m| (uuid::Uuid::new_v4().to_string(), m))
+            .collect();
+
+        let mut spawned: Vec<serde_json::Value> = Vec::new();
+        let mut spawn_errors: Vec<serde_json::Value> = Vec::new();
+        for (session_id, member) in &plan {
+            let briefing = self.swarm_briefing(
+                session_id,
+                member.agent_type.as_deref().unwrap_or("execute"),
+                &plan,
+            );
+            if let Err(e) = self
+                .spawn_swarm_member(member, session_id.clone(), briefing)
+                .await
+            {
+                spawn_errors.push(serde_json::json!({
+                    "objective": member.objective,
+                    "error": e,
+                }));
+                continue;
+            }
+            spawned.push(serde_json::json!({
+                "session_id": session_id,
+                "agent_type": member.agent_type.as_deref().unwrap_or("execute"),
+                "objective": member.objective,
+            }));
+        }
+
+        let mut result = serde_json::json!({
+            "spawned": spawned,
+            "rejected": rejected.iter().map(|m| serde_json::json!({
+                "agent_type": m.agent_type.as_deref().unwrap_or("execute"),
+                "objective": m.objective,
+                "reason": "deselected by user in the batch approval",
+            })).collect::<Vec<_>>(),
+        });
+        if !spawn_errors.is_empty() {
+            result["errors"] = serde_json::Value::Array(spawn_errors);
+        }
+        // Compat for single-member consumers (legacy shape returned a bare id).
+        if let Some(only) = result["spawned"].as_array().and_then(|a| {
+            if a.len() == 1 {
+                a[0]["session_id"].as_str().map(str::to_string)
+            } else {
+                None
+            }
+        }) {
+            result["session_id"] = serde_json::Value::String(only);
+        }
+        result.to_string()
+    }
+
+    /// `swarm_add`: spawn ONE more member into the running swarm and refresh
+    /// every living member's swarm context with a system reminder naming the
+    /// newcomer. Used for late additions after the initial batch.
+    async fn handle_swarm_add(&mut self, args: &serde_json::Value) -> String {
+        if args.get("members").is_some() {
+            return "swarm_add: pass a single member (use swarm_spawn with a 'members' array for batches)".to_string();
+        }
+        let members = match blazer_common::tools::parse_swarm_spawn_members(args) {
+            Ok(m) => m,
+            Err(e) => return e,
+        };
+        let Some(member) = members.into_iter().next() else {
+            return "swarm_add: missing member".to_string();
+        };
+
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let agent_type = member
+            .agent_type
+            .clone()
+            .unwrap_or_else(|| "execute".into());
+        let plan = vec![(session_id.clone(), member.clone())];
+        let briefing = self.swarm_briefing(&session_id, &agent_type, &plan);
+        if let Err(e) = self
+            .spawn_swarm_member(&member, session_id.clone(), briefing)
+            .await
+        {
+            return format!("swarm_add: {e}");
+        }
+
+        // Refresh every OTHER living member's context: inject a system reminder
+        // naming the newcomer. A successful send also wakes an Idle member.
+        let id8 = &session_id[..8.min(session_id.len())];
+        let reminder = format!(
+            "[system_reminder] New swarm member joined: {id8} [{agent_type}]: {} (session_id: {session_id}). Update your swarm context — you can reach it with swarm_message.",
+            member.objective
+        );
+        let mut notified = 0usize;
+        for m in self.running_subagents.list() {
+            if m.session_id == session_id {
+                continue;
+            }
+            if let Some(tx) = self.running_subagents.get_inject_tx(&m.session_id) {
+                if tx.send(reminder.clone()).is_ok() {
+                    self.running_subagents
+                        .set_status(&m.session_id, crate::swarm_registry::MemberStatus::Running);
+                    notified += 1;
+                }
+            }
+        }
+
+        serde_json::json!({
+            "session_id": session_id,
+            "agent_type": agent_type,
+            "objective": member.objective,
+            "members_notified": notified,
+        })
+        .to_string()
     }
 
     async fn handle_swarm_close(&mut self, args: &serde_json::Value) -> String {

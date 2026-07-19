@@ -778,6 +778,25 @@ impl Agent {
                                     })
                                     .await;
                             }
+                            Ok(ToolApprovalDecision::ApprovedWithPayload { payload }) => {
+                                // Batch approval (swarm_spawn modal): the user picked a
+                                // subset. Stash the payload for the tool handler to
+                                // consume, then proceed exactly like a plain approval.
+                                self.pending_approval_payload = Some(payload);
+                                approval_origin = "approved_by_user".to_string();
+                                self.set_state(AgentState::ExecutingTool {
+                                    tool_id: tool_id.clone(),
+                                })
+                                .await?;
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentMessage::ToolProgress {
+                                        tool_id: tool_id.clone(),
+                                        percent: 0,
+                                        message: "Aprobado; ejecutando herramienta".into(),
+                                    })
+                                    .await;
+                            }
                             Ok(ToolApprovalDecision::ApprovedWithResult {
                                 result,
                                 is_error,
@@ -980,6 +999,8 @@ impl Agent {
                         self.handle_subagent_inject(&call.arguments).await
                     } else if tool_type == ToolType::SwarmSpawn {
                         self.handle_swarm_spawn(&call.arguments).await
+                    } else if tool_type == ToolType::SwarmAdd {
+                        self.handle_swarm_add(&call.arguments).await
                     } else if tool_type == ToolType::SwarmMessage {
                         self.handle_swarm_message(&call.arguments).await
                     } else if tool_type == ToolType::SwarmClose {
@@ -1438,6 +1459,37 @@ mod native_loop_tests {
         }
     }
 
+    /// Serializes the swarm-spawn tests and points `blazer_dir()` at a tempdir
+    /// via `BLAZER_HOME` (restored on Drop, even on panic). Swarm children
+    /// write their sessions under `blazer_dir()`; mutating the process-global
+    /// `HOME` instead raced with other parallel tests that read it (e.g. the
+    /// bash-with-log tests) — a mid-test HOME swap could send their log into a
+    /// tempdir another test was about to delete.
+    static BLAZER_HOME_LOCK: Mutex<()> = Mutex::new(());
+
+    struct BlazerHomeGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl BlazerHomeGuard {
+        fn new() -> Self {
+            let lock = BLAZER_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = tempfile::TempDir::new().unwrap();
+            std::env::set_var("BLAZER_HOME", dir.path());
+            Self {
+                _lock: lock,
+                _dir: dir,
+            }
+        }
+    }
+
+    impl Drop for BlazerHomeGuard {
+        fn drop(&mut self) {
+            std::env::remove_var("BLAZER_HOME");
+        }
+    }
+
     /// Native mode end-to-end: the model answers with a native tool call, the
     /// agent runs it through the regular pipeline (ToolRequest/ToolCompleted),
     /// persists the canonical text rendering, and wires the next iteration
@@ -1650,11 +1702,9 @@ mod native_loop_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn idle_swarm_member_stays_injectable_and_notifies_parent() {
         let dir = tempfile::TempDir::new().unwrap();
-        // handle_subagent_call writes the child's session under ~/.blazer —
-        // redirect HOME so the test does not touch the real one.
-        let home = tempfile::TempDir::new().unwrap();
-        let prev_home = std::env::var("HOME").ok();
-        std::env::set_var("HOME", home.path());
+        // handle_subagent_call writes the child's session under blazer_dir() —
+        // redirect BLAZER_HOME so the test does not touch the real one.
+        let _blazer_home = BlazerHomeGuard::new();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             // Member turn 1: one chunk + done.
@@ -1695,8 +1745,8 @@ mod native_loop_tests {
                 "mode": "async",
             }))
             .await;
-        let sid = serde_json::from_str::<serde_json::Value>(&result)
-            .expect("spawn returns json")["session_id"]
+        let sid = serde_json::from_str::<serde_json::Value>(&result).expect("spawn returns json")
+            ["session_id"]
             .as_str()
             .expect("session_id present")
             .to_string();
@@ -1740,9 +1790,370 @@ mod native_loop_tests {
         // Coordinator closes the member → gone.
         agent.running_subagents.close(&sid);
         assert_eq!(agent.running_subagents.status(&sid), None);
+    }
 
-        if let Some(v) = prev_home {
-            std::env::set_var("HOME", v);
+    /// Phase 3: batch `swarm_spawn` spawns ALL members ~concurrently and seeds
+    /// EACH member with the full swarm context (coordinator id + every sibling
+    /// session id) BEFORE its first turn — member #1 knows member #2 at birth
+    /// (the sequential-spawn ID bug fix).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn batch_swarm_spawn_seeds_every_member_with_full_context() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // handle_swarm_spawn writes the child's session under blazer_dir() —
+        // redirect BLAZER_HOME so the test does not touch the real one.
+        let _blazer_home = BlazerHomeGuard::new();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: "member-A done".into(),
+                },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "member-B done".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = format!("coord-{}", uuid::Uuid::new_v4());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+
+        let result = agent
+            .handle_swarm_spawn(&serde_json::json!({
+                "members": [
+                    {"objective": "task A", "agent_type": "explore", "description": "member A"},
+                    {"objective": "task B", "agent_type": "execute", "description": "member B"}
+                ]
+            }))
+            .await;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&result).expect("batch spawn returns json");
+        let spawned = parsed["spawned"].as_array().expect("spawned list");
+        assert_eq!(spawned.len(), 2, "both members spawn, got: {result}");
+        let sid_a = spawned[0]["session_id"].as_str().unwrap().to_string();
+        let sid_b = spawned[1]["session_id"].as_str().unwrap().to_string();
+        assert_ne!(sid_a, sid_b);
+
+        // Both members finish their first turn and notify the coordinator.
+        let rx = agent
+            .tool_injection_rx
+            .as_mut()
+            .expect("tool injection channel");
+        for _ in 0..2 {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
+                .await
+                .expect("member completion notification arrives")
+                .expect("channel open");
         }
+
+        // Each member's FIRST turn carried the swarm briefing with BOTH
+        // session ids (its own and its sibling's) — seeded at birth via
+        // pending_system_reminders, drained as a <system_reminder> user msg.
+        let inputs = provider.inputs.lock().unwrap();
+        let briefing_inputs: Vec<_> = inputs
+            .iter()
+            .filter(|input| {
+                input
+                    .messages
+                    .iter()
+                    .any(|m| m.content.contains("## Swarm Membership"))
+            })
+            .collect();
+        assert_eq!(
+            briefing_inputs.len(),
+            2,
+            "both members must be born with the swarm briefing"
+        );
+        for input in briefing_inputs {
+            let briefing = input
+                .messages
+                .iter()
+                .find(|m| m.content.contains("## Swarm Membership"))
+                .map(|m| m.content.clone())
+                .unwrap();
+            assert!(
+                briefing.contains(&sid_a),
+                "briefing knows member A: {briefing}"
+            );
+            assert!(
+                briefing.contains(&sid_b),
+                "briefing knows member B: {briefing}"
+            );
+            assert!(
+                briefing.contains(&coordinator_sid),
+                "briefing names the coordinator: {briefing}"
+            );
+        }
+        drop(inputs);
+
+        agent.running_subagents.close(&sid_a);
+        agent.running_subagents.close(&sid_b);
+    }
+
+    /// Phase 3 compat: the legacy single-member shape (objective/agent_type/
+    /// description at top level, no `members`) still spawns exactly one agent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn swarm_spawn_legacy_single_still_works() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = BlazerHomeGuard::new();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "legacy done".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = format!("coord-{}", uuid::Uuid::new_v4());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+
+        let result = agent
+            .handle_swarm_spawn(&serde_json::json!({
+                "objective": "legacy task",
+                "workspace": dir.path().to_string_lossy(),
+                "agent_type": "execute",
+                "description": "legacy single"
+            }))
+            .await;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&result).expect("legacy spawn returns json");
+        let spawned = parsed["spawned"].as_array().expect("spawned list");
+        assert_eq!(spawned.len(), 1, "legacy form spawns exactly one member");
+        let sid = spawned[0]["session_id"].as_str().unwrap().to_string();
+        assert!(agent.running_subagents.is_reachable(&sid));
+
+        let rx = agent
+            .tool_injection_rx
+            .as_mut()
+            .expect("tool injection channel");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
+            .await
+            .expect("member completion notification arrives")
+            .expect("channel open");
+        agent.running_subagents.close(&sid);
+    }
+
+    /// Phase 4: the batch approval modal's payload (`approved_indices`) selects
+    /// the spawned subset; the tool result lists approved and rejected members.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn swarm_spawn_spawns_only_approved_subset() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = BlazerHomeGuard::new();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "approved member done".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = format!("coord-{}", uuid::Uuid::new_v4());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+        // Simulate the batch modal: the user approved only member index 1.
+        agent.pending_approval_payload = Some(serde_json::json!({"approved_indices": [1]}));
+
+        let result = agent
+            .handle_swarm_spawn(&serde_json::json!({
+                "members": [
+                    {"objective": "rejected task", "agent_type": "explore", "description": "A"},
+                    {"objective": "approved task", "agent_type": "execute", "description": "B"}
+                ]
+            }))
+            .await;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&result).expect("subset spawn returns json");
+        let spawned = parsed["spawned"].as_array().expect("spawned list");
+        assert_eq!(
+            spawned.len(),
+            1,
+            "only the approved member spawns: {result}"
+        );
+        assert_eq!(spawned[0]["objective"], "approved task");
+        let rejected = parsed["rejected"].as_array().expect("rejected list");
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0]["objective"], "rejected task");
+        let sid = spawned[0]["session_id"].as_str().unwrap().to_string();
+        assert!(agent.running_subagents.is_reachable(&sid));
+        assert_eq!(
+            agent.running_subagents.list().len(),
+            1,
+            "the registry holds only the approved member"
+        );
+        // The payload was consumed.
+        assert!(agent.pending_approval_payload.is_none());
+
+        let rx = agent
+            .tool_injection_rx
+            .as_mut()
+            .expect("tool injection channel");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
+            .await
+            .expect("member completion notification arrives")
+            .expect("channel open");
+        agent.running_subagents.close(&sid);
+    }
+
+    /// Phase 3: `swarm_add` spawns one more member AND injects a system
+    /// reminder into every living member so their swarm context refreshes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn swarm_add_injects_reminder_to_living_members() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = BlazerHomeGuard::new();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            // Member A turn 1 (from the initial spawn).
+            vec![
+                StreamEvent::Token {
+                    content: "A turn 1".into(),
+                },
+                done(),
+            ],
+            // Member B turn 1 (from swarm_add).
+            vec![
+                StreamEvent::Token {
+                    content: "B turn 1".into(),
+                },
+                done(),
+            ],
+            // Member A turn 2 (woken by the new-member reminder).
+            vec![
+                StreamEvent::Token {
+                    content: "A turn 2".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = format!("coord-{}", uuid::Uuid::new_v4());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+
+        // Initial batch of ONE member.
+        let result = agent
+            .handle_swarm_spawn(&serde_json::json!({
+                "members": [
+                    {"objective": "initial member", "agent_type": "execute", "description": "A"}
+                ]
+            }))
+            .await;
+        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let sid_a = parsed["spawned"][0]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // A finishes turn 1 and goes Idle.
+        {
+            let rx = agent
+                .tool_injection_rx
+                .as_mut()
+                .expect("tool injection channel");
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
+                .await
+                .expect("A completion arrives")
+                .expect("channel open");
+        }
+
+        // Add member B.
+        let result = agent
+            .handle_swarm_add(&serde_json::json!({
+                "objective": "late member",
+                "agent_type": "explore",
+                "description": "B"
+            }))
+            .await;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&result).expect("swarm_add returns json");
+        let sid_b = parsed["session_id"]
+            .as_str()
+            .expect("new session id")
+            .to_string();
+        assert_ne!(sid_a, sid_b);
+        assert!(agent.running_subagents.is_reachable(&sid_b));
+
+        // B completes its first turn; A wakes with the reminder and completes
+        // a second turn — two more notifications arrive.
+        {
+            let rx = agent
+                .tool_injection_rx
+                .as_mut()
+                .expect("tool injection channel");
+            for _ in 0..2 {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
+                    .await
+                    .expect("completion notification arrives")
+                    .expect("channel open");
+            }
+        }
+
+        // A's second turn input carries the new-member reminder with B's id.
+        let inputs = provider.inputs.lock().unwrap();
+        let a_turn2 = inputs.iter().find(|input| {
+            input
+                .messages
+                .iter()
+                .any(|m| m.content.contains("New swarm member joined"))
+        });
+        let a_turn2 = a_turn2.expect("A received the new-member reminder");
+        let reminder = a_turn2
+            .messages
+            .iter()
+            .find(|m| m.content.contains("New swarm member joined"))
+            .map(|m| m.content.clone())
+            .unwrap();
+        assert!(
+            reminder.contains(&sid_b),
+            "reminder names the new member: {reminder}"
+        );
+        drop(inputs);
+
+        agent.running_subagents.close(&sid_a);
+        agent.running_subagents.close(&sid_b);
     }
 }

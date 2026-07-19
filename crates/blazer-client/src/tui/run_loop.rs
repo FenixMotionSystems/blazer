@@ -859,15 +859,8 @@ where
                                             app.open_agent_edit_from_list_selected();
                                             continue;
                                         }
-                                        if let Some(AppModal::SwarmSpawnApproval(m)) = app.modal.clone() {
-                                            let tool_id = m.tool_id.clone();
-                                            let session_id = m.session_id.clone();
-                                            app.modal = None;
-                                            if let Some(s) = app.sessions.get(&session_id) {
-                                                if let Some(tx) = &s.agent_host_tx {
-                                                    let _ = tx.send(HostMessage::ApproveTool { tool_id });
-                                                }
-                                            }
+                                        if let Some(AppModal::SwarmSpawnApproval(_)) = app.modal {
+                                            app.approve_swarm_spawn_modal();
                                             continue;
                                         }
                                     } else if app.startup_complete {
@@ -984,6 +977,14 @@ where
                                         if let Some(AppModal::ImagePreview(ref path)) = app.modal.clone() {
                                             if c == 'o' || c == 'O' {
                                                 open_image_externally(path);
+                                            }
+                                            continue;
+                                        }
+                                        // Batch swarm-spawn approval: Space toggles the
+                                        // member under the cursor; other chars are swallowed.
+                                        if matches!(app.modal.as_ref(), Some(AppModal::SwarmSpawnApproval(_))) {
+                                            if c == ' ' {
+                                                app.toggle_swarm_spawn_selection();
                                             }
                                             continue;
                                         }
@@ -1641,7 +1642,9 @@ where
                                     );
                                 }
                                 (KeyCode::Up, _) => {
-                                    if app.move_model_picker_selection(-1) {
+                                    if app.move_swarm_spawn_cursor(-1) {
+                                        continue;
+                                    } else if app.move_model_picker_selection(-1) {
                                         continue;
                                     } else if app.move_effort_picker_selection(-1) {
                                         continue;
@@ -1737,7 +1740,9 @@ where
                                     }
                                 }
                                 (KeyCode::Down, _) => {
-                                    if app.move_model_picker_selection(1) {
+                                    if app.move_swarm_spawn_cursor(1) {
+                                        continue;
+                                    } else if app.move_model_picker_selection(1) {
                                         continue;
                                     } else if app.move_effort_picker_selection(1) {
                                         continue;

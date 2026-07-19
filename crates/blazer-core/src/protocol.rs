@@ -13,6 +13,15 @@ pub enum HostMessage {
     /// Approve a tool execution
     ApproveTool { tool_id: String },
 
+    /// Approve a tool execution and carry an approval payload (e.g. the batch
+    /// approval modal's `approved_indices` for `swarm_spawn`). The server still
+    /// executes the tool; the handler reads the payload. Distinct from
+    /// `ApproveWithResult`, which means "the client already ran the tool".
+    ApproveToolWithPayload {
+        tool_id: String,
+        payload: serde_json::Value,
+    },
+
     /// Approve tool and provide a pre-computed result (client-side execution).
     /// The agent will skip its own execution and use this result directly.
     ApproveWithResult {
@@ -239,6 +248,24 @@ mod tests {
             AgentMessage::PermissionModeChanged { mode, previous } => {
                 assert_eq!(mode, "plan");
                 assert_eq!(previous, "default");
+            }
+            other => panic!("unexpected variant: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn approve_tool_with_payload_roundtrip() {
+        let msg = HostMessage::ApproveToolWithPayload {
+            tool_id: "t1".to_string(),
+            payload: serde_json::json!({"approved_indices": [0, 2]}),
+        };
+        let value = serde_json::to_value(&msg).expect("serialize");
+        assert_eq!(value["type"], "approve_tool_with_payload");
+        let back: HostMessage = serde_json::from_value(value).expect("deserialize");
+        match back {
+            HostMessage::ApproveToolWithPayload { tool_id, payload } => {
+                assert_eq!(tool_id, "t1");
+                assert_eq!(payload["approved_indices"], serde_json::json!([0, 2]));
             }
             other => panic!("unexpected variant: {:?}", other),
         }

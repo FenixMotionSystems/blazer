@@ -114,7 +114,7 @@ fn tool_verb(tool_name: &str) -> &'static str {
         "grep" | "glob" | "list_dir" => "searching",
         "web_fetch" | "web_search" => "fetching",
         "git" => "git",
-        "sub_agent" | "swarm_spawn" => "spawning",
+        "sub_agent" | "swarm_spawn" | "swarm_add" => "spawning",
         "swarm_message" => "messaging",
         _ => "calling",
     }

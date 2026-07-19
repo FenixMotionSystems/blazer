@@ -6,9 +6,10 @@ impl App {
         ws_tx: &tokio::sync::mpsc::UnboundedSender<WsMessage>,
         tool_id: String,
     ) {
-        if let Ok(json) =
-            serde_json::to_string(&ClientMessage::ApproveToolExecution { id: tool_id })
-        {
+        if let Ok(json) = serde_json::to_string(&ClientMessage::ApproveToolExecution {
+            id: tool_id,
+            payload: None,
+        }) {
             let _ = ws_tx.send(WsMessage::Text(json.into()));
         }
     }
@@ -207,6 +208,75 @@ impl App {
         self.modal = None;
         self.modal_scroll = 0;
         self.modal_rendered_area = None;
+    }
+
+    /// Move the cursor inside the batch swarm-spawn approval modal.
+    /// Returns true if the keypress was consumed (batch modal open).
+    pub(super) fn move_swarm_spawn_cursor(&mut self, delta: isize) -> bool {
+        let Some(AppModal::SwarmSpawnApproval(m)) = self.modal.as_mut() else {
+            return false;
+        };
+        if !m.is_batch() {
+            // Single-member compact view: no list to navigate.
+            return false;
+        }
+        m.move_cursor(delta);
+        true
+    }
+
+    /// Toggle the member under the cursor in the batch swarm-spawn modal.
+    /// Returns true if the keypress was consumed (batch modal open).
+    pub(super) fn toggle_swarm_spawn_selection(&mut self) -> bool {
+        let Some(AppModal::SwarmSpawnApproval(m)) = self.modal.as_mut() else {
+            return false;
+        };
+        if !m.is_batch() {
+            return false;
+        }
+        m.toggle_cursor();
+        true
+    }
+
+    /// Approve the swarm-spawn approval modal. A single member sends a plain
+    /// `ApproveTool` (legacy behaviour, payload-less = approve all); a batch
+    /// sends `ApproveToolWithPayload` carrying the SELECTED subset as
+    /// `approved_indices` — the tool handler spawns only those. Works in both
+    /// direct mode (`agent_host_tx`) and server mode (WS
+    /// `ApproveToolExecution` with payload); before, server mode sent nothing
+    /// and a swarm_spawn approval hung forever.
+    pub(super) fn approve_swarm_spawn_modal(&mut self) {
+        let Some(AppModal::SwarmSpawnApproval(m)) = self.modal.take() else {
+            return;
+        };
+        let tool_id = m.tool_id.clone();
+        let session_id = m.session_id.clone();
+        let payload = if m.is_batch() {
+            Some(serde_json::json!({ "approved_indices": m.approved_indices() }))
+        } else {
+            None
+        };
+        if let Some(s) = self.sessions.get(&session_id) {
+            if let Some(tx) = &s.agent_host_tx {
+                let msg = match &payload {
+                    Some(p) => HostMessage::ApproveToolWithPayload {
+                        tool_id: tool_id.clone(),
+                        payload: p.clone(),
+                    },
+                    None => HostMessage::ApproveTool {
+                        tool_id: tool_id.clone(),
+                    },
+                };
+                let _ = tx.send(msg);
+            }
+        }
+        if let Some(ws_tx) = &self.server_ws_tx {
+            if let Ok(json) = serde_json::to_string(&ClientMessage::ApproveToolExecution {
+                id: tool_id,
+                payload,
+            }) {
+                let _ = ws_tx.send(WsMessage::Text(json.into()));
+            }
+        }
     }
 
     pub(super) fn approve_pending_tool(&mut self) {
