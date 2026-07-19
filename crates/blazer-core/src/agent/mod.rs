@@ -4240,4 +4240,26 @@ mod build_child_after_compaction_tests {
         assert_eq!(history[1].content, "r1");
         assert_eq!(history[2].content, "r2");
     }
+
+    #[test]
+    fn compacted_marker_line_includes_part_number() {
+        // This tests the pure helper that the TUI will call.
+        // The TUI side renders the i18n compact-divider; this tests the
+        // agent-side helper that produces the marker text for system messages.
+        use crate::compaction::CompactionSummary;
+        let summary = CompactionSummary {
+            brief: "brief".into(),
+            events: "events".into(),
+            current_state: "state".into(),
+            original_jsonl: "path".into(),
+            messages_compacted: 5,
+            original_tokens: 1000,
+            summary_tokens: 200,
+            part: 3,
+            is_continuation: false,
+            todo_snapshot: None,
+        };
+        let marker = summary.to_system_message();
+        assert!(marker.contains("Part 3"), "marker must include part number: {marker}");
+    }
 }

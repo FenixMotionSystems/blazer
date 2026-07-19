@@ -805,8 +805,60 @@ impl App {
             AgentMessage::SkillNotice { text } => {
                 self.push_system_message(text);
             }
-            AgentMessage::Compacting => {}
-            AgentMessage::Compacted { .. } => {}
+            AgentMessage::Compacting => {
+                if let Some(s) = self.active_session_mut() {
+                    s.compacting_since = Some(std::time::Instant::now());
+                }
+            }
+            AgentMessage::Compacted {
+                new_session_id,
+                part,
+                ..
+            } => {
+                let marker = i18n::t_simple(&self.lang, "compact-divider").into_owned();
+                if let Some(s) = self.active_session_mut() {
+                    s.compacting_since = None;
+                    // Push the compactado divider marker.
+                    s.messages.push(ChatMessage {
+                        id: format!("compact-part-{part}"),
+                        role: MessageRole::System,
+                        content: marker,
+                        thinking: None,
+                        tools: vec![],
+                        attachments: vec![],
+                        timestamp: chrono::Utc::now(),
+                    });
+                }
+                // Switch active session to the new child so the agent
+                // continues from the compacted state.
+                let old_id = self.active_session_id.clone();
+                if old_id.as_deref() != Some(&new_session_id) {
+                    // Load or create the child session slot.
+                    if !self.sessions.contains_key(&new_session_id) {
+                        let mut child_state =
+                            session_state::TuiSessionState::new(new_session_id.clone());
+                        // Inherit parent session index if available.
+                        if let Some(parent_id) = &old_id {
+                            if let Some(parent) = self.sessions.get(parent_id) {
+                                if let Some(parent_entry) = &parent.session {
+                                    child_state.session = Some(blazer_core::SessionIndexEntry {
+                                        id: new_session_id.clone(),
+                                        title: parent_entry.title.clone(),
+                                        preview: None,
+                                        project_dir: parent_entry.project_dir.clone(),
+                                        agent_slug: parent_entry.agent_slug.clone(),
+                                        parent_session_id: Some(parent_id.clone()),
+                                        created_at: blazer_core::session::now_ts(),
+                                        last_updated: blazer_core::session::now_ts(),
+                                    });
+                                }
+                            }
+                        }
+                        self.sessions.insert(new_session_id.clone(), child_state);
+                    }
+                    self.active_session_id = Some(new_session_id);
+                }
+            }
             AgentMessage::SwarmModeActivated {
                 coordinator_session_id,
             } => {
