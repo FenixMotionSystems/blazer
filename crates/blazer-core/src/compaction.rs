@@ -305,6 +305,14 @@ impl SessionFileInfo {
 /// available, make this `min(model_output, this)`.
 pub const COMPACTION_RESPONSE_MAX_TOKENS: u32 = 8_192;
 
+/// The summary budget: the model's own max output, capped so a summary never
+/// needs more than COMPACTION_RESPONSE_MAX_TOKENS. Unknown output → the cap.
+pub fn compaction_budget(model_output_tokens: Option<u32>) -> u32 {
+    model_output_tokens
+        .unwrap_or(COMPACTION_RESPONSE_MAX_TOKENS)
+        .min(COMPACTION_RESPONSE_MAX_TOKENS)
+}
+
 pub const COMPACTION_PROMPT: &str = r#"You are a conversation compactor. Compress the conversation into a dense, faithful summary that lets the assistant resume with NO loss of critical context. You MUST output EXACTLY this XML format:
 
 <COMPACTION>
@@ -696,6 +704,26 @@ mod trigger_threshold_tests {
         // window 32768, max_output 4096: reserve = min(20000, 4096, 8192) = 4096
         let config = CompactionConfig::default();
         assert_eq!(config.trigger_threshold(), 28_672);
+    }
+}
+
+#[cfg(test)]
+mod compaction_budget_tests {
+    use super::*;
+
+    #[test]
+    fn big_model_output_capped_at_compression_budget() {
+        assert_eq!(compaction_budget(Some(131_072)), COMPACTION_RESPONSE_MAX_TOKENS);
+    }
+
+    #[test]
+    fn small_model_output_respected() {
+        assert_eq!(compaction_budget(Some(4096)), 4096);
+    }
+
+    #[test]
+    fn unknown_output_defaults_to_cap() {
+        assert_eq!(compaction_budget(None), COMPACTION_RESPONSE_MAX_TOKENS);
     }
 }
 
