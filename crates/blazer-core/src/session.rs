@@ -603,6 +603,39 @@ pub fn load_session_index_in_dir(
     Ok(serde_json::from_str(&data).unwrap_or_default())
 }
 
+/// Walk the parent_session_id chain from `leaf_id` back to the root.
+/// Returns entries in **oldest → newest** order (the root session first).
+/// Stops when parent is `None`, the id is not in the index, or a cycle is
+/// detected (the same id appears twice).
+pub fn session_chain_in_dir(
+    base_dir: impl AsRef<Path>,
+    leaf_id: &str,
+) -> anyhow::Result<Vec<SessionIndexEntry>> {
+    let index = load_session_index_in_dir(&base_dir)?;
+    let by_id: std::collections::HashMap<String, &SessionIndexEntry> =
+        index.iter().map(|e| (e.id.clone(), e)).collect();
+
+    let mut chain = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut current_id = Some(leaf_id.to_string());
+
+    while let Some(id) = current_id {
+        if !seen.insert(id.clone()) {
+            break; // cycle
+        }
+        match by_id.get(&id) {
+            Some(entry) => {
+                current_id = entry.parent_session_id.clone();
+                chain.push((*entry).clone());
+            }
+            None => break, // missing parent — stop
+        }
+    }
+
+    chain.reverse(); // oldest → newest
+    Ok(chain)
+}
+
 /// One-shot repair for sessions whose auto-generated title never reached the
 /// index (the broken-apply era, pre 2026-07-02): the .jsonl carries a real
 /// `SessionMeta` title, but the index entry still shows a default/empty one —
@@ -2366,5 +2399,79 @@ mod parent_session_id_tests {
         let s = serde_json::to_string(&e2).unwrap();
         let back: SessionIndexEntry = serde_json::from_str(&s).unwrap();
         assert_eq!(back.parent_session_id.as_deref(), Some("parent-1"));
+    }
+
+    #[test]
+    fn session_chain_walks_parent_ids_oldest_to_newest() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = dir.path();
+        // Build a chain: a(parent=None) → b(parent=a) → c(parent=b)
+        let a = SessionIndexEntry {
+            id: "a".into(),
+            title: None, preview: None, project_dir: None,
+            agent_slug: None, parent_session_id: None,
+            created_at: "t1".into(), last_updated: "t1".into(),
+        };
+        let b = SessionIndexEntry {
+            id: "b".into(),
+            title: None, preview: None, project_dir: None,
+            agent_slug: None, parent_session_id: Some("a".into()),
+            created_at: "t2".into(), last_updated: "t2".into(),
+        };
+        let c = SessionIndexEntry {
+            id: "c".into(),
+            title: None, preview: None, project_dir: None,
+            agent_slug: None, parent_session_id: Some("b".into()),
+            created_at: "t3".into(), last_updated: "t3".into(),
+        };
+        let index = vec![c.clone(), a.clone(), b.clone()]; // intentionally shuffled
+        std::fs::write(base.join("index.json"), serde_json::to_string(&index).unwrap()).unwrap();
+
+        let chain = session_chain_in_dir(base, "c").unwrap();
+        let ids: Vec<&str> = chain.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b", "c"], "oldest first");
+    }
+
+    #[test]
+    fn session_chain_stops_on_cycle() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = dir.path();
+        // Malicious: b → a → b (cycle)
+        let a = SessionIndexEntry {
+            id: "a".into(),
+            title: None, preview: None, project_dir: None,
+            agent_slug: None, parent_session_id: Some("b".into()),
+            created_at: "t1".into(), last_updated: "t1".into(),
+        };
+        let b = SessionIndexEntry {
+            id: "b".into(),
+            title: None, preview: None, project_dir: None,
+            agent_slug: None, parent_session_id: Some("a".into()),
+            created_at: "t2".into(), last_updated: "t2".into(),
+        };
+        let index = vec![a, b];
+        std::fs::write(base.join("index.json"), serde_json::to_string(&index).unwrap()).unwrap();
+
+        let chain = session_chain_in_dir(base, "b").unwrap();
+        // Should stop, not loop forever — at most 2 entries
+        assert!(chain.len() <= 2, "cycle guard must stop traversal");
+    }
+
+    #[test]
+    fn session_chain_handles_missing_parent_gracefully() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = dir.path();
+        let orphan = SessionIndexEntry {
+            id: "orphan".into(),
+            title: None, preview: None, project_dir: None,
+            agent_slug: None, parent_session_id: Some("nonexistent".into()),
+            created_at: "t1".into(), last_updated: "t1".into(),
+        };
+        let index = vec![orphan];
+        std::fs::write(base.join("index.json"), serde_json::to_string(&index).unwrap()).unwrap();
+
+        let chain = session_chain_in_dir(base, "orphan").unwrap();
+        assert_eq!(chain.len(), 1, "orphan itself is returned even if parent missing");
+        assert_eq!(chain[0].id, "orphan");
     }
 }
