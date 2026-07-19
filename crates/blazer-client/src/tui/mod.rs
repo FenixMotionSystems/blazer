@@ -1005,6 +1005,9 @@ impl App {
                 api_key: llm.api_key,
                 model_name: Some(llm.model.clone()),
                 reasoning_effort: llm.reasoning_effort,
+                // Direct mode: per-model output limit (user override >
+                // models.dev limit.output > provider maxTokens > 4096).
+                max_tokens: Self::resolved_max_output_tokens(&llm.model),
                 ..ProviderConfig::default()
             }
         };

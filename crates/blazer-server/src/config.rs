@@ -138,6 +138,13 @@ pub struct LlmConfig {
     /// Per-model context windows, when a provider exposes mixed limits.
     #[serde(default)]
     pub model_context_sizes: BTreeMap<String, u32>,
+    /// Per-model maximum output tokens, keyed by model id. Holds the user's
+    /// per-model overrides (persisted to providers.json via
+    /// `set_model_output_tokens`) and, gap-filled, the models.dev
+    /// `limit.output` catalog values — same pattern as `model_context_sizes`.
+    /// Wins over the provider-level `max_tokens` below.
+    #[serde(default)]
+    pub model_output_tokens: BTreeMap<String, u32>,
     /// Per-model vision capability, when a provider exposes mixed modalities.
     #[serde(default)]
     pub model_vision_support: BTreeMap<String, bool>,
@@ -230,6 +237,21 @@ impl LlmConfig {
         }
 
         self.context_size
+    }
+
+    /// Max output tokens for the active model. `model_output_tokens` holds both
+    /// user overrides and (gap-filled) models.dev `limit.output` values, so a
+    /// per-model hit covers the two top precedence tiers; the provider-level
+    /// `max_tokens` is next and the 4096 floor applies when even that is unset
+    /// (0 = unset). Mirrors `context_size_for_active_model`.
+    pub fn max_output_tokens_for_active_model(&self) -> u32 {
+        let per_model = self
+            .model_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .and_then(|model| Self::lookup_model_value(&self.model_output_tokens, model));
+        blazer_common::llm::resolve_max_output_tokens(per_model, None, Some(self.max_tokens))
     }
 
     pub fn vision_supported_for_active_model(&self) -> bool {
@@ -362,7 +384,7 @@ impl LlmConfig {
             api_key: self.resolved_api_key(),
             model_name: self.api_model_name(provider_id),
             temperature: self.temperature,
-            max_tokens: self.max_tokens,
+            max_tokens: self.max_output_tokens_for_active_model(),
             top_p: self.top_p,
             stop_sequences: self.stop_sequences.clone(),
             reasoning_effort: self.reasoning_effort_for_active_model(),
@@ -393,6 +415,11 @@ impl LlmConfig {
             .into_iter()
             .map(|(model, size)| (expand_env_placeholders(&model).trim().to_string(), size))
             .filter(|(model, size)| !model.is_empty() && *size > 0)
+            .collect();
+        self.model_output_tokens = std::mem::take(&mut self.model_output_tokens)
+            .into_iter()
+            .map(|(model, tokens)| (expand_env_placeholders(&model).trim().to_string(), tokens))
+            .filter(|(model, tokens)| !model.is_empty() && *tokens > 0)
             .collect();
         self.model_vision_support = std::mem::take(&mut self.model_vision_support)
             .into_iter()
@@ -475,6 +502,7 @@ impl LlmConfig {
         config.model_name = entry.default_model;
         config.models = entry.models;
         config.model_context_sizes = entry.model_context_sizes;
+        config.model_output_tokens = entry.model_output_tokens;
         config.model_vision_support = entry.model_vision_support;
         config.api_key = entry.api_key;
         config.api_key_env = entry.api_key_env;
@@ -532,6 +560,7 @@ impl Default for LlmConfig {
             model_name: None,
             models: Vec::new(),
             model_context_sizes: BTreeMap::new(),
+            model_output_tokens: BTreeMap::new(),
             model_vision_support: BTreeMap::new(),
             api_key: None,
             api_key_env: None,
@@ -1142,6 +1171,68 @@ mod tests {
             ..LlmConfig::default()
         };
         assert_eq!(cfg.context_size_for_active_model(), 16_384);
+    }
+
+    #[test]
+    fn max_output_tokens_prefers_per_model_over_provider_flat() {
+        // The per-model value (user override or models.dev `limit.output`,
+        // both stored in `model_output_tokens`) beats the provider-level
+        // max_tokens, and the built ProviderConfig carries the resolved value.
+        let mut cfg = LlmConfig {
+            model_name: Some("k3".into()),
+            max_tokens: 8_192,
+            ..LlmConfig::default()
+        };
+        cfg.model_output_tokens.insert("k3".into(), 131_072);
+        assert_eq!(cfg.max_output_tokens_for_active_model(), 131_072);
+        assert_eq!(cfg.to_provider_config().max_tokens, 131_072);
+
+        // Suffix-insensitive lookup, same as model_context_sizes.
+        cfg.model_name = Some("kimi-for-coding/k3".into());
+        assert_eq!(cfg.max_output_tokens_for_active_model(), 131_072);
+    }
+
+    #[test]
+    fn max_output_tokens_falls_back_to_provider_flat_then_floor() {
+        // No per-model entry → provider-level max_tokens.
+        let cfg = LlmConfig {
+            model_name: Some("some-model".into()),
+            max_tokens: 8_192,
+            ..LlmConfig::default()
+        };
+        assert_eq!(cfg.max_output_tokens_for_active_model(), 8_192);
+        assert_eq!(cfg.to_provider_config().max_tokens, 8_192);
+
+        // A zero provider-level value counts as "unset" → 4096 floor.
+        let zero = LlmConfig {
+            model_name: Some("some-model".into()),
+            max_tokens: 0,
+            ..LlmConfig::default()
+        };
+        assert_eq!(
+            zero.max_output_tokens_for_active_model(),
+            blazer_common::llm::DEFAULT_MAX_OUTPUT_TOKENS
+        );
+    }
+
+    #[test]
+    fn model_output_tokens_parse_from_toml() {
+        let cfg: LlmConfig = toml::from_str(
+            r#"
+base_url = "http://localhost:8081"
+context_size = 8192
+temperature = 0.2
+max_tokens = 4096
+top_p = 0.95
+stop_sequences = []
+model_name = "m1"
+model_output_tokens = { m1 = 65536, m2 = 8192 }
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.model_output_tokens.get("m1"), Some(&65_536));
+        assert_eq!(cfg.max_output_tokens_for_active_model(), 65_536);
+        assert_eq!(cfg.to_provider_config().max_tokens, 65_536);
     }
 
     #[test]

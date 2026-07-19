@@ -685,4 +685,37 @@ impl App {
         let _ = self.refresh_server_backend_state();
         Ok(())
     }
+
+    pub(super) async fn set_server_model_output_tokens(
+        &mut self,
+        provider_id: &str,
+        model: &str,
+        output_tokens: Option<u32>,
+    ) -> Result<(), String> {
+        let base = Self::resolved_server_url();
+        let body = serde_json::json!({
+            "providerId": provider_id, "model": model, "outputTokens": output_tokens,
+        });
+        let res = Self::server_http_client()
+            .post(format!(
+                "{}/api/backend/set-model-output-tokens",
+                base.trim_end_matches('/')
+            ))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            let status_code = res.status().as_u16();
+            return Err(i18n::t(
+                &self.lang,
+                "server-model-output-error",
+                &[("status", &status_code)],
+            )
+            .to_string());
+        }
+        self.clear_server_backend_cache();
+        let _ = self.refresh_server_backend_state();
+        Ok(())
+    }
 }

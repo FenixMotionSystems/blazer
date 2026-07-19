@@ -28,6 +28,8 @@
   let backendSecretMode = $state<'keep' | 'inline' | 'env'>('keep');
   let backendSyncedProviderId = $state('');
   let modelContextDraft = $state('');
+  let modelOutputDraft = $state('');
+  let modelOutputOverrides = $state<Record<string, boolean>>({});
   let oracleProviderDraft = $state('');
   let oracleModelDraft = $state('');
   let oracleRouteBusy = $state(false);
@@ -63,6 +65,13 @@
   const backendModelPresetValue = $derived(
     selectedBackendModels.includes(backendModelDraft) ? backendModelDraft : BACKEND_CUSTOM_MODEL
   );
+  // True when the user explicitly set the output-token override for the
+  // (provider, model) pair via this UI — the server merges overrides with
+  // models.dev catalog values into `modelOutputTokens`, so on a fresh load the
+  // origin of a value is ambiguous; this only marks overrides set this session.
+  const modelOutputOverrideActive = $derived(
+    modelOutputOverrides[`${backendProviderDraft}:${backendModelDraft}`] === true
+  );
 
   $effect(() => {
     const activeProviderId = conn.backend?.activeProviderId;
@@ -78,6 +87,8 @@
     const activeModel = conn.backend?.activeModel ?? '';
     const ctxSizes = activeProvider?.modelContextSizes ?? {};
     modelContextDraft = ctxSizes[activeModel] ? String(ctxSizes[activeModel]) : '';
+    const outTokens = activeProvider?.modelOutputTokens ?? {};
+    modelOutputDraft = outTokens[activeModel] ? String(outTokens[activeModel]) : '';
     backendMsg = '';
     backendMsgKind = 'idle';
     backendSyncedProviderId = activeProviderId;
@@ -210,6 +221,49 @@
       await refreshBackendModels(backendProviderDraft);
       modelContextDraft = '';
       backendMsg = `Contexto de '${backendModelDraft}' borrado (auto)`;
+      backendMsgKind = 'ok';
+    } catch (error) {
+      backendMsg = (error as Error).message;
+      backendMsgKind = 'error';
+    }
+  }
+
+  async function saveModelOutput() {
+    const v = parseInt(modelOutputDraft, 10);
+    if (!Number.isFinite(v) || v <= 0) return;
+    if (!backendProviderDraft || !backendModelDraft) return;
+    const baseUrl = effectiveServerUrl();
+    try {
+      const res = await serverFetch(`${baseUrl}/api/backend/set-model-output-tokens`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ providerId: backendProviderDraft, model: backendModelDraft, outputTokens: v }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      modelOutputOverrides[`${backendProviderDraft}:${backendModelDraft}`] = true;
+      await refreshBackendModels(backendProviderDraft);
+      backendMsg = `Max output de '${backendModelDraft}' = ${v} tokens`;
+      backendMsgKind = 'ok';
+    } catch (error) {
+      backendMsg = (error as Error).message;
+      backendMsgKind = 'error';
+    }
+  }
+
+  async function clearModelOutput() {
+    if (!backendProviderDraft || !backendModelDraft) return;
+    const baseUrl = effectiveServerUrl();
+    try {
+      const res = await serverFetch(`${baseUrl}/api/backend/set-model-output-tokens`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ providerId: backendProviderDraft, model: backendModelDraft, outputTokens: null }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      delete modelOutputOverrides[`${backendProviderDraft}:${backendModelDraft}`];
+      await refreshBackendModels(backendProviderDraft);
+      modelOutputDraft = '';
+      backendMsg = `Max output de '${backendModelDraft}' borrado (auto)`;
       backendMsgKind = 'ok';
     } catch (error) {
       backendMsg = (error as Error).message;
@@ -418,6 +472,39 @@
       </div>
       <div class="hint-box">
         Tamaño de ventana de contexto para el modelo activo. Vacío = auto (models.dev).
+      </div>
+    </div>
+
+    <div class="field">
+      <label class="flabel" for="backend-output">Salida máxima (tokens)</label>
+      <div class="preset-row">
+        <input
+          id="backend-output"
+          class="finput"
+          type="number"
+          min="1"
+          bind:value={modelOutputDraft}
+          placeholder="auto"
+        />
+        <button
+          class="preset-btn"
+          type="button"
+          onclick={saveModelOutput}
+          disabled={!modelOutputDraft || parseInt(modelOutputDraft, 10) <= 0}
+        >
+          Guardar
+        </button>
+        <button
+          class="preset-btn"
+          type="button"
+          onclick={clearModelOutput}
+          disabled={!modelOutputDraft}
+        >
+          Limpiar
+        </button>
+      </div>
+      <div class="hint-box">
+        Máximo de tokens de salida por respuesta para el modelo activo. Vacío = auto (models.dev · maxTokens del provider · 4096).{#if modelOutputOverrideActive} <code>override del usuario</code>{/if}
       </div>
     </div>
 

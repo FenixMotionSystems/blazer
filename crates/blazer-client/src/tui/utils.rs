@@ -50,6 +50,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("browser", "br", "cmddesc-browser"),
     ("exa", "exa", "cmddesc-exa"),
     ("context", "ctx", "cmddesc-context"),
+    ("maxoutput", "mo", "cmddesc-maxoutput"),
     ("help", "h", "cmddesc-help"),
 ];
 
@@ -415,6 +416,27 @@ pub fn parse_context_command(cmd: &str) -> ContextCommand {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum MaxOutputCommand {
+    Set(u32),
+    Clear,
+    Status,
+    Invalid,
+}
+
+/// Parse `/maxoutput [<N> | clear]` (alias `/mo`). No arg → Status. N must be > 0.
+pub fn parse_maxoutput_command(cmd: &str) -> MaxOutputCommand {
+    let parts: Vec<&str> = cmd.split_whitespace().collect();
+    match parts.get(1).copied() {
+        None => MaxOutputCommand::Status,
+        Some("clear") => MaxOutputCommand::Clear,
+        Some(n) => match n.parse::<u32>() {
+            Ok(v) if v > 0 => MaxOutputCommand::Set(v),
+            _ => MaxOutputCommand::Invalid,
+        },
+    }
+}
+
 #[cfg(test)]
 mod ask_command_tests {
     use super::{build_ask_message, parse_ask_command};
@@ -558,6 +580,51 @@ mod context_command_tests {
         assert!(matches!(
             parse_context_command("/context 0"),
             ContextCommand::Invalid
+        ));
+    }
+}
+
+#[cfg(test)]
+mod maxoutput_command_tests {
+    use super::{parse_maxoutput_command, MaxOutputCommand};
+
+    #[test]
+    fn parse_maxoutput_set() {
+        assert!(matches!(
+            parse_maxoutput_command("/maxoutput 8192"),
+            MaxOutputCommand::Set(8192)
+        ));
+        assert!(matches!(
+            parse_maxoutput_command("/mo 4096"),
+            MaxOutputCommand::Set(4096)
+        ));
+    }
+
+    #[test]
+    fn parse_maxoutput_clear() {
+        assert!(matches!(
+            parse_maxoutput_command("/maxoutput clear"),
+            MaxOutputCommand::Clear
+        ));
+    }
+
+    #[test]
+    fn parse_maxoutput_status_when_no_arg() {
+        assert!(matches!(
+            parse_maxoutput_command("/maxoutput"),
+            MaxOutputCommand::Status
+        ));
+    }
+
+    #[test]
+    fn parse_maxoutput_rejects_garbage() {
+        assert!(matches!(
+            parse_maxoutput_command("/maxoutput abc"),
+            MaxOutputCommand::Invalid
+        ));
+        assert!(matches!(
+            parse_maxoutput_command("/maxoutput 0"),
+            MaxOutputCommand::Invalid
         ));
     }
 }

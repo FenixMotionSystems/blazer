@@ -246,6 +246,76 @@ impl App {
         )
     }
 
+    /// Resolve the max output tokens for the direct-mode (provider, model):
+    /// the user override in blazer-client.toml `[connection].model_output_tokens`
+    /// beats the models.dev `limit.output` from the direct-provider catalog,
+    /// which beats the catalog entry's provider-level `maxTokens`, then 4096.
+    /// Server mode leaves the resolution to the server side (the relay
+    /// inherits the server handle's resolved value).
+    pub(super) fn resolved_max_output_tokens(model: &str) -> u32 {
+        let user_override = Self::current_client_connection()
+            .ok()
+            .and_then(|conn| resolve_context_from_map(&conn.model_output_tokens, model))
+            .map(|v| v as u32);
+        let (catalog_output, provider_max) = Self::current_client_direct_provider_id()
+            .and_then(|pid| {
+                let cwd = std::env::current_dir().ok()?;
+                load_direct_provider_catalog(Some(cwd.as_path()))
+                    .into_iter()
+                    .find(|entry| entry.id == pid)
+            })
+            .map(|entry| {
+                (
+                    resolve_context_from_map(&entry.model_output_tokens, model)
+                        .map(|v| v as u32),
+                    entry.max_tokens,
+                )
+            })
+            .unwrap_or((None, None));
+        blazer_common::llm::resolve_max_output_tokens(user_override, catalog_output, provider_max)
+    }
+
+    /// (value, declared) for the `/maxoutput` status line. Server mode reads the
+    /// active provider's effective per-model map (user override or models.dev
+    /// gap-fill); when nothing is declared the server falls back to its
+    /// provider-level `maxTokens`/`DEFAULT_MAX_OUTPUT_TOKENS` chain, which the
+    /// client cannot see — report the common default. Direct mode resolves the
+    /// full local chain and reports whether any explicit value (user override or
+    /// catalog) exists for the model.
+    pub(super) fn max_output_status(&self, model: &str) -> (u32, bool) {
+        if Self::resolved_connection_mode() == "server" {
+            if let Some(state) = &self.server_backend_state {
+                if let Some(provider) = state
+                    .providers
+                    .iter()
+                    .find(|p| p.id == state.active_provider_id)
+                {
+                    if let Some(v) = resolve_context_from_map(&provider.model_output_tokens, model)
+                    {
+                        return (v as u32, true);
+                    }
+                }
+            }
+            return (
+                blazer_common::llm::resolve_max_output_tokens(None, None, None),
+                false,
+            );
+        }
+        let user_override = Self::current_client_connection()
+            .ok()
+            .and_then(|conn| resolve_context_from_map(&conn.model_output_tokens, model));
+        let catalog_output = Self::current_client_direct_provider_id()
+            .and_then(|pid| {
+                let cwd = std::env::current_dir().ok()?;
+                load_direct_provider_catalog(Some(cwd.as_path()))
+                    .into_iter()
+                    .find(|entry| entry.id == pid)
+            })
+            .and_then(|entry| resolve_context_from_map(&entry.model_output_tokens, model));
+        let declared = user_override.is_some() || catalog_output.is_some();
+        (Self::resolved_max_output_tokens(model), declared)
+    }
+
     /// True when the active (provider, model) has a known context (user-declared or
     /// models.dev/server). When false, the UI must force the user to declare it.
     pub(super) fn context_is_declared(&self) -> bool {

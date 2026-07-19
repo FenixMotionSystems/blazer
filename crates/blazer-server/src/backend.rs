@@ -38,15 +38,19 @@ pub(crate) fn select_catalog_enrichment<'a>(
         })
 }
 
-/// Fill empty per-model metadata maps (context window, vision support) from a
-/// models.dev catalog entry. Gap-fill only — never overrides values the user
-/// explicitly set. Configuring a catalog provider via the web persists only
-/// base_url + chosen model, leaving these maps empty, so without this mimo-v2.5
-/// fell back to the generic context default and lost its vision flag.
+/// Fill empty per-model metadata maps (context window, output tokens, vision
+/// support) from a models.dev catalog entry. Gap-fill only — never overrides
+/// values the user explicitly set. Configuring a catalog provider via the web
+/// persists only base_url + chosen model, leaving these maps empty, so without
+/// this mimo-v2.5 fell back to the generic context default and lost its
+/// vision flag.
 fn enrich_provider_metadata(config: &mut LlmConfig, entry: Option<DirectProviderCatalogEntry>) {
     let Some(entry) = entry else { return };
     if config.model_context_sizes.is_empty() {
         config.model_context_sizes = entry.model_context_sizes;
+    }
+    if config.model_output_tokens.is_empty() {
+        config.model_output_tokens = entry.model_output_tokens;
     }
     if config.model_vision_support.is_empty() {
         config.model_vision_support = entry.model_vision_support;
@@ -99,6 +103,10 @@ pub struct BackendProviderView {
     pub models: Vec<String>,
     pub context_size: u32,
     pub model_context_sizes: BTreeMap<String, u32>,
+    /// Per-model max output tokens (user overrides + gap-filled models.dev
+    /// `limit.output`), so UIs can display and edit the effective values.
+    #[serde(default)]
+    pub model_output_tokens: BTreeMap<String, u32>,
     pub model_reasoning_efforts: BTreeMap<String, String>,
     pub vision_supported: bool,
     /// True when ANY of the provider's models supports vision (not just the active
@@ -440,7 +448,10 @@ impl BackendManager {
         // so providers.json ends up with an empty `model_context_sizes`. Without
         // this, mimo-v2.5 (real context = 1M) fell back to the generic 16k
         // default. We only fill gaps — never override values the user set.
-        if config.model_context_sizes.is_empty() || config.model_vision_support.is_empty() {
+        if config.model_context_sizes.is_empty()
+            || config.model_output_tokens.is_empty()
+            || config.model_vision_support.is_empty()
+        {
             // Consult the models.dev catalog *layer* directly (fresh cache first,
             // then the baked fallback). We must NOT use the merged
             // load_direct_provider_catalog here: a cloud/user provider of the same
@@ -661,6 +672,7 @@ impl BackendManager {
                 models: runtime.config.advertised_models(),
                 context_size: runtime.config.context_size_for_active_model(),
                 model_context_sizes: runtime.config.model_context_sizes.clone(),
+                model_output_tokens: runtime.config.model_output_tokens.clone(),
                 model_reasoning_efforts: runtime.config.model_reasoning_efforts.clone(),
                 vision_supported: runtime.config.vision_supported_for_active_model(),
                 vision_capable: runtime.config.any_model_supports_vision(),
@@ -1208,6 +1220,7 @@ impl BackendManager {
                 model_name: Some(model_name.clone()),
                 models: vec![model_name],
                 model_context_sizes: BTreeMap::new(),
+                model_output_tokens: BTreeMap::new(),
                 model_vision_support: BTreeMap::new(),
                 api_key: api_key.clone(),
                 api_key_env,
@@ -1242,6 +1255,7 @@ impl BackendManager {
                 model_name: Some(preset.default_model.to_string()),
                 models: vec![],
                 model_context_sizes: BTreeMap::new(),
+                model_output_tokens: BTreeMap::new(),
                 model_vision_support: BTreeMap::new(),
                 api_key: api_key.clone(),
                 api_key_env: api_key_env.or_else(|| preset.api_key_env.map(|s| s.to_string())),
@@ -1450,6 +1464,55 @@ impl BackendManager {
 
         self.snapshot().await
     }
+
+    /// Set (Some) or clear (None) the max output tokens for one model of a
+    /// provider, persisting to providers.json and refreshing the runtime so
+    /// resolution picks it up. Mirrors `set_model_context`: the per-model
+    /// override beats the models.dev `limit.output` catalog value, which in
+    /// turn beats the provider-level `max_tokens`.
+    pub async fn set_model_output_tokens(
+        &self,
+        provider_id: &str,
+        model: &str,
+        output_tokens: Option<u32>,
+    ) -> Result<BackendStateView> {
+        let model = model.trim();
+        if model.is_empty() {
+            return Err(anyhow!("model is required"));
+        }
+        if matches!(output_tokens, Some(0)) {
+            return Err(anyhow!("outputTokens must be > 0 (or null to clear)"));
+        }
+
+        // Find the provider in memory.
+        let mut config = {
+            let providers = self.providers.read().await;
+            providers
+                .get(provider_id)
+                .map(|rt| rt.config.clone())
+                .ok_or_else(|| anyhow!("provider '{}' not found", provider_id))?
+        };
+
+        // Update the per-model output-tokens map.
+        match output_tokens {
+            Some(v) => {
+                config.model_output_tokens.insert(model.to_string(), v);
+            }
+            None => {
+                config.model_output_tokens.remove(model);
+            }
+        }
+
+        // Persist + rebuild runtime.
+        persist_provider_config(provider_id, &config)?;
+        let runtime = Self::build_runtime_provider(provider_id, config, &self.auth_namespaces)?;
+        {
+            let mut providers = self.providers.write().await;
+            providers.insert(provider_id.to_string(), runtime);
+        }
+
+        self.snapshot().await
+    }
 }
 
 fn persist_provider_config(id: &str, config: &LlmConfig) -> Result<()> {
@@ -1473,6 +1536,7 @@ fn persist_provider_config(id: &str, config: &LlmConfig) -> Result<()> {
         source: Some(source.to_string()),
         context_size: Some(config.context_size_for_active_model()),
         model_context_sizes: config.model_context_sizes.clone(),
+        model_output_tokens: config.model_output_tokens.clone(),
         model_vision_support: config.model_vision_support.clone(),
         model_reasoning_efforts: config.model_reasoning_efforts.clone(),
         vision_supported: Some(config.vision_supported),
@@ -1604,6 +1668,7 @@ mod tests {
             base_url: base_url.into(),
             model_vision_support: BTreeMap::from([(model.to_string(), vision)]),
             model_context_sizes: BTreeMap::from([(model.to_string(), 1_048_576)]),
+            model_output_tokens: BTreeMap::from([(model.to_string(), 65_536)]),
             ..DirectProviderCatalogEntry::default()
         }
     }
@@ -1666,10 +1731,12 @@ mod tests {
         let mut cfg = local_provider("Xiaomi", "mimo-v2.5");
         assert!(cfg.model_vision_support.is_empty());
         assert!(cfg.model_context_sizes.is_empty());
+        assert!(cfg.model_output_tokens.is_empty());
         let entry = catalog_entry("xiaomi-token-plan-ams", "x", "mimo-v2.5", true);
         enrich_provider_metadata(&mut cfg, Some(entry));
         assert_eq!(cfg.model_vision_support.get("mimo-v2.5"), Some(&true));
         assert_eq!(cfg.model_context_sizes.get("mimo-v2.5"), Some(&1_048_576));
+        assert_eq!(cfg.model_output_tokens.get("mimo-v2.5"), Some(&65_536));
     }
 
     #[test]
@@ -1677,11 +1744,13 @@ mod tests {
         let mut cfg = local_provider("Xiaomi", "mimo-v2.5");
         cfg.model_vision_support.insert("mimo-v2.5".into(), false);
         cfg.model_context_sizes.insert("mimo-v2.5".into(), 32_768);
+        cfg.model_output_tokens.insert("mimo-v2.5".into(), 4_096);
         let entry = catalog_entry("xiaomi-token-plan-ams", "x", "mimo-v2.5", true);
         enrich_provider_metadata(&mut cfg, Some(entry));
         // explicit user values win — gap-fill only
         assert_eq!(cfg.model_vision_support.get("mimo-v2.5"), Some(&false));
         assert_eq!(cfg.model_context_sizes.get("mimo-v2.5"), Some(&32_768));
+        assert_eq!(cfg.model_output_tokens.get("mimo-v2.5"), Some(&4_096));
     }
 
     #[test]
@@ -1690,6 +1759,7 @@ mod tests {
         enrich_provider_metadata(&mut cfg, None);
         assert!(cfg.model_vision_support.is_empty());
         assert!(cfg.model_context_sizes.is_empty());
+        assert!(cfg.model_output_tokens.is_empty());
     }
 
     #[tokio::test]
@@ -1749,6 +1819,80 @@ mod tests {
             Some(262_144)
         );
         assert!(!local.context_is_default);
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn set_model_output_tokens_persists_and_survives_restart() {
+        // Mirror of set_model_context_persists_sibling_fields_and_survives_restart:
+        // the per-model output override must land in providers.json without
+        // wiping sibling fields, and a restarted manager must resolve it all
+        // the way into the ProviderConfig max_tokens.
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-out.json");
+        let auth_path = unique_temp_path("auth-out.json");
+        let routes_path = unique_temp_path("routes-out.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        let mut provider = local_provider("Local model", "ornith-1.0-35b");
+        provider.temperature = 0.6;
+        provider.max_tokens = 32_768;
+        provider.top_p = 0.95;
+        provider.stop_sequences = vec!["<|end|>".into()];
+        config.providers.insert("local".into(), provider);
+
+        let manager = BackendManager::new(&config).unwrap();
+
+        // Before any override, resolution falls back to the provider-level value.
+        let handle = manager.provider_handle_for("local", None).await.unwrap();
+        assert_eq!(handle.config.max_output_tokens_for_active_model(), 32_768);
+        assert_eq!(handle.config.to_provider_config().max_tokens, 32_768);
+
+        manager
+            .set_model_output_tokens("local", "ornith-1.0-35b", Some(8_192))
+            .await
+            .unwrap();
+
+        let persisted = blazer_common::providers_store::load_at(&providers_path);
+        let entry = persisted.iter().find(|e| e.id == "local").unwrap();
+        assert_eq!(
+            entry.model_output_tokens.get("ornith-1.0-35b"),
+            Some(&8_192)
+        );
+        // Sibling fields preserved (the regression the context test locks).
+        assert_eq!(entry.temperature, Some(0.6));
+        assert_eq!(entry.max_tokens, Some(32_768));
+        assert_eq!(entry.top_p, Some(0.95));
+        assert_eq!(entry.stop_sequences, vec!["<|end|>".to_string()]);
+
+        // Simulate a server restart: a fresh BackendManager built straight from
+        // the persisted store must resolve the declared output limit into the
+        // ProviderConfig, not fall back to the provider-level max_tokens.
+        let restarted = BackendManager::new(&config).unwrap();
+        let view = restarted.snapshot().await.unwrap();
+        let local = view.providers.iter().find(|p| p.id == "local").unwrap();
+        assert_eq!(
+            local.model_output_tokens.get("ornith-1.0-35b").copied(),
+            Some(8_192)
+        );
+        let handle = restarted.provider_handle_for("local", None).await.unwrap();
+        assert_eq!(handle.config.max_output_tokens_for_active_model(), 8_192);
+        assert_eq!(handle.config.to_provider_config().max_tokens, 8_192);
+
+        // Clearing the override returns resolution to the provider-level value.
+        restarted
+            .set_model_output_tokens("local", "ornith-1.0-35b", None)
+            .await
+            .unwrap();
+        let handle = restarted.provider_handle_for("local", None).await.unwrap();
+        assert_eq!(handle.config.max_output_tokens_for_active_model(), 32_768);
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);
@@ -2134,6 +2278,7 @@ mod tests {
             models: vec![],
             context_size: 2048,
             model_context_sizes: std::collections::BTreeMap::new(),
+            model_output_tokens: std::collections::BTreeMap::new(),
             model_reasoning_efforts: std::collections::BTreeMap::new(),
             vision_supported: false,
             vision_capable: false,

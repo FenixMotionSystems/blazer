@@ -12,6 +12,8 @@ pub(super) fn command_needs_async(command: &str) -> bool {
             | "/mcp"
             | "/context"
             | "/ctx"
+            | "/maxoutput"
+            | "/mo"
             | "/login"
             | "/sync"
             | "/link"
@@ -24,11 +26,11 @@ pub(super) fn command_needs_async(command: &str) -> bool {
 /// (`AppStatus` isn't `Ready`). Everything else in `command_needs_async`'s list
 /// interacts with the running agent turn (compaction, sync, mcp...) and
 /// genuinely has to wait. These don't: `/login` only performs a standalone
-/// HTTP request, and `/context` only writes local/server config — neither
-/// touches the active turn, so there's no reason to block them behind it.
-/// Pure — unit-tested.
+/// HTTP request, and `/context`/`/maxoutput` only write local/server config —
+/// neither touches the active turn, so there's no reason to block them behind
+/// it. Pure — unit-tested.
 pub(super) fn command_bypasses_ready_gate(command: &str) -> bool {
-    matches!(command, "/login" | "/context" | "/ctx")
+    matches!(command, "/login" | "/context" | "/ctx" | "/maxoutput" | "/mo")
 }
 
 impl App {
@@ -116,6 +118,75 @@ impl App {
                     }
                     ContextCommand::Invalid => {
                         let msg = tr!(self, "context-command-usage").into_owned();
+                        self.push_system_message(msg);
+                    }
+                }
+            }
+            "/maxoutput" | "/mo" => {
+                use crate::tui::utils::{parse_maxoutput_command, MaxOutputCommand};
+                let model = self.active_model_name().unwrap_or_default();
+                match parse_maxoutput_command(cmd) {
+                    MaxOutputCommand::Status => {
+                        let (val, declared) = self.max_output_status(&model);
+                        self.push_system_message(format!(
+                            "Max output de '{}': {} ({}). Uso: /maxoutput <tokens> | /maxoutput clear",
+                            model,
+                            crate::tui::text_utils::compact_token_count(val as u64),
+                            if declared { "declarado" } else { "auto" }
+                        ));
+                    }
+                    MaxOutputCommand::Set(v) => {
+                        let res = if Self::resolved_connection_mode() == "server" {
+                            let pid = self
+                                .server_backend_state
+                                .as_ref()
+                                .map(|s| s.active_provider_id.clone())
+                                .unwrap_or_default();
+                            self.set_server_model_output_tokens(&pid, &model, Some(v))
+                                .await
+                        } else {
+                            Self::set_direct_model_output_tokens(&model, Some(v))
+                        };
+                        match res {
+                            Ok(_) => {
+                                self.push_system_message(format!(
+                                    "Max output de '{}' = {} tokens.",
+                                    model, v
+                                ));
+                            }
+                            Err(e) => self.push_system_message(format!(
+                                "No se pudo guardar el max output: {}",
+                                e
+                            )),
+                        }
+                    }
+                    MaxOutputCommand::Clear => {
+                        let res = if Self::resolved_connection_mode() == "server" {
+                            let pid = self
+                                .server_backend_state
+                                .as_ref()
+                                .map(|s| s.active_provider_id.clone())
+                                .unwrap_or_default();
+                            self.set_server_model_output_tokens(&pid, &model, None)
+                                .await
+                        } else {
+                            Self::set_direct_model_output_tokens(&model, None)
+                        };
+                        match res {
+                            Ok(_) => {
+                                self.push_system_message(format!(
+                                    "Max output de '{}' borrado (vuelve a auto).",
+                                    model
+                                ));
+                            }
+                            Err(e) => self.push_system_message(format!(
+                                "No se pudo borrar el max output: {}",
+                                e
+                            )),
+                        }
+                    }
+                    MaxOutputCommand::Invalid => {
+                        let msg = tr!(self, "maxoutput-command-usage").into_owned();
                         self.push_system_message(msg);
                     }
                 }
@@ -1176,6 +1247,14 @@ mod routing_tests {
     }
 
     #[test]
+    fn maxoutput_commands_route_to_async_dispatcher() {
+        // Same regression class as /context: /maxoutput's handler lives only in
+        // handle_command_async, so the router must flag it.
+        assert!(command_needs_async("/maxoutput"));
+        assert!(command_needs_async("/mo"));
+    }
+
+    #[test]
     fn async_only_commands_flagged() {
         assert!(command_needs_async("/compact"));
         assert!(command_needs_async("/cmp"));
@@ -1203,6 +1282,14 @@ mod routing_tests {
         // wait for AppStatus::Ready.
         assert!(command_bypasses_ready_gate("/context"));
         assert!(command_bypasses_ready_gate("/ctx"));
+    }
+
+    #[test]
+    fn maxoutput_commands_bypass_the_ready_gate() {
+        // Same class as /context: a pure local/server config write that must not
+        // get stuck in the queue behind a busy agent turn.
+        assert!(command_bypasses_ready_gate("/maxoutput"));
+        assert!(command_bypasses_ready_gate("/mo"));
     }
 
     #[test]

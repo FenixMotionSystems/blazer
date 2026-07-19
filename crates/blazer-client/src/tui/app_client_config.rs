@@ -58,6 +58,7 @@ These extras are additive. Prefer local tools for all file and workspace operati
                         .and_then(|cfg| cfg.reasoning_effort.clone()),
                     sync_slug: None,
                     model_context_sizes: BTreeMap::new(),
+                    model_output_tokens: BTreeMap::new(),
                 }),
                 workspace: None,
             }
@@ -90,6 +91,26 @@ These extras are additive. Prefer local tools for all file and workspace operati
             }
             None => {
                 conn.model_context_sizes.remove(model);
+            }
+        }
+        config.connection = Some(conn);
+        Self::save_client_toml(&path, &config)
+    }
+
+    /// Set (Some) or clear (None) the per-model max output tokens in client.toml
+    /// (direct mode). Mirrors `set_direct_model_context`.
+    pub(super) fn set_direct_model_output_tokens(
+        model: &str,
+        output_tokens: Option<u32>,
+    ) -> Result<(), String> {
+        let (path, mut config) = Self::load_client_toml_for_write()?;
+        let mut conn = config.connection.take().unwrap_or_default();
+        match output_tokens {
+            Some(v) => {
+                conn.model_output_tokens.insert(model.to_string(), v);
+            }
+            None => {
+                conn.model_output_tokens.remove(model);
             }
         }
         config.connection = Some(conn);

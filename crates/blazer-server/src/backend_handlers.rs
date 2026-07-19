@@ -66,6 +66,15 @@ pub(crate) struct SetModelContextRequest {
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct SetModelOutputTokensRequest {
+    provider_id: String,
+    model: String,
+    #[serde(default)]
+    output_tokens: Option<u32>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct SetModelReasoningEffortRequest {
     provider_id: String,
     model: String,
@@ -587,6 +596,20 @@ pub(crate) async fn set_model_context_handler(
     match state
         .backend
         .set_model_context(&req.provider_id, &req.model, req.context_tokens)
+        .await
+    {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+pub(crate) async fn set_model_output_tokens_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SetModelOutputTokensRequest>,
+) -> impl IntoResponse {
+    match state
+        .backend
+        .set_model_output_tokens(&req.provider_id, &req.model, req.output_tokens)
         .await
     {
         Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),

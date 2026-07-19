@@ -239,6 +239,7 @@ server-direct-mode-active = modo directo activo
 server-task-panicked = Task panicked: { $error }
 server-loading-state = Cargando estado del servidor...
 server-model-context-error = server returned { $status }
+server-model-output-error = server returned { $status }
 server-http-status = HTTP { $status }
 
 # ==============================================================================
@@ -627,6 +628,7 @@ model-active-saved = Modelo activo: { $model }  —  guardado en { $path }
 model-save-failed = No se pudo guardar el modelo: { $error }
 model-context-unknown = { $msg }\n\nEl contexto de '{ $model }' es desconocido. Decláralo con: /context <tokens>
 context-command-usage = Uso: /context <tokens>  |  /context clear
+maxoutput-command-usage = Uso: /maxoutput <tokens>  |  /maxoutput clear
 effort-none-match-filter = No hay efforts que coincidan con el filtro actual.
 mode-changed-to = Modo cambiado a: { $mode }
 goal-activated = 🎯 Goal activado: { $objective }
@@ -664,6 +666,7 @@ cmddesc-computer-use = Toggle computer-use tools (screenshot, mouse, keyboard)
 cmddesc-browser = Toggle browser tools (headed Chromium automation)
 cmddesc-exa = Configurar la API key de Exa (web search)
 cmddesc-context = Ver/declarar el contexto (tokens) del modelo activo
+cmddesc-maxoutput = Ver/declarar el max output (tokens) del modelo activo
 cmddesc-help = Mostrar comandos disponibles
 
 # ==============================================================================

@@ -65,6 +65,10 @@ export interface BackendProvider {
   /** Per-model context window overrides (model id → tokens), as configured on the
    *  server's routing. Optional: absent when the server does not expose it. */
   modelContextSizes?: Record<string, number>;
+  /** Per-model max output tokens (model id → tokens): the user's override when set,
+   *  otherwise the models.dev `limit.output` catalog value, gap-filled server-side.
+   *  Optional: absent when the server does not expose it. */
+  modelOutputTokens?: Record<string, number>;
   /** Per-model abstract reasoning-effort level (model id → low|medium|high|none),
    *  translated per provider server-side. A single provider (e.g. OpenRouter) can
    *  host many models with wildly different reasoning-effort support, so this is

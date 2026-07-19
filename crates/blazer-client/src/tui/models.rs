@@ -115,6 +115,11 @@ pub struct BlazerClientTomlConnection {
     /// models.dev. Empty/absent means "fall back to models.dev autodetect".
     #[serde(default)]
     pub model_context_sizes: BTreeMap<String, u32>,
+    /// User-declared max output tokens per model id, for direct mode. Wins over
+    /// the models.dev `limit.output` catalog value and the provider-level
+    /// `maxTokens`; empty/absent means "fall back to catalog, then 4096".
+    #[serde(default)]
+    pub model_output_tokens: BTreeMap<String, u32>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -140,6 +145,11 @@ pub struct ServerBackendProviderView {
     pub context_size: Option<u32>,
     #[serde(default)]
     pub model_context_sizes: BTreeMap<String, u32>,
+    /// Per-model max output tokens (user overrides + models.dev `limit.output`
+    /// gap-fill), keyed by model id — server's
+    /// `BackendProviderView.model_output_tokens`, JSON key `modelOutputTokens`.
+    #[serde(default)]
+    pub model_output_tokens: BTreeMap<String, u32>,
     /// Per-model reasoning effort, keyed by model id (server's
     /// `BackendProviderView.model_reasoning_efforts`, JSON key
     /// `modelReasoningEfforts`). A single provider (e.g. OpenRouter) hosts many

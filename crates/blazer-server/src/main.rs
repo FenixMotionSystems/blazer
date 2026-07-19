@@ -75,8 +75,9 @@ use backend_handlers::{
     add_provider_handler, backend_complete_handler, backend_handler, backend_title_handler, capabilities_handler, delete_exa_key_handler, get_exa_key_handler,
     health_handler, provider_catalog_handler, provider_models_handler, refresh_models_handler,
     remove_model_handler, remove_provider_handler, select_backend_handler, set_exa_key_handler,
-    set_model_context_handler, set_model_reasoning_effort_handler, tool_schema_handler,
-    tools_handler, update_backend_handler, update_backend_routes_handler, valid_efforts_handler,
+    set_model_context_handler, set_model_output_tokens_handler, set_model_reasoning_effort_handler,
+    tool_schema_handler, tools_handler, update_backend_handler, update_backend_routes_handler,
+    valid_efforts_handler,
 };
 use blazer_mcp::McpDetectionHook;
 use config::Config;
@@ -936,6 +937,10 @@ async fn main() -> Result<()> {
         .route(
             "/api/backend/set-model-context",
             post(set_model_context_handler),
+        )
+        .route(
+            "/api/backend/set-model-output-tokens",
+            post(set_model_output_tokens_handler),
         )
         .route(
             "/api/backend/set-model-reasoning-effort",
@@ -2636,7 +2641,9 @@ async fn handle_client_message(
                 .context_window_tokens(
                     active_backend.config.context_size_for_active_model() as usize
                 )
-                .output_reserve_tokens(active_backend.config.max_tokens as usize)
+                .output_reserve_tokens(
+                    active_backend.config.max_output_tokens_for_active_model() as usize
+                )
                 .session_store_dir(session_store_dir.clone())
                 .workspace_root(crate::files::workspace_root_dir(&worktrees_root))
                 .tool_runtime_hint(host_capabilities_prompt_hint)

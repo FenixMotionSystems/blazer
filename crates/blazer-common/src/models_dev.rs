@@ -91,6 +91,9 @@ struct MdModalities {
 struct MdLimit {
     #[serde(default)]
     context: Option<u32>,
+    /// Max output tokens per completion (`limit.output` in models.dev).
+    #[serde(default)]
+    output: Option<u32>,
 }
 
 /// Parse a models.dev `api.json` string into catalog entries (one per provider).
@@ -125,6 +128,7 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
 
         let mut models: Vec<String> = Vec::new();
         let mut model_context_sizes = BTreeMap::new();
+        let mut model_output_tokens = BTreeMap::new();
         let mut model_vision_support = BTreeMap::new();
         let mut model_reasoning_support = BTreeMap::new();
         let mut model_tool_call = BTreeMap::new();
@@ -132,6 +136,9 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             models.push(mid.clone());
             if let Some(ctx) = m.limit.context {
                 model_context_sizes.insert(mid.clone(), ctx);
+            }
+            if let Some(out) = m.limit.output {
+                model_output_tokens.insert(mid.clone(), out);
             }
             let vision = m.modalities.input.iter().any(|i| i == "image");
             model_vision_support.insert(mid.clone(), vision);
@@ -157,6 +164,7 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             source: Some("cloud".to_string()),
             context_size,
             model_context_sizes,
+            model_output_tokens,
             temperature: None,
             max_tokens: None,
             top_p: None,
@@ -388,6 +396,28 @@ mod tests {
             anthropic.model_vision_support.get("claude-haiku-4"),
             Some(&false)
         );
+    }
+
+    #[test]
+    fn maps_output_limit_per_model() {
+        let entries = map_models_dev(sample()).expect("parse");
+        let anthropic = entries
+            .iter()
+            .find(|e| e.id == "anthropic")
+            .expect("anthropic entry");
+        // The fixture marks claude-sonnet-4 limit.output:64000, claude-haiku-4:32000.
+        assert_eq!(
+            anthropic.model_output_tokens.get("claude-sonnet-4"),
+            Some(&64_000)
+        );
+        assert_eq!(
+            anthropic.model_output_tokens.get("claude-haiku-4"),
+            Some(&32_000)
+        );
+        // groq's llama-3.3-70b has no `limit.output` in the fixture → absent
+        // from the map (callers then fall back to provider-level maxTokens).
+        let groq = entries.iter().find(|e| e.id == "groq").expect("groq entry");
+        assert!(!groq.model_output_tokens.contains_key("llama-3.3-70b"));
     }
 
     #[test]

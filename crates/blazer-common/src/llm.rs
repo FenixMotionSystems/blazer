@@ -419,6 +419,12 @@ pub struct DirectProviderCatalogEntry {
     pub context_size: Option<u32>,
     #[serde(default)]
     pub model_context_sizes: BTreeMap<String, u32>,
+    /// Per-model maximum output tokens, keyed by model id. Holds both
+    /// models.dev `limit.output` values (catalog entries) and user overrides
+    /// (persisted to providers.json) — same per-model pattern as
+    /// `model_context_sizes`. Beats the provider-level `max_tokens` below.
+    #[serde(default)]
+    pub model_output_tokens: BTreeMap<String, u32>,
     #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
@@ -618,6 +624,7 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             source: None,
             context_size: preset.context_size,
             model_context_sizes: BTreeMap::new(),
+            model_output_tokens: BTreeMap::new(),
             temperature: None,
             max_tokens: None,
             top_p: None,
@@ -700,6 +707,17 @@ fn normalize_direct_provider_entry(
             )
         })
         .filter(|(model, size)| !model.is_empty() && *size > 0)
+        .collect();
+    entry.model_output_tokens = entry
+        .model_output_tokens
+        .into_iter()
+        .map(|(model, tokens)| {
+            (
+                crate::expand_env_placeholders(&model).trim().to_string(),
+                tokens,
+            )
+        })
+        .filter(|(model, tokens)| !model.is_empty() && *tokens > 0)
         .collect();
     entry.model_vision_support = entry
         .model_vision_support
@@ -831,6 +849,33 @@ pub fn resolve_tool_mode(
     }
 }
 
+/// Fallback max output tokens when nothing declares a per-model or
+/// provider-level limit — the historical flat default.
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 4096;
+
+/// Resolve the maximum output tokens for a (provider, model) pair.
+///
+/// Precedence, highest first:
+///   1. Per-model user override (`model_output_tokens` in providers.json /
+///      blazer-client.toml).
+///   2. Per-model models.dev `limit.output` (catalog `model_output_tokens`).
+///   3. Provider-level `maxTokens`.
+///   4. [`DEFAULT_MAX_OUTPUT_TOKENS`].
+///
+/// Zero values are treated as "unset" and skipped, matching the per-model
+/// map conventions elsewhere (`model_context_sizes`).
+pub fn resolve_max_output_tokens(
+    user_override: Option<u32>,
+    catalog_output: Option<u32>,
+    provider_max: Option<u32>,
+) -> u32 {
+    user_override
+        .filter(|v| *v > 0)
+        .or_else(|| catalog_output.filter(|v| *v > 0))
+        .or_else(|| provider_max.filter(|v| *v > 0))
+        .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+}
+
 impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
@@ -839,7 +884,7 @@ impl Default for ProviderConfig {
             api_key: None,
             model_name: None,
             temperature: 0.7,
-            max_tokens: 4096,
+            max_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             top_p: 0.95,
             stop_sequences: vec!["<|im_end|>".into()],
             reasoning_effort: None,
@@ -2570,6 +2615,59 @@ mod native_tool_tests {
             ToolMode::Text
         );
         assert_eq!(resolve_tool_mode(None, None, None, "m"), ToolMode::Text);
+    }
+
+    // ── resolve_max_output_tokens ────────────────────────────────────────────
+
+    #[test]
+    fn resolve_max_output_tokens_user_override_wins() {
+        assert_eq!(
+            resolve_max_output_tokens(Some(8_192), Some(131_072), Some(32_768)),
+            8_192
+        );
+        assert_eq!(resolve_max_output_tokens(Some(8_192), None, None), 8_192);
+    }
+
+    #[test]
+    fn resolve_max_output_tokens_catalog_beats_provider_and_default() {
+        // models.dev `limit.output` beats the provider-level maxTokens…
+        assert_eq!(
+            resolve_max_output_tokens(None, Some(131_072), Some(32_768)),
+            131_072
+        );
+        // …and the flat default when no provider value exists either.
+        assert_eq!(
+            resolve_max_output_tokens(None, Some(131_072), None),
+            131_072
+        );
+    }
+
+    #[test]
+    fn resolve_max_output_tokens_provider_beats_default() {
+        assert_eq!(
+            resolve_max_output_tokens(None, None, Some(32_768)),
+            32_768
+        );
+    }
+
+    #[test]
+    fn resolve_max_output_tokens_falls_back_to_4096_and_skips_zeros() {
+        assert_eq!(
+            resolve_max_output_tokens(None, None, None),
+            DEFAULT_MAX_OUTPUT_TOKENS
+        );
+        // Zero means "unset" at every tier.
+        assert_eq!(resolve_max_output_tokens(Some(0), Some(0), Some(0)), 4096);
+        assert_eq!(resolve_max_output_tokens(Some(0), Some(65_536), None), 65_536);
+        assert_eq!(resolve_max_output_tokens(None, Some(0), Some(8_192)), 8_192);
+    }
+
+    #[test]
+    fn provider_config_default_uses_the_shared_output_floor() {
+        assert_eq!(
+            ProviderConfig::default().max_tokens,
+            DEFAULT_MAX_OUTPUT_TOKENS
+        );
     }
 
     #[test]
