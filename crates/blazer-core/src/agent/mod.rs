@@ -1379,7 +1379,9 @@ impl Agent {
     }
 
     async fn check_and_trigger_compaction(&mut self) -> anyhow::Result<()> {
-        if self.estimated_context_tokens_now(None) < self.compaction_config.trigger_threshold() {
+        let current = self.estimated_context_tokens_now(None);
+        let window = self.compaction_config.max_context_tokens;
+        if crate::context_metrics::compaction_level_for(current, window).is_none() {
             return Ok(());
         }
         let _ = self.force_compaction().await?;

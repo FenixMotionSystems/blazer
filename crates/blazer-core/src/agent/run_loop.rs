@@ -2504,4 +2504,119 @@ mod native_loop_tests {
         );
         assert!(list.contains("(last active "), "activity time shown: {list}");
     }
+
+    /// Task 13: mid-turn compaction watcher — when tool results push context
+    /// over the Auto threshold (80%), compaction fires mid-loop.
+    #[tokio::test]
+    async fn mid_turn_compaction_fires_when_tool_results_exceed_threshold() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        // Create a file with massive content so read_file pushes context
+        // well past the 80% compaction threshold.
+        let target = dir.path().join("big.txt");
+        let big_content = "x ".repeat(40_000);
+        std::fs::write(&target, &big_content).unwrap();
+
+        // We need enough history (> keep_recent_messages=5) for compaction
+        // to have something to compact. Each tool call adds entries to
+        // history. Use small tool calls to build up history, then the
+        // big one pushes context over the threshold.
+        let small = dir.path().join("small.txt");
+        std::fs::write(&small, "ok").unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            // 6 small tool calls to build up history.
+            vec![
+                StreamEvent::Token { content: "a".into() },
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "c1".into(), name: "read_file".into(),
+                    arguments: serde_json::json!({"path": small.display().to_string()}),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token { content: "b".into() },
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "c2".into(), name: "read_file".into(),
+                    arguments: serde_json::json!({"path": small.display().to_string()}),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token { content: "c".into() },
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "c3".into(), name: "read_file".into(),
+                    arguments: serde_json::json!({"path": small.display().to_string()}),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token { content: "d".into() },
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "c4".into(), name: "read_file".into(),
+                    arguments: serde_json::json!({"path": small.display().to_string()}),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token { content: "e".into() },
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "c5".into(), name: "read_file".into(),
+                    arguments: serde_json::json!({"path": small.display().to_string()}),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token { content: "f".into() },
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "c6".into(), name: "read_file".into(),
+                    arguments: serde_json::json!({"path": small.display().to_string()}),
+                }]),
+                done(),
+            ],
+            // Big tool call — pushes context past 80%.
+            vec![
+                StreamEvent::Token { content: "big read".into() },
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "c7".into(), name: "read_file".into(),
+                    arguments: serde_json::json!({"path": target.display().to_string()}),
+                }]),
+                done(),
+            ],
+            // After compaction, final answer.
+            vec![
+                StreamEvent::Token { content: "Done.".into() },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("mid-turn-compaction-test".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .context_window_tokens(16_000)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("start".to_string(), vec![])
+            .await
+            .expect("turn completes");
+
+        let mut events = Vec::new();
+        while let Ok(msg) = event_rx.try_recv() {
+            events.push(msg);
+        }
+        assert!(
+            events.iter().any(|msg| matches!(msg, AgentMessage::Compacting)),
+            "Compacting event must fire mid-loop when tool results exceed threshold"
+        );
+        assert!(
+            events.iter().any(|msg| matches!(msg, AgentMessage::Compacted { .. })),
+            "Compacted event must follow Compacting"
+        );
+    }
 }
