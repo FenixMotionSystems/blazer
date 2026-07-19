@@ -1304,6 +1304,8 @@ function handleMessage(msg: Record<string, unknown>): void {
     case 'compacted': {
       // Auto-compaction finished — clear the affordance and drop a distinct
       // (non-bubble) "session compacted" marker into the transcript.
+      // If the server switched to a new child session, follow it.
+      const newSid = typeof msg.new_session_id === 'string' ? msg.new_session_id : undefined;
       if (msgSessionId) {
         app.compactingSessions.delete(msgSessionId);
         const marker = {
@@ -1321,6 +1323,10 @@ function handleMessage(msg: Record<string, unknown>): void {
           app.messages.push(marker as any);
         } else {
           (app.chatMessages[msgSessionId] ??= []).push(marker as any);
+        }
+        // Switch active chat to the new child session if provided.
+        if (newSid && newSid !== msgSessionId) {
+          app.activeChatId = newSid;
         }
       }
       break;
