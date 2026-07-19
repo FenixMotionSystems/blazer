@@ -4250,6 +4250,21 @@ mod build_child_after_compaction_tests {
     }
 
     #[test]
+    fn parse_subagent_report_extracts_structured_output() {
+        let json = serde_json::json!({
+            "summary": "Done: 3 files changed",
+            "status": "success",
+            "files_changed": ["a.rs", "b.rs"],
+        });
+        let report = crate::subagent::parse_subagent_report(&json.to_string());
+        assert!(report.is_some(), "must parse valid report");
+        let report = report.unwrap();
+        assert_eq!(report.summary, "Done: 3 files changed");
+        assert_eq!(report.status, "success");
+        assert_eq!(report.files_changed, vec!["a.rs", "b.rs"]);
+    }
+
+    #[test]
     fn compacted_marker_line_includes_part_number() {
         // This tests the pure helper that the TUI will call.
         // The TUI side renders the i18n compact-divider; this tests the

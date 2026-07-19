@@ -80,8 +80,25 @@ pub struct ContextFile {
     pub signatures_only: bool,
 }
 
+/// Phase 6: structured report that a member closes with.
+/// The parent always gets a clean, parseable result even after a steer-cut.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubAgentReport {
+    pub summary: String,
+    pub status: String,
+    #[serde(default)]
+    pub files_changed: Vec<String>,
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+/// Parse a sub-agent report from JSON. Returns `None` if invalid.
+pub fn parse_subagent_report(json: &str) -> Option<SubAgentReport> {
+    serde_json::from_str(json).ok()
+}
+
 /// Output format contract — how the sub-agent must return results.
-/// Uses XML tags for structured, parseable output.
+/// Uses XML tags for structured, parseable output.</parameter>
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OutputContract {
     /// Expected output tags (default: DIFF + SUMMARY)
