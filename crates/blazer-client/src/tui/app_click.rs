@@ -230,6 +230,20 @@ impl App {
                         }
                         return;
                     }
+                    ClickAction::FocusSubagentPanel(session_id) => {
+                        // Click on a swarm panel header = same effect as
+                        // Tab-cycling onto that panel (run_loop.rs SubAgents
+                        // arm). Panel headers live outside the chat area, so
+                        // this must run before the chat-area gate below.
+                        // Text selection is unaffected: handle_click only runs
+                        // on click-up WITHOUT a drag (run_loop.rs mouse arm).
+                        if self.sessions.contains_key(session_id) {
+                            self.sub_agent_focus = Some(session_id.clone());
+                            self.active_session_id = Some(session_id.clone());
+                            self.reset_global_token_counters_for_session_switch();
+                        }
+                        return;
+                    }
                     _ => {}
                 }
             }
@@ -296,6 +310,7 @@ impl App {
                     | ClickAction::SelectMention(_)
                     | ClickAction::SelectMode(_)
                     | ClickAction::PreviewImage(_)
+                    | ClickAction::FocusSubagentPanel(_)
                     | ClickAction::SelectProviderEntry(_)
                     | ClickAction::SelectModelEntry(_)
                     | ClickAction::SelectSessionEntry(_)
@@ -495,5 +510,68 @@ impl App {
             }
             SyncScreen::BindMemo => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod panel_focus_click_tests {
+    use super::*;
+
+    fn app_with_child() -> App {
+        let mut app = App::default();
+        let parent = app.active_session_id.clone().unwrap();
+        let mut child = crate::tui::session_state::TuiSessionState::new("child-1".to_string());
+        child.is_subagent = true;
+        child.parent_session_id = Some(parent);
+        app.sessions.insert("child-1".into(), child);
+        app
+    }
+
+    // PARTE 2: clicking a swarm panel header gives that panel keyboard focus —
+    // same effect as Tab-cycling onto it (sub_agent_focus + active_session_id).
+    #[test]
+    fn clicking_a_panel_header_focuses_that_subagent() {
+        let mut app = app_with_child();
+        app.clickable_regions.push(ClickableRegion {
+            rect: ratatui::layout::Rect::new(10, 5, 30, 1),
+            action: ClickAction::FocusSubagentPanel("child-1".into()),
+        });
+
+        app.handle_click(15, 5);
+
+        assert_eq!(app.sub_agent_focus.as_deref(), Some("child-1"));
+        assert_eq!(app.active_session_id.as_deref(), Some("child-1"));
+    }
+
+    #[test]
+    fn clicking_outside_the_header_keeps_focus_where_it_was() {
+        let mut app = app_with_child();
+        let original = app.active_session_id.clone();
+        app.clickable_regions.push(ClickableRegion {
+            rect: ratatui::layout::Rect::new(10, 5, 30, 1),
+            action: ClickAction::FocusSubagentPanel("child-1".into()),
+        });
+
+        app.handle_click(1, 1);
+
+        assert_eq!(app.sub_agent_focus, None);
+        assert_eq!(app.active_session_id, original);
+    }
+
+    #[test]
+    fn clicking_a_header_for_a_gone_session_is_a_no_op() {
+        // Races are possible (member closed between render and click) — the
+        // click must never resurrect or panic.
+        let mut app = app_with_child();
+        let original = app.active_session_id.clone();
+        app.clickable_regions.push(ClickableRegion {
+            rect: ratatui::layout::Rect::new(10, 5, 30, 1),
+            action: ClickAction::FocusSubagentPanel("ghost".into()),
+        });
+
+        app.handle_click(15, 5);
+
+        assert_eq!(app.sub_agent_focus, None);
+        assert_eq!(app.active_session_id, original);
     }
 }

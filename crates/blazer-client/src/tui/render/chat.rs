@@ -491,8 +491,10 @@ fn build_message_lines(
                         lines.push(indicator_line);
                     } else {
                         // Other tools: generic output preview (Bash, Search, etc.)
-                        let preview =
-                            preview_text_block(&result.output, GENERIC_TOOL_PREVIEW_LINES);
+                        let preview = preview_text_block(
+                            &crate::tui::text_utils::humanize_tool_text(&result.output),
+                            GENERIC_TOOL_PREVIEW_LINES,
+                        );
                         for line in preview.visible_text.lines() {
                             push_wrapped_prefixed_lines(
                                 lines,

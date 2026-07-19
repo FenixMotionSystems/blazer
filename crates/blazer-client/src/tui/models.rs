@@ -468,6 +468,9 @@ pub enum ClickAction {
     PreviewImage(usize),
     /// Open the image preview modal for a file path extracted from a tool result.
     OpenImagePreview(String),
+    /// Give keyboard focus to a sub-agent panel in the swarm grid (payload:
+    /// the member's session_id) — same effect as Tab-cycling onto it.
+    FocusSubagentPanel(String),
     // Modal item selection (visual index into filtered list)
     SelectProviderEntry(usize),
     SelectModelEntry(usize),

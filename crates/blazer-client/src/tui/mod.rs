@@ -623,6 +623,18 @@ impl App {
         pairs.into_iter().map(|(id, _)| id).collect()
     }
 
+    /// Sub-agent session IDs with LIVE activity only — the set the swarm panel
+    /// grid renders. A member's panel exists while the member works and
+    /// disappears the moment it goes idle/done/crashed/closed; its
+    /// `TuiSessionState` (transcript, scroll, name) stays in memory, so the
+    /// panel REAPPEARS with full context if the member is woken again.
+    pub(crate) fn live_sub_agents_ordered(&self) -> Vec<String> {
+        visible_swarm_panel_ids(
+            &self.sessions,
+            self.sub_agent_parent_session_id().as_deref(),
+        )
+    }
+
     pub(crate) fn sub_agent_parent_session_id(&self) -> Option<String> {
         let active_id = self.active_session_id.as_deref()?;
         let mut current = self.sessions.get(active_id)?;
@@ -669,14 +681,7 @@ impl App {
     pub(crate) fn active_sub_agents_ordered(&self) -> Vec<String> {
         self.sub_agents_ordered()
             .into_iter()
-            .filter(|id| {
-                self.sessions.get(id).map_or(false, |s| {
-                    s.is_agent_running
-                        || s.streaming_response.is_some()
-                        || !s.pending_approvals.is_empty()
-                        || s.pending_user_question.is_some()
-                })
-            })
+            .filter(|id| self.sessions.get(id).is_some_and(sub_agent_panel_is_live))
             .collect()
     }
 
@@ -686,9 +691,48 @@ impl App {
     }
 }
 
+/// Pure liveness predicate for a sub-agent's panel/card: visible = the member
+/// has work in flight RIGHT NOW. `sub_agent_turn_active` is the backbone
+/// signal (set at spawn and on any bridge activity event, cleared at turn
+/// end / error / swarm_close); the streaming/approval/question flags keep the
+/// predicate true through any mid-turn state that predates the activity hook.
+pub(crate) fn sub_agent_panel_is_live(s: &session_state::TuiSessionState) -> bool {
+    s.sub_agent_turn_active
+        || s.is_agent_running
+        || s.streaming_response.is_some()
+        || !s.pending_approvals.is_empty()
+        || s.pending_user_question.is_some()
+}
+
+/// Pure visibility decision for the swarm panel grid: given the session map
+/// and the coordinator/parent anchor, which sub-agent panels should be on
+/// screen, in spawn order. Panels of members that went idle, finished,
+/// crashed or were closed drop out of the result; their state stays in the
+/// map, so a re-woken member's panel reappears with its context intact.
+pub(crate) fn visible_swarm_panel_ids(
+    sessions: &std::collections::HashMap<String, session_state::TuiSessionState>,
+    parent_id: Option<&str>,
+) -> Vec<String> {
+    let mut pairs: Vec<(String, std::time::Instant)> = sessions
+        .iter()
+        .filter(|(_, s)| {
+            s.is_subagent
+                && s.parent_session_id.as_deref() == parent_id
+                && sub_agent_panel_is_live(s)
+        })
+        .map(|(id, s)| {
+            (
+                id.clone(),
+                s.spawned_at.unwrap_or(std::time::Instant::now()),
+            )
+        })
+        .collect();
+    pairs.sort_by_key(|(_, t)| *t);
+    pairs.into_iter().map(|(id, _)| id).collect()
+}
+
 /// Returns a human-readable relative time string for an RFC3339 timestamp.
 /// E.g. "hace 2h", "hace 3d", "hace 1s", "ahora mismo".
-
 impl App {
     /// Cancel the running generation and requeue `steer_msg` at Interrupt priority,
     /// freeing the agent to act on the redirect immediately. Shared by the
@@ -1711,6 +1755,126 @@ mod sub_agent_rotation_tests {
         let mut app = App::default();
         let coord = app.active_session_id.clone().expect("default active session");
         assert_eq!(app.sub_agent_parent_session_id().as_deref(), Some(coord.as_str()));
+    }
+}
+
+#[cfg(test)]
+mod swarm_panel_visibility_tests {
+    use super::{session_state, sub_agent_panel_is_live, visible_swarm_panel_ids};
+    use crate::tui::models::StreamingResponse;
+    use std::collections::HashMap;
+
+    fn subagent(id: &str, parent: &str) -> session_state::TuiSessionState {
+        let mut s = session_state::TuiSessionState::new(id.to_string());
+        s.is_subagent = true;
+        s.parent_session_id = Some(parent.to_string());
+        s.spawned_at = Some(std::time::Instant::now());
+        s
+    }
+
+    // The user's bug: N panels on screen with only 1 member actually running.
+    // The grid must show ONLY members with live activity.
+    #[test]
+    fn idle_and_finished_members_drop_out_of_the_visible_set() {
+        let mut sessions = HashMap::new();
+        let mut running = subagent("running-1", "coord");
+        running.sub_agent_turn_active = true;
+        sessions.insert("running-1".into(), running);
+        sessions.insert("idle-1".into(), subagent("idle-1", "coord")); // all flags off
+        let mut errored = subagent("crashed-1", "coord");
+        errored.agent_errored = true;
+        sessions.insert("crashed-1".into(), errored);
+        // A non-subagent session and another parent's child must never leak in.
+        sessions.insert(
+            "main-session".into(),
+            session_state::TuiSessionState::new("main-session".into()),
+        );
+        let mut other = subagent("other-1", "other-coord");
+        other.sub_agent_turn_active = true;
+        sessions.insert("other-1".into(), other);
+
+        let visible = visible_swarm_panel_ids(&sessions, Some("coord"));
+        assert_eq!(visible, vec!["running-1".to_string()]);
+    }
+
+    #[test]
+    fn no_live_members_means_no_panels_at_all() {
+        let mut sessions = HashMap::new();
+        sessions.insert("idle-1".into(), subagent("idle-1", "coord"));
+        sessions.insert("idle-2".into(), subagent("idle-2", "coord"));
+        assert!(visible_swarm_panel_ids(&sessions, Some("coord")).is_empty());
+    }
+
+    #[test]
+    fn reawakened_member_reappears_and_state_is_untouched() {
+        // An idle member keeps its full TuiSessionState (messages, scroll,
+        // name); flipping the activity flag back on is ALL it takes for the
+        // panel to reappear — nothing is ever deleted from the map.
+        let mut sessions = HashMap::new();
+        let mut s = subagent("member-1", "coord");
+        s.scroll_offset = 42;
+        s.sub_agent_name = Some("Fenix".into());
+        sessions.insert("member-1".into(), s);
+        assert!(visible_swarm_panel_ids(&sessions, Some("coord")).is_empty());
+
+        sessions.get_mut("member-1").unwrap().sub_agent_turn_active = true;
+        assert_eq!(
+            visible_swarm_panel_ids(&sessions, Some("coord")),
+            vec!["member-1".to_string()]
+        );
+        let s = sessions.get("member-1").unwrap();
+        assert_eq!(s.scroll_offset, 42);
+        assert_eq!(s.sub_agent_name.as_deref(), Some("Fenix"));
+    }
+
+    #[test]
+    fn liveness_accepts_streaming_approvals_and_questions_as_activity() {
+        // Mid-turn states that predate/parallel the turn-active flag must also
+        // count as live (a member blocked on an approval or a question has not
+        // finished, even if no chunks are flowing right now).
+        let mut s = subagent("m", "coord");
+        assert!(!sub_agent_panel_is_live(&s));
+        s.streaming_response = Some(StreamingResponse::new());
+        assert!(sub_agent_panel_is_live(&s));
+        s.streaming_response = None;
+        s.pending_approvals
+            .push(crate::tui::models::PendingApproval {
+                id: "t".into(),
+                tool_name: "bash".into(),
+                args: serde_json::json!({}),
+                risk_warning: None,
+            });
+        assert!(sub_agent_panel_is_live(&s));
+        s.pending_approvals.clear();
+        s.pending_user_question = Some(crate::tui::models::PendingUserQuestion {
+            question: "q?".into(),
+            selected_option: Some(0),
+            options: vec![],
+            allow_freeform: false,
+            freeform_input: String::new(),
+            freeform_cursor: 0,
+        });
+        assert!(sub_agent_panel_is_live(&s));
+    }
+
+    #[test]
+    fn visible_panels_keep_spawn_order() {
+        let mut sessions = HashMap::new();
+        let t0 = std::time::Instant::now();
+        for (id, offset) in [("b-later", 2u64), ("a-earlier", 0u64), ("c-mid", 1u64)] {
+            let mut s = subagent(id, "coord");
+            s.sub_agent_turn_active = true;
+            s.spawned_at = Some(t0 + std::time::Duration::from_secs(offset));
+            sessions.insert(id.to_string(), s);
+        }
+        assert_eq!(
+            visible_swarm_panel_ids(&sessions, Some("coord")),
+            vec![
+                "a-earlier".to_string(),
+                "c-mid".to_string(),
+                "b-later".to_string()
+            ]
+        );
     }
 }
 

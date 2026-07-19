@@ -164,7 +164,12 @@ impl App {
                         .collect();
                 }
                 _ => {
-                    output_lines = result.output.lines().map(|s| s.to_string()).collect();
+                    // Generic tools: JSON payloads render with real line
+                    // breaks (humanize), plain text passes through untouched.
+                    output_lines = crate::tui::text_utils::humanize_tool_text(&result.output)
+                        .lines()
+                        .map(|s| s.to_string())
+                        .collect();
                 }
             }
         }

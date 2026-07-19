@@ -118,6 +118,85 @@ pub fn delete_range(text: &mut String, start: usize, end: usize) {
     text.replace_range(start..end.min(text.len()), "");
 }
 
+/// Present tool args/output stored as escaped JSON as real multi-line text.
+/// Tool payloads often arrive as a one-line JSON blob whose string values
+/// carry literal `\n` sequences (e.g. switch_mode's `{"mode":"plan"}`, or a
+/// multi-line `content` arg from plan_write / mcp_call). If the WHOLE text
+/// parses as JSON, re-render it as an indented block with string values
+/// verbatim — real line breaks instead of escape sequences; otherwise return
+/// the text untouched. Pure presentation helper (read_file / write_file /
+/// edit_file have their own renderers and never go through here).
+pub fn humanize_tool_text(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return text.to_string();
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return text.to_string();
+    };
+    let mut out = String::with_capacity(text.len());
+    write_json_human(&value, 0, &mut out);
+    out
+}
+
+/// Recursive printer behind [`humanize_tool_text`]. Unlike
+/// `serde_json::to_string_pretty` — which keeps `\n` escaped INSIDE string
+/// values — string scalars are emitted verbatim, so multi-line content gets
+/// real line breaks. Keys are printed raw (display-only; tool payload keys
+/// are plain identifiers in practice).
+fn write_json_human(value: &serde_json::Value, indent: usize, out: &mut String) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push('{');
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push('\n');
+                out.push_str(&"  ".repeat(indent + 1));
+                out.push('"');
+                out.push_str(k);
+                out.push_str("\": ");
+                write_json_human(v, indent + 1, out);
+            }
+            out.push('\n');
+            out.push_str(&"  ".repeat(indent));
+            out.push('}');
+        }
+        serde_json::Value::Array(arr) => {
+            if arr.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            out.push('[');
+            for (i, v) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push('\n');
+                out.push_str(&"  ".repeat(indent + 1));
+                write_json_human(v, indent + 1, out);
+            }
+            out.push('\n');
+            out.push_str(&"  ".repeat(indent));
+            out.push(']');
+        }
+        // Verbatim on purpose: real newlines/tabs, no re-escaping — this is
+        // the whole point of the helper.
+        serde_json::Value::String(s) => {
+            out.push('"');
+            out.push_str(s);
+            out.push('"');
+        }
+        // Numbers, bools, null: plain Display is exact for JSON scalars.
+        other => out.push_str(&other.to_string()),
+    }
+}
+
 /// Detects an image file referenced by a tool result, following the
 /// `path: <file>` convention emitted by the screenshot / computer_use /
 /// browser-capture tools. Returns the path only when it has a known image
@@ -138,6 +217,48 @@ pub fn detect_result_image_path(output: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── humanize_tool_text ───────────────────────────────────────────
+
+    #[test]
+    fn humanize_flat_json_pretty_prints_with_real_newlines() {
+        // The switch_mode result that motivated the fix: rendered as one
+        // inline blob before, now as an indented block.
+        let out = humanize_tool_text(r#"{"mode":"plan"}"#);
+        assert_eq!(out, "{\n  \"mode\": \"plan\"\n}");
+    }
+
+    #[test]
+    fn humanize_nested_json_unescapes_newlines_inside_strings() {
+        // Multi-line arg content (plan_write/mcp_call): the \n inside string
+        // values becomes a REAL line break, not the two-char escape.
+        // (serde_json maps iterate in alphabetical key order.)
+        let input = r##"{"plan":{"content":"# Plan\nstep 1\nstep 2"},"dry":true,"n":3,"tags":[]}"##;
+        let out = humanize_tool_text(input);
+        assert_eq!(
+            out,
+            "{\n  \"dry\": true,\n  \"n\": 3,\n  \"plan\": {\n    \"content\": \"# Plan\nstep 1\nstep 2\"\n  },\n  \"tags\": []\n}"
+        );
+    }
+
+    #[test]
+    fn humanize_non_json_text_is_returned_untouched() {
+        let text = "line one\nline two — plain prose, not JSON {unbalanced";
+        assert_eq!(humanize_tool_text(text), text);
+    }
+
+    #[test]
+    fn humanize_invalid_json_is_returned_untouched() {
+        let text = r#"{"mode": "plan", "oops": }"#;
+        assert_eq!(humanize_tool_text(text), text);
+    }
+
+    #[test]
+    fn humanize_empty_and_whitespace_only_are_returned_untouched() {
+        assert_eq!(humanize_tool_text(""), "");
+        let spaces = "   \n  ";
+        assert_eq!(humanize_tool_text(spaces), spaces);
+    }
 
     // ── detect_result_image_path ─────────────────────────────────────
 

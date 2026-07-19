@@ -1491,8 +1491,12 @@ where
                                                         app.reset_global_token_counters_for_session_switch();
                                                     }
                                                 } else {
-                                                    // Tab → move focus to next panel in grid
-                                                    let ids = app.sub_agents_ordered();
+                                                    // Tab → move focus to next panel in grid.
+                                                    // The grid renders only LIVE members, so
+                                                    // cycle the same set — focusing a hidden
+                                                    // (idle/finished) panel would highlight
+                                                    // nothing.
+                                                    let ids = app.live_sub_agents_ordered();
                                                     if !ids.is_empty() {
                                                         let current = app.sub_agent_focus.as_deref().unwrap_or("");
                                                         let pos = ids.iter().position(|id| id == current).unwrap_or(0);
@@ -1848,13 +1852,18 @@ where
                                 {
                                     app.sub_agent_view = match &app.sub_agent_view {
                                         SubAgentView::Coordinator => {
-                                            // Focus first sub-agent when entering grid
-                                            let first = app.sub_agents_ordered().into_iter().next();
-                                            app.sub_agent_focus = first.clone();
-                                            if let Some(first) = first {
-                                                app.active_session_id = Some(first);
+                                            // The grid renders only LIVE members; entering
+                                            // it with none running would show an empty view
+                                            // that immediately collapses back — skip instead.
+                                            let first = app.live_sub_agents_ordered().into_iter().next();
+                                            match first {
+                                                Some(first) => {
+                                                    app.sub_agent_focus = Some(first.clone());
+                                                    app.active_session_id = Some(first);
+                                                    SubAgentView::SubAgents
+                                                }
+                                                None => SubAgentView::Coordinator,
                                             }
-                                            SubAgentView::SubAgents
                                         }
                                         _ => {
                                             app.return_to_sub_agent_parent();

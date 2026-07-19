@@ -9,6 +9,28 @@ impl App {
         let is_active = self.active_session_id.as_deref() == Some(session_id);
         tracing::debug!(session_id = %session_id, is_active, msg_type = agent_message_kind(&msg), "agent event received");
 
+        // Panel-visibility activity hook (swarm panel redesign): ANY mid-turn
+        // event from a sub-agent session means its turn is (back) in flight —
+        // including a live-idle swarm member woken by an injection, whose first
+        // event may be a ToolRequest (native FC) rather than a text chunk.
+        // ResponseComplete/Error below clear the flag again. This is what makes
+        // a re-woken member's panel REAPPEAR in the grid.
+        if matches!(
+            msg,
+            AgentMessage::ThinkingChunk(_)
+                | AgentMessage::ResponseChunk(_)
+                | AgentMessage::ToolRequest { .. }
+                | AgentMessage::ToolProgress { .. }
+                | AgentMessage::ToolCompleted { .. }
+                | AgentMessage::AskUserQuestion { .. }
+        ) {
+            if let Some(s) = self.sessions.get_mut(session_id) {
+                if s.is_subagent {
+                    s.sub_agent_turn_active = true;
+                }
+            }
+        }
+
         match msg {
             AgentMessage::ThinkingChunk(content) => {
                 let should_roll = self
@@ -411,6 +433,10 @@ impl App {
                 if tool_id.starts_with("auto-read-") {
                     return;
                 }
+                // A completed swarm_close drops the target member from core's
+                // registry — hide its panel too (the TuiSessionState stays in
+                // memory, transcript intact; it just leaves the live set).
+                let mut closed_member_id: Option<String> = None;
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     if s.denied_tool_ids.contains(&tool_id) {
                         s.active_tool_catalog.remove(&tool_id);
@@ -453,7 +479,21 @@ impl App {
                             },
                         });
                     }
+                    if let Some(stub) = s.active_tool_catalog.get(&tool_id) {
+                        if stub.tool_name == "swarm_close" {
+                            closed_member_id = stub
+                                .args
+                                .get("session_id")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                        }
+                    }
                     s.active_tool_catalog.remove(&tool_id);
+                }
+                if let Some(member_id) = closed_member_id {
+                    if let Some(m) = self.sessions.get_mut(&member_id) {
+                        m.sub_agent_turn_active = false;
+                    }
                 }
             }
             AgentMessage::SubAgentResult {
@@ -634,6 +674,7 @@ impl App {
                     s.agent_host_tx = None;
                     s.pending_user_question = None;
                     s.is_agent_running = false;
+                    s.sub_agent_turn_active = false;
                     s.current_tool_activity = None;
                     s.completed_at = Some(std::time::Instant::now());
                 }
@@ -644,7 +685,11 @@ impl App {
                     .filter(|s| {
                         s.is_subagent && s.parent_session_id.as_deref() == parent_id.as_deref()
                     })
-                    .all(|s| !s.is_agent_running && s.streaming_response.is_none());
+                    .all(|s| {
+                        !s.is_agent_running
+                            && !s.sub_agent_turn_active
+                            && s.streaming_response.is_none()
+                    });
                 // Only auto-return from the general grid (SubAgents) — a user parked
                 // on one member's own pane (SubAgentFull) wants to keep reading it,
                 // not get yanked away the instant the last sibling finishes.
@@ -705,6 +750,7 @@ impl App {
                     s.agent_host_tx = None;
                     s.pending_user_question = None;
                     s.is_agent_running = false;
+                    s.sub_agent_turn_active = false;
                     s.current_tool_activity = None;
                     s.completed_at = Some(std::time::Instant::now());
                     if s.is_subagent {
@@ -718,7 +764,11 @@ impl App {
                     .filter(|s| {
                         s.is_subagent && s.parent_session_id.as_deref() == parent_id.as_deref()
                     })
-                    .all(|s| !s.is_agent_running && s.streaming_response.is_none());
+                    .all(|s| {
+                        !s.is_agent_running
+                            && !s.sub_agent_turn_active
+                            && s.streaming_response.is_none()
+                    });
                 // Only auto-return from the general grid (SubAgents) — a user parked
                 // on one member's own pane (SubAgentFull) wants to keep reading it,
                 // not get yanked away the instant the last sibling finishes.
@@ -805,6 +855,10 @@ impl App {
                         Some(crate::tui::subagent_names::pick_name().to_string());
                     child_state.spawned_at = Some(std::time::Instant::now());
                     child_state.agent_type_name = Some(agent_type.clone());
+                    // A freshly spawned member is starting its first turn right
+                    // now — mark it live immediately so its panel shows up in
+                    // the grid before the first chunk/tool event arrives.
+                    child_state.sub_agent_turn_active = true;
                     let now = chrono::Utc::now().to_rfc3339();
                     let obj_short: String = objective.chars().take(40).collect();
                     child_state.session = Some(SessionIndexEntry {
@@ -830,6 +884,10 @@ impl App {
                         timestamp: chrono::Local::now().into(),
                     });
                     self.sessions.insert(child_session_id.clone(), child_state);
+                } else if let Some(existing) = self.sessions.get_mut(&child_session_id) {
+                    // Same id re-announced (defensive: a re-spawned member starts
+                    // a new turn) — mark it live so its panel comes back.
+                    existing.sub_agent_turn_active = true;
                 }
             }
             AgentMessage::SwarmModeDeactivated => {
@@ -948,6 +1006,162 @@ mod swarm_member_transcript_tests {
         assert_eq!(
             first.content,
             "Investiga el módulo de scroll y reporta hallazgos"
+        );
+    }
+}
+
+#[cfg(test)]
+mod swarm_panel_lifecycle_tests {
+    use super::*;
+
+    fn spawn_member(app: &mut App, parent_id: &str, child_id: &str) {
+        app.handle_session_agent_message(
+            parent_id,
+            AgentMessage::SwarmMemberAdded {
+                session_id: child_id.into(),
+                agent_type: "explore".into(),
+                objective: "do the thing".into(),
+            },
+        );
+    }
+
+    fn complete_turn(app: &mut App, child_id: &str) {
+        app.handle_session_agent_message(
+            child_id,
+            AgentMessage::ResponseComplete {
+                tokens_used: 10,
+                duration_ms: 5,
+                estimated_context_tokens: 100,
+                max_context_tokens: 1000,
+                compaction_trigger_tokens: 900,
+                last_input_tokens: 10,
+                last_output_tokens: 5,
+                finish_reason: None,
+            },
+        );
+    }
+
+    // PARTE 1 spec: a member's panel shows while it runs, disappears when the
+    // turn ends, and the session state is preserved in memory (never deleted).
+    #[test]
+    fn member_is_live_from_spawn_until_turn_end_and_state_is_preserved() {
+        let mut app = App::default();
+        let parent_id = app.active_session_id.clone().unwrap();
+        spawn_member(&mut app, &parent_id, "child-1");
+
+        // Live from birth (before the first chunk/tool event arrives).
+        assert_eq!(app.live_sub_agents_ordered(), vec!["child-1".to_string()]);
+
+        complete_turn(&mut app, "child-1");
+
+        assert!(
+            app.live_sub_agents_ordered().is_empty(),
+            "an idle member must drop out of the visible panel set"
+        );
+        let child = app
+            .sessions
+            .get("child-1")
+            .expect("state must be preserved");
+        assert!(!child.messages.is_empty(), "transcript must be kept");
+        assert!(!child.sub_agent_turn_active);
+    }
+
+    // PARTE 1 spec: a live-idle member woken by an injection gets its panel
+    // back, context intact — the re-wake is detected from ANY bridge activity,
+    // including a tool-first turn (native FC) that emits no text chunk.
+    #[test]
+    fn idle_member_reappears_on_new_activity_chunk_or_tool_request() {
+        let mut app = App::default();
+        let parent_id = app.active_session_id.clone().unwrap();
+        spawn_member(&mut app, &parent_id, "child-1");
+        spawn_member(&mut app, &parent_id, "child-2");
+        complete_turn(&mut app, "child-1");
+        complete_turn(&mut app, "child-2");
+        assert!(app.live_sub_agents_ordered().is_empty());
+
+        // Re-wake with a text chunk.
+        app.handle_session_agent_message("child-1", AgentMessage::ResponseChunk("hi".into()));
+        assert_eq!(app.live_sub_agents_ordered(), vec!["child-1".to_string()]);
+
+        // Re-wake tool-first: ToolRequest arrives before any chunk (native FC).
+        app.handle_session_agent_message(
+            "child-2",
+            AgentMessage::ToolRequest {
+                tool_id: "t-1".into(),
+                tool_name: "bash".into(),
+                args: serde_json::json!({"command": "ls"}),
+                requires_approval: true,
+                risk_warning: None,
+            },
+        );
+        assert!(
+            app.sessions
+                .get("child-2")
+                .is_some_and(|s| s.sub_agent_turn_active),
+            "a ToolRequest must also mark the member live (tool-first turn)"
+        );
+    }
+
+    // PARTE 1 spec: a crashed member's panel disappears too.
+    #[test]
+    fn errored_member_drops_out_of_the_visible_set() {
+        let mut app = App::default();
+        let parent_id = app.active_session_id.clone().unwrap();
+        spawn_member(&mut app, &parent_id, "child-1");
+        assert_eq!(app.live_sub_agents_ordered().len(), 1);
+
+        app.handle_session_agent_message(
+            "child-1",
+            AgentMessage::Error {
+                message: "boom".into(),
+            },
+        );
+
+        assert!(app.live_sub_agents_ordered().is_empty());
+        let child = app.sessions.get("child-1").expect("state preserved");
+        assert!(child.agent_errored);
+        assert!(!child.sub_agent_turn_active);
+    }
+
+    // PARTE 1 spec: swarm_close hides the member's panel (its transcript
+    // stays in memory; the member just leaves the live set).
+    #[test]
+    fn completed_swarm_close_hides_the_target_member() {
+        let mut app = App::default();
+        let parent_id = app.active_session_id.clone().unwrap();
+        spawn_member(&mut app, &parent_id, "child-1");
+        assert_eq!(app.live_sub_agents_ordered().len(), 1);
+
+        // The coordinator ran swarm_close(session_id=child-1); the completion
+        // arrives tagged with the COORDINATOR's session id.
+        if let Some(coord) = app.sessions.get_mut(&parent_id) {
+            coord.active_tool_catalog.insert(
+                "tc-close".to_string(),
+                ToolStub {
+                    tool_name: "swarm_close".to_string(),
+                    args: serde_json::json!({"session_id": "child-1"}),
+                },
+            );
+        }
+        app.handle_session_agent_message(
+            &parent_id,
+            AgentMessage::ToolCompleted {
+                tool_id: "tc-close".into(),
+                result: blazer_core::protocol::ToolResult {
+                    success: true,
+                    output: "closed".into(),
+                    error: None,
+                },
+            },
+        );
+
+        assert!(
+            app.live_sub_agents_ordered().is_empty(),
+            "a closed member must leave the visible panel set"
+        );
+        assert!(
+            app.sessions.contains_key("child-1"),
+            "the closed member's state must stay in memory"
         );
     }
 }

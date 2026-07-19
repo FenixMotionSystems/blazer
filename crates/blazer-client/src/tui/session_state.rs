@@ -53,6 +53,14 @@ pub struct TuiSessionState {
     pub current_tool_activity: Option<String>,
     pub agent_type_name: Option<String>,
     pub agent_errored: bool,
+    /// True while a sub-agent/swarm member's turn is in flight, from its spawn
+    /// (or any bridge activity: chunks, tool events, questions — a live-idle
+    /// member woken by an injection emits those before any text chunk) until
+    /// ResponseComplete/Error or an explicit swarm_close. Drives the swarm
+    /// panel visibility heuristic; deliberately separate from
+    /// `is_agent_running`, which feeds main-session behaviors (Esc-cancel
+    /// wipes, session-picker spinners) that must not apply to members.
+    pub sub_agent_turn_active: bool,
 }
 
 impl TuiSessionState {
@@ -91,6 +99,7 @@ impl TuiSessionState {
             current_tool_activity: None,
             agent_type_name: None,
             agent_errored: false,
+            sub_agent_turn_active: false,
         }
     }
 

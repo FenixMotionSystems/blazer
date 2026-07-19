@@ -1,4 +1,5 @@
 use crate::tr;
+use crate::tui::models::{ClickAction, ClickableRegion};
 use crate::tui::App;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -56,6 +57,11 @@ fn render_mini_topbar(
 }
 
 /// Renders a single sub-agent panel: border + mini topbar + chat + input.
+/// Returns the mini-topbar (header) rect so the caller can register it as a
+/// click-to-focus region AFTER all panels are drawn — `render_chat_area`
+/// rebuilds `app.clickable_regions` on every call, so regions pushed mid-grid
+/// would be wiped by the next panel. `None` when the panel was too small to
+/// render anything.
 pub fn render_subagent_panel(
     f: &mut Frame,
     area: Rect,
@@ -63,7 +69,7 @@ pub fn render_subagent_panel(
     session_id: &str,
     is_focused: bool,
     theme: &crate::tui::theme::Theme,
-) {
+) -> Option<Rect> {
     let border_color = if is_focused {
         theme.accent
     } else {
@@ -78,7 +84,7 @@ pub fn render_subagent_panel(
     f.render_widget(block, area);
 
     if inner.height < 4 {
-        return; // too small to render anything useful
+        return None; // too small to render anything useful
     }
 
     // inner layout: [mini_topbar=1, chat=Min(0), input=3]
@@ -98,58 +104,84 @@ pub fn render_subagent_panel(
     crate::tui::render::chat::render_chat_area(f, parts[1], app, theme);
     crate::tui::render::input::render_input_area(f, parts[2], app, theme);
     app.active_session_id = prev_active;
+
+    Some(parts[0])
 }
 
 /// Renders the sub-agents grid: floor(N/2) left column, ceil(N/2) right column.
+/// Only LIVE members get a panel (PARTE 1: idle/finished/crashed/closed
+/// members keep their session state in memory but drop out of the grid).
 pub fn render_subagents_grid(
     f: &mut Frame,
     area: Rect,
     app: &mut App,
     theme: &crate::tui::theme::Theme,
 ) {
-    let ids = app.sub_agents_ordered();
+    let ids = app.live_sub_agents_ordered();
     if ids.is_empty() {
         return;
     }
 
     let focus = app.sub_agent_focus.clone().unwrap_or_default();
 
+    // (session_id, header rect) of every rendered panel; converted into
+    // click-to-focus regions after the loop (see render_subagent_panel docs).
+    let mut header_regions: Vec<(String, Rect)> = Vec::with_capacity(ids.len());
+
     if ids.len() == 1 {
-        render_subagent_panel(f, area, app, &ids[0], true, theme);
-        return;
+        if let Some(header) = render_subagent_panel(f, area, app, &ids[0], true, theme) {
+            header_regions.push((ids[0].clone(), header));
+        }
+    } else {
+        let n = ids.len();
+        let left_count = n / 2; // floor
+        let right_count = n - left_count; // ceil
+
+        let columns = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(area);
+
+        // Left column
+        let left_constraints: Vec<Constraint> = (0..left_count)
+            .map(|_| Constraint::Ratio(1, left_count as u32))
+            .collect();
+        let left_slots = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints(left_constraints)
+            .split(columns[0]);
+        for (i, sid) in ids[..left_count].iter().enumerate() {
+            if let Some(header) =
+                render_subagent_panel(f, left_slots[i], app, sid, *sid == focus, theme)
+            {
+                header_regions.push((sid.clone(), header));
+            }
+        }
+
+        // Right column
+        let right_constraints: Vec<Constraint> = (0..right_count)
+            .map(|_| Constraint::Ratio(1, right_count as u32))
+            .collect();
+        let right_slots = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints(right_constraints)
+            .split(columns[1]);
+        for (i, sid) in ids[left_count..].iter().enumerate() {
+            if let Some(header) =
+                render_subagent_panel(f, right_slots[i], app, sid, *sid == focus, theme)
+            {
+                header_regions.push((sid.clone(), header));
+            }
+        }
     }
 
-    let n = ids.len();
-    let left_count = n / 2; // floor
-    let right_count = n - left_count; // ceil
-
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(area);
-
-    // Left column
-    let left_constraints: Vec<Constraint> = (0..left_count)
-        .map(|_| Constraint::Ratio(1, left_count as u32))
-        .collect();
-    let left_slots = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(left_constraints)
-        .split(columns[0]);
-    for (i, sid) in ids[..left_count].iter().enumerate() {
-        render_subagent_panel(f, left_slots[i], app, sid, *sid == focus, theme);
-    }
-
-    // Right column
-    let right_constraints: Vec<Constraint> = (0..right_count)
-        .map(|_| Constraint::Ratio(1, right_count as u32))
-        .collect();
-    let right_slots = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(right_constraints)
-        .split(columns[1]);
-    for (i, sid) in ids[left_count..].iter().enumerate() {
-        render_subagent_panel(f, right_slots[i], app, sid, *sid == focus, theme);
+    // Click-to-focus on each panel's header (PARTE 2). Pushed LAST so the
+    // per-panel render_chat_area rebuilds can't wipe them.
+    for (sid, rect) in header_regions {
+        app.clickable_regions.push(ClickableRegion {
+            rect,
+            action: ClickAction::FocusSubagentPanel(sid),
+        });
     }
 }
 

@@ -81,6 +81,18 @@ pub fn ui(f: &mut Frame, app: &mut App) {
 
     let _ = tab_height; // strip removed; slot kept 0-height to preserve indices
 
+    // Swarm panel grid shows ONLY live members (PARTE 1): if the last running
+    // member finished/closed while the user was in the grid, collapse back to
+    // the normal chat layout instead of rendering an empty panel view. The
+    // per-member ResponseComplete hook usually beats us to this same flip;
+    // this is the catch-all for every other path (swarm_close, crashes, …).
+    if matches!(app.sub_agent_view, SubAgentView::SubAgents)
+        && app.live_sub_agents_ordered().is_empty()
+    {
+        app.return_to_sub_agent_parent();
+        app.sub_agent_view = SubAgentView::Coordinator;
+    }
+
     match &app.sub_agent_view.clone() {
         SubAgentView::SubAgents => {
             let grid_area = Rect::new(
