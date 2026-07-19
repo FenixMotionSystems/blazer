@@ -84,7 +84,11 @@ impl CompactionConfig {
     /// The token count at which compaction should trigger. OpenCode parity:
     /// the usable window is `max_context - min(20_000, max_output)`.
     pub fn trigger_threshold(&self) -> usize {
-        let reserved = self.max_output_tokens.min(20_000);
+        // The reserve must never exceed 25% of the window so that large
+        // max_output values (e.g. 128k) don't push the threshold to 0 on
+        // small windows (e.g. 16k).
+        let window_quarter = self.max_context_tokens / 4;
+        let reserved = self.max_output_tokens.min(20_000).min(window_quarter);
         self.max_context_tokens.saturating_sub(reserved)
     }
 
@@ -649,6 +653,51 @@ pub fn emergency_compact_entries(
 // =============================================================================
 // Tests
 // =============================================================================
+
+#[cfg(test)]
+mod trigger_threshold_tests {
+    use super::*;
+
+    #[test]
+    fn big_output_small_window_triggers_at_75_pct() {
+        // window 16k, max_output 128k: reserve = min(20000, 128000, 4000) = 4000
+        let config = CompactionConfig {
+            max_context_tokens: 16_000,
+            max_output_tokens: 128_000,
+            ..Default::default()
+        };
+        assert_eq!(config.trigger_threshold(), 12_000);
+    }
+
+    #[test]
+    fn big_output_big_window_triggers_normally() {
+        // window 1M, max_output 128k: reserve = min(20000, 128000, 250000) = 20000
+        let config = CompactionConfig {
+            max_context_tokens: 1_000_000,
+            max_output_tokens: 128_000,
+            ..Default::default()
+        };
+        assert_eq!(config.trigger_threshold(), 980_000);
+    }
+
+    #[test]
+    fn small_output_small_window_triggers_at_75_pct() {
+        // window 8k, max_output 4096: reserve = min(20000, 4096, 2000) = 2000
+        let config = CompactionConfig {
+            max_context_tokens: 8_000,
+            max_output_tokens: 4_096,
+            ..Default::default()
+        };
+        assert_eq!(config.trigger_threshold(), 6_000);
+    }
+
+    #[test]
+    fn default_config_has_sane_trigger() {
+        // window 32768, max_output 4096: reserve = min(20000, 4096, 8192) = 4096
+        let config = CompactionConfig::default();
+        assert_eq!(config.trigger_threshold(), 28_672);
+    }
+}
 
 #[cfg(test)]
 mod tests {
