@@ -160,9 +160,14 @@ impl SessionStore {
         })
     }
 
+    /// The base directory this session was created in.
+    pub fn base_dir(&self) -> &Path {
+        &self.base_dir
+    }
+
     /// Lazily create the session directory tree and open the file for appending.
     /// On first creation also writes a `SessionStart` entry and updates the index.
-    fn ensure_open(&mut self) -> anyhow::Result<()> {
+    pub fn ensure_open(&mut self) -> anyhow::Result<()> {
         if self.writer.is_some() {
             return Ok(());
         }

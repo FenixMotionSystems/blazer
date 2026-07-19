@@ -1515,15 +1515,43 @@ impl Agent {
             }
         };
 
-        let compacted_message = format!("[Session summary]\n{}", summary.to_system_message());
-        let _ = self.append_session_entry(&SessionEntry::Compaction {
+        // --- Create a new child session (Option B: linked session chain) ---
+        // Load the current session's index entry so we can set parent_session_id.
+        let parent_index = {
+            let sid = self.session.session_id().to_string();
+            crate::session::load_session_index()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|e| e.id == sid)
+                .unwrap_or_else(|| crate::SessionIndexEntry {
+                    id: sid,
+                    title: None,
+                    preview: None,
+                    project_dir: None,
+                    agent_slug: None,
+                    parent_session_id: None,
+                    created_at: now_ts(),
+                    last_updated: now_ts(),
+                })
+        };
+        let (child_index, new_history) =
+            build_child_after_compaction(&parent_index, &summary, &recent);
+        let child_id = child_index.id.clone();
+
+        // Create a new SessionStore for the child and persist the compaction entry.
+        let base_dir = self.session.base_dir().to_path_buf();
+        let mut child_store =
+            crate::SessionStore::new_in_dir(&base_dir, &child_id)?;
+        child_store.ensure_open()?;
+        child_store.append(&SessionEntry::Compaction {
             summary: summary.to_system_message(),
             part,
             ts: now_ts(),
-        });
-        self.history = std::iter::once(ChatMessage::text("system", compacted_message))
-            .chain(recent.into_iter())
-            .collect();
+        })?;
+
+        // Swap the agent to point at the child session.
+        self.session = child_store;
+        self.history = new_history;
         self.current_tokens = self.estimated_context_tokens_now(None);
 
         // Tell the surface compaction finished so it can replace the
@@ -3412,6 +3440,42 @@ mod plan_edit_tests {
     }
 }
 
+/// Whether compaction was triggered automatically or by the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionReason {
+    /// Context pressure triggered compaction mid-loop.
+    Auto,
+    /// User ran `/compact`.
+    Manual,
+}
+
+/// Build a new child session entry + history from a compaction summary.
+/// Pure — unit-tested. The child inherits the parent's title and gets
+/// `parent_session_id` set. History = [system summary] + recent turns.
+pub(crate) fn build_child_after_compaction(
+    parent: &crate::SessionIndexEntry,
+    summary: &crate::compaction::CompactionSummary,
+    recent: &[ChatMessage],
+) -> (crate::SessionIndexEntry, Vec<ChatMessage>) {
+    use crate::SessionIndexEntry;
+    let child_id = uuid::Uuid::new_v4().to_string();
+    let now = now_ts();
+    let child = SessionIndexEntry {
+        id: child_id,
+        title: parent.title.clone(),
+        preview: None,
+        project_dir: parent.project_dir.clone(),
+        agent_slug: parent.agent_slug.clone(),
+        parent_session_id: Some(parent.id.clone()),
+        created_at: now.clone(),
+        last_updated: now,
+    };
+    let compacted_message = format!("[Session summary]\n{}", summary.to_system_message());
+    let mut history = vec![ChatMessage::text("system", compacted_message)];
+    history.extend(recent.iter().cloned());
+    (child, history)
+}
+
 impl Agent {
     fn resolve_mcp_call(
         &self,
@@ -4111,5 +4175,68 @@ mod overflow_recovery_tests {
             20,
             5
         ));
+    }
+}
+
+#[cfg(test)]
+mod build_child_after_compaction_tests {
+    use super::*;
+    use crate::compaction::CompactionSummary;
+    use crate::SessionIndexEntry;
+
+    fn make_parent(id: &str) -> SessionIndexEntry {
+        SessionIndexEntry {
+            id: id.into(),
+            title: Some("My Session".into()),
+            preview: None,
+            project_dir: Some("/tmp/proj".into()),
+            agent_slug: None,
+            parent_session_id: None,
+            created_at: "t1".into(),
+            last_updated: "t1".into(),
+        }
+    }
+
+    fn make_summary() -> CompactionSummary {
+        CompactionSummary {
+            brief: "brief".into(),
+            events: "events".into(),
+            current_state: "state".into(),
+            original_jsonl: "path".into(),
+            messages_compacted: 5,
+            original_tokens: 1000,
+            summary_tokens: 200,
+            part: 1,
+            is_continuation: false,
+            todo_snapshot: None,
+        }
+    }
+
+    #[test]
+    fn child_inherits_parent_id_and_title() {
+        let parent = make_parent("parent-1");
+        let summary = make_summary();
+        let recent = vec![ChatMessage::text("assistant", "recent")];
+        let (child, _) = build_child_after_compaction(&parent, &summary, &recent);
+        assert_eq!(child.parent_session_id.as_deref(), Some("parent-1"));
+        assert_eq!(child.title.as_deref(), Some("My Session"));
+        assert_eq!(child.project_dir.as_deref(), Some("/tmp/proj"));
+        assert_ne!(child.id, "parent-1", "child must have a new id");
+    }
+
+    #[test]
+    fn history_starts_with_system_summary_then_recent() {
+        let parent = make_parent("p");
+        let summary = make_summary();
+        let recent = vec![
+            ChatMessage::text("assistant", "r1"),
+            ChatMessage::text("user", "r2"),
+        ];
+        let (_, history) = build_child_after_compaction(&parent, &summary, &recent);
+        assert_eq!(history.len(), 3, "system summary + 2 recent");
+        assert_eq!(history[0].role, "system");
+        assert!(history[0].content.contains("Session summary"));
+        assert_eq!(history[1].content, "r1");
+        assert_eq!(history[2].content, "r2");
     }
 }
