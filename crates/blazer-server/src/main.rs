@@ -2758,14 +2758,16 @@ async fn handle_client_message(
                 builder = builder.with_hook(Arc::new(McpDetectionHook::new(mgr)));
             }
 
+            let resolved_context_window = active_backend.config.context_size_for_active_model() as usize;
             let requested_key = (
                 active_backend.id.clone(),
                 active_backend.config.model_name.clone().unwrap_or_default(),
+                resolved_context_window,
             );
             if let Some(existing) = state.session_manager.get(&session_id).await {
                 if blazer_core::session_manager::should_rebuild_agent(
-                    (&existing.built_with.0, &existing.built_with.1),
-                    (&requested_key.0, &requested_key.1),
+                    (&existing.built_with.0, &existing.built_with.1, existing.built_with.2),
+                    (&requested_key.0, &requested_key.1, requested_key.2),
                 ) {
                     existing.cancel.cancel();
                     state.session_manager.remove(&session_id).await;
@@ -2789,6 +2791,7 @@ async fn handle_client_message(
                     built_with: (
                         active_backend.id.clone(),
                         active_backend.config.model_name.clone().unwrap_or_default(),
+                        resolved_context_window,
                     ),
                 })
                 .await;

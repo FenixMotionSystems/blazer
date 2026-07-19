@@ -15,14 +15,15 @@ pub struct AgentHandle {
     /// Channel to send a forwarded ToolRequest JSON string to the WS writer task.
     /// Set when client_executes_tools is true; None otherwise.
     pub forward_tool_tx: Option<mpsc::UnboundedSender<String>>,
-    /// (provider_id, model) this agent was built with — to detect when a new
-    /// request needs a rebuild.
-    pub built_with: (String, String),
+    /// (provider_id, model, context_window) this agent was built with — to
+    /// detect when a new request needs a rebuild.
+    pub built_with: (String, String, usize),
 }
 
 /// Decide whether a live session agent must be rebuilt because the requested
-/// (provider, model) differs from the one it was built with. Pure — unit-tested.
-pub fn should_rebuild_agent(current: (&str, &str), requested: (&str, &str)) -> bool {
+/// (provider, model, context_window) differs from the one it was built with.
+/// Pure — unit-tested.
+pub fn should_rebuild_agent(current: (&str, &str, usize), requested: (&str, &str, usize)) -> bool {
     current != requested
 }
 
@@ -98,7 +99,7 @@ mod tests {
             host_tx: None,
             client_executes_tools: false,
             forward_tool_tx: None,
-            built_with: (String::new(), String::new()),
+            built_with: (String::new(), String::new(), 0),
         }
     }
 
@@ -129,24 +130,40 @@ mod tests {
     #[test]
     fn rebuild_when_provider_changes() {
         assert!(should_rebuild_agent(
-            ("local", "qwen3.6-35b"),
-            ("xiaomi-token-plan-ams", "qwen3.6-35b")
+            ("local", "qwen3.6-35b", 100_000),
+            ("xiaomi-token-plan-ams", "qwen3.6-35b", 100_000)
         ));
     }
 
     #[test]
     fn rebuild_when_model_changes() {
         assert!(should_rebuild_agent(
-            ("xiaomi", "mimo-v2.5"),
-            ("xiaomi", "mimo-v2.5-pro")
+            ("xiaomi", "mimo-v2.5", 100_000),
+            ("xiaomi", "mimo-v2.5-pro", 100_000)
         ));
     }
 
     #[test]
     fn no_rebuild_when_same() {
         assert!(!should_rebuild_agent(
-            ("xiaomi", "mimo-v2.5"),
-            ("xiaomi", "mimo-v2.5")
+            ("xiaomi", "mimo-v2.5", 100_000),
+            ("xiaomi", "mimo-v2.5", 100_000)
+        ));
+    }
+
+    #[test]
+    fn rebuild_when_context_window_changes() {
+        assert!(should_rebuild_agent(
+            ("xiaomi", "mimo-v2.5", 1_000_000),
+            ("xiaomi", "mimo-v2.5", 16_000)
+        ));
+    }
+
+    #[test]
+    fn no_rebuild_when_context_window_same() {
+        assert!(!should_rebuild_agent(
+            ("xiaomi", "mimo-v2.5", 16_000),
+            ("xiaomi", "mimo-v2.5", 16_000)
         ));
     }
 }
