@@ -2998,12 +2998,14 @@ async fn handle_client_message(
                             tokens_before,
                             tokens_after,
                             part,
+                            new_session_id,
                         } => Some(ServerMessage::Compacted {
                             messages_compacted,
                             tokens_before,
                             tokens_after,
                             part,
                             session_id: sid,
+                            new_session_id,
                         }),
                         _ => None,
                     };

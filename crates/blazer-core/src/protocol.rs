@@ -125,6 +125,8 @@ pub enum AgentMessage {
         tokens_before: usize,
         tokens_after: usize,
         part: u32,
+        /// The new child session id created by compaction.
+        new_session_id: String,
     },
 
     /// Response generation completed
@@ -266,6 +268,27 @@ mod tests {
             HostMessage::ApproveToolWithPayload { tool_id, payload } => {
                 assert_eq!(tool_id, "t1");
                 assert_eq!(payload["approved_indices"], serde_json::json!([0, 2]));
+            }
+            other => panic!("unexpected variant: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn compacted_roundtrip_includes_new_session_id() {
+        let msg = AgentMessage::Compacted {
+            messages_compacted: 10,
+            tokens_before: 5000,
+            tokens_after: 200,
+            part: 1,
+            new_session_id: "child-abc".to_string(),
+        };
+        let value = serde_json::to_value(&msg).expect("serialize");
+        assert_eq!(value["type"], "compacted");
+        assert_eq!(value["new_session_id"], "child-abc");
+        let back: AgentMessage = serde_json::from_value(value).expect("deserialize");
+        match back {
+            AgentMessage::Compacted { new_session_id, .. } => {
+                assert_eq!(new_session_id, "child-abc");
             }
             other => panic!("unexpected variant: {:?}", other),
         }

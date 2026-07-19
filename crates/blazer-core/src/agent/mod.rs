@@ -1563,6 +1563,7 @@ impl Agent {
                 tokens_before: original_tokens,
                 tokens_after: summary.summary_tokens,
                 part,
+                new_session_id: child_id,
             })
             .await;
 

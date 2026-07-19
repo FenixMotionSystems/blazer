@@ -357,6 +357,7 @@ pub enum ServerMessage {
         tokens_after: usize,
         part: u32,
         session_id: String,
+        new_session_id: String,
     },
 
     // Mode changed
