@@ -12,6 +12,29 @@ pub struct SkillStats {
     pub last_used: Option<String>,
 }
 
+/// Base dir of the GLOBAL skills tree: `<blazer_dir()>` (`~/.blazer`, honoring
+/// `BLAZER_HOME`), so global skills live at `~/.blazer/skills`.
+///
+/// Global skills are deliberately decoupled from the "global" MEMORY scope of
+/// the host manifest: memory scope dirs move between hosts (TUI vs server), but
+/// the user's skill library is canonical per machine — and this is where the
+/// server installs the baked `agent-builder` seed, so resolving global skills
+/// here makes that seed visible to the agent. Workspace skills keep living
+/// under `<workspace memory scope>/skills` (per-workspace, manifest-provided).
+fn global_skills_base() -> PathBuf {
+    crate::session::blazer_dir()
+}
+
+/// Resolve the base dir whose `skills/` subtree backs `scope`: "global" is
+/// machine-canonical (see `global_skills_base`); every other scope still comes
+/// from the host capabilities manifest memory dirs.
+fn resolve_skills_base(scope: &str, manifest: Option<&str>) -> Result<PathBuf> {
+    if scope == "global" {
+        return Ok(global_skills_base());
+    }
+    resolve_scope_dir(scope, manifest)
+}
+
 /// Find an existing skill dir by name across categories (names are unique per scope).
 ///
 /// `name` reaches here straight from LLM tool-call args in some callers
@@ -143,7 +166,7 @@ pub fn regenerate_index(base: &Path) -> Result<()> {
 /// Returns `Ok(())` if the skill is unknown (it may have been pruned) — no-op.
 pub fn bump_skill_stats(manifest: Option<&str>, name: &str, success: bool) -> Result<()> {
     for scope in ["workspace", "global"] {
-        if let Ok(base) = resolve_scope_dir(scope, manifest) {
+        if let Ok(base) = resolve_skills_base(scope, manifest) {
             if find_skill_dir(&base, name).is_some() {
                 return bump_stats_at(&base, name, success);
             }
@@ -162,7 +185,7 @@ fn scope_of(args: &Value) -> String {
 }
 
 pub async fn skill_index(args: &Value, manifest: Option<&str>) -> Result<String> {
-    let base = resolve_scope_dir(&scope_of(args), manifest)?;
+    let base = resolve_skills_base(&scope_of(args), manifest)?;
     regenerate_index(&base)?;
     Ok(std::fs::read_to_string(base.join("SKILLS.md"))
         .unwrap_or_else(|_| "# SKILLS.md — available skills\n\n(none)\n".into()))
@@ -175,21 +198,13 @@ pub async fn skill_read(args: &Value, manifest: Option<&str>) -> Result<String> 
         .ok_or_else(|| anyhow::anyhow!("skill_read requires 'name'"))?;
 
     // Resolve scope: if explicit scope is provided, use it.
-    // If not, search workspace first, then global.
+    // If not, search workspace first, then global (workspace shadows global).
     let base = if let Some(s) = args.get("scope").and_then(|v| v.as_str()) {
-        resolve_scope_dir(s, manifest)?
+        resolve_skills_base(s, manifest)?
     } else {
-        // Try workspace first, then global
-        if let Ok(w_dir) = resolve_scope_dir("workspace", manifest) {
-            if find_skill_dir(&w_dir, name).is_some() {
-                w_dir
-            } else if let Ok(g_dir) = resolve_scope_dir("global", manifest) {
-                g_dir
-            } else {
-                w_dir
-            }
-        } else {
-            resolve_scope_dir("global", manifest)?
+        match resolve_skills_base("workspace", manifest) {
+            Ok(w_dir) if find_skill_dir(&w_dir, name).is_some() => w_dir,
+            _ => global_skills_base(),
         }
     };
 
@@ -294,7 +309,7 @@ pub async fn skill_write(args: &Value, manifest: Option<&str>) -> Result<String>
             slug
         }
     };
-    let base = resolve_scope_dir(&scope_of(args), manifest)?;
+    let base = resolve_skills_base(&scope_of(args), manifest)?;
     let dir = write_skill_at(&base, &category, &name, &description, body)?;
     Ok(format!(
         "Saved skill '{name}' at {} and updated SKILLS.md",
@@ -313,19 +328,12 @@ pub async fn skill_refine(args: &Value, manifest: Option<&str>) -> Result<String
         .ok_or_else(|| anyhow::anyhow!("skill_refine requires 'notes'"))?;
 
     let base = if let Some(s) = args.get("scope").and_then(|v| v.as_str()) {
-        resolve_scope_dir(s, manifest)?
+        resolve_skills_base(s, manifest)?
     } else {
-        // Try workspace first, then global
-        if let Ok(w_dir) = resolve_scope_dir("workspace", manifest) {
-            if find_skill_dir(&w_dir, name).is_some() {
-                w_dir
-            } else if let Ok(g_dir) = resolve_scope_dir("global", manifest) {
-                g_dir
-            } else {
-                w_dir
-            }
-        } else {
-            resolve_scope_dir("global", manifest)?
+        // Try workspace first, then global (workspace shadows global)
+        match resolve_skills_base("workspace", manifest) {
+            Ok(w_dir) if find_skill_dir(&w_dir, name).is_some() => w_dir,
+            _ => global_skills_base(),
         }
     };
 
@@ -360,22 +368,21 @@ fn read_skills_from_dir(base: &Path) -> Result<Vec<(String, String)>> {
 
 /// Builds the unified skills prompt by reading and merging skills from both the global
 /// and workspace scopes. A workspace skill shadows a global skill with the same name.
+///
+/// The global tree is machine-canonical (`<blazer_dir()>/skills`) and does NOT come
+/// from the manifest; the workspace tree still comes from the manifest's workspace
+/// memory scope. Without a manifest there is no host context at all → no prompt.
 pub fn build_skills_prompt(manifest: Option<&str>) -> Option<String> {
-    let global_dir = resolve_scope_dir("global", manifest).ok();
+    manifest?;
+    let global_dir = global_skills_base();
     let workspace_dir = resolve_scope_dir("workspace", manifest).ok();
-
-    if global_dir.is_none() && workspace_dir.is_none() {
-        return None;
-    }
 
     let mut skills_map = std::collections::BTreeMap::new();
 
-    if let Some(ref g_dir) = global_dir {
-        let _ = regenerate_index(g_dir);
-        if let Ok(skills) = read_skills_from_dir(g_dir) {
-            for (name, desc) in skills {
-                skills_map.insert(name, desc);
-            }
+    let _ = regenerate_index(&global_dir);
+    if let Ok(skills) = read_skills_from_dir(&global_dir) {
+        for (name, desc) in skills {
+            skills_map.insert(name, desc);
         }
     }
 
@@ -428,10 +435,152 @@ pub fn agent_builder_skill_body(base: &Path) -> Option<String> {
     std::fs::read_to_string(dir.join("SKILL.md")).ok()
 }
 
+// =============================================================================
+// One-time migration: <legacy memory scope>/skills → <blazer_dir()>/skills
+// =============================================================================
+
+/// Outcome of [`migrate_global_skills_tree`] (counts for logging and tests).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SkillsMigration {
+    /// Skill dirs copied into the canonical tree.
+    pub copied: usize,
+    /// Skill dirs already present at the destination (destination wins, untouched).
+    pub already_present: usize,
+    /// Whether the legacy `skills/` subtree was removed.
+    pub removed_legacy: bool,
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst).with_context(|| format!("mkdir {}", dst.display()))?;
+    let entries = std::fs::read_dir(src).with_context(|| format!("read_dir {}", src.display()))?;
+    for entry in entries {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to)
+                .with_context(|| format!("copy {} → {}", from.display(), to.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// One-time migration of the legacy global skills tree (`<legacy_base>/skills`,
+/// historically `~/.blazer/memory/skills` in the TUI) into the canonical
+/// `<canonical_base>/skills` (`~/.blazer/skills`).
+///
+/// Guarantees:
+/// - Copies every `<category>/<name>/` skill dir (SKILL.md, stats.json, aux
+///   files) that is not already present at the destination — existing
+///   destination entries always win, nothing is ever overwritten.
+/// - Regenerates the canonical `SKILLS.md` afterwards.
+/// - Removes the legacy `skills/` subtree ONLY when every entry was copied (or
+///   already present) and nothing unrecognized (stray files, skill dirs
+///   without SKILL.md) was seen. Any failure leaves the legacy tree intact, so
+///   the migration is never destructive mid-way.
+/// - Idempotent: a rerun finds the legacy tree gone (or every entry already
+///   present) and does nothing.
+pub fn migrate_global_skills_tree(
+    legacy_base: &Path,
+    canonical_base: &Path,
+) -> Result<SkillsMigration> {
+    let mut out = SkillsMigration::default();
+    let legacy_root = legacy_base.join("skills");
+    if !legacy_root.is_dir() {
+        return Ok(out); // nothing to migrate
+    }
+    let canonical_root = canonical_base.join("skills");
+    if legacy_root == canonical_root {
+        return Ok(out); // same tree — never copy/delete onto itself
+    }
+
+    let mut saw_unexpected = false;
+    let cats = std::fs::read_dir(&legacy_root)
+        .with_context(|| format!("read_dir {}", legacy_root.display()))?;
+    for cat in cats.flatten() {
+        let cat_path = cat.path();
+        if !cat_path.is_dir() {
+            saw_unexpected = true; // stray file — don't delete what we didn't copy
+            continue;
+        }
+        let cat_name = cat.file_name();
+        let names = std::fs::read_dir(&cat_path)
+            .with_context(|| format!("read_dir {}", cat_path.display()))?;
+        for entry in names.flatten() {
+            let skill_dir = entry.path();
+            if !skill_dir.is_dir() || !skill_dir.join("SKILL.md").is_file() {
+                saw_unexpected = true;
+                continue;
+            }
+            let dest = canonical_root.join(&cat_name).join(entry.file_name());
+            if dest.join("SKILL.md").is_file() {
+                out.already_present += 1;
+                continue;
+            }
+            if let Err(e) = copy_dir_recursive(&skill_dir, &dest) {
+                // Drop the partial copy so a rerun doesn't mistake it for a
+                // complete one; the legacy tree stays fully intact.
+                let _ = std::fs::remove_dir_all(&dest);
+                return Err(e.context(format!("migrating skill {}", skill_dir.display())));
+            }
+            out.copied += 1;
+        }
+    }
+
+    regenerate_index(canonical_base)?;
+
+    if !saw_unexpected {
+        std::fs::remove_dir_all(&legacy_root)
+            .with_context(|| format!("remove {}", legacy_root.display()))?;
+        out.removed_legacy = true;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// Serializes tests that point `blazer_dir()` at a tempdir via `BLAZER_HOME`
+    /// (restored on Drop, even on panic) so they never touch the real
+    /// `~/.blazer/skills`. Same pattern as `agent/run_loop.rs`'s guard.
+    static BLAZER_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct BlazerHomeGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        dir: tempfile::TempDir,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl BlazerHomeGuard {
+        fn new() -> Self {
+            let lock = BLAZER_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = tempdir().unwrap();
+            let prev = std::env::var_os("BLAZER_HOME");
+            std::env::set_var("BLAZER_HOME", dir.path());
+            Self {
+                _lock: lock,
+                dir,
+                prev,
+            }
+        }
+
+        fn path(&self) -> &Path {
+            self.dir.path()
+        }
+    }
+
+    impl Drop for BlazerHomeGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var("BLAZER_HOME", v),
+                None => std::env::remove_var("BLAZER_HOME"),
+            }
+        }
+    }
 
     #[test]
     fn write_creates_skill_dir_and_index_line() {
@@ -527,14 +676,15 @@ mod tests {
 
     #[test]
     fn bump_skill_stats_finds_skill_in_global_scope() {
-        let dir = tempdir().unwrap();
-        // Write skill using "global" scope dir directly
-        write_skill_at(dir.path(), "general", "x", "X skill.", "body").unwrap();
-        // Build a fake manifest pointing global base to our temp dir
-        let manifest = serde_json::json!({ "memory": { "global": dir.path() } }).to_string();
+        let home = BlazerHomeGuard::new();
+        // Global skills base is <blazer_dir()> — the manifest's memory.global
+        // dir is deliberately ignored for skills.
+        write_skill_at(home.path(), "general", "x", "X skill.", "body").unwrap();
+        let manifest =
+            serde_json::json!({ "memory": { "global": "/nonexistent/memory/global" } }).to_string();
         bump_skill_stats(Some(&manifest), "x", true).unwrap();
         let s: SkillStats = serde_json::from_str(
-            &std::fs::read_to_string(dir.path().join("skills/general/x/stats.json")).unwrap(),
+            &std::fs::read_to_string(home.path().join("skills/general/x/stats.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(s.successes, 1);
@@ -543,6 +693,7 @@ mod tests {
 
     #[test]
     fn bump_skill_stats_noop_for_unknown_skill() {
+        let _home = BlazerHomeGuard::new(); // hermetic: don't scan the real ~/.blazer
         // Should not error even if the skill doesn't exist
         let result = bump_skill_stats(None, "nonexistent-skill", true);
         assert!(result.is_ok());
@@ -555,6 +706,7 @@ mod tests {
 
     #[test]
     fn build_skills_prompt_none_when_scope_dirs_have_no_skills() {
+        let _home = BlazerHomeGuard::new(); // empty canonical global tree
         let dir = tempdir().unwrap();
         let manifest = serde_json::json!({ "memory": { "global": dir.path() } }).to_string();
         assert!(build_skills_prompt(Some(&manifest)).is_none());
@@ -562,9 +714,10 @@ mod tests {
 
     #[test]
     fn build_skills_prompt_lists_a_global_skill() {
-        let dir = tempdir().unwrap();
-        write_skill_at(dir.path(), "general", "x", "X skill.", "body").unwrap();
-        let manifest = serde_json::json!({ "memory": { "global": dir.path() } }).to_string();
+        let home = BlazerHomeGuard::new();
+        write_skill_at(home.path(), "general", "x", "X skill.", "body").unwrap();
+        // No memory dirs in the manifest: global skills resolve via blazer_dir().
+        let manifest = serde_json::json!({ "memory": {} }).to_string();
 
         let prompt = build_skills_prompt(Some(&manifest)).unwrap();
         assert!(prompt.starts_with("# Available skills"));
@@ -573,12 +726,12 @@ mod tests {
 
     #[test]
     fn build_skills_prompt_merges_global_and_workspace_skills() {
-        let global = tempdir().unwrap();
+        let home = BlazerHomeGuard::new();
         let workspace = tempdir().unwrap();
-        write_skill_at(global.path(), "general", "from-global", "Global skill.", "body").unwrap();
+        write_skill_at(home.path(), "general", "from-global", "Global skill.", "body").unwrap();
         write_skill_at(workspace.path(), "general", "from-workspace", "Workspace skill.", "body").unwrap();
         let manifest = serde_json::json!({
-            "memory": { "global": global.path(), "workspace": workspace.path() }
+            "memory": { "workspace": workspace.path() }
         })
         .to_string();
 
@@ -589,18 +742,175 @@ mod tests {
 
     #[test]
     fn build_skills_prompt_workspace_shadows_global_on_name_collision() {
-        let global = tempdir().unwrap();
+        let home = BlazerHomeGuard::new();
         let workspace = tempdir().unwrap();
-        write_skill_at(global.path(), "general", "shared", "Global version.", "body").unwrap();
+        write_skill_at(home.path(), "general", "shared", "Global version.", "body").unwrap();
         write_skill_at(workspace.path(), "general", "shared", "Workspace version.", "body").unwrap();
         let manifest = serde_json::json!({
-            "memory": { "global": global.path(), "workspace": workspace.path() }
+            "memory": { "workspace": workspace.path() }
         })
         .to_string();
 
         let prompt = build_skills_prompt(Some(&manifest)).unwrap();
         assert!(prompt.contains("- shared — Workspace version."));
         assert!(!prompt.contains("Global version."));
+    }
+
+    #[test]
+    fn global_scope_resolves_to_blazer_dir_not_manifest_memory_global() {
+        let home = BlazerHomeGuard::new();
+        let memory_global = tempdir().unwrap();
+        let manifest =
+            serde_json::json!({ "memory": { "global": memory_global.path() } }).to_string();
+        let base = resolve_skills_base("global", Some(&manifest)).unwrap();
+        assert_eq!(base, home.path());
+        assert_ne!(base, memory_global.path());
+        // Workspace still comes from the manifest.
+        let ws = tempdir().unwrap();
+        let manifest = serde_json::json!({ "memory": { "workspace": ws.path() } }).to_string();
+        assert_eq!(
+            resolve_skills_base("workspace", Some(&manifest)).unwrap(),
+            ws.path()
+        );
+    }
+
+    #[tokio::test]
+    async fn skill_write_global_writes_to_canonical_blazer_dir() {
+        let home = BlazerHomeGuard::new();
+        let memory_global = tempdir().unwrap();
+        let manifest =
+            serde_json::json!({ "memory": { "global": memory_global.path() } }).to_string();
+        let args = serde_json::json!({
+            "name": "Deploy Aura",
+            "category": "ops",
+            "description": "Push the server image to aura.",
+            "body": "## Steps\n1. docker push ...",
+            "scope": "global",
+        });
+        skill_write(&args, Some(&manifest)).await.unwrap();
+        assert!(home.path().join("skills/ops/deploy-server/SKILL.md").is_file());
+        assert!(
+            !memory_global.path().join("skills").exists(),
+            "the manifest memory.global dir must stay untouched"
+        );
+        let index = std::fs::read_to_string(home.path().join("SKILLS.md")).unwrap();
+        assert!(index.contains("- deploy-server — Push the server image to aura."));
+    }
+
+    #[test]
+    fn build_skills_prompt_sees_the_installed_agent_builder_seed() {
+        let home = BlazerHomeGuard::new();
+        // The server installs the seed at <blazer_dir()>/skills — it must be
+        // visible to the agent (this was the bug: the seed was invisible when
+        // global skills resolved under the memory scope dir).
+        ensure_seed_skill_installed(home.path()).unwrap();
+        let manifest = serde_json::json!({ "memory": {} }).to_string();
+        let prompt = build_skills_prompt(Some(&manifest)).unwrap();
+        assert!(prompt.contains("- agent-builder — Designs custom agents"));
+    }
+
+    #[test]
+    fn migration_copies_regenerates_index_and_removes_legacy_tree() {
+        let legacy = tempdir().unwrap();
+        let canonical = tempdir().unwrap();
+        write_skill_at(legacy.path(), "cad", "render-step", "Render step files.", "body").unwrap();
+        write_skill_at(legacy.path(), "ops", "deploy-server", "Deploy to aura.", "body2").unwrap();
+        bump_stats_at(legacy.path(), "render-step", true).unwrap(); // creates stats.json
+        // The rest of the memory scope must be preserved.
+        std::fs::write(legacy.path().join("MEMORY.md"), "# MEMORY.md\n").unwrap();
+
+        let m = migrate_global_skills_tree(legacy.path(), canonical.path()).unwrap();
+        assert_eq!(m.copied, 2);
+        assert_eq!(m.already_present, 0);
+        assert!(m.removed_legacy);
+
+        assert!(canonical.path().join("skills/cad/render-step/SKILL.md").is_file());
+        assert!(canonical.path().join("skills/cad/render-step/stats.json").is_file());
+        assert!(canonical.path().join("skills/ops/deploy-server/SKILL.md").is_file());
+        let index = std::fs::read_to_string(canonical.path().join("SKILLS.md")).unwrap();
+        assert!(index.contains("- render-step — Render step files."));
+        assert!(index.contains("- deploy-server — Deploy to aura."));
+        assert!(!legacy.path().join("skills").exists());
+        assert!(
+            legacy.path().join("MEMORY.md").is_file(),
+            "the rest of the memory scope is preserved"
+        );
+    }
+
+    #[test]
+    fn migration_is_idempotent_on_second_run() {
+        let legacy = tempdir().unwrap();
+        let canonical = tempdir().unwrap();
+        write_skill_at(legacy.path(), "cad", "a", "Skill A.", "body").unwrap();
+        let first = migrate_global_skills_tree(legacy.path(), canonical.path()).unwrap();
+        assert_eq!(first.copied, 1);
+        let second = migrate_global_skills_tree(legacy.path(), canonical.path()).unwrap();
+        assert_eq!(second, SkillsMigration::default()); // legacy tree gone → no-op
+        assert!(canonical.path().join("skills/cad/a/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn migration_never_overwrites_an_existing_destination_skill() {
+        let legacy = tempdir().unwrap();
+        let canonical = tempdir().unwrap();
+        write_skill_at(legacy.path(), "cad", "a", "Legacy version.", "legacy body").unwrap();
+        write_skill_at(canonical.path(), "cad", "a", "Canonical version.", "canonical body")
+            .unwrap();
+
+        let m = migrate_global_skills_tree(legacy.path(), canonical.path()).unwrap();
+        assert_eq!(m.copied, 0);
+        assert_eq!(m.already_present, 1);
+        assert!(m.removed_legacy);
+        let body =
+            std::fs::read_to_string(canonical.path().join("skills/cad/a/SKILL.md")).unwrap();
+        assert!(body.contains("canonical body"));
+        assert!(!legacy.path().join("skills").exists());
+    }
+
+    #[test]
+    fn migration_mid_copy_failure_leaves_legacy_tree_intact() {
+        let legacy = tempdir().unwrap();
+        let canonical = tempdir().unwrap();
+        write_skill_at(legacy.path(), "general", "a", "Skill A.", "body").unwrap();
+        // Block the copy: make the destination category path a regular FILE so
+        // create_dir_all(<canonical>/skills/general/a) fails with NotADirectory.
+        std::fs::create_dir_all(canonical.path().join("skills")).unwrap();
+        std::fs::write(canonical.path().join("skills").join("general"), "not a dir").unwrap();
+
+        let result = migrate_global_skills_tree(legacy.path(), canonical.path());
+        assert!(result.is_err(), "copy must fail, got: {result:?}");
+        assert!(
+            legacy.path().join("skills/general/a/SKILL.md").is_file(),
+            "legacy tree untouched on failure"
+        );
+        assert!(
+            !canonical.path().join("skills/general/a").exists(),
+            "no partial copy left behind"
+        );
+    }
+
+    #[test]
+    fn migration_with_unrecognized_entries_keeps_legacy_tree() {
+        let legacy = tempdir().unwrap();
+        let canonical = tempdir().unwrap();
+        write_skill_at(legacy.path(), "cad", "a", "Skill A.", "body").unwrap();
+        // A stray file the migration did not copy → it must not delete the tree.
+        std::fs::write(legacy.path().join("skills").join(".DS_Store"), "junk").unwrap();
+
+        let m = migrate_global_skills_tree(legacy.path(), canonical.path()).unwrap();
+        assert_eq!(m.copied, 1);
+        assert!(!m.removed_legacy, "unrecognized entry → legacy tree preserved");
+        assert!(legacy.path().join("skills").join(".DS_Store").is_file());
+        assert!(canonical.path().join("skills/cad/a/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn migration_noop_when_no_legacy_tree() {
+        let legacy = tempdir().unwrap();
+        let canonical = tempdir().unwrap();
+        let m = migrate_global_skills_tree(legacy.path(), canonical.path()).unwrap();
+        assert_eq!(m, SkillsMigration::default());
+        assert!(!canonical.path().join("skills").exists());
     }
 
     #[test]

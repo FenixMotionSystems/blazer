@@ -8,6 +8,9 @@ pub async fn run_app<B: Backend>(
 where
     B::Error: Send + Sync + 'static,
 {
+    // One-time, idempotent: move legacy ~/.blazer/memory/skills → ~/.blazer/skills.
+    migrate_legacy_global_skills();
+
     let mut app = App::new();
 
     // Resume a previous session if requested via --resume <id>

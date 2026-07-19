@@ -766,7 +766,7 @@ async fn main() -> Result<()> {
     });
 
     // Idempotently install the baked agent-builder seed skill
-    let base = dirs::home_dir().unwrap_or_default().join(".blazer");
+    let base = blazer_core::blazer_dir();
     if let Err(e) = blazer_core::tools::skills::ensure_seed_skill_installed(&base) {
         tracing::warn!("Failed to ensure seed skill is installed: {}", e);
     }
@@ -776,7 +776,7 @@ async fn main() -> Result<()> {
     if config.agent.skills_audit_interval_hours > 0 {
         let interval_hours = config.agent.skills_audit_interval_hours;
         tokio::spawn(async move {
-            let base = dirs::home_dir().unwrap_or_default().join(".blazer");
+            let base = blazer_core::blazer_dir();
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(interval_hours * 3600)).await;
                 match blazer_core::tools::skills_audit::audit_skills(&base).await {
@@ -2525,7 +2525,7 @@ async fn handle_client_message(
             }
 
             if builder_mode {
-                let base_dir = dirs::home_dir().unwrap_or_default().join(".blazer");
+                let base_dir = blazer_core::blazer_dir();
                 let skill_body = blazer_core::tools::skills::agent_builder_skill_body(&base_dir)
                     .unwrap_or_else(|| "".to_string());
                 let draft_json = agent_draft
