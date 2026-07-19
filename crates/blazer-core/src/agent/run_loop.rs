@@ -27,6 +27,12 @@ impl Agent {
         let mut last_call_output_tokens: u64 = 0;
         let mut last_finish_reason: Option<String> = None;
         let mut thinking_only_retries: usize = 0;
+        // Output-limit truncation guards (finish_reason=length): one counter
+        // for the no-tool-calls continuation note, one flag so the tool-results
+        // note goes out at most once. Both reset per run — i.e. per new user
+        // input — since they are locals of this function.
+        let mut truncation_retries: usize = 0;
+        let mut truncation_note_added = false;
         let mut overflow_retries: u32 = 0;
         let native = matches!(self.tool_mode, blazer_common::llm::ToolMode::Native);
 
@@ -428,6 +434,10 @@ impl Agent {
                     && (internal_only || announced_action)
                     && (!full_thinking.trim().is_empty() || !full_response.trim().is_empty())
                     && thinking_only_retries < 2
+                    // A reply cut by the output token limit (finish_reason=length)
+                    // is NOT prose-without-action: skip this nudge and let the
+                    // truncation continuation below handle it.
+                    && last_finish_reason.as_deref() != Some("length")
                 {
                     thinking_only_retries += 1;
                     let note = if announced_action {
@@ -491,6 +501,30 @@ impl Agent {
                         full_response.clone(),
                         effective_native_calls.clone(),
                     ));
+                }
+
+                // 4b. Output-limit truncation: a non-empty reply with NO tool
+                // calls that ended on finish_reason=length was cut mid-answer —
+                // inject a note and keep the loop alive instead of ending the
+                // turn on half a response. This runs AFTER persisting the
+                // partial assistant turn above so the model sees exactly where
+                // its own text stopped, and it is a different case from the
+                // announced-action/thinking-only nudge (which yields to this
+                // path when finish_reason=length).
+                if should_continue_after_truncation(
+                    last_finish_reason.as_deref(),
+                    !tool_calls.is_empty(),
+                    full_response.trim().is_empty(),
+                    truncation_retries,
+                ) {
+                    truncation_retries += 1;
+                    self.history
+                        .push(ChatMessage::text("user", TRUNCATED_OUTPUT_CONTINUE_NOTE));
+                    if native {
+                        self.native_turn_tail
+                            .push(ChatMessage::text("user", TRUNCATED_OUTPUT_CONTINUE_NOTE));
+                    }
+                    continue;
                 }
 
                 // 5. Parse tool calls
@@ -921,7 +955,10 @@ impl Agent {
                         }
                     } else if matches!(
                         tool_type,
-                        ToolType::PlanList | ToolType::PlanRead | ToolType::PlanWrite
+                        ToolType::PlanList
+                            | ToolType::PlanRead
+                            | ToolType::PlanWrite
+                            | ToolType::PlanEdit
                     ) {
                         match self.execute_plan_tool(tool_type.clone(), &call.arguments) {
                             Ok(res) => res,
@@ -1331,6 +1368,17 @@ impl Agent {
                 }
 
                 // 7. Feed tool results back to model.
+                // If the stream that produced these tool calls was cut by the
+                // output token limit (finish_reason=length), warn ONCE per turn:
+                // long content the model was writing (plans, file bodies) may
+                // have been stored truncated — it must verify and resume.
+                if let Some(note) = truncation_note_for_tool_results(
+                    last_finish_reason.as_deref(),
+                    truncation_note_added,
+                ) {
+                    truncation_note_added = true;
+                    tool_results_block.push_str(note);
+                }
                 // Extract image paths from tool results (e.g. screenshot) so they
                 // reach vision models as proper image content blocks, not raw base64 text.
                 let (clean_block, tool_images) = extract_tool_result_images(&tool_results_block);

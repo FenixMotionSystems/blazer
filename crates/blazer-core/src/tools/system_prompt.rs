@@ -146,6 +146,7 @@ fn should_expose_in_prompt(
             | ToolType::PlanList
             | ToolType::PlanRead
             | ToolType::PlanWrite
+            | ToolType::PlanEdit
             | ToolType::SubAgent
             | ToolType::SubAgentInject
             | ToolType::SwarmSpawn
@@ -182,6 +183,7 @@ fn should_expose_in_prompt(
                     | ToolType::SuperShellListExecutions
                     | ToolType::SuperShellKill
                     | ToolType::PlanWrite
+                    | ToolType::PlanEdit
             ))
 }
 
@@ -331,6 +333,34 @@ Rules for `canvas_edit`:
         ""
     };
     let specialized_tool_guides = specialized_tool_guides(&tool_list);
+    // Plan-mode file tools: teach the skeleton-then-expand workflow so long
+    // plans are not silently truncated by the output token limit.
+    let plan_rules = if tool_list
+        .iter()
+        .any(|t| matches!(t, ToolType::PlanWrite | ToolType::PlanEdit))
+    {
+        r#"
+## Plan files
+- For long plans: write the skeleton with plan_write, then expand section by section with plan_edit. Never dump a whole long plan in a single call — output limits can silently truncate it.
+"#
+    } else {
+        ""
+    };
+    // Only when the parent can actually spawn: push a subagent-first workflow.
+    let delegation_rules = if tool_list
+        .iter()
+        .any(|t| matches!(t, ToolType::SubAgent | ToolType::SwarmSpawn))
+    {
+        r#"
+## Delegation
+You are the parent agent — work subagent-first to keep your own context small.
+- Delegate broad exploration (type=investigate/explore), plan generation (type=plan), implementation (type=build/execute), and review (type=review) to a `sub_agent` instead of doing it all yourself.
+- For a full team, use ONE `swarm_spawn` batch call (members array) rather than spawning members one by one.
+- Members stay reachable after their turn ends: relaunch them with fresh instructions via `sub_agent_inject` / `swarm_message` — never spawn a duplicate for follow-up work.
+"#
+    } else {
+        ""
+    };
     let tools = tool_list
         .iter()
         .map(ToolType::prompt_description)
@@ -413,7 +443,8 @@ Current local date: {today}
 {final_reminder}
 {canvas_rules}
 {specialized_tool_guides}
-
+{plan_rules}
+{delegation_rules}
 ## Artifact and output rules (server/web surface only)
 - These rules apply when `host_capabilities` confirms a server-managed sandbox (web or blazer-remote surface). Skip them for local surfaces (TUI, FenixPad).
 - **Always verify before publishing.** Before calling `artifact_publish`, confirm the output is correct.
@@ -615,6 +646,51 @@ mod tests {
         assert!(should_expose_in_prompt(&ToolType::SwarmAdd, None, None));
         assert!(should_expose_in_prompt(&ToolType::SwarmMessage, None, None));
         assert!(should_expose_in_prompt(&ToolType::SwitchMode, None, None));
+    }
+
+    #[test]
+    fn plan_edit_exposed_in_prompt_but_hidden_from_web() {
+        // Same exposure as plan_write: visible on local surfaces, hidden on web.
+        assert!(should_expose_in_prompt(&ToolType::PlanEdit, None, None));
+        assert!(!should_expose_in_prompt(
+            &ToolType::PlanEdit,
+            Some("web"),
+            None
+        ));
+        assert!(!should_expose_in_prompt(
+            &ToolType::PlanWrite,
+            Some("web"),
+            None
+        ));
+    }
+
+    #[test]
+    fn long_plan_guidance_shown_only_with_plan_tools() {
+        let with = build_tool_definitions(
+            None,
+            &[ToolType::ReadFile, ToolType::PlanWrite, ToolType::PlanEdit],
+        );
+        assert!(with.contains("## Plan files"));
+        assert!(with.contains("For long plans: write the skeleton with plan_write, then expand section by section with plan_edit."));
+        assert!(with.contains("output limits can silently truncate it"));
+        let without = build_tool_definitions(None, &[ToolType::ReadFile]);
+        assert!(!without.contains("## Plan files"));
+        assert!(!without.contains("For long plans"));
+    }
+
+    #[test]
+    fn delegation_section_shown_only_with_subagent_or_swarm_spawn() {
+        let base = build_tool_definitions(None, &[ToolType::ReadFile]);
+        assert!(!base.contains("## Delegation"));
+
+        let with_sub = build_tool_definitions(None, &[ToolType::ReadFile, ToolType::SubAgent]);
+        assert!(with_sub.contains("## Delegation"));
+        assert!(with_sub.contains("sub_agent_inject"));
+        assert!(with_sub.contains("swarm_spawn"));
+
+        let with_swarm = build_tool_definitions(None, &[ToolType::ReadFile, ToolType::SwarmSpawn]);
+        assert!(with_swarm.contains("## Delegation"));
+        assert!(with_swarm.contains("never spawn a duplicate"));
     }
 
     #[test]

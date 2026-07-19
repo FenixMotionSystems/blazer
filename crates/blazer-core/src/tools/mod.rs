@@ -890,9 +890,11 @@ impl ToolExecutor {
             )),
 
             // Plan tools — handled by agent orchestrator (workspace .md files)
-            ToolType::PlanList | ToolType::PlanRead | ToolType::PlanWrite => Err(anyhow::anyhow!(
-                "Plan tools must be handled by the agent orchestrator"
-            )),
+            ToolType::PlanList | ToolType::PlanRead | ToolType::PlanWrite | ToolType::PlanEdit => {
+                Err(anyhow::anyhow!(
+                    "Plan tools must be handled by the agent orchestrator"
+                ))
+            }
 
             // Memory tools
             ToolType::MemoryIndex => {

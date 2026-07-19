@@ -46,6 +46,58 @@ pub(super) fn turn_paused_notice() -> String {
     "Reached this turn's limit (context nearly full). Send a message to continue.".to_string()
 }
 
+// =============================================================================
+// Output-limit truncation (finish_reason=length)
+// =============================================================================
+
+/// Note appended ONCE per turn to the tool-results block when the stream that
+/// produced the tool calls ended with finish_reason=length: long content the
+/// model was writing (plans, file bodies) may have been silently truncated by
+/// the output token limit, so it must verify what landed and resume.
+pub(super) const TRUNCATED_OUTPUT_TOOL_RESULTS_NOTE: &str = "\n[System note: your previous response hit the output token limit (finish_reason=length). Content you were writing may be TRUNCATED — verify (plan_read/read_file) and continue exactly where it stopped.]\n";
+
+/// User-message note injected (up to MAX_TRUNCATION_RETRIES per turn) when a
+/// response WITHOUT tool calls was cut off by the output token limit — the
+/// turn must not end on half an answer.
+pub(super) const TRUNCATED_OUTPUT_CONTINUE_NOTE: &str = "[System note: your previous response hit the output token limit (finish_reason=length) and was cut off. Continue exactly where you stopped — do not restart or repeat what you already wrote.]";
+
+/// Cap on consecutive truncation continuations per turn: without it a model
+/// stuck against the output limit would loop forever.
+pub(super) const MAX_TRUNCATION_RETRIES: usize = 2;
+
+/// Whether to append the truncation note to this iteration's tool-results
+/// block: only when the stream was cut by the output limit
+/// (finish_reason=length — NOT null/"stop"/"tool_calls") and the note has not
+/// been sent yet this turn. Pure — unit-tested.
+pub(super) fn truncation_note_for_tool_results(
+    finish_reason: Option<&str>,
+    note_already_added: bool,
+) -> Option<&'static str> {
+    if !note_already_added && finish_reason == Some("length") {
+        Some(TRUNCATED_OUTPUT_TOOL_RESULTS_NOTE)
+    } else {
+        None
+    }
+}
+
+/// Whether to inject the "continue exactly where you stopped" note and keep
+/// the loop alive: a non-empty reply with NO tool calls that ended because of
+/// the output token limit, up to MAX_TRUNCATION_RETRIES per turn. Distinct
+/// from the announced-action / thinking-only nudge: that one covers
+/// prose-without-action; this covers a response cut by the limit. Pure —
+/// unit-tested.
+pub(super) fn should_continue_after_truncation(
+    finish_reason: Option<&str>,
+    has_tool_calls: bool,
+    response_is_empty: bool,
+    retries_so_far: usize,
+) -> bool {
+    !has_tool_calls
+        && finish_reason == Some("length")
+        && !response_is_empty
+        && retries_so_far < MAX_TRUNCATION_RETRIES
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,5 +203,75 @@ mod tests {
         assert!(runner_backed(Some(
             "{\"workspace\":{\"runner\":{\"workspaceId\":\"x\"}}}"
         )));
+    }
+
+    #[test]
+    fn truncation_note_fires_only_on_length_and_only_once() {
+        // The one case that must fire.
+        assert_eq!(
+            truncation_note_for_tool_results(Some("length"), false),
+            Some(TRUNCATED_OUTPUT_TOOL_RESULTS_NOTE)
+        );
+        // Already sent this turn → never twice.
+        assert_eq!(truncation_note_for_tool_results(Some("length"), true), None);
+        // Normal finishes must NOT trigger the warning.
+        assert_eq!(truncation_note_for_tool_results(None, false), None);
+        assert_eq!(truncation_note_for_tool_results(Some("stop"), false), None);
+        assert_eq!(
+            truncation_note_for_tool_results(Some("tool_calls"), false),
+            None
+        );
+    }
+
+    #[test]
+    fn truncation_continue_only_for_empty_toolcall_cut_replies() {
+        // Fires: no tool calls, non-empty reply, cut by the limit.
+        assert!(should_continue_after_truncation(
+            Some("length"),
+            false,
+            false,
+            0
+        ));
+        // Tool calls in flight → the tool-results note path owns the warning.
+        assert!(!should_continue_after_truncation(
+            Some("length"),
+            true,
+            false,
+            0
+        ));
+        // Empty reply → nothing to continue.
+        assert!(!should_continue_after_truncation(
+            Some("length"),
+            false,
+            true,
+            0
+        ));
+        // stop / tool_calls / null finish reasons never trigger it.
+        assert!(!should_continue_after_truncation(
+            Some("stop"),
+            false,
+            false,
+            0
+        ));
+        assert!(!should_continue_after_truncation(
+            Some("tool_calls"),
+            false,
+            false,
+            0
+        ));
+        assert!(!should_continue_after_truncation(None, false, false, 0));
+        // Capped at MAX_TRUNCATION_RETRIES per turn.
+        assert!(should_continue_after_truncation(
+            Some("length"),
+            false,
+            false,
+            MAX_TRUNCATION_RETRIES - 1
+        ));
+        assert!(!should_continue_after_truncation(
+            Some("length"),
+            false,
+            false,
+            MAX_TRUNCATION_RETRIES
+        ));
     }
 }

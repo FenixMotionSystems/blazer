@@ -159,6 +159,8 @@ pub enum ToolType {
     PlanRead,
     /// Create or overwrite a plan file (upsert by title slug).
     PlanWrite,
+    /// Edit an existing plan file by exact string replacement.
+    PlanEdit,
 
     // --- Memory ---
     /// Build a JSON index of memory files (headers + line ranges) for a given scope.
@@ -362,6 +364,7 @@ impl ToolType {
             Self::PlanList => "plan_list",
             Self::PlanRead => "plan_read",
             Self::PlanWrite => "plan_write",
+            Self::PlanEdit => "plan_edit",
             Self::MemoryIndex => "memory_index",
             Self::MemoryRead => "memory_read",
             Self::MemorySave => "memory_save",
@@ -464,6 +467,7 @@ impl ToolType {
             "plan_list" | "PlanList" => Some(Self::PlanList),
             "plan_read" | "PlanRead" => Some(Self::PlanRead),
             "plan_write" | "PlanWrite" => Some(Self::PlanWrite),
+            "plan_edit" | "PlanEdit" => Some(Self::PlanEdit),
             "memory_index" | "MemoryIndex" => Some(Self::MemoryIndex),
             "memory_read" | "MemoryRead" => Some(Self::MemoryRead),
             "memory_save" | "MemorySave" => Some(Self::MemorySave),
@@ -580,6 +584,7 @@ impl ToolType {
             Self::PlanList => "List all plan files in the workspace plans directory",
             Self::PlanRead => "Read the full content of a specific plan file by filename",
             Self::PlanWrite => "Create or overwrite a plan file (upsert by title slug). Only available in plan mode.",
+            Self::PlanEdit => "Edit an existing plan file by exact string replacement (old_string must match exactly once). Only available in plan mode.",
             Self::MemoryIndex => "Build a JSON index of memory files with section headers and line ranges for a scope",
             Self::MemoryRead => "Read a memory file, optionally scoped to a specific section by header text",
             Self::MemorySave => "Write or update a markdown file in a memory scope (workspace / platform / global)",
@@ -675,6 +680,7 @@ impl ToolType {
             Self::PlanList => "📋",
             Self::PlanRead => "📄",
             Self::PlanWrite => "📝",
+            Self::PlanEdit => "✏️",
             Self::MemoryIndex => "🗃",
             Self::MemoryRead => "🧠",
             Self::MemorySave => "💾",
@@ -886,6 +892,7 @@ impl ToolType {
             Self::PlanList,
             Self::PlanRead,
             Self::PlanWrite,
+            Self::PlanEdit,
             Self::HostCapabilities,
             Self::ToolSearch,
             Self::MemoryIndex,
@@ -1642,6 +1649,29 @@ impl ToolType {
                     }
                 },
                 "required": ["title", "content"]
+            }),
+
+            Self::PlanEdit => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "filename": {
+                        "type": "string",
+                        "description": "Filename of the plan to edit (with or without .md extension). Plain name only — no paths."
+                    },
+                    "old_string": {
+                        "type": "string",
+                        "description": "Exact string to find and replace, copied verbatim from a prior plan_read. Must match EXACTLY ONE place in the plan: if the text repeats, include enough surrounding lines so old_string is unique — otherwise the edit is refused."
+                    },
+                    "new_string": {
+                        "type": "string",
+                        "description": "Replacement string. Must be different from old_string."
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Short human-readable sentence explaining what this edit does and why (shown to the user in the UI)."
+                    }
+                },
+                "required": ["filename", "old_string", "new_string"]
             }),
 
             Self::McpCall => serde_json::json!({
@@ -2758,6 +2788,7 @@ impl ToolType {
             Self::PlanList => "",
             Self::PlanRead => "filename: str",
             Self::PlanWrite => "title: str, content: str",
+            Self::PlanEdit => "filename: str, old_string: str, new_string: str, description?: str",
             Self::McpCall => "server_name: str, tool_name: str, arguments?: object",
             Self::HostCapabilities => "topic?: str",
             Self::ToolSearch => "query?: str, include_schema?: bool",
@@ -2853,6 +2884,7 @@ impl ToolType {
             Self::PlanList => "(no params)",
             Self::PlanRead => "filename: str",
             Self::PlanWrite => "title: str, content: str",
+            Self::PlanEdit => "filename: str, old_string: str, new_string: str, description?: str",
             Self::McpCall => "server_name: str, tool_name: str, arguments?: object",
             Self::HostCapabilities => "topic?: str",
             Self::ToolSearch => "query?: str, max_results?: int, include_schema?: bool",
@@ -3247,6 +3279,39 @@ mod tests {
         assert!(props.contains_key("soft_criteria"));
         let required = schema["required"].as_array().unwrap();
         assert!(required.iter().any(|v| v == "objective"));
+    }
+
+    #[test]
+    fn plan_edit_tool_roundtrips() {
+        assert_eq!(ToolType::PlanEdit.name(), "plan_edit");
+        assert_eq!(ToolType::from_name("plan_edit"), Some(ToolType::PlanEdit));
+        assert_eq!(ToolType::from_name("PlanEdit"), Some(ToolType::PlanEdit));
+        let t: ToolType = serde_json::from_str("\"plan_edit\"").unwrap();
+        assert_eq!(t, ToolType::PlanEdit);
+        // Same classification as plan_write: it mutates a plan file (not
+        // read-only) but is not globally destructive — plan mode's allow-list
+        // is what gates it.
+        assert!(!ToolType::PlanEdit.is_read_only());
+        assert!(!ToolType::PlanEdit.is_destructive());
+        assert!(ToolType::all().contains(&ToolType::PlanEdit));
+        assert!(AppToolConfig::tui()
+            .enabled_tools
+            .contains(&ToolType::PlanEdit));
+        assert!(AppToolConfig::editor()
+            .enabled_tools
+            .contains(&ToolType::PlanEdit));
+        let schema = ToolType::PlanEdit.parameters_schema();
+        let props = schema["properties"].as_object().unwrap();
+        for key in ["filename", "old_string", "new_string", "description"] {
+            assert!(props.contains_key(key), "plan_edit schema missing '{key}'");
+        }
+        let required = schema["required"].as_array().unwrap();
+        for key in ["filename", "old_string", "new_string"] {
+            assert!(
+                required.iter().any(|v| v == key),
+                "plan_edit schema must require '{key}'"
+            );
+        }
     }
 }
 
@@ -3703,6 +3768,7 @@ impl AppToolConfig {
                 ToolType::PlanList,
                 ToolType::PlanRead,
                 ToolType::PlanWrite,
+                ToolType::PlanEdit,
                 ToolType::MemoryIndex,
                 ToolType::MemoryRead,
                 ToolType::MemorySave,
@@ -3784,6 +3850,7 @@ impl AppToolConfig {
                 ToolType::PlanList,
                 ToolType::PlanRead,
                 ToolType::PlanWrite,
+                ToolType::PlanEdit,
                 // Editor-specific tools would go here (EditorControl, etc.)
             ],
             auto_approve: vec![

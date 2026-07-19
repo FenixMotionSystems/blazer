@@ -6,7 +6,8 @@ mod goal;
 mod goal_judge_test_support;
 use doom_loop::{
     batch_signature, is_doom_loop, push_signature, runner_backed, should_auto_continue_after_cap,
-    turn_paused_notice,
+    should_continue_after_truncation, truncation_note_for_tool_results, turn_paused_notice,
+    TRUNCATED_OUTPUT_CONTINUE_NOTE,
 };
 mod thinking_parser;
 use thinking_parser::ThinkingParser;
@@ -284,6 +285,7 @@ fn allows_tool_without_host_approval_pure(
                 | ToolType::PlanList
                 | ToolType::PlanRead
                 | ToolType::PlanWrite
+                | ToolType::PlanEdit
                 // Peer-to-peer messaging has no filesystem/execution side
                 // effects — explorer-type swarm members need it to report
                 // findings back without losing their read-only guarantee.
@@ -473,7 +475,8 @@ impl Agent {
             PermissionMode::Plan => concat!(
                 "## Permission mode: plan\n",
                 "Read-only inspection tools are available: read_file, list_dir, grep, glob, tool_search, host_capabilities, memory_index, memory_read, skill_index, skill_read, ask_user.\n",
-                "Plan tools are available: plan_list, plan_read, plan_write. Use plan_write to record your plan.\n",
+                "Plan tools are available: plan_list, plan_read, plan_write, plan_edit. Use plan_write to record your plan.\n",
+                "For long plans: write the skeleton with plan_write, then expand section by section with plan_edit. Never dump a whole long plan in a single call — output limits can silently truncate it.\n",
                 "If you're a swarm member, swarm_message is also available — reporting findings to a peer agent is fine in read-only mode.\n",
                 "Do NOT attempt write_file, edit_file, bash, git, workspace_exec, or any destructive tool — they will be blocked.\n",
                 "Your job is to inspect, analyze, and write a concrete plan using plan_write."
@@ -947,38 +950,14 @@ impl Agent {
                     .get("content")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("plan_write requires 'content'"))?;
-                let slug = title
-                    .chars()
-                    .map(|ch| {
-                        if ch.is_ascii_alphanumeric() {
-                            ch.to_ascii_lowercase()
-                        } else {
-                            '-'
-                        }
-                    })
-                    .collect::<String>();
-                let slug = slug
-                    .split('-')
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("-");
-                let slug = if slug.is_empty() {
-                    "plan".to_string()
-                } else {
-                    slug
-                };
-                let slug = if slug.len() > 80 {
-                    crate::char_safe_prefix(&slug, 80).to_string()
-                } else {
-                    slug
-                };
-                let filename = format!("{}.md", slug);
+                let filename = format!("{}.md", plan_slug(title));
                 let path = self.plans_dir.join(&filename);
                 std::fs::write(&path, content)?;
                 // Echo the plan back: the result doubles as the model's own copy
                 // of what was stored (and surfaces in the UI's tool detail).
                 Ok(format!("Plan written to {}\n\n{}", filename, content))
             }
+            ToolType::PlanEdit => execute_plan_edit(&self.plans_dir, args),
             _ => Err(anyhow::anyhow!(
                 "Unsupported plan tool {}",
                 tool_type.name()
@@ -2594,6 +2573,153 @@ impl Agent {
     }
 }
 
+/// Slug used for plan filenames — shared by plan_write (from the title) and
+/// plan_edit (from the requested filename) so both always resolve the same
+/// file. Lowercase ascii-alphanumeric runs joined by single dashes, "plan"
+/// fallback, capped at 80 chars. Extracted verbatim from the original
+/// plan_write inline logic.
+fn plan_slug(raw: &str) -> String {
+    let slug = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    let slug = slug
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let slug = if slug.is_empty() {
+        "plan".to_string()
+    } else {
+        slug
+    };
+    if slug.len() > 80 {
+        crate::char_safe_prefix(&slug, 80).to_string()
+    } else {
+        slug
+    }
+}
+
+/// plan_edit handler: replace exactly one occurrence of `old_string` inside an
+/// existing plan file. The filename is normalized like plan_write's title slug
+/// and ALWAYS resolves inside `plans_dir` — anything with path separators,
+/// `..`, or an absolute path is rejected outright, and names with an extension
+/// other than `.md` are refused, so the tool stays strictly limited to plan
+/// files. Free function (not a method) so the unit tests exercise it against
+/// plain tempdirs without building an Agent.
+pub(crate) fn execute_plan_edit(
+    plans_dir: &std::path::Path,
+    args: &serde_json::Value,
+) -> anyhow::Result<String> {
+    let raw = args
+        .get("filename")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("plan_edit requires 'filename'"))?;
+    if raw.contains("..")
+        || raw.contains('/')
+        || raw.contains('\\')
+        || std::path::Path::new(raw).is_absolute()
+    {
+        anyhow::bail!(
+            "plan_edit only edits plan files inside the plans directory — paths, '..', and absolute names are not allowed (got '{}'). Use plan_list to see available plans.",
+            raw
+        );
+    }
+    let stem = raw.strip_suffix(".md").unwrap_or(raw);
+    if stem.is_empty() || stem.contains('.') {
+        anyhow::bail!(
+            "'{}' is not a markdown plan file. plan_edit only edits .md plans in the plans directory — use plan_list to see them.",
+            raw
+        );
+    }
+    let filename = format!("{}.md", plan_slug(stem));
+    let path = plans_dir.join(&filename);
+    if !path.exists() {
+        anyhow::bail!(
+            "Plan '{}' not found. Use plan_list to see available plans.",
+            filename
+        );
+    }
+    let old_string = args
+        .get("old_string")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("plan_edit requires a non-empty 'old_string'"))?;
+    let new_string = args
+        .get("new_string")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("plan_edit requires 'new_string'"))?;
+    if old_string == new_string {
+        anyhow::bail!("'new_string' must be different from 'old_string'");
+    }
+
+    let content = std::fs::read_to_string(&path)?;
+    let occurrences = content.matches(old_string).count();
+    if occurrences == 0 {
+        anyhow::bail!(
+            "old_string not found in plan '{}'. Read the current content with plan_read and copy the exact text (whitespace included) into old_string.",
+            filename
+        );
+    }
+    if occurrences > 1 {
+        // Same contract as edit_file: never guess which occurrence to change.
+        anyhow::bail!(
+            "old_string appears {} times in plan '{}'. To edit ONE occurrence, extend old_string with enough surrounding lines (context above and/or below) to make it match uniquely.",
+            occurrences,
+            filename
+        );
+    }
+
+    let offset = content.find(old_string).expect("exactly one occurrence");
+    let updated = format!(
+        "{}{}{}",
+        &content[..offset],
+        new_string,
+        &content[offset + old_string.len()..]
+    );
+    std::fs::write(&path, &updated)?;
+
+    // Confirmation + the updated fragment with a few lines of context, so the
+    // model can verify the edit landed where intended without a full plan_read.
+    let lines: Vec<&str> = updated.lines().collect();
+    let frag_start = offset;
+    let frag_end = offset + new_string.len();
+    let mut byte_pos = 0usize;
+    let mut first_match_line = None;
+    let mut last_match_line = None;
+    for (i, line) in lines.iter().enumerate() {
+        let line_start = byte_pos;
+        let line_end = byte_pos + line.len();
+        if line_end >= frag_start && line_start <= frag_end {
+            if first_match_line.is_none() {
+                first_match_line = Some(i);
+            }
+            last_match_line = Some(i);
+        }
+        byte_pos = line_end + 1; // account for the '\n'
+    }
+    const CONTEXT_LINES: usize = 3;
+    let first = first_match_line.unwrap_or(0).saturating_sub(CONTEXT_LINES);
+    let last = (last_match_line.unwrap_or(0) + CONTEXT_LINES).min(lines.len().saturating_sub(1));
+    let fragment = lines[first..=last].join("\n");
+
+    Ok(format!(
+        "Plan '{}' updated (replaced {} chars with {} chars).\n\nUpdated section with context:\n\n{}",
+        filename,
+        old_string.len(),
+        new_string.len(),
+        fragment
+    ))
+}
+
 /// Existing plan titles/filenames for a workspace, one line per plan,
 /// sorted. `None` when there are no plans — callers skip injecting an empty
 /// section rather than showing a "no plans" line in every system prompt.
@@ -2758,6 +2884,123 @@ mod plans_prompt_tests {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(dir.path().join("notes.txt"), "# Not a plan").unwrap();
         assert!(build_plans_prompt(dir.path()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod plan_edit_tests {
+    use super::execute_plan_edit;
+
+    fn args(filename: &str, old: &str, new: &str) -> serde_json::Value {
+        serde_json::json!({
+            "filename": filename,
+            "old_string": old,
+            "new_string": new,
+            "description": "test edit",
+        })
+    }
+
+    #[test]
+    fn replaces_exactly_one_occurrence() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("roadmap.md"),
+            "# Plan\n\nstep one\n\nstep two\n",
+        )
+        .unwrap();
+
+        // Filename works with or without the .md extension.
+        let out = execute_plan_edit(dir.path(), &args("roadmap", "step one", "step uno"))
+            .expect("edit succeeds");
+        assert!(
+            out.contains("roadmap.md"),
+            "confirmation names the file: {out}"
+        );
+        // The confirmation echoes the updated fragment with context lines.
+        assert!(out.contains("step uno"), "fragment shows the edit: {out}");
+        assert!(out.contains("step two"), "fragment keeps context: {out}");
+
+        let content = std::fs::read_to_string(dir.path().join("roadmap.md")).unwrap();
+        assert!(content.contains("step uno"));
+        assert!(content.contains("step two"));
+        assert!(!content.contains("step one"));
+    }
+
+    #[test]
+    fn errors_when_old_string_is_absent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("roadmap.md"), "# Plan\n\nbody\n").unwrap();
+        let err = execute_plan_edit(dir.path(), &args("roadmap.md", "missing text", "x"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not found"), "unexpected error: {err}");
+        assert!(err.contains("plan_read"), "must guide to plan_read: {err}");
+        // File untouched.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("roadmap.md")).unwrap(),
+            "# Plan\n\nbody\n"
+        );
+    }
+
+    #[test]
+    fn errors_when_old_string_matches_multiple_times() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("dup.md"), "repeat\n\nrepeat\n").unwrap();
+        let err = execute_plan_edit(dir.path(), &args("dup", "repeat", "x"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2 times"), "unexpected error: {err}");
+        assert!(err.contains("context"), "must ask for more context: {err}");
+        // File untouched.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("dup.md")).unwrap(),
+            "repeat\n\nrepeat\n"
+        );
+    }
+
+    #[test]
+    fn rejects_traversal_separators_and_absolute_paths() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("real.md"), "body").unwrap();
+        for bad in ["../outside", "..", "a/b", "a\\b", "/abs/path", "..\\up"] {
+            let err = execute_plan_edit(dir.path(), &args(bad, "body", "x"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("plans directory"),
+                "'{bad}' must be rejected as a path: {err}"
+            );
+        }
+        // The real plan is untouched.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("real.md")).unwrap(),
+            "body"
+        );
+    }
+
+    #[test]
+    fn rejects_non_markdown_filenames() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // Even a .txt file that exists on disk must be refused.
+        std::fs::write(dir.path().join("notes.txt"), "body").unwrap();
+        let err = execute_plan_edit(dir.path(), &args("notes.txt", "body", "x"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("markdown"), "unexpected error: {err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+            "body"
+        );
+    }
+
+    #[test]
+    fn errors_when_plan_does_not_exist() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let err = execute_plan_edit(dir.path(), &args("ghost", "a", "b"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not found"), "unexpected error: {err}");
+        assert!(err.contains("plan_list"), "must suggest plan_list: {err}");
     }
 }
 
@@ -3294,6 +3537,29 @@ mod approval_gating_tests {
             /* is_web_surface */ false,
             /* auto_approve_read_only */ false,
         ));
+    }
+
+    // plan_edit is the plan-mode counterpart of edit_file: like plan_write it
+    // only touches .md files inside the session/workspace plans directory, so
+    // it belongs in Plan mode's allow-list right next to it.
+    #[test]
+    fn plan_edit_does_not_require_approval_in_plan_mode() {
+        assert!(allows_tool_without_host_approval_pure(
+            &ToolType::PlanEdit,
+            &PermissionMode::Plan,
+            /* is_web_surface */ false,
+            /* auto_approve_read_only */ false,
+        ));
+    }
+
+    #[test]
+    fn plan_mode_prompt_mentions_plan_edit_and_long_plan_guidance() {
+        let prompt = Agent::permission_mode_system_prompt(&PermissionMode::Plan);
+        assert!(prompt.contains("plan_edit"));
+        assert!(prompt.contains(
+            "For long plans: write the skeleton with plan_write, then expand section by section with plan_edit."
+        ));
+        assert!(prompt.contains("output limits can silently truncate it"));
     }
 
     #[test]
