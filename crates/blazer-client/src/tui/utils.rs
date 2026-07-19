@@ -147,7 +147,15 @@ pub fn build_goal_activation_message(objective: &str) -> String {
 
 pub const READ_ONLY_TOOL_PREVIEW_LINES: usize = 32;
 pub const GENERIC_TOOL_PREVIEW_LINES: usize = 8;
-pub const COMPACTION_RESPONSE_MAX_TOKENS: u32 = 1_800;
+/// Output budget for the compaction summary. A dense 3-section summary
+/// (`<BRIEF>`/`<EVENTS>`/`<CURRENT_STATE>`) fits comfortably here. The old flat
+/// 1_800 truncated the model mid-summary — it filled `<BRIEF>` then ran out of
+/// tokens, leaving EVENTS and CURRENT_STATE empty. A summary is bounded by
+/// nature, so a fixed cap is fine (unlike per-turn max_tokens, which must scale
+/// with the model). TODO: once per-model output limits reach the client (the
+/// models.dev `limit.output` plumbing), make this `min(model_output, this)` so
+/// models with a smaller output cap are respected.
+pub const COMPACTION_RESPONSE_MAX_TOKENS: u32 = 8_192;
 
 pub fn resolve_command_token(token: &str) -> Option<&'static str> {
     let token = token.trim();
