@@ -240,6 +240,60 @@ mod compaction_level_tests {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Task 10 — single compaction-level owner
+// ---------------------------------------------------------------------------
+
+/// The ONE place compaction levels are decided. Surfaces and the agent both
+/// call this instead of constructing their own thresholds. Thresholds are
+/// constants — no more 0.78 / 0.82 / 0.90 drift.
+pub const AUTO_PCT: f32 = 0.80;
+pub const EMERGENCY_PCT: f32 = 0.95;
+
+pub fn compaction_level_for(current_tokens: usize, window_tokens: usize) -> Option<CompactionLevel> {
+    if window_tokens == 0 {
+        return None;
+    }
+    let ratio = current_tokens as f32 / window_tokens as f32;
+    if ratio >= EMERGENCY_PCT {
+        Some(CompactionLevel::Emergency)
+    } else if ratio >= AUTO_PCT {
+        Some(CompactionLevel::Auto)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod compaction_level_for_tests {
+    use super::*;
+
+    #[test]
+    fn below_80_pct_returns_none() {
+        assert_eq!(compaction_level_for(7_900, 10_000), None);
+    }
+
+    #[test]
+    fn at_80_pct_returns_auto() {
+        assert_eq!(compaction_level_for(8_000, 10_000), Some(CompactionLevel::Auto));
+    }
+
+    #[test]
+    fn at_94_9_pct_still_auto() {
+        assert_eq!(compaction_level_for(9_490, 10_000), Some(CompactionLevel::Auto));
+    }
+
+    #[test]
+    fn at_95_pct_returns_emergency() {
+        assert_eq!(compaction_level_for(9_500, 10_000), Some(CompactionLevel::Emergency));
+    }
+
+    #[test]
+    fn zero_window_returns_none() {
+        assert_eq!(compaction_level_for(5_000, 0), None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

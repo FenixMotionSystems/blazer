@@ -42,7 +42,7 @@ pub use compaction::*;
 pub use compaction::{emergency_compact_entries, micro_compact_entries};
 pub use context::*;
 pub use context_metrics::*;
-pub use context_metrics::{check_compaction_level, CompactionLevel, CompactionThresholds};
+pub use context_metrics::{check_compaction_level, compaction_level_for, CompactionLevel, CompactionThresholds, AUTO_PCT, EMERGENCY_PCT};
 pub use diff::*;
 pub use handshake::*;
 pub use hooks::*;

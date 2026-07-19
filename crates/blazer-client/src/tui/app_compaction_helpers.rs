@@ -135,10 +135,9 @@ impl App {
             return None;
         }
 
-        let level = blazer_core::check_compaction_level(
+        let level = blazer_core::compaction_level_for(
             current_tokens,
             max_context_tokens,
-            &blazer_core::CompactionThresholds::default(),
         )?;
 
         Some((level, current_tokens, max_context_tokens))
