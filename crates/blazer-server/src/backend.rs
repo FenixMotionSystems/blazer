@@ -1226,7 +1226,7 @@ impl BackendManager {
                 api_key_env,
                 context_size: 16384,
                 temperature: 0.2,
-                max_tokens: 8192,
+                max_tokens: Some(8192),
                 top_p: 0.95,
                 stop_sequences: vec!["<|im_end|>".into()],
                 model_reasoning_efforts: BTreeMap::new(),
@@ -1261,7 +1261,7 @@ impl BackendManager {
                 api_key_env: api_key_env.or_else(|| preset.api_key_env.map(|s| s.to_string())),
                 context_size: preset.context_size.unwrap_or(4096),
                 temperature: 0.7,
-                max_tokens: 4096,
+                max_tokens: Some(4096),
                 top_p: 0.95,
                 stop_sequences: vec![],
                 model_reasoning_efforts: BTreeMap::new(),
@@ -1541,7 +1541,7 @@ fn persist_provider_config(id: &str, config: &LlmConfig) -> Result<()> {
         model_reasoning_efforts: config.model_reasoning_efforts.clone(),
         vision_supported: Some(config.vision_supported),
         temperature: Some(config.temperature),
-        max_tokens: Some(config.max_tokens),
+        max_tokens: config.max_tokens,
         top_p: Some(config.top_p),
         stop_sequences: config.stop_sequences.clone(),
         ..Default::default()
@@ -1785,7 +1785,7 @@ mod tests {
         config.backend.active_provider = Some("local".into());
         let mut provider = local_provider("Local model", "ornith-1.0-35b");
         provider.temperature = 0.6;
-        provider.max_tokens = 32_768;
+        provider.max_tokens = Some(32_768);
         provider.top_p = 0.95;
         provider.stop_sequences = vec!["<|end|>".into()];
         config.providers.insert("local".into(), provider);
@@ -1843,7 +1843,7 @@ mod tests {
         config.backend.active_provider = Some("local".into());
         let mut provider = local_provider("Local model", "ornith-1.0-35b");
         provider.temperature = 0.6;
-        provider.max_tokens = 32_768;
+        provider.max_tokens = Some(32_768);
         provider.top_p = 0.95;
         provider.stop_sequences = vec!["<|end|>".into()];
         config.providers.insert("local".into(), provider);
@@ -1852,8 +1852,11 @@ mod tests {
 
         // Before any override, resolution falls back to the provider-level value.
         let handle = manager.provider_handle_for("local", None).await.unwrap();
-        assert_eq!(handle.config.max_output_tokens_for_active_model(), 32_768);
-        assert_eq!(handle.config.to_provider_config().max_tokens, 32_768);
+        assert_eq!(
+            handle.config.max_output_tokens_for_active_model(),
+            Some(32_768)
+        );
+        assert_eq!(handle.config.to_provider_config().max_tokens, Some(32_768));
 
         manager
             .set_model_output_tokens("local", "ornith-1.0-35b", Some(8_192))
@@ -1883,8 +1886,11 @@ mod tests {
             Some(8_192)
         );
         let handle = restarted.provider_handle_for("local", None).await.unwrap();
-        assert_eq!(handle.config.max_output_tokens_for_active_model(), 8_192);
-        assert_eq!(handle.config.to_provider_config().max_tokens, 8_192);
+        assert_eq!(
+            handle.config.max_output_tokens_for_active_model(),
+            Some(8_192)
+        );
+        assert_eq!(handle.config.to_provider_config().max_tokens, Some(8_192));
 
         // Clearing the override returns resolution to the provider-level value.
         restarted
@@ -1892,7 +1898,10 @@ mod tests {
             .await
             .unwrap();
         let handle = restarted.provider_handle_for("local", None).await.unwrap();
-        assert_eq!(handle.config.max_output_tokens_for_active_model(), 32_768);
+        assert_eq!(
+            handle.config.max_output_tokens_for_active_model(),
+            Some(32_768)
+        );
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);

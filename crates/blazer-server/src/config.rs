@@ -156,7 +156,11 @@ pub struct LlmConfig {
     pub api_key_env: Option<String>,
     pub context_size: u32,
     pub temperature: f32,
-    pub max_tokens: u32,
+    /// Provider-level output-token cap (maxTokens). `None`/omitted means the
+    /// provider declares none — the request then omits `max_tokens` unless a
+    /// per-model value (user override or models.dev) wins above it. No floor.
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
     pub top_p: f32,
     pub stop_sequences: Vec<String>,
     /// Per-model reasoning effort ("low", "medium", "high", "none", ...), keyed
@@ -242,16 +246,17 @@ impl LlmConfig {
     /// Max output tokens for the active model. `model_output_tokens` holds both
     /// user overrides and (gap-filled) models.dev `limit.output` values, so a
     /// per-model hit covers the two top precedence tiers; the provider-level
-    /// `max_tokens` is next and the 4096 floor applies when even that is unset
-    /// (0 = unset). Mirrors `context_size_for_active_model`.
-    pub fn max_output_tokens_for_active_model(&self) -> u32 {
+    /// `max_tokens` is next, and when even that is unset the result is `None` —
+    /// the request then omits `max_tokens` entirely (no artificial floor).
+    /// Mirrors `context_size_for_active_model`.
+    pub fn max_output_tokens_for_active_model(&self) -> Option<u32> {
         let per_model = self
             .model_name
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .and_then(|model| Self::lookup_model_value(&self.model_output_tokens, model));
-        blazer_common::llm::resolve_max_output_tokens(per_model, None, Some(self.max_tokens))
+        blazer_common::llm::resolve_max_output_tokens(per_model, None, self.max_tokens)
     }
 
     pub fn vision_supported_for_active_model(&self) -> bool {
@@ -508,7 +513,7 @@ impl LlmConfig {
         config.api_key_env = entry.api_key_env;
         config.context_size = entry.context_size.unwrap_or(defaults.context_size);
         config.temperature = entry.temperature.unwrap_or(defaults.temperature);
-        config.max_tokens = entry.max_tokens.unwrap_or(defaults.max_tokens);
+        config.max_tokens = entry.max_tokens.or(defaults.max_tokens);
         config.top_p = entry.top_p.unwrap_or(defaults.top_p);
         config.model_reasoning_efforts = entry.model_reasoning_efforts;
         config.model_tool_call = entry.model_tool_call;
@@ -566,7 +571,8 @@ impl Default for LlmConfig {
             api_key_env: None,
             context_size: 16384,
             temperature: 0.2,
-            max_tokens: 8192,
+            // Built-in local preset keeps its declared provider-level cap.
+            max_tokens: Some(8192),
             top_p: 0.95,
             stop_sequences: vec!["<|im_end|>".into()],
             model_reasoning_efforts: BTreeMap::new(),
@@ -1180,39 +1186,45 @@ mod tests {
         // max_tokens, and the built ProviderConfig carries the resolved value.
         let mut cfg = LlmConfig {
             model_name: Some("k3".into()),
-            max_tokens: 8_192,
+            max_tokens: Some(8_192),
             ..LlmConfig::default()
         };
         cfg.model_output_tokens.insert("k3".into(), 131_072);
-        assert_eq!(cfg.max_output_tokens_for_active_model(), 131_072);
-        assert_eq!(cfg.to_provider_config().max_tokens, 131_072);
+        assert_eq!(cfg.max_output_tokens_for_active_model(), Some(131_072));
+        assert_eq!(cfg.to_provider_config().max_tokens, Some(131_072));
 
         // Suffix-insensitive lookup, same as model_context_sizes.
         cfg.model_name = Some("kimi-for-coding/k3".into());
-        assert_eq!(cfg.max_output_tokens_for_active_model(), 131_072);
+        assert_eq!(cfg.max_output_tokens_for_active_model(), Some(131_072));
     }
 
     #[test]
-    fn max_output_tokens_falls_back_to_provider_flat_then_floor() {
+    fn max_output_tokens_falls_back_to_provider_flat_then_none() {
         // No per-model entry → provider-level max_tokens.
         let cfg = LlmConfig {
             model_name: Some("some-model".into()),
-            max_tokens: 8_192,
+            max_tokens: Some(8_192),
             ..LlmConfig::default()
         };
-        assert_eq!(cfg.max_output_tokens_for_active_model(), 8_192);
-        assert_eq!(cfg.to_provider_config().max_tokens, 8_192);
+        assert_eq!(cfg.max_output_tokens_for_active_model(), Some(8_192));
+        assert_eq!(cfg.to_provider_config().max_tokens, Some(8_192));
 
-        // A zero provider-level value counts as "unset" → 4096 floor.
+        // Nothing declared at any level → None: the request omits max_tokens.
+        let unset = LlmConfig {
+            model_name: Some("some-model".into()),
+            max_tokens: None,
+            ..LlmConfig::default()
+        };
+        assert_eq!(unset.max_output_tokens_for_active_model(), None);
+        assert_eq!(unset.to_provider_config().max_tokens, None);
+
+        // A zero provider-level value counts as "unset" too → None.
         let zero = LlmConfig {
             model_name: Some("some-model".into()),
-            max_tokens: 0,
+            max_tokens: Some(0),
             ..LlmConfig::default()
         };
-        assert_eq!(
-            zero.max_output_tokens_for_active_model(),
-            blazer_common::llm::DEFAULT_MAX_OUTPUT_TOKENS
-        );
+        assert_eq!(zero.max_output_tokens_for_active_model(), None);
     }
 
     #[test]
@@ -1231,8 +1243,28 @@ model_output_tokens = { m1 = 65536, m2 = 8192 }
         )
         .unwrap();
         assert_eq!(cfg.model_output_tokens.get("m1"), Some(&65_536));
-        assert_eq!(cfg.max_output_tokens_for_active_model(), 65_536);
-        assert_eq!(cfg.to_provider_config().max_tokens, 65_536);
+        assert_eq!(cfg.max_output_tokens_for_active_model(), Some(65_536));
+        assert_eq!(cfg.to_provider_config().max_tokens, Some(65_536));
+    }
+
+    #[test]
+    fn max_tokens_is_optional_in_toml_and_resolves_to_none() {
+        // Without a `max_tokens` key the provider declares no cap: the built
+        // ProviderConfig carries None and the request omits the field.
+        let cfg: LlmConfig = toml::from_str(
+            r#"
+base_url = "http://localhost:8081"
+context_size = 8192
+temperature = 0.2
+top_p = 0.95
+stop_sequences = []
+model_name = "m1"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.max_tokens, None);
+        assert_eq!(cfg.max_output_tokens_for_active_model(), None);
+        assert_eq!(cfg.to_provider_config().max_tokens, None);
     }
 
     #[test]

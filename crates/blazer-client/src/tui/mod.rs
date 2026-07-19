@@ -1006,7 +1006,8 @@ impl App {
                 model_name: Some(llm.model.clone()),
                 reasoning_effort: llm.reasoning_effort,
                 // Direct mode: per-model output limit (user override >
-                // models.dev limit.output > provider maxTokens > 4096).
+                // models.dev limit.output > provider maxTokens). None = no
+                // declared cap → the request omits max_tokens (sin tope).
                 max_tokens: Self::resolved_max_output_tokens(&llm.model),
                 ..ProviderConfig::default()
             }

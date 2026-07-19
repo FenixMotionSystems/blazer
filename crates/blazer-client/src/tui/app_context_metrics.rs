@@ -249,10 +249,12 @@ impl App {
     /// Resolve the max output tokens for the direct-mode (provider, model):
     /// the user override in blazer-client.toml `[connection].model_output_tokens`
     /// beats the models.dev `limit.output` from the direct-provider catalog,
-    /// which beats the catalog entry's provider-level `maxTokens`, then 4096.
+    /// which beats the catalog entry's provider-level `maxTokens`. `None` means
+    /// nothing is declared at any level — the request then omits `max_tokens`
+    /// entirely (no artificial floor).
     /// Server mode leaves the resolution to the server side (the relay
     /// inherits the server handle's resolved value).
-    pub(super) fn resolved_max_output_tokens(model: &str) -> u32 {
+    pub(super) fn resolved_max_output_tokens(model: &str) -> Option<u32> {
         let user_override = Self::current_client_connection()
             .ok()
             .and_then(|conn| resolve_context_from_map(&conn.model_output_tokens, model))
@@ -275,14 +277,15 @@ impl App {
         blazer_common::llm::resolve_max_output_tokens(user_override, catalog_output, provider_max)
     }
 
-    /// (value, declared) for the `/maxoutput` status line. Server mode reads the
-    /// active provider's effective per-model map (user override or models.dev
-    /// gap-fill); when nothing is declared the server falls back to its
-    /// provider-level `maxTokens`/`DEFAULT_MAX_OUTPUT_TOKENS` chain, which the
-    /// client cannot see — report the common default. Direct mode resolves the
-    /// full local chain and reports whether any explicit value (user override or
-    /// catalog) exists for the model.
-    pub(super) fn max_output_status(&self, model: &str) -> (u32, bool) {
+    /// (value, declared) for the `/maxoutput` status line. `None` means no
+    /// declared cap anywhere → the request omits `max_tokens` ("auto, sin
+    /// tope"). Server mode reads the active provider's effective per-model map
+    /// (user override or models.dev gap-fill); when nothing per-model is
+    /// declared the server resolves its provider-level `maxTokens`/None chain,
+    /// which the client cannot see — report undeclared. Direct mode resolves
+    /// the full local chain and reports whether any explicit value (user
+    /// override or catalog) exists for the model.
+    pub(super) fn max_output_status(&self, model: &str) -> (Option<u32>, bool) {
         if Self::resolved_connection_mode() == "server" {
             if let Some(state) = &self.server_backend_state {
                 if let Some(provider) = state
@@ -292,14 +295,11 @@ impl App {
                 {
                     if let Some(v) = resolve_context_from_map(&provider.model_output_tokens, model)
                     {
-                        return (v as u32, true);
+                        return (Some(v as u32), true);
                     }
                 }
             }
-            return (
-                blazer_common::llm::resolve_max_output_tokens(None, None, None),
-                false,
-            );
+            return (None, false);
         }
         let user_override = Self::current_client_connection()
             .ok()

@@ -480,7 +480,8 @@ async fn complete_with_handle(
     temperature: f32,
 ) -> Result<String> {
     let mut config = handle.config.to_provider_config_for(&handle.id);
-    config.max_tokens = max_tokens;
+    // Explicit per-call cap (title/summary) — a declared value.
+    config.max_tokens = Some(max_tokens);
     config.temperature = temperature;
     let provider = create_provider(config);
     let mut rx = provider.stream_completion(
@@ -2642,7 +2643,15 @@ async fn handle_client_message(
                     active_backend.config.context_size_for_active_model() as usize
                 )
                 .output_reserve_tokens(
-                    active_backend.config.max_output_tokens_for_active_model() as usize
+                    // Compaction RESERVE, not the output cap: when no output
+                    // limit is declared anywhere (None = request omits
+                    // max_tokens), the budget still reserves a concrete
+                    // default so the trigger threshold stays well-defined.
+                    active_backend
+                        .config
+                        .max_output_tokens_for_active_model()
+                        .unwrap_or(blazer_common::llm::DEFAULT_MAX_OUTPUT_TOKENS)
+                        as usize
                 )
                 .session_store_dir(session_store_dir.clone())
                 .workspace_root(crate::files::workspace_root_dir(&worktrees_root))

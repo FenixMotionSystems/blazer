@@ -128,12 +128,19 @@ impl App {
                 match parse_maxoutput_command(cmd) {
                     MaxOutputCommand::Status => {
                         let (val, declared) = self.max_output_status(&model);
-                        self.push_system_message(format!(
-                            "Max output de '{}': {} ({}). Uso: /maxoutput <tokens> | /maxoutput clear",
-                            model,
-                            crate::tui::text_utils::compact_token_count(val as u64),
-                            if declared { "declarado" } else { "auto" }
-                        ));
+                        let line = match val {
+                            Some(v) => format!(
+                                "Max output de '{}': {} ({}). Uso: /maxoutput <tokens> | /maxoutput clear",
+                                model,
+                                crate::tui::text_utils::compact_token_count(v as u64),
+                                if declared { "declarado" } else { "auto" }
+                            ),
+                            None => format!(
+                                "Max output de '{}': auto (sin tope). Uso: /maxoutput <tokens> | /maxoutput clear",
+                                model
+                            ),
+                        };
+                        self.push_system_message(line);
                     }
                     MaxOutputCommand::Set(v) => {
                         let res = if Self::resolved_connection_mode() == "server" {

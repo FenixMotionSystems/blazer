@@ -726,7 +726,8 @@ pub(crate) async fn backend_complete_handler(
 
     let mut config = active.config.to_provider_config_for(&active.id);
     if let Some(max_tokens) = request.max_tokens.filter(|value| *value > 0) {
-        config.max_tokens = max_tokens;
+        // Explicit per-request override from the caller — a declared value.
+        config.max_tokens = Some(max_tokens);
     }
     if let Some(temperature) = request.temperature {
         config.temperature = temperature;

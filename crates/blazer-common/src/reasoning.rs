@@ -42,12 +42,14 @@ fn is_disabled(effort: Option<&str>) -> bool {
 }
 
 /// Translate `effort` into `body` for the given `style`, in place.
+/// `max_tokens` is the declared output cap, if any — only the Anthropic arm
+/// uses it, to keep `budget_tokens` below it.
 pub fn apply_reasoning(
     body: &mut Value,
     style: ReasoningStyle,
     effort: Option<&str>,
     caps: &ReasoningCaps,
-    max_tokens: u32,
+    max_tokens: Option<u32>,
 ) {
     match style {
         ReasoningStyle::Llamacpp => {
@@ -111,12 +113,18 @@ pub fn apply_reasoning(
 }
 
 /// Clamped Anthropic `budget_tokens` for `effort`, or `None` when thinking
-/// cannot be enabled (the model's `max_tokens` leaves < 1024 room).
+/// cannot be enabled (a declared `max_tokens` leaves < 1024 room).
 /// `max`/`xhigh` use the 31999 anchor; everything else uses the 16000 anchor.
-pub fn anthropic_budget_tokens(effort: &str, max_tokens: u32) -> Option<u32> {
+/// When no output cap is declared (`max_tokens` = None) there is nothing to
+/// clamp against — the anchor is used as-is; this is the thinking budget, not
+/// the output cap, so no floor is invented here either.
+pub fn anthropic_budget_tokens(effort: &str, max_tokens: Option<u32>) -> Option<u32> {
     let target = match effort.trim() {
         "max" | "xhigh" => ANTHROPIC_BUDGET_MAX,
         _ => ANTHROPIC_BUDGET_HIGH,
+    };
+    let Some(max_tokens) = max_tokens else {
+        return Some(target);
     };
     let cap = max_tokens.saturating_sub(1);
     if cap < ANTHROPIC_BUDGET_MIN {
@@ -185,7 +193,7 @@ mod tests {
             ReasoningStyle::Llamacpp,
             Some("none"),
             &caps_llamacpp(),
-            4096,
+            Some(4096),
         );
         assert_eq!(
             body["chat_template_kwargs"]["enable_thinking"],
@@ -201,7 +209,7 @@ mod tests {
             ReasoningStyle::Llamacpp,
             Some("high"),
             &caps_llamacpp(),
-            4096,
+            Some(4096),
         );
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(true));
     }
@@ -216,7 +224,7 @@ mod tests {
             ReasoningStyle::Llamacpp,
             None,
             &caps_llamacpp(),
-            4096,
+            Some(4096),
         );
         assert!(body.get("chat_template_kwargs").is_none());
     }
@@ -230,7 +238,7 @@ mod tests {
             ReasoningStyle::Llamacpp,
             Some("auto"),
             &caps_llamacpp(),
-            4096,
+            Some(4096),
         );
         assert!(body.get("chat_template_kwargs").is_none());
     }
@@ -243,7 +251,7 @@ mod tests {
             ReasoningStyle::Llamacpp,
             Some("low"),
             &caps_llamacpp(),
-            4096,
+            Some(4096),
         );
         assert_eq!(body["chat_template_kwargs"]["foo"], json!("bar"));
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(true));
@@ -262,7 +270,7 @@ mod tests {
             ReasoningStyle::Llamacpp,
             Some("high"),
             &caps,
-            4096,
+            Some(4096),
         );
         assert!(body.get("chat_template_kwargs").is_none());
     }
@@ -275,7 +283,7 @@ mod tests {
             ReasoningStyle::OpenAi,
             Some("medium"),
             &ReasoningCaps::default(),
-            4096,
+            Some(4096),
         );
         assert_eq!(body["reasoning_effort"], json!("medium"));
     }
@@ -289,7 +297,7 @@ mod tests {
             ReasoningStyle::OpenAi,
             Some("max"),
             &ReasoningCaps::default(),
-            4096,
+            Some(4096),
         );
         assert_eq!(body["reasoning_effort"], json!("high"));
     }
@@ -308,7 +316,7 @@ mod tests {
             ReasoningStyle::OpenAi,
             Some("none"),
             &ReasoningCaps::default(),
-            4096,
+            Some(4096),
         );
         assert!(body.get("reasoning_effort").is_none());
     }
@@ -358,7 +366,7 @@ mod tests {
         };
         let style = style_for_openai_compat(&caps);
         let mut body = json!({"model": "qwen"});
-        apply_reasoning(&mut body, style, Some("none"), &caps, 4096);
+        apply_reasoning(&mut body, style, Some("none"), &caps, Some(4096));
         // Local qwen: `none` must produce enable_thinking:false, NOT drop reasoning_effort.
         assert_eq!(
             body["chat_template_kwargs"]["enable_thinking"],
@@ -372,7 +380,7 @@ mod tests {
         let caps = ReasoningCaps::default(); // not llama.cpp
         let style = style_for_openai_compat(&caps);
         let mut body = json!({"model": "gpt"});
-        apply_reasoning(&mut body, style, Some("high"), &caps, 4096);
+        apply_reasoning(&mut body, style, Some("high"), &caps, Some(4096));
         assert_eq!(body["reasoning_effort"], json!("high"));
     }
 
@@ -384,7 +392,7 @@ mod tests {
             ReasoningStyle::Anthropic,
             Some("high"),
             &ReasoningCaps::default(),
-            64000,
+            Some(64000),
         );
         assert_eq!(body["thinking"]["type"], json!("enabled"));
         assert_eq!(body["thinking"]["budget_tokens"], json!(16000));
@@ -398,7 +406,7 @@ mod tests {
             ReasoningStyle::Anthropic,
             Some("max"),
             &ReasoningCaps::default(),
-            64000,
+            Some(64000),
         );
         assert_eq!(body["thinking"]["budget_tokens"], json!(31999));
     }
@@ -412,7 +420,7 @@ mod tests {
                 ReasoningStyle::Anthropic,
                 Some(level),
                 &ReasoningCaps::default(),
-                64000,
+                Some(64000),
             );
             assert_eq!(
                 body["thinking"]["budget_tokens"],
@@ -430,7 +438,7 @@ mod tests {
             ReasoningStyle::Anthropic,
             Some("none"),
             &ReasoningCaps::default(),
-            64000,
+            Some(64000),
         );
         assert!(body.get("thinking").is_none());
     }
@@ -444,7 +452,7 @@ mod tests {
             ReasoningStyle::Anthropic,
             Some("max"),
             &ReasoningCaps::default(),
-            8000,
+            Some(8000),
         );
         assert_eq!(body["thinking"]["budget_tokens"], json!(7999));
     }
@@ -458,17 +466,20 @@ mod tests {
             ReasoningStyle::Anthropic,
             Some("high"),
             &ReasoningCaps::default(),
-            1024,
+            Some(1024),
         );
         assert!(body.get("thinking").is_none());
     }
 
     #[test]
     fn anthropic_budget_helper_values() {
-        assert_eq!(anthropic_budget_tokens("high", 64000), Some(16000));
-        assert_eq!(anthropic_budget_tokens("max", 64000), Some(31999));
-        assert_eq!(anthropic_budget_tokens("max", 8000), Some(7999));
-        assert_eq!(anthropic_budget_tokens("high", 1024), None);
+        assert_eq!(anthropic_budget_tokens("high", Some(64000)), Some(16000));
+        assert_eq!(anthropic_budget_tokens("max", Some(64000)), Some(31999));
+        assert_eq!(anthropic_budget_tokens("max", Some(8000)), Some(7999));
+        assert_eq!(anthropic_budget_tokens("high", Some(1024)), None);
+        // No declared output cap → anchor as-is, nothing to clamp against.
+        assert_eq!(anthropic_budget_tokens("high", None), Some(16000));
+        assert_eq!(anthropic_budget_tokens("max", None), Some(31999));
     }
 
     #[test]
@@ -486,7 +497,7 @@ mod tests {
             ReasoningStyle::Anthropic,
             Some("high"),
             &ReasoningCaps::default(),
-            32000,
+            Some(32000),
         );
         // Original fields preserved + thinking added.
         assert_eq!(body["model"], json!("claude-opus-4"));

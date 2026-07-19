@@ -370,7 +370,11 @@ pub struct ProviderConfig {
     /// For llama.cpp with a single loaded model, any non-empty string works.
     pub model_name: Option<String>,
     pub temperature: f32,
-    pub max_tokens: u32,
+    /// Declared output-token cap for this (provider, model). `None` means
+    /// "nothing declared at any level" — the clients then omit `max_tokens`
+    /// from the request body entirely and the upstream API applies its own
+    /// default. There is deliberately no built-in floor.
+    pub max_tokens: Option<u32>,
     pub top_p: f32,
     pub stop_sequences: Vec<String>,
     /// Optional OpenAI-compatible reasoning effort ("low", "medium", "high", "max", ...).
@@ -849,8 +853,10 @@ pub fn resolve_tool_mode(
     }
 }
 
-/// Fallback max output tokens when nothing declares a per-model or
-/// provider-level limit — the historical flat default.
+/// Reserve used by the compaction budget when no output limit is declared.
+/// This is NOT the request's max output tokens: it only sizes how much of the
+/// context window compaction keeps free for the next response, so it keeps a
+/// concrete default even though the request itself has no floor anymore.
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 4096;
 
 /// Resolve the maximum output tokens for a (provider, model) pair.
@@ -860,7 +866,8 @@ pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 4096;
 ///      blazer-client.toml).
 ///   2. Per-model models.dev `limit.output` (catalog `model_output_tokens`).
 ///   3. Provider-level `maxTokens`.
-///   4. [`DEFAULT_MAX_OUTPUT_TOKENS`].
+///   4. Nothing — `None`. The request then omits `max_tokens` and the
+///      upstream API applies its own cap. No artificial floor.
 ///
 /// Zero values are treated as "unset" and skipped, matching the per-model
 /// map conventions elsewhere (`model_context_sizes`).
@@ -868,12 +875,11 @@ pub fn resolve_max_output_tokens(
     user_override: Option<u32>,
     catalog_output: Option<u32>,
     provider_max: Option<u32>,
-) -> u32 {
+) -> Option<u32> {
     user_override
         .filter(|v| *v > 0)
         .or_else(|| catalog_output.filter(|v| *v > 0))
         .or_else(|| provider_max.filter(|v| *v > 0))
-        .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
 }
 
 impl Default for ProviderConfig {
@@ -884,7 +890,8 @@ impl Default for ProviderConfig {
             api_key: None,
             model_name: None,
             temperature: 0.7,
-            max_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            // No declared cap by default: the request omits max_tokens.
+            max_tokens: None,
             top_p: 0.95,
             stop_sequences: vec!["<|im_end|>".into()],
             reasoning_effort: None,
@@ -1454,13 +1461,20 @@ impl LlmProvider for OpenAiCompatClient {
 
                 let build_body = |vision: bool| -> Result<serde_json::Value, String> {
                     let messages = Self::build_messages(&input, vision);
-                    let request = CreateChatCompletionRequestArgs::default()
+                    let mut builder = CreateChatCompletionRequestArgs::default();
+                    builder
                         .model(&model)
                         .messages(messages)
                         .temperature(temperature)
-                        .max_tokens(max_tokens)
                         .stop(StopConfiguration::StringArray(stop.clone()))
-                        .stream(true)
+                        .stream(true);
+                    // Only a declared cap hits the wire: when nothing declares
+                    // max_tokens the key is omitted and the upstream API
+                    // applies its own ceiling. No artificial floor.
+                    if let Some(max_tokens) = max_tokens {
+                        builder.max_tokens(max_tokens);
+                    }
+                    let request = builder
                         .build()
                         .map_err(|e| format!("request build error: {e}"))?;
                     let mut body = serde_json::to_value(&request)
@@ -2052,7 +2066,10 @@ struct AnthropicMessageStart {
 #[derive(Serialize)]
 struct AnthropicRequest<'a> {
     model: &'a str,
-    max_tokens: u32,
+    /// Declared output cap only — when nothing declares one the key is
+    /// omitted entirely (no artificial floor; the API applies its own).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     system: Option<&'a str>,
     messages: Vec<AnthropicMessage<'a>>,
@@ -2623,51 +2640,54 @@ mod native_tool_tests {
     fn resolve_max_output_tokens_user_override_wins() {
         assert_eq!(
             resolve_max_output_tokens(Some(8_192), Some(131_072), Some(32_768)),
-            8_192
+            Some(8_192)
         );
-        assert_eq!(resolve_max_output_tokens(Some(8_192), None, None), 8_192);
+        assert_eq!(
+            resolve_max_output_tokens(Some(8_192), None, None),
+            Some(8_192)
+        );
     }
 
     #[test]
-    fn resolve_max_output_tokens_catalog_beats_provider_and_default() {
-        // models.dev `limit.output` beats the provider-level maxTokens…
+    fn resolve_max_output_tokens_catalog_beats_provider() {
+        // models.dev `limit.output` beats the provider-level maxTokens.
         assert_eq!(
             resolve_max_output_tokens(None, Some(131_072), Some(32_768)),
-            131_072
+            Some(131_072)
         );
-        // …and the flat default when no provider value exists either.
         assert_eq!(
             resolve_max_output_tokens(None, Some(131_072), None),
-            131_072
+            Some(131_072)
         );
     }
 
     #[test]
-    fn resolve_max_output_tokens_provider_beats_default() {
+    fn resolve_max_output_tokens_provider_is_the_last_declared_tier() {
         assert_eq!(
             resolve_max_output_tokens(None, None, Some(32_768)),
-            32_768
+            Some(32_768)
         );
     }
 
     #[test]
-    fn resolve_max_output_tokens_falls_back_to_4096_and_skips_zeros() {
-        assert_eq!(
-            resolve_max_output_tokens(None, None, None),
-            DEFAULT_MAX_OUTPUT_TOKENS
-        );
+    fn resolve_max_output_tokens_none_when_nothing_declared_and_skips_zeros() {
+        // Nothing declared at any level → None (request omits max_tokens).
+        assert_eq!(resolve_max_output_tokens(None, None, None), None);
         // Zero means "unset" at every tier.
-        assert_eq!(resolve_max_output_tokens(Some(0), Some(0), Some(0)), 4096);
-        assert_eq!(resolve_max_output_tokens(Some(0), Some(65_536), None), 65_536);
-        assert_eq!(resolve_max_output_tokens(None, Some(0), Some(8_192)), 8_192);
+        assert_eq!(resolve_max_output_tokens(Some(0), Some(0), Some(0)), None);
+        assert_eq!(
+            resolve_max_output_tokens(Some(0), Some(65_536), None),
+            Some(65_536)
+        );
+        assert_eq!(
+            resolve_max_output_tokens(None, Some(0), Some(8_192)),
+            Some(8_192)
+        );
     }
 
     #[test]
-    fn provider_config_default_uses_the_shared_output_floor() {
-        assert_eq!(
-            ProviderConfig::default().max_tokens,
-            DEFAULT_MAX_OUTPUT_TOKENS
-        );
+    fn provider_config_default_declares_no_output_cap() {
+        assert_eq!(ProviderConfig::default().max_tokens, None);
     }
 
     #[test]
@@ -2912,7 +2932,11 @@ mod native_tool_tests {
             ..Default::default()
         };
 
-        let client = OpenAiCompatClient::new(test_config(base_url));
+        // Declared cap → sent exactly as before.
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            max_tokens: Some(4_096),
+            ..test_config(base_url)
+        });
         let events =
             collect_events(client.stream_completion(input, CancellationToken::new())).await;
 
@@ -2929,10 +2953,37 @@ mod native_tool_tests {
             body.get("tool_choice").is_none(),
             "no tool_choice key without tools"
         );
+        assert_eq!(
+            body["max_tokens"],
+            serde_json::json!(4_096),
+            "declared max_tokens is sent as before"
+        );
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages[2]["role"], "assistant");
         assert_eq!(messages[2]["content"], "hello");
         assert!(messages[2].get("tool_calls").is_none());
+    }
+
+    #[tokio::test]
+    async fn openai_body_omits_max_tokens_when_none_declared() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![ChatMessage::text("user", "hi")],
+            ..Default::default()
+        };
+
+        // test_config declares no cap (ProviderConfig::default) → key omitted.
+        let client = OpenAiCompatClient::new(test_config(base_url));
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+
+        let body = captured_body(server).await;
+        assert!(
+            body.get("max_tokens").is_none(),
+            "max_tokens key must be omitted when nothing declares it: {body}"
+        );
     }
 
     #[tokio::test]
@@ -3118,7 +3169,11 @@ mod native_tool_tests {
             ..Default::default()
         };
 
-        let client = AnthropicCompatClient::new(test_config(base_url));
+        // Declared cap → sent exactly as before.
+        let client = AnthropicCompatClient::new(ProviderConfig {
+            max_tokens: Some(4_096),
+            ..test_config(base_url)
+        });
         let events =
             collect_events(client.stream_completion(input, CancellationToken::new())).await;
 
@@ -3131,7 +3186,35 @@ mod native_tool_tests {
 
         let body = captured_body(server).await;
         assert!(body.get("tools").is_none(), "no tools key without tools");
+        assert_eq!(
+            body["max_tokens"],
+            serde_json::json!(4_096),
+            "declared max_tokens is sent as before"
+        );
         assert_eq!(body["messages"][0]["role"], "user");
         assert_eq!(body["messages"][0]["content"], "hi");
+    }
+
+    #[tokio::test]
+    async fn anthropic_body_omits_max_tokens_when_none_declared() {
+        let (base_url, server) = spawn_sse_server(ANTHROPIC_PLAIN_SSE).await;
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![ChatMessage::text("user", "hi")],
+            ..Default::default()
+        };
+
+        // test_config declares no cap (ProviderConfig::default) → key omitted,
+        // no fallback: the API applies its own ceiling.
+        let client = AnthropicCompatClient::new(test_config(base_url));
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+
+        let body = captured_body(server).await;
+        assert!(
+            body.get("max_tokens").is_none(),
+            "max_tokens key must be omitted when nothing declares it: {body}"
+        );
     }
 }

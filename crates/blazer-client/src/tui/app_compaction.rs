@@ -40,7 +40,8 @@ impl App {
             _ => {
                 let mut config = Self::active_provider_config()?;
                 config.temperature = 0.2;
-                config.max_tokens = max_tokens;
+                // Explicit per-call cap (title/summary) — a declared value.
+                config.max_tokens = Some(max_tokens);
                 let provider = create_provider(config);
                 let input = ChatInput {
                     system,

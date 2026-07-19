@@ -504,7 +504,7 @@
         </button>
       </div>
       <div class="hint-box">
-        Máximo de tokens de salida por respuesta para el modelo activo. Vacío = auto (models.dev · maxTokens del provider · 4096).{#if modelOutputOverrideActive} <code>override del usuario</code>{/if}
+        Máximo de tokens de salida por respuesta para el modelo activo. Vacío = auto (models.dev · provider · sin tope).{#if modelOutputOverrideActive} <code>override del usuario</code>{/if}
       </div>
     </div>
 
