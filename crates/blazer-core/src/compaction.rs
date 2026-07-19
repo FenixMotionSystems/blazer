@@ -291,6 +291,16 @@ impl SessionFileInfo {
 /// System prompt for the compaction sub-agent.
 /// The model receives this + the messages to compact, and must output
 /// a structured 3-phase summary.
+/// Output budget for the compaction summary. A dense 3-section summary
+/// (`<BRIEF>`/`<EVENTS>`/`<CURRENT_STATE>`) fits comfortably here. A flat 1_800
+/// used to truncate the model mid-summary (it filled `<BRIEF>`, then ran out of
+/// tokens, leaving EVENTS and CURRENT_STATE empty). A summary is bounded by
+/// nature, so a fixed cap is fine — unlike per-turn max_tokens, which must scale
+/// with the model. Lives in core so every surface (TUI server+direct, web,
+/// coder, FenixPad) shares one budget. TODO: once per-model output limits are
+/// available, make this `min(model_output, this)`.
+pub const COMPACTION_RESPONSE_MAX_TOKENS: u32 = 8_192;
+
 pub const COMPACTION_PROMPT: &str = r#"You are a conversation compactor. Compress the conversation into a dense, faithful summary that lets the assistant resume with NO loss of critical context. You MUST output EXACTLY this XML format:
 
 <COMPACTION>

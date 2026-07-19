@@ -85,6 +85,7 @@ use blazer_core::{
     AgentBuilder, AgentMessage, CommandPriority,
     CommandQueue, HostMessage, McpToolEntry, PermissionMode, QueuedCommand, SessionEntry,
     SessionIndexEntry, SessionStore, WorkspaceChangeHook, AWAY_SUMMARY_PREFIX, COMPACTION_PROMPT,
+    COMPACTION_RESPONSE_MAX_TOKENS,
     DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
 };
 use clipboard::{clipboard_has_image, try_copy_to_clipboard, try_paste_from_clipboard};
@@ -1429,6 +1430,37 @@ fn build_local_host_manifest(
         }
     })
     .to_string()
+}
+
+/// One-time, TUI-local migration: the global skills tree used to live under the
+/// global MEMORY scope (`~/.blazer/memory/skills`); it now lives at the
+/// canonical `<blazer_dir()>/skills` (`~/.blazer/skills`). Move any legacy
+/// entries over at startup. Idempotent and never destructive — on any failure
+/// the legacy tree is left intact (see
+/// `blazer_core::tools::skills::migrate_global_skills_tree`). Server/worktree
+/// trees are NOT touched here; this is only for the local user's tree.
+fn migrate_legacy_global_skills() {
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    let legacy_memory_dir = home.join(".blazer").join("memory");
+    match blazer_core::tools::skills::migrate_global_skills_tree(
+        &legacy_memory_dir,
+        &blazer_core::blazer_dir(),
+    ) {
+        Ok(m) if m.copied > 0 => {
+            tracing::info!(
+                copied = m.copied,
+                already_present = m.already_present,
+                removed_legacy = m.removed_legacy,
+                "migrated legacy global skills to ~/.blazer/skills"
+            );
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!("legacy global skills migration failed (legacy tree left intact): {e:#}")
+        }
+    }
 }
 
 /// `/attach [path]` — attach from clipboard (no arg) or from a file path.
