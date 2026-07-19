@@ -179,6 +179,7 @@ impl Agent {
                         None
                     },
                     tool_choice: None,
+                    max_tokens: None,
                 };
 
                 // 3. Stream completion

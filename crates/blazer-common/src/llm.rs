@@ -282,6 +282,9 @@ pub struct ChatInput {
     /// Provider-native tool-choice directive (OpenAI "auto"/"required"/…).
     /// Only sent alongside `tools`; `None` defaults to "auto".
     pub tool_choice: Option<serde_json::Value>,
+    /// Per-request max output tokens override. `None` uses the provider config;
+    /// when both are None the request omits `max_tokens` entirely.
+    pub max_tokens: Option<u32>,
 }
 
 /// Health status from a provider's health check.
@@ -1421,7 +1424,7 @@ impl LlmProvider for OpenAiCompatClient {
 
         let model = self.model();
         let temperature = input.temperature.unwrap_or(self.config.temperature);
-        let max_tokens = self.config.max_tokens;
+        let max_tokens = input.max_tokens.or(self.config.max_tokens);
         let stop = self.config.stop_sequences.clone();
         let vision_flag = Arc::clone(&self.vision_supported);
         let url = self.chat_completions_url();
@@ -2162,7 +2165,7 @@ impl LlmProvider for AnthropicCompatClient {
         let url = self.messages_url();
         let model = self.model();
         let temperature = input.temperature.unwrap_or(self.config.temperature);
-        let max_tokens = self.config.max_tokens;
+        let max_tokens = input.max_tokens.or(self.config.max_tokens);
         let api_key = self.config.api_key.clone().unwrap_or_default();
         let http = self.http.clone();
         let reasoning_effort = self.config.reasoning_effort.clone();
@@ -2983,6 +2986,32 @@ mod native_tool_tests {
         assert!(
             body.get("max_tokens").is_none(),
             "max_tokens key must be omitted when nothing declares it: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_body_uses_per_request_max_tokens_override() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![ChatMessage::text("user", "hi")],
+            max_tokens: Some(2_048),
+            ..Default::default()
+        };
+
+        // test_config declares no cap (ProviderConfig::default) → the
+        // per-request override must still be sent, winning over the absent
+        // provider-level config.
+        let client = OpenAiCompatClient::new(test_config(base_url));
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+
+        let body = captured_body(server).await;
+        assert_eq!(
+            body["max_tokens"],
+            serde_json::json!(2_048),
+            "per-request ChatInput.max_tokens must override provider config: {body}"
         );
     }
 

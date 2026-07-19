@@ -1463,6 +1463,9 @@ impl Agent {
             ChatInput {
                 system: COMPACTION_PROMPT.to_string(),
                 messages: vec![ChatMessage::text("user", prompt)],
+                max_tokens: Some(crate::compaction::compaction_budget(Some(
+                    self.compaction_config.max_output_tokens as u32,
+                ))),
                 ..Default::default()
             },
             CancellationToken::new(),
