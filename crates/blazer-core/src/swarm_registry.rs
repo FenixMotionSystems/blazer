@@ -239,6 +239,34 @@ impl SwarmRegistry {
         std::mem::take(&mut *self.pending_wakes.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    /// Resolve a member id by exact match or unique prefix.
+    /// Returns the full session id on success, or an error listing candidates.
+    pub fn resolve_member_id(&self, id: &str) -> Result<String, String> {
+        let members = self.lock();
+        // Exact match first.
+        if members.contains_key(id) {
+            return Ok(id.to_string());
+        }
+        // Unique prefix: collect all members whose id starts with the input.
+        let matches: Vec<&str> = members
+            .keys()
+            .filter(|k| k.starts_with(id))
+            .map(|k| k.as_str())
+            .collect();
+        match matches.len() {
+            0 => Err(format!("no reachable swarm agent with id {id}")),
+            1 => Ok(matches[0].to_string()),
+            _ => {
+                let candidates: Vec<&str> = matches.iter().copied().take(10).collect();
+                Err(format!(
+                    "ambiguous id '{id}' — {} candidates: {}",
+                    matches.len(),
+                    candidates.join(", ")
+                ))
+            }
+        }
+    }
+
     /// True if the member has received a queued (do-not-close) message.
     /// The coordinator must NOT close a member with queued input.
     pub fn has_queued(&self, session_id: &str) -> bool {
@@ -422,5 +450,45 @@ mod tests {
         assert_eq!(classify_message_type("Not pure blue, a pastel one"), MessageType::Reminder);
         assert_eq!(classify_message_type("When you finish, also research X"), MessageType::Queue);
         assert_eq!(classify_message_type("hello there"), MessageType::Reminder); // default
+    }
+
+    // ── Phase 3 small fix: unique-prefix id resolution ──
+
+    #[test]
+    fn resolve_exact_match() {
+        let reg = SwarmRegistry::new();
+        reg.insert(MemberHandle::new_swarm("abc-12345-full", "execute", "work", dummy_tx()));
+        let result = reg.resolve_member_id("abc-12345-full");
+        assert_eq!(result, Ok("abc-12345-full".into()));
+    }
+
+    #[test]
+    fn resolve_unique_prefix() {
+        let reg = SwarmRegistry::new();
+        reg.insert(MemberHandle::new_swarm("abc-12345-full", "execute", "work", dummy_tx()));
+        reg.insert(MemberHandle::new_swarm("def-67890-other", "explore", "look", dummy_tx()));
+        let result = reg.resolve_member_id("abc-1");
+        assert_eq!(result, Ok("abc-12345-full".into()));
+    }
+
+    #[test]
+    fn resolve_ambiguous_prefix_lists_candidates() {
+        let reg = SwarmRegistry::new();
+        reg.insert(MemberHandle::new_swarm("abc-11111", "execute", "work", dummy_tx()));
+        reg.insert(MemberHandle::new_swarm("abc-22222", "explore", "look", dummy_tx()));
+        let result = reg.resolve_member_id("abc-");
+        assert!(result.is_err(), "ambiguous prefix must error");
+        let err = result.unwrap_err();
+        assert!(err.contains("abc-11111"), "must list candidates: {err}");
+        assert!(err.contains("abc-22222"), "must list candidates: {err}");
+    }
+
+    #[test]
+    fn resolve_unknown_id() {
+        let reg = SwarmRegistry::new();
+        reg.insert(MemberHandle::new_swarm("abc-12345", "execute", "work", dummy_tx()));
+        let result = reg.resolve_member_id("zzz-99999");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("no reachable"));
     }
 }

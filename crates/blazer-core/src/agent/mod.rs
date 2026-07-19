@@ -1856,9 +1856,13 @@ impl Agent {
     }
 
     async fn handle_subagent_inject(&self, args: &serde_json::Value) -> String {
-        let session_id = match args.get("session_id").and_then(|v| v.as_str()) {
+        let raw_id = match args.get("session_id").and_then(|v| v.as_str()) {
             Some(id) => id.to_string(),
             None => return "sub_agent_inject: missing session_id".to_string(),
+        };
+        let session_id = match self.running_subagents.resolve_member_id(&raw_id) {
+            Ok(id) => id,
+            Err(e) => return e,
         };
         let message = match args.get("message").and_then(|v| v.as_str()) {
             Some(m) => m.to_string(),
@@ -2384,9 +2388,13 @@ impl Agent {
     }
 
     async fn handle_swarm_message(&self, args: &serde_json::Value) -> String {
-        let target_id = match args.get("target_session_id").and_then(|v| v.as_str()) {
+        let raw_id = match args.get("target_session_id").and_then(|v| v.as_str()) {
             Some(id) => id.to_string(),
             None => return "swarm_message: missing target_session_id".into(),
+        };
+        let target_id = match self.running_subagents.resolve_member_id(&raw_id) {
+            Ok(id) => id,
+            Err(e) => return e,
         };
         let message = args
             .get("message")
@@ -2820,10 +2828,14 @@ impl Agent {
     }
 
     async fn handle_swarm_close(&mut self, args: &serde_json::Value) -> String {
-        let Some(sid) = args.get("session_id").and_then(|v| v.as_str()) else {
+        let Some(raw_id) = args.get("session_id").and_then(|v| v.as_str()) else {
             return "swarm_close: missing session_id".to_string();
         };
-        self.running_subagents.close(sid);
+        let sid = match self.running_subagents.resolve_member_id(raw_id) {
+            Ok(id) => id,
+            Err(e) => return e,
+        };
+        self.running_subagents.close(&sid);
         // Dropping the member's handle drops the registry's inject_tx clone; the
         // member's injection_rx then ends and its live-idle loop exits after any
         // in-flight turn.
