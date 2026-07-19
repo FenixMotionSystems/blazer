@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod chat;
 pub mod height_cache;
 pub mod input;
