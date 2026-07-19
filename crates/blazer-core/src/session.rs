@@ -641,6 +641,22 @@ pub fn session_chain_in_dir(
     Ok(chain)
 }
 
+/// Concatenate session entries from multiple sheets (oldest → newest),
+/// inserting a compact-divider boundary marker between each sheet.
+pub fn chain_transcript(sheets: &[Vec<SessionEntry>]) -> Vec<SessionEntry> {
+    let mut result = Vec::new();
+    for (i, sheet) in sheets.iter().enumerate() {
+        if i > 0 {
+            result.push(SessionEntry::User {
+                content: "--- compactado ---".into(),
+                ts: now_ts(),
+            });
+        }
+        result.extend(sheet.iter().cloned());
+    }
+    result
+}
+
 /// One-shot repair for sessions whose auto-generated title never reached the
 /// index (the broken-apply era, pre 2026-07-02): the .jsonl carries a real
 /// `SessionMeta` title, but the index entry still shows a default/empty one —
@@ -2478,5 +2494,38 @@ mod parent_session_id_tests {
         let chain = session_chain_in_dir(base, "orphan").unwrap();
         assert_eq!(chain.len(), 1, "orphan itself is returned even if parent missing");
         assert_eq!(chain[0].id, "orphan");
+    }
+
+    #[test]
+    fn chain_transcript_concatenates_oldest_to_newest_with_boundary_markers() {
+        // Simulate three sheets: grandparent → parent → child.
+        // Each sheet has entries; boundaries get a compact-divider marker.
+        let gp = vec![
+            SessionEntry::User { content: "gp1".into(), ts: "t1".into() },
+            SessionEntry::Assistant { content: "gp2".into(), ts: "t2".into(),
+                thinking: None, input_tokens: None, output_tokens: None,
+                model: None, provider: None },
+        ];
+        let parent = vec![
+            SessionEntry::Compaction { summary: "summary1".into(), part: 1, ts: "t3".into() },
+            SessionEntry::User { content: "p1".into(), ts: "t4".into() },
+        ];
+        let child = vec![
+            SessionEntry::Compaction { summary: "summary2".into(), part: 2, ts: "t5".into() },
+            SessionEntry::User { content: "c1".into(), ts: "t6".into() },
+        ];
+
+        let result = chain_transcript(&[gp, parent, child]);
+        // Should be: gp entries, boundary, parent entries, boundary, child entries
+        let non_boundary: Vec<&str> = result.iter().filter_map(|e| match e {
+            SessionEntry::User { content, .. } if !content.starts_with("---") => Some(content.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(non_boundary, vec!["gp1", "p1", "c1"]);
+        // Two boundaries between three sheets
+        let dividers: usize = result.iter().filter(|e| matches!(e,
+            SessionEntry::User { content, .. } if content.starts_with("---")
+        )).count();
+        assert_eq!(dividers, 2, "two boundaries between three sheets");
     }
 }
