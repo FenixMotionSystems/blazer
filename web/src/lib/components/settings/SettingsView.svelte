@@ -12,6 +12,27 @@
   import CapabilitiesSection from './sections/CapabilitiesSection.svelte';
   import RoutingSection from './sections/RoutingSection.svelte';
   import ApiKeysSection from './sections/ApiKeysSection.svelte';
+  import { settingsData, fetchMemoryIndex, fetchMcpOverview, type MemoryIndexEntry } from '$lib/stores/settingsData.svelte';
+
+  const MEMORY_SCOPE_LABELS: Record<string, string> = {
+    managed:   'Gestionada',
+    user:      'Usuario',
+    project:   'Proyecto',
+    local:     'Local',
+    workspace: 'Workspace',
+    platform:  'Plataforma',
+    global:    'Global',
+  };
+
+  const memoryByScope = $derived.by(() => {
+    const groups = new Map<string, MemoryIndexEntry[]>();
+    for (const entry of settingsData.memoryEntries) {
+      const list = groups.get(entry.scope) ?? [];
+      list.push(entry);
+      groups.set(entry.scope, list);
+    }
+    return [...groups.entries()];
+  });
 
   // Persist config to localStorage whenever any field changes
   $effect(() => {
@@ -54,6 +75,20 @@
   $effect(() => {
     if (!SUPPORTS_DIRECT_PROVIDER && conn.config.mode !== 'server') {
       conn.config.mode = 'server';
+    }
+  });
+
+  // Lazy-load real server data the first time each section is opened, rather
+  // than hardcoded placeholder text (block-a-config R3).
+  $effect(() => {
+    if (activeSection === 'memory' && isServerMode && !settingsData.memoryFetched && !settingsData.memoryLoading) {
+      fetchMemoryIndex();
+    }
+  });
+
+  $effect(() => {
+    if (activeSection === 'mcp' && isServerMode && !settingsData.mcpFetched && !settingsData.mcpLoading) {
+      fetchMcpOverview();
     }
   });
 
@@ -117,16 +152,32 @@
     {#if activeSection === 'memory' && isServerMode}
       <section class="card">
         <div class="card-label">Memoria</div>
-        <p class="hint-box" style="margin:0">Gestiona los niveles de memoria del proyecto. Cada proyecto puede tener su propia memoria o compartir con otros.</p>
+        <p class="hint-box" style="margin:0">Ficheros de memoria reales del servidor, agrupados por scope. Solo lectura por ahora.</p>
         <div class="field">
           <label class="flabel">Scopes de memoria</label>
-          <div class="hint-box">
-            <div style="display:flex;flex-direction:column;gap:6px;">
-              <div><strong>Proyecto</strong> — Memoria aislada por proyecto</div>
-              <div><strong>Global</strong> — Memoria compartida entre proyectos</div>
-              <div><strong>Conversación</strong> — Memoria por sesión de chat</div>
+          {#if settingsData.memoryLoading}
+            <div class="hint-box">Cargando…</div>
+          {:else if settingsData.memoryError}
+            <div class="hint-box" style="color:var(--red)">Error al cargar memoria: {settingsData.memoryError}</div>
+          {:else if memoryByScope.length === 0}
+            <div class="hint-box" style="font-style:italic;color:var(--text-3)">No hay ficheros de memoria todavía.</div>
+          {:else}
+            <div class="memory-scopes">
+              {#each memoryByScope as [scope, entries] (scope)}
+                <div class="memory-scope-group">
+                  <div class="memory-scope-name">{MEMORY_SCOPE_LABELS[scope] ?? scope}</div>
+                  <div class="memory-scope-files">
+                    {#each entries as entry (entry.name)}
+                      <div class="memory-file-row">
+                        <span class="memory-file-name">{entry.name}</span>
+                        {#if entry.title}<span class="memory-file-title">{entry.title}</span>{/if}
+                      </div>
+                    {/each}
+                  </div>
+                </div>
+              {/each}
             </div>
-          </div>
+          {/if}
         </div>
       </section>
     {/if}
@@ -138,9 +189,14 @@
         <div class="field">
           <label class="flabel">Skills disponibles</label>
           <div class="hint-box">
-            <div style="display:flex;flex-direction:column;gap:6px;">
-              <div><strong>Chat</strong> — Skills para conversación</div>
-              <div><strong>Coder</strong> — Skills para desarrollo de código</div>
+            <!-- TODO(R3): el servidor no expone un endpoint que liste las skills
+                 cargadas (chat/coder) — crates/blazer-core/src/tools/skills.rs
+                 gestiona el ciclo de vida (ensure_seed_skill_installed,
+                 skills_audit) pero no hay ruta HTTP tipo GET /api/skills.
+                 Cablear esta sección requiere añadir ese endpoint primero;
+                 hasta entonces se deja este aviso en vez de datos inventados. -->
+            <div style="color:var(--text-3);font-style:italic;">
+              Sin endpoint de servidor para listar skills todavía (ver TODO en el código).
             </div>
           </div>
         </div>
@@ -150,14 +206,27 @@
     {#if activeSection === 'mcp' && isServerMode}
       <section class="card">
         <div class="card-label">MCP / Conectores</div>
-        <p class="hint-box" style="margin:0">Model Context Protocol permite conectar servidores MCP externos como herramientas para los agentes. Esta sección está preparada para su uso futuro.</p>
+        <p class="hint-box" style="margin:0">Model Context Protocol permite conectar servidores MCP externos como herramientas para los agentes.</p>
         <div class="field">
           <label class="flabel">Servidores MCP</label>
-          <div class="hint-box">
-            <div style="display:flex;flex-direction:column;gap:6px;">
-              <div style="color:var(--text-3);font-style:italic;">No hay servidores MCP configurados aún</div>
+          {#if settingsData.mcpLoading}
+            <div class="hint-box">Cargando…</div>
+          {:else if settingsData.mcpError}
+            <div class="hint-box" style="color:var(--red)">Error al cargar MCP: {settingsData.mcpError}</div>
+          {:else if !settingsData.mcpOverview || settingsData.mcpOverview.servers.length === 0}
+            <div class="hint-box" style="font-style:italic;color:var(--text-3)">No hay servidores MCP configurados aún</div>
+          {:else}
+            <div class="mcp-servers">
+              {#each settingsData.mcpOverview.servers as server (server.name)}
+                <div class="mcp-server-row">
+                  <span class="mcp-dot" class:mcp-on={server.connected} class:mcp-off={!server.connected}></span>
+                  <span class="mcp-server-name">{server.name}</span>
+                  <span class="mcp-server-status">{server.display}</span>
+                  <span class="mcp-server-tools">{server.toolCount} tools</span>
+                </div>
+              {/each}
             </div>
-          </div>
+          {/if}
         </div>
       </section>
     {/if}
@@ -350,6 +419,49 @@
 .s-panel :global(.cap-off .cap-dot) { background: var(--text-3); }
 .s-panel :global(.cap-on)  { color: var(--text-2); }
 .s-panel :global(.cap-off) { color: var(--text-3); }
+
+/* Memory scopes (Settings > Memoria) */
+.s-panel :global(.memory-scopes) {
+  display: flex; flex-direction: column; gap: 10px;
+}
+.s-panel :global(.memory-scope-group) {
+  background: var(--bg); border: 1px solid var(--border);
+  border-radius: var(--r-sm); padding: 8px 10px;
+}
+.s-panel :global(.memory-scope-name) {
+  font-size: 11px; font-weight: 600; color: var(--text-2);
+  text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 6px;
+}
+.s-panel :global(.memory-scope-files) {
+  display: flex; flex-direction: column; gap: 4px;
+}
+.s-panel :global(.memory-file-row) {
+  display: flex; align-items: baseline; gap: 8px; font-size: 12px;
+}
+.s-panel :global(.memory-file-name) {
+  font-family: var(--font-mono); color: var(--text);
+}
+.s-panel :global(.memory-file-title) {
+  color: var(--text-3); font-size: 11px;
+}
+
+/* MCP servers (Settings > MCP) */
+.s-panel :global(.mcp-servers) {
+  display: flex; flex-direction: column; gap: 6px;
+}
+.s-panel :global(.mcp-server-row) {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 8px; background: var(--bg); border: 1px solid var(--border);
+  border-radius: var(--r-sm); font-size: 12px;
+}
+.s-panel :global(.mcp-dot) {
+  width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0;
+}
+.s-panel :global(.mcp-dot.mcp-on)  { background: var(--green); box-shadow: 0 0 6px rgba(74,222,128,0.5); }
+.s-panel :global(.mcp-dot.mcp-off) { background: var(--text-3); }
+.s-panel :global(.mcp-server-name) { font-weight: 600; color: var(--text); }
+.s-panel :global(.mcp-server-status) { color: var(--text-3); }
+.s-panel :global(.mcp-server-tools) { margin-left: auto; color: var(--text-3); font-size: 11px; }
 
 .s-panel :global(.backend-grid) {
   display: grid;
