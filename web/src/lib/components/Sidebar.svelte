@@ -25,8 +25,7 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
   );
 
   function openSettings() {
-    app.prevMode = app.mode !== 'settings' ? app.mode : (app.prevMode ?? 'chat');
-    app.mode = 'settings';
+    app.modal = { type: 'settings' };
   }
 
   // Connection status label for footer

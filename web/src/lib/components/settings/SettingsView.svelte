@@ -27,24 +27,28 @@
   });
 
   function back() {
-    app.mode = app.prevMode ?? 'chat';
+    app.modal = null;
   }
 
   const copy = $derived(copyFor(app.locale));
 
   const isServerMode = $derived(isServerConnectionMode(conn.config));
 
-  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'capabilities';
+  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'capabilities' | 'general' | 'memory' | 'skills' | 'mcp';
   let activeSection = $state<SettingsSection>('connection');
 
   const NAV_SECTIONS = $derived(
     [
-      { id: 'connection'   as SettingsSection, label: copy.connection },
-      { id: 'account'      as SettingsSection, label: copy.account },
-      { id: 'providers'    as SettingsSection, label: copy.providers },
-      { id: 'routing'      as SettingsSection, label: copy.routing },
+      { id: 'general'     as SettingsSection, label: 'General' },
+      { id: 'connection'  as SettingsSection, label: copy.connection },
+      { id: 'account'     as SettingsSection, label: copy.account },
+      { id: 'providers'   as SettingsSection, label: copy.providers },
+      { id: 'routing'     as SettingsSection, label: copy.routing },
       { id: 'capabilities' as SettingsSection, label: copy.capabilities },
-    ].filter((s) => s.id === 'connection' || isServerMode)
+      { id: 'memory'      as SettingsSection, label: 'Memoria' },
+      { id: 'skills'      as SettingsSection, label: 'Skills' },
+      { id: 'mcp'         as SettingsSection, label: 'MCP' },
+    ].filter((s) => s.id === 'general' || s.id === 'connection' || isServerMode)
   );
 
   $effect(() => {
@@ -56,15 +60,6 @@
 </script>
 
 <div class="settings-view">
-  <div class="s-header">
-    <button class="back-btn" onclick={back}>
-      <svg viewBox="0 0 16 16" fill="currentColor">
-        <path fill-rule="evenodd" d="M15 8a.5.5 0 0 0-.5-.5H2.707l3.147-3.146a.5.5 0 1 0-.708-.708l-4 4a.5.5 0 0 0 0 .708l4 4a.5.5 0 0 0 .708-.708L2.707 8.5H14.5A.5.5 0 0 0 15 8"/>
-      </svg>
-      {copy.back}
-    </button>
-    <h1 class="s-title">{copy.settings}</h1>
-  </div>
 
   <div class="s-layout">
     <nav class="s-nav">
@@ -99,6 +94,74 @@
       <CapabilitiesSection />
     {/if}
 
+    {#if activeSection === 'general'}
+      <section class="card">
+        <div class="card-label">General</div>
+        <div class="field">
+          <label class="flabel">Tema</label>
+          <div class="preset-row">
+            <button class="preset-btn" class:active-pill={app.theme === 'dark'} onclick={() => app.theme = 'dark'}>_Oscuro_</button>
+            <button class="preset-btn" class:active-pill={app.theme === 'light'} onclick={() => app.theme = 'light'}>_Claro_</button>
+          </div>
+        </div>
+        <div class="field">
+          <label class="flabel">Idioma</label>
+          <div class="preset-row">
+            <button class="preset-btn" class:active-pill={app.locale === 'es'} onclick={() => app.locale = 'es'}>Español</button>
+            <button class="preset-btn" class:active-pill={app.locale === 'en'} onclick={() => app.locale = 'en'}>English</button>
+          </div>
+        </div>
+      </section>
+    {/if}
+
+    {#if activeSection === 'memory' && isServerMode}
+      <section class="card">
+        <div class="card-label">Memoria</div>
+        <p class="hint-box" style="margin:0">Gestiona los niveles de memoria del proyecto. Cada proyecto puede tener su propia memoria o compartir con otros.</p>
+        <div class="field">
+          <label class="flabel">Scopes de memoria</label>
+          <div class="hint-box">
+            <div style="display:flex;flex-direction:column;gap:6px;">
+              <div><strong>Proyecto</strong> — Memoria aislada por proyecto</div>
+              <div><strong>Global</strong> — Memoria compartida entre proyectos</div>
+              <div><strong>Conversación</strong> — Memoria por sesión de chat</div>
+            </div>
+          </div>
+        </div>
+      </section>
+    {/if}
+
+    {#if activeSection === 'skills' && isServerMode}
+      <section class="card">
+        <div class="card-label">Skills</div>
+        <p class="hint-box" style="margin:0">Skills son módulos de conocimiento que el agente puede cargar dinámicamente.</p>
+        <div class="field">
+          <label class="flabel">Skills disponibles</label>
+          <div class="hint-box">
+            <div style="display:flex;flex-direction:column;gap:6px;">
+              <div><strong>Chat</strong> — Skills para conversación</div>
+              <div><strong>Coder</strong> — Skills para desarrollo de código</div>
+            </div>
+          </div>
+        </div>
+      </section>
+    {/if}
+
+    {#if activeSection === 'mcp' && isServerMode}
+      <section class="card">
+        <div class="card-label">MCP / Conectores</div>
+        <p class="hint-box" style="margin:0">Model Context Protocol permite conectar servidores MCP externos como herramientas para los agentes. Esta sección está preparada para su uso futuro.</p>
+        <div class="field">
+          <label class="flabel">Servidores MCP</label>
+          <div class="hint-box">
+            <div style="display:flex;flex-direction:column;gap:6px;">
+              <div style="color:var(--text-3);font-style:italic;">No hay servidores MCP configurados aún</div>
+            </div>
+          </div>
+        </div>
+      </section>
+    {/if}
+
     </div>
   </div>
 </div>
@@ -109,23 +172,6 @@
   height: 100%; overflow: hidden;
   background: var(--bg);
 }
-
-/* Header */
-.s-header {
-  display: flex; align-items: center; gap: 12px;
-  padding: 14px 24px; border-bottom: 1px solid var(--border);
-  background: var(--surface); flex-shrink: 0;
-}
-.back-btn {
-  display: flex; align-items: center; gap: 5px;
-  background: transparent; border: none; color: var(--text-3);
-  cursor: pointer; font-size: 12.5px; padding: 5px 8px;
-  border-radius: var(--r-sm); font-family: inherit;
-  transition: all 0.18s;
-}
-.back-btn:hover { background: var(--surface-2); color: var(--text-2); transform: translateX(-2px); }
-.back-btn svg { width: 13px; height: 13px; }
-.s-title { font-size: 14px; font-weight: 600; }
 
 /* Layout */
 .s-layout {
