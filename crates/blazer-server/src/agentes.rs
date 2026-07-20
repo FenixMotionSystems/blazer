@@ -916,6 +916,17 @@ fn knowledge_dir(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".blazer").join("knowledge")
 }
 
+/// The markdown filename a knowledge upload should produce. If the upload is
+/// already markdown, keep its name (no second `.md`). Otherwise append `.md`.
+fn knowledge_md_name(safe_name: &str) -> String {
+    let lower = safe_name.to_ascii_lowercase();
+    if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        safe_name.to_string()
+    } else {
+        format!("{safe_name}.md")
+    }
+}
+
 /// Build a knowledge manifest string for the agent prompt.
 /// Lists `.blazer/knowledge/*.md` files with their first heading/line.
 /// Returns None if no knowledge files exist.
@@ -1016,17 +1027,34 @@ pub async fn upload_knowledge_handler(
         })?;
 
         let path = kdir.join(&safe_name);
-        std::fs::write(&path, &data).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": e.to_string()})),
-            )
-                .into_response()
-        })?;
+        let md_path = kdir.join(knowledge_md_name(&safe_name));
 
-        // Convert the uploaded file to readable markdown
-        let md_path = kdir.join(format!("{}.md", safe_name));
-        match doc_convert::convert(&data, &safe_name) {
+        // If the upload is already markdown, write it once — no conversion needed.
+        let is_already_md = {
+            let lower = safe_name.to_ascii_lowercase();
+            lower.ends_with(".md") || lower.ends_with(".markdown")
+        };
+
+        if is_already_md {
+            std::fs::write(&md_path, &data).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": e.to_string()})),
+                )
+                    .into_response()
+            })?;
+        } else {
+            // Save the original non-md file
+            std::fs::write(&path, &data).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": e.to_string()})),
+                )
+                    .into_response()
+            })?;
+
+            // Convert the uploaded file to readable markdown
+            match doc_convert::convert(&data, &safe_name) {
             doc_convert::ConvertOutcome::Text(md) => {
                 if let Err(e) = std::fs::write(&md_path, &md) {
                     warn!(
@@ -1073,6 +1101,7 @@ pub async fn upload_knowledge_handler(
                     safe_name
                 );
                 let _ = std::fs::write(&md_path, &note);
+            }
             }
         }
 
@@ -1803,5 +1832,15 @@ mod tests {
         let real = dir.path().join("real-project");
         std::fs::create_dir_all(real.join(".blazer")).unwrap();
         assert!(is_listable_project_dir(&real));
+    }
+
+    #[test]
+    fn knowledge_md_name_no_double_extension() {
+        assert_eq!(knowledge_md_name("foo.md"), "foo.md");
+        assert_eq!(knowledge_md_name("foo.MD"), "foo.MD");
+        assert_eq!(knowledge_md_name("foo.markdown"), "foo.markdown");
+        assert_eq!(knowledge_md_name("foo.pdf"), "foo.pdf.md");
+        assert_eq!(knowledge_md_name("notes.txt"), "notes.txt.md");
+        assert_eq!(knowledge_md_name("report.docx"), "report.docx.md");
     }
 }
