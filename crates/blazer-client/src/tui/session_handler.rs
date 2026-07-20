@@ -811,24 +811,16 @@ impl App {
                 }
             }
             AgentMessage::Compacted {
-                new_session_id,
+                new_session_id: _,
                 part,
                 ..
             } => {
                 let marker = i18n::t_simple(&self.lang, "compact-divider").into_owned();
-                // Central point for ALL core compactions (auto mid-turn + manual
-                // /compact). The manual path emits ResponseComplete with
-                // last_input_tokens: 0, which the `> 0` guard there intentionally
-                // ignores — so without this reset the header stays frozen on the
-                // pre-compaction (stale, too-high) count. These counters are
-                // App-global, not per-session, so reset applies regardless of
-                // which session ends up active below.
                 self.last_input_tokens = 0;
                 self.last_output_tokens = 0;
                 self.last_response_tokens_used = 0;
                 if let Some(s) = self.active_session_mut() {
                     s.compacting_since = None;
-                    // Push the compactado divider marker.
                     s.messages.push(ChatMessage {
                         id: format!("compact-part-{part}"),
                         role: MessageRole::System,
@@ -838,35 +830,6 @@ impl App {
                         attachments: vec![],
                         timestamp: chrono::Utc::now(),
                     });
-                }
-                // Switch active session to the new child so the agent
-                // continues from the compacted state.
-                let old_id = self.active_session_id.clone();
-                if old_id.as_deref() != Some(&new_session_id) {
-                    // Load or create the child session slot.
-                    if !self.sessions.contains_key(&new_session_id) {
-                        let mut child_state =
-                            session_state::TuiSessionState::new(new_session_id.clone());
-                        // Inherit parent session index if available.
-                        if let Some(parent_id) = &old_id {
-                            if let Some(parent) = self.sessions.get(parent_id) {
-                                if let Some(parent_entry) = &parent.session {
-                                    child_state.session = Some(blazer_core::SessionIndexEntry {
-                                        id: new_session_id.clone(),
-                                        title: parent_entry.title.clone(),
-                                        preview: None,
-                                        project_dir: parent_entry.project_dir.clone(),
-                                        agent_slug: parent_entry.agent_slug.clone(),
-                                        parent_session_id: Some(parent_id.clone()),
-                                        created_at: blazer_core::session::now_ts(),
-                                        last_updated: blazer_core::session::now_ts(),
-                                    });
-                                }
-                            }
-                        }
-                        self.sessions.insert(new_session_id.clone(), child_state);
-                    }
-                    self.active_session_id = Some(new_session_id);
                 }
             }
             AgentMessage::SwarmModeActivated {
@@ -1227,6 +1190,48 @@ mod swarm_panel_lifecycle_tests {
         assert!(
             app.sessions.contains_key("child-1"),
             "the closed member's state must stay in memory"
+        );
+    }
+}
+
+#[cfg(test)]
+mod compaction_same_session_tests {
+    use super::*;
+
+    #[test]
+    fn compacted_keeps_active_session_and_appends_marker() {
+        let mut app = App::default();
+        let before_id = app.active_session_id.clone();
+        let before_len = app.active_session().unwrap().messages.len();
+
+        // Seed a few messages so we can verify they survive.
+        let parent_id = before_id.clone().unwrap();
+        app.handle_session_agent_message(
+            &parent_id,
+            AgentMessage::ResponseChunk("hello".into()),
+        );
+
+        // Now dispatch Compacted with the SAME session id (no child).
+        app.handle_session_agent_message(
+            &parent_id,
+            AgentMessage::Compacted {
+                messages_compacted: 5,
+                tokens_before: 1000,
+                tokens_after: 200,
+                part: 1,
+                new_session_id: parent_id.clone(),
+            },
+        );
+
+        assert_eq!(
+            app.active_session_id,
+            before_id,
+            "must NOT switch session"
+        );
+        assert_eq!(
+            app.active_session().unwrap().messages.len(),
+            before_len + 1,
+            "marker added to the same session"
         );
     }
 }
