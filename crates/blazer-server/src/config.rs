@@ -135,6 +135,11 @@ pub struct LlmConfig {
     /// Optional set of advertised models for UI pickers.
     #[serde(default)]
     pub models: Vec<String>,
+    /// Models the user explicitly deleted. `refresh_models` must not merge
+    /// these back in from the live `/v1/models` list (the "deleted models
+    /// reappear" bug); explicitly re-adding a model clears it from here.
+    #[serde(default)]
+    pub removed_models: Vec<String>,
     /// Per-model context windows, when a provider exposes mixed limits.
     #[serde(default)]
     pub model_context_sizes: BTreeMap<String, u32>,
@@ -506,6 +511,7 @@ impl LlmConfig {
         config.base_url = entry.base_url;
         config.model_name = entry.default_model;
         config.models = entry.models;
+        config.removed_models = entry.removed_models;
         config.model_context_sizes = entry.model_context_sizes;
         config.model_output_tokens = entry.model_output_tokens;
         config.model_vision_support = entry.model_vision_support;
@@ -564,6 +570,7 @@ impl Default for LlmConfig {
             base_url: "http://localhost:8081".into(),
             model_name: None,
             models: Vec::new(),
+            removed_models: Vec::new(),
             model_context_sizes: BTreeMap::new(),
             model_output_tokens: BTreeMap::new(),
             model_vision_support: BTreeMap::new(),

@@ -422,6 +422,12 @@ pub struct DirectProviderCatalogEntry {
     pub provider: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
+    /// Models the user explicitly deleted from this provider. `refresh_models`
+    /// re-fetches `/v1/models` and merges the live list back in, so without
+    /// this suppression set every deleted model reappeared on the next
+    /// refresh. Explicitly re-adding a model clears it from here.
+    #[serde(default)]
+    pub removed_models: Vec<String>,
     #[serde(default)]
     pub context_size: Option<u32>,
     #[serde(default)]
@@ -625,6 +631,7 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             base_url: preset.base_url.to_string(),
             default_model: Some(preset.default_model.to_string()),
             models: vec![preset.default_model.to_string()],
+            removed_models: Vec::new(),
             api_key_env: preset.api_key_env.map(|s| s.to_string()),
             api_key: None,
             provider: Some("openai_compat".to_string()),

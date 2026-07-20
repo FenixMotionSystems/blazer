@@ -158,6 +158,7 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             base_url,
             default_model,
             models,
+            removed_models: Vec::new(),
             api_key_env: p.env.first().cloned(),
             api_key: None,
             provider: Some(provider_kind),

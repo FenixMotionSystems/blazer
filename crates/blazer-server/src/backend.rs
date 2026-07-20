@@ -833,20 +833,11 @@ impl BackendManager {
                 .get_mut(&provider_id)
                 .ok_or_else(|| anyhow!("provider '{}' is not configured", provider_id))?;
 
-            // Merge: keep models already in config (from TOML) + add any new ones from the API.
-            // This way hardcoded fallbacks survive even if the API returns a narrow list.
-            // Also skip API models that are unprefixed duplicates of prefixed TOML models
-            // (e.g. API returns "deepseek-v4-pro" but TOML has "opencode-go/deepseek-v4-pro").
-            let mut merged = runtime.config.models.clone();
-            for model in fetched_models {
-                let already_present = merged
-                    .iter()
-                    .any(|m| m == &model || m.ends_with(&format!("/{}", model)));
-                if !already_present {
-                    merged.push(model);
-                }
-            }
-            runtime.config.models = dedupe_models(merged);
+            runtime.config.models = merge_fetched_models(
+                runtime.config.models.clone(),
+                fetched_models,
+                &runtime.config.removed_models,
+            );
         }
 
         self.snapshot().await
@@ -890,6 +881,8 @@ impl BackendManager {
                         models.insert(0, model_name.to_string());
                     }
                     runtime.config.models = dedupe_models(models);
+                    // Explicitly choosing a model un-deletes it.
+                    runtime.config.removed_models.retain(|m| m != model_name);
                 }
             }
 
@@ -966,6 +959,11 @@ impl BackendManager {
             }
 
             runtime.config.models.retain(|value| value != &model);
+            // Remember the deletion so refresh_models does not merge the model
+            // back in from the live /v1/models list ("deleted models reappear").
+            if !runtime.config.removed_models.iter().any(|m| m == &model) {
+                runtime.config.removed_models.push(model);
+            }
             runtime.config.clone()
         };
 
@@ -1248,6 +1246,7 @@ impl BackendManager {
                 base_url,
                 model_name: Some(model_name.clone()),
                 models: vec![model_name],
+                removed_models: Vec::new(),
                 model_context_sizes: BTreeMap::new(),
                 model_output_tokens: BTreeMap::new(),
                 model_vision_support: BTreeMap::new(),
@@ -1283,6 +1282,7 @@ impl BackendManager {
                 base_url: preset.base_url.to_string(),
                 model_name: Some(preset.default_model.to_string()),
                 models: vec![],
+                removed_models: Vec::new(),
                 model_context_sizes: BTreeMap::new(),
                 model_output_tokens: BTreeMap::new(),
                 model_vision_support: BTreeMap::new(),
@@ -1559,6 +1559,7 @@ fn persist_provider_config(id: &str, config: &LlmConfig) -> Result<()> {
         base_url: config.base_url.clone(),
         default_model: config.model_name.clone(),
         models: config.advertised_models(),
+        removed_models: config.removed_models.clone(),
         api_key_env: config.api_key_env.clone(),
         api_key: None,
         provider: Some(config.provider.clone()),
@@ -1577,6 +1578,32 @@ fn persist_provider_config(id: &str, config: &LlmConfig) -> Result<()> {
     };
     blazer_common::providers_store::upsert_at(&path, entry)?;
     Ok(())
+}
+
+/// Merge the live `/v1/models` list into the configured one: keep configured
+/// models (hardcoded TOML fallbacks survive a narrow API answer), add new API
+/// models, skip API models that are unprefixed duplicates of prefixed entries
+/// (API says "deepseek-v4-pro", config has "opencode-go/deepseek-v4-pro"), and
+/// NEVER resurrect a model the user explicitly deleted (`removed`) — with the
+/// same prefixed-duplicate matching. Pure — unit-tested.
+fn merge_fetched_models(
+    existing: Vec<String>,
+    fetched: Vec<String>,
+    removed: &[String],
+) -> Vec<String> {
+    let mut merged = existing;
+    for model in fetched {
+        let already_present = merged
+            .iter()
+            .any(|m| m == &model || m.ends_with(&format!("/{}", model)));
+        let deleted_by_user = removed
+            .iter()
+            .any(|m| m == &model || m.ends_with(&format!("/{}", model)));
+        if !already_present && !deleted_by_user {
+            merged.push(model);
+        }
+    }
+    dedupe_models(merged)
 }
 
 fn dedupe_models(models: Vec<String>) -> Vec<String> {
@@ -1930,6 +1957,77 @@ mod tests {
         assert_eq!(
             handle.config.max_output_tokens_for_active_model(),
             Some(32_768)
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[test]
+    fn merge_fetched_models_never_resurrects_user_deleted_models() {
+        // The "deleted models reappear" bug: remove_model dropped the model
+        // from config, but the next refresh_models merged it back in from the
+        // live /v1/models answer.
+        let merged = merge_fetched_models(
+            vec!["ornith-1.0-35b".into()],
+            vec!["ornith-1.0-35b".into(), "qwen3.6".into(), "new-model".into()],
+            &["qwen3.6".into()],
+        );
+        assert_eq!(merged, vec!["ornith-1.0-35b".to_string(), "new-model".to_string()]);
+    }
+
+    #[test]
+    fn merge_fetched_models_suppresses_unprefixed_duplicates_of_removed_models() {
+        // Same prefixed-duplicate rule the presence check uses: the API says
+        // "deepseek-v4-pro" while the user deleted "opencode-go/deepseek-v4-pro".
+        let merged = merge_fetched_models(
+            vec![],
+            vec!["deepseek-v4-pro".into()],
+            &["opencode-go/deepseek-v4-pro".into()],
+        );
+        assert!(merged.is_empty(), "got: {merged:?}");
+    }
+
+    #[tokio::test]
+    async fn remove_model_persists_the_suppression_across_restart() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-removed.json");
+        let auth_path = unique_temp_path("auth-removed.json");
+        let routes_path = unique_temp_path("routes-removed.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        let mut provider = local_provider("Local", "ornith-1.0-35b");
+        provider.models.push("qwen3.6".into());
+        config.providers.insert("local".into(), provider);
+
+        let manager = BackendManager::new(&config).unwrap();
+        manager
+            .remove_model(RemoveModelRequest {
+                provider_id: "local".into(),
+                model: "qwen3.6".into(),
+            })
+            .await
+            .unwrap();
+
+        // The suppression reaches providers.json…
+        let persisted = blazer_common::providers_store::load_at(&providers_path);
+        let entry = persisted.iter().find(|e| e.id == "local").unwrap();
+        assert!(!entry.models.iter().any(|m| m == "qwen3.6"));
+        assert_eq!(entry.removed_models, vec!["qwen3.6".to_string()]);
+
+        // …and a restarted manager still refuses to advertise the model.
+        let restarted = BackendManager::new(&config).unwrap();
+        let view = restarted.snapshot().await.unwrap();
+        let local = view.providers.iter().find(|p| p.id == "local").unwrap();
+        assert!(
+            !local.models.iter().any(|m| m == "qwen3.6"),
+            "restarted manager must keep the model deleted, got: {:?}",
+            local.models
         );
 
         let _ = std::fs::remove_file(providers_path);
