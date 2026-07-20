@@ -1,7 +1,6 @@
-// Read-only data for the Settings modal's Memoria / MCP sections (R3 follow-up
-// to block-a-config: those sections used to show fixed placeholder text
-// instead of what the server actually has). Skills has no server endpoint yet
-// (see SKILLS TODO below) so there is nothing to fetch for it here.
+// Read-only data for the Settings modal's Memoria / Skills / MCP sections (R3
+// follow-up to block-a-config: those sections used to show fixed placeholder
+// text instead of what the server actually has).
 import { serverFetch } from '$lib/stores/connection.svelte';
 
 export interface MemoryIndexEntry {
@@ -27,11 +26,23 @@ export interface McpOverview {
   servers: McpServerView[];
 }
 
+export interface SkillEntry {
+  name: string;
+  description: string;
+  category: string;
+  scope: string;
+}
+
 export const settingsData = $state({
   memoryEntries: [] as MemoryIndexEntry[],
   memoryLoading: false,
   memoryFetched: false, // set once an attempt has completed, success or not — guards re-fetch loops on error
   memoryError: null as string | null,
+
+  skillsEntries: [] as SkillEntry[],
+  skillsLoading: false,
+  skillsFetched: false,
+  skillsError: null as string | null,
 
   mcpOverview: null as McpOverview | null,
   mcpLoading: false,
@@ -54,6 +65,24 @@ export async function fetchMemoryIndex(): Promise<void> {
   } finally {
     settingsData.memoryLoading = false;
     settingsData.memoryFetched = true;
+  }
+}
+
+/** GET /api/skills — installed skills across scopes (crates/blazer-server/src/skills_api.rs). */
+export async function fetchSkills(): Promise<void> {
+  settingsData.skillsLoading = true;
+  settingsData.skillsError = null;
+  try {
+    const res = await serverFetch('/api/skills');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    settingsData.skillsEntries = Array.isArray(data?.skills) ? data.skills : [];
+  } catch (e) {
+    settingsData.skillsEntries = [];
+    settingsData.skillsError = String(e);
+  } finally {
+    settingsData.skillsLoading = false;
+    settingsData.skillsFetched = true;
   }
 }
 

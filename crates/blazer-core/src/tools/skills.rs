@@ -341,8 +341,26 @@ pub async fn skill_refine(args: &Value, manifest: Option<&str>) -> Result<String
     Ok(format!("Refined skill '{name}'"))
 }
 
-/// Helper to read all skills from a scope directory without parsing the full index file.
-fn read_skills_from_dir(base: &Path) -> Result<Vec<(String, String)>> {
+/// One enumerated skill: name + description parsed from its `SKILL.md`
+/// frontmatter, plus the `category` it lives under (the directory segment
+/// `<base>/skills/<category>/<name>/`). Used by the server's `GET /api/skills`
+/// listing — `name`/`description` alone (see `read_skills_from_dir`) aren't
+/// enough for the UI to group skills.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillInfo {
+    pub name: String,
+    pub description: String,
+    pub category: String,
+}
+
+/// Enumerate all skills under `<base>/skills/<category>/<name>/SKILL.md`.
+///
+/// Pure read-only walk: parses each `SKILL.md`'s frontmatter but never writes
+/// anything (unlike `regenerate_index`, which also rewrites `SKILLS.md`).
+/// Directories without a readable `SKILL.md`, or one missing `name`/
+/// `description`, are silently skipped rather than erroring — a scope with no
+/// `skills/` dir at all just yields an empty list.
+pub fn list_skills_in(base: &Path) -> Vec<SkillInfo> {
     let skills_root = base.join("skills");
     let mut results = Vec::new();
     if let Ok(cats) = std::fs::read_dir(&skills_root) {
@@ -350,20 +368,33 @@ fn read_skills_from_dir(base: &Path) -> Result<Vec<(String, String)>> {
             if !cat.path().is_dir() {
                 continue;
             }
+            let category = cat.file_name().to_string_lossy().into_owned();
             if let Ok(names) = std::fs::read_dir(cat.path()) {
                 for n in names.flatten() {
                     let md = n.path().join("SKILL.md");
                     if let Ok(content) = std::fs::read_to_string(&md) {
                         let (name, desc) = parse_frontmatter(&content);
-                        if let (Some(name), Some(desc)) = (name, desc) {
-                            results.push((name, desc));
+                        if let (Some(name), Some(description)) = (name, desc) {
+                            results.push(SkillInfo {
+                                name,
+                                description,
+                                category: category.clone(),
+                            });
                         }
                     }
                 }
             }
         }
     }
-    Ok(results)
+    results
+}
+
+/// Helper to read all skills from a scope directory without parsing the full index file.
+fn read_skills_from_dir(base: &Path) -> Result<Vec<(String, String)>> {
+    Ok(list_skills_in(base)
+        .into_iter()
+        .map(|s| (s.name, s.description))
+        .collect())
 }
 
 /// Builds the unified skills prompt by reading and merging skills from both the global
@@ -564,6 +595,32 @@ mod tests {
         assert!(body.contains("description: Render a .step to PNG to verify it."));
         let index = std::fs::read_to_string(dir.path().join("SKILLS.md")).unwrap();
         assert!(index.contains("- render-step — Render a .step to PNG to verify it."));
+    }
+
+    #[test]
+    fn list_skills_in_lists_a_skill_with_its_category() {
+        let dir = tempdir().unwrap();
+        write_skill_at(
+            dir.path(),
+            "cad",
+            "render-step",
+            "Render a .step to PNG to verify it.",
+            "## Steps\n1. freecadcmd ...",
+        )
+        .unwrap();
+
+        let skills = list_skills_in(dir.path());
+
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "render-step");
+        assert_eq!(skills[0].description, "Render a .step to PNG to verify it.");
+        assert_eq!(skills[0].category, "cad");
+    }
+
+    #[test]
+    fn list_skills_in_empty_when_no_skills_dir() {
+        let dir = tempdir().unwrap();
+        assert!(list_skills_in(dir.path()).is_empty());
     }
 
     #[test]

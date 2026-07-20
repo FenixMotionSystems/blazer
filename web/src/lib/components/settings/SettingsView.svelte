@@ -12,7 +12,14 @@
   import CapabilitiesSection from './sections/CapabilitiesSection.svelte';
   import RoutingSection from './sections/RoutingSection.svelte';
   import ApiKeysSection from './sections/ApiKeysSection.svelte';
-  import { settingsData, fetchMemoryIndex, fetchMcpOverview, type MemoryIndexEntry } from '$lib/stores/settingsData.svelte';
+  import {
+    settingsData,
+    fetchMemoryIndex,
+    fetchSkills,
+    fetchMcpOverview,
+    type MemoryIndexEntry,
+    type SkillEntry,
+  } from '$lib/stores/settingsData.svelte';
 
   const MEMORY_SCOPE_LABELS: Record<string, string> = {
     managed:   'Gestionada',
@@ -30,6 +37,24 @@
       const list = groups.get(entry.scope) ?? [];
       list.push(entry);
       groups.set(entry.scope, list);
+    }
+    return [...groups.entries()];
+  });
+
+  const SKILL_SCOPE_LABELS: Record<string, string> = {
+    global:    'Global',
+    workspace: 'Workspace',
+  };
+
+  // Grouped by category (not scope): the categories under <base>/skills/<category>/
+  // are how the user thinks about skills (e.g. "chat" vs "coder"); scope is shown
+  // per-skill instead since a given category can have entries from more than one.
+  const skillsByCategory = $derived.by(() => {
+    const groups = new Map<string, SkillEntry[]>();
+    for (const entry of settingsData.skillsEntries) {
+      const list = groups.get(entry.category) ?? [];
+      list.push(entry);
+      groups.set(entry.category, list);
     }
     return [...groups.entries()];
   });
@@ -83,6 +108,12 @@
   $effect(() => {
     if (activeSection === 'memory' && isServerMode && !settingsData.memoryFetched && !settingsData.memoryLoading) {
       fetchMemoryIndex();
+    }
+  });
+
+  $effect(() => {
+    if (activeSection === 'skills' && isServerMode && !settingsData.skillsFetched && !settingsData.skillsLoading) {
+      fetchSkills();
     }
   });
 
@@ -185,20 +216,33 @@
     {#if activeSection === 'skills' && isServerMode}
       <section class="card">
         <div class="card-label">Skills</div>
-        <p class="hint-box" style="margin:0">Skills son módulos de conocimiento que el agente puede cargar dinámicamente.</p>
+        <p class="hint-box" style="margin:0">Skills son módulos de conocimiento que el agente puede cargar dinámicamente, agrupados por categoría. Solo lectura por ahora.</p>
         <div class="field">
           <label class="flabel">Skills disponibles</label>
-          <div class="hint-box">
-            <!-- TODO(R3): el servidor no expone un endpoint que liste las skills
-                 cargadas (chat/coder) — crates/blazer-core/src/tools/skills.rs
-                 gestiona el ciclo de vida (ensure_seed_skill_installed,
-                 skills_audit) pero no hay ruta HTTP tipo GET /api/skills.
-                 Cablear esta sección requiere añadir ese endpoint primero;
-                 hasta entonces se deja este aviso en vez de datos inventados. -->
-            <div style="color:var(--text-3);font-style:italic;">
-              Sin endpoint de servidor para listar skills todavía (ver TODO en el código).
+          {#if settingsData.skillsLoading}
+            <div class="hint-box">Cargando…</div>
+          {:else if settingsData.skillsError}
+            <div class="hint-box" style="color:var(--red)">Error al cargar skills: {settingsData.skillsError}</div>
+          {:else if skillsByCategory.length === 0}
+            <div class="hint-box" style="font-style:italic;color:var(--text-3)">No hay skills instaladas todavía.</div>
+          {:else}
+            <div class="memory-scopes">
+              {#each skillsByCategory as [category, entries] (category)}
+                <div class="memory-scope-group">
+                  <div class="memory-scope-name">{category}</div>
+                  <div class="memory-scope-files">
+                    {#each entries as entry (entry.scope + '/' + entry.name)}
+                      <div class="memory-file-row">
+                        <span class="memory-file-name">{entry.name}</span>
+                        <span class="memory-file-title">{entry.description}</span>
+                        <span class="skill-scope-tag">{SKILL_SCOPE_LABELS[entry.scope] ?? entry.scope}</span>
+                      </div>
+                    {/each}
+                  </div>
+                </div>
+              {/each}
             </div>
-          </div>
+          {/if}
         </div>
       </section>
     {/if}
@@ -443,6 +487,10 @@
 }
 .s-panel :global(.memory-file-title) {
   color: var(--text-3); font-size: 11px;
+}
+.s-panel :global(.skill-scope-tag) {
+  margin-left: auto; color: var(--text-3); font-size: 10.5px;
+  text-transform: uppercase; letter-spacing: 0.04em; flex-shrink: 0;
 }
 
 /* MCP servers (Settings > MCP) */

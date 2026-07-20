@@ -63,6 +63,7 @@ mod relay;
 mod runner;
 mod session_manager;
 mod sessions;
+mod skills_api;
 mod sync;
 mod util;
 
@@ -990,6 +991,8 @@ async fn main() -> Result<()> {
             // this the import silently 413'd. Match push_sync.
             post(import_session_handler).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
         )
+        // Skills API (read-only listing for Settings > Skills).
+        .route("/api/skills", get(skills_api::index_handler))
         // Memory API (shared memory as virtual remote folder).
         .route("/api/memory", get(memory_api::index_handler))
         .route(
