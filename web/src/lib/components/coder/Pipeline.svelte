@@ -2,8 +2,8 @@
   import { app } from '$lib/stores/app.svelte';
   import type { CoderJob, CoderJobStatus } from '$lib/types';
 
-  interface Props { job: CoderJob }
-  let { job }: Props = $props();
+  interface Props { job: CoderJob; onclose?: () => void }
+  let { job, onclose }: Props = $props();
 
   // The detailed step-by-step progress now lives in the chat (ChatPane); this
   // sidebar carries the repo/job identity, a coarse status, and the PR result.
@@ -53,6 +53,13 @@
         <path d="M8 4a.5.5 0 0 1 .5.5v3h3a.5.5 0 0 1 0 1h-3v3a.5.5 0 0 1-1 0v-3h-3a.5.5 0 0 1 0-1h3v-3A.5.5 0 0 1 8 4z"/>
       </svg>
     </button>
+    {#if onclose}
+      <button class="pipe-close-btn" onclick={onclose} title="Collapse panel" aria-label="Collapse job panel">
+        <svg viewBox="0 0 16 16" fill="currentColor">
+          <path fill-rule="evenodd" d="M2 3.5a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5z"/>
+        </svg>
+      </button>
+    {/if}
   </div>
 
   <!-- Meta -->
@@ -121,6 +128,14 @@
 .new-job-btn:hover { background: var(--surface-2); color: var(--text-2); }
 .new-job-btn svg { width: 13px; height: 13px; }
 
+.pipe-close-btn {
+  background: transparent; border: none; color: var(--text-3);
+  cursor: pointer; padding: 4px; border-radius: 5px;
+  display: flex; transition: all 0.1s; flex-shrink: 0;
+}
+.pipe-close-btn:hover { background: var(--surface-2); color: var(--text-2); }
+.pipe-close-btn svg { width: 13px; height: 13px; }
+
 .pipe-meta {
   padding: 9px 14px; background: var(--bg);
   border-bottom: 1px solid var(--border);
@@ -177,5 +192,20 @@
 .pr-link:hover {
   background: var(--green); color: black;
   transform: translateY(-1px);
+}
+
+/* Below ~780px this sidebar can no longer sit at a fixed 326px alongside
+   the chat — it would crowd out the conversation and, with no bound on its
+   own height, visually run together with the view's header above it. Cap it
+   to a bounded top strip instead so it stays contained under the header and
+   the chat panel keeps usable room. */
+@media (max-width: 780px) {
+  .pipeline {
+    width: 100%;
+    min-width: 0;
+    max-height: 42vh;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
 }
 </style>

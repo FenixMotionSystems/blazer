@@ -14,6 +14,15 @@
 
   const coderController = $derived(activeJob ? createCoderJobController(activeJob) : null);
 
+  // The job pipeline panel (second, coder-local sidebar) can be closed by the
+  // user independently of the main app sidebar. Re-open it whenever a
+  // (new/different) job becomes active so it never stays hidden by surprise.
+  let pipelineOpen = $state(true);
+  $effect(() => {
+    void app.activeJobId;
+    pipelineOpen = true;
+  });
+
   const coderHint = $derived.by(() => {
     if (isServerConnectionMode(conn.config)) {
       const providerKind = conn.backend?.activeProviderKind?.trim();
@@ -40,6 +49,13 @@
         </svg>
       </button>
     {/if}
+    {#if app.coderState === 'running' && activeJob && !pipelineOpen}
+      <button class="icon-btn pipeline-toggle" aria-label="Show job panel" title="Show job panel" onclick={() => pipelineOpen = true}>
+        <svg viewBox="0 0 16 16" fill="currentColor">
+          <path fill-rule="evenodd" d="M2 3.5a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5z"/>
+        </svg>
+      </button>
+    {/if}
     <div class="coder-copy">
       <div class="coder-kicker">blazer-remote</div>
       <div class="coder-title">Autonomous coding lane</div>
@@ -54,7 +70,9 @@
     </div>
   {:else}
     <div class="running-wrap">
-      <Pipeline job={activeJob} />
+      {#if pipelineOpen}
+        <Pipeline job={activeJob} onclose={() => pipelineOpen = false} />
+      {/if}
       {#if coderController}
         <ChatPane controller={coderController} showAttachments={false} />
       {/if}
@@ -82,7 +100,7 @@
   padding: 16px calc(24px + env(safe-area-inset-right, 0px)) 0 calc(24px + env(safe-area-inset-left, 0px));
 }
 
-.sidebar-toggle {
+.sidebar-toggle, .pipeline-toggle {
   margin-right: 4px;
 }
 
@@ -181,6 +199,13 @@
 
   .idle-wrap {
     padding: 20px 16px 32px;
+  }
+
+  /* Pipeline caps its own width/height at this breakpoint (see Pipeline.svelte);
+     stack it above the chat instead of forcing a cramped side-by-side row that
+     would crowd the header above it. */
+  .running-wrap {
+    flex-direction: column;
   }
 }
 </style>
