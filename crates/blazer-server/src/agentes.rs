@@ -982,7 +982,7 @@ pub fn knowledge_manifest(project_dir: &Path) -> Option<String> {
     let mut manifest =
         "The following knowledge files are available for this project:\n".to_string();
     manifest.push_str(&entries.join("\n"));
-    manifest.push_str("\n\nYou can use the `knowledge_search` tool to search within these documents semantically.");
+    manifest.push_str("\n\nIMPORTANT: These are internal knowledge-base documents, NOT files in the workspace. read_file and glob CANNOT access them — they run in a separate sandbox. Use the `knowledge_search` tool to search within these documents semantically. Do NOT attempt read_file/glob on knowledge filenames.");
     Some(manifest)
 }
 
@@ -1784,6 +1784,15 @@ mod tests {
         assert!(
             manifest.contains("knowledge_search"),
             "Should mention knowledge_search"
+        );
+        // Must explicitly warn that read_file/glob cannot access knowledge files
+        assert!(
+            manifest.to_lowercase().contains("cannot"),
+            "Manifest must state read_file/glob cannot access knowledge"
+        );
+        assert!(
+            manifest.contains("read_file"),
+            "Manifest must mention read_file by name"
         );
     }
 
