@@ -147,7 +147,7 @@
       <span class="compaction-rule"></span>
     </div>
   {:else}
-    <div class="msg-wrap" class:user={msg.role === 'user'}>
+    <div class="msg-wrap" data-msg-id={msg.id} class:user={msg.role === 'user'}>
       <div class="msg-ava" class:ai={msg.role === 'assistant'} class:hu={msg.role === 'user'}>
         {#if msg.role === 'assistant'}<img src="/favicon.png" alt="AI" style="width:100%;height:100%;object-fit:contain;" />{:else}J{/if}
       </div>

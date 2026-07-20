@@ -4,6 +4,7 @@
   import type { ChatController } from '$lib/chat/types';
   import type { ChatMessage } from '$lib/types';
   import MessageList from './MessageList.svelte';
+  import MessageTimeline from './MessageTimeline.svelte';
   import ChatInput from './ChatInput.svelte';
   
   let {
@@ -91,17 +92,20 @@
 </script>
 
 <div class="chat-pane">
-  <div class="pane-msgs msgs" bind:this={msgsContainer} onclick={handleMsgsClick}>
-    <slot name="header" />
-    <MessageList
-      messages={controller.messages}
-      generating={controller.status === 'running'}
-      compacting={compacting}
-      onapprove={onapprove}
-      onreject={onreject}
-      oncanvasopen={oncanvasopen}
-    />
-    <slot name="aside" />
+  <div class="pane-msgs-wrap">
+    <div class="pane-msgs msgs" bind:this={msgsContainer} onclick={handleMsgsClick}>
+      <slot name="header" />
+      <MessageList
+        messages={controller.messages}
+        generating={controller.status === 'running'}
+        compacting={compacting}
+        onapprove={onapprove}
+        onreject={onreject}
+        oncanvasopen={oncanvasopen}
+      />
+      <slot name="aside" />
+    </div>
+    <MessageTimeline messages={controller.messages} container={msgsContainer} />
   </div>
   <!-- Stop only while something is actually running (coder cloning→running).
        `mode === 'observe'` was ALWAYS true for the coder controller, so a
@@ -125,6 +129,10 @@
      column past the modal's edge ("empieza pequeña y se desborda"). No-op in
      the wide main chat where there's always horizontal slack. */
   .chat-pane { display:flex; flex-direction:column; height:100%; min-height:0; min-width:0; }
+  /* Wraps the scrollable transcript only (not the input box below it), so the
+     MessageTimeline rail can be absolutely positioned against exactly the
+     transcript's viewport height without needing to know ChatInput's size. */
+  .pane-msgs-wrap { position:relative; flex:1; min-height:0; min-width:0; display:flex; flex-direction:column; }
   /* Flex column so children center on the cross axis: `.msg-wrap` uses
      `align-self:center` (max-width 920px reading column) and the empty-state
      uses `flex:1` to fill + center. Dropping this in the chat-primitive refactor
