@@ -174,37 +174,6 @@ impl App {
             .and_then(|s| s.title.as_ref())
             .cloned()
             .unwrap_or_else(|| tr!(self, "compact-previous-session").to_string());
-        // #5: the compacted session is a CONTINUATION of the parent — keep the
-        // parent's title so they read as one session, not a fresh "Blazer Session
-        // HH:MM". Falls back to a timestamped name only if the parent was untitled.
-        let new_session_name = old_session
-            .as_ref()
-            .and_then(|s| s.title.clone())
-            .map(|title| title.trim().to_string())
-            .filter(|title| !title.is_empty())
-            .unwrap_or_else(|| {
-                i18n::t(
-                    &self.lang,
-                    "compact-session-title",
-                    &[("time", &chrono::Local::now().format("%H:%M").to_string())],
-                )
-                .to_string()
-            });
-        let now = chrono::Utc::now().to_rfc3339();
-        let new_session = SessionIndexEntry {
-            id: uuid::Uuid::new_v4().to_string(),
-            title: Some(new_session_name),
-            preview: None,
-            project_dir: Some(Self::current_workspace_dir().to_string_lossy().to_string()),
-            agent_slug: None,
-            // Option B: the pre-submit auto-compact child links back to the
-            // session it summarised, same as core force_compaction's linked
-            // child. Records lineage for the glued-chain navigation even though
-            // this fast-path still runs client-side (see Gap 5 in the fixplan).
-            parent_session_id: old_session.as_ref().map(|s| s.id.clone()),
-            created_at: now.clone(),
-            last_updated: now,
-        };
         let current = current_tokens.unwrap_or(original_tokens);
         let threshold = threshold.unwrap_or_else(|| {
             ((max_context_tokens as f32) * DEFAULT_AUTO_COMPACT_THRESHOLD_PCT) as usize
@@ -222,17 +191,17 @@ impl App {
         )
         .to_string();
 
-        if let Some(s) = self.active_session_mut() {
-            s.session = Some(new_session.clone());
-        }
         self.reset_runtime_state();
-        // #6: no welcome splash here — visually the user should just see the
-        // "contexto compactado" divider and keep going, not a fresh empty session.
         self.push_system_message(tr!(self, "compact-divider").to_string());
         self.push_system_message(summary_message);
 
+        // Append the compaction entry to the CURRENT session (same-session, no child).
+        let session_id = old_session
+            .as_ref()
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let mut store =
-            SessionStore::new_for_project(&Self::current_workspace_dir(), &new_session.id)
+            SessionStore::new_for_project(&Self::current_workspace_dir(), &session_id)
                 .map_err(|error| error.to_string())?;
         store
             .append(&SessionEntry::Compaction {

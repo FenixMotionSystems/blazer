@@ -3581,31 +3581,6 @@ pub(crate) fn compacted_history(
     history
 }
 
-/// Build a new child session entry + history from a compaction summary.
-/// Pure — unit-tested. The child inherits the parent's title and gets
-/// `parent_session_id` set. History = [system summary] + recent turns.
-pub(crate) fn build_child_after_compaction(
-    parent: &crate::SessionIndexEntry,
-    summary: &crate::compaction::CompactionSummary,
-    recent: &[ChatMessage],
-) -> (crate::SessionIndexEntry, Vec<ChatMessage>) {
-    use crate::SessionIndexEntry;
-    let child_id = uuid::Uuid::new_v4().to_string();
-    let now = now_ts();
-    let child = SessionIndexEntry {
-        id: child_id,
-        title: parent.title.clone(),
-        preview: None,
-        project_dir: parent.project_dir.clone(),
-        agent_slug: parent.agent_slug.clone(),
-        parent_session_id: Some(parent.id.clone()),
-        created_at: now.clone(),
-        last_updated: now,
-    };
-    let history = compacted_history(summary, recent);
-    (child, history)
-}
-
 impl Agent {
     fn resolve_mcp_call(
         &self,
@@ -4352,66 +4327,8 @@ mod compacted_history_tests {
 }
 
 #[cfg(test)]
-mod build_child_after_compaction_tests {
+mod parse_subagent_and_marker_tests {
     use super::*;
-    use crate::compaction::CompactionSummary;
-    use crate::SessionIndexEntry;
-
-    fn make_parent(id: &str) -> SessionIndexEntry {
-        SessionIndexEntry {
-            id: id.into(),
-            title: Some("My Session".into()),
-            preview: None,
-            project_dir: Some("/tmp/proj".into()),
-            agent_slug: None,
-            parent_session_id: None,
-            created_at: "t1".into(),
-            last_updated: "t1".into(),
-        }
-    }
-
-    fn make_summary() -> CompactionSummary {
-        CompactionSummary {
-            brief: "brief".into(),
-            events: "events".into(),
-            current_state: "state".into(),
-            original_jsonl: "path".into(),
-            messages_compacted: 5,
-            original_tokens: 1000,
-            summary_tokens: 200,
-            part: 1,
-            is_continuation: false,
-            todo_snapshot: None,
-        }
-    }
-
-    #[test]
-    fn child_inherits_parent_id_and_title() {
-        let parent = make_parent("parent-1");
-        let summary = make_summary();
-        let recent = vec![ChatMessage::text("assistant", "recent")];
-        let (child, _) = build_child_after_compaction(&parent, &summary, &recent);
-        assert_eq!(child.parent_session_id.as_deref(), Some("parent-1"));
-        assert_eq!(child.title.as_deref(), Some("My Session"));
-        assert_eq!(child.project_dir.as_deref(), Some("/tmp/proj"));
-        assert_ne!(child.id, "parent-1", "child must have a new id");
-    }
-
-    #[test]
-    fn history_starts_with_system_summary_then_recent() {
-        let parent = make_parent("p");
-        let summary = make_summary();
-        let recent = vec![
-            ChatMessage::text("assistant", "r1"),
-            ChatMessage::text("user", "r2"),
-        ];
-        let (_, history) = build_child_after_compaction(&parent, &summary, &recent);
-        assert_eq!(history.len(), 3, "system summary + 2 recent");
-        assert_eq!(history[0].role, "system");
-        assert!(history[0].content.contains("Session summary"));
-        assert_eq!(history[1].content, "r1");
-        assert_eq!(history[2].content, "r2");
-    }
 
     #[test]
     fn parse_subagent_report_extracts_structured_output() {
@@ -4430,9 +4347,6 @@ mod build_child_after_compaction_tests {
 
     #[test]
     fn compacted_marker_line_includes_part_number() {
-        // This tests the pure helper that the TUI will call.
-        // The TUI side renders the i18n compact-divider; this tests the
-        // agent-side helper that produces the marker text for system messages.
         use crate::compaction::CompactionSummary;
         let summary = CompactionSummary {
             brief: "brief".into(),
