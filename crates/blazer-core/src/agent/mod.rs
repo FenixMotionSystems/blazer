@@ -1384,27 +1384,43 @@ impl Agent {
         if crate::context_metrics::compaction_level_for(current, window).is_none() {
             return Ok(());
         }
-        let _ = self.force_compaction().await?;
+        let _ = self.force_compaction(CompactionReason::Auto).await?;
         Ok(())
     }
 
-    /// Compact now regardless of the threshold. Returns Ok(true) if it actually
-    /// compacted (there was something beyond keep_recent to summarize), else
-    /// Ok(false). Used by the threshold path and the overflow-recovery path.
-    async fn force_compaction(&mut self) -> anyhow::Result<bool> {
+    /// Compact now. Returns Ok(true) if it actually compacted (there was
+    /// something beyond keep_recent to summarize), else Ok(false). Used by
+    /// the threshold path, the overflow-recovery path, and manual `/compact`.
+    ///
+    /// `reason` decides how the "should we bother" gate is applied:
+    /// - `Auto`: respects the normal trigger threshold via `check_compaction`
+    ///   (unchanged from before `CompactionReason` existed — callers only
+    ///   reach here once a threshold/overflow condition already fired).
+    /// - `Manual`: the user explicitly asked for it, so it bypasses the
+    ///   token threshold and compacts whenever there is anything beyond the
+    ///   recent-messages window to summarize — mirroring the old client-side
+    ///   `compact_current_session`'s manual behavior, which never checked the
+    ///   auto-compaction threshold either.
+    async fn force_compaction(&mut self, reason: CompactionReason) -> anyhow::Result<bool> {
         let pairs = self
             .history
             .iter()
             .map(|message| (message.role.clone(), message.content.clone()))
             .collect::<Vec<_>>();
 
-        let decision = check_compaction(&pairs, &self.compaction_config, false);
-        let messages_to_compact = match decision {
-            CompactionDecision::CompactNow {
-                messages_to_compact,
-                ..
-            } => messages_to_compact,
-            _ => return Ok(false),
+        let messages_to_compact = match reason {
+            CompactionReason::Auto => {
+                match check_compaction(&pairs, &self.compaction_config, false) {
+                    CompactionDecision::CompactNow {
+                        messages_to_compact,
+                        ..
+                    } => messages_to_compact,
+                    _ => return Ok(false),
+                }
+            }
+            CompactionReason::Manual => pairs
+                .len()
+                .saturating_sub(self.compaction_config.keep_recent_messages),
         };
 
         if messages_to_compact == 0 || messages_to_compact >= self.history.len() {
@@ -1571,6 +1587,88 @@ impl Agent {
             .await;
 
         Ok(true)
+    }
+
+    /// Entry point for a manual `/compact` request. The host builds a fresh,
+    /// session-scoped `Agent` exactly like it would for a real turn (see
+    /// `run_with_images`), spawns this instead of a real turn, and sends
+    /// `HostMessage::Compact` down the host channel right after — mirroring
+    /// how `HostMessage::Cancel`/`ApproveTool` reach an in-flight turn.
+    ///
+    /// This waits for that explicit trigger (so an immediate `Cancel` can
+    /// still pre-empt it), runs the SAME `force_compaction` used by automatic
+    /// mid-turn compaction — tagged `CompactionReason::Manual` — and then
+    /// always returns to idle: per `compaction_should_continue_turn`, manual
+    /// compaction never auto-starts a new turn, unlike `Auto`.
+    pub async fn run_manual_compaction(&mut self) -> anyhow::Result<()> {
+        self.set_state(AgentState::Processing).await?;
+
+        if let Some(mut host_rx) = self.host_rx.take() {
+            let received = tokio::select! {
+                _ = self.cancel.cancelled() => None,
+                msg = host_rx.recv() => msg,
+            };
+            self.host_rx = Some(host_rx);
+            match received {
+                Some(HostMessage::Compact) => {}
+                _ => {
+                    // Cancelled, or the channel closed, before the trigger
+                    // arrived — nothing to compact, just go back to idle.
+                    let _ = self.set_state(AgentState::Idle).await;
+                    return Ok(());
+                }
+            }
+        }
+
+        let reason = CompactionReason::Manual;
+        let outcome = self.force_compaction(reason).await;
+
+        match outcome {
+            Ok(true) => {
+                let estimated_context_tokens = self.estimated_context_tokens_now(None);
+                let _ = self
+                    .event_tx
+                    .send(AgentMessage::ResponseComplete {
+                        tokens_used: 0,
+                        duration_ms: 0,
+                        estimated_context_tokens,
+                        max_context_tokens: self.compaction_config.max_context_tokens,
+                        compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
+                        last_input_tokens: 0,
+                        last_output_tokens: 0,
+                        finish_reason: None,
+                    })
+                    .await;
+            }
+            Ok(false) => {
+                let _ = self
+                    .event_tx
+                    .send(AgentMessage::Error {
+                        message: "Nothing to compact yet — not enough conversation history."
+                            .to_string(),
+                    })
+                    .await;
+            }
+            Err(error) => {
+                let _ = self
+                    .event_tx
+                    .send(AgentMessage::Error {
+                        message: error.to_string(),
+                    })
+                    .await;
+            }
+        }
+
+        // Manual compaction never auto-starts a new turn — it stops here and
+        // waits for the next user input. This is the one call site where that
+        // decision is actually made; `compaction_should_continue_turn` is the
+        // pure function callers of `force_compaction` reason about (Auto's
+        // mid-turn callers keep going by construction — they simply don't
+        // return here at all).
+        if !compaction_should_continue_turn(reason) {
+            self.set_state(AgentState::Idle).await?;
+        }
+        Ok(())
     }
 
     pub async fn update_todo_list(&mut self, new_list: Vec<TodoItem>) -> anyhow::Result<()> {
@@ -3471,6 +3569,31 @@ pub enum CompactionReason {
     Auto,
     /// User ran `/compact`.
     Manual,
+}
+
+/// Whether the agent should keep working after a compaction, or stop and
+/// return to idle. Auto compaction happens mid-turn — the model was already
+/// mid-flight, so the loop keeps going once the context has room again.
+/// Manual compaction (`/compact`) is a standalone action the user asked for
+/// while idle — it must NOT auto-start a new turn afterward, it just returns
+/// to idle waiting for the next user input. Pure — unit-tested.
+pub fn compaction_should_continue_turn(reason: CompactionReason) -> bool {
+    matches!(reason, CompactionReason::Auto)
+}
+
+#[cfg(test)]
+mod compaction_should_continue_turn_tests {
+    use super::*;
+
+    #[test]
+    fn auto_compaction_continues_the_turn() {
+        assert!(compaction_should_continue_turn(CompactionReason::Auto));
+    }
+
+    #[test]
+    fn manual_compaction_stops_and_returns_to_idle() {
+        assert!(!compaction_should_continue_turn(CompactionReason::Manual));
+    }
 }
 
 /// Build a new child session entry + history from a compaction summary.

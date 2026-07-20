@@ -89,9 +89,14 @@ impl App {
         }
     }
 
+    /// Pre-submit automatic compaction (level-driven: Micro/Emergency are fast
+    /// local trims, Auto falls through to an LLM summary). This is distinct
+    /// from manual `/compact`, which now routes entirely through the core
+    /// agent's `force_compaction`/`CompactionReason::Manual` (see
+    /// `trigger_manual_compact` below) instead of this client-side
+    /// summariser — manual compaction no longer calls this method.
     pub(super) async fn compact_current_session(
         &mut self,
-        automatic: bool,
         current_tokens: Option<usize>,
         threshold: Option<usize>,
         level: Option<blazer_core::CompactionLevel>,
@@ -196,34 +201,22 @@ impl App {
             created_at: now.clone(),
             last_updated: now,
         };
-        let summary_message = if automatic {
-            let current = current_tokens.unwrap_or(original_tokens);
-            let threshold = threshold.unwrap_or_else(|| {
-                ((max_context_tokens as f32) * DEFAULT_AUTO_COMPACT_THRESHOLD_PCT) as usize
-            });
-            i18n::t(
-                &self.lang,
-                "compact-auto-summary",
-                &[
-                    ("current", &current.to_string()),
-                    ("max", &max_context_tokens.to_string()),
-                    ("threshold", &threshold.to_string()),
-                    ("source", &previous_session),
-                    ("summary", &summary.to_system_message()),
-                ],
-            )
-            .to_string()
-        } else {
-            i18n::t(
-                &self.lang,
-                "compact-manual-summary",
-                &[
-                    ("source", &previous_session),
-                    ("summary", &summary.to_system_message()),
-                ],
-            )
-            .to_string()
-        };
+        let current = current_tokens.unwrap_or(original_tokens);
+        let threshold = threshold.unwrap_or_else(|| {
+            ((max_context_tokens as f32) * DEFAULT_AUTO_COMPACT_THRESHOLD_PCT) as usize
+        });
+        let summary_message = i18n::t(
+            &self.lang,
+            "compact-auto-summary",
+            &[
+                ("current", &current.to_string()),
+                ("max", &max_context_tokens.to_string()),
+                ("threshold", &threshold.to_string()),
+                ("source", &previous_session),
+                ("summary", &summary.to_system_message()),
+            ],
+        )
+        .to_string();
 
         if let Some(s) = self.active_session_mut() {
             s.session = Some(new_session.clone());
@@ -247,6 +240,140 @@ impl App {
         self.save_history();
 
         Ok(summary.ui_marker().collapsed_text)
+    }
+
+    /// Manual `/compact`: builds a fresh, session-scoped `Agent` — the same
+    /// shape `handle_submit` builds for a real turn — and spawns
+    /// `Agent::run_manual_compaction()` instead of a real turn. That runs the
+    /// SAME core `force_compaction` automatic mid-turn compaction uses
+    /// (tagged `CompactionReason::Manual`), so manual compaction now creates
+    /// a linked child session and drives the UI purely through
+    /// `AgentMessage::Compacting`/`Compacted`/`ResponseComplete`/`Error` —
+    /// the same events `session_handler.rs` already renders for automatic
+    /// compaction. Non-blocking: spawned like a normal turn instead of
+    /// awaited inline, so the render loop keeps running while it compacts.
+    ///
+    /// Works in both TUI connection modes: the TUI always runs the `Agent`
+    /// loop in-process (see `handle_submit`) — "server mode" only changes
+    /// which LLM endpoint the provider targets, mirrored here the same way
+    /// `handle_submit` resolves `llm`/`config`.
+    pub(super) async fn trigger_manual_compact(&mut self) {
+        if self.is_agent_busy() {
+            self.push_system_message(tr!(self, "compact-busy").to_string());
+            return;
+        }
+
+        let connection_mode = Self::resolved_connection_mode();
+        if connection_mode == "offline" {
+            self.push_system_message(tr!(self, "status-offline").to_string());
+            return;
+        }
+
+        let llm = match if connection_mode == "server" {
+            self.llm_for_server_relay()
+        } else {
+            Self::llm_from_env()
+        } {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                self.push_system_message(
+                    i18n::t(&self.lang, "llm-not-configured-short", &[("error", &error)])
+                        .to_string(),
+                );
+                return;
+            }
+        };
+
+        let config = if connection_mode == "server" {
+            match server_relay_provider_config(&llm.endpoint, llm.model.clone()) {
+                Ok(mut config) => {
+                    config.api_key = llm.api_key.clone();
+                    config
+                }
+                Err(error) => {
+                    self.push_system_message(
+                        i18n::t(
+                            &self.lang,
+                            "llm-not-configured-short",
+                            &[("error", &error.to_string())],
+                        )
+                        .to_string(),
+                    );
+                    return;
+                }
+            }
+        } else {
+            ProviderConfig {
+                provider: Self::resolved_provider_kind(),
+                base_url: llm.endpoint,
+                api_key: llm.api_key,
+                model_name: Some(llm.model.clone()),
+                reasoning_effort: llm.reasoning_effort,
+                max_tokens: Self::resolved_max_output_tokens(&llm.model),
+                ..ProviderConfig::default()
+            }
+        };
+        let provider = create_provider(config);
+
+        let session_id = self.ensure_session().id.clone();
+        let workspace_dir = Self::current_workspace_dir();
+        let session_store_dir = Self::sessions_dir_for_workspace(&workspace_dir);
+        let workspace_root = session_store_dir
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| session_store_dir.clone());
+        let context_window_tokens = self.resolved_max_context_tokens();
+
+        let (host_tx, host_rx) = tokio::sync::mpsc::unbounded_channel::<HostMessage>();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
+
+        let builder = AgentBuilder::new()
+            .main_provider(provider)
+            .context_window_tokens(context_window_tokens)
+            .session_id(session_id.clone())
+            .session_store_dir(session_store_dir)
+            .workspace_root(workspace_root)
+            .workspace_dir(workspace_dir)
+            .host_message_receiver(host_rx);
+
+        match builder.build(tx) {
+            Ok(mut agent) => {
+                let run_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+                if let Some(s) = self.active_session_mut() {
+                    s.agent_host_tx = Some(host_tx.clone());
+                    s.agent_run_active = Some(run_active.clone());
+                    s.is_agent_running = true;
+                }
+                self.status = AppStatus::Generating;
+
+                tokio::spawn(async move {
+                    let _ = agent.run_manual_compaction().await;
+                });
+
+                let events_tx = self.session_events_tx.clone();
+                let sid = session_id;
+                tokio::spawn(async move {
+                    while let Some(msg) = rx.recv().await {
+                        if !run_active.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        if events_tx.send((sid.clone(), msg)).is_err() {
+                            break;
+                        }
+                    }
+                });
+
+                // Trigger the compaction-only run — mirrors how HostMessage::Cancel
+                // reaches an in-flight turn via the same `agent_host_tx` channel.
+                let _ = host_tx.send(HostMessage::Compact);
+            }
+            Err(error) => {
+                self.push_system_message(
+                    i18n::t(&self.lang, "compact-failed", &[("error", &error.to_string())])
+                        .to_string(),
+                );
+            }
+        }
     }
 
     pub(super) fn micro_compact_current_session(&mut self) -> std::result::Result<String, String> {

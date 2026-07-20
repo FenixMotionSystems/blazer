@@ -58,6 +58,13 @@ pub enum HostMessage {
     /// Direction change — abort current loop and start a new turn.
     /// Handled TUI-side as Cancel + queued UserMessage; variant exists for server relay.
     Steer { text: String },
+
+    /// Manual `/compact` trigger. Sent to a dedicated compaction-only agent
+    /// run (see `Agent::run_manual_compaction`), which performs the same
+    /// core `force_compaction` used by automatic mid-turn compaction — with
+    /// `CompactionReason::Manual` — and then returns to idle instead of
+    /// continuing a turn.
+    Compact,
 }
 
 /// Messages sent from agent to host

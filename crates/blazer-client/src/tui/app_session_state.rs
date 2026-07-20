@@ -37,10 +37,7 @@ impl App {
     pub(super) async fn handle_command_async(&mut self, cmd: &str) {
         match cmd.split_whitespace().next().unwrap_or_default() {
             "/compact" | "/cmp" => {
-                match self.compact_current_session(false, None, None, None).await {
-                    Ok(_) => {}
-                    Err(error) => self.push_system_message(error),
-                }
+                self.trigger_manual_compact().await;
             }
             "/mcp" => {
                 let message = self.handle_mcp_command_async(cmd).await;

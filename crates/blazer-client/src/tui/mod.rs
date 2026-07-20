@@ -918,7 +918,7 @@ impl App {
 
         if let Some((level, current_tokens, max_tokens)) = self.should_auto_compact(&user_input) {
             match self
-                .compact_current_session(true, Some(current_tokens), Some(max_tokens), Some(level))
+                .compact_current_session(Some(current_tokens), Some(max_tokens), Some(level))
                 .await
             {
                 Ok(_) => {}

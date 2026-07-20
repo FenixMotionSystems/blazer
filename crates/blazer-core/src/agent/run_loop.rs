@@ -316,7 +316,11 @@ impl Agent {
                             ) {
                                 overflow_retries += 1;
                                 self.host_rx = host_rx;
-                                if self.force_compaction().await.unwrap_or(false) {
+                                if self
+                                    .force_compaction(CompactionReason::Auto)
+                                    .await
+                                    .unwrap_or(false)
+                                {
                                     continue 'turn;
                                 }
                                 // Nothing compacted — fall through to a hard error.
