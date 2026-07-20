@@ -39,8 +39,7 @@
   let newProviderEngine = $state(''); // empty = auto-detect; templates set it explicitly
   let newProviderSource = $state<'local' | 'lan' | 'cloud'>('local');
   let newProviderApiKey = $state('');
-  let newProviderApiKeyEnv = $state('');
-  let newProviderSecretMode = $state<'none' | 'inline' | 'env'>('none');
+  let newProviderSecretMode = $state<'none' | 'inline'>('none');
   let newProviderVision = $state(false);
 
   let removeBusy = $state(false);
@@ -71,7 +70,6 @@
     newProviderMsg = '';
     newProviderMsgKind = 'idle';
     newProviderApiKey = '';
-    newProviderApiKeyEnv = '';
 
     if (template === 'blank-local') {
       newProviderId = '';
@@ -113,8 +111,7 @@
     newProviderModel = preset.defaultModel;
     newProviderEngine = preset.provider ?? 'openai_compat';
     newProviderSource = preset.source ?? (preset.baseUrl.startsWith('https://') ? 'cloud' : 'local');
-    newProviderApiKeyEnv = preset.apiKeyEnv ?? '';
-    newProviderSecretMode = preset.apiKeyEnv ? 'env' : (newProviderSource === 'cloud' ? 'inline' : 'none');
+    newProviderSecretMode = newProviderSource === 'cloud' ? 'inline' : 'none';
   }
 
   async function createBackendProvider() {
@@ -156,13 +153,11 @@
         baseUrl,
         modelName: model,
         apiKey: newProviderSecretMode === 'inline' ? newProviderApiKey : undefined,
-        apiKeyEnv: newProviderSecretMode === 'env' ? newProviderApiKeyEnv : undefined,
         visionSupported: newProviderVision,
       });
       newProviderMsg = 'Provider añadido y activado';
       newProviderMsgKind = 'ok';
       newProviderApiKey = '';
-      if (newProviderSecretMode !== 'env') newProviderApiKeyEnv = '';
       newProviderVision = false;
     } catch (error) {
       newProviderMsg = (error as Error).message;
@@ -309,14 +304,6 @@
         </button>
         <button
           class="preset-btn"
-          class:active-pill={newProviderSecretMode === 'env'}
-          type="button"
-          onclick={() => newProviderSecretMode = 'env'}
-        >
-          {copy.envVar}
-        </button>
-        <button
-          class="preset-btn"
           class:active-pill={newProviderSecretMode === 'inline'}
           type="button"
           onclick={() => newProviderSecretMode = 'inline'}
@@ -324,14 +311,7 @@
           {copy.inlineKey}
         </button>
       </div>
-      {#if newProviderSecretMode === 'env'}
-        <input
-          id="new-provider-api-key-env"
-          class="finput"
-          bind:value={newProviderApiKeyEnv}
-          placeholder="MY_PROVIDER_API_KEY"
-        />
-      {:else if newProviderSecretMode === 'inline'}
+      {#if newProviderSecretMode === 'inline'}
         <input
           id="new-provider-api-key"
           class="finput"
