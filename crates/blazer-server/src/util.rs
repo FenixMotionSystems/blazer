@@ -175,6 +175,8 @@ pub(crate) fn metadata_needs_refresh(
     let raw_title = normalize_inline_text(&truncate_inline(first_user, 60)).to_lowercase();
     let title_is_valid = sanitize_session_title(session_name).is_some();
     let preview_is_valid = session_preview.and_then(sanitize_session_preview).is_some();
+    // Sessions without a preview always need metadata — covers project chats
+    // and any session where ensure_session_metadata hasn't run yet.
     normalized_name.is_empty()
         || !title_is_valid
         || normalized_name == "new conversation"
@@ -264,5 +266,28 @@ mod tests {
             extract_meta_tag(raw, "title").as_deref(),
             Some("Hola Mundo")
         );
+    }
+
+    #[test]
+    fn metadata_needs_refresh_for_unnamed_session() {
+        // A session with no title and no preview always needs refresh.
+        assert!(metadata_needs_refresh("", None, "hola"));
+        assert!(metadata_needs_refresh("Nueva conversación", None, "hola"));
+    }
+
+    #[test]
+    fn metadata_needs_refresh_when_title_matches_user_message() {
+        // Title derived from first user message → needs real title.
+        assert!(metadata_needs_refresh("hola", Some("preview"), "hola"));
+    }
+
+    #[test]
+    fn metadata_needs_refresh_skips_already_titled_session() {
+        // Session with a real LLM-generated title and preview → no refresh needed.
+        assert!(!metadata_needs_refresh(
+            "Saludo amistoso",
+            Some("Bienvenido al asesor"),
+            "hola"
+        ));
     }
 }
