@@ -124,6 +124,23 @@ impl CoderManager {
         tokio::fs::rename(&tmp, &self.store_path).await?;
         Ok(())
     }
+
+    /// Delete a job by id. Returns Ok(true) if deleted, Ok(false) if not found.
+    /// Refuses to delete jobs that are currently Running or Cloning (must be cancelled first).
+    pub async fn delete_job(&self, id: &str) -> Result<bool> {
+        let mut jobs = self.jobs.write().await;
+        let job = match jobs.get(id) {
+            Some(j) => j,
+            None => return Ok(false),
+        };
+        if matches!(job.status, CoderJobStatus::Running | CoderJobStatus::Cloning) {
+            anyhow::bail!("Cannot delete a job that is currently running or cloning. Cancel it first.");
+        }
+        jobs.remove(id);
+        drop(jobs);
+        self.persist_snapshot().await?;
+        Ok(true)
+    }
 }
 
 fn legacy_store_path(store_path: &std::path::Path) -> Option<PathBuf> {
@@ -823,5 +840,62 @@ mod tests {
             no_pr_message(None),
             "[done] El agente terminó. (No detecté una PR abierta — revisa el log o el workspace.)"
         );
+    }
+
+    #[tokio::test]
+    async fn delete_job_removes_completed_job_and_persists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_path = tmp.path().join("coder_jobs").join("index.json");
+        let manager = CoderManager::new(store_path.clone());
+
+        let (tx, _rx) = broadcast::channel::<String>(8);
+        let mut job1 = sample_job(tx.clone());
+        job1.id = "job-a".into();
+        job1.status = CoderJobStatus::Done { pr_url: None };
+        job1.progress_tx = None;
+
+        let mut job2 = sample_job(tx);
+        job2.id = "job-b".into();
+        job2.status = CoderJobStatus::Done { pr_url: None };
+        job2.progress_tx = None;
+
+        manager.jobs.write().await.insert("job-a".into(), job1);
+        manager.jobs.write().await.insert("job-b".into(), job2);
+        manager.persist_snapshot().await.unwrap();
+
+        let deleted = manager.delete_job("job-a").await.unwrap();
+        assert!(deleted);
+        assert!(!manager.jobs.read().await.contains_key("job-a"));
+        assert!(manager.jobs.read().await.contains_key("job-b"));
+
+        // Verify persisted
+        let reloaded = CoderManager::new(store_path);
+        assert!(!reloaded.jobs.read().await.contains_key("job-a"));
+        assert!(reloaded.jobs.read().await.contains_key("job-b"));
+    }
+
+    #[tokio::test]
+    async fn delete_job_returns_false_for_unknown_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_path = tmp.path().join("coder_jobs").join("index.json");
+        let manager = CoderManager::new(store_path);
+        let deleted = manager.delete_job("nonexistent").await.unwrap();
+        assert!(!deleted);
+    }
+
+    #[tokio::test]
+    async fn delete_job_refuses_running_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_path = tmp.path().join("coder_jobs").join("index.json");
+        let manager = CoderManager::new(store_path);
+
+        let (tx, _rx) = broadcast::channel::<String>(8);
+        let mut job = sample_job(tx);
+        job.status = CoderJobStatus::Running;
+        manager.jobs.write().await.insert("job-run".into(), job);
+
+        let result = manager.delete_job("job-run").await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("Cancel"));
     }
 }

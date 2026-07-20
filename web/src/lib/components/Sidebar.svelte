@@ -16,6 +16,20 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
     return 'dot-dim';
   }
 
+  async function deleteCoderJob(id: string) {
+    try {
+      const baseUrl = effectiveServerUrl();
+      const res = await serverFetch(`${baseUrl}/api/coder/jobs/${id}`, { method: 'DELETE' });
+      if (res.ok) {
+        app.coderJobs = app.coderJobs.filter(j => j.id !== id);
+        if (app.activeJobId === id) {
+          app.activeJobId = app.coderJobs[0]?.id ?? null;
+          if (!app.activeJobId) app.coderState = 'idle';
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
   // Coder available unless server explicitly reports it can't (only when connected)
   const copy = $derived(copyFor(app.locale));
 
@@ -515,6 +529,14 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
                 <span class="cj-status {jobStatusDotClass(job.status)}"></span>
                 <span class="cj-repo">{job.repo.split('/')[1] ?? job.repo}</span>
                 <span class="cj-time">{job.created_at ? new Date(job.created_at).toLocaleTimeString(app.locale === 'en' ? 'en-US' : 'es-ES', { hour: '2-digit', minute: '2-digit' }) : ''}</span>
+                {#if job.status !== 'running' && job.status !== 'cloning'}
+                  <button
+                    class="cj-delete"
+                    title="Borrar job"
+                    aria-label="Borrar job"
+                    onclick={(e) => { e.stopPropagation(); deleteCoderJob(job.id); }}
+                  >×</button>
+                {/if}
               </div>
               <div class="cj-task">{job.task}</div>
               <div class="cj-branch">⎇ {job.agent_branch}</div>
@@ -919,6 +941,14 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
 .cj-time { font-size: 10.5px; color: var(--text-3); }
 .cj-task { font-size: 11.5px; color: var(--text-3); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding-left: 12px; }
 .cj-branch { font-size: 10.5px; font-family: var(--font-mono); color: var(--accent); padding-left: 12px; }
+.cj-delete {
+  width: 18px; height: 18px; border-radius: 4px; border: none; background: transparent;
+  color: var(--text-3); font-size: 14px; line-height: 1; cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
+  opacity: 0; transition: opacity 0.15s, background 0.15s; flex-shrink: 0;
+}
+.coder-job:hover .cj-delete { opacity: 1; }
+.cj-delete:hover { background: rgba(248,113,113,0.15); color: var(--red); }
 
 /* Footer */
 .sidebar-footer {

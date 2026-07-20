@@ -1042,9 +1042,10 @@ async fn main() -> Result<()> {
             get(list_github_branches_handler),
         )
         // Coder
-        .route("/api/coder/jobs", get(list_coder_jobs_handler))
-        .route("/api/coder/jobs/{id}", get(get_coder_job_handler))
-        .route("/api/coder/jobs/{id}/cancel", post(cancel_coder_job_handler))
+                .route("/api/coder/jobs", get(list_coder_jobs_handler))
+                .route("/api/coder/jobs/{id}", get(get_coder_job_handler))
+                .route("/api/coder/jobs/{id}", delete(delete_coder_job_handler))
+                .route("/api/coder/jobs/{id}/cancel", post(cancel_coder_job_handler))
         // Account management (protected: only an authenticated admin can manage keys).
         .route("/api/auth/me", get(auth_me_handler))
         .route("/api/auth/refresh", post(auth_refresh_handler))
@@ -3253,6 +3254,21 @@ async fn cancel_coder_job_handler(
         StatusCode::OK.into_response()
     } else {
         StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+async fn delete_coder_job_handler(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    match state.coder_manager.delete_job(&id).await {
+        Ok(true) => StatusCode::OK.into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
     }
 }
 
