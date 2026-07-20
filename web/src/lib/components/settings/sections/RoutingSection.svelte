@@ -510,6 +510,9 @@
   <section class="card">
     <div class="card-label">{copy.oracleProvider}</div>
     <p class="hint-box" style="margin:0">{copy.oracleDesc}</p>
+    <div class="hint-box" style="margin:0;border-color:rgba(251,191,36,0.3);background:rgba(251,191,36,0.05);">
+      <strong style="color:var(--yellow);">Oracle requiere modo server.</strong> En modo directo no está disponible. La visión (vision) sí está disponible en directo si el provider la soporta.
+    </div>
     <div class="field">
       <label class="flabel" for="oracle-provider-select">Provider</label>
       <div class="select-wrap">
