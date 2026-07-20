@@ -4,7 +4,6 @@
   import {
     conn,
     refreshBackendModels,
-    removeProvider,
     removeBackendModel,
     updateBackendConfig,
     updateBackendRoutes,
@@ -21,11 +20,6 @@
   let backendMsgKind = $state<'idle' | 'ok' | 'error'>('idle');
   let backendProviderDraft = $state('');
   let backendModelDraft = $state('');
-  let backendBaseUrlDraft = $state('');
-  let backendEngineDraft = $state('');
-  let backendApiKeyDraft = $state('');
-  let backendApiKeyEnvDraft = $state('');
-  let backendSecretMode = $state<'keep' | 'inline' | 'env'>('keep');
   let backendSyncedProviderId = $state('');
   let modelContextDraft = $state('');
   let modelOutputDraft = $state('');
@@ -57,7 +51,6 @@
       provider.configured !== false || provider.id === conn.backend?.activeProviderId
     ) ?? []
   );
-  // Vision route: only providers with at least one vision-capable model.
   const visionCapableProviders = $derived(
     configuredBackendProviders.filter((p) => p.visionCapable)
   );
@@ -65,10 +58,6 @@
   const backendModelPresetValue = $derived(
     selectedBackendModels.includes(backendModelDraft) ? backendModelDraft : BACKEND_CUSTOM_MODEL
   );
-  // True when the user explicitly set the output-token override for the
-  // (provider, model) pair via this UI — the server merges overrides with
-  // models.dev catalog values into `modelOutputTokens`, so on a fresh load the
-  // origin of a value is ambiguous; this only marks overrides set this session.
   const modelOutputOverrideActive = $derived(
     modelOutputOverrides[`${backendProviderDraft}:${backendModelDraft}`] === true
   );
@@ -79,11 +68,6 @@
     backendProviderDraft = activeProviderId;
     backendModelDraft = conn.backend?.activeModel ?? '';
     const activeProvider = conn.backend?.providers.find((provider) => provider.id === activeProviderId);
-    backendBaseUrlDraft = activeProvider?.baseUrl ?? '';
-    backendEngineDraft = activeProvider?.provider ?? '';
-    backendApiKeyDraft = '';
-    backendApiKeyEnvDraft = activeProvider?.apiKeyEnv ?? '';
-    backendSecretMode = activeProvider?.apiKeyEnv ? 'env' : 'keep';
     const activeModel = conn.backend?.activeModel ?? '';
     const ctxSizes = activeProvider?.modelContextSizes ?? {};
     modelContextDraft = ctxSizes[activeModel] ? String(ctxSizes[activeModel]) : '';
@@ -100,11 +84,6 @@
     if (backendSyncedProviderId === provider.id) return;
 
     backendModelDraft = provider.activeModel ?? provider.models[0] ?? '';
-    backendBaseUrlDraft = provider.baseUrl ?? '';
-    backendEngineDraft = provider.provider ?? '';
-    backendApiKeyDraft = '';
-    backendApiKeyEnvDraft = provider.apiKeyEnv ?? '';
-    backendSecretMode = provider.apiKeyEnv ? 'env' : (provider.apiKeyConfigured ? 'keep' : 'keep');
     backendMsg = '';
     backendMsgKind = 'idle';
     backendSyncedProviderId = provider.id;
@@ -122,23 +101,17 @@
     titleModelDraft = conn.backend?.configuredTitleModel ?? '';
   });
 
-  async function applyBackendSelection() {
+  async function selectActiveProviderAndModel() {
     if (!backendProviderDraft) return;
     backendBusy = true;
     backendMsg = '';
     backendMsgKind = 'idle';
     try {
       await updateBackendConfig(backendProviderDraft, {
-        provider: backendEngineDraft,
-        baseUrl: backendBaseUrlDraft,
         modelName: backendModelDraft,
-        apiKey: backendSecretMode === 'inline' ? backendApiKeyDraft : (backendSecretMode === 'env' ? '' : undefined),
-        apiKeyEnv: backendSecretMode === 'env' ? backendApiKeyEnvDraft : (backendSecretMode === 'inline' ? '' : undefined),
       });
-      backendMsg = 'Backend actualizado';
+      backendMsg = 'Provider y modelo activo actualizados';
       backendMsgKind = 'ok';
-      backendApiKeyDraft = '';
-      if (backendSecretMode !== 'env') backendApiKeyEnvDraft = '';
     } catch (error) {
       backendMsg = (error as Error).message;
       backendMsgKind = 'error';
@@ -268,26 +241,6 @@
     } catch (error) {
       backendMsg = (error as Error).message;
       backendMsgKind = 'error';
-    }
-  }
-
-  function confirmRemove(id: string) {
-    confirmModal(copy.disconnect + ' ' + id + '?', () => void executeRemove(id));
-  }
-
-  async function executeRemove(id: string) {
-    backendBusy = true;
-    backendMsg = '';
-    backendMsgKind = 'idle';
-    try {
-      await removeProvider(id);
-      backendMsg = `${copy.providerDisconnected}: '${id}'`;
-      backendMsgKind = 'ok';
-    } catch (error) {
-      backendMsg = (error as Error).message;
-      backendMsgKind = 'error';
-    } finally {
-      backendBusy = false;
     }
   }
 
@@ -508,92 +461,6 @@
       </div>
     </div>
 
-    <div class="field">
-      <label class="flabel" for="backend-engine">{copy.providerEngine}</label>
-      <div class="select-wrap">
-        <Dropdown
-          options={[
-            { value: 'openai_compat', label: 'OpenAI-compatible' },
-            { value: 'anthropic_compat', label: 'Anthropic-compatible' },
-            { value: 'ollama', label: 'Ollama' },
-            { value: 'llamacpp', label: 'llama.cpp' },
-            { value: 'lmstudio', label: 'LM Studio' },
-            { value: 'openrouter', label: 'OpenRouter' }
-          ]}
-          value={backendEngineDraft}
-          onchange={(v) => backendEngineDraft = v}
-        />
-      </div>
-    </div>
-
-    <div class="field">
-      <label class="flabel" for="backend-base-url">{copy.backendEndpoint}</label>
-      <input
-        id="backend-base-url"
-        class="finput"
-        bind:value={backendBaseUrlDraft}
-        placeholder="https://openrouter.ai/api/v1"
-      />
-    </div>
-
-    <div class="field">
-      <div class="flabel">{copy.backendSecretEnv}</div>
-      <div class="preset-row">
-        <button
-          class="preset-btn"
-          class:active-pill={backendSecretMode === 'keep'}
-          type="button"
-          onclick={() => backendSecretMode = 'keep'}
-        >
-          {copy.keepCurrent}
-        </button>
-        <button
-          class="preset-btn"
-          class:active-pill={backendSecretMode === 'env'}
-          type="button"
-          onclick={() => backendSecretMode = 'env'}
-        >
-          {copy.envVar}
-        </button>
-        <button
-          class="preset-btn"
-          class:active-pill={backendSecretMode === 'inline'}
-          type="button"
-          onclick={() => backendSecretMode = 'inline'}
-        >
-          {copy.inlineKey}
-        </button>
-      </div>
-      {#if backendSecretMode === 'env'}
-        <input
-          id="backend-api-key-env"
-          class="finput"
-          bind:value={backendApiKeyEnvDraft}
-          placeholder="OPENROUTER_API_KEY"
-        />
-        <div class="hint-box">{copy.serverSecretEnvHint}</div>
-      {:else if backendSecretMode === 'inline'}
-        <input
-          id="backend-api-key"
-          class="finput"
-          type="password"
-          bind:value={backendApiKeyDraft}
-          placeholder="•••••"
-        />
-        <div class="hint-box">{copy.serverSecretInlineHint}</div>
-      {:else}
-        <div class="hint-box">
-          {#if selectedBackendProvider?.apiKeyEnv}
-            {copy.secretMasked} {copy.viaEnvVar} <code>{selectedBackendProvider.apiKeyEnv}</code>.
-          {:else if selectedBackendProvider?.apiKeyConfigured}
-            {copy.secretMasked} {copy.alreadyConfigured}
-          {:else}
-            {copy.noBackendSecret}
-          {/if}
-        </div>
-      {/if}
-    </div>
-
     {#if selectedBackendProvider}
       <div class="backend-grid">
         <div class="backend-chip">
@@ -626,21 +493,6 @@
         disabled={backendBusy || !backendProviderDraft}
       >
         {backendBusy ? copy.refreshing : copy.refreshModels}
-      </button>
-      <button
-        class="test-btn"
-        onclick={applyBackendSelection}
-        disabled={backendBusy}
-      >
-        {backendBusy ? copy.applying : copy.applyBackend}
-      </button>
-      <button
-        class="btn-danger"
-        type="button"
-        onclick={() => confirmRemove(backendProviderDraft)}
-        disabled={backendBusy || !backendProviderDraft || configuredBackendProviders.length <= 1}
-      >
-        {copy.disconnect}
       </button>
     </div>
 
