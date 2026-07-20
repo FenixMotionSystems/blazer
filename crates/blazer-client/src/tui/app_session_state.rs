@@ -33,6 +33,40 @@ pub(super) fn command_bypasses_ready_gate(command: &str) -> bool {
     matches!(command, "/login" | "/context" | "/ctx" | "/maxoutput" | "/mo")
 }
 
+/// Pure-UI slash commands: they open pickers/modals or touch only local UI
+/// state, never the running agent turn — so they execute IMMEDIATELY even
+/// while the agent is busy instead of sitting "En cola" behind it (reported
+/// live 2026-07-20: `/provider` queued during a swarm run). State-mutating
+/// commands (`/compact`, `/sync`, …) still queue. Pure — unit-tested.
+pub(super) fn slash_command_is_ui_only(command: &str) -> bool {
+    matches!(
+        command,
+        "/clear"
+            | "/c"
+            | "/mode"
+            | "/m"
+            | "/thinking"
+            | "/t"
+            | "/effort"
+            | "/e"
+            | "/attach"
+            | "/att"
+            | "/paste"
+            | "/clip"
+            | "/sessions"
+            | "/ls"
+            | "/help"
+            | "/h"
+            | "/?"
+            | "/model"
+            | "/lm"
+            | "/provider"
+            | "/p"
+            | "/agents"
+            | "/ag"
+    )
+}
+
 impl App {
     pub(super) async fn handle_command_async(&mut self, cmd: &str) {
         match cmd.split_whitespace().next().unwrap_or_default() {
@@ -1061,24 +1095,7 @@ impl App {
 
     pub(super) fn execute_or_queue_command(&mut self, cmd: String) {
         let command = cmd.split_whitespace().next().unwrap_or_default();
-        let immediate_while_busy = matches!(
-            command,
-            "/clear"
-                | "/c"
-                | "/mode"
-                | "/m"
-                | "/thinking"
-                | "/t"
-                | "/effort"
-                | "/e"
-                | "/attach"
-                | "/att"
-                | "/sessions"
-                | "/ls"
-                | "/help"
-                | "/h"
-                | "/?"
-        );
+        let immediate_while_busy = slash_command_is_ui_only(command);
         if self.is_agent_busy() && !immediate_while_busy || command_needs_async(command) {
             let priority = if matches!(command, "/compact" | "/cmp") {
                 CommandPriority::High
@@ -1241,7 +1258,29 @@ mod push_message_scroll_tests {
 
 #[cfg(test)]
 mod routing_tests {
-    use super::{command_bypasses_ready_gate, command_needs_async};
+    use super::{command_bypasses_ready_gate, command_needs_async, slash_command_is_ui_only};
+
+    #[test]
+    fn ui_only_commands_skip_the_queue_while_busy() {
+        // Reported live 2026-07-20: with the agent busy running a swarm,
+        // `/provider` sat "En cola" instead of opening its picker. Pure-UI
+        // commands must execute immediately while the agent works.
+        for cmd in [
+            "/provider", "/p", "/model", "/lm", "/agents", "/ag", "/help", "/h", "/mode", "/m",
+            "/effort", "/e", "/clear", "/c", "/sessions", "/ls",
+        ] {
+            assert!(slash_command_is_ui_only(cmd), "{cmd} must be UI-only");
+        }
+    }
+
+    #[test]
+    fn state_mutating_commands_still_queue_while_busy() {
+        // /compact folds the running session and /sync moves session data —
+        // those genuinely have to wait for the turn.
+        for cmd in ["/compact", "/cmp", "/sync", "/login", "/goal", "/revert", "/server"] {
+            assert!(!slash_command_is_ui_only(cmd), "{cmd} must NOT be UI-only");
+        }
+    }
 
     #[test]
     fn context_commands_route_to_async_dispatcher() {
