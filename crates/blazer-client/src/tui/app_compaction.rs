@@ -197,7 +197,11 @@ impl App {
             preview: None,
             project_dir: Some(Self::current_workspace_dir().to_string_lossy().to_string()),
             agent_slug: None,
-            parent_session_id: None,
+            // Option B: the pre-submit auto-compact child links back to the
+            // session it summarised, same as core force_compaction's linked
+            // child. Records lineage for the glued-chain navigation even though
+            // this fast-path still runs client-side (see Gap 5 in the fixplan).
+            parent_session_id: old_session.as_ref().map(|s| s.id.clone()),
             created_at: now.clone(),
             last_updated: now,
         };
