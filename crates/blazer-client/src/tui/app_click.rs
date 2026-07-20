@@ -283,6 +283,15 @@ impl App {
                             }
                         }
                     }
+                    ClickAction::ToggleCompaction(id) => {
+                        if let Some(s) = self.active_session_mut() {
+                            if s.collapsed_compaction.contains(id) {
+                                s.collapsed_compaction.remove(id);
+                            } else {
+                                s.collapsed_compaction.insert(id.clone());
+                            }
+                        }
+                    }
                     ClickAction::OpenToolModal(tool) => {
                         self.open_tool_modal(tool);
                     }

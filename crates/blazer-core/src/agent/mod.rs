@@ -1546,6 +1546,7 @@ impl Agent {
         self.current_tokens = self.estimated_context_tokens_now(None);
 
         let session_id = self.session.session_id().to_string();
+        let summary_text = summary.to_system_message();
         let _ = self
             .event_tx
             .send(AgentMessage::Compacted {
@@ -1553,7 +1554,8 @@ impl Agent {
                 tokens_before: original_tokens,
                 tokens_after: summary.summary_tokens,
                 part,
-                new_session_id: session_id, // SAME session (field kept for wire-compat)
+                new_session_id: session_id,
+                summary: summary_text,
             })
             .await;
 

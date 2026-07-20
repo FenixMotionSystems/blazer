@@ -358,6 +358,7 @@ pub enum ServerMessage {
         part: u32,
         session_id: String,
         new_session_id: String,
+        summary: String,
     },
 
     // Mode changed

@@ -9,6 +9,7 @@ pub struct MessageRenderKey {
     pub content_len: usize,
     pub width: u16,
     pub thinking_collapsed: bool,
+    pub compaction_collapsed: bool,
     pub show_thinking: bool,
     pub collapsed_tools_hash: u64,
     /// Hash of each tool's (id, status-discriminant, has_result) in order.
@@ -99,6 +100,7 @@ mod tests {
             content_len,
             width,
             thinking_collapsed: false,
+            compaction_collapsed: false,
             show_thinking: true,
             collapsed_tools_hash: 0,
             tools_state_hash: 0,

@@ -45,6 +45,7 @@ struct MessageRenderInput<'a> {
     show_thinking: bool,
     collapsed_thinking: &'a HashSet<String>,
     collapsed_tools: &'a HashSet<String>,
+    collapsed_compaction: &'a HashSet<String>,
     inner: Rect,
     /// Absolute y offset (from transcript top) where this message's own
     /// content starts, i.e. AFTER any separator line that precedes it. Used
@@ -78,6 +79,7 @@ fn message_render_key(
     width: u16,
     collapsed_thinking: &HashSet<String>,
     collapsed_tools: &HashSet<String>,
+    collapsed_compaction: &HashSet<String>,
     show_thinking: bool,
 ) -> MessageRenderKey {
     let tool_ids: Vec<String> = msg.tools.iter().map(|t| t.id.clone()).collect();
@@ -97,6 +99,7 @@ fn message_render_key(
         content_len: msg.content.len(),
         width,
         thinking_collapsed: collapsed_thinking.contains(&msg.id),
+        compaction_collapsed: collapsed_compaction.contains(&msg.id),
         show_thinking,
         collapsed_tools_hash: collapsed_tools_hash_for_msg(&tool_ids, collapsed_tools),
         tools_state_hash: tools_state_hash_for_msg(&tool_signatures),
@@ -119,6 +122,7 @@ fn build_message_lines(
         show_thinking,
         collapsed_thinking,
         collapsed_tools,
+        collapsed_compaction,
         inner,
         base_y,
     } = input;
@@ -130,6 +134,8 @@ fn build_message_lines(
         // Task 14: emergency compaction notes are stored as User entries but
         // must render as system markers, never as "You" messages.
         let is_compaction_note = is_user && msg.content.starts_with("[emergency compaction:");
+        let is_compaction_marker = matches!(msg.role, MessageRole::System)
+            && msg.content.starts_with("[Compactado]");
 
         let timestamp = chrono::DateTime::<chrono::Local>::from(msg.timestamp)
             .format("%H:%M")
@@ -168,6 +174,23 @@ fn build_message_lines(
                     Style::default().fg(theme.fg_dim),
                 ),
             ]),
+            MessageRole::System if is_compaction_marker => {
+                let is_collapsed = collapsed_compaction.contains(&msg.id);
+                let marker_text = if is_collapsed {
+                    "--- compactado ---"
+                } else {
+                    "--- compactado ▾ ---"
+                };
+                pending_clickables.push(PendingClickable {
+                    y_offset: base_y + current_y,
+                    height: 1,
+                    action: ClickAction::ToggleCompaction(msg.id.clone()),
+                });
+                Line::from(vec![Span::styled(
+                    marker_text,
+                    Style::default().fg(theme.fg_dim).add_modifier(Modifier::ITALIC),
+                )])
+            }
             MessageRole::System => Line::from(vec![Span::styled(
                 i18n::t(&app.lang, "system-label", &[("timestamp", &timestamp)]),
                 Style::default().fg(theme.fg_dim),
@@ -537,7 +560,10 @@ fn build_message_lines(
         }
 
         // Task 14: compaction notes render with system (dim) styling.
-        let rendered_body = if is_compaction_note {
+        // Compaction markers: only render body when expanded (not collapsed).
+        let rendered_body = if is_compaction_marker && collapsed_compaction.contains(&msg.id) {
+            Vec::new()
+        } else if is_compaction_note {
             render_markdown_prefixed(
                 &msg.content,
                 inner.width as usize,
@@ -646,6 +672,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     let empty_set: HashSet<String> = HashSet::new();
     let collapsed_thinking = session.map(|s| &s.collapsed_thinking).unwrap_or(&empty_set);
     let collapsed_tools = session.map(|s| &s.collapsed_tools).unwrap_or(&empty_set);
+    let collapsed_compaction = session.map(|s| &s.collapsed_compaction).unwrap_or(&empty_set);
 
     let empty_messages: Vec<ChatMessage> = Vec::new();
     let messages = session.map(|s| &s.messages).unwrap_or(&empty_messages);
@@ -693,6 +720,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 inner.width,
                 collapsed_thinking,
                 collapsed_tools,
+                collapsed_compaction,
                 show_thinking,
             );
             if let Some(cached_rows) = app.transcript_height_cache.get(&key) {
@@ -705,6 +733,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     show_thinking,
                     collapsed_thinking,
                     collapsed_tools,
+                    collapsed_compaction,
                     inner,
                     base_y: msg_start_y,
                 };
@@ -727,6 +756,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 show_thinking,
                 collapsed_thinking,
                 collapsed_tools,
+                collapsed_compaction,
                 inner,
                 base_y: msg_start_y,
             };
@@ -1240,6 +1270,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     show_thinking,
                     collapsed_thinking,
                     collapsed_tools,
+                    collapsed_compaction,
                     inner,
                     base_y: layouts[i].y_offset,
                 };
@@ -1552,7 +1583,7 @@ mod scroll_bottom_tests {
         let mut cached_count = 0;
         for i in 0..msg_count - 1 {
             let msg = &app.active_session().unwrap().messages[i];
-            let key = message_render_key(msg, inner_width, &empty_set, &empty_set, show_thinking);
+            let key = message_render_key(msg, inner_width, &empty_set, &empty_set, &empty_set, show_thinking);
             if app.transcript_height_cache.get(&key).is_some() {
                 cached_count += 1;
             }
@@ -1824,7 +1855,7 @@ mod scroll_bottom_tests {
         let empty_set: std::collections::HashSet<String> = std::collections::HashSet::new();
         let msg0 = app.active_session().unwrap().messages[0].clone();
         let show_thinking = app.active_session().unwrap().show_thinking;
-        let key0 = message_render_key(&msg0, 62, &empty_set, &empty_set, show_thinking);
+        let key0 = message_render_key(&msg0, 62, &empty_set, &empty_set, &empty_set, show_thinking);
         assert!(
             app.transcript_height_cache.get(&key0).is_some(),
             "message 0 must be cached after the first draw"

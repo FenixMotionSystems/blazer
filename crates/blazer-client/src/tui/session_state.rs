@@ -26,6 +26,7 @@ pub struct TuiSessionState {
     pub streaming_response: Option<StreamingResponse>,
     pub collapsed_thinking: HashSet<String>,
     pub collapsed_tools: HashSet<String>,
+    pub collapsed_compaction: HashSet<String>,
     pub agent_host_tx: Option<mpsc::UnboundedSender<HostMessage>>,
     /// Gate shared with the current generation's event forwarder. Set to `false`
     /// when a generation is cancelled so the forwarder drops any trailing events
@@ -84,6 +85,7 @@ impl TuiSessionState {
             streaming_response: None,
             collapsed_thinking: HashSet::new(),
             collapsed_tools: HashSet::new(),
+            collapsed_compaction: HashSet::new(),
             agent_host_tx: None,
             agent_run_active: None,
             denied_tool_ids: HashSet::new(),

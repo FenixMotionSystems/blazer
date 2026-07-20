@@ -468,6 +468,7 @@ pub struct ClickableRegion {
 pub enum ClickAction {
     ToggleThinking(String),
     ToggleTool(String),
+    ToggleCompaction(String),
     OpenToolModal(ToolExecution),
     SelectCommand(usize),
     SelectMode(usize),

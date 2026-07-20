@@ -134,6 +134,8 @@ pub enum AgentMessage {
         part: u32,
         /// The new child session id created by compaction.
         new_session_id: String,
+        /// Full summary text for display (collapsible marker).
+        summary: String,
     },
 
     /// Response generation completed
@@ -288,6 +290,7 @@ mod tests {
             tokens_after: 200,
             part: 1,
             new_session_id: "child-abc".to_string(),
+            summary: "session summary".to_string(),
         };
         let value = serde_json::to_value(&msg).expect("serialize");
         assert_eq!(value["type"], "compacted");

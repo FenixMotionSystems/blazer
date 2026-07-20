@@ -813,9 +813,9 @@ impl App {
             AgentMessage::Compacted {
                 new_session_id: _,
                 part,
+                summary,
                 ..
             } => {
-                let marker = i18n::t_simple(&self.lang, "compact-divider").into_owned();
                 self.last_input_tokens = 0;
                 self.last_output_tokens = 0;
                 self.last_response_tokens_used = 0;
@@ -824,7 +824,7 @@ impl App {
                     s.messages.push(ChatMessage {
                         id: format!("compact-part-{part}"),
                         role: MessageRole::System,
-                        content: marker,
+                        content: format!("[Compactado]\n{}", summary),
                         thinking: None,
                         tools: vec![],
                         attachments: vec![],
@@ -1220,6 +1220,7 @@ mod compaction_same_session_tests {
                 tokens_after: 200,
                 part: 1,
                 new_session_id: parent_id.clone(),
+                summary: "session summary".to_string(),
             },
         );
 

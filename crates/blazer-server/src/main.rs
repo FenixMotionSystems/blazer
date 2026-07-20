@@ -2999,6 +2999,7 @@ async fn handle_client_message(
                             tokens_after,
                             part,
                             new_session_id,
+                            summary,
                         } => Some(ServerMessage::Compacted {
                             messages_compacted,
                             tokens_before,
@@ -3006,6 +3007,7 @@ async fn handle_client_message(
                             part,
                             session_id: sid,
                             new_session_id,
+                            summary,
                         }),
                         _ => None,
                     };
