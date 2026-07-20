@@ -1534,47 +1534,18 @@ impl Agent {
             }
         };
 
-        // --- Create a new child session (Option B: linked session chain) ---
-        // Load the current session's index entry so we can set parent_session_id.
-        let parent_index = {
-            let sid = self.session.session_id().to_string();
-            crate::session::load_session_index()
-                .unwrap_or_default()
-                .into_iter()
-                .find(|e| e.id == sid)
-                .unwrap_or_else(|| crate::SessionIndexEntry {
-                    id: sid,
-                    title: None,
-                    preview: None,
-                    project_dir: None,
-                    agent_slug: None,
-                    parent_session_id: None,
-                    created_at: now_ts(),
-                    last_updated: now_ts(),
-                })
-        };
-        let (child_index, new_history) =
-            build_child_after_compaction(&parent_index, &summary, &recent);
-        let child_id = child_index.id.clone();
-
-        // Create a new SessionStore for the child and persist the compaction entry.
-        let base_dir = self.session.base_dir().to_path_buf();
-        let mut child_store =
-            crate::SessionStore::new_in_dir(&base_dir, &child_id)?;
-        child_store.ensure_open()?;
-        child_store.append(&SessionEntry::Compaction {
+        // Persist the compaction marker into the CURRENT session (same JSONL).
+        self.session.append(&SessionEntry::Compaction {
             summary: summary.to_system_message(),
             part,
             ts: now_ts(),
         })?;
 
-        // Swap the agent to point at the child session.
-        self.session = child_store;
-        self.history = new_history;
+        // Compact the model-facing history in place — SAME session.
+        self.history = compacted_history(&summary, &recent);
         self.current_tokens = self.estimated_context_tokens_now(None);
 
-        // Tell the surface compaction finished so it can replace the
-        // "compacting…" affordance with a distinct "session compacted" marker.
+        let session_id = self.session.session_id().to_string();
         let _ = self
             .event_tx
             .send(AgentMessage::Compacted {
@@ -1582,7 +1553,7 @@ impl Agent {
                 tokens_before: original_tokens,
                 tokens_after: summary.summary_tokens,
                 part,
-                new_session_id: child_id,
+                new_session_id: session_id, // SAME session (field kept for wire-compat)
             })
             .await;
 
@@ -3596,6 +3567,18 @@ mod compaction_should_continue_turn_tests {
     }
 }
 
+/// Model-facing history after a compaction: the summary as a system message,
+/// followed by the recent (uncompacted) turns. Pure — unit-tested.
+pub(crate) fn compacted_history(
+    summary: &crate::compaction::CompactionSummary,
+    recent: &[ChatMessage],
+) -> Vec<ChatMessage> {
+    let compacted_message = format!("[Session summary]\n{}", summary.to_system_message());
+    let mut history = vec![ChatMessage::text("system", compacted_message)];
+    history.extend(recent.iter().cloned());
+    history
+}
+
 /// Build a new child session entry + history from a compaction summary.
 /// Pure — unit-tested. The child inherits the parent's title and gets
 /// `parent_session_id` set. History = [system summary] + recent turns.
@@ -3617,9 +3600,7 @@ pub(crate) fn build_child_after_compaction(
         created_at: now.clone(),
         last_updated: now,
     };
-    let compacted_message = format!("[Session summary]\n{}", summary.to_system_message());
-    let mut history = vec![ChatMessage::text("system", compacted_message)];
-    history.extend(recent.iter().cloned());
+    let history = compacted_history(summary, recent);
     (child, history)
 }
 
@@ -4322,6 +4303,49 @@ mod overflow_recovery_tests {
             20,
             5
         ));
+    }
+}
+
+#[cfg(test)]
+mod compacted_history_tests {
+    use super::*;
+
+    fn make_summary() -> crate::compaction::CompactionSummary {
+        crate::compaction::CompactionSummary {
+            brief: "brief".into(),
+            events: "events".into(),
+            current_state: "state".into(),
+            original_jsonl: "path".into(),
+            messages_compacted: 5,
+            original_tokens: 1000,
+            summary_tokens: 200,
+            part: 1,
+            is_continuation: false,
+            todo_snapshot: None,
+        }
+    }
+
+    #[test]
+    fn compacted_history_is_summary_then_recent() {
+        let summary = make_summary();
+        let recent = vec![
+            ChatMessage::text("user", "hello"),
+            ChatMessage::text("assistant", "world"),
+        ];
+        let h = compacted_history(&summary, &recent);
+        assert_eq!(h.first().unwrap().role, "system");
+        assert_eq!(h.len(), 1 + recent.len());
+        assert_eq!(h[1].content, "hello");
+        assert_eq!(h[2].content, "world");
+    }
+
+    #[test]
+    fn compacted_history_empty_recent() {
+        let summary = make_summary();
+        let h = compacted_history(&summary, &[]);
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].role, "system");
+        assert!(h[0].content.contains("Session summary"));
     }
 }
 
