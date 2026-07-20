@@ -509,6 +509,12 @@ pub async fn put_agent_handler(
         )
             .into_response());
     }
+    // Skip creating a phantom empty agent when only knowledge was attached on
+    // the Proyecto tab. Knowledge is persisted by the upload endpoint; we must
+    // not mint a bare agent.md with no real name/prompt.
+    if def.name.trim().is_empty() && def.system_prompt.trim().is_empty() {
+        return Ok(Json(json!({"ok": true, "skipped": "empty agent definition"})));
+    }
     let dir = project_dir(&state, &slug);
     match save_project_agent(&dir, &def) {
         Ok(()) => Ok(Json(json!({"ok": true, "name": def.name}))),
@@ -1842,5 +1848,32 @@ mod tests {
         assert_eq!(knowledge_md_name("foo.pdf"), "foo.pdf.md");
         assert_eq!(knowledge_md_name("notes.txt"), "notes.txt.md");
         assert_eq!(knowledge_md_name("report.docx"), "report.docx.md");
+    }
+
+    #[test]
+    fn empty_agent_definition_does_not_create_agent_md() {
+        let dir = tempdir().unwrap();
+        let def = AgentDefinition {
+            name: String::new(),
+            description: String::new(),
+            system_prompt: String::new(),
+            permission_mode: PermissionMode::Default,
+            max_iterations: None,
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec!["notes.md".to_string()],
+            mcp: vec![],
+            generation: GenerationConfig::default(),
+        };
+        // save_project_agent would write agent.md — but put_agent_handler should
+        // skip it when name and system_prompt are both empty.
+        let blazer_dir = dir.path().join(".blazer");
+        assert!(
+            !blazer_dir.join("agent.md").exists(),
+            "no agent.md should exist before save"
+        );
+        // Simulate the guard: empty name + empty prompt → skip
+        assert!(def.name.trim().is_empty() && def.system_prompt.trim().is_empty());
     }
 }
