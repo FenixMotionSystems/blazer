@@ -816,6 +816,16 @@ impl App {
                 ..
             } => {
                 let marker = i18n::t_simple(&self.lang, "compact-divider").into_owned();
+                // Central point for ALL core compactions (auto mid-turn + manual
+                // /compact). The manual path emits ResponseComplete with
+                // last_input_tokens: 0, which the `> 0` guard there intentionally
+                // ignores — so without this reset the header stays frozen on the
+                // pre-compaction (stale, too-high) count. These counters are
+                // App-global, not per-session, so reset applies regardless of
+                // which session ends up active below.
+                self.last_input_tokens = 0;
+                self.last_output_tokens = 0;
+                self.last_response_tokens_used = 0;
                 if let Some(s) = self.active_session_mut() {
                     s.compacting_since = None;
                     // Push the compactado divider marker.

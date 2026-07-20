@@ -391,6 +391,14 @@ impl App {
         if let Some(s) = self.active_session_mut() {
             s.messages = messages;
         }
+        // Client-side compaction never fires a ResponseComplete event, so the
+        // pre-compaction real token counts would otherwise keep the header
+        // frozen on a stale (too-high) number until the next real LLM turn.
+        // Reset them so the header falls back to live estimation from the
+        // now-trimmed messages.
+        self.last_input_tokens = 0;
+        self.last_output_tokens = 0;
+        self.last_response_tokens_used = 0;
         self.push_system_message(tr!(self, "compact-micro-done-sysmsg").to_string());
         Ok(tr!(self, "compact-micro-done").to_string())
     }
@@ -408,6 +416,12 @@ impl App {
         if let Some(s) = self.active_session_mut() {
             s.messages = messages;
         }
+        // Same reasoning as micro_compact_current_session above: no
+        // ResponseComplete fires here, so reset the real counts explicitly or
+        // the header stays frozen on the pre-compaction number.
+        self.last_input_tokens = 0;
+        self.last_output_tokens = 0;
+        self.last_response_tokens_used = 0;
         self.push_system_message(tr!(self, "compact-emergency-done-sysmsg").to_string());
         Ok(tr!(self, "compact-emergency-done").to_string())
     }
@@ -484,5 +498,63 @@ mod compaction_retry_tests {
         for s in [200u16, 400, 401, 403, 404, 500] {
             assert!(!is_retryable_http_status(s), "{s} should NOT be retryable");
         }
+    }
+}
+
+#[cfg(test)]
+mod compaction_token_counter_tests {
+    use super::*;
+
+    fn msg(role: MessageRole, content: &str) -> ChatMessage {
+        ChatMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            role,
+            content: content.to_string(),
+            thinking: None,
+            tools: vec![],
+            attachments: vec![],
+            timestamp: chrono::Utc::now(),
+        }
+    }
+
+    // Regression for the "frozen at 121k" header bug: emergency/micro compaction
+    // are fully client-side (no ResponseComplete event fires), so the stale
+    // pre-compaction last_input_tokens/last_output_tokens/last_response_tokens_used
+    // kept being shown in the header — even though the message set had just
+    // shrunk — until the next real LLM turn arrived. Reset all three at the
+    // compaction site so the header falls back to live estimation from the
+    // now-trimmed messages.
+    #[test]
+    fn emergency_compact_resets_stale_token_counters() {
+        let mut app = App::default();
+        if let Some(s) = app.active_session_mut() {
+            for i in 0..20 {
+                s.messages.push(msg(MessageRole::User, &format!("mensaje {i}")));
+                s.messages
+                    .push(msg(MessageRole::Assistant, &format!("respuesta {i}")));
+            }
+        }
+        app.last_input_tokens = 121_000;
+        app.last_output_tokens = 4_000;
+        app.last_response_tokens_used = 125_000;
+
+        let result = app.emergency_compact_current_session();
+
+        assert!(
+            result.is_ok(),
+            "compaction should succeed with a non-empty history: {result:?}"
+        );
+        assert_eq!(
+            app.last_input_tokens, 0,
+            "stale pre-compaction input-token count must not survive emergency compaction"
+        );
+        assert_eq!(
+            app.last_output_tokens, 0,
+            "stale pre-compaction output-token count must not survive emergency compaction"
+        );
+        assert_eq!(
+            app.last_response_tokens_used, 0,
+            "stale pre-compaction response-token count must not survive emergency compaction"
+        );
     }
 }
