@@ -167,6 +167,14 @@ impl App {
                 return;
             }
         };
+        // Swarm-member mirror sessions live in the AGENT's subagent store, not
+        // the workspace. Titling one here called SessionStore::new_for_project,
+        // which CREATED a stub session (session_start + session_meta) in the
+        // workspace dir and upserted it into the workspace index — that's how
+        // swarm members ended up at the top of the recents list (2026-07-20).
+        if s.is_subagent {
+            return;
+        }
 
         let Some(session) = s.session.as_ref() else {
             tracing::warn!(target: "blazer::naming", "skip: active session has no SessionIndexEntry");
