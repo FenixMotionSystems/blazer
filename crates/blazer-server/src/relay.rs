@@ -171,6 +171,14 @@ async fn resolve_relay_provider(
             }
             return Ok(handle.client);
         }
+        // Not a provider id: surfaces usually send BARE model names (and model
+        // ids can themselves contain '/'), so resolve against the providers'
+        // model lists before giving up. Without this, every such request fell
+        // back to the active provider — one GPU serving an entire swarm.
+        if let Ok(handle) = state.backend.provider_handle_for_model(model).await {
+            let config = handle.config.to_provider_config_for(&handle.id);
+            return Ok(blazer_common::llm::create_provider(config));
+        }
         warn!("relay: model '{model}' did not resolve to a provider; using the active provider");
     }
     state

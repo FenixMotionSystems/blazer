@@ -577,6 +577,35 @@ impl BackendManager {
         Ok(handle)
     }
 
+    /// Resolve a provider handle from a MODEL name alone: the provider whose
+    /// model list (or configured model) contains it, with the active provider
+    /// winning collisions. Surfaces send bare model names (no "provider_id/"
+    /// prefix) to the relay, and model ids can themselves contain '/' — this
+    /// is the resolution step that keeps such requests from silently falling
+    /// back to the active provider (the "everything runs ornith" bug).
+    pub async fn provider_handle_for_model(&self, model: &str) -> Result<BackendProviderHandle> {
+        let model = model.trim();
+        if model.is_empty() {
+            return Err(anyhow!("model name is empty"));
+        }
+        let active_id = self.active_provider_id.read().await.clone();
+        let providers = self.providers.read().await;
+
+        let lists_model = |runtime: &RuntimeProvider| {
+            runtime.config.model_name.as_deref() == Some(model)
+                || runtime.config.models.iter().any(|m| m == model)
+        };
+        let matched_id = std::iter::once(&active_id)
+            .chain(providers.keys())
+            .find(|id| providers.get(id.as_str()).is_some_and(lists_model))
+            .cloned()
+            .ok_or_else(|| anyhow!("no configured provider lists model '{model}'"))?;
+
+        let mut handle = Self::provider_handle_from_map(&providers, &matched_id)?;
+        handle.config.model_name = Some(model.to_string());
+        Ok(handle)
+    }
+
     pub async fn fim_provider_handle(&self) -> Result<BackendProviderHandle> {
         Ok(self.route_handles().await?.fim)
     }
@@ -1902,6 +1931,107 @@ mod tests {
             handle.config.max_output_tokens_for_active_model(),
             Some(32_768)
         );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn provider_handle_for_model_resolves_the_provider_that_lists_the_model() {
+        // Relay regression (2026-07-20): surfaces send BARE model names (no
+        // "provider_id/" prefix), so the relay fell back to the active provider
+        // for everything — a 5-subagent swarm all landed on the one local GPU.
+        // A bare model must resolve to the provider that actually lists it.
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-by-model.json");
+        let auth_path = unique_temp_path("auth-by-model.json");
+        let routes_path = unique_temp_path("routes-by-model.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        config
+            .providers
+            .insert("local".into(), local_provider("Local", "ornith-1.0-35b"));
+        let mut cloud = local_provider("Cloud", "mimo-v2-300b");
+        // Model ids can legitimately contain '/', which the relay used to
+        // misparse as "provider_id/model".
+        cloud.models.push("moonshotai/kimi-k2".into());
+        config.providers.insert("cloud".into(), cloud);
+
+        let manager = BackendManager::new(&config).unwrap();
+
+        let handle = manager.provider_handle_for_model("mimo-v2-300b").await.unwrap();
+        assert_eq!(handle.id, "cloud");
+        assert_eq!(handle.config.model_name.as_deref(), Some("mimo-v2-300b"));
+
+        let handle = manager
+            .provider_handle_for_model("moonshotai/kimi-k2")
+            .await
+            .unwrap();
+        assert_eq!(handle.id, "cloud");
+        assert_eq!(handle.config.model_name.as_deref(), Some("moonshotai/kimi-k2"));
+
+        let handle = manager.provider_handle_for_model("ornith-1.0-35b").await.unwrap();
+        assert_eq!(handle.id, "local");
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn provider_handle_for_model_prefers_the_active_provider_on_collisions() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-collision.json");
+        let auth_path = unique_temp_path("auth-collision.json");
+        let routes_path = unique_temp_path("routes-collision.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        // "zeta" sorts AFTER "alpha" in the BTreeMap, so only active-first
+        // preference (not iteration order) can make it win the tie.
+        config.backend.active_provider = Some("zeta".into());
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "shared-model"));
+        config
+            .providers
+            .insert("zeta".into(), local_provider("Zeta", "shared-model"));
+
+        let manager = BackendManager::new(&config).unwrap();
+        let handle = manager.provider_handle_for_model("shared-model").await.unwrap();
+        assert_eq!(handle.id, "zeta");
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn provider_handle_for_model_errors_for_unknown_or_empty_models() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-unknown.json");
+        let auth_path = unique_temp_path("auth-unknown.json");
+        let routes_path = unique_temp_path("routes-unknown.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        config
+            .providers
+            .insert("local".into(), local_provider("Local", "ornith-1.0-35b"));
+
+        let manager = BackendManager::new(&config).unwrap();
+        assert!(manager.provider_handle_for_model("no-such-model").await.is_err());
+        assert!(manager.provider_handle_for_model("  ").await.is_err());
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);
