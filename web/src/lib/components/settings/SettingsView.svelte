@@ -100,8 +100,8 @@
         <div class="field">
           <label class="flabel">Tema</label>
           <div class="preset-row">
-            <button class="preset-btn" class:active-pill={app.theme === 'dark'} onclick={() => app.theme = 'dark'}>_Oscuro_</button>
-            <button class="preset-btn" class:active-pill={app.theme === 'light'} onclick={() => app.theme = 'light'}>_Claro_</button>
+            <button class="preset-btn" class:active-pill={app.theme === 'dark'} onclick={() => app.theme = 'dark'}>Oscuro</button>
+            <button class="preset-btn" class:active-pill={app.theme === 'light'} onclick={() => app.theme = 'light'}>Claro</button>
           </div>
         </div>
         <div class="field">
