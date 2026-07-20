@@ -613,6 +613,7 @@ impl AgentBuilder {
             session,
             permission_mode,
             agent_definition,
+            is_subagent,
             todo_list,
             todo_path,
             plans_dir,

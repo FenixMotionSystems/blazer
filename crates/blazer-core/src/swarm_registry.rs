@@ -12,9 +12,11 @@
 //! for a session id; member monitors hold their own `Arc` clone, keeping members
 //! (and their inject channels) alive across coordinator turns.
 
+use crate::protocol::HostMessage;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio_util::sync::CancellationToken;
 
 /// Auto-detected message type for user→member messaging.
 /// Maps to Codex's Interrupt/Steer/Queue but keeps blazer's names.
@@ -71,6 +73,14 @@ pub struct MemberHandle {
     pub status: MemberStatus,
     /// Live channel to inject messages into the member's running loop.
     pub inject_tx: UnboundedSender<String>,
+    /// The member agent's own cancellation token. Cancelling it aborts the
+    /// in-flight LLM call/tool NOW — `close` uses it so a hard stop is a hard
+    /// stop, not "after the current turn eventually finishes".
+    pub cancel: CancellationToken,
+    /// Host-message channel into the member's run loop. Carries `Steer` (cuts
+    /// the in-flight generation and redirects) and `Reminder` — the messages
+    /// `inject_tx` can NOT deliver mid-generation.
+    pub host_tx: Option<UnboundedSender<HostMessage>>,
     /// True for swarm members (kept live-idle until closed); false for normal sub_agent
     /// members (closed on completion).
     pub is_swarm: bool,
@@ -88,6 +98,8 @@ impl MemberHandle {
         agent_type: &str,
         objective: &str,
         inject_tx: UnboundedSender<String>,
+        cancel: CancellationToken,
+        host_tx: Option<UnboundedSender<HostMessage>>,
         is_swarm: bool,
     ) -> Self {
         Self {
@@ -96,6 +108,8 @@ impl MemberHandle {
             objective: objective.to_string(),
             status: MemberStatus::Running,
             inject_tx,
+            cancel,
+            host_tx,
             is_swarm,
             spawned_at: chrono::Utc::now(),
             spawn_token: uuid::Uuid::new_v4().to_string(),
@@ -106,16 +120,20 @@ impl MemberHandle {
         agent_type: &str,
         objective: &str,
         inject_tx: UnboundedSender<String>,
+        cancel: CancellationToken,
+        host_tx: Option<UnboundedSender<HostMessage>>,
     ) -> Self {
-        Self::new(session_id, agent_type, objective, inject_tx, true)
+        Self::new(session_id, agent_type, objective, inject_tx, cancel, host_tx, true)
     }
     pub fn new_subagent(
         session_id: &str,
         agent_type: &str,
         objective: &str,
         inject_tx: UnboundedSender<String>,
+        cancel: CancellationToken,
+        host_tx: Option<UnboundedSender<HostMessage>>,
     ) -> Self {
-        Self::new(session_id, agent_type, objective, inject_tx, false)
+        Self::new(session_id, agent_type, objective, inject_tx, cancel, host_tx, false)
     }
 }
 
@@ -152,6 +170,12 @@ impl SwarmRegistry {
         self.lock().get(session_id).map(|m| m.inject_tx.clone())
     }
 
+    /// Live host-message channel for a member (steer/reminder delivery), if the
+    /// member is reachable and was spawned with one.
+    pub fn get_host_tx(&self, session_id: &str) -> Option<UnboundedSender<HostMessage>> {
+        self.lock().get(session_id).and_then(|m| m.host_tx.clone())
+    }
+
     pub fn status(&self, session_id: &str) -> Option<MemberStatus> {
         self.lock().get(session_id).map(|m| m.status)
     }
@@ -177,11 +201,27 @@ impl SwarmRegistry {
         }
     }
 
-    /// Coordinator explicitly closes a member: drop it from the registry, which drops
+    /// Coordinator explicitly closes a member: cancel its token (aborting any
+    /// in-flight LLM call/tool NOW) and drop it from the registry, which drops
     /// the last `inject_tx` clone here (the loop's `injection_rx` then ends).
+    /// Before the token existed, removal alone let a closed member keep
+    /// running until its current turn finished on its own.
     pub fn close(&self, session_id: &str) {
-        self.lock().remove(session_id);
+        if let Some(member) = self.lock().remove(session_id) {
+            member.cancel.cancel();
+        }
         self.clear_queued(session_id);
+    }
+
+    /// Hard-stop the ENTIRE swarm: cancel and remove every member. Returns how
+    /// many members were closed.
+    pub fn close_all(&self) -> usize {
+        let members: Vec<MemberHandle> = self.lock().drain().map(|(_, m)| m).collect();
+        for member in &members {
+            member.cancel.cancel();
+        }
+        self.queued.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        members.len()
     }
 
     /// Remove the member ONLY if the registered handle is still the spawn the
@@ -195,7 +235,9 @@ impl SwarmRegistry {
             .map(|m| m.spawn_token == spawn_token)
             .unwrap_or(false)
         {
-            members.remove(session_id);
+            if let Some(member) = members.remove(session_id) {
+                member.cancel.cancel();
+            }
         }
     }
 
@@ -329,6 +371,8 @@ mod tests {
             "execute",
             "do the thing",
             dummy_tx(),
+            CancellationToken::new(),
+            None,
         ));
         // Running → reachable
         assert!(reg.is_reachable("s1"));
@@ -345,7 +389,7 @@ mod tests {
     #[test]
     fn normal_subagent_closes_on_done() {
         let reg = SwarmRegistry::new();
-        reg.insert(MemberHandle::new_subagent("n1", "execute", "task", dummy_tx()));
+        reg.insert(MemberHandle::new_subagent("n1", "execute", "task", dummy_tx(), CancellationToken::new(), None));
         assert!(reg.is_reachable("n1"));
         // A normal (non-swarm) subagent marking idle == closing (not kept alive)
         reg.mark_idle("n1");
@@ -354,9 +398,44 @@ mod tests {
     }
 
     #[test]
+    fn close_cancels_the_member_token() {
+        // The "closed but still running" bug: close() removed the member from
+        // the registry but its in-flight turn kept burning GPU until it ended
+        // on its own. Close must cancel the member's token.
+        let reg = SwarmRegistry::new();
+        let token = CancellationToken::new();
+        reg.insert(MemberHandle::new_swarm(
+            "hs1",
+            "investigate",
+            "read everything",
+            dummy_tx(),
+            token.clone(),
+            None,
+        ));
+        assert!(!token.is_cancelled());
+        reg.close("hs1");
+        assert!(token.is_cancelled(), "close must hard-cancel the member");
+        assert!(!reg.is_reachable("hs1"));
+    }
+
+    #[test]
+    fn close_all_cancels_and_empties_everyone() {
+        let reg = SwarmRegistry::new();
+        let t1 = CancellationToken::new();
+        let t2 = CancellationToken::new();
+        reg.insert(MemberHandle::new_swarm("a1", "investigate", "x", dummy_tx(), t1.clone(), None));
+        reg.insert(MemberHandle::new_swarm("a2", "execute", "y", dummy_tx(), t2.clone(), None));
+        reg.mark_queued("a1");
+        assert_eq!(reg.close_all(), 2);
+        assert!(t1.is_cancelled() && t2.is_cancelled());
+        assert!(reg.list().is_empty());
+        assert!(!reg.has_queued("a1"), "close_all clears queued flags");
+    }
+
+    #[test]
     fn crashed_member_is_listed_for_relaunch() {
         let reg = SwarmRegistry::new();
-        reg.insert(MemberHandle::new_swarm("s2", "investigate", "look", dummy_tx()));
+        reg.insert(MemberHandle::new_swarm("s2", "investigate", "look", dummy_tx(), CancellationToken::new(), None));
         reg.set_status("s2", MemberStatus::Crashed);
         let crashed: Vec<_> = reg
             .list()
@@ -370,12 +449,12 @@ mod tests {
     #[test]
     fn stale_generation_close_does_not_evict_respawned_member() {
         let reg = SwarmRegistry::new();
-        let old = MemberHandle::new_subagent("r1", "execute", "task", dummy_tx());
+        let old = MemberHandle::new_subagent("r1", "execute", "task", dummy_tx(), CancellationToken::new(), None);
         let old_token = old.spawn_token.clone();
         reg.insert(old);
         // Member closes, then the SAME session id is resumed (new generation).
         reg.close("r1");
-        let fresh = MemberHandle::new_subagent("r1", "execute", "task", dummy_tx());
+        let fresh = MemberHandle::new_subagent("r1", "execute", "task", dummy_tx(), CancellationToken::new(), None);
         let fresh_token = fresh.spawn_token.clone();
         reg.insert(fresh);
         // The dead spawn's monitor finishes draining and cleans up: it must NOT
@@ -391,11 +470,11 @@ mod tests {
     fn has_running_counts_running_not_idle() {
         let reg = SwarmRegistry::new();
         assert!(!reg.has_running());
-        reg.insert(MemberHandle::new_swarm("s1", "execute", "work", dummy_tx()));
+        reg.insert(MemberHandle::new_swarm("s1", "execute", "work", dummy_tx(), CancellationToken::new(), None));
         assert!(reg.has_running(), "a Running member counts");
         reg.mark_idle("s1");
         assert!(!reg.has_running(), "an Idle member must NOT count as running");
-        reg.insert(MemberHandle::new_subagent("n1", "execute", "work", dummy_tx()));
+        reg.insert(MemberHandle::new_subagent("n1", "execute", "work", dummy_tx(), CancellationToken::new(), None));
         assert!(reg.has_running());
         reg.mark_idle("n1");
         assert!(!reg.has_running(), "a finished subagent must NOT count as running");
@@ -428,7 +507,7 @@ mod tests {
     #[test]
     fn has_queued_true_after_queue_message() {
         let reg = SwarmRegistry::new();
-        reg.insert(MemberHandle::new_swarm("m1", "execute", "work", dummy_tx()));
+        reg.insert(MemberHandle::new_swarm("m1", "execute", "work", dummy_tx(), CancellationToken::new(), None));
         assert!(!reg.has_queued("m1"));
         reg.mark_queued("m1");
         assert!(reg.has_queued("m1"), "after queue message, has_queued must be true");
@@ -437,7 +516,7 @@ mod tests {
     #[test]
     fn has_queued_resets_on_close() {
         let reg = SwarmRegistry::new();
-        reg.insert(MemberHandle::new_swarm("m2", "execute", "work", dummy_tx()));
+        reg.insert(MemberHandle::new_swarm("m2", "execute", "work", dummy_tx(), CancellationToken::new(), None));
         reg.mark_queued("m2");
         reg.close("m2");
         // After close, member is gone — has_queued returns false (not found).
@@ -457,7 +536,7 @@ mod tests {
     #[test]
     fn resolve_exact_match() {
         let reg = SwarmRegistry::new();
-        reg.insert(MemberHandle::new_swarm("abc-12345-full", "execute", "work", dummy_tx()));
+        reg.insert(MemberHandle::new_swarm("abc-12345-full", "execute", "work", dummy_tx(), CancellationToken::new(), None));
         let result = reg.resolve_member_id("abc-12345-full");
         assert_eq!(result, Ok("abc-12345-full".into()));
     }
@@ -465,8 +544,8 @@ mod tests {
     #[test]
     fn resolve_unique_prefix() {
         let reg = SwarmRegistry::new();
-        reg.insert(MemberHandle::new_swarm("abc-12345-full", "execute", "work", dummy_tx()));
-        reg.insert(MemberHandle::new_swarm("def-67890-other", "explore", "look", dummy_tx()));
+        reg.insert(MemberHandle::new_swarm("abc-12345-full", "execute", "work", dummy_tx(), CancellationToken::new(), None));
+        reg.insert(MemberHandle::new_swarm("def-67890-other", "explore", "look", dummy_tx(), CancellationToken::new(), None));
         let result = reg.resolve_member_id("abc-1");
         assert_eq!(result, Ok("abc-12345-full".into()));
     }
@@ -474,8 +553,8 @@ mod tests {
     #[test]
     fn resolve_ambiguous_prefix_lists_candidates() {
         let reg = SwarmRegistry::new();
-        reg.insert(MemberHandle::new_swarm("abc-11111", "execute", "work", dummy_tx()));
-        reg.insert(MemberHandle::new_swarm("abc-22222", "explore", "look", dummy_tx()));
+        reg.insert(MemberHandle::new_swarm("abc-11111", "execute", "work", dummy_tx(), CancellationToken::new(), None));
+        reg.insert(MemberHandle::new_swarm("abc-22222", "explore", "look", dummy_tx(), CancellationToken::new(), None));
         let result = reg.resolve_member_id("abc-");
         assert!(result.is_err(), "ambiguous prefix must error");
         let err = result.unwrap_err();
@@ -486,7 +565,7 @@ mod tests {
     #[test]
     fn resolve_unknown_id() {
         let reg = SwarmRegistry::new();
-        reg.insert(MemberHandle::new_swarm("abc-12345", "execute", "work", dummy_tx()));
+        reg.insert(MemberHandle::new_swarm("abc-12345", "execute", "work", dummy_tx(), CancellationToken::new(), None));
         let result = reg.resolve_member_id("zzz-99999");
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("no reachable"));

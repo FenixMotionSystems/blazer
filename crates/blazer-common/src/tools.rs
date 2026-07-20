@@ -1348,9 +1348,8 @@ impl ToolType {
                     },
                     "method": {
                         "type": "string",
-                        "enum": ["queue", "steer"],
-                        "description": "queue: deliver at next idle moment. steer: interrupt current generation (not yet implemented, falls back to queue).",
-                        "default": "queue"
+                        "enum": ["queue", "steer", "reminder"],
+                        "description": "queue: deliver at the next iteration boundary (appends to current work). steer: INTERRUPT the in-flight generation and redirect the agent now. reminder: gentle correction applied without interrupting. Omitted: auto-detected from the message content."
                     }
                 },
                 "required": ["session_id", "message"]
@@ -1487,7 +1486,7 @@ impl ToolType {
                 "properties": {
                     "session_id": {
                         "type": "string",
-                        "description": "session_id of the swarm member to close. Its agent loop ends and it is removed from the swarm."
+                        "description": "session_id of the swarm member to close — its in-flight work is cancelled immediately and it is removed from the swarm. Pass \"all\" to hard-stop the ENTIRE swarm in one call."
                     }
                 },
                 "required": ["session_id"]
@@ -2870,7 +2869,7 @@ impl ToolType {
             Self::SwarmSpawn => "members: [{objective: str, workspace?: str, agent_type?: str, profile?: str, description: str}] (min 1)",
             Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: str, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str",
-            Self::SwarmClose => "session_id: str",
+            Self::SwarmClose => "session_id: str (or \"all\" to hard-stop the WHOLE swarm)",
             Self::SwarmList => "(no params)",
             Self::SwitchMode => "mode: str, reason: str",
         }
@@ -2901,7 +2900,7 @@ impl ToolType {
             Self::WebSearch => "query: str, max_results?: int",
             Self::ImageAnalysis => "prompt: str, file_id?: str, image_path?: str",
           Self::SubAgent => "type: plan|investigate|execute, task: str, mode: blocking|async, profile?: str, context?: str",
-            Self::SubAgentInject => "session_id: str, message: str, method?: queue|steer",
+            Self::SubAgentInject => "session_id: str, message: str, method?: queue|steer|reminder (steer interrupts the in-flight generation)",
             Self::SubAgentResume => "session_id: str (closed session, see swarm_list), task: str, description?: str",
             Self::Lsp => "action: str, path: str, line?: int, column?: int",
             Self::AskUser => "question: str, options?: [str], allow_freeform?: bool (typed input is always available; use ['none'] for freeform-only)",
@@ -2967,7 +2966,7 @@ impl ToolType {
             Self::SwarmSpawn => "members: [{objective: str, workspace?: str, agent_type?: plan|investigate|execute|build|review|explore, profile?: str, description: str}] — spawn the FULL team in one call",
             Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: plan|investigate|execute|build|review|explore, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str",
-            Self::SwarmClose => "session_id: str",
+            Self::SwarmClose => "session_id: str (or \"all\" to hard-stop the WHOLE swarm)",
             Self::SwarmList => "(no params)",
             Self::SwitchMode => "mode: plan|swarm|accept_edits, reason: str",
         };

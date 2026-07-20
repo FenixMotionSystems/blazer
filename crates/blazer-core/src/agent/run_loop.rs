@@ -182,11 +182,16 @@ impl Agent {
                     max_tokens: None,
                 };
 
-                // 3. Stream completion
+                // 3. Stream completion. The provider gets a per-call CHILD
+                // token: a steer cancels only the in-flight call (the turn
+                // continues with the new direction), while the parent token
+                // (user cancel / member hard-stop) still aborts everything —
+                // cancelling a parent cancels its children.
                 self.set_state(AgentState::Processing).await?;
+                let call_cancel = self.cancel.child_token();
                 let mut rx = self
                     .main_provider
-                    .stream_completion(input, self.cancel.clone());
+                    .stream_completion(input, call_cancel.clone());
 
                 let mut full_response = String::new();
                 let mut full_thinking = String::new();
@@ -221,8 +226,11 @@ impl Agent {
                                         continue;
                                     }
                                     Some(HostMessage::Steer { text }) => {
+                                        // Cut only the CURRENT call: the turn
+                                        // survives and re-enters the loop, where
+                                        // the iteration top injects the steer.
                                         self.steer_pending = Some(text);
-                                        self.cancel.cancel();
+                                        call_cancel.cancel();
                                         while rx.recv().await.is_some() {}
                                         break;
                                     }
@@ -405,6 +413,39 @@ impl Agent {
                         .await;
                     let _ = self.set_state(AgentState::Idle).await;
                     return Ok(());
+                }
+
+                // Mid-stream steer aborted the CALL, not the turn: persist the
+                // partial so the transcript shows it, skip tool parsing (the
+                // text may be truncated mid-tool-call), and re-enter the loop —
+                // the iteration top injects the steer as the next user message.
+                if self.steer_pending.is_some() {
+                    if !full_response.trim().is_empty() || !full_thinking.trim().is_empty() {
+                        let ts = now_ts();
+                        let steered_content =
+                            format!("{}\n\n_[interrumpido por steer]_", full_response);
+                        let thinking_opt = if full_thinking.trim().is_empty() {
+                            None
+                        } else {
+                            Some(full_thinking.clone())
+                        };
+                        let _ = self.append_session_entry(&SessionEntry::Assistant {
+                            content: steered_content.clone(),
+                            thinking: thinking_opt,
+                            ts,
+                            input_tokens: Some(total_input_tokens as u64),
+                            output_tokens: Some(total_output_tokens as u64),
+                            model: self.model_name.clone(),
+                            provider: self.provider_id.clone(),
+                        });
+                        self.history
+                            .push(ChatMessage::text("assistant", &steered_content));
+                        if native {
+                            self.native_turn_tail
+                                .push(ChatMessage::text("assistant", &steered_content));
+                        }
+                    }
+                    continue 'turn;
                 }
 
                 // Native mode: tool requests arrive as stream events instead
@@ -1514,6 +1555,86 @@ mod native_loop_tests {
         }
     }
 
+    /// Call 1 stalls: one token, then the stream stays open until the CALL's
+    /// cancel token fires (recording that it did). Later calls answer
+    /// "steered-result" and finish. Models a long in-flight generation — the
+    /// thing a steer or a hard-stop must be able to abort.
+    struct StallingProvider {
+        inputs: Mutex<Vec<ChatInput>>,
+        calls: std::sync::atomic::AtomicUsize,
+        streaming: Arc<std::sync::atomic::AtomicBool>,
+        cancel_seen: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl StallingProvider {
+        fn new() -> Self {
+            Self {
+                inputs: Mutex::new(Vec::new()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                streaming: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                cancel_seen: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
+        }
+    }
+
+    impl LlmProvider for StallingProvider {
+        fn health(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            input: ChatInput,
+            cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            self.inputs.lock().unwrap().push(input);
+            let call = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let streaming = Arc::clone(&self.streaming);
+            let cancel_seen = Arc::clone(&self.cancel_seen);
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                if call == 0 {
+                    let _ = tx
+                        .send(StreamEvent::Token {
+                            content: "partial-investigation ".into(),
+                        })
+                        .await;
+                    streaming.store(true, std::sync::atomic::Ordering::SeqCst);
+                    cancel.cancelled().await;
+                    cancel_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    // Stream ends without Done — like an aborted HTTP response.
+                } else {
+                    let _ = tx
+                        .send(StreamEvent::Token {
+                            content: "steered-result".into(),
+                        })
+                        .await;
+                    let _ = tx.send(done()).await;
+                }
+            });
+            rx
+        }
+    }
+
+    async fn wait_until(flag: &std::sync::atomic::AtomicBool, what: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     /// Swarm children write their sessions under `blazer_dir()`, so these tests
     /// redirect `BLAZER_HOME` at a tempdir via the crate-wide shared guard
     /// (`test_support::blazer_home_guard`) — one lock for every module, so
@@ -1711,7 +1832,12 @@ mod native_loop_tests {
         agent
             .running_subagents
             .insert(crate::swarm_registry::MemberHandle::new_swarm(
-                "s1", "execute", "obj", tx,
+                "s1",
+                "execute",
+                "obj",
+                tx,
+                tokio_util::sync::CancellationToken::new(),
+                None,
             ));
         assert!(agent.has_running_subagents(), "a Running member counts");
         agent.running_subagents.mark_idle("s1");
@@ -1826,6 +1952,157 @@ mod native_loop_tests {
     /// EACH member with the full swarm context (coordinator id + every sibling
     /// session id) BEFORE its first turn — member #1 knows member #2 at birth
     /// (the sequential-spawn ID bug fix).
+    /// A steer sent over the member's host channel must INTERRUPT its
+    /// in-flight generation and redirect the SAME turn — before this fix,
+    /// injects only landed at iteration boundaries, so a member deep in a
+    /// long generation looked like it was ignoring steers entirely.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mid_stream_steer_interrupts_and_redirects_the_member() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(StallingProvider::new());
+        let streaming = Arc::clone(&provider.streaming);
+        let cancel_seen = Arc::clone(&provider.cancel_seen);
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = format!("coord-{}", uuid::Uuid::new_v4());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+
+        let result = agent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "investigate",
+                "task": "read the whole repo",
+                "mode": "async",
+            }))
+            .await;
+        let sid = serde_json::from_str::<serde_json::Value>(&result).expect("spawn returns json")
+            ["session_id"]
+            .as_str()
+            .expect("session_id present")
+            .to_string();
+
+        // Member is mid-generation (stalled stream) — the moment steers used
+        // to be ignored.
+        wait_until(&streaming, "the member's first generation to start").await;
+
+        let host_tx = agent
+            .running_subagents
+            .get_host_tx(&sid)
+            .expect("a spawned member carries a host channel");
+        host_tx
+            .send(HostMessage::Steer {
+                text: "stop — focus ONLY on the README".into(),
+            })
+            .expect("steer send");
+
+        // The steer aborts the in-flight call (the provider sees its cancel)…
+        wait_until(&cancel_seen, "the in-flight call to be aborted by the steer").await;
+
+        // …and the SAME member turn continues with the new direction and
+        // completes, notifying the coordinator with the steered result.
+        let rx = agent
+            .tool_injection_rx
+            .as_mut()
+            .expect("tool injection channel");
+        let notif = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
+            .await
+            .expect("completion notification arrives after the steer")
+            .expect("channel open");
+        assert!(
+            notif.contains("steered-result"),
+            "the member must finish with the steered work, got: {notif}"
+        );
+
+        // The second LLM call carried the steer as a user message.
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 2, "steer must trigger a second LLM call");
+        assert!(
+            inputs[1].messages.iter().any(|m| m.role == "user"
+                && m.content.contains("focus ONLY on the README")
+                && m.content.contains("steered the task")),
+            "steer text must reach the model as a steer user message"
+        );
+        drop(inputs);
+
+        // Steered ≠ dead: the member stays reachable (live-idle).
+        assert_eq!(
+            agent.running_subagents.status(&sid),
+            Some(crate::swarm_registry::MemberStatus::Idle)
+        );
+
+        // Close the member so its parked live-idle loop exits — otherwise the
+        // test runtime's Drop waits forever on the member's blocking thread
+        // (the registry is process-global, so the channels never close on
+        // their own). Same lifecycle a real coordinator follows.
+        agent.running_subagents.close(&sid);
+    }
+
+    /// `swarm_close` must HARD-stop a member: cancel its in-flight work
+    /// immediately, not "after the current turn eventually finishes".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn swarm_close_hard_stops_an_in_flight_member() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(StallingProvider::new());
+        let streaming = Arc::clone(&provider.streaming);
+        let cancel_seen = Arc::clone(&provider.cancel_seen);
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = format!("coord-{}", uuid::Uuid::new_v4());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+
+        let result = agent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "investigate",
+                "task": "read everything",
+                "mode": "async",
+            }))
+            .await;
+        let sid = serde_json::from_str::<serde_json::Value>(&result).expect("spawn returns json")
+            ["session_id"]
+            .as_str()
+            .expect("session_id present")
+            .to_string();
+
+        wait_until(&streaming, "the member's generation to start").await;
+
+        let msg = agent
+            .handle_swarm_close(&serde_json::json!({"session_id": sid}))
+            .await;
+        assert!(
+            msg.contains("in-flight work cancelled"),
+            "close must report the hard stop, got: {msg}"
+        );
+        assert!(
+            !agent.running_subagents.is_reachable(&sid),
+            "closed member must leave the registry immediately"
+        );
+        // The kill is real: the stalled in-flight call gets aborted.
+        wait_until(&cancel_seen, "the in-flight call to be aborted by close").await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn batch_swarm_spawn_seeds_every_member_with_full_context() {
         let dir = tempfile::TempDir::new().unwrap();

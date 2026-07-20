@@ -93,6 +93,11 @@ pub struct Agent {
     session: SessionStore,
     permission_mode: PermissionMode,
     agent_definition: Option<AgentDefinition>,
+    /// True for spawned sub-agents/swarm members. They now carry a host
+    /// channel (steer/cancel delivery), so the interactive waiters
+    /// (tool approval, AskUser) must stay the no-ops they were when members
+    /// had no host at all — nobody answers on a member's host channel.
+    is_subagent: bool,
 
     // Todo list
     todo_list: TodoList,
@@ -749,6 +754,12 @@ impl Agent {
         &mut self,
         tool_id: &str,
     ) -> anyhow::Result<ToolApprovalDecision> {
+        // Members carry a host channel for steer/cancel delivery, but nobody
+        // answers approvals on it — keep the pre-host no-op (auto-approve,
+        // they run bypass anyway) instead of blocking forever.
+        if self.is_subagent {
+            return Ok(ToolApprovalDecision::Approved);
+        }
         let Some(mut host_rx) = self.host_rx.take() else {
             return Ok(ToolApprovalDecision::Approved);
         };
@@ -840,6 +851,12 @@ impl Agent {
         options: &[String],
         allow_freeform: bool,
     ) -> anyhow::Result<String> {
+        // Members' host channel carries steer/cancel only — no user answers.
+        if self.is_subagent {
+            return Err(anyhow::anyhow!(
+                "AskUser no está disponible sin un host interactivo."
+            ));
+        }
         let Some(mut host_rx) = self.host_rx.take() else {
             return Err(anyhow::anyhow!(
                 "AskUser no está disponible sin un host interactivo."
@@ -1371,10 +1388,59 @@ impl Agent {
     /// injection channel until the coordinator (or a peer) sends more work.
     /// Returns `None` once every sender is gone (the member was closed), which
     /// ends the member's loop.
+    /// The agent's own cancellation token. Spawners store a clone in the swarm
+    /// registry so `swarm_close` can hard-stop the member's in-flight work.
+    pub(crate) fn cancellation_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    /// Park a live-idle member until it has a reason to act. Returns the next
+    /// input to run a turn with, or `None` when the member must exit (closed,
+    /// cancelled, or every channel gone). Also watches the host channel so an
+    /// IDLE member wakes on `Steer` (new direction = new turn) and dies on
+    /// `Cancel`, instead of sleeping through them until the next inject.
     pub(crate) async fn wait_for_next_injection(&mut self) -> Option<String> {
-        match self.injection_rx.as_mut() {
-            Some(rx) => rx.recv().await,
-            None => None,
+        if self.injection_rx.is_none() {
+            return None;
+        }
+        loop {
+            let injection_rx = self.injection_rx.as_mut();
+            let host_rx = self.host_rx.as_mut();
+            let has_host = host_rx.is_some();
+            tokio::select! {
+                _ = self.cancel.cancelled() => return None,
+                msg = async {
+                    match injection_rx {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => return msg,
+                host_msg = async {
+                    match host_rx {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if has_host => {
+                    match host_msg {
+                        Some(HostMessage::Steer { text }) => return Some(text),
+                        Some(HostMessage::Cancel) | None => return None,
+                        Some(HostMessage::Reminder { text }) => {
+                            // Applies to the NEXT turn, whenever one starts.
+                            self.pending_system_reminders.push(format!(
+                                "[User annotation while agent was idle]: {}",
+                                text
+                            ));
+                        }
+                        Some(HostMessage::RuntimeContext { text }) => {
+                            self.pending_system_reminders.push(format!(
+                                "[Runtime context while agent was idle]: {}",
+                                text
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
         }
     }
 
@@ -1785,6 +1851,11 @@ impl Agent {
 
         let (child_tx, mut child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
         let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        // Host channel into the member: carries Steer (cuts the in-flight
+        // generation and redirects) and Cancel — control that inject_tx cannot
+        // deliver mid-generation. Stored in the member's registry handle.
+        let (member_host_tx, member_host_rx) =
+            tokio::sync::mpsc::unbounded_channel::<HostMessage>();
 
         // Extract data before async to avoid holding &mut borrow across await
         let workspace = self
@@ -1818,6 +1889,7 @@ impl Agent {
             // member from doing its work. The definition's system_prompt is kept.
             .permission_mode(PermissionMode::BypassPermissions)
             .injection_receiver(inject_rx)
+            .host_message_receiver(member_host_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
             .provider_catalog(self.provider_catalog.clone())
             .tool_mode(child_tool_mode)
@@ -1841,6 +1913,7 @@ impl Agent {
             Ok(c) => c,
             Err(e) => return format!("sub_agent: failed to build agent: {e}"),
         };
+        let child_cancel = child.cancellation_token();
 
         let _ = self
             .event_tx
@@ -1860,6 +1933,8 @@ impl Agent {
                         agent_type,
                         &task,
                         inject_tx,
+                        child_cancel,
+                        Some(member_host_tx),
                     )
                 } else {
                     crate::swarm_registry::MemberHandle::new_subagent(
@@ -1867,6 +1942,8 @@ impl Agent {
                         agent_type,
                         &task,
                         inject_tx,
+                        child_cancel,
+                        Some(member_host_tx),
                     )
                 };
                 let token = handle.spawn_token.clone();
@@ -1942,6 +2019,54 @@ impl Agent {
             Some(m) => m.to_string(),
             None => return "sub_agent_inject: missing message".to_string(),
         };
+
+        // Delivery mode: explicit `method` beats the content heuristic. Steer
+        // rides the member's HOST channel so it cuts the in-flight generation
+        // and redirects NOW; a plain inject only lands at the next iteration
+        // boundary — which investigate-style members mid-generation never
+        // reached ("the members ignore steer" bug).
+        let message_type = match args
+            .get("method")
+            .or_else(|| args.get("type"))
+            .and_then(|v| v.as_str())
+        {
+            Some("steer") => crate::swarm_registry::MessageType::Steer,
+            Some("reminder") => crate::swarm_registry::MessageType::Reminder,
+            Some("queue") => crate::swarm_registry::MessageType::Queue,
+            _ => crate::swarm_registry::classify_message_type(&message),
+        };
+
+        if matches!(
+            message_type,
+            crate::swarm_registry::MessageType::Steer
+                | crate::swarm_registry::MessageType::Reminder
+        ) {
+            if let Some(host_tx) = self.running_subagents.get_host_tx(&session_id) {
+                let host_msg = match message_type {
+                    crate::swarm_registry::MessageType::Steer => {
+                        HostMessage::Steer { text: message.clone() }
+                    }
+                    _ => HostMessage::Reminder { text: message.clone() },
+                };
+                if host_tx.send(host_msg).is_ok() {
+                    return match message_type {
+                        crate::swarm_registry::MessageType::Steer => {
+                            self.running_subagents.set_status(
+                                &session_id,
+                                crate::swarm_registry::MemberStatus::Running,
+                            );
+                            format!(
+                                "Steer delivered to {session_id} — its in-flight generation is being interrupted and it will change direction now"
+                            )
+                        }
+                        _ => format!(
+                            "Reminder delivered to {session_id} — applied without interrupting its current work"
+                        ),
+                    };
+                }
+                // Host channel gone (member exiting) — fall through to inject.
+            }
+        }
 
         let tx = self.running_subagents.get_inject_tx(&session_id);
 
@@ -2032,6 +2157,8 @@ impl Agent {
 
         let (child_tx, child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
         let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (member_host_tx, member_host_rx) =
+            tokio::sync::mpsc::unbounded_channel::<HostMessage>();
 
         let workspace = self
             .workspace_dir
@@ -2052,6 +2179,7 @@ impl Agent {
             .use_builtin_agent(agent_type)
             .permission_mode(PermissionMode::BypassPermissions)
             .injection_receiver(inject_rx)
+            .host_message_receiver(member_host_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
             .provider_catalog(self.provider_catalog.clone())
             .tool_mode(self.tool_mode)
@@ -2063,6 +2191,7 @@ impl Agent {
             Ok(c) => c,
             Err(e) => return format!("sub_agent_resume: failed to rebuild agent: {e}"),
         };
+        let child_cancel = child.cancellation_token();
 
         let _ = self
             .event_tx
@@ -2083,6 +2212,8 @@ impl Agent {
                     agent_type,
                     &task,
                     inject_tx,
+                    child_cancel,
+                    Some(member_host_tx),
                 )
             } else {
                 crate::swarm_registry::MemberHandle::new_subagent(
@@ -2090,6 +2221,8 @@ impl Agent {
                     agent_type,
                     &task,
                     inject_tx,
+                    child_cancel,
+                    Some(member_host_tx),
                 )
             };
             let token = handle.spawn_token.clone();
@@ -2628,6 +2761,10 @@ impl Agent {
 
         let (child_tx, child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
         let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        // Host channel into the member: Steer/Cancel delivery mid-generation
+        // (inject_tx only lands at iteration boundaries).
+        let (member_host_tx, member_host_rx) =
+            tokio::sync::mpsc::unbounded_channel::<HostMessage>();
 
         // The child inherits the parent's mode, unless its profile routes it to
         // a provider with its own resolved mode in the catalog.
@@ -2654,6 +2791,7 @@ impl Agent {
             // definition's system_prompt is kept.
             .permission_mode(PermissionMode::BypassPermissions)
             .injection_receiver(inject_rx)
+            .host_message_receiver(member_host_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
             .provider_catalog(self.provider_catalog.clone())
             .tool_mode(child_tool_mode)
@@ -2687,6 +2825,8 @@ impl Agent {
                 agent_type,
                 &member.objective,
                 inject_tx,
+                child.cancellation_token(),
+                Some(member_host_tx),
             );
             let token = handle.spawn_token.clone();
             self.running_subagents.insert(handle);
@@ -2905,14 +3045,24 @@ impl Agent {
         let Some(raw_id) = args.get("session_id").and_then(|v| v.as_str()) else {
             return "swarm_close: missing session_id".to_string();
         };
+        // Hard-stop the WHOLE swarm in one call.
+        if raw_id.trim().eq_ignore_ascii_case("all") {
+            let closed = self.running_subagents.close_all();
+            if let Some(ref mut ctx) = self.swarm_context {
+                for member in ctx.members.iter_mut() {
+                    member.status = crate::swarm::SwarmMemberStatus::Done;
+                }
+            }
+            return format!("Closed all {closed} members (in-flight work cancelled).");
+        }
         let sid = match self.running_subagents.resolve_member_id(raw_id) {
             Ok(id) => id,
             Err(e) => return e,
         };
+        // close() cancels the member's token (aborting any in-flight LLM
+        // call/tool immediately) and removes it from the registry; dropping the
+        // handle also drops the inject/host senders, so the live-idle loop ends.
         self.running_subagents.close(&sid);
-        // Dropping the member's handle drops the registry's inject_tx clone; the
-        // member's injection_rx then ends and its live-idle loop exits after any
-        // in-flight turn.
         if let Some(ref mut ctx) = self.swarm_context {
             for member in ctx.members.iter_mut() {
                 if member.session_id == sid {
@@ -2920,7 +3070,7 @@ impl Agent {
                 }
             }
         }
-        format!("Closed member {sid}.")
+        format!("Closed member {sid} (in-flight work cancelled).")
     }
 
     async fn handle_swarm_list(&self, _args: &serde_json::Value) -> String {
