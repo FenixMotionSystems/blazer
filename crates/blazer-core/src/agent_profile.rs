@@ -306,8 +306,8 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
                 "— the user, or the coordinator if you are a swarm member. Structure it: what you found, where (exact paths\n",
                 "+ lines), and what it means. Dense and precise beats broad and vague.\n",
                 "If you are a swarm member: your end-of-turn report is how you hand in your work — you do NOT need to\n",
-                "message anyone to deliver it. Use swarm_message only for genuine mid-work coordination (an urgent finding,\n",
-                "or something a teammate needs before you both finish)."
+                "message anyone to deliver it. Use swarm_message only for genuine mid-work coordination — send it to the\n",
+                "COORDINATOR (an urgent finding, or a blocker it needs to know about before you finish)."
             )
             .into(),
             permission_mode: PermissionMode::Plan,

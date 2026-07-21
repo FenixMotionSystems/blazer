@@ -582,13 +582,16 @@ impl Agent {
                     // investigate member drop an `investigate plan` file on every
                     // toolless turn — the reported "todos escribieron un plan".
                     // Blocking plan_write does not cover this path, so gate it on
-                    // the role. No definition = the user's own /mode plan turn,
-                    // which should still persist.
+                    // the SAME signal: a role that may not call plan_write may not
+                    // get a plan file written on its behalf either. One predicate
+                    // governs both. This deliberately keeps persisting for `plan`,
+                    // for a definition-less agent, and for a user who switches an
+                    // interactive `build` session to /mode plan — none of which
+                    // block plan_write.
                     if self.permission_mode == PermissionMode::Plan
-                        && self
-                            .agent_definition
-                            .as_ref()
-                            .map_or(true, |d| d.name == "plan")
+                        && self.agent_definition.as_ref().map_or(true, |d| {
+                            !d.tools_blocked.iter().any(|t| t.trim() == "plan_write")
+                        })
                         && !full_response.trim().is_empty()
                         && !user_input.trim().is_empty()
                     {
@@ -1636,6 +1639,25 @@ mod native_loop_tests {
         }
     }
 
+    /// Poll until `f` yields Some. The member's host channel is registered by
+    /// the spawn path CONCURRENTLY with its first generation starting, so
+    /// `wait_until(&streaming)` does not imply the channel is already there —
+    /// under a loaded test suite the two orders swap and a bare `.expect()`
+    /// panics. Wait for the thing we actually need instead.
+    async fn wait_for<T>(mut f: impl FnMut() -> Option<T>, what: &str) -> T {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if let Some(v) = f() {
+                return v;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     async fn wait_until(flag: &std::sync::atomic::AtomicBool, what: &str) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while !flag.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1919,6 +1941,41 @@ mod native_loop_tests {
         );
     }
 
+    /// A user who switches an interactive session to /mode plan keeps the
+    /// auto-persist. That path sets PermissionMode::Plan but leaves the
+    /// definition as `build`, so a role-name predicate would have silently
+    /// dropped the feature for the one flow it was actually built for.
+    #[tokio::test]
+    async fn switching_an_interactive_session_to_plan_mode_still_persists() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "Here is the plan: touch relay.rs, add a test.".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("interactive-switched-to-plan".into())
+            .workspace_dir(dir.path().to_path_buf())
+            .use_builtin_agent("build")
+            .permission_mode(PermissionMode::Plan)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_loop_from_history("plan the relay fix")
+            .await
+            .expect("turn completes");
+
+        let written = std::fs::read_dir(&agent.plans_dir)
+            .map(|rd| rd.filter_map(|e| e.ok()).count())
+            .unwrap_or(0);
+        assert_eq!(written, 1, "a /mode plan turn must still persist its plan");
+    }
+
     /// Plan phase 2, step 6: an async swarm member that finishes its turn goes
     /// Idle but stays injectable, and the coordinator is notified on EVERY turn
     /// completion (V1-e). Also covers the member's live-idle loop: a message
@@ -2064,10 +2121,11 @@ mod native_loop_tests {
         // to be ignored.
         wait_until(&streaming, "the member's first generation to start").await;
 
-        let host_tx = agent
-            .running_subagents
-            .get_host_tx(&sid)
-            .expect("a spawned member carries a host channel");
+        let host_tx = wait_for(
+            || agent.running_subagents.get_host_tx(&sid),
+            "the spawned member's host channel to be registered",
+        )
+        .await;
         host_tx
             .send(HostMessage::Steer {
                 text: "stop — focus ONLY on the README".into(),

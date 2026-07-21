@@ -2626,8 +2626,11 @@ impl Agent {
     /// for when they have no id at hand.
     fn targets_coordinator(&self, raw: &str) -> bool {
         let raw = raw.trim();
+        // Key the word form off the SESSION ID, not the live channel: delivery no
+        // longer needs that channel (it parks in the coordinator's outbox), so a
+        // member without one must still be able to say "coordinator".
         if raw.eq_ignore_ascii_case("coordinator") || raw.eq_ignore_ascii_case("parent") {
-            return self.coordinator_injection_tx.is_some();
+            return self.coordinator_session_id.is_some();
         }
         match self.coordinator_session_id.as_deref() {
             Some(id) => raw == id || (raw.len() >= 8 && id.starts_with(raw)),
@@ -2668,16 +2671,17 @@ impl Agent {
         let outbox = crate::swarm_registry::registry_for_session(coordinator_id);
         outbox.push_pending_wake(notification.clone());
 
-        // Fast path: if the coordinator IS mid-turn its receiver is alive, so
-        // deliver now and drop the parked copy to avoid a double read.
-        let delivered_live = self
+        // Fast path: if the coordinator IS mid-turn its receiver is alive, so it
+        // gets the message this turn instead of the next one. Do NOT unpark on a
+        // successful send — `send` only proves the value entered the buffer, and
+        // the coordinator may be in its last iteration and drop the receiver
+        // without ever reading it. Dedup happens at CONSUMPTION instead
+        // (run_loop.rs `remove_pending_wake(&injected)`), exactly as
+        // notify_member_completion does it.
+        let _ = self
             .coordinator_injection_tx
             .as_ref()
-            .map(|tx| tx.send(notification.clone()).is_ok())
-            .unwrap_or(false);
-        if delivered_live {
-            outbox.remove_pending_wake(&notification);
-        }
+            .map(|tx| tx.send(notification.clone()));
         "Message delivered to coordinator".into()
     }
 
@@ -3119,7 +3123,7 @@ impl Agent {
         // naming the newcomer. A successful send also wakes an Idle member.
         let id8 = &session_id[..8.min(session_id.len())];
         let reminder = format!(
-            "[system_reminder] New swarm member joined: {id8} [{agent_type}]: {} (session_id: {session_id}). Update your swarm context — you can reach it with swarm_message.",
+            "[system_reminder] New swarm member joined: {id8} [{agent_type}]: {} (session_id: {session_id}). Update your swarm context. To coordinate with them, message the coordinator — it relays.",
             member.objective
         );
         let mut notified = 0usize;
@@ -4735,28 +4739,30 @@ mod swarm_message_to_coordinator_tests {
         );
     }
 
-    /// When the coordinator IS mid-turn the live send wins and the parked copy
-    /// is removed, so the coordinator does not read the same message twice.
+    /// A mid-turn coordinator gets the message on its live channel AND keeps a
+    /// parked copy. The parked copy must NOT be dropped just because `send`
+    /// returned Ok: an unbounded send only proves the value entered the buffer,
+    /// and a coordinator in its final iteration drops the receiver without ever
+    /// reading it. Dedup is the consumer's job (run_loop removes the parked copy
+    /// when it actually injects the message), so the invariant here is
+    /// "never lost", not "never parked".
     #[tokio::test]
-    async fn live_delivery_does_not_leave_a_duplicate_parked() {
+    async fn live_delivery_still_parks_a_copy_so_the_message_cannot_be_lost() {
         let coordinator_id = "coordinator-live-turn";
-        let (agent, mut coord_rx, _dir) = {
-            let dir = tempfile::TempDir::new().unwrap();
-            let (coord_tx, coord_rx) = mpsc::unbounded_channel::<String>();
-            let (event_tx, _event_rx) = mpsc::channel(8);
-            let agent = AgentBuilder::new()
-                .main_provider(Arc::new(FakeLlmProvider {
-                    response: "ok".into(),
-                }))
-                .session_store_dir(dir.path().to_path_buf())
-                .session_id("member-live-turn".into())
-                .is_subagent(true)
-                .coordinator_session_id(coordinator_id.to_string())
-                .coordinator_injection_tx(Some(coord_tx))
-                .build(event_tx)
-                .expect("agent builds");
-            (agent, coord_rx, dir)
-        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let (coord_tx, mut coord_rx) = mpsc::unbounded_channel::<String>();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("member-live-turn".into())
+            .is_subagent(true)
+            .coordinator_session_id(coordinator_id.to_string())
+            .coordinator_injection_tx(Some(coord_tx))
+            .build(event_tx)
+            .expect("agent builds");
 
         let _ = agent
             .handle_swarm_message(&serde_json::json!({
@@ -4765,12 +4771,14 @@ mod swarm_message_to_coordinator_tests {
             }))
             .await;
 
-        assert!(coord_rx.try_recv().is_ok(), "live channel receives it");
+        let live = coord_rx.try_recv().expect("the live channel receives it");
+        assert!(live.contains("halfway done"));
+
         let parked =
             crate::swarm_registry::registry_for_session(coordinator_id).drain_pending_wakes();
         assert!(
-            parked.is_empty(),
-            "the parked copy must be removed after a live delivery, got: {parked:?}"
+            parked.iter().any(|w| w.contains("halfway done")),
+            "a copy must stay parked until someone actually consumes it, got: {parked:?}"
         );
     }
 
