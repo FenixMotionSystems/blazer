@@ -138,8 +138,19 @@ pub struct Agent {
     // Rewind store for file snapshots
     rewind_store: crate::tools::rewind::RewindStore,
 
-    // For subagent async completion notifications
+    // For subagent async completion notifications.
+    // NOTE: despite the name this is the agent's OWN tool-injection channel
+    // (builder: `tool_tx.clone()`). A coordinator hands a clone of it to each
+    // member's monitor so completions land here; it is NOT a channel to this
+    // agent's own parent. For that, see `coordinator_injection_tx` below.
     parent_injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    // Set on swarm members / subagents: the session id of the coordinator that
+    // spawned this agent, and a sender into that coordinator's injection
+    // channel. Together they let a member reach its coordinator with
+    // `swarm_message` — the coordinator is not a registry member, so
+    // `resolve_member_id` can never find it.
+    coordinator_session_id: Option<String>,
+    coordinator_injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     // Registry of subagent/swarm members and their lifecycle (replaces the old
     // flat session_id → inject_tx map). Swarm members stay Idle-but-reachable
     // until the coordinator closes them; normal subagents close on completion.
@@ -1884,10 +1895,12 @@ impl Agent {
             .session_id(session_id.clone())
             .workspace_dir(workspace)
             .is_subagent(true)
+            .coordinator_session_id(self.session.session_id().to_string())
+            .coordinator_injection_tx(self.parent_injection_tx.clone())
             .use_builtin_agent(agent_type)
             // The child's permission mode comes from its agent-type definition:
             // read-only types (investigate/plan/explore/review → Plan) get
-            // writes/bash HARD-BLOCKED, while build/execute run full-access
+            // writes/bash HARD-BLOCKED, while execute runs full-access
             // (BypassPermissions). Autonomy — no approval prompts — comes from
             // is_subagent auto-approve (see wait_for_tool_approval), NOT from the
             // mode, so a read-only member never prompts yet stays genuinely
@@ -2182,9 +2195,11 @@ impl Agent {
             .session_id(session_id.clone())
             .workspace_dir(workspace)
             .is_subagent(true)
+            .coordinator_session_id(self.session.session_id().to_string())
+            .coordinator_injection_tx(self.parent_injection_tx.clone())
             .use_builtin_agent(agent_type)
             // Permission mode comes from the agent-type definition (read-only
-            // types stay read-only; build/execute run full-access). Autonomy is
+            // types stay read-only; execute runs full-access). Autonomy is
             // is_subagent auto-approve, not Bypass — see handle_subagent_call.
             .injection_receiver(inject_rx)
             .host_message_receiver(member_host_rx)
@@ -2602,6 +2617,50 @@ impl Agent {
         .to_string()
     }
 
+    /// Does this `swarm_message` target the coordinator that spawned us?
+    /// Accepts the exact session id, an unambiguous prefix of it (the swarm
+    /// briefing prints full ids but notifications abbreviate to 8 chars, so
+    /// models routinely echo the short form), and the plain words models reach
+    /// for when they have no id at hand.
+    fn targets_coordinator(&self, raw: &str) -> bool {
+        let raw = raw.trim();
+        if raw.eq_ignore_ascii_case("coordinator") || raw.eq_ignore_ascii_case("parent") {
+            return self.coordinator_injection_tx.is_some();
+        }
+        match self.coordinator_session_id.as_deref() {
+            Some(id) => raw == id || (raw.len() >= 8 && id.starts_with(raw)),
+            None => false,
+        }
+    }
+
+    /// Deliver a member's `swarm_message` up to its coordinator. The message
+    /// rides the coordinator's injection channel — the same one member
+    /// completions use — so it is drained at the coordinator's next iteration
+    /// boundary without interrupting whatever it is doing.
+    fn deliver_to_coordinator(&self, args: &serde_json::Value) -> String {
+        let Some(tx) = self.coordinator_injection_tx.as_ref() else {
+            return "swarm_message: this agent has no coordinator to report to".into();
+        };
+        let message = args
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if message.is_empty() {
+            return "swarm_message: message is empty".into();
+        }
+        let sender_id = self.session.session_id().to_string();
+        let notification = format!(
+            "[swarm member {} says]\n{}",
+            &sender_id[..sender_id.len().min(8)],
+            message
+        );
+        if tx.send(notification).is_err() {
+            return "swarm_message: the coordinator is gone (channel closed)".into();
+        }
+        "Message delivered to coordinator".into()
+    }
+
     async fn handle_swarm_message(&self, args: &serde_json::Value) -> String {
         let raw_id = match args.get("target_session_id").and_then(|v| v.as_str()) {
             Some(id) => id.to_string(),
@@ -2609,7 +2668,15 @@ impl Agent {
         };
         let target_id = match self.running_subagents.resolve_member_id(&raw_id) {
             Ok(id) => id,
-            Err(e) => return e,
+            // The coordinator is NOT a registry member, so member resolution can
+            // never reach it — this is the "members cannot talk to the parent"
+            // path. Recognise it explicitly before giving up.
+            Err(e) => {
+                if self.targets_coordinator(&raw_id) {
+                    return self.deliver_to_coordinator(args);
+                }
+                return e;
+            }
         };
         let message = args
             .get("message")
@@ -2702,6 +2769,10 @@ impl Agent {
                 member.objective
             ));
         }
+        out.push_str(&format!(
+            "You can also reach the coordinator itself with swarm_message using its id {coordinator_id} \
+             (or just \"coordinator\") — use it for something urgent it needs before you finish.\n"
+        ));
         out.push_str(
             "When your turn ends the coordinator is woken automatically with your result; stay available for follow-up messages.",
         );
@@ -2789,10 +2860,12 @@ impl Agent {
             .session_id(session_id.clone())
             .workspace_dir(workspace.clone())
             .is_subagent(true)
+            .coordinator_session_id(self.session.session_id().to_string())
+            .coordinator_injection_tx(self.parent_injection_tx.clone())
             .use_builtin_agent(agent_type)
             // Permission mode comes from the agent-type definition: read-only
             // types (investigate/plan/explore/review → Plan) get writes/bash
-            // hard-blocked; build/execute run full-access. Autonomy is the
+            // hard-blocked; execute runs full-access. Autonomy is the
             // is_subagent auto-approve, not Bypass — a read-only swarm member
             // stays read-only. See handle_subagent_call for the full rationale.
             .injection_receiver(inject_rx)
@@ -4522,5 +4595,95 @@ mod parse_subagent_and_marker_tests {
         };
         let marker = summary.to_system_message();
         assert!(marker.contains("Part 3"), "marker must include part number: {marker}");
+    }
+}
+
+#[cfg(test)]
+mod swarm_message_to_coordinator_tests {
+    use super::*;
+    use crate::agent::goal_judge_test_support::FakeLlmProvider;
+
+    /// Build a swarm member wired to a coordinator, returning the member and
+    /// the receiving end of the coordinator's injection channel.
+    fn member_with_coordinator(
+        coordinator_id: &str,
+    ) -> (Agent, mpsc::UnboundedReceiver<String>, tempfile::TempDir) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (coord_tx, coord_rx) = mpsc::unbounded_channel::<String>();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("member-abcdefgh".into())
+            .is_subagent(true)
+            .coordinator_session_id(coordinator_id.to_string())
+            .coordinator_injection_tx(Some(coord_tx))
+            .build(event_tx)
+            .expect("agent builds");
+        (agent, coord_rx, dir)
+    }
+
+    /// The coordinator is not a registry member, so `resolve_member_id` can
+    /// never find it — that was the "members intentan hablar al padre y no
+    /// pueden" bug. Targeting the coordinator's session id must now deliver.
+    #[tokio::test]
+    async fn member_can_message_its_coordinator_by_session_id() {
+        let (agent, mut coord_rx, _dir) = member_with_coordinator("coordinator-1234");
+        let result = agent
+            .handle_swarm_message(&serde_json::json!({
+                "target_session_id": "coordinator-1234",
+                "message": "found the root cause in relay.rs",
+            }))
+            .await;
+
+        assert_eq!(result, "Message delivered to coordinator");
+        let delivered = coord_rx.try_recv().expect("coordinator received it");
+        assert!(
+            delivered.contains("found the root cause in relay.rs"),
+            "the member's message must survive verbatim, got: {delivered}"
+        );
+        assert!(
+            delivered.contains("member-a"),
+            "delivery must say which member spoke, got: {delivered}"
+        );
+    }
+
+    /// Notifications abbreviate ids to 8 chars, so models echo the short form.
+    #[tokio::test]
+    async fn member_can_message_its_coordinator_by_id_prefix() {
+        let (agent, mut coord_rx, _dir) = member_with_coordinator("coordinator-1234");
+        let result = agent
+            .handle_swarm_message(&serde_json::json!({
+                "target_session_id": "coordina",
+                "message": "status: halfway",
+            }))
+            .await;
+
+        assert_eq!(result, "Message delivered to coordinator");
+        assert!(coord_rx.try_recv().is_ok());
+    }
+
+    /// An id that is neither a member nor the coordinator must still fail —
+    /// the fallback must not become a catch-all that swallows typos.
+    #[tokio::test]
+    async fn unknown_target_still_errors() {
+        let (agent, mut coord_rx, _dir) = member_with_coordinator("coordinator-1234");
+        let result = agent
+            .handle_swarm_message(&serde_json::json!({
+                "target_session_id": "nobody-9999",
+                "message": "hello?",
+            }))
+            .await;
+
+        assert!(
+            result.contains("no reachable swarm agent"),
+            "unknown ids must keep erroring, got: {result}"
+        );
+        assert!(
+            coord_rx.try_recv().is_err(),
+            "nothing may leak to the coordinator for an unknown target"
+        );
     }
 }

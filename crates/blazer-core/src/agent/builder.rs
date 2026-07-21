@@ -43,6 +43,8 @@ pub struct AgentBuilder {
     mcp_tools: Vec<McpToolEntry>,
     mcp_summary_hint: Option<String>,
     is_subagent: bool,
+    coordinator_session_id: Option<String>,
+    coordinator_injection_tx: Option<mpsc::UnboundedSender<String>>,
     agent_definition: Option<AgentDefinition>,
     host_rx: Option<mpsc::UnboundedReceiver<HostMessage>>,
     injection_rx: Option<mpsc::UnboundedReceiver<String>>,
@@ -82,6 +84,8 @@ impl AgentBuilder {
             mcp_tools: Vec::new(),
             mcp_summary_hint: None,
             is_subagent: false,
+            coordinator_session_id: None,
+            coordinator_injection_tx: None,
             agent_definition: None,
             host_rx: None,
             injection_rx: None,
@@ -302,6 +306,22 @@ impl AgentBuilder {
         self
     }
 
+    /// Session id of the coordinator that spawned this agent. `swarm_message`
+    /// uses it to recognise "talk to my parent" — the coordinator is not a
+    /// registry member, so member resolution alone can never reach it.
+    pub fn coordinator_session_id(mut self, id: String) -> Self {
+        self.coordinator_session_id = Some(id);
+        self
+    }
+
+    /// Sender into the coordinator's injection channel — the same channel the
+    /// member-completion monitor uses to deliver results. Pass the
+    /// coordinator's own `parent_injection_tx` clone here.
+    pub fn coordinator_injection_tx(mut self, tx: Option<mpsc::UnboundedSender<String>>) -> Self {
+        self.coordinator_injection_tx = tx;
+        self
+    }
+
     pub fn swarm_events_tx(mut self, tx: mpsc::UnboundedSender<(String, AgentMessage)>) -> Self {
         self.swarm_events_tx = Some(tx);
         self
@@ -347,6 +367,8 @@ impl AgentBuilder {
             mcp_tools,
             mcp_summary_hint,
             is_subagent,
+            coordinator_session_id,
+            coordinator_injection_tx,
             agent_definition,
             host_rx,
             injection_rx,
@@ -649,6 +671,8 @@ impl AgentBuilder {
             oracle_call_count: 0,
             rewind_store: crate::tools::rewind::RewindStore::new(),
             parent_injection_tx: Some(parent_injection_tx),
+            coordinator_session_id,
+            coordinator_injection_tx,
             // Member registry: scoped to the COORDINATOR session (stable across
             // turns) for top-level agents, so live members stay reachable after
             // the coordinator's turn closes and its per-turn Agent is dropped.
