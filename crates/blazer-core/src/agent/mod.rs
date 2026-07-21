@@ -1881,13 +1881,15 @@ impl Agent {
             .workspace_dir(workspace)
             .is_subagent(true)
             .use_builtin_agent(agent_type)
-            // Children always run autonomous (bypass-permissions). The gate is the
-            // SPAWN approval (swarm_spawn always requires approval outside bypass);
-            // the member's own approval prompts are already silent no-ops without a
-            // host (see wait_for_tool_approval), and the restrictive modes inherited
-            // from the definition (plan/explore/review are read-only) would stop the
-            // member from doing its work. The definition's system_prompt is kept.
-            .permission_mode(PermissionMode::BypassPermissions)
+            // The child's permission mode comes from its agent-type definition:
+            // read-only types (investigate/plan/explore/review → Plan) get
+            // writes/bash HARD-BLOCKED, while build/execute run full-access
+            // (BypassPermissions). Autonomy — no approval prompts — comes from
+            // is_subagent auto-approve (see wait_for_tool_approval), NOT from the
+            // mode, so a read-only member never prompts yet stays genuinely
+            // read-only. The user can't approve per-member, so the scoped type IS
+            // the guardrail. (Previously every child was forced to Bypass, which
+            // silently disarmed the read-only types.)
             .injection_receiver(inject_rx)
             .host_message_receiver(member_host_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
@@ -2177,7 +2179,9 @@ impl Agent {
             .workspace_dir(workspace)
             .is_subagent(true)
             .use_builtin_agent(agent_type)
-            .permission_mode(PermissionMode::BypassPermissions)
+            // Permission mode comes from the agent-type definition (read-only
+            // types stay read-only; build/execute run full-access). Autonomy is
+            // is_subagent auto-approve, not Bypass — see handle_subagent_call.
             .injection_receiver(inject_rx)
             .host_message_receiver(member_host_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
@@ -2782,14 +2786,11 @@ impl Agent {
             .workspace_dir(workspace.clone())
             .is_subagent(true)
             .use_builtin_agent(agent_type)
-            // Children always run autonomous (bypass-permissions). The gate is the
-            // SPAWN approval (swarm_spawn/swarm_add always require approval outside
-            // bypass); the member's own approval prompts are already silent no-ops
-            // without a host (see wait_for_tool_approval), and the restrictive
-            // modes inherited from the definition (plan/explore/review are
-            // read-only) would stop the member from doing its work. The
-            // definition's system_prompt is kept.
-            .permission_mode(PermissionMode::BypassPermissions)
+            // Permission mode comes from the agent-type definition: read-only
+            // types (investigate/plan/explore/review → Plan) get writes/bash
+            // hard-blocked; build/execute run full-access. Autonomy is the
+            // is_subagent auto-approve, not Bypass — a read-only swarm member
+            // stays read-only. See handle_subagent_call for the full rationale.
             .injection_receiver(inject_rx)
             .host_message_receiver(member_host_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))

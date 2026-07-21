@@ -2103,6 +2103,113 @@ mod native_loop_tests {
         wait_until(&cancel_seen, "the in-flight call to be aborted by close").await;
     }
 
+    /// Spawns one member of `agent_type` whose model immediately tries to
+    /// write `target`, then stops. Returns after the member's turn completes.
+    /// The member auto-approves its own tools (no host), so the ONLY thing that
+    /// can stop a write is the agent type's permission mode.
+    async fn run_member_that_attempts_a_write(
+        dir: &std::path::Path,
+        agent_type: &str,
+        target: &std::path::Path,
+    ) {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: "attempting a write".into(),
+                },
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "w1".into(),
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({
+                        "path": target.display().to_string(),
+                        "content": "member wrote this",
+                    }),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "finished".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = format!("coord-{}", uuid::Uuid::new_v4());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(dir.to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+
+        let result = agent
+            .handle_subagent_call(&serde_json::json!({
+                "type": agent_type,
+                "task": "do the thing",
+                "mode": "async",
+            }))
+            .await;
+        let sid = serde_json::from_str::<serde_json::Value>(&result)
+            .expect("spawn returns json")["session_id"]
+            .as_str()
+            .expect("session_id present")
+            .to_string();
+
+        let rx = agent
+            .tool_injection_rx
+            .as_mut()
+            .expect("tool injection channel");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
+            .await
+            .expect("member completion notification arrives")
+            .expect("channel open");
+
+        // Close the member so its live-idle loop exits (test-runtime cleanup).
+        agent.running_subagents.close(&sid);
+    }
+
+    /// A read-only agent type (investigate) must NOT be able to write files,
+    /// even though members auto-approve their own tools. The user cannot
+    /// approve per-member, so the agent TYPE is the guardrail — before this
+    /// fix every member ran BypassPermissions and this write went through.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn read_only_member_cannot_write_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let target = dir.path().join("investigate-must-not-write.txt");
+
+        run_member_that_attempts_a_write(dir.path(), "investigate", &target).await;
+
+        assert!(
+            !target.exists(),
+            "a read-only investigate member must not be able to write files"
+        );
+    }
+
+    /// A full-access agent type (execute) SHOULD be able to write — the fix
+    /// scopes by type, it does not disarm every member.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn full_access_member_can_write_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let target = dir.path().join("execute-may-write.txt");
+
+        run_member_that_attempts_a_write(dir.path(), "execute", &target).await;
+
+        assert!(
+            target.exists(),
+            "a full-access execute member must still be able to write files"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn batch_swarm_spawn_seeds_every_member_with_full_context() {
         let dir = tempfile::TempDir::new().unwrap();
