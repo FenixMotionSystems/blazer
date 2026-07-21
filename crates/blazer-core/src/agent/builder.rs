@@ -509,6 +509,25 @@ impl AgentBuilder {
             model_has_vision,
         );
 
+        // Enforce AgentDefinition.tools_blocked: this is the runtime allowlist
+        // (prompt_tools), so removing a tool here genuinely makes it
+        // uninvokable — not merely hidden from the system prompt. Free-text
+        // entries (builtin defs and user agent-builder profiles alike) are
+        // matched tolerantly: trimmed, case-insensitive against the tool's
+        // `name()`, and also resolved through `ToolType::from_name` so
+        // aliases work. An entry that matches nothing is ignored rather than
+        // erroring — a user typo in the agent-builder must not brick the
+        // agent.
+        if let Some(definition) = agent_definition.as_ref() {
+            prompt_tools.retain(|t| {
+                !definition.tools_blocked.iter().any(|blocked| {
+                    let blocked = blocked.trim();
+                    ToolType::from_name(blocked) == Some(t.clone())
+                        || blocked.eq_ignore_ascii_case(t.name())
+                })
+            });
+        }
+
         let system_prompt = if config.skills_enabled {
             if let Some(skills_prompt) =
                 crate::tools::skills::build_skills_prompt(host_capabilities_manifest.as_deref())
@@ -668,5 +687,55 @@ impl AgentBuilder {
 impl Default for AgentBuilder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::goal_judge_test_support::FakeLlmProvider;
+
+    /// `tools_blocked` on an `AgentDefinition` is the enforcement point for
+    /// read-only reporter roles (investigate/explore/review): it must strip
+    /// the named tool from `prompt_tools` — the actual runtime allowlist —
+    /// while leaving unrelated tools untouched. RED until `build()` filters
+    /// on it.
+    #[test]
+    fn tools_blocked_removes_matching_tool_but_keeps_others() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let definition = AgentDefinition {
+            name: "test-reporter".into(),
+            description: "a test reporter role".into(),
+            system_prompt: "You are a test reporter agent.".into(),
+            permission_mode: PermissionMode::Plan,
+            max_iterations: Some(10),
+            generation: GenerationConfig::default(),
+            recommended_model: None,
+            tools_blocked: vec!["plan_write".into()],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
+        };
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("tools-blocked-test".into())
+            .agent_definition(definition)
+            .build(event_tx)
+            .expect("agent builds");
+
+        assert!(
+            !agent.prompt_tools.contains(&ToolType::PlanWrite),
+            "plan_write must be filtered out by tools_blocked, got: {:?}",
+            agent.prompt_tools
+        );
+        assert!(
+            agent.prompt_tools.contains(&ToolType::ReadFile),
+            "unrelated tools must remain available, got: {:?}",
+            agent.prompt_tools
+        );
     }
 }

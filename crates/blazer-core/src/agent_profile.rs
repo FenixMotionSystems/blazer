@@ -176,7 +176,7 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
                 ..Default::default()
             },
             recommended_model: None,
-            tools_blocked: vec![],
+            tools_blocked: vec!["plan_write".into(), "plan_edit".into()],
             conversation_starters: vec![],
             knowledge: vec![],
             mcp: vec![],
@@ -208,7 +208,7 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
                 ..Default::default()
             },
             recommended_model: None,
-            tools_blocked: vec![],
+            tools_blocked: vec!["plan_write".into(), "plan_edit".into()],
             conversation_starters: vec![],
             knowledge: vec![],
             mcp: vec![],
@@ -281,7 +281,7 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
                 ..Default::default()
             },
             recommended_model: None,
-            tools_blocked: vec![],
+            tools_blocked: vec!["plan_write".into(), "plan_edit".into()],
             conversation_starters: vec![],
             knowledge: vec![],
             mcp: vec![],
@@ -343,6 +343,40 @@ mod tests {
         assert!(builtin_agent_definition("execute").is_some());
         assert!(builtin_agent_definition("investigate").is_some());
         assert!(builtin_agent_definition("plan").is_some());
+    }
+
+    /// The three read-only reporter roles must have both plan tools in
+    /// `tools_blocked` (enforced at build time in `AgentBuilder::build`,
+    /// against `prompt_tools` — the actual runtime allowlist), so they
+    /// cannot write or edit a plan file no matter what the model tries.
+    /// `plan` is the one role that legitimately writes plans, so it must
+    /// block neither.
+    #[test]
+    fn reporter_roles_block_plan_tools_but_plan_agent_does_not() {
+        for name in ["investigate", "explore", "review"] {
+            let def = builtin_agent_definition(name)
+                .unwrap_or_else(|| panic!("builtin definition `{name}` exists"));
+            assert!(
+                def.tools_blocked.iter().any(|t| t == "plan_write"),
+                "`{name}` must block plan_write, got: {:?}",
+                def.tools_blocked
+            );
+            assert!(
+                def.tools_blocked.iter().any(|t| t == "plan_edit"),
+                "`{name}` must block plan_edit, got: {:?}",
+                def.tools_blocked
+            );
+        }
+
+        let plan_def = builtin_agent_definition("plan").expect("plan definition exists");
+        assert!(
+            !plan_def.tools_blocked.iter().any(|t| t == "plan_write"),
+            "`plan` must NOT block plan_write"
+        );
+        assert!(
+            !plan_def.tools_blocked.iter().any(|t| t == "plan_edit"),
+            "`plan` must NOT block plan_edit"
+        );
     }
 
     #[test]
