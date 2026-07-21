@@ -23,6 +23,7 @@ impl App {
                 | AgentMessage::ToolProgress { .. }
                 | AgentMessage::ToolCompleted { .. }
                 | AgentMessage::AskUserQuestion { .. }
+                | AgentMessage::ToolCallPending { .. }
         ) {
             if let Some(s) = self.sessions.get_mut(session_id) {
                 if s.is_subagent {
@@ -151,6 +152,15 @@ impl App {
                 requires_approval,
                 risk_warning,
             } => {
+                // P11 — clear the early "preparando X…" label as soon
+                // as the real ToolRequest lands. The status bar will
+                // now show the actual tool name (with a running
+                // spinner) instead.
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    if let Some(ref mut stream) = s.streaming_response {
+                        stream.partial_tool = None;
+                    }
+                }
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     if s.is_subagent {
                         let verb = tool_verb(&tool_name);
@@ -411,6 +421,27 @@ impl App {
                 self.deny_input = None;
                 self.deny_input_cursor = 0;
             }
+            // P11 — early tool-name announcement. The core parser
+            // fires this as soon as the streaming block is far
+            // enough along to show the tool name — typically
+            // hundreds of milliseconds before the matching
+            // `ToolRequest` arrives. The status bar uses it to show
+            // "Preparando X…" so the user knows the agent isn't
+            // stuck reasoning.
+            AgentMessage::ToolCallPending { name } => {
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    if s.streaming_response.is_none() {
+                        // Some models announce the tool before
+                        // streaming any visible content; create a
+                        // streaming bucket so the status bar has
+                        // something to read from.
+                        s.streaming_response = Some(StreamingResponse::new());
+                    }
+                    if let Some(ref mut stream) = s.streaming_response {
+                        stream.partial_tool = Some(name);
+                    }
+                }
+            }
             AgentMessage::ToolProgress {
                 tool_id, percent, ..
             } => {
@@ -463,6 +494,14 @@ impl App {
                             message: result.error.clone().unwrap_or_default(),
                         }
                     };
+                    // Success flash: the ✓ icon renders bright green for a
+                    // brief moment (see render/chat.rs tool_status_display).
+                    if result.success {
+                        s.tool_completed_at
+                            .retain(|_, t| t.elapsed() < std::time::Duration::from_secs(1));
+                        s.tool_completed_at
+                            .insert(tool_id.clone(), std::time::Instant::now());
+                    }
                     if let Some(ref mut stream) = s.streaming_response {
                         let fallback = s.active_tool_catalog.get(&tool_id).cloned();
                         let tool = Self::ensure_tool_entry_from_stub(stream, &tool_id, fallback);
@@ -662,6 +701,11 @@ impl App {
                     if last_input_tokens > 0 {
                         self.last_input_tokens = last_input_tokens;
                         self.last_output_tokens = last_output_tokens;
+                    }
+                    // Easter egg (subtle): a long answer earns a one-shot
+                    // brightness sweep across the top-bar badge.
+                    if tokens_used >= 1200 {
+                        self.badge_sweep_started = Some(std::time::Instant::now());
                     }
                 }
                 if let Some(s) = self.sessions.get_mut(session_id) {
@@ -921,6 +965,60 @@ impl App {
                 self.swarm_coordinator_id = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tool_call_pending_tests {
+    use super::*;
+
+    // P11 — ToolCallPending sets partial_tool on the active
+    // session's streaming_response so the status bar can show
+    // "Preparando X…" before the real ToolRequest arrives.
+    #[test]
+    fn tool_call_pending_sets_partial_tool() {
+        let mut app = App::default();
+        let sid = app.active_session_id.clone().expect("default session");
+        app.handle_session_agent_message(
+            &sid,
+            AgentMessage::ToolCallPending {
+                name: "swarm_spawn".into(),
+            },
+        );
+        let s = app.sessions.get(&sid).unwrap();
+        let stream = s.streaming_response.as_ref().expect("stream created");
+        assert_eq!(stream.partial_tool.as_deref(), Some("swarm_spawn"));
+    }
+
+    // P11 — the matching ToolRequest clears partial_tool so the
+    // status bar shows the real running tool instead of the
+    // "preparando" label.
+    #[test]
+    fn tool_request_clears_partial_tool() {
+        let mut app = App::default();
+        let sid = app.active_session_id.clone().expect("default session");
+        app.handle_session_agent_message(
+            &sid,
+            AgentMessage::ToolCallPending {
+                name: "swarm_spawn".into(),
+            },
+        );
+        app.handle_session_agent_message(
+            &sid,
+            AgentMessage::ToolRequest {
+                tool_id: "t-1".into(),
+                tool_name: "swarm_spawn".into(),
+                args: serde_json::json!({}),
+                requires_approval: false,
+                risk_warning: None,
+            },
+        );
+        let s = app.sessions.get(&sid).unwrap();
+        let stream = s.streaming_response.as_ref().expect("stream alive");
+        assert!(
+            stream.partial_tool.is_none(),
+            "ToolRequest must clear the preparing label"
+        );
     }
 }
 

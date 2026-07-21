@@ -35,6 +35,11 @@ pub(super) struct ThinkingParser {
     /// emitted for real are never fenced. So a tag found while this is true
     /// is literal text, not a real delimiter.
     in_code_fence: bool,
+    /// P11 — once we've emitted the early `ToolCallPending { name }` for the
+    /// current `<tool_call>` block, this is true so we don't spam the
+    /// client. Resets when the block closes (or never opens) so a later
+    /// `<tool_call>` in the same stream still announces.
+    pending_announced: bool,
 }
 
 impl ThinkingParser {
@@ -44,6 +49,7 @@ impl ThinkingParser {
             state: ParseState::Normal,
             answer_started: false,
             in_code_fence: false,
+            pending_announced: false,
         }
     }
 
@@ -181,10 +187,42 @@ impl ThinkingParser {
                     }
                 }
                 ParseState::InToolCall => {
+                    // P11 — try to extract the tool name from the
+                    // partial block. The model emits
+                    //   `<tool_call>{"name": "X", "arguments": …}`
+                    // so the name is in the first ~30 chars after
+                    // the opening tag. We scan the current pending
+                    // buffer (only inside this tool call, NOT the
+                    // whole stream) for the first `"name"` key, then
+                    // pull the string value with a small manual
+                    // scanner — no JSON parsing, the block is half-
+                    // formed by definition.
+                    //
+                    // We must NOT trim the buffer before the name
+                    // arrives, otherwise the partial bytes we need
+                    // to scan are gone. So while `pending_announced`
+                    // is false we keep `self.pending` intact and
+                    // only `break` out of the loop. After the
+                    // announcement we can drop bytes safely (the
+                    // memory-hygiene path below).
+                    if !self.pending_announced {
+                        if let Some(name) = extract_partial_tool_name(&self.pending) {
+                            out.push(AgentMessage::ToolCallPending { name });
+                            self.pending_announced = true;
+                            // Fall through to the normal drop path
+                            // now that the name is captured.
+                        } else {
+                            // Name not yet visible — hold the buffer
+                            // verbatim and wait for more bytes.
+                            break;
+                        }
+                    }
                     if let Some(pos) = self.pending.find("</tool_call>") {
                         // drop tool_call content silently
                         self.pending = self.pending[pos + "</tool_call>".len()..].to_string();
                         self.state = ParseState::Normal;
+                        // Ready to announce the NEXT tool call.
+                        self.pending_announced = false;
                     } else {
                         // drop what we can, hold back possible partial closing tag
                         let hold = suffix_prefix_len(&self.pending, "</tool_call>");
@@ -247,6 +285,54 @@ fn suffix_prefix_len(s: &str, tag: &str) -> usize {
         }
     }
     0
+}
+
+/// P11 — pull the `"name"` value out of a partial tool-call block,
+/// returning the tool name when the buffer is far enough along to
+/// show it. The block is *not* valid JSON by the time we look at it
+/// (the model is still streaming the args), so we don't try to parse
+/// it — just locate the first `"name"` key and read the string
+/// value. Returns `None` until enough bytes have arrived for the
+/// name to be visible.
+fn extract_partial_tool_name(buf: &str) -> Option<String> {
+    // Lenient: find the first occurrence of `"name"` (with
+    // optional surrounding whitespace). The key is the first
+    // property in the canonical mimo/opencode-go template, so
+    // hitting it in the first ~30 bytes of the block is the
+    // common case.
+    let bytes = buf.as_bytes();
+    let needle = b"\"name\"";
+    let key_pos = bytes.windows(needle.len()).position(|w| w == needle)?;
+    // After the key we expect `: "value"`. Skip whitespace and the colon.
+    let mut i = key_pos + needle.len();
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b':' {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'"' {
+        return None;
+    }
+    i += 1;
+    // Read until the closing quote. The name is a JSON string,
+    // so backslash-escapes are possible — handle them so an
+    // escaped quote in the name doesn't truncate it.
+    let start = i;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b'"' => return Some(buf[start..i].to_string()),
+            _ => i += 1,
+        }
+    }
+    // Closing quote not yet visible — the buffer is just too
+    // short. Return None and let the next chunk try again.
+    None
 }
 
 #[cfg(test)]
@@ -572,5 +658,83 @@ mod tests {
             visible,
             "code: ```\n<tool_call>{\"name\":\"x\"}</tool_call>\n```\nend"
         );
+    }
+
+    // P11 — the partial tool name is announced as soon as it's
+    // visible in the streamed block. This is the entire point: the
+    // user sees "preparando swarm_spawn…" while the model is still
+    // typing the giant arguments JSON.
+    #[test]
+    fn partial_tool_name_is_announced_as_soon_as_it_appears() {
+        let mut p = ThinkingParser::new();
+        let mut all = Vec::new();
+        // Simulate the model streaming the tool call in small
+        // chunks: opening tag, partial JSON with name visible,
+        // more JSON, closing tag.
+        all.extend(p.feed("<tool_call>{\"na"));
+        all.extend(p.feed("me\": \"swarm_spawn\", \"arguments"));
+        all.extend(p.feed("\": {\"team\": ["));
+        all.extend(p.feed("]}}</tool_call>"));
+        all.extend(p.flush());
+        let pending: Vec<&str> = all
+            .iter()
+            .filter_map(|m| match m {
+                AgentMessage::ToolCallPending { name } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pending, vec!["swarm_spawn"], "got {all:#?}");
+    }
+
+    #[test]
+    fn no_tool_call_pending_when_no_tool_call() {
+        let mut p = ThinkingParser::new();
+        let mut all = Vec::new();
+        all.extend(p.feed("plain answer with no tool calls"));
+        all.extend(p.flush());
+        assert!(!all
+            .iter()
+            .any(|m| matches!(m, AgentMessage::ToolCallPending { .. })));
+    }
+
+    #[test]
+    fn only_one_pending_announcement_per_block() {
+        let mut p = ThinkingParser::new();
+        let mut all = Vec::new();
+        // Re-feed the same name several times during the same block.
+        all.extend(p.feed("<tool_call>{\"name\": \"bash\""));
+        all.extend(p.feed(", \"name\": \"ignored\""));
+        all.extend(p.feed("}</tool_call>"));
+        all.extend(p.flush());
+        let pending: Vec<&str> = all
+            .iter()
+            .filter_map(|m| match m {
+                AgentMessage::ToolCallPending { name } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            pending.len(),
+            1,
+            "duplicate announcements: {all:#?}"
+        );
+        assert_eq!(pending[0], "bash");
+    }
+
+    #[test]
+    fn each_new_tool_call_announces_independently() {
+        let mut p = ThinkingParser::new();
+        let mut all = Vec::new();
+        all.extend(p.feed("<tool_call>{\"name\":\"bash\"}</tool_call>"));
+        all.extend(p.feed("<tool_call>{\"name\":\"edit\"}</tool_call>"));
+        all.extend(p.flush());
+        let pending: Vec<&str> = all
+            .iter()
+            .filter_map(|m| match m {
+                AgentMessage::ToolCallPending { name } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pending, vec!["bash", "edit"]);
     }
 }

@@ -21,6 +21,7 @@ use crate::tui::modals::{
     render_mcp_action_picker_modal, render_mcp_registry_picker_modal,
     render_model_picker_modal, render_provider_custom_modal, render_provider_picker_modal,
     render_revert_picker_modal, render_session_picker_modal, render_sync_modal,
+    render_theme_picker_modal,
 };
 use crate::tui::tools_ui::render_tool_modal;
 use crate::tui::{App, SubAgentView};
@@ -42,6 +43,15 @@ pub fn ui(f: &mut Frame, app: &mut App) {
 
     if !app.startup_complete {
         render_startup(f, app, &theme);
+        return;
+    }
+
+    // `/matrix` easter egg: full-screen rain replaces the UI for its duration.
+    if app
+        .matrix_started
+        .is_some_and(|t| t.elapsed() < crate::tui::animation::MATRIX_DUR)
+    {
+        render_matrix_rain(f, app, &theme);
         return;
     }
 
@@ -163,13 +173,11 @@ fn render_swarm_spawn_approval_modal(
     theme: &crate::tui::theme::Theme,
 ) {
     use ratatui::{
-        style::Modifier,
+        layout::{Constraint, Direction, Layout},
+        style::{Modifier, Style},
         text::{Line, Span},
         widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
     };
-
-    let area = centered_rect(60, 60, f.area());
-    app.modal_rendered_area = Some(area);
 
     let m = match &app.modal {
         Some(AppModal::SwarmSpawnApproval(m)) => m,
@@ -181,16 +189,53 @@ fn render_swarm_spawn_approval_modal(
     } else {
         " Swarm Spawn Approval ".to_string()
     };
+
+    // P1b — adaptive height. Each batch spec renders as a head + a detail
+    // (possibly wrapped), plus a blank and a hint. The single-member view is
+    // a fixed compact card (~10 lines). Clamp the result to 80% of the
+    // terminal height so we never overflow even with very small windows.
+    let needed = if m.is_batch() {
+        (m.specs.len() as u16).saturating_mul(2).saturating_add(2).max(10)
+    } else {
+        10
+    };
+    let max_h = (f.area().height as u32 * 80 / 100) as u16;
+    let target_h = needed.min(max_h).max(10).min(f.area().height);
+
+    // P1b — wider (70% instead of 60%) so long objectives wrap less.
+    let popup_v = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(f.area().height.saturating_sub(target_h) / 2),
+            Constraint::Length(target_h),
+            Constraint::Length(f.area().height.saturating_sub(target_h) / 2),
+        ])
+        .split(f.area());
+    let popup_h = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(15),
+            Constraint::Percentage(70),
+            Constraint::Percentage(15),
+        ])
+        .split(popup_v[1]);
+    let area = popup_h[1];
+    app.modal_rendered_area = Some(area);
+
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(ratatui::style::Style::default().fg(theme.accent));
+        .border_style(Style::default().fg(theme.accent));
     f.render_widget(Clear, area);
-    f.render_widget(block, area);
+    f.render_widget(block.clone(), area);
 
-    let inner = Block::default().borders(Borders::NONE).inner(area);
+    // P1a — use the block's own inner() so the title and 4 borders are
+    // respected (Block::default().borders(NONE).inner(area) returns area
+    // unchanged, which is exactly the bug that ate the title row).
+    let inner = block.inner(area);
 
+    let cursor = m.cursor;
     let lines: Vec<Line> = if m.is_batch() {
         // Batch view: checkbox list; Enter approves the SELECTED subset.
         let mut lines = vec![];
@@ -255,23 +300,44 @@ fn render_swarm_spawn_approval_modal(
         ]
     };
 
-    let text = ratatui::text::Text::from(lines);
-    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
-}
+    let text = ratatui::text::Text::from(lines.clone());
+    let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
 
-fn centered_rect(
-    percent_x: u16,
-    percent_y: u16,
-    r: ratatui::layout::Rect,
-) -> ratatui::layout::Rect {
-    let popup_layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-// Removed from this history: it came from another project and was rewritten later.
+    // P1c — auto-scroll so the cursor's head line stays visible. Compute
+    // total wrapped line count and the cursor's wrapped offset, then
+    // scroll the paragraph so the cursor lands near the bottom of the
+    // viewport. For the single view the content always fits, so this
+    // is a no-op.
+    let inner_h = inner.height as usize;
+    let inner_w = inner.width;
+    let total_lines = if inner_w >= 1 {
+        paragraph.line_count(inner_w)
+    } else {
+        0
+    };
+    let scroll_y: u16 = if m.is_batch() && total_lines > inner_h && inner_h > 0 {
+        let head_unwrapped = cursor.saturating_mul(2);
+        let head_lines = if inner_w >= 1 && head_unwrapped <= lines.len() {
+            Paragraph::new(lines[..head_unwrapped].to_vec())
+                .wrap(Wrap { trim: false })
+                .line_count(inner_w)
+        } else {
+            0
+        };
+        // Pin the cursor near the bottom (one line of headroom) so the
+        // detail line underneath it is visible too.
+        let desired_top = head_lines.saturating_sub(inner_h.saturating_sub(2));
+        let max_top = total_lines.saturating_sub(inner_h);
+        desired_top.min(max_top).min(u16::MAX as usize) as u16
+    } else {
+        0
+    };
+
+    // P1d — paint a solid background so chat artefacts don't bleed in.
+    let styled = paragraph
+        .scroll((scroll_y, 0))
+        .style(Style::default().bg(theme.bg));
+    f.render_widget(styled, inner);
 }
 
 fn render_modals(f: &mut Frame, app: &mut App, theme: &crate::tui::theme::Theme) {
@@ -325,6 +391,111 @@ fn render_modals(f: &mut Frame, app: &mut App, theme: &crate::tui::theme::Theme)
         Some(AppModal::Help(_)) => {
             render_help_modal(f, app, &theme);
         }
+        Some(AppModal::ThemePicker(_)) => {
+            render_theme_picker_modal(f, app, &theme);
+        }
         None => {}
+    }
+}
+
+#[cfg(test)]
+mod swarm_spawn_approval_render_tests {
+    use super::*;
+    use crate::tui::modals::{SwarmSpawnApprovalModal, SwarmSpawnMemberSpec};
+    use crate::tui::theme::Theme;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn spec(objective: &str) -> SwarmSpawnMemberSpec {
+        SwarmSpawnMemberSpec {
+            agent_type: "investigate".into(),
+            objective: objective.into(),
+            workspace: "/tmp/w".into(),
+            description: String::new(),
+        }
+    }
+
+    fn render_with_size(w: u16, h: u16) -> (String, ratatui::layout::Rect, usize) {
+        let mut app = App::default();
+        let long = "investigate deeply the long objective to see how the modal wraps content ";
+        let specs: Vec<SwarmSpawnMemberSpec> = (0..6).map(|_| spec(long)).collect();
+        let modal = SwarmSpawnApprovalModal::new("t1".into(), "s1".into(), specs);
+        app.modal = Some(AppModal::SwarmSpawnApproval(modal));
+        let theme = Theme::default();
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_swarm_spawn_approval_modal(f, &mut app, &theme))
+            .unwrap();
+        let area = app.modal_rendered_area.expect("modal area recorded");
+        let buffer_width = w as usize;
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        (screen, area, buffer_width)
+    }
+
+    #[test]
+    fn title_sits_on_its_own_row_inside_the_top_border() {
+        let (screen, area, buf_w) = render_with_size(80, 24);
+        // The first row of the rendered area is the top border. The
+        // title spans it (BorderType::Rounded) so the row contains the
+        // "─" framing plus the title text. The very next row is the
+        // start of the inner area — its first and last cells are the
+        // left/right borders, with content between. The bug was that
+        // the Paragraph painted over the title and the left/right
+        // borders, so a checkbox label was appearing on the title row.
+        let row_len = area.width as usize;
+        let area_x = area.x as usize;
+        let area_y = area.y as usize;
+        let top_row: String = screen
+            .chars()
+            .skip(area_y * buf_w + area_x)
+            .take(row_len)
+            .collect();
+        // Top row should be the title row, NOT a checkbox row.
+        assert!(
+            top_row.contains("Swarm Spawn Approval"),
+            "top border row should carry the title, got: {top_row:?}",
+        );
+        assert!(
+            !top_row.contains("[x]") && !top_row.contains("[ ]"),
+            "title row should not also contain a checkbox, got: {top_row:?}",
+        );
+    }
+
+    #[test]
+    fn no_content_overlaps_bottom_border_with_many_specs() {
+        let (screen, area, buf_w) = render_with_size(200, 50);
+        // The last row of the modal area is the bottom border. It must
+        // not contain any non-border text from the spec list.
+        let row_len = area.width as usize;
+        let last_row: String = screen
+            .chars()
+            .skip((area.y as usize + area.height as usize - 1) * buf_w + area.x as usize)
+            .take(row_len)
+            .collect();
+        assert!(
+            !last_row.contains("[x]") && !last_row.contains("[ ]"),
+            "bottom border should be clean, got: {last_row:?}",
+        );
+    }
+
+    #[test]
+    fn cursor_stays_visible_when_content_overflows_small_terminal() {
+        // 80x24 with 6 specs: the content still won't all fit on a 70%
+        // wide × ~14-row inner, so auto-scroll must keep the cursor on
+        // screen. We assert the cursor head appears somewhere in the
+        // buffer.
+        let (screen, _area, _buf_w) = render_with_size(80, 24);
+        // cursor=0 means the first spec is selected, so its checkbox
+        // should be visible somewhere.
+        assert!(
+            screen.contains("[x]"),
+            "selected checkbox should be visible in the modal viewport",
+        );
     }
 }

@@ -1,0 +1,59 @@
+# Blazer Light Theme (Catppuccin Latte + Blue Accents)
+
+[base]
+bg = "#eff1f5"           # Light background (base)
+bg_alt = "#e6e9ef"       # Slightly darker background (mantle)
+bg_darker = "#dce0e8"    # Even darker for modals/tools (crust)
+fg = "#4c4f69"           # Main text color
+fg_dim = "#6c6f85"       # Dimmed text (timestamps, etc)
+
+[accents]
+primary = "#1e66f5"      # Blue - main accent
+secondary = "#7287fd"    # Lavender
+accent = "#04a5e5"       # Sky blue
+
+[semantic]
+success = "#40a02b"      # Green
+warning = "#df8e1d"      # Yellow
+error = "#d20f39"        # Red
+info = "#179299"         # Teal
+
+[messages]
+# User messages (WhatsApp style - right side)
+user_bubble_bg = "#1e66f5"         # Blue background
+user_bubble_border = "#04a5e5"     # Sky blue border
+user_text = "#eff1f5"              # Light text on blue
+
+# Assistant messages (left side)
+assistant_bubble_bg = "#e6e9ef"    # Mantle background
+assistant_bubble_border = "#acb0be" # Surface2 border
+assistant_text = "#4c4f69"         # Dark text
+
+# Tool execution cards
+tool_bubble_bg = "#dce0e8"         # Crust background
+tool_bubble_border = "#1e66f5"     # Blue border
+tool_text = "#4c4f69"
+
+# Thinking blocks (collapsible)
+thinking_bg = "#eff1f5"
+thinking_border = "#acb0be"
+thinking_text = "#6c6f85"          # Dimmed
+
+[syntax]
+keyword = "#8839ef"      # Mauve
+function = "#1e66f5"     # Blue
+string = "#40a02b"       # Green
+comment = "#acb0be"      # Gray
+type = "#df8e1d"         # Yellow
+operator = "#d20f39"     # Red
+
+[diff]
+added = "#40a02b"        # Green for added lines
+removed = "#d20f39"      # Red for removed lines
+modified = "#df8e1d"     # Yellow for modified lines
+
+[ui]
+border_active = "#1e66f5"    # Blue for active/focused
+border_inactive = "#ccd0da"  # Surface0 for inactive
+selection = "#1e66f5"        # Blue selection
+cursor = "#dc8a78"           # Rosewater cursor

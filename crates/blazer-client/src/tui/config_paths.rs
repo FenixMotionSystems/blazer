@@ -70,3 +70,24 @@ pub fn find_server_config_path() -> Option<std::path::PathBuf> {
         None
     }
 }
+
+/// Locate the `themes/` directory with TUI theme files. Mirrors the
+/// `find_client_config_path` pattern: walk up from the cwd looking for a
+/// `themes/` dir, then fall back to a `themes/` dir next to the executable.
+pub fn find_themes_dir() -> Option<std::path::PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    let mut dir: &std::path::Path = &cwd;
+    loop {
+        let candidate = dir.join("themes");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+        match dir.parent() {
+            Some(p) => dir = p,
+            None => break,
+        }
+    }
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let candidate = exe_dir.join("themes");
+    candidate.is_dir().then_some(candidate)
+}

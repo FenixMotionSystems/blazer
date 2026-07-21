@@ -1,0 +1,55 @@
+# Blazer Dark Theme (Nord)
+
+[base]
+bg = "#2e3440"           # Polar Night 0 (darkest)
+bg_alt = "#3b4252"       # Polar Night 1
+bg_darker = "#292e39"    # Slightly darker for modals
+fg = "#d8dee9"           # Snow Storm 0 (lightest)
+fg_dim = "#616e88"       # Polar Night 3 dimmed
+
+[accents]
+primary = "#88c0d0"      # Frost 0 - main accent
+secondary = "#81a1c1"    # Frost 1
+accent = "#5e81ac"       # Frost 2
+
+[semantic]
+success = "#a3be8c"      # Aurora green
+warning = "#ebcb8b"      # Aurora yellow
+error = "#bf616a"        # Aurora red
+info = "#88c0d0"         # Frost 0
+
+[messages]
+user_bubble_bg = "#88c0d0"           # Frost 0
+user_bubble_border = "#5e81ac"       # Frost 2
+user_text = "#2e3440"                # Polar Night 0 dark text
+
+assistant_bubble_bg = "#3b4252"      # Polar Night 1
+assistant_bubble_border = "#434c5e"  # Polar Night 2
+assistant_text = "#d8dee9"           # Snow Storm
+
+tool_bubble_bg = "#292e39"           # Darker modals
+tool_bubble_border = "#88c0d0"       # Frost 0
+tool_text = "#d8dee9"
+
+thinking_bg = "#2e3440"
+thinking_border = "#434c5e"
+thinking_text = "#616e88"            # Polar Night 3
+
+[syntax]
+keyword = "#81a1c1"      # Frost 1
+function = "#88c0d0"     # Frost 0
+string = "#a3be8c"       # Aurora green
+comment = "#616e88"      # Polar Night 3
+type = "#8fbcbb"         # Frost 3
+operator = "#bf616a"     # Aurora red
+
+[diff]
+added = "#a3be8c"        # Aurora green
+removed = "#bf616a"      # Aurora red
+modified = "#ebcb8b"     # Aurora yellow
+
+[ui]
+border_active = "#88c0d0"    # Frost 0
+border_inactive = "#3b4252"  # Polar Night 1
+selection = "#434c5e"        # Polar Night 2
+cursor = "#d8dee9"           # Snow Storm 0

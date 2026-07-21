@@ -1,0 +1,55 @@
+# Blazer Dark Theme (Catppuccin Frappé)
+
+[base]
+bg = "#303446"           # base
+bg_alt = "#414559"       # surface0
+bg_darker = "#292c3c"    # mantle
+fg = "#c6d0f5"           # text
+fg_dim = "#838ba7"       # subtext1
+
+[accents]
+primary = "#8caaee"      # Blue
+secondary = "#ca9ee6"    # Mauve
+accent = "#99d1db"       # Sapphire
+
+[semantic]
+success = "#a6d189"      # Green
+warning = "#e5c890"      # Yellow
+error = "#e78284"        # Red
+info = "#99d1db"         # Sapphire
+
+[messages]
+user_bubble_bg = "#8caaee"
+user_bubble_border = "#99d1db"
+user_text = "#303446"
+
+assistant_bubble_bg = "#414559"
+assistant_bubble_border = "#51576d"
+assistant_text = "#c6d0f5"
+
+tool_bubble_bg = "#292c3c"
+tool_bubble_border = "#8caaee"
+tool_text = "#c6d0f5"
+
+thinking_bg = "#303446"
+thinking_border = "#51576d"
+thinking_text = "#838ba7"
+
+[syntax]
+keyword = "#ca9ee6"
+function = "#8caaee"
+string = "#a6d189"
+comment = "#737994"
+type = "#e5c890"
+operator = "#e78284"
+
+[diff]
+added = "#a6d189"
+removed = "#e78284"
+modified = "#e5c890"
+
+[ui]
+border_active = "#8caaee"
+border_inactive = "#414559"
+selection = "#51576d"
+cursor = "#f2d5cf"

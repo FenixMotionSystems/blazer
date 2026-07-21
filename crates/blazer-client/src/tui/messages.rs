@@ -1,6 +1,6 @@
-use crate::tui::theme::Theme;
+use crate::tui::theme::{lerp_rgb, Theme};
 use ratatui::{
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
 };
 use std::path::Path;
@@ -314,27 +314,27 @@ pub fn render_markdown_prefixed(
         }
 
         let chunks = if let Some(rest) = trimmed.strip_prefix("###### ") {
-            // H6 — darkest gray, no bold
+            // H6 — fg_dim faded towards bg, no bold
             parse_inline_chunks(
                 &format!("{}{}", indent_text, rest),
-                base_style.fg(Color::Rgb(80, 82, 96)),
+                base_style.fg(lerp_rgb(theme.fg_dim, theme.bg, 0.65)),
                 theme,
             )
         } else if let Some(rest) = trimmed.strip_prefix("##### ") {
-            // H5 — dark gray, bold
+            // H5 — fg_dim slightly faded towards bg, bold
             parse_inline_chunks(
                 &format!("{}{}", indent_text, rest),
                 base_style
-                    .fg(Color::Rgb(100, 103, 122))
+                    .fg(lerp_rgb(theme.fg_dim, theme.bg, 0.45))
                     .add_modifier(Modifier::BOLD),
                 theme,
             )
         } else if let Some(rest) = trimmed.strip_prefix("#### ") {
-            // H4 — medium gray, bold
+            // H4 — fg_dim barely faded towards bg, bold
             parse_inline_chunks(
                 &format!("{}{}", indent_text, rest),
                 base_style
-                    .fg(Color::Rgb(140, 143, 165))
+                    .fg(lerp_rgb(theme.fg_dim, theme.bg, 0.25))
                     .add_modifier(Modifier::BOLD),
                 theme,
             )

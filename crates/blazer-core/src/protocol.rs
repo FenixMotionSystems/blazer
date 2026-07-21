@@ -87,6 +87,19 @@ pub enum AgentMessage {
         risk_warning: Option<String>,
     },
 
+    /// P11 — early tool name announcement. Emitted as soon as the
+    /// ThinkingParser sees the start of a `<tool_call>{"name": "X", …}`
+    /// block, before the block is complete. Lets the client show
+    /// "preparando X…" in the status bar during the seconds the model
+    /// spends streaming a giant tool call (e.g. `swarm_spawn` with
+    /// 6 members). The matching `ToolRequest` is still emitted when
+    /// the block finishes; the client should clear `partial_tool` on
+    /// that arm. The server and client version together in this repo
+    /// so a new variant is acceptable; remote forward-compat is
+    /// handled by clients ignoring unknown types.
+    #[serde(rename = "tool_call_pending")]
+    ToolCallPending { name: String },
+
     /// Tool execution progress update
     ToolProgress {
         tool_id: String,

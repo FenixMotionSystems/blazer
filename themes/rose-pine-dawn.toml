@@ -1,0 +1,55 @@
+# Blazer Light Theme (Rosé Pine Dawn)
+
+[base]
+bg = "#faf4ed"           # base (light)
+bg_alt = "#fffaf3"       # surface (lighter)
+bg_darker = "#f2e9e1"    # overlay (slightly darker)
+fg = "#575279"           # text
+fg_dim = "#9893a5"       # muted
+
+[accents]
+primary = "#907aa9"      # Iris (darker, for light bg)
+secondary = "#d7827e"    # Rose
+accent = "#56949f"       # Foam
+
+[semantic]
+success = "#286983"      # Pine
+warning = "#ea9d34"      # Gold
+error = "#d7827e"        # Love
+info = "#56949f"         # Foam
+
+[messages]
+user_bubble_bg = "#907aa9"           # Iris background
+user_bubble_border = "#56949f"       # Foam border
+user_text = "#faf4ed"                # Light text on iris
+
+assistant_bubble_bg = "#fffaf3"      # Surface background
+assistant_bubble_border = "#dfdad9"  # Highlight low border
+assistant_text = "#575279"           # Dark text
+
+tool_bubble_bg = "#f2e9e1"           # Overlay
+tool_bubble_border = "#907aa9"       # Iris
+tool_text = "#575279"
+
+thinking_bg = "#faf4ed"
+thinking_border = "#dfdad9"
+thinking_text = "#9893a5"
+
+[syntax]
+keyword = "#907aa9"      # Iris
+function = "#56949f"     # Foam
+string = "#ea9d34"       # Gold
+comment = "#9893a5"      # Muted
+type = "#d7827e"         # Rose
+operator = "#d7827e"     # Love
+
+[diff]
+added = "#56949f"        # Foam
+removed = "#d7827e"      # Love
+modified = "#ea9d34"     # Gold
+
+[ui]
+border_active = "#907aa9"    # Iris
+border_inactive = "#dfdad9"  # Highlight low
+selection = "#dfdad9"        # Highlight low
+cursor = "#575279"           # Text

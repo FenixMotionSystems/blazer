@@ -1,0 +1,55 @@
+# Blazer Dark Theme (Rosé Pine)
+
+[base]
+bg = "#191724"           # base
+bg_alt = "#1f1d2e"       # surface
+bg_darker = "#16131e"    # overlay (darker)
+fg = "#e0def4"           # text
+fg_dim = "#6e6a86"       # muted
+
+[accents]
+primary = "#c4a7e7"      # Iris - main accent
+secondary = "#eb6f92"    # Rose
+accent = "#9ccfd8"       # Foam
+
+[semantic]
+success = "#31748f"      # Pine
+warning = "#f6c177"      # Gold
+error = "#eb6f92"        # Love
+info = "#9ccfd8"         # Foam
+
+[messages]
+user_bubble_bg = "#c4a7e7"
+user_bubble_border = "#9ccfd8"
+user_text = "#191724"
+
+assistant_bubble_bg = "#1f1d2e"
+assistant_bubble_border = "#26233a"
+assistant_text = "#e0def4"
+
+tool_bubble_bg = "#16131e"
+tool_bubble_border = "#c4a7e7"
+tool_text = "#e0def4"
+
+thinking_bg = "#191724"
+thinking_border = "#26233a"
+thinking_text = "#6e6a86"
+
+[syntax]
+keyword = "#c4a7e7"      # Iris
+function = "#9ccfd8"     # Foam
+string = "#f6c177"       # Gold
+comment = "#6e6a86"      # Muted
+type = "#ebbcba"         # Rose
+operator = "#eb6f92"     # Love
+
+[diff]
+added = "#9ccfd8"        # Foam
+removed = "#eb6f92"      # Love
+modified = "#f6c177"     # Gold
+
+[ui]
+border_active = "#c4a7e7"    # Iris
+border_inactive = "#1f1d2e"  # Surface
+selection = "#26233a"        # Highlight overlay
+cursor = "#e0def4"           # Text

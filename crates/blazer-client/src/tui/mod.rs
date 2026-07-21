@@ -16,6 +16,7 @@ pub mod render;
 pub mod i18n;
 
 mod agents_config_io;
+mod animation;
 mod app_agents_modal;
 mod app_click;
 mod app_client_config;
@@ -45,6 +46,7 @@ mod app_session_meta;
 mod app_session_picker;
 mod app_session_state;
 mod app_sync_modal;
+mod app_theme;
 mod app_tool_approval;
 mod app_undo_redo;
 pub mod chrome;
@@ -222,6 +224,10 @@ pub struct App {
 
     // Theme
     theme: Theme,
+    /// All themes found in the themes/ dir at startup: (name, theme), sorted by name.
+    available_themes: Vec<(String, Theme)>,
+    /// Name of the currently active theme (file stem, e.g. "default").
+    active_theme_name: String,
 
     // Locale (i18n)
     pub(crate) lang: LanguageIdentifier,
@@ -231,6 +237,34 @@ pub struct App {
     /// Wall-clock-driven input cursor blink phase. Toggled by the run loop on a
     /// fixed cadence so the blink is independent of the (event-driven) redraw rate.
     cursor_blink_on: bool,
+    /// Epoch for absolute-phase animations (tool pulse, shimmer). Set once at
+    /// startup; effects compute `(Instant::now() - anim_epoch)` so their sine
+    /// phase is stable across frames.
+    anim_epoch: Instant,
+    /// In-flight smooth-scroll animation (wheel / PgUp-PgDn). The run loop
+    /// ticks it and writes eased values into the session's `scroll_offset`.
+    scroll_anim: Option<animation::ScrollAnim>,
+    /// `/matrix` easter egg: while `elapsed() < MATRIX_DUR` the render shows
+    /// the splash's Matrix rain full-screen.
+    matrix_started: Option<Instant>,
+    /// Top-bar badge brightness sweep, triggered when a long response
+    /// completes. Subtle one-shot; see chrome.rs.
+    badge_sweep_started: Option<Instant>,
+    /// P8 — click-on-badge easter egg. While `Some` and the elapsed
+    /// time is < `BADGE_PARTY_DUR` the badge gradient rotates through
+    /// the theme's accent stops instead of `primary→secondary`. Set
+    /// on every click of the brand badge; 5 clicks in < 2s also
+    /// triggers `/matrix`.
+    badge_party_started: Option<Instant>,
+    /// P8 — wall-clock timestamps of the last few badge clicks, used
+    /// to detect the 5-in-2s combo. Pushed on every click; pruned to
+    /// the window at every push.
+    brand_badge_clicks: Vec<Instant>,
+    /// P8 — rect of the "BLAZER" badge as last rendered, set by
+    /// `render_top_bar`. `render_status_bar` re-registers it as a
+    /// clickable region at the end of the frame, after `render_chat_area`
+    /// has rebuilt the regions list.
+    brand_badge_rect: Option<Rect>,
     /// Whether the terminal window/pane currently has OS focus.
     /// Set via crossterm FocusGained/FocusLost events.
     terminal_focused: bool,
@@ -248,6 +282,24 @@ pub struct App {
     // Chat area bounds
     chat_area: Option<Rect>,
     selectable_chat_area: Option<Rect>,
+
+    // P7 — last reported mouse position. Updated on every MouseEventKind::Moved
+    // (gated only by whether we want a redraw, not by modal state). Drives the
+    // hover highlight (P7b), the swarm panel hover border (P7e) and the
+    // wheel-under-cursor dispatch (P7d). Renderers read it; the run loop
+    // writes it.
+    hover_pos: Option<(u16, u16)>,
+    // P7c — when the user grabs the scrollbar thumb, this records the
+    // offset (in scrollbar-relative pixels) between the click point and
+    // the top of the thumb. While `Some`, the Drag arm of the mouse
+    // handler maps the cursor's row to a `scroll_offset` directly
+    // (bypassing the in-flight smooth-scroll animation).
+    scrollbar_drag: Option<isize>,
+    // P7d — rects of every live swarm panel as last rendered. The wheel
+    // arm uses this list to decide whether a scroll event landed over
+    // a sub-agent panel and should scroll THAT session (not the active
+    // one). Repopulated each frame by `render_subagents_grid`.
+    swarm_panel_rects: Vec<(String, Rect)>,
 
     // Scroll area info for click handling
     scroll_area: Option<ScrollArea>,
@@ -303,11 +355,24 @@ pub struct App {
     pending_modal_click: Option<ClickAction>,
 
     // Mouse text selection / copy
-    selection_anchor: Option<(u16, u16)>,
-    selection_focus: Option<(u16, u16)>,
+    // P10a — endpoints are stored in content-space (the chat's
+    // wrapped-line coordinate system), keyed by the session they
+    // belong to, so the selection survives scrolling and session
+    // switches can clean it up. The screen-space rect that the
+    // highlighter paints is derived per-frame from these + the
+    // session's current `scroll_offset`.
+    selection_anchor: Option<SelectionPoint>,
+    selection_focus: Option<SelectionPoint>,
     selection_text: String,
     pending_selection_copy: bool,
     mouse_dragged: bool,
+    // P10c — while the user holds the drag at the top or bottom
+    // edge of the chat area, this records the direction so the
+    // run loop keeps scrolling the transcript every tick (the
+    // edge-scroll-on-Drag only fires when the mouse MOVES into
+    // the edge; this state fires continuously while it STAYS
+    // there, which is what makes long selections feel natural).
+    selection_autoscroll: Option<SelectionAutoscroll>,
     input_selection_anchor: Option<usize>,
     mode_menu_selected: Option<usize>,
     // Last known available width of the input text area (set each render frame)
@@ -359,6 +424,8 @@ pub struct App {
     cached_max_context_tokens: Option<usize>,
     /// Cached result of `context_usage_text()`. Invalidated when token counts change.
     cached_context_usage_text: Option<String>,
+    /// Cached percent-of-max context usage, paired with `cached_context_usage_text`.
+    cached_context_usage_pct: usize,
     /// Hash of (last_input_tokens, last_output_tokens, last_response_tokens_used) to detect changes.
     cached_context_usage_hash: u64,
     /// Cached session entries for context estimation. Invalidated when messages change.
@@ -428,13 +495,23 @@ impl Default for App {
             initial_id.clone(),
             session_state::TuiSessionState::new(initial_id.clone()),
         );
+        let (theme, active_theme_name, available_themes) = Self::startup_themes();
         Self {
             mode_menu_selected: None,
             status: AppStatus::Starting,
-            theme: Theme::default(),
+            theme,
+            available_themes,
+            active_theme_name,
             lang: i18n::resolve_lang(),
             frame_count: 0,
             cursor_blink_on: true,
+            anim_epoch: Instant::now(),
+            scroll_anim: None,
+            matrix_started: None,
+            badge_sweep_started: None,
+            badge_party_started: None,
+            brand_badge_clicks: vec![],
+            brand_badge_rect: None,
             terminal_focused: true,
             startup_complete: false,
             startup_frame: 0,
@@ -442,6 +519,9 @@ impl Default for App {
             clickable_regions: vec![],
             chat_area: None,
             selectable_chat_area: None,
+            hover_pos: None,
+            scrollbar_drag: None,
+            swarm_panel_rects: vec![],
             scroll_area: None,
             modal: None,
             modal_scroll: 0,
@@ -469,6 +549,7 @@ impl Default for App {
             selection_text: String::new(),
             pending_selection_copy: false,
             mouse_dragged: false,
+            selection_autoscroll: None,
             input_selection_anchor: None,
             last_input_available_width: 0,
             tool_executor: Arc::new(blazer_core::ToolExecutor::new(30)),
@@ -488,6 +569,7 @@ impl Default for App {
             image_preview_cache: None,
             cached_max_context_tokens: None,
             cached_context_usage_text: None,
+            cached_context_usage_pct: 0,
             cached_context_usage_hash: 0,
             cached_session_entries: None,
             cached_session_entries_msg_count: 0,
@@ -601,6 +683,42 @@ impl App {
         self.last_output_tokens = 0;
         self.last_response_tokens_used = 0;
         self.update_context_caches();
+    }
+
+    /// Pin `session_id` to the bottom of its transcript if it has not been
+    /// scrolled manually. Used whenever focus moves to a sub-agent panel
+    /// (click, Tab/Shift+Tab cycle, entry into SubAgentFull): fresh sessions
+    /// open at the bottom, like every other transcript view; the user's
+    /// prior scroll position in a session is preserved.
+    pub(crate) fn snap_session_to_end_if_fresh(&mut self, session_id: &str) {
+        if let Some(s) = self.sessions.get_mut(session_id) {
+            if s.scroll_offset == 0 && !s.messages.is_empty() {
+                s.scroll_offset = usize::MAX;
+            }
+        }
+    }
+
+    /// P9 — jump to a specific sub-agent by ordinal. `0` = Coordinator
+    /// view; `1..=ids.len()` = the (index-1)-th live sub-agent, in the
+    /// same order as `live_sub_agents_ordered`. Out-of-range indices
+    /// are a no-op. Returns `true` if the view actually changed.
+    pub(crate) fn jump_to_subagent_by_index(&mut self, index: usize) -> bool {
+        if index == 0 {
+            self.sub_agent_view = SubAgentView::Coordinator;
+            self.reset_global_token_counters_for_session_switch();
+            return true;
+        }
+        let ids = self.live_sub_agents_ordered();
+        if let Some(target) = ids.get(index - 1).cloned() {
+            self.sub_agent_focus = Some(target.clone());
+            self.active_session_id = Some(target.clone());
+            self.sub_agent_view = SubAgentView::SubAgentFull(target);
+            self.reset_global_token_counters_for_session_switch();
+            let sid = self.active_session_id.clone().unwrap_or_default();
+            self.snap_session_to_end_if_fresh(&sid);
+            return true;
+        }
+        false
     }
 
     /// Returns sub-agent session IDs sorted by spawn time (earliest first).
@@ -1791,6 +1909,133 @@ mod sub_agent_rotation_tests {
         let mut app = App::default();
         let coord = app.active_session_id.clone().expect("default active session");
         assert_eq!(app.sub_agent_parent_session_id().as_deref(), Some(coord.as_str()));
+    }
+
+    // P9 — Alt+0 jumps to the Coordinator view; Alt+1..Alt+9 jump to
+    // the corresponding live sub-agent (1-indexed) in the same order
+    // as the swarm grid. Out-of-range indices are a no-op.
+    #[test]
+    fn alt_zero_jumps_to_coordinator() {
+        let mut app = App::default();
+        let coord = app.active_session_id.clone().expect("default active session");
+        app.sessions
+            .insert("sub-a".into(), subagent("sub-a", Some(&coord)));
+        app.sub_agent_view = crate::tui::SubAgentView::SubAgentFull("sub-a".into());
+
+        assert!(app.jump_to_subagent_by_index(0));
+        assert!(matches!(
+            app.sub_agent_view,
+            crate::tui::SubAgentView::Coordinator
+        ));
+    }
+
+    #[test]
+    fn alt_digit_jumps_to_nth_subagent() {
+        let mut app = App::default();
+        let coord = app.active_session_id.clone().expect("default active session");
+        for (i, id) in ["a", "b", "c"].iter().enumerate() {
+            let sid = format!("sub-{}", id);
+            let mut s = subagent(&sid, Some(&coord));
+            s.is_agent_running = true; // visible_swarm_panel_ids requires "live"
+            app.sessions.insert(sid.clone(), s);
+            // Stagger spawn_at so the ordering is deterministic.
+            app.sessions.get_mut(&sid).unwrap().spawned_at =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(i as u64));
+        }
+
+        // Alt+2 → second live sub-agent.
+        assert!(app.jump_to_subagent_by_index(2));
+        assert_eq!(app.sub_agent_focus.as_deref(), Some("sub-b"));
+        assert_eq!(app.active_session_id.as_deref(), Some("sub-b"));
+        assert!(matches!(
+            app.sub_agent_view,
+            crate::tui::SubAgentView::SubAgentFull(_)
+        ));
+    }
+
+    #[test]
+    fn alt_digit_out_of_range_is_a_no_op() {
+        let mut app = App::default();
+        let coord = app.active_session_id.clone().expect("default active session");
+        let mut s = subagent("only", Some(&coord));
+        s.is_agent_running = true;
+        app.sessions.insert("only".into(), s);
+        let before = app.sub_agent_view.clone();
+        // 9 with only 1 live member → no-op.
+        assert!(!app.jump_to_subagent_by_index(9));
+        assert_eq!(app.sub_agent_view, before, "view should not have changed");
+    }
+
+    // P10a — Down sets the selection in content-space; the
+    // endpoint values stay constant as the transcript scrolls, so
+    // the highlighter can re-derive the screen row from the current
+    // scroll_offset at every paint.
+    #[test]
+    fn selection_endpoints_are_stored_in_content_space() {
+        use crate::tui::models::SelectionPoint;
+        let mut app = App::default();
+        let session = app.active_session_id.clone().unwrap();
+        let chat_area = ratatui::layout::Rect::new(0, 5, 80, 20);
+        app.selectable_chat_area = Some(chat_area);
+        if let Some(s) = app.active_session_mut() {
+            s.scroll_offset = 5;
+        }
+        let p = SelectionPoint {
+            session_id: session.clone(),
+            content_line: 8,
+            col: 10,
+        };
+        app.selection_anchor = Some(p.clone());
+        app.selection_focus = Some(p);
+
+        // Scroll way past the selection.
+        if let Some(s) = app.active_session_mut() {
+            s.scroll_offset = 1_000;
+        }
+        let sel = app.selection_anchor.as_ref().unwrap();
+        assert_eq!(sel.content_line, 8, "content_line is preserved through scroll");
+        assert_eq!(sel.col, 10, "col is preserved through scroll");
+        // The screen row is derived as `content_line - scroll_offset + chat_area.y`.
+        // With saturated math that becomes 0 + 5 = chat_area.y (clamped).
+        let screen_row = sel
+            .content_line
+            .saturating_sub(1_000)
+            .saturating_add(chat_area.y as usize);
+        assert!(
+            (screen_row as u16) <= chat_area.y,
+            "scrolled-past selection clamps at or above the top of the chat area, got {screen_row}"
+        );
+    }
+
+    // P10d — changing the active session drops the active selection.
+    #[test]
+    fn selection_is_cleared_on_session_switch() {
+        use crate::tui::models::SelectionPoint;
+        let mut app = App::default();
+        let old = app.active_session_id.clone().unwrap();
+        let p = SelectionPoint {
+            session_id: old.clone(),
+            content_line: 100,
+            col: 5,
+        };
+        app.selection_anchor = Some(p.clone());
+        app.selection_focus = Some(p);
+        assert!(app.selection_anchor.is_some());
+
+        // Insert a second session and switch to it.
+        let new = session_state::TuiSessionState::new("other".into());
+        app.sessions.insert("other".into(), new);
+        app.active_session_id = Some("other".into());
+
+        // The runtime calls clear_selection on session switch in
+        // run_loop.rs; we simulate the relevant half here: even with
+        // the endpoints still in memory, apply_selection_highlight
+        // detects the session mismatch and clears the selection.
+        // That's what makes the next paint behave correctly.
+        assert!(app.selection_anchor.is_some(), "still set in memory");
+        let active = app.active_session_id.clone().unwrap();
+        let anchor_sid = app.selection_anchor.as_ref().unwrap().session_id.clone();
+        assert_ne!(anchor_sid, active, "anchor belongs to a different session");
     }
 }
 

@@ -23,6 +23,11 @@ status-generating = Generando…
 status-reasoning = Razonando…
 status-error = Error
 status-offline = Modo offline activo
+# P11 — anuncio temprano del nombre de la tool: el modelo está
+# escribiendo un tool_call pero la petición completa aún no llega. La
+# status bar muestra "Preparando swarm_spawn…" para que el usuario
+# sepa que el agente no está atascado pensando.
+tool-preparing = Preparando { $tool }…
 
 # ==============================================================================
 # Tool status labels (bottom bar)
@@ -561,6 +566,13 @@ cmd-mode-desc-plan = 📋 solo lectura y planificación
 cmd-lang-changed-en = Language changed to English.
 cmd-lang-changed-es = Idioma cambiado a español.
 cmd-lang-current = Current language: { $lang }. Usage: /lang en | /lang es
+cmd-theme-changed = Tema cambiado a "{ $name }".
+cmd-theme-unknown = Tema desconocido: { $name }. Usa /theme para ver los temas disponibles.
+cmd-theme-list-title = Temas disponibles:
+cmd-theme-active = (activo)
+theme-picker-title = Selector de tema
+theme-picker-subtitle = ↑/↓ previsualiza en vivo · Enter aplicar · Esc restaurar
+theme-picker-opened-hint = Selector de tema abierto: muévete para previsualizar, Enter para aplicar, Esc para restaurar.
 cmd-rename-usage = Uso: /rename <nuevo título>
 cmd-rename-set = Título fijado: { $title }
 cmd-rename-save-failed = No se pudo guardar el título: { $error }
@@ -667,6 +679,8 @@ cmddesc-browser = Toggle browser tools (headed Chromium automation)
 cmddesc-exa = Configurar la API key de Exa (web search)
 cmddesc-context = Ver/declarar el contexto (tokens) del modelo activo
 cmddesc-maxoutput = Ver/declarar el max output (tokens) del modelo activo
+cmddesc-theme = Listar/cambiar el tema de color (sin args: selector)
+cmddesc-matrix = Reponer la lluvia Matrix (2s)
 cmddesc-help = Mostrar comandos disponibles
 
 # ==============================================================================

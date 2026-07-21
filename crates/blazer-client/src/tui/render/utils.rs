@@ -179,7 +179,7 @@ fn clean_terminal_text(text: &str) -> String {
 }
 
 pub fn apply_selection_highlight(frame: &mut Frame, app: &mut App, theme: &Theme) {
-    let (anchor, focus) = match (app.selection_anchor, app.selection_focus) {
+    let (anchor, focus) = match (app.selection_anchor.clone(), app.selection_focus.clone()) {
         (Some(anchor), Some(focus)) => (anchor, focus),
         _ => {
             app.selection_text.clear();
@@ -192,6 +192,16 @@ pub fn apply_selection_highlight(frame: &mut Frame, app: &mut App, theme: &Theme
         return;
     }
 
+    // P10d — drop the selection when the user has switched sessions.
+    // The endpoints still reference the old session_id; nothing in the
+    // current transcript would correspond to them, so painting would
+    // highlight the wrong text.
+    let active = app.active_session_id.clone().unwrap_or_default();
+    if anchor.session_id != active || focus.session_id != active {
+        app.clear_selection();
+        return;
+    }
+
     let selectable = match app.selectable_chat_area {
         Some(area) if area.width > 0 && area.height > 0 => area,
         _ => {
@@ -200,6 +210,26 @@ pub fn apply_selection_highlight(frame: &mut Frame, app: &mut App, theme: &Theme
         }
     };
 
+    // P10a — translate content-space endpoints to screen-space rows
+    // using the current scroll_offset. Lines that scrolled off the
+    // viewport (or never came into it) are silently skipped: the
+    // selection still "exists" in content-space, but no highlight is
+    // painted for cells that aren't on screen. The copy pipeline
+    // still uses the visible-buffer extraction today, so the
+    // selection_text just won't include those rows; the user can
+    // drag back into the viewport to refresh.
+    // P12a — resolved offset: the raw value may be the usize::MAX
+    // pinned-at-bottom sentinel (the render resolves it locally and
+    // never writes it back), which would saturate every endpoint.
+    let scroll_offset = app.resolved_scroll_offset();
+    let anchor_screen_row = anchor
+        .content_line
+        .saturating_sub(scroll_offset)
+        .saturating_add(selectable.y as usize) as u16;
+    let focus_screen_row = focus
+        .content_line
+        .saturating_sub(scroll_offset)
+        .saturating_add(selectable.y as usize) as u16;
     let max_row = selectable
         .y
         .saturating_add(selectable.height)
@@ -209,14 +239,10 @@ pub fn apply_selection_highlight(frame: &mut Frame, app: &mut App, theme: &Theme
         .saturating_add(selectable.width)
         .saturating_sub(1);
 
-    let anchor = (
-        anchor.0.clamp(selectable.x, max_col),
-        anchor.1.clamp(selectable.y, max_row),
-    );
-    let focus = (
-        focus.0.clamp(selectable.x, max_col),
-        focus.1.clamp(selectable.y, max_row),
-    );
+    let anchor_col = (selectable.x + anchor.col).min(max_col);
+    let focus_col = (selectable.x + focus.col).min(max_col);
+    let anchor = (anchor_col, anchor_screen_row.clamp(selectable.y, max_row));
+    let focus = (focus_col, focus_screen_row.clamp(selectable.y, max_row));
 
     let (start, end) = if (anchor.1, anchor.0) <= (focus.1, focus.0) {
         (anchor, focus)
@@ -224,9 +250,19 @@ pub fn apply_selection_highlight(frame: &mut Frame, app: &mut App, theme: &Theme
         (focus, anchor)
     };
 
+    // Both endpoints are off-screen above (start.1 < selectable.y):
+    // nothing visible to highlight, but the selection is still alive.
+    if end.1 < selectable.y || start.1 > max_row {
+        app.selection_text.clear();
+        return;
+    }
+
     let mut text = String::new();
     let buffer = frame.buffer_mut();
-    for row in start.1..=end.1 {
+    // Clip the visible row range to the viewport.
+    let vis_start = start.1.max(selectable.y);
+    let vis_end = end.1.min(max_row);
+    for row in vis_start..=vis_end {
         let col_from = if row == start.1 {
             start.0
         } else {
@@ -245,7 +281,7 @@ pub fn apply_selection_highlight(frame: &mut Frame, app: &mut App, theme: &Theme
             cell.set_style(
                 Style::default()
                     .fg(theme.bg)
-                    .bg(theme.primary)
+                    .bg(theme.selection)
                     .add_modifier(Modifier::BOLD),
             );
         }

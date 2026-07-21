@@ -15,20 +15,10 @@ pub fn render_startup(f: &mut Frame, app: &App, theme: &Theme) {
     let bg = theme.bg;
 
     // Matrix rain background
-    let mut lines = Vec::new();
-    for y in 0..area.height {
-        let mut spans = Vec::new();
-        for x in 0..area.width {
-            let b = splash_rain_brightness(x, y, app.frame_count, area.height);
-            let c = splash_rain_char(x, y, app.frame_count);
-            spans.push(Span::styled(
-                c.to_string(),
-                Style::default().fg(splash_rain_color(b, bg)),
-            ));
-        }
-        lines.push(Line::from(spans));
-    }
-    f.render_widget(Paragraph::new(lines), area);
+    f.render_widget(
+        Paragraph::new(matrix_rain_lines(area, app.frame_count, bg)),
+        area,
+    );
 
     // Centered logo
     let logo_width = 60;
@@ -127,4 +117,37 @@ fn splash_rain_color(b: u8, bg: Color) -> Color {
     } else {
         bg
     }
+}
+
+/// Full-screen Matrix rain lines for a given frame. Shared by the startup
+/// splash and the `/matrix` easter egg.
+fn matrix_rain_lines(area: Rect, frame: u64, bg: Color) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for y in 0..area.height {
+        let mut spans = Vec::new();
+        for x in 0..area.width {
+            let b = splash_rain_brightness(x, y, frame, area.height);
+            let c = splash_rain_char(x, y, frame);
+            spans.push(Span::styled(
+                c.to_string(),
+                Style::default().fg(splash_rain_color(b, bg)),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+/// `/matrix` easter egg: the splash rain on its own (no logo, no progress),
+/// driven by wall-clock time so it looks identical regardless of tick rate.
+pub fn render_matrix_rain(f: &mut Frame, app: &App, theme: &Theme) {
+    let area = f.area();
+    let frame = app
+        .matrix_started
+        .map(|t| (t.elapsed().as_millis() / 100) as u64)
+        .unwrap_or(0);
+    f.render_widget(
+        Paragraph::new(matrix_rain_lines(area, frame, theme.bg)),
+        area,
+    );
 }

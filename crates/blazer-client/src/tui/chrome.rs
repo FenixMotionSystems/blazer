@@ -2,16 +2,33 @@ use std::time::Instant;
 
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::Paragraph,
 };
 
-use super::{truncate_inline, App, AppStatus};
+use super::{animation, truncate_inline, App, AppStatus};
 use crate::tr;
 use crate::tui::i18n;
 use crate::tui::messages::display_width;
-use crate::tui::theme::Theme;
+use crate::tui::theme::{lerp_rgb, Theme};
+
+/// Cells of the context meter rendered filled for `pct` (may exceed 100 — the
+/// bar pins full), out of `cells` total. Rounds to the nearest cell. Pure — unit-tested.
+fn meter_filled_cells(pct: usize, cells: usize) -> usize {
+    (pct.min(100) * cells + 50) / 100
+}
+
+/// Fill color for the context meter: theme green → yellow (~50%) → red (100%+),
+/// interpolated in truecolor. Pure — unit-tested.
+fn meter_fill_color(pct: usize, theme: &Theme) -> Color {
+    let pct = pct.min(100) as f32;
+    if pct <= 50.0 {
+        lerp_rgb(theme.success, theme.warning, pct / 50.0)
+    } else {
+        lerp_rgb(theme.warning, theme.error, (pct - 50.0) / 50.0)
+    }
+}
 
 /// Fit a filesystem path into `max` display columns by trimming from the
 /// **head** (so the meaningful leaf directory stays visible), prefixing an
@@ -42,7 +59,7 @@ fn fit_path_tail(path: &str, max: usize) -> String {
     format!("…{tail}")
 }
 
-pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Theme) {
+pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &Theme) {
     let session_name: String = app
         .active_session()
         .and_then(|s| s.session.as_ref())
@@ -82,21 +99,83 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &App, them
         .split(area);
 
     let title_block = format!(" {} ", tr!(app, "app-title"));
-    let mut spans = vec![
-        Span::styled(
-            title_block.clone(),
-            Style::default()
-                .fg(theme.bg)
-                .bg(theme.primary)
-                .add_modifier(Modifier::BOLD),
-        ),
+    // Brand badge: per-character blue→lavender background gradient (truecolor).
+    // Easter egg: after a long response completes, a one-shot brightness
+    // window sweeps left→right across the badge (~900 ms, then it's gone).
+    let sweep_pos = app.badge_sweep_started.and_then(|t| {
+        crate::tui::animation::single_sweep_pos(
+            title_block.chars().count(),
+            crate::tui::animation::SHIMMER_WINDOW,
+            t.elapsed(),
+            crate::tui::animation::BADGE_SWEEP_DUR,
+        )
+    });
+    // P8 — "party mode": while a recent badge click is still in its
+    // 1.5s window, rotate the gradient endpoints through a sequence
+    // of theme accents (primary → secondary → accent → success →
+    // warning → error → primary) so the badge visibly cycles colors.
+    let party_phase = app.badge_party_started.and_then(|t| {
+        if t.elapsed() < crate::tui::animation::BADGE_PARTY_DUR {
+            Some(t.elapsed().as_secs_f32() / crate::tui::animation::BADGE_PARTY_DUR.as_secs_f32())
+        } else {
+            None
+        }
+    });
+    let title_chars: Vec<char> = title_block.chars().collect();
+    let title_last = title_chars.len().saturating_sub(1).max(1) as f32;
+    let mut spans: Vec<Span> = title_chars
+        .iter()
+        .enumerate()
+        .map(|(i, ch)| {
+            let base = match party_phase {
+                Some(phase) => {
+                    // Cycle the gradient endpoints through 6 accent
+                    // stops so the badge visibly rotates colors.
+                    let stops: [Color; 6] = [
+                        theme.primary,
+                        theme.secondary,
+                        theme.accent,
+                        theme.success,
+                        theme.warning,
+                        theme.error,
+                    ];
+                    let n = stops.len();
+                    let pos = (phase * n as f32) % n as f32;
+                    let lo = pos.floor() as usize;
+                    let hi = (lo + 1) % n;
+                    let t = pos - lo as f32;
+                    lerp_rgb(stops[lo], stops[hi], t)
+                }
+                None => lerp_rgb(theme.primary, theme.secondary, i as f32 / title_last),
+            };
+            let bg = match sweep_pos {
+                Some(pos) => {
+                    let h = crate::tui::animation::sweep_highlight(
+                        i,
+                        pos,
+                        crate::tui::animation::SHIMMER_WINDOW,
+                    );
+                    lerp_rgb(base, Color::White, h * 0.5)
+                }
+                None => base,
+            };
+            Span::styled(
+                ch.to_string(),
+                Style::default()
+                    .fg(theme.bg)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            )
+        })
+        .collect();
+    spans.extend([
         Span::raw("  "),
         Span::styled(session_name.clone(), Style::default().fg(theme.fg)),
         Span::raw("  "),
         Span::styled(mode_label.clone(), Style::default().fg(mode_color)),
         Span::raw("  "),
         Span::styled(time_str.clone(), Style::default().fg(theme.fg_dim)),
-    ];
+    ]);
 
     // Repo path next to the clock, so the user can tell which project this
     // agent is operating on. Trimmed to the space left in the left section.
@@ -122,24 +201,58 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &App, them
 
     let title = Line::from(spans);
 
-    f.render_widget(
-        Block::default()
-            .borders(Borders::BOTTOM)
-            .border_style(Style::default().fg(theme.bg_alt)),
-        area,
-    );
+    // P8 — record the badge rect so the clickable region can be
+    // re-registered at the end of the frame, after render_chat_area
+    // has rebuilt app.clickable_regions.
+    let badge_width = title_block.chars().count() as u16;
+    app.brand_badge_rect = Some(Rect::new(area.x, area.y, badge_width.min(area.width), 1));
+
+    // Bottom rule: horizontal blue→lavender gradient, one interpolated cell per column.
+    let rule_y = area.y + area.height.saturating_sub(1);
+    let rule_last = area.width.saturating_sub(1).max(1) as f32;
+    let buf = f.buffer_mut();
+    for x in 0..area.width {
+        let cell = &mut buf[(area.x + x, rule_y)];
+        cell.set_symbol("─");
+        cell.set_fg(lerp_rgb(theme.primary, theme.secondary, x as f32 / rule_last));
+    }
+
+    // Graphical context meter before the textual detail. The bar costs
+    // METER_CELLS + 1 columns; it drops out gracefully when the text (which
+    // already carries the "NN%") would no longer fit next to it.
+    const METER_CELLS: usize = 10;
+    const METER_MIN_TEXT: usize = 12; // e.g. "45k/200k · 22%"
+    let right_width = sections[1].width.saturating_sub(1) as usize;
+    let pct = app.context_usage_pct();
+    let mut right_spans: Vec<Span> = Vec::new();
+    let text_budget = if right_width >= METER_CELLS + 1 + METER_MIN_TEXT {
+        let filled = meter_filled_cells(pct, METER_CELLS);
+        right_spans.push(Span::styled(
+            "█".repeat(filled),
+            Style::default().fg(meter_fill_color(pct, theme)),
+        ));
+        right_spans.push(Span::styled(
+            "░".repeat(METER_CELLS - filled),
+            Style::default().fg(theme.fg_dim),
+        ));
+        right_spans.push(Span::raw(" "));
+        right_width - METER_CELLS - 1
+    } else {
+        right_width
+    };
+    right_spans.push(Span::styled(
+        truncate_inline(&right_text, text_budget),
+        Style::default().fg(theme.fg_dim),
+    ));
+
     f.render_widget(Paragraph::new(title), sections[0]);
     f.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            truncate_inline(&right_text, sections[1].width.saturating_sub(1) as usize),
-            Style::default().fg(theme.fg_dim),
-        )))
-        .alignment(Alignment::Right),
+        Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right),
         sections[1],
     );
 }
 
-pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &App, theme: &Theme) {
+pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &Theme) {
     if app.exit_prompt_until.map_or(false, |t| Instant::now() < t) {
         f.render_widget(
             Paragraph::new(Line::from(vec![
@@ -174,6 +287,13 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &App, t
         String::new()
     };
     let shortcuts = shortcut_text(app, area.width);
+    // P5b — used to drive the status icon pulse: any time the agent
+    // is actively running (streaming or a tool is in flight) the
+    // heartbeat reads as "alive" even if no specific streaming
+    // signal is set.
+    let is_running = app
+        .active_session()
+        .is_some_and(|s| s.is_agent_running);
 
     let mode = app
         .active_session()
@@ -186,21 +306,82 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &App, t
         _ => tr!(app, "mode-chat"),
     };
 
-    let status = Line::from(vec![
+    let mut status_spans: Vec<Span<'static>> = vec![
         Span::styled(
             format!(" {} ", mode_label),
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!(" {} {} ", icon, text), Style::default().fg(color)),
+        // P5b — status icon pulses while the agent is running (the
+        // icon already changes glyph by state; we add a slow
+        // brightness pulse to read "alive" at a glance, reusing the
+        // same TOOL_PULSE_PERIOD_SECS as the tool pulse for a
+        // consistent heartbeat).
         Span::styled(
-            format!("│ {}{}", shortcuts, queue_hint),
-            Style::default().fg(theme.fg_dim),
+            format!(" {} {} ", icon, text),
+            if is_running {
+                let t = Instant::now()
+                    .saturating_duration_since(app.anim_epoch)
+                    .as_secs_f32();
+                let s = animation::pulse(t, animation::TOOL_PULSE_PERIOD_SECS);
+                Style::default().fg(lerp_rgb(color, theme.bg, s * 0.35))
+            } else {
+                Style::default().fg(color)
+            },
         ),
-    ]);
+    ];
+    // P5b — right-side shortcuts as chips (bg = theme.bg_alt,
+    // fg = theme.bg) so the eye reads them as actionable tags
+    // instead of dim prose. Split on whitespace: each non-empty
+    // token becomes a chip; tokens that start with '/' stay
+    // fg_dim as before (they're commands, not keybinds).
+    status_spans.extend(chip_spans(shortcuts.as_str(), theme));
+    if !queue_hint.is_empty() {
+        status_spans.push(Span::styled(
+            format!(" │{}", queue_hint),
+            Style::default().fg(theme.warning),
+        ));
+    }
+    let status = Line::from(status_spans);
 
     f.render_widget(Paragraph::new(status), area);
+
+    // P8 — re-register the brand badge region LAST so render_chat_area
+    // doesn't wipe it. Stored in app.brand_badge_rect by render_top_bar.
+    if let Some(rect) = app.brand_badge_rect {
+        if rect.width > 0 && rect.height > 0 {
+            app.clickable_regions.push(crate::tui::models::ClickableRegion {
+                rect,
+                action: crate::tui::models::ClickAction::BrandBadge,
+            });
+        }
+    }
+}
+
+/// P5b — render the right-side shortcut list as chips. Each token
+/// separated by whitespace becomes a chip with `bg=theme.bg_alt` and
+/// `fg=theme.bg` so it reads as an actionable tag (think button), with
+/// a single-space gutter between chips. Tokens that already start with
+/// '/' (slash commands) are left un-chipped and rendered dim.
+fn chip_spans(text: &str, theme: &Theme) -> Vec<Span<'static>> {
+    let mut out: Vec<Span<'static>> = Vec::new();
+    let mut first = true;
+    for token in text.split_whitespace() {
+        if !first {
+            out.push(Span::raw(" "));
+        }
+        first = false;
+        if token.starts_with('/') {
+            out.push(Span::styled(token.to_string(), Style::default().fg(theme.fg_dim)));
+        } else {
+            out.push(Span::styled(
+                format!(" {} ", token),
+                Style::default().fg(theme.bg).bg(theme.bg_alt),
+            ));
+        }
+    }
+    out
 }
 
 fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::style::Color) {
@@ -225,7 +406,20 @@ fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::s
                 .active_session()
                 .and_then(|s| s.streaming_response.as_ref())
             {
-                if let Some(last_tool) = stream.tool_results.last() {
+                // P11 — partial_tool outranks the rest: when we
+                // already know which tool the model is typing,
+                // the user sees "Preparando swarm_spawn…" long
+                // before the matching ToolRequest arrives (the
+                // block can take seconds to stream in full).
+                if let Some(tool_name) = stream.partial_tool.as_deref() {
+                    let name: &dyn std::fmt::Display = &tool_name;
+                    i18n::t(
+                        &app.lang,
+                        "tool-preparing",
+                        &[("tool", name)],
+                    )
+                    .into_owned()
+                } else if let Some(last_tool) = stream.tool_results.last() {
                     tool_status_label(&last_tool.tool_name, app)
                 } else if !stream.thinking.is_empty() {
                     tr!(app, "status-reasoning").to_string()
@@ -334,6 +528,31 @@ fn shortcut_text(app: &App, _width: u16) -> String {
 }
 
 #[cfg(test)]
+mod meter_tests {
+    use super::{meter_fill_color, meter_filled_cells};
+    use crate::tui::theme::Theme;
+
+    #[test]
+    fn filled_cells_scale_round_and_clamp() {
+        assert_eq!(meter_filled_cells(0, 10), 0);
+        assert_eq!(meter_filled_cells(22, 10), 2);
+        assert_eq!(meter_filled_cells(50, 10), 5);
+        assert_eq!(meter_filled_cells(100, 10), 10);
+        // Over-100% usage pins the bar full instead of overflowing.
+        assert_eq!(meter_filled_cells(250, 10), 10);
+    }
+
+    #[test]
+    fn fill_color_hits_theme_anchor_colors() {
+        let theme = Theme::default();
+        assert_eq!(meter_fill_color(0, &theme), theme.success);
+        assert_eq!(meter_fill_color(50, &theme), theme.warning);
+        assert_eq!(meter_fill_color(100, &theme), theme.error);
+        assert_eq!(meter_fill_color(999, &theme), theme.error);
+    }
+}
+
+#[cfg(test)]
 mod path_fit_tests {
     use super::fit_path_tail;
 
@@ -355,5 +574,36 @@ mod path_fit_tests {
     fn empty_when_no_room() {
         assert_eq!(fit_path_tail("~/proyectos/blazer", 0), "");
         assert_eq!(fit_path_tail("", 10), "");
+    }
+}
+
+#[cfg(test)]
+mod status_chip_tests {
+    use super::*;
+    use crate::tui::theme::Theme;
+
+    // P5b — shortcut_text gets rendered as chips. Two adjacent tokens
+    // must come out as two separate Spans with backgrounds set (a chip
+    // is `bg = theme.bg_alt, fg = theme.bg`); a leading '/' command
+    // stays as a dim Span.
+    #[test]
+    fn chip_spans_split_tokens_and_keep_slash_commands_dim() {
+        let theme = Theme::default();
+        let spans = chip_spans("^C salir /help /model", &theme);
+
+        // 4 tokens + 3 single-space gutters between them
+        assert_eq!(spans.len(), 4 + 3, "spans: {spans:?}");
+
+        // ^C — first token, becomes a chip with bg=bg_alt
+        let first = &spans[0];
+        assert!(first.content == " ^C ", "first content was {:?}", first.content);
+        assert_eq!(first.style.bg, Some(theme.bg_alt));
+        assert_eq!(first.style.fg, Some(theme.bg));
+        // /help — slash command, dim
+        let help = &spans[3];
+        assert!(help.content == " ", "help[3] should be a gutter, got {:?}", help.content);
+        let help_actual = &spans[4];
+        assert!(help_actual.content == "/help");
+        assert_eq!(help_actual.style.fg, Some(theme.fg_dim));
     }
 }

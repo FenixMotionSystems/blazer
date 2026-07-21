@@ -41,7 +41,7 @@ fn render_mini_topbar(
     } else if s.is_agent_running || s.streaming_response.is_some() {
         ("\u{27f3}", theme.accent) // ⟳ running
     } else {
-        ("\u{2713}", ratatui::style::Color::Green) // ✓ done
+        ("\u{2713}", theme.success) // ✓ done
     };
 
     let line = Line::from(vec![
@@ -57,11 +57,12 @@ fn render_mini_topbar(
 }
 
 /// Renders a single sub-agent panel: border + mini topbar + chat + input.
-/// Returns the mini-topbar (header) rect so the caller can register it as a
-/// click-to-focus region AFTER all panels are drawn — `render_chat_area`
-/// rebuilds `app.clickable_regions` on every call, so regions pushed mid-grid
-/// would be wiped by the next panel. `None` when the panel was too small to
-/// render anything.
+/// Returns the FULL panel rect so the caller can register it as a click-to-
+/// focus region AFTER all panels are drawn — `render_chat_area` rebuilds
+/// `app.clickable_regions` on every call, so regions pushed mid-grid would
+/// be wiped by the next panel. Returning the full panel rect (not just the
+/// header) makes the whole panel clickable for focus (P2a). `None` when
+/// the panel was too small to render anything.
 pub fn render_subagent_panel(
     f: &mut Frame,
     area: Rect,
@@ -105,7 +106,7 @@ pub fn render_subagent_panel(
     crate::tui::render::input::render_input_area(f, parts[2], app, theme);
     app.active_session_id = prev_active;
 
-    Some(parts[0])
+    Some(area)
 }
 
 /// Renders the sub-agents grid: floor(N/2) left column, ceil(N/2) right column.
@@ -124,13 +125,17 @@ pub fn render_subagents_grid(
 
     let focus = app.sub_agent_focus.clone().unwrap_or_default();
 
-    // (session_id, header rect) of every rendered panel; converted into
+    // (session_id, panel rect) of every rendered panel; converted into
     // click-to-focus regions after the loop (see render_subagent_panel docs).
-    let mut header_regions: Vec<(String, Rect)> = Vec::with_capacity(ids.len());
+    let mut panel_regions: Vec<(String, Rect)> = Vec::with_capacity(ids.len());
+    // P7d — repopulate the swarm panel rects every frame so the wheel
+    // arm can dispatch by cursor position. Cleared first so closed
+    // panels don't linger in the list.
+    app.swarm_panel_rects.clear();
 
     if ids.len() == 1 {
-        if let Some(header) = render_subagent_panel(f, area, app, &ids[0], true, theme) {
-            header_regions.push((ids[0].clone(), header));
+        if let Some(rect) = render_subagent_panel(f, area, app, &ids[0], true, theme) {
+            panel_regions.push((ids[0].clone(), rect));
         }
     } else {
         let n = ids.len();
@@ -151,10 +156,10 @@ pub fn render_subagents_grid(
             .constraints(left_constraints)
             .split(columns[0]);
         for (i, sid) in ids[..left_count].iter().enumerate() {
-            if let Some(header) =
+            if let Some(rect) =
                 render_subagent_panel(f, left_slots[i], app, sid, *sid == focus, theme)
             {
-                header_regions.push((sid.clone(), header));
+                panel_regions.push((sid.clone(), rect));
             }
         }
 
@@ -167,17 +172,19 @@ pub fn render_subagents_grid(
             .constraints(right_constraints)
             .split(columns[1]);
         for (i, sid) in ids[left_count..].iter().enumerate() {
-            if let Some(header) =
+            if let Some(rect) =
                 render_subagent_panel(f, right_slots[i], app, sid, *sid == focus, theme)
             {
-                header_regions.push((sid.clone(), header));
+                panel_regions.push((sid.clone(), rect));
             }
         }
     }
 
-    // Click-to-focus on each panel's header (PARTE 2). Pushed LAST so the
-    // per-panel render_chat_area rebuilds can't wipe them.
-    for (sid, rect) in header_regions {
+    // Click-to-focus on each panel (PARTE 2). Pushed LAST so the per-panel
+    // render_chat_area rebuilds can't wipe them. The region covers the full
+    // panel rect so clicking anywhere in the panel body changes focus (P2a).
+    for (sid, rect) in panel_regions {
+        app.swarm_panel_rects.push((sid.clone(), rect));
         app.clickable_regions.push(ClickableRegion {
             rect,
             action: ClickAction::FocusSubagentPanel(sid),

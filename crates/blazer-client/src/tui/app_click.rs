@@ -175,6 +175,9 @@ impl App {
             let scrollbar_x = area.x + area.width - 1;
 
             if x == scrollbar_x && y >= area.y && y < area.y + area.height {
+                // Scrollbar jumps are instant by design — cancel any in-flight
+                // smooth scroll so it can't fight the direct write below.
+                self.cancel_smooth_scroll();
                 let relative_y = y - area.y;
 
                 // Top button (▲)
@@ -231,16 +234,51 @@ impl App {
                         return;
                     }
                     ClickAction::FocusSubagentPanel(session_id) => {
-                        // Click on a swarm panel header = same effect as
-                        // Tab-cycling onto that panel (run_loop.rs SubAgents
-                        // arm). Panel headers live outside the chat area, so
-                        // this must run before the chat-area gate below.
-                        // Text selection is unaffected: handle_click only runs
-                        // on click-up WITHOUT a drag (run_loop.rs mouse arm).
+                        // Click anywhere in a swarm panel = same effect as
+                        // Tab-cycling onto it. The region is the FULL panel
+                        // rect (not just the header) so the entire panel
+                        // area is clickable. We do NOT return: if the click
+                        // also lands in the primary panel's chat area the
+                        // internal clickable loop below will still process
+                        // thinking-toggles, diffs, etc. (the `in_chat_area`
+                        // gate uses the main chat rect, so for non-primary
+                        // panels focus alone is set — the plan accepts
+                        // that as "lo simple y correcto").
+                        // Text selection is unaffected: handle_click only
+                        // runs on click-up WITHOUT a drag.
                         if self.sessions.contains_key(session_id) {
                             self.sub_agent_focus = Some(session_id.clone());
                             self.active_session_id = Some(session_id.clone());
                             self.reset_global_token_counters_for_session_switch();
+                            self.snap_session_to_end_if_fresh(session_id);
+                        }
+                    }
+                    ClickAction::StartScrollbarDrag(_offset) => {
+                        // P7c — start dragging the scrollbar thumb. The
+                        // drag arm in run_loop.rs maps cursor Y to
+                        // scroll_offset while this flag is set; the Up
+                        // arm clears it. Cancels any in-flight smooth
+                        // scroll so the drag wins.
+                        self.scrollbar_drag = Some(0);
+                        self.scroll_anim = None;
+                        return;
+                    }
+                    ClickAction::BrandBadge => {
+                        // P8 — easter egg. Every click kicks off the
+                        // "party mode" badge sweep. Five clicks in
+                        // <2s also drops the user into `/matrix`.
+                        // The party timer is set to NOW so the gradient
+                        // rotation is visible immediately; the combo
+                        // detector is window-based on a small ring of
+                        // recent click timestamps.
+                        self.badge_party_started = Some(Instant::now());
+                        let now = Instant::now();
+                        self.brand_badge_clicks
+                            .retain(|t| now.duration_since(*t) < crate::tui::animation::BRAND_BADGE_COMBO_WINDOW);
+                        self.brand_badge_clicks.push(now);
+                        if self.brand_badge_clicks.len() >= 5 {
+                            self.matrix_started = Some(Instant::now());
+                            self.brand_badge_clicks.clear();
                         }
                         return;
                     }
@@ -328,7 +366,9 @@ impl App {
                     | ClickAction::SyncToggleMemory(_)
                     | ClickAction::SyncSetPush
                     | ClickAction::SyncSetPull
-                    | ClickAction::SyncConfirm => {
+                    | ClickAction::SyncConfirm
+                    | ClickAction::StartScrollbarDrag(_)
+                    | ClickAction::BrandBadge => {
                         // Handled in the global first-pass or their respective popup blocks
                         // (Sync's variants are never pushed into clickable_regions — they're
                         // computed geometrically via modal_click_action instead.)
@@ -582,5 +622,127 @@ mod panel_focus_click_tests {
 
         assert_eq!(app.sub_agent_focus, None);
         assert_eq!(app.active_session_id, original);
+    }
+
+    // P2a — clicking ANYWHERE in a panel (not just the header) gives focus.
+    // The region registered by render_subagents_grid is the full panel rect.
+    #[test]
+    fn clicking_anywhere_in_the_panel_body_focuses_that_subagent() {
+        let mut app = app_with_child();
+        // Simulate the full-panel region: 30 wide × 8 tall, starting at (10, 5)
+        app.clickable_regions.push(ClickableRegion {
+            rect: ratatui::layout::Rect::new(10, 5, 30, 8),
+            action: ClickAction::FocusSubagentPanel("child-1".into()),
+        });
+
+        // Click near the bottom of the panel (well below the 1-line header)
+        app.handle_click(25, 11);
+
+        assert_eq!(app.sub_agent_focus.as_deref(), Some("child-1"));
+        assert_eq!(app.active_session_id.as_deref(), Some("child-1"));
+    }
+
+    // P2b — entering a fresh session (scroll_offset == 0, has messages) snaps
+    // the transcript to the bottom. The user's prior scroll position is
+    // preserved (scroll_offset != 0).
+    #[test]
+    fn snap_to_end_fires_for_fresh_session_with_messages() {
+        use blazer_common::{ChatMessage, MessageRole};
+        let mut app = app_with_child();
+        let child = app.sessions.get_mut("child-1").unwrap();
+        child.messages.push(ChatMessage {
+            id: "m1".into(),
+            role: MessageRole::Assistant,
+            content: "hi".into(),
+            thinking: None,
+            tools: vec![],
+            attachments: vec![],
+            timestamp: chrono::Utc::now(),
+        });
+        // scroll_offset starts at 0 — fresh session
+        app.clickable_regions.push(ClickableRegion {
+            rect: ratatui::layout::Rect::new(10, 5, 30, 8),
+            action: ClickAction::FocusSubagentPanel("child-1".into()),
+        });
+        app.handle_click(25, 11);
+        assert_eq!(
+            app.sessions.get("child-1").unwrap().scroll_offset,
+            usize::MAX,
+            "fresh session should be pinned to the bottom after focus"
+        );
+    }
+
+    #[test]
+    fn snap_to_end_preserves_manual_scroll_position() {
+        use blazer_common::{ChatMessage, MessageRole};
+        let mut app = app_with_child();
+        let child = app.sessions.get_mut("child-1").unwrap();
+        child.messages.push(ChatMessage {
+            id: "m1".into(),
+            role: MessageRole::Assistant,
+            content: "hi".into(),
+            thinking: None,
+            tools: vec![],
+            attachments: vec![],
+            timestamp: chrono::Utc::now(),
+        });
+        // User has scrolled up — preserve this position
+        child.scroll_offset = 7;
+        app.clickable_regions.push(ClickableRegion {
+            rect: ratatui::layout::Rect::new(10, 5, 30, 8),
+            action: ClickAction::FocusSubagentPanel("child-1".into()),
+        });
+        app.handle_click(25, 11);
+        assert_eq!(
+            app.sessions.get("child-1").unwrap().scroll_offset,
+            7,
+            "user-scrolled position must be preserved"
+        );
+    }
+
+    // P8 — clicking the brand badge sets the party-mode timer and
+    // records the click; a single click does NOT yet trigger the
+    // Matrix rain.
+    #[test]
+    fn brand_badge_click_starts_party_but_does_not_trigger_matrix() {
+        let mut app = App::default();
+        app.clickable_regions.push(ClickableRegion {
+            rect: ratatui::layout::Rect::new(0, 0, 10, 1),
+            action: ClickAction::BrandBadge,
+        });
+        let before = app.matrix_started;
+        app.handle_click(2, 0);
+        assert!(app.badge_party_started.is_some(), "party mode started");
+        assert_eq!(app.brand_badge_clicks.len(), 1);
+        assert_eq!(app.matrix_started, before, "no matrix from a single click");
+    }
+
+    // P8 — 5 clicks within the 2s window trigger the Matrix rain.
+    // We can't actually wait 2s in a test, so we just check that the
+    // 5th click (after 4 previous ones recorded within the window)
+    // sets matrix_started.
+    #[test]
+    fn five_clicks_in_window_trigger_matrix() {
+        let mut app = App::default();
+        app.clickable_regions.push(ClickableRegion {
+            rect: ratatui::layout::Rect::new(0, 0, 10, 1),
+            action: ClickAction::BrandBadge,
+        });
+        // Record 4 prior clicks at recent timestamps (within the 2s window).
+        let now = std::time::Instant::now();
+        for _ in 0..4 {
+            app.brand_badge_clicks.push(now);
+        }
+        // The handler will retain only those within the window, which
+        // is all of them since they're at "now".
+        app.handle_click(2, 0);
+        assert!(
+            app.matrix_started.is_some(),
+            "5th click inside the window must trigger /matrix"
+        );
+        assert!(
+            app.brand_badge_clicks.is_empty(),
+            "the click ring is cleared after a successful combo"
+        );
     }
 }

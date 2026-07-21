@@ -1,0 +1,55 @@
+# Blazer Dark Theme (Gruvbox Dark)
+
+[base]
+bg = "#282828"           # Dark background (bg0)
+bg_alt = "#3c3836"       # Slightly lighter (bg1)
+bg_darker = "#1d2021"    # Even darker for modals (bg0_h)
+fg = "#ebdbb2"           # Main text (fg)
+fg_dim = "#928374"       # Dimmed text (gray)
+
+[accents]
+primary = "#83a598"      # Blue
+secondary = "#d3869b"    # Purple
+accent = "#8ec07c"       # Aqua
+
+[semantic]
+success = "#b8bb26"      # Green
+warning = "#fabd2f"      # Yellow
+error = "#fb4934"        # Red
+info = "#83a598"         # Blue
+
+[messages]
+user_bubble_bg = "#83a598"           # Blue background
+user_bubble_border = "#8ec07c"       # Aqua border
+user_text = "#282828"                # Dark text on blue
+
+assistant_bubble_bg = "#3c3836"      # bg1 background
+assistant_bubble_border = "#504945"  # bg2 border
+assistant_text = "#ebdbb2"           # Light text
+
+tool_bubble_bg = "#1d2021"           # bg0_h background
+tool_bubble_border = "#83a598"       # Blue border
+tool_text = "#ebdbb2"
+
+thinking_bg = "#282828"
+thinking_border = "#504945"
+thinking_text = "#928374"            # Gray dimmed
+
+[syntax]
+keyword = "#fb4934"      # Red
+function = "#fabd2f"     # Yellow
+string = "#b8bb26"       # Green
+comment = "#928374"      # Gray
+type = "#83a598"         # Blue
+operator = "#d3869b"     # Purple
+
+[diff]
+added = "#b8bb26"        # Green
+removed = "#fb4934"      # Red
+modified = "#fabd2f"     # Yellow
+
+[ui]
+border_active = "#fabd2f"    # Yellow for active/focused
+border_inactive = "#3c3836"  # bg1 for inactive
+selection = "#504945"        # bg2 selection
+cursor = "#ebdbb2"           # Foreground cursor

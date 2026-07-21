@@ -9,9 +9,9 @@ use crate::tui::render::height_cache::{
     collapsed_tools_hash_for_msg, tools_state_hash_for_msg, MessageRenderKey,
 };
 use crate::tui::render::utils::format_tool_args_summary;
-use crate::tui::theme::Theme;
+use crate::tui::theme::{lerp_rgb, Theme};
 use crate::tui::utils::*;
-use crate::tui::App;
+use crate::tui::{animation, App};
 use blazer_common::{ChatMessage, MessageRole, ToolStatus, ToolType};
 use ratatui::{
     layout::Rect,
@@ -21,6 +21,7 @@ use ratatui::{
     Frame,
 };
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 /// A clickable region expressed as an absolute y_offset from transcript top,
 /// before the final scroll offset is known. Converted to screen Rects after
@@ -54,6 +55,10 @@ struct MessageRenderInput<'a> {
     /// conversion pass (screen_y = y_offset - final_scroll) keeps working
     /// unchanged.
     base_y: u16,
+    /// Frame timestamp: drives the tool pulse / success-flash animations.
+    /// One value per render pass so every animated element in the frame is
+    /// phase-aligned.
+    now: Instant,
 }
 
 fn tool_status_variant(status: &ToolStatus) -> u8 {
@@ -64,6 +69,58 @@ fn tool_status_variant(status: &ToolStatus) -> u8 {
         ToolStatus::Success { .. } => 3,
         ToolStatus::Error { .. } => 4,
         ToolStatus::Rejected => 5,
+    }
+}
+
+/// Status icon + color for a tool, with the time-based animations applied:
+/// a running tool's `◐` pulses in brightness (sine, ~1.2 s period) and a
+/// just-succeeded `✓` flashes bright green for ~300 ms before settling.
+/// Pure color changes — no layout movement.
+fn tool_status_display(
+    app: &App,
+    theme: &Theme,
+    tool_id: &str,
+    status: &ToolStatus,
+    now: Instant,
+) -> (&'static str, Color) {
+    match status {
+        ToolStatus::Success { .. } => {
+            let flash = app
+                .active_session()
+                .and_then(|s| s.tool_completed_at.get(tool_id))
+                .map(|at| at.elapsed())
+                .filter(|e| *e < animation::TOOL_FLASH_DUR);
+            let color = match flash {
+                Some(elapsed) => {
+                    let t = elapsed.as_secs_f32() / animation::TOOL_FLASH_DUR.as_secs_f32();
+                    let bright = lerp_rgb(theme.success, Color::White, 0.75);
+                    lerp_rgb(bright, theme.success, t)
+                }
+                None => theme.success,
+            };
+            ("✓", color)
+        }
+        ToolStatus::Error { .. } => ("✗", theme.error),
+        ToolStatus::Running { .. } => {
+            let t = now.saturating_duration_since(app.anim_epoch).as_secs_f32();
+            let s = animation::pulse(t, animation::TOOL_PULSE_PERIOD_SECS);
+            // P3 — rotate a 4-glyph half-circle spinner (150ms step) so
+            // the running state is unmistakable; brightness still pulses
+            // with the warning color, now with a deeper swing (0.75) so
+            // it actually reads against the chat background.
+            let step = (now
+                .saturating_duration_since(app.anim_epoch)
+                .as_millis()
+                / animation::TOOL_SPINNER_STEP_MS as u128) as usize
+                % animation::TOOL_SPINNER.len();
+            (
+                animation::TOOL_SPINNER[step],
+                lerp_rgb(theme.warning, theme.bg, s * 0.75),
+            )
+        }
+        ToolStatus::AwaitingApproval => ("?", theme.warning),
+        ToolStatus::Rejected => ("✕", theme.error),
+        ToolStatus::Pending => ("○", theme.fg_dim),
     }
 }
 
@@ -125,6 +182,7 @@ fn build_message_lines(
         collapsed_compaction,
         inner,
         base_y,
+        now,
     } = input;
     let mut current_y: u16 = 0;
 
@@ -262,14 +320,8 @@ fn build_message_lines(
                 .map(|tt| tt.icon().to_string())
                 .unwrap_or_else(|| "⚙".to_string());
 
-            let (status_icon, status_color) = match &tool.status {
-                ToolStatus::Success { .. } => ("✓", theme.success),
-                ToolStatus::Error { .. } => ("✗", theme.error),
-                ToolStatus::Running { .. } => ("◐", theme.warning),
-                ToolStatus::AwaitingApproval => ("?", theme.warning),
-                ToolStatus::Rejected => ("✕", theme.error),
-                ToolStatus::Pending => ("○", theme.fg_dim),
-            };
+            let (status_icon, status_color) =
+                tool_status_display(app, theme, &tool.id, &tool.status, now);
 
             // Build tool header based on type
             let mut header_spans: Vec<Span> = vec![
@@ -679,6 +731,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
 
     let mut pending_clickables: Vec<PendingClickable> = Vec::new();
     let frame_count = app.frame_count;
+    let now = Instant::now();
     let approval_selected = app.approval_selected;
     let deny_input = app.deny_input.clone();
     let deny_input_cursor = app.deny_input_cursor;
@@ -736,6 +789,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     collapsed_compaction,
                     inner,
                     base_y: msg_start_y,
+                    now,
                 };
                 let mut scratch: Vec<Line<'static>> = Vec::new();
                 let mut scratch_clicks: Vec<PendingClickable> = Vec::new();
@@ -759,6 +813,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 collapsed_compaction,
                 inner,
                 base_y: msg_start_y,
+                now,
             };
             let mut scratch: Vec<Line<'static>> = Vec::new();
             let mut scratch_clicks: Vec<PendingClickable> = Vec::new();
@@ -807,15 +862,28 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 )));
                 current_y += 1;
             }
-            lines.push(Line::from(vec![
-                Span::styled("◆ ", Style::default().fg(theme.accent)),
-                Span::styled(
-                    tr!(app, "blazer-label"),
+            // Streaming "◆ Blazer" label with shimmer: a brightness window
+            // sweeps the text left→right on a loop while the response is
+            // generating (time-based, see tui/animation.rs).
+            let label = tr!(app, "blazer-label");
+            let label_chars: Vec<char> = label.chars().collect();
+            let sweep_pos = animation::looping_sweep_pos(
+                label_chars.len(),
+                animation::SHIMMER_WINDOW,
+                now.saturating_duration_since(app.anim_epoch).as_millis() as u64,
+                animation::SHIMMER_PERIOD_MS,
+            );
+            let mut label_spans = vec![Span::styled("◆ ", Style::default().fg(theme.accent))];
+            for (i, ch) in label_chars.iter().enumerate() {
+                let h = animation::sweep_highlight(i, sweep_pos, animation::SHIMMER_WINDOW);
+                label_spans.push(Span::styled(
+                    ch.to_string(),
                     Style::default()
-                        .fg(theme.accent)
+                        .fg(lerp_rgb(theme.accent, Color::White, h * 0.85))
                         .add_modifier(Modifier::BOLD),
-                ),
-            ]));
+                ));
+            }
+            lines.push(Line::from(label_spans));
             current_y += 1;
 
             if show_thinking && !stream.thinking.is_empty() {
@@ -857,14 +925,8 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 let tool_icon_str = ToolType::from_name(&tool.tool_name)
                     .map(|tt| tt.icon().to_string())
                     .unwrap_or_else(|| "⚙".to_string());
-                let (status_icon, status_color) = match &tool.status {
-                    ToolStatus::Success { .. } => ("✓", theme.success),
-                    ToolStatus::Error { .. } => ("✗", theme.error),
-                    ToolStatus::Running { .. } => ("◐", theme.warning),
-                    ToolStatus::AwaitingApproval => ("?", theme.warning),
-                    ToolStatus::Rejected => ("✕", theme.error),
-                    ToolStatus::Pending => ("○", theme.fg_dim),
-                };
+                let (status_icon, status_color) =
+                    tool_status_display(app, theme, &tool.id, &tool.status, now);
                 let tl = Line::from(vec![
                     Span::styled("▌ ", Style::default().fg(theme.bg_alt)),
                     Span::styled(
@@ -1273,6 +1335,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     collapsed_compaction,
                     inner,
                     base_y: layouts[i].y_offset,
+                    now,
                 };
                 let mut msg_lines: Vec<Line<'static>> = Vec::new();
                 let mut msg_clicks: Vec<PendingClickable> = Vec::new();
@@ -1341,6 +1404,12 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             } else {
                 (track_height.saturating_sub(thumb_height)) * final_scroll / max_scroll
             };
+            // P7c — hover highlight on the thumb: while the cursor is
+            // over the scrollbar column, paint the thumb with a
+            // brighter gradient stop so it reads as "grabbable".
+            let is_hovered = app
+                .hover_pos
+                .is_some_and(|(x, _)| x == scrollbar_x);
 
             // ▲ top button
             f.render_widget(
@@ -1356,7 +1425,11 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             for i in 0..track_height {
                 let is_thumb = i >= thumb_pos && i < thumb_pos + thumb_height;
                 let (sym, col) = if is_thumb {
-                    ("┃", theme.primary)
+                    if is_hovered {
+                        ("┃", crate::tui::theme::lerp_rgb(theme.primary, theme.secondary, 0.5))
+                    } else {
+                        ("┃", theme.primary)
+                    }
                 } else {
                     ("│", theme.bg_alt)
                 };
@@ -1365,6 +1438,20 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     Rect::new(scrollbar_x, area.y + 1 + i as u16, 1, 1),
                 );
             }
+            // P7c — register the thumb as a clickable region so the
+            // mouse Down arm can start a drag. The full thumb height
+            // is one rect (the start handler ignores the click offset;
+            // it just grabs the thumb).
+            let thumb_rect = Rect::new(
+                scrollbar_x,
+                area.y + 1 + thumb_pos as u16,
+                1,
+                thumb_height as u16,
+            );
+            app.clickable_regions.push(ClickableRegion {
+                rect: thumb_rect,
+                action: ClickAction::StartScrollbarDrag(0),
+            });
         }
     }
 }
@@ -1481,6 +1568,164 @@ pub fn render_subagent_cards(
             f.render_widget(content, inner);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// P12d — full-range selection copy (including off-screen lines)
+// ---------------------------------------------------------------------------
+
+/// Extract the FULL text of the current content-space selection — including
+/// lines that are scrolled off the viewport. The visible-buffer extraction
+/// in `apply_selection_highlight` can only copy what's on screen; this walks
+/// the transcript rebuilding each message's lines with the SAME builder
+/// (`build_message_lines`) and the SAME wrapper (ratatui's `WordWrapper` via
+/// `Paragraph`) the render uses, so visual-line indices line up exactly with
+/// the selection endpoints. One-shot cost per copy, bounded per message.
+///
+/// Caveat: selection columns are CELL offsets; we slice by chars, so wide
+/// glyphs (emoji, CJK) near the selection edges may be off by a char.
+/// Windowed-render note: this intentionally sits behind one function — when
+/// `feat/tui-windowed-render` lands, only this needs to read from its
+/// measuring pass instead of rebuilding.
+pub(crate) fn selected_transcript_text(app: &App) -> Option<String> {
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let (anchor, focus) = (
+        app.selection_anchor.as_ref()?,
+        app.selection_focus.as_ref()?,
+    );
+    if anchor == focus {
+        return None;
+    }
+    let (start, end) = if (anchor.content_line, anchor.col) <= (focus.content_line, focus.col) {
+        (anchor, focus)
+    } else {
+        (focus, anchor)
+    };
+    let session = app.sessions.get(&anchor.session_id)?;
+    let inner = app.selectable_chat_area?;
+    if inner.width == 0 {
+        return None;
+    }
+    let width = inner.width;
+    let theme = &app.theme;
+    let now = Instant::now();
+
+    let mut out: Vec<String> = Vec::new();
+    let mut y: usize = 0;
+    for (msg_idx, msg) in session.messages.iter().enumerate() {
+        if y > end.content_line {
+            break;
+        }
+        // Separator visual row between messages (mirrors Pass 1's
+        // `current_y += 1` in render_chat_area).
+        if msg_idx > 0 {
+            if y >= start.content_line {
+                push_selection_row(&mut out, "", start, end, y);
+            }
+            y += 1;
+        }
+
+        let input = MessageRenderInput {
+            app,
+            theme,
+            msg,
+            show_thinking: session.show_thinking,
+            collapsed_thinking: &session.collapsed_thinking,
+            collapsed_tools: &session.collapsed_tools,
+            collapsed_compaction: &session.collapsed_compaction,
+            inner,
+            base_y: 0,
+            now,
+        };
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let mut scratch_clicks: Vec<PendingClickable> = Vec::new();
+        build_message_lines(input, &mut lines, &mut scratch_clicks);
+        let rows = Paragraph::new(lines.clone())
+            .wrap(Wrap { trim: false })
+            .line_count(width);
+        if rows == 0 {
+            continue;
+        }
+
+        if y + rows > start.content_line && y <= end.content_line {
+            // Render this message's lines into an off-screen buffer so the
+            // WordWrapper itself decides the visual rows (single source of
+            // truth), then read the rows back as plain text.
+            let backend = TestBackend::new(width, rows as u16);
+            let mut terminal = Terminal::new(backend).ok()?;
+            terminal
+                .draw(|f| {
+                    f.render_widget(
+                        Paragraph::new(lines).wrap(Wrap { trim: false }),
+                        f.area(),
+                    );
+                })
+                .ok()?;
+            let buf = terminal.backend().buffer().clone();
+            for i in 0..rows {
+                let line_no = y + i;
+                if line_no < start.content_line || line_no > end.content_line {
+                    continue;
+                }
+                let mut row_text = String::new();
+                for col in 0..width {
+                    let sym = buf[(col, i as u16)].symbol();
+                    row_text.push_str(if sym.is_empty() || sym == "\0" { " " } else { sym });
+                }
+                push_selection_row(&mut out, row_text.trim_end(), start, end, line_no);
+            }
+        }
+        y += rows;
+    }
+
+    if out.is_empty() {
+        return None;
+    }
+    // Trim leading/trailing blank rows (same cleanup as the visible path).
+    while out.first().is_some_and(|l: &String| l.is_empty()) {
+        out.remove(0);
+    }
+    while out.last().is_some_and(|l: &String| l.is_empty()) {
+        out.pop();
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(out.join("\n"))
+}
+
+/// Push one visual row into the selection output, applying the column
+/// trims of the first/last selected lines.
+fn push_selection_row(
+    out: &mut Vec<String>,
+    row: &str,
+    start: &crate::tui::models::SelectionPoint,
+    end: &crate::tui::models::SelectionPoint,
+    line_no: usize,
+) {
+    let chars: Vec<char> = row.chars().collect();
+    let from = if line_no == start.content_line {
+        start.col as usize
+    } else {
+        0
+    };
+    let inclusive_to = if line_no == end.content_line {
+        end.col as usize
+    } else {
+        usize::MAX
+    };
+    if chars.is_empty() || from >= chars.len() {
+        out.push(String::new());
+        return;
+    }
+    let to = inclusive_to.min(chars.len() - 1);
+    if to < from {
+        out.push(String::new());
+        return;
+    }
+    let slice: String = chars[from..=to].iter().collect();
+    out.push(slice.trim_end().to_string());
 }
 
 #[cfg(test)]
@@ -1921,5 +2166,185 @@ mod scroll_bottom_tests {
             screen.contains("emergency compaction"),
             "the compaction note text must still be visible"
         );
+    }
+}
+
+#[cfg(test)]
+mod tool_pulse_tests {
+    use super::*;
+    use crate::tui::animation;
+    use crate::tui::theme::Theme;
+    use blazer_common::ToolStatus;
+    use std::time::Instant;
+
+    // P3 — the running tool spinner must visibly rotate and the color
+    // pulse must reach both extremes. Earlier the glyph was a static "◐"
+    // oscillating only 55% toward the background, which the user
+    // reported as "no se nota".
+    #[test]
+    fn running_tool_glyph_rotates_across_150ms_steps() {
+        let app = App::default();
+        let theme = Theme::default();
+        let status = ToolStatus::Running {
+            percent: 0,
+            elapsed_ms: 0,
+        };
+        let epoch = app.anim_epoch;
+
+        let t0 = epoch;
+        let t1 = epoch + std::time::Duration::from_millis(150);
+        let t2 = epoch + std::time::Duration::from_millis(300);
+        let t3 = epoch + std::time::Duration::from_millis(450);
+
+        let g0 = tool_status_display(&app, &theme, "tool", &status, t0).0;
+        let g1 = tool_status_display(&app, &theme, "tool", &status, t1).0;
+        let g2 = tool_status_display(&app, &theme, "tool", &status, t2).0;
+        let g3 = tool_status_display(&app, &theme, "tool", &status, t3).0;
+
+        // The four steps cover the four glyphs of the spinner.
+        assert!(animation::TOOL_SPINNER.contains(&g0));
+        assert!(animation::TOOL_SPINNER.contains(&g1));
+        assert!(animation::TOOL_SPINNER.contains(&g2));
+        assert!(animation::TOOL_SPINNER.contains(&g3));
+        // Adjacent 150ms steps must advance by exactly one frame.
+        let idx = |g: &str| animation::TOOL_SPINNER.iter().position(|s| *s == g).unwrap();
+        let a = idx(g0);
+        let b = idx(g1);
+        assert_eq!((b + animation::TOOL_SPINNER.len() - a)
+            % animation::TOOL_SPINNER.len(),
+            1,
+            "first step should advance by one frame: {g0:?} -> {g1:?}",
+        );
+        let c = idx(g2);
+        assert_eq!((c + animation::TOOL_SPINNER.len() - b)
+            % animation::TOOL_SPINNER.len(),
+            1,
+            "second step should advance by one frame: {g1:?} -> {g2:?}",
+        );
+        let d = idx(g3);
+        assert_eq!((d + animation::TOOL_SPINNER.len() - c)
+            % animation::TOOL_SPINNER.len(),
+            1,
+            "third step should advance by one frame: {g2:?} -> {g3:?}",
+        );
+    }
+
+    #[test]
+    fn running_tool_pulse_reaches_both_extremes() {
+        // Drive the same ToolStatus::Running at two phases of the sine
+        // pulse and check the color actually moves. The pulse is
+        //     s = sin(2π * t / period) / 2 + 1/2
+        // so s=1 at t = period/4 (peak brightness toward bg) and s=0
+        // at t = 3·period/4 (full warning color).
+        let app = App::default();
+        let theme = Theme::default();
+        let status = ToolStatus::Running {
+            percent: 0,
+            elapsed_ms: 0,
+        };
+        let period_ms = (animation::TOOL_PULSE_PERIOD_SECS * 1000.0) as u64;
+        let at_s0 = app.anim_epoch + std::time::Duration::from_millis(period_ms * 3 / 4);
+        let at_s1 = app.anim_epoch + std::time::Duration::from_millis(period_ms / 4);
+        let c_s0 = tool_status_display(&app, &theme, "tool", &status, at_s0).1;
+        let c_s1 = tool_status_display(&app, &theme, "tool", &status, at_s1).1;
+        // The peak color is lerped 75% toward the background, the
+        // trough color stays at full warning. The two must differ.
+        assert_ne!(
+            c_s0, c_s1,
+            "pulse must move the color between s=0 and s=1"
+        );
+    }
+}
+
+#[cfg(test)]
+mod selection_copy_tests {
+    use super::*;
+    use crate::tui::models::SelectionPoint;
+    use blazer_common::{ChatMessage, MessageRole};
+
+    fn app_with_marked_messages() -> App {
+        let mut app = App::default();
+        // Small viewport: most of the transcript is OFF-SCREEN. The whole
+        // point of P12d is that copying still gets everything.
+        app.selectable_chat_area = Some(Rect::new(0, 0, 80, 5));
+        let sid = app.active_session_id.clone().unwrap();
+        let s = app.active_session_mut().unwrap();
+        for i in 0..6 {
+            s.messages.push(ChatMessage {
+                id: format!("m{i}"),
+                role: if i % 2 == 0 {
+                    MessageRole::User
+                } else {
+                    MessageRole::Assistant
+                },
+                content: format!("MARKER-{i} some content to copy"),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                timestamp: chrono::Utc::now(),
+            });
+        }
+        // Select from the very top to way past the end.
+        app.selection_anchor = Some(SelectionPoint {
+            session_id: sid.clone(),
+            content_line: 0,
+            col: 0,
+        });
+        app.selection_focus = Some(SelectionPoint {
+            session_id: sid,
+            content_line: 10_000,
+            col: 79,
+        });
+        app
+    }
+
+    #[test]
+    fn copy_covers_lines_beyond_the_viewport() {
+        let app = app_with_marked_messages();
+        let text = selected_transcript_text(&app).expect("selection text");
+        for i in 0..6 {
+            assert!(
+                text.contains(&format!("MARKER-{i}")),
+                "full-range copy must include MARKER-{i} even though the viewport is 5 rows"
+            );
+        }
+        // And it must be longer than what a 5-row viewport could ever hold.
+        assert!(
+            text.lines().count() > 5,
+            "expected more lines than the viewport height, got {}",
+            text.lines().count()
+        );
+    }
+
+    #[test]
+    fn push_selection_row_applies_column_trims() {
+        let start = SelectionPoint {
+            session_id: "s".into(),
+            content_line: 3,
+            col: 2,
+        };
+        let end = SelectionPoint {
+            session_id: "s".into(),
+            content_line: 5,
+            col: 4,
+        };
+        let mut out = Vec::new();
+        push_selection_row(&mut out, "before", &start, &end, 2); // before range: untouched full
+        push_selection_row(&mut out, "abcdef", &start, &end, 3); // first line: col 2..
+        push_selection_row(&mut out, "abcdef", &start, &end, 4); // middle: full
+        push_selection_row(&mut out, "abcdef", &start, &end, 5); // last line: ..=4
+        assert_eq!(out, vec!["before", "cdef", "abcdef", "abcde"]);
+    }
+
+    #[test]
+    fn selection_from_pinned_bottom_session_works() {
+        // P12a regression: the pin sentinel never leaks into the extractor.
+        let mut app = app_with_marked_messages();
+        if let Some(s) = app.active_session_mut() {
+            s.scroll_offset = usize::MAX;
+        }
+        let text = selected_transcript_text(&app).expect("selection text");
+        assert!(text.contains("MARKER-0"));
+        assert!(text.contains("MARKER-5"));
     }
 }

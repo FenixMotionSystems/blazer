@@ -36,6 +36,23 @@ pub enum AppModal {
     },
     Sync(crate::tui::app_sync_modal::SyncModal),
     Help(HelpModal),
+    ThemePicker(ThemePickerModal),
+}
+
+/// P13 — theme picker with live preview. Themes themselves live in
+/// `app.available_themes` (this only tracks list state); the picker
+/// previews the theme under the cursor as you move, persists on Enter,
+/// and restores `original_theme_name` on Esc.
+#[derive(Clone)]
+pub struct ThemePickerModal {
+    pub title: String,
+    pub subtitle: String,
+    pub filtered_indices: Vec<usize>,
+    pub filter: String,
+    pub regex_error: Option<String>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub original_theme_name: String,
 }
 
 /// One field in the custom provider form. Order here defines Tab traversal.
@@ -1379,6 +1396,101 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 Line::from(name.as_str())
             };
             ListItem::new(line).style(row_style)
+        })
+        .collect();
+
+    let mut state = ListState::default().with_selected(Some(modal.selected));
+    f.render_stateful_widget(List::new(items), chunks[2], &mut state);
+}
+
+/// P13 — theme picker: same layout as the model picker (Clear + rounded
+/// border + filter + list) but each row shows palette swatches and the
+/// selection live-previews the theme (handled in app_theme.rs).
+pub fn render_theme_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
+    let area = centered_rect(60, 60, f.area());
+    app.modal_rendered_area = Some(area);
+
+    let modal = match app.modal.as_mut() {
+        Some(AppModal::ThemePicker(m)) => m,
+        _ => return,
+    };
+
+    f.render_widget(Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(format!(" {} ", modal.title))
+        .border_style(Style::default().fg(theme.primary));
+    f.render_widget(block, area);
+
+    let inner = area.inner(ratatui::layout::Margin {
+        vertical: 1,
+        horizontal: 1,
+    });
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // Subtitle
+            Constraint::Length(3), // Filter
+            Constraint::Min(0),    // List
+        ])
+        .split(inner);
+
+    f.render_widget(
+        Paragraph::new(modal.subtitle.clone()).style(Style::default().fg(theme.fg_dim)),
+        chunks[0],
+    );
+
+    let filter_style = if modal.regex_error.is_some() {
+        Style::default().fg(theme.error)
+    } else {
+        Style::default().fg(theme.primary)
+    };
+    f.render_widget(
+        Paragraph::new(modal.filter.clone())
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Filtrar ")
+                    .border_style(filter_style),
+            )
+            .style(Style::default().fg(theme.fg)),
+        chunks[1],
+    );
+
+    let items: Vec<ListItem> = modal
+        .filtered_indices
+        .iter()
+        .enumerate()
+        .map(|(i, &idx)| {
+            let (name, swatch_theme) = app
+                .available_themes
+                .get(idx)
+                .map(|(n, t)| (n.clone(), t.clone()))
+                .unwrap_or_default();
+            let is_selected = i == modal.selected;
+            let row_style = if is_selected {
+                Style::default().bg(theme.primary).fg(theme.bg)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            // Palette swatches: six blocks showing the theme's key colors,
+            // so each row reads as its own theme without applying it.
+            let swatches: Vec<Span> = [
+                swatch_theme.primary,
+                swatch_theme.secondary,
+                swatch_theme.accent,
+                swatch_theme.success,
+                swatch_theme.warning,
+                swatch_theme.error,
+            ]
+            .iter()
+            .map(|c| Span::styled("■".to_string(), Style::default().fg(*c)))
+            .collect();
+            let mut spans = vec![Span::styled(format!(" {name:<18}"), row_style), Span::raw(" ")];
+            spans.extend(swatches);
+            ListItem::new(Line::from(spans)).style(row_style)
         })
         .collect();
 

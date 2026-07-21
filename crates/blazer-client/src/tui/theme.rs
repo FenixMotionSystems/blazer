@@ -1,5 +1,24 @@
 use ratatui::style::Color;
 
+/// Linear interpolation between two RGB colors; `t` is clamped to [0, 1].
+/// Non-RGB pairs fall back to the nearest endpoint. Pure — unit-tested.
+pub fn lerp_rgb(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    match (a, b) {
+        (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
+            let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+            Color::Rgb(lerp(r1, r2), lerp(g1, g2), lerp(b1, b2))
+        }
+        _ => {
+            if t < 0.5 {
+                a
+            } else {
+                b
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub struct Theme {
@@ -38,6 +57,12 @@ pub struct Theme {
     pub diff_added: Color,
     pub diff_removed: Color,
     pub diff_modified: Color,
+
+    // UI chrome
+    /// Background for text selection (mouse drag + input selection).
+    pub selection: Color,
+    /// Block cursor background in the input area.
+    pub cursor: Color,
 }
 
 impl Default for Theme {
@@ -84,14 +109,402 @@ impl Theme {
             diff_added: Color::Rgb(166, 227, 161),    // Green
             diff_removed: Color::Rgb(243, 139, 168),  // Red
             diff_modified: Color::Rgb(249, 226, 175), // Yellow
+
+            // UI chrome
+            selection: Color::Rgb(137, 180, 250), // Blue (same as primary)
+            cursor: Color::Rgb(245, 224, 220),    // Rosewater
         }
     }
 
-    #[allow(dead_code)]
+    /// Parse a theme from TOML text. Starts from the hardcoded default and
+    /// overrides only the fields the file declares, so partial theme files are
+    /// valid. Unknown sections/keys (e.g. `[syntax]`, `user_text`) are ignored.
+    /// Returns an error on malformed TOML or invalid color strings — callers
+    /// fall back to `Theme::default()`.
+    pub fn load_from_str(content: &str) -> anyhow::Result<Self> {
+        let file: ThemeFile = toml::from_str(content)?;
+        let mut theme = Self::default();
+        if let Some(base) = file.base {
+            apply(&mut theme.bg, base.bg)?;
+            apply(&mut theme.bg_alt, base.bg_alt)?;
+            apply(&mut theme.bg_darker, base.bg_darker)?;
+            apply(&mut theme.fg, base.fg)?;
+            apply(&mut theme.fg_dim, base.fg_dim)?;
+        }
+        if let Some(accents) = file.accents {
+            apply(&mut theme.primary, accents.primary)?;
+            apply(&mut theme.secondary, accents.secondary)?;
+            apply(&mut theme.accent, accents.accent)?;
+        }
+        if let Some(semantic) = file.semantic {
+            apply(&mut theme.success, semantic.success)?;
+            apply(&mut theme.warning, semantic.warning)?;
+            apply(&mut theme.error, semantic.error)?;
+            apply(&mut theme.info, semantic.info)?;
+        }
+        if let Some(messages) = file.messages {
+            apply(&mut theme.user_bubble_bg, messages.user_bubble_bg)?;
+            apply(&mut theme.user_bubble_border, messages.user_bubble_border)?;
+            apply(&mut theme.assistant_bubble_bg, messages.assistant_bubble_bg)?;
+            apply(
+                &mut theme.assistant_bubble_border,
+                messages.assistant_bubble_border,
+            )?;
+            apply(&mut theme.tool_bubble_bg, messages.tool_bubble_bg)?;
+            apply(&mut theme.tool_bubble_border, messages.tool_bubble_border)?;
+            apply(&mut theme.thinking_bg, messages.thinking_bg)?;
+            apply(&mut theme.thinking_border, messages.thinking_border)?;
+            apply(&mut theme.thinking_text, messages.thinking_text)?;
+        }
+        if let Some(diff) = file.diff {
+            apply(&mut theme.diff_added, diff.added)?;
+            apply(&mut theme.diff_removed, diff.removed)?;
+            apply(&mut theme.diff_modified, diff.modified)?;
+        }
+        if let Some(ui) = file.ui {
+            apply(&mut theme.selection, ui.selection)?;
+            apply(&mut theme.cursor, ui.cursor)?;
+        }
+        Ok(theme)
+    }
+
     pub fn load_from_toml(path: &std::path::Path) -> anyhow::Result<Self> {
-        let _content = std::fs::read_to_string(path)?;
-        // TODO: Parse TOML and convert to Theme
-        // For now, return default
-        Ok(Self::default())
+        let content = std::fs::read_to_string(path)?;
+        Self::load_from_str(&content)
+    }
+
+    /// Load every `*.toml` in `dir` as a named theme (name = file stem),
+    /// sorted by name. Files that fail to parse are skipped with a warning so
+    /// one broken theme never blocks the rest.
+    pub fn load_dir(dir: &std::path::Path) -> Vec<(String, Theme)> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut themes: Vec<(String, Theme)> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "toml"))
+            .filter_map(|p| {
+                let name = p.file_stem()?.to_string_lossy().into_owned();
+                match Self::load_from_toml(&p) {
+                    Ok(theme) => Some((name, theme)),
+                    Err(e) => {
+                        tracing::warn!(path = %p.display(), error = %e, "skipping broken theme file");
+                        None
+                    }
+                }
+            })
+            .collect();
+        themes.sort_by(|a, b| a.0.cmp(&b.0));
+        themes
+    }
+
+    /// The full theme catalog: the EMBEDDED shipped themes plus whatever a
+    /// real `themes/` dir provides (disk entries win on name conflicts, so
+    /// users can override a shipped theme or add their own). Sorted by name.
+    /// Never empty: the embedded set always parses (covered by tests).
+    pub fn catalog(dir: Option<&std::path::Path>) -> Vec<(String, Theme)> {
+        let mut themes: Vec<(String, Theme)> = EMBEDDED_THEMES
+            .iter()
+            .filter_map(|(name, src)| match Self::load_from_str(src) {
+                Ok(theme) => Some(((*name).to_string(), theme)),
+                Err(e) => {
+                    tracing::warn!(theme = %name, error = %e, "embedded theme failed to parse");
+                    None
+                }
+            })
+            .collect();
+        if let Some(dir) = dir {
+            for (name, theme) in Self::load_dir(dir) {
+                match themes.iter_mut().find(|(n, _)| *n == name) {
+                    Some(slot) => *slot = (name, theme),
+                    None => themes.push((name, theme)),
+                }
+            }
+        }
+        themes.sort_by(|a, b| a.0.cmp(&b.0));
+        themes
+    }
+}
+
+/// Themes shipped INSIDE the binary: the TUI is often launched from a
+/// directory with no `themes/` folder anywhere above it (the loader walks
+/// up from cwd), which left `available_themes` empty and `/theme` broken
+/// ("Tema desconocido: -"). Embedding the shipped set guarantees the picker
+/// always works; `Theme::catalog` lets a real `themes/` dir override or
+/// extend these by name.
+pub(crate) const EMBEDDED_THEMES: &[(&str, &str)] = &[
+    ("default", include_str!("../../../../themes/default.toml")),
+    ("latte", include_str!("../../../../themes/latte.toml")),
+    ("tokyo-night", include_str!("../../../../themes/tokyo-night.toml")),
+    ("gruvbox-dark", include_str!("../../../../themes/gruvbox-dark.toml")),
+    ("dracula", include_str!("../../../../themes/dracula.toml")),
+    ("nord", include_str!("../../../../themes/nord.toml")),
+    ("catppuccin-frappe", include_str!("../../../../themes/catppuccin-frappe.toml")),
+    ("catppuccin-macchiato", include_str!("../../../../themes/catppuccin-macchiato.toml")),
+    ("rose-pine", include_str!("../../../../themes/rose-pine.toml")),
+    ("rose-pine-dawn", include_str!("../../../../themes/rose-pine-dawn.toml")),
+    ("kanagawa", include_str!("../../../../themes/kanagawa.toml")),
+];
+
+/// Parse `#rrggbb` into an RGB color.
+fn parse_hex_color(s: &str) -> Option<Color> {
+    let hex = s.trim().strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(Color::Rgb(r, g, b))
+}
+
+/// Override `field` when the theme file provides a value; an unparsable color
+/// fails the whole file so typos are surfaced instead of silently ignored.
+fn apply(field: &mut Color, value: Option<String>) -> anyhow::Result<()> {
+    if let Some(v) = value {
+        *field = parse_hex_color(&v)
+            .ok_or_else(|| anyhow::anyhow!("invalid color {:?} (expected #rrggbb)", v))?;
+    }
+    Ok(())
+}
+
+// Sections mirror themes/default.toml; every key is optional and unknown keys
+// are ignored, so theme files may declare colors the app does not consume yet.
+#[derive(serde::Deserialize)]
+struct ThemeFile {
+    base: Option<BaseSection>,
+    accents: Option<AccentsSection>,
+    semantic: Option<SemanticSection>,
+    messages: Option<MessagesSection>,
+    diff: Option<DiffSection>,
+    ui: Option<UiSection>,
+}
+
+#[derive(serde::Deserialize)]
+struct BaseSection {
+    bg: Option<String>,
+    bg_alt: Option<String>,
+    bg_darker: Option<String>,
+    fg: Option<String>,
+    fg_dim: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct AccentsSection {
+    primary: Option<String>,
+    secondary: Option<String>,
+    accent: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct SemanticSection {
+    success: Option<String>,
+    warning: Option<String>,
+    error: Option<String>,
+    info: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct MessagesSection {
+    user_bubble_bg: Option<String>,
+    user_bubble_border: Option<String>,
+    assistant_bubble_bg: Option<String>,
+    assistant_bubble_border: Option<String>,
+    tool_bubble_bg: Option<String>,
+    tool_bubble_border: Option<String>,
+    thinking_bg: Option<String>,
+    thinking_border: Option<String>,
+    thinking_text: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct DiffSection {
+    added: Option<String>,
+    removed: Option<String>,
+    modified: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct UiSection {
+    selection: Option<String>,
+    cursor: Option<String>,
+}
+
+#[cfg(test)]
+mod theme_toml_tests {
+    use super::Theme;
+    use ratatui::style::Color;
+
+    /// Repo `themes/` dir, relative to the crate manifest.
+    fn themes_dir() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes")
+    }
+
+    #[test]
+    fn default_theme_file_parses_and_matches_hardcoded_default() {
+        let theme = Theme::load_from_toml(&themes_dir().join("default.toml"))
+            .expect("default.toml must parse");
+        assert_eq!(theme.bg, Color::Rgb(30, 30, 46));
+        assert_eq!(theme.fg, Color::Rgb(205, 214, 244));
+        assert_eq!(theme.primary, Color::Rgb(137, 180, 250));
+        assert_eq!(theme.success, Color::Rgb(166, 227, 161));
+        assert_eq!(theme.diff_removed, Color::Rgb(243, 139, 168));
+        assert_eq!(theme.selection, Color::Rgb(137, 180, 250));
+        assert_eq!(theme.cursor, Color::Rgb(245, 224, 220));
+        // The shipped default must reproduce the hardcoded fallback exactly.
+        assert_eq!(format!("{theme:?}"), format!("{:?}", Theme::default()));
+    }
+
+    #[test]
+    fn every_embedded_theme_parses_and_catalog_is_never_empty() {
+        // The embedded set is the guarantee that `/theme` works from any cwd.
+        let catalog = Theme::catalog(None);
+        assert_eq!(
+            catalog.len(),
+            super::EMBEDDED_THEMES.len(),
+            "every embedded theme must parse"
+        );
+        assert!(catalog.iter().any(|(n, _)| n == "default"));
+        assert!(catalog.windows(2).all(|w| w[0].0 < w[1].0), "sorted by name");
+    }
+
+    #[test]
+    fn catalog_dir_entries_override_embedded_by_name() {
+        // A user theme with the same name as a shipped one must WIN.
+        let dir = std::env::temp_dir().join(format!("blazer-theme-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let custom = Theme::default();
+        let mut custom_bg = custom;
+        custom_bg.bg = Color::Rgb(1, 2, 3);
+        let toml_src = "[base]\nbg = \"#010203\"\n";
+        std::fs::write(dir.join("default.toml"), toml_src).unwrap();
+        std::fs::write(dir.join("mi-tema.toml"), toml_src).unwrap();
+
+        let catalog = Theme::catalog(Some(&dir));
+        let default_entry = catalog.iter().find(|(n, _)| n == "default").unwrap();
+        assert_eq!(
+            default_entry.1.bg,
+            Color::Rgb(1, 2, 3),
+            "on-disk default overrides the embedded default"
+        );
+        assert!(
+            catalog.iter().any(|(n, _)| n == "mi-tema"),
+            "on-disk-only themes are added"
+        );
+        assert!(
+            catalog.iter().any(|(n, _)| n == "latte"),
+            "embedded themes survive alongside disk themes"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_shipped_theme_parses() {
+        let themes = Theme::load_dir(&themes_dir());
+        let names: Vec<&str> = themes.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"default"), "missing default: {names:?}");
+        assert!(names.contains(&"latte"), "missing latte: {names:?}");
+        assert!(
+            names.contains(&"tokyo-night"),
+            "missing tokyo-night: {names:?}"
+        );
+        // P6 — the batch 4 theme lineup: 10 total (default + 9 alternates).
+        for required in [
+            "gruvbox-dark",
+            "dracula",
+            "nord",
+            "catppuccin-frappe",
+            "catppuccin-macchiato",
+            "rose-pine",
+            "rose-pine-dawn",
+            "kanagawa",
+        ] {
+            assert!(
+                names.contains(&required),
+                "missing required theme: {required}; have {names:?}"
+            );
+        }
+        assert!(
+            names.len() >= 10,
+            "expected at least 10 shipped themes, got {}: {names:?}",
+            names.len()
+        );
+        // Latte is the light theme: its bg must be brighter than its fg.
+        let (_, latte) = themes.iter().find(|(n, _)| n == "latte").unwrap();
+        match (latte.bg, latte.fg) {
+            (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
+                assert!((r1 as u16 + g1 as u16 + b1 as u16) > (r2 as u16 + g2 as u16 + b2 as u16));
+            }
+            _ => panic!("latte colors must be RGB"),
+        }
+        // The other light theme is rose-pine-dawn: same rule.
+        let (_, dawn) = themes.iter().find(|(n, _)| n == "rose-pine-dawn").unwrap();
+        match (dawn.bg, dawn.fg) {
+            (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
+                assert!((r1 as u16 + g1 as u16 + b1 as u16) > (r2 as u16 + g2 as u16 + b2 as u16));
+            }
+            _ => panic!("rose-pine-dawn colors must be RGB"),
+        }
+    }
+
+    #[test]
+    fn partial_toml_overrides_only_declared_fields() {
+        let theme = Theme::load_from_str("[base]\nbg = \"#000000\"\n").expect("partial parses");
+        assert_eq!(theme.bg, Color::Rgb(0, 0, 0));
+        assert_eq!(theme.fg, Theme::default().fg);
+        assert_eq!(theme.primary, Theme::default().primary);
+    }
+
+    #[test]
+    fn unknown_sections_and_keys_are_ignored() {
+        let toml = "[syntax]\nkeyword = \"#cba6f7\"\n[messages]\nuser_text = \"#11111b\"\n";
+        Theme::load_from_str(toml).expect("extra keys must not fail parsing");
+    }
+
+    #[test]
+    fn malformed_toml_errors_so_caller_can_fallback() {
+        assert!(Theme::load_from_str("this is [not toml").is_err());
+    }
+
+    #[test]
+    fn invalid_color_errors_so_caller_can_fallback() {
+        assert!(Theme::load_from_str("[base]\nbg = \"blue\"\n").is_err());
+        assert!(Theme::load_from_str("[base]\nbg = \"#12345\"\n").is_err());
+    }
+
+    #[test]
+    fn missing_file_errors() {
+        assert!(Theme::load_from_toml(std::path::Path::new("/nonexistent/theme.toml")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod lerp_rgb_tests {
+    use super::lerp_rgb;
+    use ratatui::style::Color;
+
+    #[test]
+    fn endpoints_are_exact() {
+        let a = Color::Rgb(137, 180, 250);
+        let b = Color::Rgb(180, 190, 254);
+        assert_eq!(lerp_rgb(a, b, 0.0), a);
+        assert_eq!(lerp_rgb(a, b, 1.0), b);
+    }
+
+    #[test]
+    fn midpoint_interpolates_each_channel() {
+        assert_eq!(
+            lerp_rgb(Color::Rgb(0, 0, 0), Color::Rgb(100, 200, 255), 0.5),
+            Color::Rgb(50, 100, 128)
+        );
+    }
+
+    #[test]
+    fn t_is_clamped_outside_unit_range() {
+        let a = Color::Rgb(1, 2, 3);
+        let b = Color::Rgb(4, 5, 6);
+        assert_eq!(lerp_rgb(a, b, -1.0), a);
+        assert_eq!(lerp_rgb(a, b, 2.0), b);
     }
 }

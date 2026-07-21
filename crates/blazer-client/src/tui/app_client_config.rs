@@ -61,6 +61,7 @@ These extras are additive. Prefer local tools for all file and workspace operati
                     model_output_tokens: BTreeMap::new(),
                 }),
                 workspace: None,
+                ui: None,
             }
         };
         Ok((path, config))
