@@ -194,6 +194,13 @@ async fn main() -> Result<()> {
         tui::run_app(&mut terminal, resume_session_id).await
     };
 
+    // Close any live swarm members / async subagents so their parked
+    // spawn_blocking threads exit. A multi-thread tokio runtime waits for
+    // blocking threads on drop, so without this the process hangs after the
+    // teardown below (the double-Ctrl+C "stays on the resume line" hang).
+    // Done BEFORE the terminal teardown so even a teardown error can't hang.
+    blazer_core::swarm_registry::close_all_sessions();
+
     // Restore terminal
     disable_raw_mode()?;
     if keyboard_enhancement_supported {
@@ -217,5 +224,11 @@ async fn main() -> Result<()> {
         Err(err) => eprintln!("Error: {:?}", err),
     }
 
-    Ok(())
+    // Backstop: the terminal is restored and sessions flush per-append, so exit
+    // now rather than returning into the tokio runtime drop — which would block
+    // on any remaining spawn_blocking thread we didn't account for. Standard
+    // pattern for TUIs with background work; guarantees the process terminates.
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    std::process::exit(0);
 }

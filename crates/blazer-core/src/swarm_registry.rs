@@ -355,6 +355,22 @@ pub fn registry_for_session(session_id: &str) -> Arc<SwarmRegistry> {
         .clone()
 }
 
+/// Close every live member across ALL session registries: cancel their tokens
+/// and empty the maps. Call this on app shutdown — swarm members / async
+/// subagents run their live-idle loop on `spawn_blocking` threads parked on the
+/// injection channel, and a multi-thread tokio runtime WAITS for those blocking
+/// threads when it drops. Without closing them first, exiting the TUI hangs
+/// after printing the resume line (the double-Ctrl+C "no vuelve al prompt" bug).
+/// Registry ENTRIES are kept (Arc identity preserved); only their members are
+/// closed. Returns how many members were closed.
+pub fn close_all_sessions() -> usize {
+    let Some(lock) = SESSION_REGISTRIES.get() else {
+        return 0;
+    };
+    let registries = lock.lock().unwrap_or_else(|e| e.into_inner());
+    registries.values().map(|registry| registry.close_all()).sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,6 +507,31 @@ mod tests {
         reg.remove_pending_wake("never-parked");
         assert_eq!(reg.drain_pending_wakes(), vec!["wake-2"]);
         assert!(reg.drain_pending_wakes().is_empty(), "drain leaves it empty");
+    }
+
+    #[test]
+    fn close_all_sessions_cancels_members_across_registries() {
+        // App-shutdown cleanup: every member of every session must be cancelled
+        // so its parked spawn_blocking thread exits and the runtime can drop
+        // (the double-Ctrl+C exit hang). Registry Arcs stay (only members die).
+        let a = registry_for_session("close-all-sessions-A-unique");
+        let b = registry_for_session("close-all-sessions-B-unique");
+        let ta = CancellationToken::new();
+        let tb = CancellationToken::new();
+        a.insert(MemberHandle::new_swarm(
+            "ma", "investigate", "x", dummy_tx(), ta.clone(), None,
+        ));
+        b.insert(MemberHandle::new_swarm(
+            "mb", "execute", "y", dummy_tx(), tb.clone(), None,
+        ));
+
+        close_all_sessions();
+
+        assert!(ta.is_cancelled(), "member of registry A must be cancelled");
+        assert!(tb.is_cancelled(), "member of registry B must be cancelled");
+        assert!(!a.is_reachable("ma") && !b.is_reachable("mb"));
+        // Registry entries survive (only their members were closed).
+        assert!(Arc::ptr_eq(&a, &registry_for_session("close-all-sessions-A-unique")));
     }
 
     #[test]
