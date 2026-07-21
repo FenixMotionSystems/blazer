@@ -576,7 +576,19 @@ impl Agent {
                 // 5. Parse tool calls
                 if tool_calls.is_empty() {
                     thinking_only_retries = 0;
+                    // Auto-persist is the PLAN role's feature, not a property of
+                    // the read-only mode. Every read-only role shares Plan mode
+                    // (investigate/explore/review), so an ungated check made an
+                    // investigate member drop an `investigate plan` file on every
+                    // toolless turn — the reported "todos escribieron un plan".
+                    // Blocking plan_write does not cover this path, so gate it on
+                    // the role. No definition = the user's own /mode plan turn,
+                    // which should still persist.
                     if self.permission_mode == PermissionMode::Plan
+                        && self
+                            .agent_definition
+                            .as_ref()
+                            .map_or(true, |d| d.name == "plan")
                         && !full_response.trim().is_empty()
                         && !user_input.trim().is_empty()
                     {
@@ -1848,6 +1860,62 @@ mod native_loop_tests {
         assert!(
             !agent.has_running_subagents(),
             "an Idle swarm member must NOT count as running"
+        );
+    }
+
+    /// THE reported bug: "todos escribieron un plan en vez de reportar". The
+    /// auto-persist below fires for ANY Plan-mode agent, and every read-only
+    /// role shares Plan mode — so an `investigate` member dropped an
+    /// `investigate plan` file on every toolless turn. It never touches
+    /// plan_write, so blocking that tool does not cover it; the gate must be
+    /// the ROLE. The `plan` role must keep persisting.
+    #[tokio::test]
+    async fn only_the_plan_role_auto_persists_a_plan_file() {
+        async fn plans_written_for(role: &str) -> usize {
+            let dir = tempfile::TempDir::new().unwrap();
+            let provider = Arc::new(ScriptedProvider::new(vec![vec![
+                StreamEvent::Token {
+                    content: "Here are my findings: relay.rs:42 drops the frame.".into(),
+                },
+                done(),
+            ]]));
+            let (event_tx, _event_rx) = mpsc::channel(64);
+            let mut agent = AgentBuilder::new()
+                .main_provider(provider)
+                .session_store_dir(dir.path().to_path_buf())
+                .session_id(format!("plan-persist-{role}"))
+                .workspace_dir(dir.path().to_path_buf())
+                .use_builtin_agent(role)
+                .build(event_tx)
+                .expect("agent builds");
+            assert_eq!(
+                agent.permission_mode,
+                PermissionMode::Plan,
+                "`{role}` must be a read-only Plan-mode role for this test to mean anything"
+            );
+            agent
+                .run_loop_from_history("what is broken in relay.rs?")
+                .await
+                .expect("turn completes");
+            std::fs::read_dir(&agent.plans_dir)
+                .map(|rd| rd.filter_map(|e| e.ok()).count())
+                .unwrap_or(0)
+        }
+
+        assert_eq!(
+            plans_written_for("investigate").await,
+            0,
+            "an investigate member must report, not drop a plan file"
+        );
+        assert_eq!(
+            plans_written_for("review").await,
+            0,
+            "a review member must report, not drop a plan file"
+        );
+        assert_eq!(
+            plans_written_for("plan").await,
+            1,
+            "the plan role is the one that legitimately persists a plan"
         );
     }
 

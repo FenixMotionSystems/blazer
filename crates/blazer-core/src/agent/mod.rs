@@ -661,7 +661,7 @@ impl Agent {
             ),
             PermissionMode::Plan => concat!(
                 "## Permission mode: read-only\n",
-                "You can inspect but not modify. Available: read_file, list_dir, grep, glob, lsp, tool_search,\n",
+                "You can inspect but not modify. Available: read_file, list_dir, grep, glob, tool_search,\n",
                 "host_capabilities, memory_index, memory_read, skill_index, skill_read. As a swarm member you also have\n",
                 "swarm_message.\n",
                 "Blocked (they will error if you try): write_file, edit_file, bash, git, workspace_exec, and every other\n",
@@ -2564,13 +2564,15 @@ impl Agent {
                         "You are now the swarm coordinator. Your responsibilities:\n",
                         "- Decompose the task into independent sub-tasks. Prefer parallel execution.\n",
                         "- Use swarm_spawn with the FULL team in ONE call (members array): one approval covers the whole batch and every member is born knowing all its siblings' session ids.\n",
-                        "- Use swarm_add later to add a late member; every living member is notified automatically.\n",
-                        "- Monitor progress via swarm_message notifications. Curate updates for the user.\n",
-                        "- Sub-agents communicate peer-to-peer via swarm_message. You receive all notifications.\n",
+                        "- Use swarm_add later to add a late member; every living member is notified automatically.\n\n",
+                        "### END YOUR TURN after launching — this is the most important rule\n",
+                        "Once swarm_spawn returns, say one short line about what you launched and STOP. Do NOT\n",
+                        "narrate waiting, do NOT poll with swarm_list, do NOT keep the turn open to 'monitor'\n",
+                        "them. Members run in the background and you are WOKEN AUTOMATICALLY when each one\n",
+                        "finishes; a turn you hold open only delays their results reaching the user.\n\n",
                         "- Members stay live after finishing a turn: message them again with sub_agent_inject, check them with swarm_list, and free them with swarm_close when done.\n",
                         "- If a sub-agent is blocked, use sub_agent_inject to redirect or inform the user.\n",
-                        "- When all sub-agents complete, synthesise findings into a single coherent summary.\n",
-                        "- Track progress explicitly: list pending / running / done agents in each response.\n\n",
+                        "- When you are woken with results, synthesise them into a single coherent summary for the user.\n",
                         "Sub-agents work in technical mode (English, terse). Translate their output for the user.\n",
                         "You are the only agent that talks to the user directly."
                     )
@@ -2638,7 +2640,7 @@ impl Agent {
     /// completions use — so it is drained at the coordinator's next iteration
     /// boundary without interrupting whatever it is doing.
     fn deliver_to_coordinator(&self, args: &serde_json::Value) -> String {
-        let Some(tx) = self.coordinator_injection_tx.as_ref() else {
+        let Some(coordinator_id) = self.coordinator_session_id.as_deref() else {
             return "swarm_message: this agent has no coordinator to report to".into();
         };
         let message = args
@@ -2652,11 +2654,29 @@ impl Agent {
         let sender_id = self.session.session_id().to_string();
         let notification = format!(
             "[swarm member {} says]\n{}",
-            &sender_id[..sender_id.len().min(8)],
+            crate::char_safe_prefix(&sender_id, 8),
             message
         );
-        if tx.send(notification).is_err() {
-            return "swarm_message: the coordinator is gone (channel closed)".into();
+
+        // Park it in the coordinator's session-scoped outbox FIRST. That store is
+        // process-global and survives the coordinator's Agent being dropped, which
+        // matters because a coordinator ENDS ITS TURN right after launching (we
+        // now tell it to) — its injection receiver dies with that turn's Agent, so
+        // the live channel is closed exactly when a background member has
+        // something to report. The run-start drain picks the message up when the
+        // coordinator next runs. Same three-tier shape as notify_member_completion.
+        let outbox = crate::swarm_registry::registry_for_session(coordinator_id);
+        outbox.push_pending_wake(notification.clone());
+
+        // Fast path: if the coordinator IS mid-turn its receiver is alive, so
+        // deliver now and drop the parked copy to avoid a double read.
+        let delivered_live = self
+            .coordinator_injection_tx
+            .as_ref()
+            .map(|tx| tx.send(notification.clone()).is_ok())
+            .unwrap_or(false);
+        if delivered_live {
+            outbox.remove_pending_wake(&notification);
         }
         "Message delivered to coordinator".into()
     }
@@ -2743,7 +2763,13 @@ impl Agent {
             "## Swarm Membership\nYou are swarm member {self_session_id} [{self_type}], spawned by coordinator {coordinator_id}.\n"
         );
         out.push_str(
-            "Your teammates (reach them with swarm_message using their exact session id):\n",
+            // Do NOT promise peer-to-peer reachability here: members are built
+            // with a private, empty SwarmRegistry (builder.rs), so resolving a
+            // SIBLING's id always fails. Route through the coordinator instead —
+            // that path is real (see deliver_to_coordinator). Listing the team is
+            // still useful context: it tells a member who else is on the job so it
+            // does not duplicate their work.
+            "Your teammates on this job (for context — send anything they need via the coordinator):\n",
         );
         for m in self.running_subagents.list() {
             if m.session_id == self_session_id {
@@ -4663,6 +4689,89 @@ mod swarm_message_to_coordinator_tests {
 
         assert_eq!(result, "Message delivered to coordinator");
         assert!(coord_rx.try_recv().is_ok());
+    }
+
+    /// The coordinator ends its turn right after launching (we now instruct it
+    /// to), so its injection receiver is dead exactly when a background member
+    /// has something to report. The message must survive that: it is parked in
+    /// the coordinator's session-scoped outbox, which outlives the Agent.
+    #[tokio::test]
+    async fn message_survives_a_coordinator_whose_turn_already_closed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let coordinator_id = "coordinator-closed-turn";
+        // A dead channel: the receiver is dropped, exactly as when the
+        // coordinator's per-turn Agent is dropped at end of turn.
+        let (dead_tx, dead_rx) = mpsc::unbounded_channel::<String>();
+        drop(dead_rx);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("member-closed-turn".into())
+            .is_subagent(true)
+            .coordinator_session_id(coordinator_id.to_string())
+            .coordinator_injection_tx(Some(dead_tx))
+            .build(event_tx)
+            .expect("agent builds");
+
+        let result = agent
+            .handle_swarm_message(&serde_json::json!({
+                "target_session_id": coordinator_id,
+                "message": "blocked: the migration needs a decision",
+            }))
+            .await;
+
+        assert_eq!(
+            result, "Message delivered to coordinator",
+            "a closed live channel must NOT be reported as a failure"
+        );
+        let parked =
+            crate::swarm_registry::registry_for_session(coordinator_id).drain_pending_wakes();
+        assert!(
+            parked.iter().any(|w| w.contains("needs a decision")),
+            "the message must be parked in the coordinator's outbox, got: {parked:?}"
+        );
+    }
+
+    /// When the coordinator IS mid-turn the live send wins and the parked copy
+    /// is removed, so the coordinator does not read the same message twice.
+    #[tokio::test]
+    async fn live_delivery_does_not_leave_a_duplicate_parked() {
+        let coordinator_id = "coordinator-live-turn";
+        let (agent, mut coord_rx, _dir) = {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (coord_tx, coord_rx) = mpsc::unbounded_channel::<String>();
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            let agent = AgentBuilder::new()
+                .main_provider(Arc::new(FakeLlmProvider {
+                    response: "ok".into(),
+                }))
+                .session_store_dir(dir.path().to_path_buf())
+                .session_id("member-live-turn".into())
+                .is_subagent(true)
+                .coordinator_session_id(coordinator_id.to_string())
+                .coordinator_injection_tx(Some(coord_tx))
+                .build(event_tx)
+                .expect("agent builds");
+            (agent, coord_rx, dir)
+        };
+
+        let _ = agent
+            .handle_swarm_message(&serde_json::json!({
+                "target_session_id": coordinator_id,
+                "message": "halfway done",
+            }))
+            .await;
+
+        assert!(coord_rx.try_recv().is_ok(), "live channel receives it");
+        let parked =
+            crate::swarm_registry::registry_for_session(coordinator_id).drain_pending_wakes();
+        assert!(
+            parked.is_empty(),
+            "the parked copy must be removed after a live delivery, got: {parked:?}"
+        );
     }
 
     /// An id that is neither a member nor the coordinator must still fail —

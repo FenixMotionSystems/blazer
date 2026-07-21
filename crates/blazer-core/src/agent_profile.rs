@@ -215,6 +215,44 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
         },
     );
 
+    // `build` and `execute` are both full-access implementers, but they are NOT
+    // duplicates — they differ in the one thing that matters for a system prompt:
+    // whether a human is present. `build` is what the interactive surfaces run
+    // (TUI auto mode, the server's auto mode, the coder endpoint); it may stop and
+    // ask. `execute` runs unattended as a subagent/swarm member and must never
+    // wait on a human who will not answer. Collapsing them handed "You cannot ask
+    // the user questions" + mandatory commit-per-unit to every interactive session.
+    defs.insert(
+        "build".into(),
+        AgentDefinition {
+            name: "build".into(),
+            description: "Full-access implementation agent for interactive work, with the user present."
+                .into(),
+            system_prompt: concat!(
+                "You are the BUILD agent — a full-access implementer working WITH the user, interactively.\n",
+                "Focus on implementing the requested change end-to-end.\n",
+                "Read, edit, and verify aggressively. Prefer concrete progress over open-ended analysis.\n",
+                "The user is present: when a choice is genuinely theirs to make, ask instead of guessing.\n",
+                "If you hit an issue, adapt and keep moving until you have the best practical result.\n",
+                "Your final output should summarize what changed, what was verified, and what remains."
+            )
+            .into(),
+            permission_mode: PermissionMode::BypassPermissions,
+            max_iterations: Some(500),
+            generation: GenerationConfig {
+                temperature: Some(0.6),
+                presence_penalty: Some(0.0),
+                enable_thinking: Some(false),
+                ..Default::default()
+            },
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
+        },
+    );
+
     defs.insert(
         "execute".into(),
         AgentDefinition {
@@ -329,8 +367,6 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
 }
 
 pub fn builtin_agent_definition(name: &str) -> Option<AgentDefinition> {
-    // `build` was merged into `execute`; keep the old name working.
-    let name = if name == "build" { "execute" } else { name };
     builtin_agent_definitions().remove(name)
 }
 
@@ -398,10 +434,25 @@ mod tests {
         }
     }
 
+    /// `build` (interactive, user present) and `execute` (unattended subagent)
+    /// must stay DISTINCT. They were briefly collapsed, which handed every
+    /// interactive TUI/server session "You cannot ask the user questions" —
+    /// while `coder.rs` enables the ask_user tool on the very next line.
     #[test]
-    fn build_is_an_alias_for_execute() {
-        let def = builtin_agent_definition("build").expect("`build` alias resolves");
-        assert_eq!(def.name, "execute");
+    fn build_is_interactive_and_execute_is_autonomous() {
+        let build = builtin_agent_definition("build").expect("`build` definition exists");
+        let execute = builtin_agent_definition("execute").expect("`execute` definition exists");
+        assert_eq!(build.name, "build");
+        assert_eq!(execute.name, "execute");
+
+        assert!(
+            !build.system_prompt.contains("cannot ask the user"),
+            "the interactive agent must never be told it cannot ask the user"
+        );
+        assert!(
+            execute.system_prompt.contains("cannot ask the user"),
+            "the unattended agent must be told not to wait on a human"
+        );
     }
 
     #[test]
