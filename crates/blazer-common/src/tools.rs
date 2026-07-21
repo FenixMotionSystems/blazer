@@ -575,7 +575,7 @@ impl ToolType {
             }
             Self::SwarmSpawn => "Propose the full swarm team in ONE batch call (members array); the user approves the batch once. After it returns, END YOUR TURN — members run in the background and you are woken automatically with each result; holding the turn open to wait only delays them",
             Self::SwarmAdd => "Add one more member to the running swarm; every living member is notified. After it returns, END YOUR TURN — you are woken when the new member reports",
-            Self::SwarmMessage => "Send a message to another agent in the swarm. Members can reach the COORDINATOR (by its session id, or \"coordinator\"); the coordinator can reach any member",
+            Self::SwarmMessage => "Send a message to another agent in the swarm: any teammate by their exact session id, or the COORDINATOR by its session id or just \"coordinator\"",
             Self::SwarmClose => "Close a swarm member agent, ending its session and removing it from the swarm",
             Self::SwarmList => "List the swarm's live members with their lifecycle status ([running]/[idle]/[crashed]) plus closed sub-agent sessions that can be relaunched with sub_agent_resume ([closed-resumable])",
             Self::SwitchMode => "Request a mode transition (swarm / plan / accept_edits)",

@@ -45,6 +45,7 @@ pub struct AgentBuilder {
     is_subagent: bool,
     coordinator_session_id: Option<String>,
     coordinator_injection_tx: Option<mpsc::UnboundedSender<String>>,
+    peer_registry: Option<std::sync::Arc<crate::swarm_registry::SwarmRegistry>>,
     agent_definition: Option<AgentDefinition>,
     host_rx: Option<mpsc::UnboundedReceiver<HostMessage>>,
     injection_rx: Option<mpsc::UnboundedReceiver<String>>,
@@ -86,6 +87,7 @@ impl AgentBuilder {
             is_subagent: false,
             coordinator_session_id: None,
             coordinator_injection_tx: None,
+            peer_registry: None,
             agent_definition: None,
             host_rx: None,
             injection_rx: None,
@@ -322,6 +324,17 @@ impl AgentBuilder {
         self
     }
 
+    /// Share the coordinator's member registry so this member can reach its
+    /// SIBLINGS. Peer resolution only — see `Agent::peer_registry` for why it is
+    /// kept separate from `running_subagents`.
+    pub fn peer_registry(
+        mut self,
+        reg: std::sync::Arc<crate::swarm_registry::SwarmRegistry>,
+    ) -> Self {
+        self.peer_registry = Some(reg);
+        self
+    }
+
     pub fn swarm_events_tx(mut self, tx: mpsc::UnboundedSender<(String, AgentMessage)>) -> Self {
         self.swarm_events_tx = Some(tx);
         self
@@ -369,6 +382,7 @@ impl AgentBuilder {
             is_subagent,
             coordinator_session_id,
             coordinator_injection_tx,
+            peer_registry,
             agent_definition,
             host_rx,
             injection_rx,
@@ -673,6 +687,7 @@ impl AgentBuilder {
             parent_injection_tx: Some(parent_injection_tx),
             coordinator_session_id,
             coordinator_injection_tx,
+            peer_registry,
             // Member registry: scoped to the COORDINATOR session (stable across
             // turns) for top-level agents, so live members stay reachable after
             // the coordinator's turn closes and its per-turn Agent is dropped.

@@ -151,6 +151,14 @@ pub struct Agent {
     // `resolve_member_id` can never find it.
     coordinator_session_id: Option<String>,
     coordinator_injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// The COORDINATOR's member registry, shared with each member so it can
+    /// resolve and reach its SIBLINGS. Deliberately separate from
+    /// `running_subagents` (which stays private per member): the run loop drains
+    /// `pending_wakes` from `running_subagents` at every run start, so handing a
+    /// member the coordinator's registry wholesale would make it swallow the
+    /// messages parked for the coordinator. This handle is used for peer
+    /// resolution ONLY — never for the outbox, lifecycle, or close semantics.
+    peer_registry: Option<std::sync::Arc<crate::swarm_registry::SwarmRegistry>>,
     // Registry of subagent/swarm members and their lifecycle (replaces the old
     // flat session_id → inject_tx map). Swarm members stay Idle-but-reachable
     // until the coordinator closes them; normal subagents close on completion.
@@ -1897,6 +1905,7 @@ impl Agent {
             .is_subagent(true)
             .coordinator_session_id(self.session.session_id().to_string())
             .coordinator_injection_tx(self.parent_injection_tx.clone())
+            .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
             // The child's permission mode comes from its agent-type definition:
             // read-only types (investigate/plan/explore/review → Plan) get
@@ -2197,6 +2206,7 @@ impl Agent {
             .is_subagent(true)
             .coordinator_session_id(self.session.session_id().to_string())
             .coordinator_injection_tx(self.parent_injection_tx.clone())
+            .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
             // Permission mode comes from the agent-type definition (read-only
             // types stay read-only; execute runs full-access). Autonomy is
@@ -2690,16 +2700,31 @@ impl Agent {
             Some(id) => id.to_string(),
             None => return "swarm_message: missing target_session_id".into(),
         };
-        let target_id = match self.running_subagents.resolve_member_id(&raw_id) {
-            Ok(id) => id,
-            // The coordinator is NOT a registry member, so member resolution can
-            // never reach it — this is the "members cannot talk to the parent"
-            // path. Recognise it explicitly before giving up.
-            Err(e) => {
-                if self.targets_coordinator(&raw_id) {
-                    return self.deliver_to_coordinator(args);
+        // Resolve against our OWN registry first (our subagents; for a
+        // coordinator, its members), then the peer registry (our SIBLINGS — a
+        // member's own registry is private and empty, which is why member↔member
+        // messaging used to be impossible), then the coordinator itself, which is
+        // in no registry at all.
+        let (registry, target_id) = match self.running_subagents.resolve_member_id(&raw_id) {
+            Ok(id) => (std::sync::Arc::clone(&self.running_subagents), id),
+            Err(own_err) => {
+                let peer = self
+                    .peer_registry
+                    .as_ref()
+                    .and_then(|reg| reg.resolve_member_id(&raw_id).ok().map(|id| (reg, id)));
+                match peer {
+                    // Never route a message to ourselves: our own id is in the
+                    // peer registry too, and a self-send would wake us in a loop.
+                    Some((reg, id)) if id != self.session.session_id() => {
+                        (std::sync::Arc::clone(reg), id)
+                    }
+                    _ => {
+                        if self.targets_coordinator(&raw_id) {
+                            return self.deliver_to_coordinator(args);
+                        }
+                        return own_err;
+                    }
                 }
-                return e;
             }
         };
         let message = args
@@ -2715,17 +2740,16 @@ impl Agent {
 
         // Phase 5: auto-classify the message type.
         let msg_type = crate::swarm_registry::classify_message_type(&message);
-        match self.running_subagents.get_inject_tx(&target_id) {
+        match registry.get_inject_tx(&target_id) {
             Some(tx) => {
                 if tx.send(message).is_err() {
                     return format!("swarm_message: agent {target_id} channel closed");
                 }
                 // A successful send wakes an Idle member for another turn.
-                self.running_subagents
-                    .set_status(&target_id, crate::swarm_registry::MemberStatus::Running);
+                registry.set_status(&target_id, crate::swarm_registry::MemberStatus::Running);
                 // Queue = do-not-close guard.
                 if matches!(msg_type, crate::swarm_registry::MessageType::Queue) {
-                    self.running_subagents.mark_queued(&target_id);
+                    registry.mark_queued(&target_id);
                 }
             }
             None => {
@@ -2734,12 +2758,19 @@ impl Agent {
         }
 
         let sender_id = self.session.session_id().to_string();
-        if let Some(ref tx) = self.parent_injection_tx {
+        // Tell the coordinator two of its members talked. For a member that is
+        // coordinator_injection_tx; for the coordinator itself there is no one
+        // above, so it falls back to its own channel (unchanged behaviour).
+        let notify_tx = self
+            .coordinator_injection_tx
+            .as_ref()
+            .or(self.parent_injection_tx.as_ref());
+        if let Some(tx) = notify_tx {
             let type_label = format!("{:?}", msg_type).to_lowercase();
             let notification = format!(
                 "[swarm_message: {} \u{2192} {} ({})]\n{}",
-                &sender_id[..sender_id.len().min(8)],
-                &target_id[..target_id.len().min(8)],
+                crate::char_safe_prefix(&sender_id, 8),
+                crate::char_safe_prefix(&target_id, 8),
                 type_label,
                 description
             );
@@ -2767,13 +2798,9 @@ impl Agent {
             "## Swarm Membership\nYou are swarm member {self_session_id} [{self_type}], spawned by coordinator {coordinator_id}.\n"
         );
         out.push_str(
-            // Do NOT promise peer-to-peer reachability here: members are built
-            // with a private, empty SwarmRegistry (builder.rs), so resolving a
-            // SIBLING's id always fails. Route through the coordinator instead —
-            // that path is real (see deliver_to_coordinator). Listing the team is
-            // still useful context: it tells a member who else is on the job so it
-            // does not duplicate their work.
-            "Your teammates on this job (for context — send anything they need via the coordinator):\n",
+            // Both directions are real now: siblings resolve through the shared
+            // peer registry, the coordinator through deliver_to_coordinator.
+            "Your teammates (reach them directly with swarm_message using their exact session id):\n",
         );
         for m in self.running_subagents.list() {
             if m.session_id == self_session_id {
@@ -2892,6 +2919,7 @@ impl Agent {
             .is_subagent(true)
             .coordinator_session_id(self.session.session_id().to_string())
             .coordinator_injection_tx(self.parent_injection_tx.clone())
+            .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
             // Permission mode comes from the agent-type definition: read-only
             // types (investigate/plan/explore/review → Plan) get writes/bash
@@ -3123,7 +3151,7 @@ impl Agent {
         // naming the newcomer. A successful send also wakes an Idle member.
         let id8 = &session_id[..8.min(session_id.len())];
         let reminder = format!(
-            "[system_reminder] New swarm member joined: {id8} [{agent_type}]: {} (session_id: {session_id}). Update your swarm context. To coordinate with them, message the coordinator — it relays.",
+            "[system_reminder] New swarm member joined: {id8} [{agent_type}]: {} (session_id: {session_id}). Update your swarm context — you can reach them directly with swarm_message.",
             member.objective
         );
         let mut notified = 0usize;
@@ -4779,6 +4807,63 @@ mod swarm_message_to_coordinator_tests {
         assert!(
             parked.iter().any(|w| w.contains("halfway done")),
             "a copy must stay parked until someone actually consumes it, got: {parked:?}"
+        );
+    }
+
+    /// Member↔member messaging. Each member is built with a PRIVATE, empty
+    /// registry, so `resolve_member_id` on a sibling always failed — the other
+    /// half of "los miembros no podían hablar". The shared peer registry fixes
+    /// resolution WITHOUT handing the member the coordinator's outbox (the run
+    /// loop drains pending_wakes from `running_subagents`, so sharing that one
+    /// would make a member swallow the coordinator's parked messages).
+    #[tokio::test]
+    async fn a_member_can_message_its_sibling() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+
+        // The coordinator's registry, holding one sibling with a live channel.
+        let team = std::sync::Arc::new(crate::swarm_registry::SwarmRegistry::new());
+        let (sib_tx, mut sib_rx) = mpsc::unbounded_channel::<String>();
+        team.insert(crate::swarm_registry::MemberHandle::new_swarm(
+            "sibling-77778888",
+            "investigate",
+            "audit the parser",
+            sib_tx,
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        ));
+
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("member-11112222".into())
+            .is_subagent(true)
+            .coordinator_session_id("coordinator-abcd".into())
+            .peer_registry(std::sync::Arc::clone(&team))
+            .build(event_tx)
+            .expect("agent builds");
+
+        let result = agent
+            .handle_swarm_message(&serde_json::json!({
+                "target_session_id": "sibling-77778888",
+                "message": "I already covered relay.rs, take the parser",
+            }))
+            .await;
+
+        assert_eq!(result, "Message delivered");
+        let got = sib_rx.try_recv().expect("the sibling receives it");
+        assert!(
+            got.contains("take the parser"),
+            "the message must reach the sibling verbatim, got: {got}"
+        );
+
+        // The member's own outbox must stay untouched — the coordinator's
+        // parked messages are not ours to drain.
+        assert!(
+            agent.running_subagents.drain_pending_wakes().is_empty(),
+            "peer messaging must not touch the member's own registry"
         );
     }
 

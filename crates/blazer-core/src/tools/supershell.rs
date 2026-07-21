@@ -762,14 +762,21 @@ pub async fn supershell_read(
                 exec.number, exec.command, exec.line
             );
             let start = exec.line.saturating_add(offset);
-            let end = (start + max_lines).min(total);
+            // Bound this exec's window by the NEXT exec's start line, so a large
+            // max_lines doesn't bleed later executions' output into this one.
+            let exec_end = idx
+                .get(exec_pos + 1)
+                .map(|e| e.line)
+                .unwrap_or(total)
+                .min(total);
+            let end = (start + max_lines).min(exec_end);
 
-            if start >= total {
+            if start >= exec_end {
                 return Ok(format!(
                     "{}\n[Offset {} beyond exec output ({} lines). No more output.]",
                     header,
                     offset,
-                    total - exec.line
+                    exec_end.saturating_sub(exec.line)
                 ));
             }
 
