@@ -2328,7 +2328,27 @@ async fn handle_client_message(
                 }
             } else if let Some(ref agent) = project_agent {
                 if let Some(ref rec_model) = agent.recommended_model {
-                    match state.backend.provider_handle_for(rec_model, None).await {
+                    // recommended_model is a free-text MODEL name (the agent
+                    // builder writes it as text). Resolve it the same way the
+                    // relay resolves a request's model: "provider_id/model" or
+                    // "provider_id", else a bare model name matched against the
+                    // providers' model lists. The old code passed it straight to
+                    // provider_handle_for as a provider_id, so a real model name
+                    // never resolved and every session silently fell back to the
+                    // active provider (ornith) — the "recomendado: ornith" bug.
+                    let (pid, model_override) = match rec_model.split_once('/') {
+                        Some((p, rest)) if !rest.is_empty() => (p, Some(rest)),
+                        _ => (rec_model.as_str(), None),
+                    };
+                    let resolved = match state
+                        .backend
+                        .provider_handle_for(pid, model_override)
+                        .await
+                    {
+                        Ok(h) => Ok(h),
+                        Err(_) => state.backend.provider_handle_for_model(rec_model).await,
+                    };
+                    match resolved {
                         Ok(h) => h,
                         Err(e) => {
                             tracing::warn!(
