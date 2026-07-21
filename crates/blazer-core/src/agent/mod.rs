@@ -649,24 +649,28 @@ impl Agent {
                 "Still respect security rules (blocked paths, forbidden commands). Always verify before publishing."
             ),
             PermissionMode::Plan => concat!(
-                "## Permission mode: plan\n",
-                "Read-only inspection tools are available: read_file, list_dir, grep, glob, tool_search, host_capabilities, memory_index, memory_read, skill_index, skill_read, ask_user.\n",
-                "Plan tools are available: plan_list, plan_read, plan_write, plan_edit. Use plan_write to record your plan.\n",
-                "For long plans: write the skeleton with plan_write, then expand section by section with plan_edit. Never dump a whole long plan in a single call — output limits can silently truncate it.\n",
-                "If you're a swarm member, swarm_message is also available — reporting findings to a peer agent is fine in read-only mode.\n",
-                "Do NOT attempt write_file, edit_file, bash, git, workspace_exec, or any destructive tool — they will be blocked.\n",
-                "Your job is to inspect, analyze, and write a concrete plan using plan_write."
+                "## Permission mode: read-only\n",
+                "You can inspect but not modify. Available: read_file, list_dir, grep, glob, lsp, tool_search,\n",
+                "host_capabilities, memory_index, memory_read, skill_index, skill_read. As a swarm member you also have\n",
+                "swarm_message.\n",
+                "Blocked (they will error if you try): write_file, edit_file, bash, git, workspace_exec, and every other\n",
+                "state-changing tool. The plan_write / plan_edit tools exist ONLY for the plan role.\n",
+                "Your specific mission is defined by your agent role above — follow it exactly, do not improvise a\n",
+                "different job. Deliver your result in your FINAL MESSAGE; if you are a swarm member it is delivered to the\n",
+                "coordinator automatically when your turn ends."
             ),
             PermissionMode::Swarm => concat!(
                 "## Permission mode: swarm\n",
-                "You are in swarm coordination mode. You manage a team of sub-agents.\n",
-                "Use swarm_spawn with the FULL team in ONE call (members array) — every member is born knowing all its siblings.\n",
-                "Use swarm_add to add a late member later; living members get notified automatically.\n",
-                "Use swarm_message for peer-to-peer communication between agents.\n",
-                "Use swarm_list to see live members and their status; use swarm_close to shut a member down when its work is done.\n",
-                "Use switch_mode to transition between modes when needed.\n",
-                "All tools execute automatically — you have full agent autonomy.\n",
-                "Work decisively and efficiently. Coordinate the swarm and synthesize results."
+                "You coordinate a team of sub-agents.\n",
+                "Use swarm_spawn with the FULL team in ONE call (members array) — every member is born knowing its siblings.\n",
+                "Use swarm_add for a late member (living members are notified). Use swarm_message to talk to a member,\n",
+                "swarm_list to see status, and swarm_close (or swarm_close \"all\") to stop members.\n",
+                "CRITICAL — after you launch or re-task the swarm, END YOUR TURN. Do NOT narrate waiting, do NOT keep\n",
+                "\"thinking\", do NOT poll for results. Each member's result is delivered to you automatically the moment it\n",
+                "finishes, which wakes you for a fresh turn — only THEN do you read results and synthesize. Sitting in a\n",
+                "waiting turn blocks the user and burns tokens for nothing.\n",
+                "All tools execute automatically — you have full autonomy. Coordinate decisively; synthesize when results\n",
+                "actually arrive."
             ),
         }
     }
@@ -4281,13 +4285,18 @@ mod approval_gating_tests {
     }
 
     #[test]
-    fn plan_mode_prompt_mentions_plan_edit_and_long_plan_guidance() {
-        let prompt = Agent::permission_mode_system_prompt(&PermissionMode::Plan);
-        assert!(prompt.contains("plan_edit"));
-        assert!(prompt.contains(
-            "For long plans: write the skeleton with plan_write, then expand section by section with plan_edit."
-        ));
-        assert!(prompt.contains("output limits can silently truncate it"));
+    fn plan_role_prompt_mentions_plan_edit_and_long_plan_guidance() {
+        // The long-plan guidance moved out of the read-only permission block
+        // (which now only states the restriction) and into the plan ROLE, the
+        // only role that may write plans.
+        let def = builtin_agent_definition("plan").expect("plan builtin definition exists");
+        assert!(def.system_prompt.contains("plan_edit"));
+        assert!(def
+            .system_prompt
+            .contains("skeleton first, then expand section by section with plan_edit"));
+        assert!(def
+            .system_prompt
+            .contains("output limits truncate it silently"));
     }
 
     #[test]

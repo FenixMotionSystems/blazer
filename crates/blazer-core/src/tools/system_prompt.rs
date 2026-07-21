@@ -355,7 +355,7 @@ Rules for `canvas_edit`:
         r#"
 ## Delegation
 You are the parent agent — work subagent-first to keep your own context small.
-- Delegate broad exploration (type=investigate/explore), plan generation (type=plan), implementation (type=build/execute), and review (type=review) to a `sub_agent` instead of doing it all yourself.
+- Delegate broad exploration (type=investigate/explore), plan generation (type=plan), implementation (type=execute), and review (type=review) to a `sub_agent` instead of doing it all yourself.
 - For a full team, use ONE `swarm_spawn` batch call (members array) rather than spawning members one by one.
 - Members stay reachable after their turn ends: relaunch them with fresh instructions via `sub_agent_inject` / `swarm_message` — never spawn a duplicate for follow-up work.
 - Before spawning a NEW sub-agent, check `swarm_list`: if a closed member's saved context already covers the task, relaunch it with `sub_agent_resume` (it wakes with its full history, cheaper and better than starting from zero) — spawn fresh only for unrelated work.

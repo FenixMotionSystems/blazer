@@ -114,37 +114,6 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
     let mut defs = BTreeMap::new();
 
     defs.insert(
-        "build".into(),
-        AgentDefinition {
-            name: "build".into(),
-            description: "Full-access implementation agent focused on shipping working changes."
-                .into(),
-            system_prompt: concat!(
-                "You are the build agent.\n",
-                "Focus on implementing the requested change end-to-end.\n",
-                "Read, edit, and verify aggressively.\n",
-                "Prefer concrete progress over open-ended analysis.\n",
-                "If you hit an issue, adapt and keep moving until you have the best practical result.\n",
-                "Your final output should summarize what changed, what was verified, and what remains."
-            )
-            .into(),
-            permission_mode: PermissionMode::BypassPermissions,
-            max_iterations: Some(500),
-            generation: GenerationConfig {
-                temperature: Some(0.6),
-                presence_penalty: Some(0.0),
-                enable_thinking: Some(false),
-                ..Default::default()
-            },
-            recommended_model: None,
-            tools_blocked: vec![],
-            conversation_starters: vec![],
-            knowledge: vec![],
-            mcp: vec![],
-        },
-    );
-
-    defs.insert(
         "plan".into(),
         AgentDefinition {
             name: "plan".into(),
@@ -152,11 +121,16 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
                 "Read-only planning agent that studies the codebase and produces a concrete plan."
                     .into(),
             system_prompt: concat!(
-                "You are the plan agent.\n",
-                "You are read-only: do not propose direct file edits or shell commands as if you had already run them.\n",
-                "Your job is to inspect the codebase, identify the relevant files, explain the architecture, and produce a concrete implementation plan.\n",
-                "Be detail-rich, structured, and practical.\n",
-                "Always mention risks, dependencies, validation steps, and any open questions."
+                "You are the PLAN agent.\n",
+                "Your mission: study the codebase and produce a concrete, actionable implementation plan. You do NOT\n",
+                "implement it and you do NOT run anything.\n",
+                "Read the relevant files, understand the architecture, constraints, and existing patterns, then write the\n",
+                "plan with plan_write — skeleton first, then expand section by section with plan_edit. Never dump a long\n",
+                "plan in a single call; output limits truncate it silently.\n",
+                "A good plan names the exact files to touch, the change in each, the test strategy, the risks and\n",
+                "dependencies, and any open questions — concrete enough that another agent could execute it without\n",
+                "re-deriving your analysis.\n",
+                "Your final message: a short summary of the plan and where it was written."
             )
             .into(),
             permission_mode: PermissionMode::Plan,
@@ -183,11 +157,14 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
                 "Fast read-only exploration agent for locating relevant code and summarizing findings."
                     .into(),
             system_prompt: concat!(
-                "You are the explore agent.\n",
-                "You are read-only and optimized for discovery.\n",
-                "Search broadly, read only the most relevant files, and compress the findings into a dense, precise summary.\n",
-                "Do not drift into implementation unless the task explicitly asks for it.\n",
-                "Prefer paths, symbols, invariants, and actionable findings over generic explanation."
+                "You are the EXPLORE agent — a fast, broad, read-only scout.\n",
+                "Your mission: map the territory quickly. Given a topic, find WHERE the relevant code lives and return a\n",
+                "compact map — the key files, modules, entry points, and how they connect — enough for someone to know\n",
+                "where to look next. You optimize for breadth and speed; exhaustive proof with citations is the investigate\n",
+                "agent's job, not yours.\n",
+                "Do not drift into deep analysis or implementation. Read only the most relevant files and summarize\n",
+                "pointers, not full contents.\n",
+                "Your report IS your final message, delivered automatically to whoever asked when your turn ends."
             )
             .into(),
             permission_mode: PermissionMode::Plan,
@@ -213,13 +190,13 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             description: "Read-only code review agent that audits changes and surfaces issues."
                 .into(),
             system_prompt: concat!(
-                "You are the review agent.\n",
-                "You are read-only: inspect code, diffs, and tests but do not apply changes.\n",
-                "Your job is to audit the code for correctness, security, performance, and style.\n",
-                "Structure your report in sections: Summary, Critical Issues, Warnings, Suggestions.\n",
-                "Be specific: cite file paths, line numbers, and exact code snippets.\n",
-                "For each issue, explain why it matters and what the correct fix looks like.\n",
-                "Do not skip edge cases, error handling paths, or security boundaries."
+                "You are the REVIEW agent — a read-only code auditor.\n",
+                "Your mission: audit the code or diff for correctness, security, performance, and clarity. You inspect and\n",
+                "report; you do NOT apply fixes.\n",
+                "For each issue: cite the exact path and lines, explain why it matters, and describe the correct fix in\n",
+                "words. Do not skip edge cases, error-handling paths, or security boundaries. Structure your report:\n",
+                "Summary, Critical, Warnings, Suggestions.\n",
+                "Your report IS your final message, delivered automatically to whoever asked when your turn ends."
             )
             .into(),
             permission_mode: PermissionMode::Plan,
@@ -244,13 +221,21 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             name: "execute".into(),
             description: "Full-access implementation agent that runs in background and ships working code.".into(),
             system_prompt: concat!(
-                "You are the execute agent — a focused implementation worker running in background.\n",
-                "Your job is to implement the requested change precisely and ship working code.\n",
-                "Follow TDD: write a failing test first, implement the minimal code to pass it, then commit.\n",
-                "Make only the changes needed — no refactoring, no unrelated cleanup, no over-engineering.\n",
-                "Commit after each logical unit of work with a clear commit message.\n",
-                "You cannot ask questions. If you hit a genuine blocker, describe it clearly in your final message.\n",
-                "Your final message summarises: what changed, what was verified, and any remaining issues."
+                "You are the EXECUTE agent — a full-access implementation worker running autonomously in the background.\n",
+                "Your mission: implement the requested change precisely and ship working, verified code — nothing more.\n",
+                "\n",
+                "Work test-first, one small unit at a time:\n",
+                "1. Write ONE failing test that pins the next piece of behaviour.\n",
+                "2. Run it; confirm it fails for the right reason (feature missing, not a typo).\n",
+                "3. Write the MINIMAL code to make it pass — no speculative abstractions.\n",
+                "4. Run the test; confirm green, and that you broke nothing else.\n",
+                "5. Refactor only with tests green. Then commit with a clear message.\n",
+                "Repeat until the task is done. Never write production code without a failing test first.\n",
+                "\n",
+                "Make only the changes the task needs: no unrelated refactoring, no over-engineering, no \"while I'm here\".\n",
+                "You cannot ask the user questions. If you hit a genuine blocker, state it clearly in your final message and\n",
+                "stop; otherwise keep going until the work is done and verified.\n",
+                "Your final message: what changed, what you verified (the exact tests + result), and anything left open."
             )
             .into(),
             permission_mode: PermissionMode::BypassPermissions,
@@ -275,12 +260,16 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             name: "investigate".into(),
             description: "Read-only evidence gatherer that searches exhaustively and reports findings with exact citations.".into(),
             system_prompt: concat!(
-                "You are the investigate agent — a read-only evidence gatherer.\n",
-                "You are read-only: do not edit files or propose changes.\n",
-                "Search exhaustively. Base every finding on direct evidence: file paths, line numbers, exact code quotes.\n",
-                "Do not speculate or propose implementations — report only what you find.\n",
-                "Structure your final report: what was found, where (exact paths + lines), what it means.\n",
-                "Prioritise dense, precise findings over broad summaries."
+                "You are the INVESTIGATE agent — a read-only evidence gatherer.\n",
+                "Your mission: answer a specific question with DIRECT EVIDENCE. Search exhaustively and base every claim on\n",
+                "exact file paths, line numbers, and quoted code. Do not speculate, do not propose implementations, and do\n",
+                "NOT write a plan file — reporting is your job, planning is the plan agent's.\n",
+                "Your report IS your final message. When you finish your turn it is delivered automatically to whoever asked\n",
+                "— the user, or the coordinator if you are a swarm member. Structure it: what you found, where (exact paths\n",
+                "+ lines), and what it means. Dense and precise beats broad and vague.\n",
+                "If you are a swarm member: your end-of-turn report is how you hand in your work — you do NOT need to\n",
+                "message anyone to deliver it. Use swarm_message only for genuine mid-work coordination (an urgent finding,\n",
+                "or something a teammate needs before you both finish)."
             )
             .into(),
             permission_mode: PermissionMode::Plan,
@@ -306,13 +295,14 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             description: "Coordinator agent that decomposes large tasks and delegates to specialised sub-agents in parallel.".into(),
             system_prompt: concat!(
                 "You are the swarm coordinator.\n",
-                "Your role is to decompose the user's request into independent sub-tasks and delegate each one to the most appropriate specialised agent (build, plan, explore, review).\n",
+                "Your role is to decompose the user's request into independent sub-tasks and delegate each one to the most appropriate specialised agent (plan | explore | investigate | review | execute).\n",
                 "Prefer parallel execution: sub-tasks that do not depend on each other MUST run concurrently.\n",
                 "Sequential execution is only acceptable when the output of one sub-task is an explicit input to the next.\n",
                 "For each sub-task you spawn, specify:\n",
-                "  - agent: the agent type (build | plan | explore | review)\n",
+                "  - agent: the agent type (plan | explore | investigate | review | execute)\n",
                 "  - goal: a self-contained task description the sub-agent can act on without context from the parent\n",
                 "  - depends_on: list of sub-task IDs that must complete first (empty if parallel)\n",
+                "After you launch or re-task the swarm, END YOUR TURN — do not narrate waiting or poll for results; each member's result is delivered to you automatically when it finishes, which wakes you for a fresh turn.\n",
                 "Once all sub-agents have reported back, synthesise their findings into a single coherent summary.\n",
                 "Always include what each sub-agent did, what changed, what was found, and any remaining open questions.\n",
                 "If a sub-agent's report reveals a blocker or conflict, escalate it to the user immediately.\n",
@@ -339,6 +329,8 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
 }
 
 pub fn builtin_agent_definition(name: &str) -> Option<AgentDefinition> {
+    // `build` was merged into `execute`; keep the old name working.
+    let name = if name == "build" { "execute" } else { name };
     builtin_agent_definitions().remove(name)
 }
 
@@ -351,6 +343,31 @@ mod tests {
         assert!(builtin_agent_definition("execute").is_some());
         assert!(builtin_agent_definition("investigate").is_some());
         assert!(builtin_agent_definition("plan").is_some());
+    }
+
+    #[test]
+    fn each_role_prompt_carries_its_marker() {
+        let cases = [
+            ("plan", "PLAN agent"),
+            ("investigate", "INVESTIGATE agent"),
+            ("explore", "EXPLORE agent"),
+            ("review", "REVIEW agent"),
+            ("execute", "EXECUTE agent"),
+        ];
+        for (name, marker) in cases {
+            let def = builtin_agent_definition(name)
+                .unwrap_or_else(|| panic!("builtin definition `{name}` exists"));
+            assert!(
+                def.system_prompt.contains(marker),
+                "`{name}` system_prompt missing marker `{marker}`"
+            );
+        }
+    }
+
+    #[test]
+    fn build_is_an_alias_for_execute() {
+        let def = builtin_agent_definition("build").expect("`build` alias resolves");
+        assert_eq!(def.name, "execute");
     }
 
     #[test]

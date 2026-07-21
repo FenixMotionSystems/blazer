@@ -1808,7 +1808,7 @@ mod native_loop_tests {
             "explicit mode set after the definition must win"
         );
         assert!(
-            agent.system_prompt.contains("You are the plan agent."),
+            agent.system_prompt.contains("You are the PLAN agent."),
             "the definition's system prompt must be kept, got: {}",
             &agent.system_prompt[..agent.system_prompt.len().min(200)]
         );

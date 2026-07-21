@@ -1394,7 +1394,7 @@ impl ToolType {
                                 },
                                 "agent_type": {
                                     "type": "string",
-                                    "enum": ["plan", "investigate", "execute", "build", "review", "explore"],
+                                    "enum": ["plan", "investigate", "execute", "review", "explore"],
                                     "description": "Type of specialized agent to spawn. Ignored when `profile` is set."
                                 },
                                 "profile": {
@@ -1419,7 +1419,7 @@ impl ToolType {
                     },
                     "agent_type": {
                         "type": "string",
-                        "enum": ["plan", "investigate", "execute", "build", "review", "explore"],
+                        "enum": ["plan", "investigate", "execute", "review", "explore"],
                         "description": "LEGACY single-member form: type of specialized agent to spawn. Ignored when `profile` is set."
                     },
                     "description": {
@@ -1447,7 +1447,7 @@ impl ToolType {
                     },
                     "agent_type": {
                         "type": "string",
-                        "enum": ["plan", "investigate", "execute", "build", "review", "explore"],
+                        "enum": ["plan", "investigate", "execute", "review", "explore"],
                         "description": "Type of specialized agent to spawn. Ignored when `profile` is set."
                     },
                     "profile": {
@@ -2899,7 +2899,7 @@ impl ToolType {
               Self::WebFetch => "url: str, max_chars?: int",
             Self::WebSearch => "query: str, max_results?: int",
             Self::ImageAnalysis => "prompt: str, file_id?: str, image_path?: str",
-          Self::SubAgent => "type: plan|investigate|execute, task: str, mode: blocking|async, profile?: str, context?: str",
+          Self::SubAgent => "type: plan|investigate|explore|review|execute, task: str, mode: blocking|async, profile?: str, context?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: queue|steer|reminder (steer interrupts the in-flight generation)",
             Self::SubAgentResume => "session_id: str (closed session, see swarm_list), task: str, description?: str",
             Self::Lsp => "action: str, path: str, line?: int, column?: int",
@@ -2963,8 +2963,8 @@ impl ToolType {
             Self::GetAgentDraft => "(no arguments)",
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
-            Self::SwarmSpawn => "members: [{objective: str, workspace?: str, agent_type?: plan|investigate|execute|build|review|explore, profile?: str, description: str}] — spawn the FULL team in one call",
-            Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: plan|investigate|execute|build|review|explore, profile?: str, description: str",
+            Self::SwarmSpawn => "members: [{objective: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, description: str}] — spawn the FULL team in one call",
+            Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str",
             Self::SwarmClose => "session_id: str (or \"all\" to hard-stop the WHOLE swarm)",
             Self::SwarmList => "(no params)",
