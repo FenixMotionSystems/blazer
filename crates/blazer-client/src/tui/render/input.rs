@@ -1,7 +1,8 @@
 use crate::tr;
+use crate::tui::animation;
 use crate::tui::messages::wrap_char_ranges;
 use crate::tui::models::*;
-use crate::tui::theme::Theme;
+use crate::tui::theme::{lerp_rgb, Theme};
 use crate::tui::utils::COMMANDS;
 use crate::tui::App;
 use ratatui::{
@@ -11,6 +12,7 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
     Frame,
 };
+use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 
 pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
@@ -31,15 +33,46 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
         .map(|s| s.input.clone())
         .unwrap_or_default();
     let lower = input_text.trim().to_lowercase();
+    // P5c — input title gets a spinner while the agent is running
+    // (and a chip counting pending images, if any). The title is
+    // otherwise unchanged.
+    let now = Instant::now();
+    let is_running = app
+        .active_session()
+        .is_some_and(|s| s.is_agent_running);
+    let spinner = if is_running {
+        let step = (now
+            .saturating_duration_since(app.anim_epoch)
+            .as_millis()
+            / animation::TOOL_SPINNER_STEP_MS as u128) as usize
+            % animation::TOOL_SPINNER.len();
+        format!("{} ", animation::TOOL_SPINNER[step])
+    } else {
+        String::new()
+    };
+    let image_count = app
+        .active_session()
+        .map_or(0, |s| s.pending_images.len());
+    let image_chip = if image_count > 0 {
+        format!(" 🖼 {} ", image_count)
+    } else {
+        String::new()
+    };
     let (title_text, title_color) = if lower.starts_with("!reminder") {
         (
-            format!(" {} ", tr!(app, "input-title-reminder")),
+            format!(" {}{}{} ", spinner, tr!(app, "input-title-reminder"), image_chip),
             theme.warning,
         )
     } else if lower.starts_with("!steer") {
-        (format!(" {} ", tr!(app, "input-title-steer")), theme.accent)
+        (
+            format!(" {}{}{} ", spinner, tr!(app, "input-title-steer"), image_chip),
+            theme.accent,
+        )
     } else {
-        (format!(" {} ", tr!(app, "input-title")), theme.primary)
+        (
+            format!(" {}{}{} ", spinner, tr!(app, "input-title"), image_chip),
+            theme.primary,
+        )
     };
 
     let block = Block::default()
@@ -49,7 +82,35 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
         .title(Span::styled(title_text, Style::default().fg(title_color)));
 
     let inner = block.inner(area);
-    f.render_widget(block, area);
+    f.render_widget(block.clone(), area);
+
+    // P5a — paint the TOP edge of the input border with the same
+    // primary→secondary gradient as the topbar's bottom rule, so
+    // the input and the topbar frame the chat with one shared
+    // language. The side/bottom borders keep their mode-aware color
+    // (set by Block above). Skipped when the input is too narrow
+    // to read the gradient usefully.
+    if area.width >= 6 && area.height >= 1 {
+        let buf = f.buffer_mut();
+        // Top edge is the row above the inner area. With rounded
+        // borders, the corners are '╭' and '╮' — we keep those and
+        // only recolor the '─' segments.
+        let y = area.y;
+        let x_start = area.x + 1;
+        let x_end = area.x + area.width.saturating_sub(1);
+        let span = (x_end - x_start) as f32;
+        if span > 0.0 {
+            for x in x_start..x_end {
+                let cell = &mut buf[(x, y)];
+                // Only recolor the '─' segments; leave corners + side
+                // edges alone.
+                if cell.symbol() == "─" {
+                    let t = (x - x_start) as f32 / span;
+                    cell.set_fg(lerp_rgb(theme.primary, theme.secondary, t));
+                }
+            }
+        }
+    }
 
     let has_queue = !app.command_queue.is_empty();
 
@@ -89,12 +150,12 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
 
     let cursor_visible = app.cursor_blink_on && app.terminal_focused;
     let cursor_style = if cursor_visible {
-        Style::default().fg(theme.bg).bg(theme.primary)
+        Style::default().fg(theme.bg).bg(theme.cursor)
     } else {
         Style::default().fg(theme.fg)
     };
     let text_style = Style::default().fg(theme.fg);
-    let selection_style = Style::default().fg(theme.bg).bg(theme.accent);
+    let selection_style = Style::default().fg(theme.bg).bg(theme.selection);
     let prefix_first = "> ";
     let prefix_next = "  ";
     let selection_range = app.input_selection_range();
@@ -473,4 +534,52 @@ pub fn render_mode_popup(f: &mut Frame, _input_area: Rect, app: &mut App, theme:
     }
 
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+#[cfg(test)]
+mod input_render_tests {
+    use super::*;
+    use crate::tui::theme::Theme;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    // P5a — the top border of the input box carries a primary→secondary
+    // gradient, matching the topbar's bottom rule. The first and last
+    // '─' cells should be color-distinct (different RGB) when the box
+    // is wide enough to read the gradient.
+    #[test]
+    fn input_top_edge_paints_gradient_on_horizontal_segments() {
+        let mut app = App::default();
+        let theme = Theme::default();
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        // Place the input at the bottom of the screen — that mirrors
+        // the production layout.
+        let area = Rect::new(0, 18, 80, 6);
+        terminal
+            .draw(|f| render_input_area(f, area, &mut app, &theme))
+            .unwrap();
+
+        let buf = terminal.backend().buffer().clone();
+        let y = area.y;
+        // Skip the title region (left-aligned, eats ~10 cells from
+        // the left corner) and the rounded corners themselves; pick
+        // two cells inside the long horizontal '─' run and check
+        // their colors differ.
+        let left_x = area.x + 18;
+        let right_x = area.x + area.width - 2;
+        let left = buf.cell((left_x, y)).unwrap();
+        let right = buf.cell((right_x, y)).unwrap();
+        assert_eq!(left.symbol(), "─", "expected a '─' segment near the left");
+        assert_eq!(
+            right.symbol(),
+            "─",
+            "expected a '─' segment near the right"
+        );
+        let left_fg = left.fg;
+        let right_fg = right.fg;
+        assert_ne!(
+            left_fg, right_fg,
+            "gradient endpoints should differ: {left_fg:?} vs {right_fg:?}"
+        );
+    }
 }

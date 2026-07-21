@@ -5,6 +5,7 @@ impl App {
         self.selection_anchor = None;
         self.selection_focus = None;
         self.selection_text.clear();
+        self.selection_autoscroll = None;
     }
 
     pub(super) fn clear_input_selection(&mut self) {

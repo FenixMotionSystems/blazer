@@ -1,0 +1,59 @@
+# Blazer Dark Theme (Tokyo Night)
+
+[base]
+bg = "#1a1b26"           # Dark background
+bg_alt = "#24283b"       # Slightly lighter background
+bg_darker = "#16161e"    # Even darker for modals/tools
+fg = "#c0caf5"           # Main text color
+fg_dim = "#565f89"       # Dimmed text (timestamps, etc)
+
+[accents]
+primary = "#7aa2f7"      # Blue - main accent
+secondary = "#bb9af7"    # Purple
+accent = "#7dcfff"       # Cyan
+
+[semantic]
+success = "#9ece6a"      # Green
+warning = "#e0af68"      # Yellow
+error = "#f7768e"        # Red
+info = "#73daca"         # Teal
+
+[messages]
+# User messages (WhatsApp style - right side)
+user_bubble_bg = "#7aa2f7"         # Blue background
+user_bubble_border = "#7dcfff"     # Cyan border
+user_text = "#1a1b26"              # Dark text on blue
+
+# Assistant messages (left side)
+assistant_bubble_bg = "#24283b"    # Surface background
+assistant_bubble_border = "#3b4261" # Slightly lighter border
+assistant_text = "#c0caf5"         # Light text
+
+# Tool execution cards
+tool_bubble_bg = "#16161e"         # Darker background
+tool_bubble_border = "#7aa2f7"     # Blue border
+tool_text = "#c0caf5"
+
+# Thinking blocks (collapsible)
+thinking_bg = "#1a1b26"
+thinking_border = "#3b4261"
+thinking_text = "#565f89"          # Dimmed
+
+[syntax]
+keyword = "#bb9af7"      # Purple
+function = "#7aa2f7"     # Blue
+string = "#9ece6a"       # Green
+comment = "#565f89"      # Gray
+type = "#e0af68"         # Yellow
+operator = "#f7768e"     # Red
+
+[diff]
+added = "#9ece6a"        # Green for added lines
+removed = "#f7768e"      # Red for removed lines
+modified = "#e0af68"     # Yellow for modified lines
+
+[ui]
+border_active = "#7aa2f7"    # Blue for active/focused
+border_inactive = "#24283b"  # Surface for inactive
+selection = "#33467c"        # Tokyo Night visual selection
+cursor = "#c0caf5"           # Foreground cursor

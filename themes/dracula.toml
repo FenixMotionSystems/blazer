@@ -1,0 +1,55 @@
+# Blazer Dark Theme (Dracula)
+
+[base]
+bg = "#282a36"           # Dark background
+bg_alt = "#44475a"       # Slightly lighter (current line)
+bg_darker = "#21222c"    # Even darker (background darker)
+fg = "#f8f8f2"           # Main text (foreground)
+fg_dim = "#6272a4"       # Dimmed text (comment)
+
+[accents]
+primary = "#bd93f9"      # Purple - main accent
+secondary = "#ff79c6"    # Pink
+accent = "#8be9fd"       # Cyan
+
+[semantic]
+success = "#50fa7b"      # Green
+warning = "#f1fa8c"      # Yellow
+error = "#ff5555"        # Red
+info = "#8be9fd"         # Cyan
+
+[messages]
+user_bubble_bg = "#bd93f9"           # Purple background
+user_bubble_border = "#8be9fd"       # Cyan border
+user_text = "#282a36"                # Dark text on purple
+
+assistant_bubble_bg = "#44475a"      # current line background
+assistant_bubble_border = "#6272a4"  # comment border
+assistant_text = "#f8f8f2"           # Light text
+
+tool_bubble_bg = "#21222c"           # bg darker
+tool_bubble_border = "#bd93f9"       # Purple border
+tool_text = "#f8f8f2"
+
+thinking_bg = "#282a36"
+thinking_border = "#6272a4"
+thinking_text = "#6272a4"            # Dimmed comment
+
+[syntax]
+keyword = "#ff79c6"      # Pink
+function = "#50fa7b"     # Green
+string = "#f1fa8c"       # Yellow
+comment = "#6272a4"      # Comment blue
+type = "#8be9fd"         # Cyan
+operator = "#ff5555"     # Red
+
+[diff]
+added = "#50fa7b"        # Green
+removed = "#ff5555"      # Red
+modified = "#f1fa8c"     # Yellow
+
+[ui]
+border_active = "#bd93f9"    # Purple for active/focused
+border_inactive = "#44475a"  # current line for inactive
+selection = "#44475a"        # current line selection
+cursor = "#f8f8f2"           # Foreground cursor

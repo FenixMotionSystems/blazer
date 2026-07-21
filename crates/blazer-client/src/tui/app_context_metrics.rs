@@ -75,10 +75,25 @@ impl App {
         }
         // Caller needs &mut self to store cache — but context_usage_text takes &self.
         // We'll compute and return; the mutable caller (render_top_bar path) stores it.
-        self.compute_context_usage_text_inner(hash)
+        self.compute_context_usage_text_inner(hash).0
     }
 
-    fn compute_context_usage_text_inner(&self, _hash: u64) -> String {
+    /// Percent of the full max context in use — the same number embedded in
+    /// `context_usage_text()`, exposed for the graphical meter in the top bar.
+    /// Shares the text cache's hash so both stay in sync within a frame.
+    pub(super) fn context_usage_pct(&self) -> usize {
+        let hash = self
+            .last_input_tokens
+            .wrapping_mul(31)
+            .wrapping_add(self.last_output_tokens)
+            .wrapping_add(self.last_response_tokens_used as u64);
+        if self.cached_context_usage_text.is_some() && self.cached_context_usage_hash == hash {
+            return self.cached_context_usage_pct;
+        }
+        self.compute_context_usage_text_inner(hash).1
+    }
+
+    fn compute_context_usage_text_inner(&self, _hash: u64) -> (String, usize) {
         let max_ctx = self.resolved_max_context_tokens();
 
         // Use real API token counts when available (like OpenCode).
@@ -86,13 +101,16 @@ impl App {
         if self.last_input_tokens > 0 {
             let pct = ((self.last_input_tokens as f64 / max_ctx as f64) * 100.0).round() as usize;
             let pct = pct.min(999);
-            return format!(
-                "{}/{} · {}% · in {} out {}",
-                compact_token_count(self.last_input_tokens),
-                compact_token_count(max_ctx as u64),
+            return (
+                format!(
+                    "{}/{} · {}% · in {} out {}",
+                    compact_token_count(self.last_input_tokens),
+                    compact_token_count(max_ctx as u64),
+                    pct,
+                    compact_token_count(self.last_input_tokens),
+                    compact_token_count(self.last_output_tokens),
+                ),
                 pct,
-                compact_token_count(self.last_input_tokens),
-                compact_token_count(self.last_output_tokens),
             );
         }
 
@@ -111,10 +129,13 @@ impl App {
         // showing percent-of-threshold under the same "%" label made
         // 169k/1M read as 21% instead of 17% (live finding 2026-07-06).
         let pct = metrics.percent_of_max.min(999);
-        format!(
-            "{}/{} ctx est · {}%",
-            compact_token_count(metrics.estimated_context_tokens as u64),
-            compact_token_count(metrics.max_context_tokens as u64),
+        (
+            format!(
+                "{}/{} ctx est · {}%",
+                compact_token_count(metrics.estimated_context_tokens as u64),
+                compact_token_count(metrics.max_context_tokens as u64),
+                pct,
+            ),
             pct,
         )
     }
@@ -154,7 +175,9 @@ impl App {
             .wrapping_add(self.last_output_tokens)
             .wrapping_add(self.last_response_tokens_used as u64);
         self.cached_context_usage_hash = hash;
-        self.cached_context_usage_text = Some(self.compute_context_usage_text_inner(hash));
+        let (text, pct) = self.compute_context_usage_text_inner(hash);
+        self.cached_context_usage_text = Some(text);
+        self.cached_context_usage_pct = pct;
     }
 
     /// Invalidate max-context cache (call when model/provider changes).

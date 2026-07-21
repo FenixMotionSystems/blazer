@@ -237,6 +237,12 @@ where
             }
         }
 
+        // Animations (tool pulse, shimmer, smooth scroll, easter eggs) are
+        // time-based: while any source is active we redraw at ~25 fps; with
+        // nothing animated we keep the power-saving idle pacing below.
+        app.tick_smooth_scroll();
+        let wants_anim = app.wants_animation_frame();
+
         // Streaming: throttle to 100ms to avoid flicker on fast token streams.
         // Idle: only redraw when something changed (input, agent msg, etc.) or
         //       once per second to keep the status-bar clock current.
@@ -254,7 +260,10 @@ where
                 needs_redraw = true;
             }
         }
-        let should_draw = if is_streaming {
+        let should_draw = if wants_anim {
+            // Covers streaming too (shimmer wants frames while generating).
+            last_draw_time.elapsed() >= Duration::from_millis(animation::ANIM_FRAME_MS)
+        } else if is_streaming {
             last_draw_time.elapsed() >= Duration::from_millis(100)
         } else {
             needs_redraw || last_draw_time.elapsed() >= Duration::from_millis(1000)
@@ -370,6 +379,8 @@ where
 
         let timeout_duration = if !app.startup_complete {
             Duration::from_millis(100)
+        } else if wants_anim {
+            Duration::from_millis(animation::ANIM_FRAME_MS)
         } else if is_streaming {
             Duration::from_millis(100)
         } else {
@@ -628,6 +639,8 @@ where
                                             }
                                         } else if app.agent_delete_cancel() {
                                             // delete-confirm Esc → back to list, modal stays open
+                                        } else if app.cancel_theme_picker() {
+                                            // theme picker Esc → original theme restored
                                         } else if app.sync_modal_close_bind_picker() {
                                             // Bind-memory picker Esc → back to Target screen
                                         } else if matches!(app.modal, Some(AppModal::Help(_))) {
@@ -841,6 +854,9 @@ where
                                         if app.confirm_mcp_registry_picker().await {
                                             continue;
                                         }
+                                        if app.confirm_theme_picker() {
+                                            continue;
+                                        }
                                         if app.confirm_revert_picker() {
                                             continue;
                                         }
@@ -1017,6 +1033,9 @@ where
                                             continue;
                                         }
                                         if app.update_mcp_picker_filter(Some(c), false) {
+                                            continue;
+                                        }
+                                        if app.update_theme_picker_filter(Some(c), false) {
                                             continue;
                                         }
                                         if app.update_help_filter(Some(c), false) {
@@ -1221,6 +1240,9 @@ where
                                         continue;
                                     }
                                     if app.update_mcp_picker_filter(None, true) {
+                                        continue;
+                                    }
+                                    if app.update_theme_picker_filter(None, true) {
                                         continue;
                                     }
                                     if app.update_help_filter(None, true) {
@@ -1490,8 +1512,9 @@ where
                                                     if let Some(first) = ids.into_iter().next() {
                                                         app.sub_agent_focus = Some(first.clone());
                                                         app.active_session_id = Some(first.clone());
-                                                        app.sub_agent_view = SubAgentView::SubAgentFull(first);
+                                                        app.sub_agent_view = SubAgentView::SubAgentFull(first.clone());
                                                         app.reset_global_token_counters_for_session_switch();
+                                                        app.snap_session_to_end_if_fresh(&first);
                                                     }
                                                 } else {
                                                     // Tab → move focus to next panel in grid.
@@ -1504,9 +1527,12 @@ where
                                                         let current = app.sub_agent_focus.as_deref().unwrap_or("");
                                                         let pos = ids.iter().position(|id| id == current).unwrap_or(0);
                                                         let next = (pos + 1) % ids.len();
-                                                        app.sub_agent_focus = ids.get(next).cloned();
-                                                        app.active_session_id = ids.get(next).cloned();
-                                                        app.reset_global_token_counters_for_session_switch();
+                                                        if let Some(next_id) = ids.get(next).cloned() {
+                                                            app.sub_agent_focus = Some(next_id.clone());
+                                                            app.active_session_id = Some(next_id.clone());
+                                                            app.reset_global_token_counters_for_session_switch();
+                                                            app.snap_session_to_end_if_fresh(&next_id);
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1525,7 +1551,8 @@ where
                                                         let next_id = ids[next].clone();
                                                         app.sub_agent_focus = Some(next_id.clone());
                                                         app.active_session_id = Some(next_id.clone());
-                                                        app.sub_agent_view = SubAgentView::SubAgentFull(next_id);
+                                                        app.sub_agent_view = SubAgentView::SubAgentFull(next_id.clone());
+                                                        app.snap_session_to_end_if_fresh(&next_id);
                                                     }
                                                     app.reset_global_token_counters_for_session_switch();
                                                 }
@@ -1539,8 +1566,9 @@ where
                                                     if let Some(first) = ids.into_iter().next() {
                                                         app.sub_agent_focus = Some(first.clone());
                                                         app.active_session_id = Some(first.clone());
-                                                        app.sub_agent_view = SubAgentView::SubAgentFull(first);
+                                                        app.sub_agent_view = SubAgentView::SubAgentFull(first.clone());
                                                         app.reset_global_token_counters_for_session_switch();
+                                                        app.snap_session_to_end_if_fresh(&first);
                                                     }
                                                 } else {
                                                     let ids = app.sub_agents_ordered();
@@ -1550,14 +1578,34 @@ where
                                                         let pos =
                                                             ids.iter().position(|id| id == current).unwrap_or(0);
                                                         let next = (pos + 1) % ids.len();
-                                                        app.sub_agent_focus = ids.get(next).cloned();
-                                                        app.active_session_id = ids.get(next).cloned();
-                                                        app.reset_global_token_counters_for_session_switch();
+                                                        if let Some(next_id) = ids.get(next).cloned() {
+                                                            app.sub_agent_focus = Some(next_id.clone());
+                                                            app.active_session_id = Some(next_id.clone());
+                                                            app.reset_global_token_counters_for_session_switch();
+                                                            app.snap_session_to_end_if_fresh(&next_id);
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
                                     }
+                                }
+                                // P9 — Alt+digit shortcuts for direct
+                                // navigation between the Coordinator
+                                // (Alt+0) and the Nth live sub-agent
+                                // (Alt+1..Alt+9). If the index is
+                                // out of range we silently no-op (the
+                                // plan suggests a brief number flash
+                                // in the status bar as an optional
+                                // signal; skipping it keeps the diff
+                                // small).
+                                (KeyCode::Char(c), modifiers)
+                                    if app.modal.is_none()
+                                        && c.is_ascii_digit()
+                                        && modifiers.contains(KeyModifiers::ALT) =>
+                                {
+                                    let digit = c.to_digit(10).unwrap_or(0) as usize;
+                                    app.jump_to_subagent_by_index(digit);
                                 }
                                 (KeyCode::Right, modifiers)
                                     if app.modal.is_none()
@@ -1663,6 +1711,8 @@ where
                                         continue;
                                     } else if app.move_mcp_picker_selection(-1) {
                                         continue;
+                                    } else if app.move_theme_picker_selection(-1) {
+                                        continue;
                                     } else if app.move_revert_picker_selection(-1) {
                                         continue;
                                     } else if app.move_agents_list_selection(-1) {
@@ -1739,11 +1789,11 @@ where
                                 }
                                 (KeyCode::PageUp, _) => {
                                     if !app.move_help_selection(-10) {
-                                        app.scroll_up_by(if app.modal.is_some() {
-                                            app.modal_scroll_step().saturating_mul(2)
+                                        if app.modal.is_some() {
+                                            app.scroll_up_by(app.modal_scroll_step().saturating_mul(2));
                                         } else {
-                                            app.page_scroll_step()
-                                        });
+                                            app.smooth_page_up();
+                                        }
                                     }
                                 }
                                 (KeyCode::Down, _) => {
@@ -1760,6 +1810,8 @@ where
                                     } else if app.move_sync_selection(1) {
                                         continue;
                                     } else if app.move_mcp_picker_selection(1) {
+                                        continue;
+                                    } else if app.move_theme_picker_selection(1) {
                                         continue;
                                     } else if app.move_revert_picker_selection(1) {
                                         continue;
@@ -1822,11 +1874,11 @@ where
                                 }
                                 (KeyCode::PageDown, _) => {
                                     if !app.move_help_selection(10) {
-                                        app.scroll_down_by(if app.modal.is_some() {
-                                            app.modal_scroll_step().saturating_mul(2)
+                                        if app.modal.is_some() {
+                                            app.scroll_down_by(app.modal_scroll_step().saturating_mul(2));
                                         } else {
-                                            app.page_scroll_step()
-                                        });
+                                            app.smooth_page_down();
+                                        }
                                     }
                                 }
                                 // Ctrl+Shift+N = new session
@@ -1913,12 +1965,18 @@ where
                         Event::Mouse(mouse) => match mouse.kind {
                             MouseEventKind::ScrollUp => {
                                 if !app.move_help_selection(-3) {
-                                    app.scroll_up();
+                                    // P7d — wheel-under-cursor dispatch.
+                                    // Fall back to the active session's
+                                    // smooth scroll when the cursor
+                                    // isn't over a swarm panel or a
+                                    // picker (those handle their own
+                                    // scrolling).
+                                    app.wheel_scroll_under_cursor(mouse.column, mouse.row, -3);
                                 }
                             }
                             MouseEventKind::ScrollDown => {
                                 if !app.move_help_selection(3) {
-                                    app.scroll_down();
+                                    app.wheel_scroll_under_cursor(mouse.column, mouse.row, 3);
                                 }
                             }
                             MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
@@ -1930,52 +1988,157 @@ where
                                             && mouse.row >= area.y
                                             && mouse.row < area.y + area.height
                                     }) {
-                                        app.selection_anchor = Some((mouse.column, mouse.row));
-                                        app.selection_focus = Some((mouse.column, mouse.row));
+                                        // P10a — store the click in
+                                        // content-space so the
+                                        // selection survives
+                                        // scrolling. The
+                                        // `content_line` is the
+                                        // visual row index including
+                                        // wrapping: row 0 is the
+                                        // first wrapped line of the
+                                        // transcript.
+                                        let session_id = app
+                                            .active_session_id
+                                            .clone()
+                                            .unwrap_or_default();
+                                        let content_line = (mouse.row
+                                            as usize)
+                                            .saturating_sub(
+                                                app.selectable_chat_area
+                                                    .map_or(0, |a| a.y)
+                                                    as usize,
+                                            )
+                                            // P12a — resolved (pin →
+                                            // max_scroll), never the raw
+                                            // usize::MAX sentinel.
+                                            .saturating_add(
+                                                app.resolved_scroll_offset()
+                                            );
+                                        let col = mouse.column.saturating_sub(
+                                            app.selectable_chat_area
+                                                .map_or(0, |a| a.x),
+                                        );
+                                        let p = crate::tui::models::SelectionPoint {
+                                            session_id,
+                                            content_line,
+                                            col,
+                                        };
+                                        app.selection_anchor = Some(p.clone());
+                                        app.selection_focus = Some(p);
                                         app.selection_text.clear();
+                                        app.selection_autoscroll = None;
                                     } else {
                                         app.clear_selection();
                                     }
                                 }
                             }
                             MouseEventKind::Drag(crossterm::event::MouseButton::Left) => {
+                                // P7c — scrollbar thumb drag wins over
+                                // text selection: when the user grabs
+                                // the thumb we route every Drag event
+                                // through the proportional mapping and
+                                // never let the selection auto-scroll
+                                // code touch the transcript.
+                                if app.scrollbar_drag.is_some() {
+                                    app.drag_scrollbar_to(mouse.row);
+                                    continue;
+                                }
                                 if let Some(area) = app.selectable_chat_area {
                                     if app.selection_anchor.is_some() && area.width > 0 && area.height > 0 {
+                                        // P10a — focus is in content-space
+                                        // too: clamp the screen row,
+                                        // convert to content_line, and
+                                        // keep the session_id so a switch
+                                        // can drop the selection.
                                         let clamped_col = mouse
                                             .column
                                             .clamp(area.x, area.x + area.width.saturating_sub(1));
                                         let clamped_row = mouse
                                             .row
                                             .clamp(area.y, area.y + area.height.saturating_sub(1));
-                                        app.selection_focus = Some((clamped_col, clamped_row));
+                                        let session_id = app
+                                            .active_session_id
+                                            .clone()
+                                            .unwrap_or_default();
+                                        let content_line = (clamped_row
+                                            as usize)
+                                            .saturating_sub(area.y as usize)
+                                            // P12a — resolved, see the
+                                            // Down arm above.
+                                            .saturating_add(
+                                                app.resolved_scroll_offset(),
+                                            );
+                                        let col = clamped_col.saturating_sub(area.x);
+                                        app.selection_focus = Some(
+                                            crate::tui::models::SelectionPoint {
+                                                session_id,
+                                                content_line,
+                                                col,
+                                            },
+                                        );
                                         app.mouse_dragged = true;
 
                                         // Edge-scroll: if dragging near top/bottom of chat area, scroll
                                         const EDGE_ROWS: u16 = 3;
                                         if mouse.row <= area.y + EDGE_ROWS {
                                             app.scroll_up_by(1);
+                                            app.selection_autoscroll = Some(
+                                                crate::tui::models::SelectionAutoscroll::Up,
+                                            );
                                         } else if mouse.row
                                             >= area.y + area.height.saturating_sub(EDGE_ROWS + 1)
                                         {
                                             app.scroll_down_by(1);
+                                            app.selection_autoscroll = Some(
+                                                crate::tui::models::SelectionAutoscroll::Down,
+                                            );
+                                        } else {
+                                            app.selection_autoscroll = None;
                                         }
                                     }
                                 }
                             }
                             MouseEventKind::Moved => {
+                                // P7a — track the cursor globally. Modal
+                                // hover (existing) still runs; we also
+                                // remember the position so renderers
+                                // can light up interactive elements
+                                // (P7b) and the wheel arm can dispatch
+                                // by position (P7d). Throttle the
+                                // redraw by IDENTITY (only redraw when
+                                // the target changes) — the run loop
+                                // compares the last hover position to
+                                // the new one and only sets
+                                // `needs_redraw` if they differ.
+                                let prev = app.hover_pos;
+                                app.hover_pos = Some((mouse.column, mouse.row));
+                                let target_changed = prev != app.hover_pos;
                                 if app.modal.is_some()
                                     && app.handle_modal_hover(mouse.column, mouse.row)
                                 {
                                     needs_redraw = true;
                                 }
+                                if target_changed {
+                                    needs_redraw = true;
+                                }
                             }
                             MouseEventKind::Up(crossterm::event::MouseButton::Left) => {
+                                // P7c — releasing the scrollbar thumb
+                                // ends the drag; don't fall through to
+                                // the click handler (which would
+                                // otherwise re-trigger a focus or
+                                // selection).
+                                if app.scrollbar_drag.take().is_some() {
+                                    app.mouse_dragged = false;
+                                    continue;
+                                }
                                 if app.mouse_dragged {
                                     if app.selection_anchor != app.selection_focus {
                                         app.pending_selection_copy = true;
                                     } else {
                                         app.clear_selection();
                                     }
+                                    app.selection_autoscroll = None;
                                 } else {
                                     app.clear_selection();
                                     app.handle_click(mouse.column, mouse.row);

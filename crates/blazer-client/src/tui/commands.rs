@@ -1121,6 +1121,23 @@ impl App {
                     }
                 }
             }
+            "/theme" | "/th" => {
+                let msg = match parts.get(1).copied() {
+                    Some(name) if !name.trim().is_empty() => self.set_active_theme(name.trim()),
+                    // P13 — no args opens the picker modal (live preview);
+                    // the plain text listing stays available via the modal's filter.
+                    _ => self.open_theme_picker(),
+                };
+                self.push_system_message(msg);
+            }
+            // Easter egg: replay the startup Matrix rain for a couple of
+            // seconds. Registered in COMMANDS (with /mx alias) so it never
+            // leaks to the LLM as a plain user message.
+            "/matrix" | "/mx" => {
+                if self.startup_complete {
+                    self.matrix_started = Some(Instant::now());
+                }
+            }
             "/lang" | "/language" => match parts.get(1).copied() {
                 Some("en") => {
                     self.lang = i18n::lang_en();

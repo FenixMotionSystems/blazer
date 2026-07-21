@@ -1,7 +1,23 @@
 use super::*;
 
 impl App {
+    /// Resolved scroll offset of the active session: the `usize::MAX`
+    /// pinned-at-bottom sentinel maps to the last frame's `max_scroll`.
+    /// The render resolves the pin LOCALLY (`final_scroll`, chat.rs) and
+    /// never writes it back, so any raw reader of `s.scroll_offset`
+    /// inherits the sentinel (P12a: selection endpoints saturated to
+    /// `usize::MAX` and the selection silently collapsed to nothing).
+    pub(crate) fn resolved_scroll_offset(&self) -> usize {
+        let raw = self.active_session().map_or(0, |s| s.scroll_offset);
+        if raw == usize::MAX {
+            self.scroll_area.map_or(0, |a| a.max_scroll)
+        } else {
+            raw
+        }
+    }
+
     pub(super) fn scroll_to_bottom(&mut self) {
+        self.cancel_smooth_scroll();
         if let Some(s) = self.active_session_mut() {
             s.scroll_offset = usize::MAX;
         }
@@ -42,6 +58,7 @@ impl App {
         } else if self.modal.is_some() {
             self.modal_scroll = self.modal_scroll.saturating_sub(lines.max(1));
         } else {
+            self.cancel_smooth_scroll();
             if let Some(s) = self.active_session_mut() {
                 s.scroll_offset = s.scroll_offset.saturating_sub(lines.max(1));
             }
@@ -65,6 +82,7 @@ impl App {
         } else if self.modal.is_some() {
             self.modal_scroll = self.modal_scroll.saturating_add(lines.max(1));
         } else {
+            self.cancel_smooth_scroll();
             if let Some(s) = self.active_session_mut() {
                 s.scroll_offset = s.scroll_offset.saturating_add(lines.max(1));
             }
@@ -98,6 +116,9 @@ impl App {
         if let Some(s) = self.sessions.get_mut(session_id) {
             s.scroll_offset = usize::MAX;
         }
+        if self.active_session_id.as_deref() == Some(session_id) {
+            self.cancel_smooth_scroll();
+        }
     }
 
     pub(super) fn scroll_up(&mut self) {
@@ -116,6 +137,256 @@ impl App {
             self.line_scroll_step()
         };
         self.scroll_down_by(step);
+    }
+
+    /// Wheel/PgUp/PgDn smooth-scroll entry points (batch 3: eased, time-based).
+    /// Modals keep their instant scrolling — the easing only applies to the
+    /// chat transcript.
+    #[allow(dead_code)] // P7d routed mouse through wheel_scroll_under_cursor
+    pub(crate) fn smooth_scroll_up(&mut self) {
+        if self.modal.is_some() {
+            self.scroll_up();
+        } else {
+            let step = self.line_scroll_step() as isize;
+            self.smooth_scroll_lines(-step);
+        }
+    }
+
+    #[allow(dead_code)] // P7d routed mouse through wheel_scroll_under_cursor
+    pub(crate) fn smooth_scroll_down(&mut self) {
+        if self.modal.is_some() {
+            self.scroll_down();
+        } else {
+            let step = self.line_scroll_step() as isize;
+            self.smooth_scroll_lines(step);
+        }
+    }
+
+    pub(crate) fn smooth_page_up(&mut self) {
+        let step = self.page_scroll_step() as isize;
+        self.smooth_scroll_lines(-step);
+    }
+
+    pub(crate) fn smooth_page_down(&mut self) {
+        let step = self.page_scroll_step() as isize;
+        self.smooth_scroll_lines(step);
+    }
+
+    /// P7d — wheel-under-cursor dispatch. The wheel event is delivered
+    /// with a position; decide which session to scroll based on
+    /// whether that position lies inside:
+    ///   (a) the main chat area — scroll the active session (default);
+    ///   (b) a swarm panel — scroll that sub-agent's session, even if
+    ///       it isn't the active one (P7d's "scroll real" request);
+    ///   (c) a picker modal with a list — let its own logic handle
+    ///       the selection move (the run loop already routes help and
+    ///       the rest have their own mouse handlers, so this is mostly
+    ///       a no-op fallback);
+    ///   (d) anywhere else — drop the event.
+    /// `delta` is the line count (+down, -up) and is a small fixed
+    /// step (typically ±3) for wheel ticks.
+    pub(crate) fn wheel_scroll_under_cursor(&mut self, col: u16, row: u16, delta: isize) {
+        if self.modal.is_some() {
+            // Pickers keep their own mouse handling; the run loop
+            // already routes their selection. We just smooth-scroll
+            // the chat if no picker took it.
+            self.smooth_scroll_lines(delta);
+            return;
+        }
+        // (b) swarm panel under the cursor?
+        if let Some((session_id, _)) = self
+            .swarm_panel_rects
+            .iter()
+            .find(|(_, rect)| {
+                col >= rect.x
+                    && col < rect.x + rect.width
+                    && row >= rect.y
+                    && row < rect.y + rect.height
+            })
+            .cloned()
+        {
+            if let Some(s) = self.sessions.get_mut(&session_id) {
+                // Direct (non-smooth) scroll: the focus stays where it
+                // is, only the panel under the cursor reacts. Keep the
+                // existing in-flight smooth-scroll on the active
+                // session intact — the user is just looking, not
+                // steering.
+                // approximate clamp: main chat metrics (the grid stores
+                // no per-panel scroll areas today) — P12c.
+                let max_scroll = self
+                    .scroll_area
+                    .map_or(0, |a| a.max_scroll);
+                // P12b — resolve the pinned-at-bottom sentinel BEFORE
+                // applying the delta, in BOTH directions: with the raw
+                // usize::MAX a wheel-up `saturating_sub` stays glued to
+                // the sentinel and the render clamps it back to the
+                // bottom, so scrolling up in a pinned panel was inert.
+                if s.scroll_offset == usize::MAX {
+                    s.scroll_offset = max_scroll;
+                }
+                if delta < 0 {
+                    s.scroll_offset = s.scroll_offset.saturating_sub((-delta) as usize);
+                } else {
+                    s.scroll_offset = s
+                        .scroll_offset
+                        .saturating_add(delta as usize)
+                        .min(max_scroll);
+                }
+            }
+            return;
+        }
+        // (a) main chat area → smooth-scroll the active session.
+        self.smooth_scroll_lines(delta);
+    }
+
+    /// P7c — map a cursor row to `scroll_offset` while a scrollbar
+    /// thumb drag is in flight. The `ScrollArea` already knows the
+    /// track height, the visible height and the total content height
+    /// (`max_scroll`); this re-uses the same math as the render
+    /// (thumb_pos → scroll_offset) but in the other direction.
+    /// The scrollbar track lives one row below the top button
+    /// (`▲`) and one row above the bottom button (`▼`), so we offset
+    /// by `1`.
+    pub(crate) fn drag_scrollbar_to(&mut self, row: u16) {
+        let Some(area) = self.scroll_area else {
+            return;
+        };
+        let visible_height = area.visible_height.max(1);
+        let max_scroll = area.max_scroll;
+        let track_height = area.area.height.saturating_sub(2) as usize; // ▲▼ gutters
+        if track_height == 0 || max_scroll == 0 {
+            return;
+        }
+        // Inverse of: thumb_pos = (track - thumb) * scroll / max_scroll
+        // scroll = thumb_pos * max_scroll / (track - thumb)
+        let thumb_height =
+            ((track_height * visible_height) / area.total_lines.max(1)).max(1);
+        let usable = track_height.saturating_sub(thumb_height);
+        if usable == 0 {
+            return;
+        }
+        // row is the absolute screen row; the track starts at
+        // area.area.y + 1 (below the ▲ button).
+        let rel = (row as isize - area.area.y as isize - 1).clamp(0, usable as isize) as usize;
+        let new_scroll = (rel * max_scroll) / usable;
+        if let Some(s) = self.active_session_mut() {
+            s.scroll_offset = new_scroll.min(max_scroll);
+        }
+    }
+}
+
+#[cfg(test)]
+mod wheel_under_cursor_tests {
+    use super::*;
+    use ratatui::layout::Rect;
+
+    fn make_scroll_area() -> crate::tui::ScrollArea {
+        crate::tui::ScrollArea {
+            area: Rect::new(0, 0, 80, 24),
+            total_lines: 500,
+            visible_height: 24,
+            max_scroll: 476,
+        }
+    }
+
+    fn app_with_panel() -> App {
+        let mut app = App::default();
+        app.scroll_area = Some(make_scroll_area());
+        // Pretend there's a swarm panel covering rows 5-15, cols 40-80
+        app.swarm_panel_rects = vec![(
+            "child-1".into(),
+            Rect::new(40, 5, 40, 10),
+        )];
+        if let Some(s) = app.active_session_mut() {
+            s.scroll_offset = usize::MAX;
+        }
+        // Seed the child session with messages so the wheel has
+        // something to scroll.
+        let child = crate::tui::session_state::TuiSessionState::new("child-1".into());
+        app.sessions.insert("child-1".into(), child);
+        app
+    }
+
+    // P7d — wheel over a swarm panel scrolls THAT session, not the
+    // active one.
+    #[test]
+    fn wheel_over_swarm_panel_scrolls_that_session() {
+        let mut app = app_with_panel();
+        // Pre-set the child session's scroll so we can see it move.
+        app.sessions.get_mut("child-1").unwrap().scroll_offset = 100;
+        let original_active = app.active_session().unwrap().scroll_offset;
+
+        app.wheel_scroll_under_cursor(50, 10, -3);
+
+        let child_after = app.sessions.get("child-1").unwrap().scroll_offset;
+        assert_eq!(child_after, 97, "child panel scrolled up by 3");
+        assert_eq!(
+            app.active_session().unwrap().scroll_offset,
+            original_active,
+            "active session's scroll was not touched"
+        );
+    }
+
+    // P12b — wheel-UP over a swarm panel whose session is pinned at the
+    // bottom (usize::MAX sentinel) must scroll up from the resolved
+    // bottom, not stay glued to the sentinel.
+    #[test]
+    fn wheel_up_over_pinned_swarm_panel_scrolls_from_bottom() {
+        let mut app = app_with_panel();
+        // Child session pinned at bottom.
+        app.sessions.get_mut("child-1").unwrap().scroll_offset = usize::MAX;
+
+        app.wheel_scroll_under_cursor(50, 10, -3);
+
+        let child_after = app.sessions.get("child-1").unwrap().scroll_offset;
+        assert_eq!(
+            child_after, 473,
+            "pinned panel resolves the sentinel then scrolls up 3 (476 - 3), got {child_after}"
+        );
+    }
+
+    // P12a — resolved_scroll_offset maps the pinned-at-bottom sentinel to
+    // the last frame's max_scroll and passes plain offsets through.
+    #[test]
+    fn resolved_scroll_offset_maps_pin_to_max_scroll() {
+        let mut app = app_with_panel();
+        // Active session pinned → resolves to max_scroll (476).
+        app.active_session_mut().unwrap().scroll_offset = usize::MAX;
+        assert_eq!(app.resolved_scroll_offset(), 476);
+        // Plain offset passes through untouched.
+        app.active_session_mut().unwrap().scroll_offset = 42;
+        assert_eq!(app.resolved_scroll_offset(), 42);
+    }
+
+    // P7d — wheel over the main chat area schedules a smooth-scroll
+    // animation targeting scroll_offset = 97 (100 - 3).
+    #[test]
+    fn wheel_over_chat_area_scrolls_active_session() {
+        let mut app = app_with_panel();
+        app.active_session_mut().unwrap().scroll_offset = 100;
+        app.wheel_scroll_under_cursor(10, 10, -3);
+        let anim = app
+            .scroll_anim
+            .as_ref()
+            .expect("smooth scroll animation scheduled");
+        assert_eq!(anim.to, 97.0, "wheel-up of 3 over chat should target 97");
+    }
+
+    // P7d — wheel over the panel area doesn't accidentally scroll
+    // the active session.
+    #[test]
+    fn wheel_does_not_affect_active_session_when_over_swarm_panel() {
+        let mut app = app_with_panel();
+        let original_active = app.active_session().unwrap().scroll_offset;
+        // Multiple ticks over the panel
+        for _ in 0..5 {
+            app.wheel_scroll_under_cursor(50, 10, -3);
+        }
+        assert_eq!(
+            app.active_session().unwrap().scroll_offset,
+            original_active,
+            "active session's scroll must not change when wheel hits a swarm panel"
+        );
     }
 }
 

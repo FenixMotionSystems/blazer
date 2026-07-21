@@ -1,0 +1,55 @@
+# Blazer Dark Theme (Kanagawa)
+
+[base]
+bg = "#1f1f28"           # sumiInk2
+bg_alt = "#2a2a37"       # sumiInk1
+bg_darker = "#16161d"    # sumiInk3
+fg = "#dcd7ba"           # fujiWhite
+fg_dim = "#727169"       # fujiGray
+
+[accents]
+primary = "#7e9cd8"      # waveBlue1 - main accent
+secondary = "#957fb8"    # onijiViolet
+accent = "#7fb4ca"       # waveBlue2
+
+[semantic]
+success = "#98bb6c"      # springGreen
+warning = "#e6c384"      # autumnYellow
+error = "#c34043"        # samuraiRed
+info = "#7fb4ca"         # waveBlue2
+
+[messages]
+user_bubble_bg = "#7e9cd8"
+user_bubble_border = "#7fb4ca"
+user_text = "#1f1f28"
+
+assistant_bubble_bg = "#2a2a37"
+assistant_bubble_border = "#363646"
+assistant_text = "#dcd7ba"
+
+tool_bubble_bg = "#16161d"
+tool_bubble_border = "#7e9cd8"
+tool_text = "#dcd7ba"
+
+thinking_bg = "#1f1f28"
+thinking_border = "#363646"
+thinking_text = "#727169"
+
+[syntax]
+keyword = "#957fb8"      # onijiViolet
+function = "#7e9cd8"     # waveBlue1
+string = "#98bb6c"      # springGreen
+comment = "#727169"      # fujiGray
+type = "#ffa066"         # surimiOrange
+operator = "#c34043"     # samuraiRed
+
+[diff]
+added = "#98bb6c"        # springGreen
+removed = "#c34043"      # samuraiRed
+modified = "#e6c384"     # autumnYellow
+
+[ui]
+border_active = "#7e9cd8"    # waveBlue1
+border_inactive = "#2a2a37"  # sumiInk1
+selection = "#363646"        # sumiInk0
+cursor = "#dcd7ba"           # fujiWhite

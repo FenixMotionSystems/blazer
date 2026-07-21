@@ -36,6 +36,9 @@ pub struct TuiSessionState {
     pub denied_tool_ids: HashSet<String>,
     pub active_tool_catalog: BTreeMap<String, ToolStub>,
     pub tool_start_times: HashMap<String, Instant>,
+    /// When each tool last completed successfully — drives the brief green
+    /// flash on the ✓ icon (render/animation). Pruned on insert.
+    pub tool_completed_at: HashMap<String, Instant>,
     pub session_approved: HashSet<String>,
     pub pending_images: Vec<ImageAttachment>,
     pub is_agent_running: bool,
@@ -91,6 +94,7 @@ impl TuiSessionState {
             denied_tool_ids: HashSet::new(),
             active_tool_catalog: BTreeMap::new(),
             tool_start_times: HashMap::new(),
+            tool_completed_at: HashMap::new(),
             session_approved: HashSet::new(),
             pending_images: vec![],
             is_agent_running: false,

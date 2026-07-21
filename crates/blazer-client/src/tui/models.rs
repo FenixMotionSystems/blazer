@@ -82,6 +82,17 @@ pub struct BlazerServerTomlBackend {
 pub struct BlazerClientToml {
     pub connection: Option<BlazerClientTomlConnection>,
     pub workspace: Option<BlazerClientTomlWorkspace>,
+    pub ui: Option<BlazerClientTomlUi>,
+}
+
+/// `[ui]` preferences (lang, theme). Unknown keys (mouse, max_scroll_lines,
+/// ...) are kept via `extra` so re-saving the config does not drop them.
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct BlazerClientTomlUi {
+    pub lang: Option<String>,
+    pub theme: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -414,7 +425,11 @@ pub struct StreamingResponse {
     pub thinking: String,
     pub content: String,
     pub tool_results: Vec<ToolExecution>,
-    #[allow(dead_code)]
+    /// P11 — early tool name announcement set by the
+    /// `ToolCallPending` agent message and consumed by the status
+    /// bar to show "Preparando X…" before the matching
+    /// `ToolRequest` arrives. Cleared on `ToolRequest` and on
+    /// streaming finalize.
     pub partial_tool: Option<String>,
     pub last_error: Option<String>,
     pub finish_reason: Option<String>,
@@ -464,6 +479,28 @@ pub struct ClickableRegion {
     pub action: ClickAction,
 }
 
+/// P10a — one endpoint of a text selection, in content-space (the
+/// chat's wrapped-line coordinate system). `content_line` is the
+/// VISUAL line index, not the source message index — every wrap
+/// counts as one line. Carrying `session_id` lets us drop the
+/// selection on a session switch (P10d) and reason about which
+/// transcript the range lives in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectionPoint {
+    pub session_id: String,
+    pub content_line: usize,
+    pub col: u16,
+}
+
+/// P10c — direction of the autoscroll forced by holding the drag
+/// at the edge of the chat area. `Up` = scroll up (towards older
+/// lines), `Down` = scroll down (towards newer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionAutoscroll {
+    Up,
+    Down,
+}
+
 #[derive(Clone)]
 pub enum ClickAction {
     ToggleThinking(String),
@@ -482,6 +519,17 @@ pub enum ClickAction {
     /// Give keyboard focus to a sub-agent panel in the swarm grid (payload:
     /// the member's session_id) — same effect as Tab-cycling onto it.
     FocusSubagentPanel(String),
+    /// Begin dragging the chat scrollbar thumb. The `u16` is the
+    /// row offset (in cells) between the click point and the top of
+    /// the thumb — used by the Drag handler to keep the relative
+    /// grab point stable while the cursor moves. Drag never starts
+    /// text selection (the scrollbar column is excluded from the
+    /// selectable chat area).
+    StartScrollbarDrag(u16),
+    /// Easter-egg click on the "BLAZER" badge in the top bar. Triggers
+    /// a short "party mode" gradient sweep; 5 clicks within 2s drop
+    /// the user into the Matrix rain.
+    BrandBadge,
     // Modal item selection (visual index into filtered list)
     SelectProviderEntry(usize),
     SelectModelEntry(usize),
