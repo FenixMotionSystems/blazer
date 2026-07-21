@@ -276,8 +276,14 @@ where
         }
 
         if app.pending_selection_copy {
-            if !app.selection_text.trim().is_empty() {
-                let _ = try_copy_to_clipboard(&app.selection_text);
+            // P12d — copy the FULL content-space range (including lines
+            // scrolled off the viewport); fall back to the visible-buffer
+            // extraction if the transcript rebuild isn't possible.
+            let text = crate::tui::render::chat::selected_transcript_text(&app)
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| app.selection_text.clone());
+            if !text.trim().is_empty() {
+                let _ = try_copy_to_clipboard(&text);
             }
             app.pending_selection_copy = false;
         }
@@ -495,8 +501,14 @@ where
                                             continue;
                                         }
                                     }
-                                    if !app.selection_text.trim().is_empty() {
-                                        let _ = try_copy_to_clipboard(&app.selection_text);
+                                    // P12d — same full-range extraction as the
+                                    // mouse-release copy path above.
+                                    let full_range =
+                                        crate::tui::render::chat::selected_transcript_text(&app)
+                                            .filter(|t| !t.trim().is_empty());
+                                    let chat_sel = full_range.unwrap_or_else(|| app.selection_text.clone());
+                                    if !chat_sel.trim().is_empty() {
+                                        let _ = try_copy_to_clipboard(&chat_sel);
                                         app.pending_selection_copy = false;
                                         app.clear_selection();
                                         continue;

@@ -1570,6 +1570,164 @@ pub fn render_subagent_cards(
     }
 }
 
+// ---------------------------------------------------------------------------
+// P12d — full-range selection copy (including off-screen lines)
+// ---------------------------------------------------------------------------
+
+/// Extract the FULL text of the current content-space selection — including
+/// lines that are scrolled off the viewport. The visible-buffer extraction
+/// in `apply_selection_highlight` can only copy what's on screen; this walks
+/// the transcript rebuilding each message's lines with the SAME builder
+/// (`build_message_lines`) and the SAME wrapper (ratatui's `WordWrapper` via
+/// `Paragraph`) the render uses, so visual-line indices line up exactly with
+/// the selection endpoints. One-shot cost per copy, bounded per message.
+///
+/// Caveat: selection columns are CELL offsets; we slice by chars, so wide
+/// glyphs (emoji, CJK) near the selection edges may be off by a char.
+/// Windowed-render note: this intentionally sits behind one function — when
+/// `feat/tui-windowed-render` lands, only this needs to read from its
+/// measuring pass instead of rebuilding.
+pub(crate) fn selected_transcript_text(app: &App) -> Option<String> {
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let (anchor, focus) = (
+        app.selection_anchor.as_ref()?,
+        app.selection_focus.as_ref()?,
+    );
+    if anchor == focus {
+        return None;
+    }
+    let (start, end) = if (anchor.content_line, anchor.col) <= (focus.content_line, focus.col) {
+        (anchor, focus)
+    } else {
+        (focus, anchor)
+    };
+    let session = app.sessions.get(&anchor.session_id)?;
+    let inner = app.selectable_chat_area?;
+    if inner.width == 0 {
+        return None;
+    }
+    let width = inner.width;
+    let theme = &app.theme;
+    let now = Instant::now();
+
+    let mut out: Vec<String> = Vec::new();
+    let mut y: usize = 0;
+    for (msg_idx, msg) in session.messages.iter().enumerate() {
+        if y > end.content_line {
+            break;
+        }
+        // Separator visual row between messages (mirrors Pass 1's
+        // `current_y += 1` in render_chat_area).
+        if msg_idx > 0 {
+            if y >= start.content_line {
+                push_selection_row(&mut out, "", start, end, y);
+            }
+            y += 1;
+        }
+
+        let input = MessageRenderInput {
+            app,
+            theme,
+            msg,
+            show_thinking: session.show_thinking,
+            collapsed_thinking: &session.collapsed_thinking,
+            collapsed_tools: &session.collapsed_tools,
+            collapsed_compaction: &session.collapsed_compaction,
+            inner,
+            base_y: 0,
+            now,
+        };
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let mut scratch_clicks: Vec<PendingClickable> = Vec::new();
+        build_message_lines(input, &mut lines, &mut scratch_clicks);
+        let rows = Paragraph::new(lines.clone())
+            .wrap(Wrap { trim: false })
+            .line_count(width);
+        if rows == 0 {
+            continue;
+        }
+
+        if y + rows > start.content_line && y <= end.content_line {
+            // Render this message's lines into an off-screen buffer so the
+            // WordWrapper itself decides the visual rows (single source of
+            // truth), then read the rows back as plain text.
+            let backend = TestBackend::new(width, rows as u16);
+            let mut terminal = Terminal::new(backend).ok()?;
+            terminal
+                .draw(|f| {
+                    f.render_widget(
+                        Paragraph::new(lines).wrap(Wrap { trim: false }),
+                        f.area(),
+                    );
+                })
+                .ok()?;
+            let buf = terminal.backend().buffer().clone();
+            for i in 0..rows {
+                let line_no = y + i;
+                if line_no < start.content_line || line_no > end.content_line {
+                    continue;
+                }
+                let mut row_text = String::new();
+                for col in 0..width {
+                    let sym = buf[(col, i as u16)].symbol();
+                    row_text.push_str(if sym.is_empty() || sym == "\0" { " " } else { sym });
+                }
+                push_selection_row(&mut out, row_text.trim_end(), start, end, line_no);
+            }
+        }
+        y += rows;
+    }
+
+    if out.is_empty() {
+        return None;
+    }
+    // Trim leading/trailing blank rows (same cleanup as the visible path).
+    while out.first().is_some_and(|l: &String| l.is_empty()) {
+        out.remove(0);
+    }
+    while out.last().is_some_and(|l: &String| l.is_empty()) {
+        out.pop();
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(out.join("\n"))
+}
+
+/// Push one visual row into the selection output, applying the column
+/// trims of the first/last selected lines.
+fn push_selection_row(
+    out: &mut Vec<String>,
+    row: &str,
+    start: &crate::tui::models::SelectionPoint,
+    end: &crate::tui::models::SelectionPoint,
+    line_no: usize,
+) {
+    let chars: Vec<char> = row.chars().collect();
+    let from = if line_no == start.content_line {
+        start.col as usize
+    } else {
+        0
+    };
+    let inclusive_to = if line_no == end.content_line {
+        end.col as usize
+    } else {
+        usize::MAX
+    };
+    if chars.is_empty() || from >= chars.len() {
+        out.push(String::new());
+        return;
+    }
+    let to = inclusive_to.min(chars.len() - 1);
+    if to < from {
+        out.push(String::new());
+        return;
+    }
+    let slice: String = chars[from..=to].iter().collect();
+    out.push(slice.trim_end().to_string());
+}
+
 #[cfg(test)]
 mod scroll_bottom_tests {
     use super::*;
@@ -2095,5 +2253,98 @@ mod tool_pulse_tests {
             c_s0, c_s1,
             "pulse must move the color between s=0 and s=1"
         );
+    }
+}
+
+#[cfg(test)]
+mod selection_copy_tests {
+    use super::*;
+    use crate::tui::models::SelectionPoint;
+    use blazer_common::{ChatMessage, MessageRole};
+
+    fn app_with_marked_messages() -> App {
+        let mut app = App::default();
+        // Small viewport: most of the transcript is OFF-SCREEN. The whole
+        // point of P12d is that copying still gets everything.
+        app.selectable_chat_area = Some(Rect::new(0, 0, 80, 5));
+        let sid = app.active_session_id.clone().unwrap();
+        let s = app.active_session_mut().unwrap();
+        for i in 0..6 {
+            s.messages.push(ChatMessage {
+                id: format!("m{i}"),
+                role: if i % 2 == 0 {
+                    MessageRole::User
+                } else {
+                    MessageRole::Assistant
+                },
+                content: format!("MARKER-{i} some content to copy"),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                timestamp: chrono::Utc::now(),
+            });
+        }
+        // Select from the very top to way past the end.
+        app.selection_anchor = Some(SelectionPoint {
+            session_id: sid.clone(),
+            content_line: 0,
+            col: 0,
+        });
+        app.selection_focus = Some(SelectionPoint {
+            session_id: sid,
+            content_line: 10_000,
+            col: 79,
+        });
+        app
+    }
+
+    #[test]
+    fn copy_covers_lines_beyond_the_viewport() {
+        let app = app_with_marked_messages();
+        let text = selected_transcript_text(&app).expect("selection text");
+        for i in 0..6 {
+            assert!(
+                text.contains(&format!("MARKER-{i}")),
+                "full-range copy must include MARKER-{i} even though the viewport is 5 rows"
+            );
+        }
+        // And it must be longer than what a 5-row viewport could ever hold.
+        assert!(
+            text.lines().count() > 5,
+            "expected more lines than the viewport height, got {}",
+            text.lines().count()
+        );
+    }
+
+    #[test]
+    fn push_selection_row_applies_column_trims() {
+        let start = SelectionPoint {
+            session_id: "s".into(),
+            content_line: 3,
+            col: 2,
+        };
+        let end = SelectionPoint {
+            session_id: "s".into(),
+            content_line: 5,
+            col: 4,
+        };
+        let mut out = Vec::new();
+        push_selection_row(&mut out, "before", &start, &end, 2); // before range: untouched full
+        push_selection_row(&mut out, "abcdef", &start, &end, 3); // first line: col 2..
+        push_selection_row(&mut out, "abcdef", &start, &end, 4); // middle: full
+        push_selection_row(&mut out, "abcdef", &start, &end, 5); // last line: ..=4
+        assert_eq!(out, vec!["before", "cdef", "abcdef", "abcde"]);
+    }
+
+    #[test]
+    fn selection_from_pinned_bottom_session_works() {
+        // P12a regression: the pin sentinel never leaks into the extractor.
+        let mut app = app_with_marked_messages();
+        if let Some(s) = app.active_session_mut() {
+            s.scroll_offset = usize::MAX;
+        }
+        let text = selected_transcript_text(&app).expect("selection text");
+        assert!(text.contains("MARKER-0"));
+        assert!(text.contains("MARKER-5"));
     }
 }
