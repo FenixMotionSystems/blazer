@@ -284,6 +284,12 @@
   display: flex; flex-direction: column;
   height: 100%; overflow: hidden;
   background: var(--bg);
+  /* `.modal-body` is a ROW flex container and this is its only child. Without
+     an explicit grow it stays at content width, so a narrow active section
+     (Conexión, Memoria) shrinks the whole view and leaves the modal's right
+     side empty. Fill the body; `min-width: 0` allows the inner grid to size
+     from the container, not from content. This is the real cause of the gap. */
+  flex: 1; width: 100%; min-width: 0;
 }
 
 /* Layout */
@@ -306,7 +312,13 @@
 .s-panel {
   overflow-y: auto;
   padding: 24px; display: flex; flex-direction: column; gap: 16px;
-  max-width: 720px; width: 100%;
+  /* Fill the grid's content column. `min-width: 0` lets a flex/grid item
+     shrink below its content's intrinsic size instead of the column
+     collapsing to fit narrow sections (Conexión, Memoria) and leaving a gap
+     on the right; the old `max-width: 720px` was never reachable inside the
+     ~700px column and only caused that shrink. Children stretch to the panel
+     via the default `align-items: stretch`. */
+  width: 100%; min-width: 0;
 }
 
 /* Shared section styles. The section cards now live in child components
