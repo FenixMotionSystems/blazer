@@ -1,12 +1,14 @@
 <script lang="ts">
   import type { ChatMessage } from '$lib/types';
 
-  // A subtle right-edge minimap of the current conversation: one small tick
-  // per USER message (assistant turns are not marked, mirroring ChatGPT's
-  // own message navigator). Ticks are positioned proportionally to where
-  // each message sits within the transcript's scrollable content, mapped
-  // onto the visible height of `container` — i.e. a scrollbar-like rail,
-  // not a literal per-pixel copy of the DOM layout.
+  // A compact conversation navigator on the right edge: one small tick per
+  // USER message (assistant turns are not marked, mirroring ChatGPT). The
+  // ticks are an evenly-spaced stack CENTERED vertically and growing from the
+  // middle — not a per-pixel scroll minimap. The tick for the turn you are
+  // currently reading is highlighted: specifically the last user prompt at or
+  // ABOVE the viewport top, because while you read a long assistant reply the
+  // prompt that generated it has scrolled above the fold — highlighting the
+  // next one below would misplace you in time.
   let {
     messages,
     container
@@ -15,9 +17,10 @@
     container: HTMLElement | null;
   } = $props();
 
-  type Tick = { id: string; top: number; preview: string };
+  type Tick = { id: string; preview: string };
 
   let ticks = $state<Tick[]>([]);
+  let activeId = $state<string | null>(null);
   let hoveredId = $state<string | null>(null);
 
   const userMessages = $derived(
@@ -37,24 +40,29 @@
   function recompute() {
     if (!container) {
       ticks = [];
+      activeId = null;
       return;
     }
-    const scrollHeight = container.scrollHeight || 1;
     const containerTop = container.getBoundingClientRect().top;
+    const scrollTop = container.scrollTop;
     const next: Tick[] = [];
+    let active: string | null = null;
     for (const m of userMessages) {
       const el = container.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(m.id)}"]`);
       if (!el) continue;
-      const offset = el.getBoundingClientRect().top - containerTop + container.scrollTop;
-      const ratio = Math.max(0, Math.min(1, offset / scrollHeight));
-      next.push({ id: m.id, top: ratio * 100, preview: previewText(m.content) });
+      const offset = el.getBoundingClientRect().top - containerTop + scrollTop;
+      next.push({ id: m.id, preview: previewText(m.content) });
+      // Active = the LAST user prompt whose top has reached or passed the
+      // viewport top (offset <= scrollTop). A small epsilon keeps the prompt
+      // that sits exactly at the top selected.
+      if (offset <= scrollTop + 8) active = m.id;
     }
+    // Before scrolling past the first prompt, highlight it rather than nothing.
+    if (!active && next.length) active = next[0].id;
     ticks = next;
+    activeId = active;
   }
 
-  // Streaming assistant turns keep growing the DOM (and thus scrollHeight)
-  // between messages, which shifts every tick below it — recompute is
-  // throttled to one pass per frame via rAF so this stays cheap.
   let rafId = 0;
   function scheduleRecompute() {
     if (rafId) return;
@@ -74,11 +82,15 @@
     if (!container) return;
     const ro = new ResizeObserver(() => scheduleRecompute());
     ro.observe(container);
+    // Streaming assistant turns grow the DOM; scrolling changes which prompt
+    // is above the fold. Both must refresh the active tick.
     const mo = new MutationObserver(() => scheduleRecompute());
     mo.observe(container, { childList: true, subtree: true, characterData: true });
+    container.addEventListener('scroll', scheduleRecompute, { passive: true });
     return () => {
       ro.disconnect();
       mo.disconnect();
+      container.removeEventListener('scroll', scheduleRecompute);
       if (rafId) cancelAnimationFrame(rafId);
     };
   });
@@ -99,14 +111,15 @@
     {#each ticks as t (t.id)}
       <button
         class="tl-tick"
-        class:active={hoveredId === t.id}
-        style="top: {t.top}%"
+        class:active={activeId === t.id}
+        class:hovered={hoveredId === t.id}
         onmouseenter={() => (hoveredId = t.id)}
         onmouseleave={() => clearHover(t.id)}
         onfocus={() => (hoveredId = t.id)}
         onblur={() => clearHover(t.id)}
         onclick={() => scrollToMessage(t.id)}
         aria-label={t.preview || 'Ir a este mensaje'}
+        aria-current={activeId === t.id ? 'true' : undefined}
       >
         {#if hoveredId === t.id}
           <span class="tl-preview">{t.preview}</span>
@@ -117,39 +130,51 @@
 {/if}
 
 <style>
+  /* Centered on the right edge, growing symmetrically from the middle. */
   .msg-timeline {
     position: absolute;
-    top: 6px;
+    top: 50%;
     right: 8px;
-    bottom: 6px;
-    width: 14px;
+    transform: translateY(-50%);
+    max-height: 76%;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    justify-content: center;
+    gap: 5px;
     z-index: 5;
     pointer-events: none;
   }
 
   .tl-tick {
-    position: absolute;
-    right: 0;
+    position: relative;
+    flex: 0 0 auto;
     width: 12px;
-    height: 2px;
+    height: 3px;
     padding: 0;
     margin: 0;
     border: none;
     border-radius: 2px;
     background: var(--text-3);
-    opacity: 0.4;
+    opacity: 0.35;
     cursor: pointer;
     pointer-events: auto;
-    transform: translateY(-50%);
     font-family: inherit;
     transition: opacity 0.15s ease, width 0.15s ease, background-color 0.15s ease;
   }
 
+  /* The turn you are currently reading — always lit, no hover needed. */
+  .tl-tick.active {
+    opacity: 0.95;
+    width: 20px;
+    background: var(--accent);
+  }
+
   .tl-tick:hover,
-  .tl-tick.active,
+  .tl-tick.hovered,
   .tl-tick:focus-visible {
     opacity: 1;
-    width: 18px;
+    width: 22px;
     background: var(--accent);
     outline: none;
   }
