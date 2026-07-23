@@ -1774,6 +1774,47 @@ mod is_agent_busy_tests {
         }
     }
 
+    /// `active_input_should_wait` is the per-session gate that replaced the
+    /// global `is_agent_busy` at the swarm-wake sites. It must (1) NOT wait when
+    /// the focused session is idle even if the global is `Generating` (the
+    /// background-swarm case — the fix), and (2) STILL wait when the focused
+    /// session is genuinely running (guard: the fix must not submit into a busy
+    /// session), and (3) still honour the app-modal waits.
+    #[test]
+    fn active_input_should_wait_is_per_session_for_generating() {
+        let mut app = App::default();
+
+        // (1) Idle focused session + Generating global (background swarm) → drain.
+        app.status = AppStatus::Generating;
+        assert!(
+            !app.active_input_should_wait(),
+            "an idle focused session must not wait just because the GLOBAL status is Generating"
+        );
+
+        // (2) The focused session itself is running → wait, regardless of global.
+        if let Some(s) = app.active_session_mut() {
+            s.is_agent_running = true;
+        }
+        app.status = AppStatus::Ready;
+        assert!(
+            app.active_input_should_wait(),
+            "input must wait while the focused session's OWN agent is running"
+        );
+        if let Some(s) = app.active_session_mut() {
+            s.is_agent_running = false;
+        }
+
+        // (3) App-modal waits still block regardless of session state.
+        for status in [AppStatus::WaitingApproval, AppStatus::WaitingUserInput] {
+            app.status = status;
+            assert!(
+                app.active_input_should_wait(),
+                "modal wait {:?} must still block",
+                app.status
+            );
+        }
+    }
+
     // Regression: the `!steer` text prefix (the fallback for terminals like
     // VSCode/xterm where Ctrl+Shift+Enter never arrives) must actually interrupt
     // the running turn — cancel + requeue at Interrupt priority + free the agent —
