@@ -1008,8 +1008,12 @@ impl App {
             return;
         }
 
-        // If the model is busy, queue the message and return
-        if self.is_agent_busy() {
+        // If the focused session is busy (or an app-modal wait is pending),
+        // queue and return. Per-session, NOT the global status: a background
+        // swarm keeps `status == Generating` while the focused coordinator is
+        // idle, and that must not re-queue an auto-wake into a loop that only
+        // the user's next keystroke could break.
+        if self.active_input_should_wait() {
             self.command_queue.push(
                 QueuedCommand::UserMessage(user_input),
                 CommandPriority::Normal,

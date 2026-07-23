@@ -31,6 +31,23 @@ impl App {
         )
     }
 
+    /// Whether NEW input to the FOCUSED session should wait (be queued) rather
+    /// than submit now. Unlike `is_agent_busy`, the "generating" half is checked
+    /// PER-SESSION: a background swarm keeps the global `status == Generating`
+    /// even when the focused coordinator is idle, and that must not make the
+    /// coordinator look busy (it stranded member-completion wakes until the user
+    /// typed). Modal waits (approval / user input) are genuinely app-wide and
+    /// still block.
+    pub(super) fn active_input_should_wait(&self) -> bool {
+        matches!(
+            self.status,
+            AppStatus::WaitingApproval | AppStatus::WaitingUserInput
+        ) || self
+            .active_session()
+            .map(|s| s.is_agent_running || s.agent_host_tx.is_some())
+            .unwrap_or(false)
+    }
+
     pub(super) fn display_mode_name(&self) -> &str {
         if self.is_chat_mode() {
             "chat"

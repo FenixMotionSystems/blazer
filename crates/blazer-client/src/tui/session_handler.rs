@@ -1305,6 +1305,44 @@ mod swarm_panel_lifecycle_tests {
             "the closed member's state must stay in memory"
         );
     }
+
+    /// THE auto-wake bug (Javiju's swarm repro): a member finishes, its result
+    /// arrives over the bridge as a SubAgentResult tagged with the COORDINATOR's
+    /// session id, and the coordinator is idle. The TUI must enqueue a wake so a
+    /// fresh coordinator turn opens — otherwise the result sits until the user
+    /// types (the "results dump on my next message" symptom). This drives the
+    /// real handle_session_agent_message path, no live TUI loop needed.
+    #[test]
+    fn member_result_wakes_an_idle_coordinator() {
+        let mut app = App::default();
+        let coord = app.active_session_id.clone().expect("default session");
+        spawn_member(&mut app, &coord, "child-1");
+        complete_turn(&mut app, "child-1");
+
+        // Coordinator must look idle for the wake path to apply.
+        let s = app.sessions.get(&coord).expect("coordinator session");
+        assert!(
+            !s.is_agent_running && s.agent_host_tx.is_none(),
+            "precondition: coordinator is idle"
+        );
+
+        let q_before = app.command_queue.len();
+        app.handle_session_agent_message(
+            &coord,
+            AgentMessage::SubAgentResult {
+                session_id: "child-1".into(),
+                output: "[swarm member child-1 completed]\nfound the root cause".into(),
+                status: "success".into(),
+                tool_name: Some("swarm_member_result".into()),
+            },
+        );
+
+        assert!(
+            app.command_queue.len() > q_before,
+            "an idle coordinator must be woken (a wake enqueued) when a member result arrives — \
+             otherwise it strands until the user types"
+        );
+    }
 }
 
 #[cfg(test)]
