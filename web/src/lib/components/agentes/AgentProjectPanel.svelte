@@ -366,6 +366,43 @@
     ws.agentDraft = $state.snapshot(form);
   }
 
+  async function deleteAgent(agentSlug: string, name: string) {
+    if (!confirm(`¿Borrar el agente especialista "${name}"? No se puede deshacer.`)) return;
+    try {
+      const res = await serverFetch(`/api/projects/${slug}/agents/${agentSlug}`, {
+        method: 'DELETE'
+      });
+      if (res.ok || res.status === 404) {
+        await loadAgentList();
+        if (selectedTab.kind === 'agent' && selectedTab.slug === agentSlug) {
+          selectTab({ kind: 'project' });
+        }
+      } else {
+        error = `No se pudo borrar el agente (${res.status})`;
+      }
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  async function removeKnowledge(file: string) {
+    if (!confirm(`¿Quitar "${file}" del knowledge del proyecto? Borra el archivo y su índice.`)) return;
+    try {
+      const res = await serverFetch(
+        `/api/projects/${slug}/knowledge/${encodeURIComponent(file)}`,
+        { method: 'DELETE' }
+      );
+      if (res.ok || res.status === 404) {
+        form.knowledge = form.knowledge.filter((f) => f !== file);
+        markDirty();
+      } else {
+        error = `No se pudo borrar el knowledge (${res.status})`;
+      }
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
   function addConversationStarter() {
     const text = newStarter.trim();
     if (!text) return;
@@ -525,13 +562,12 @@
       {copy.projectTabLabel}
     </button>
     {#each agentList as agent}
-      <button
-        class="strip-tab"
-        class:active={selectedTab.kind === 'agent' && selectedTab.slug === agent.slug}
-        onclick={() => selectTab({ kind: 'agent', slug: agent.slug })}
-      >
-        {agent.name}
-      </button>
+      <span class="strip-tab strip-tab-agent" class:active={selectedTab.kind === 'agent' && selectedTab.slug === agent.slug}>
+        <button type="button" class="agent-label" onclick={() => selectTab({ kind: 'agent', slug: agent.slug })}>
+          {agent.name}
+        </button>
+        <button type="button" class="agent-x" title="Borrar agente" aria-label="Borrar agente" onclick={() => deleteAgent(agent.slug, agent.name)}>×</button>
+      </span>
     {/each}
     {#each ws.agentDrafts as draft (draft.id)}
       <span class="strip-tab strip-tab-draft" class:active={selectedTab.kind === 'draft' && selectedTab.id === draft.id}>
@@ -683,7 +719,12 @@
               Knowledge
               {#if form.knowledge.length > 0}
                 <div class="knowledge-list">
-                  {#each form.knowledge as file}<div class="knowledge-chip">{file}</div>{/each}
+                  {#each form.knowledge as file}
+                    <div class="knowledge-chip">
+                      <span>{file}</span>
+                      <button type="button" onclick={() => removeKnowledge(file)} title="Quitar">×</button>
+                    </div>
+                  {/each}
                 </div>
               {:else}
                 <div class="empty-knowledge">Sin archivos aún</div>
@@ -862,9 +903,15 @@
   /* Knowledge */
   .knowledge-list { display: flex; flex-wrap: wrap; gap: 6px; }
   .knowledge-chip {
+    display: inline-flex; align-items: center; gap: 6px;
     padding: 4px 8px; background: var(--surface-2); border-radius: var(--r-sm);
     font-size: 12px; color: var(--text-2);
   }
+  .knowledge-chip button {
+    background: none; border: none; color: var(--text-3); cursor: pointer;
+    font-size: 14px; line-height: 1; padding: 0;
+  }
+  .knowledge-chip button:hover { color: var(--red); }
   .empty-knowledge { font-size: 12px; color: var(--text-3); font-weight: 400; }
   .knowledge-upload { margin-top: 6px; }
   .upload-btn {
@@ -1272,6 +1319,50 @@
     background: rgba(255, 255, 255, 0.15);
   }
   .strip-tab-draft.active {
+    background: var(--accent);
+    color: white;
+    border-color: var(--accent);
+  }
+
+  /* Agent tabs get a delete (×), same shape as the draft discard button. */
+  .strip-tab-agent {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 4px 0 0;
+  }
+  .strip-tab-agent .agent-label {
+    padding: 6px 4px 6px 12px;
+    background: none;
+    border: none;
+    color: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .strip-tab-agent .agent-x {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border: none;
+    border-radius: 4px;
+    background: none;
+    color: inherit;
+    font-size: 15px;
+    line-height: 1;
+    cursor: pointer;
+    opacity: 0.45;
+  }
+  .strip-tab-agent .agent-x:hover {
+    opacity: 1;
+    background: rgba(255, 80, 80, 0.25);
+  }
+  .strip-tab-agent.active {
     background: var(--accent);
     color: white;
     border-color: var(--accent);
