@@ -446,6 +446,22 @@ fn notify_member_completion(
         .as_ref()
         .map(|tx| tx.send(notification.clone()).is_ok())
         .unwrap_or(false);
+    // TRACE(swarm-wake): the decision that determines whether the coordinator
+    // auto-wakes. `live_sent=true` short-circuits the bridge on the assumption
+    // the coordinator is mid-turn and draining; if it is NOT (turn closed but
+    // channel receiver still alive), the completion is stranded until the next
+    // user message. `has_bridge=false` means there is no way to notify the TUI
+    // at all.
+    tracing::info!(
+        target: "swarm_wake",
+        member = %sid,
+        parent = %parent_sid,
+        is_swarm,
+        delivered_mid_turn,
+        has_bridge = bridge_tx.is_some(),
+        "member completion: parked in outbox; bridge {}",
+        if delivered_mid_turn { "SKIPPED (live_sent)" } else { "will emit" }
+    );
     if delivered_mid_turn {
         return;
     }

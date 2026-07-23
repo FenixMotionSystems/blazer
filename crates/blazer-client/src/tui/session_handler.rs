@@ -604,11 +604,26 @@ impl App {
                 // the parent is mid-turn this same event is emitted by the parent
                 // itself, but then the session is running and we skip — no double
                 // delivery. Core's run-start outbox drain skips this exact text.
-                let session_idle = self
-                    .sessions
-                    .get(session_id)
+                let found = self.sessions.get(session_id);
+                let session_idle = found
                     .map(|s| !s.is_agent_running && s.agent_host_tx.is_none())
                     .unwrap_or(false);
+                // TRACE(swarm-wake): whether the TUI enqueues a wake for this
+                // completion. `found=false` = the bridge's parent session id does
+                // not match any session key (silent no-wake). `session_idle=false`
+                // while running is expected mid-turn; while the coordinator looks
+                // idle it should be true. `status` is the queue-drain gate.
+                tracing::info!(
+                    target: "swarm_wake",
+                    parent = %session_id,
+                    found = found.is_some(),
+                    is_agent_running = found.map(|s| s.is_agent_running),
+                    has_host_tx = found.map(|s| s.agent_host_tx.is_some()),
+                    session_idle,
+                    app_status = ?self.status,
+                    "SubAgentResult reached TUI; {}",
+                    if session_idle { "ENQUEUEING wake" } else { "NOT waking" }
+                );
                 if session_idle {
                     self.active_session_id = Some(session_id.to_string());
                     self.command_queue

@@ -1126,7 +1126,24 @@ impl App {
             Some(QueuedCommand::SlashCommand(cmd))
                 if command_bypasses_ready_gate(cmd.split_whitespace().next().unwrap_or_default())
         );
+        // TRACE(swarm-wake): a wake (or any command) sat in the queue and was
+        // NOT drained because the global status gate is closed. If this fires
+        // repeatedly with a UserMessage at the head while the coordinator looks
+        // idle, the global `app.status` is the culprit stranding the wake.
         if !matches!(self.status, AppStatus::Ready) && !next_bypasses_gate {
+            if self.command_queue.peek().is_some() {
+                let is_user_msg = matches!(
+                    self.command_queue.peek(),
+                    Some(QueuedCommand::UserMessage(_))
+                );
+                tracing::info!(
+                    target: "swarm_wake",
+                    app_status = ?self.status,
+                    head_is_user_message = is_user_msg,
+                    "queue drain BLOCKED by status gate ({} item(s) waiting)",
+                    self.command_queue.len()
+                );
+            }
             return;
         }
 
