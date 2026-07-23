@@ -189,6 +189,7 @@ fn available_host_tools_json(
             ToolType::SkillWrite,
             ToolType::SkillRefine,
             ToolType::KnowledgeSearch,
+            ToolType::KnowledgeRead,
             ToolType::Ocr,
         ]
     } else {
@@ -222,6 +223,7 @@ fn available_host_tools_json(
             ToolType::SkillWrite,
             ToolType::SkillRefine,
             ToolType::KnowledgeSearch,
+            ToolType::KnowledgeRead,
         ];
         // Artifact tools only make sense for web surface (they require an artifact panel to display)
         if !is_tui_or_fenixpad {

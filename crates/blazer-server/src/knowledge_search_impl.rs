@@ -1,15 +1,30 @@
 use blazer_core::KnowledgeSearch;
 use blazer_rag::RagEngine;
+use std::path::PathBuf;
 
-/// Server-side KnowledgeSearch over the RAG engine. Holds the engine; the project
-/// is passed per-call (from the core's project_slug).
+/// Server-side KnowledgeSearch over the RAG engine. Holds the engine (for
+/// semantic search) and the projects root (to read a whole knowledge document
+/// off disk). The project slug is passed per-call (from the core's project_slug).
 pub struct ServerKnowledgeSearch {
     engine: RagEngine,
+    projects_root: PathBuf,
 }
 
 impl ServerKnowledgeSearch {
-    pub fn new(engine: RagEngine) -> Self {
-        Self { engine }
+    pub fn new(engine: RagEngine, projects_root: PathBuf) -> Self {
+        Self {
+            engine,
+            projects_root,
+        }
+    }
+
+    /// `<projects_root>/<project>/.blazer/knowledge` — where uploaded knowledge
+    /// documents are stored as `.md` (mirrors `agentes::knowledge_dir`).
+    fn knowledge_dir(&self, project: &str) -> PathBuf {
+        self.projects_root
+            .join(project)
+            .join(".blazer")
+            .join("knowledge")
     }
 }
 
@@ -28,6 +43,53 @@ impl KnowledgeSearch for ServerKnowledgeSearch {
             ));
         }
         Ok(output)
+    }
+
+    async fn read_document(&self, project: &str, name: &str) -> anyhow::Result<Option<String>> {
+        let kdir = self.knowledge_dir(project);
+        if !kdir.exists() {
+            return Ok(None);
+        }
+        // Match by scanning directory entries rather than joining the raw `name`
+        // onto the path — this both resolves the `.md` extension (the manifest
+        // lists file STEMS) and prevents path traversal from a crafted name.
+        let want = name.trim().trim_end_matches(".md").to_ascii_lowercase();
+        let mut found: Option<PathBuf> = None;
+        for entry in std::fs::read_dir(&kdir)?.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let fname = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if stem == want || fname == want {
+                found = Some(path);
+                break;
+            }
+        }
+        let Some(path) = found else {
+            return Ok(None);
+        };
+        let content = tokio::fs::read_to_string(&path).await?;
+        // Cap to keep a large document from blowing the context window; the
+        // agent can fall back to knowledge_search for specific sections.
+        const CAP: usize = 120_000;
+        if content.len() > CAP {
+            let head = blazer_core::char_safe_prefix(&content, CAP);
+            Ok(Some(format!(
+                "{head}\n\n[... document truncated at {CAP} bytes — use knowledge_search for specific sections beyond this point ...]"
+            )))
+        } else {
+            Ok(Some(content))
+        }
     }
 }
 
@@ -58,9 +120,48 @@ mod tests {
             .ingest("proj-x", "# Doc\n\nalpha content here.", "doc.md")
             .await
             .unwrap();
-        let ks = ServerKnowledgeSearch::new(engine);
+        let ks = ServerKnowledgeSearch::new(engine, tmp.path().to_path_buf());
         let out = ks.search("proj-x", "alpha", 3).await.unwrap();
         assert!(out.contains("doc.md"));
         assert!(out.contains("alpha"));
+    }
+
+    #[tokio::test]
+    async fn read_document_returns_whole_file_and_resolves_by_stem() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VectorStore::open(&tmp.path().join("rag")).await.unwrap();
+        let engine = RagEngine::new(store, Arc::new(OneEmbedder));
+        // Lay out a knowledge doc exactly where the server stores them.
+        let kdir = tmp.path().join("proj-x").join(".blazer").join("knowledge");
+        std::fs::create_dir_all(&kdir).unwrap();
+        std::fs::write(
+            kdir.join("fenixmixer-ecosystem.md"),
+            "# FenixMixer\n\nFull ecosystem document body.",
+        )
+        .unwrap();
+        let ks = ServerKnowledgeSearch::new(engine, tmp.path().to_path_buf());
+
+        // By stem (as the manifest lists it), by full name, and case-insensitively.
+        for name in [
+            "fenixmixer-ecosystem",
+            "fenixmixer-ecosystem.md",
+            "FenixMixer-Ecosystem",
+        ] {
+            let out = ks.read_document("proj-x", name).await.unwrap();
+            assert_eq!(
+                out.as_deref(),
+                Some("# FenixMixer\n\nFull ecosystem document body."),
+                "reading '{name}' must return the whole document"
+            );
+        }
+
+        // Unknown doc → None (the tool turns this into a helpful message).
+        assert!(ks.read_document("proj-x", "nope").await.unwrap().is_none());
+        // Path traversal must not escape the knowledge dir.
+        assert!(ks
+            .read_document("proj-x", "../../../etc/passwd")
+            .await
+            .unwrap()
+            .is_none());
     }
 }

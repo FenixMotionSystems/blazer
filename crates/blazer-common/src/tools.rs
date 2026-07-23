@@ -317,6 +317,10 @@ pub enum ToolType {
     /// Search project knowledge using semantic vector retrieval.
     KnowledgeSearch,
 
+    /// Read a full project knowledge document by name (the whole file, not
+    /// semantic chunks). For when the agent needs the complete document.
+    KnowledgeRead,
+
     // --- Backward compatibility alias ---
     /// Legacy alias for Grep. Will be removed in future.
     #[serde(alias = "search")]
@@ -412,6 +416,7 @@ impl ToolType {
             Self::GetAgentDraft => "get_agent_draft",
             Self::ActivateGoal => "activate_goal",
             Self::KnowledgeSearch => "knowledge_search",
+            Self::KnowledgeRead => "knowledge_read",
             Self::Search => "grep", // Legacy → maps to grep
         }
     }
@@ -521,6 +526,7 @@ impl ToolType {
             "get_agent_draft" | "GetAgentDraft" | "read_agent_draft" => Some(Self::GetAgentDraft),
             "activate_goal" | "ActivateGoal" => Some(Self::ActivateGoal),
             "knowledge_search" | "KnowledgeSearch" => Some(Self::KnowledgeSearch),
+            "knowledge_read" | "KnowledgeRead" => Some(Self::KnowledgeRead),
             _ => None,
         }
     }
@@ -642,6 +648,7 @@ impl ToolType {
             Self::GetAgentDraft => "Returns the agent draft currently under construction (its fields as they stand now) so you can review it. Takes no arguments. The same draft is also shown in the '## Current draft' section of your instructions.",
             Self::ActivateGoal => "Activates a Goal Mode objective once the user has confirmed the proposed hard conditions (real commands) and soft criteria (judged). Starts an unattended loop that keeps working until the conditions are verifiably met or the agent gets stuck.",
             Self::KnowledgeSearch => "Search project knowledge documents using semantic vector retrieval. Returns relevant chunks with source attribution.",
+            Self::KnowledgeRead => "Read a full project knowledge document by name (as listed in the knowledge manifest), returning the ENTIRE document. Use this when semantic search chunks are not enough and you need the whole file — e.g. to summarise or fully understand a document.",
         }
     }
 
@@ -733,6 +740,7 @@ impl ToolType {
             Self::GetAgentDraft => "📋",
             Self::ActivateGoal => "🎯",
             Self::KnowledgeSearch => "📚",
+            Self::KnowledgeRead => "📖",
             Self::Search => "🔍", // Legacy alias
         }
     }
@@ -773,6 +781,7 @@ impl ToolType {
                 | Self::UpdateAgentDraft
                 | Self::GetAgentDraft
                 | Self::KnowledgeSearch
+                | Self::KnowledgeRead
                 | Self::BrowserSnapshot
                 | Self::BrowserNetwork
                 | Self::SwarmList
@@ -948,6 +957,7 @@ impl ToolType {
             Self::GetAgentDraft,
             Self::ActivateGoal,
             Self::KnowledgeSearch,
+            Self::KnowledgeRead,
         ]
     }
 
@@ -2383,6 +2393,16 @@ impl ToolType {
                 },
                 "required": ["query"]
             }),
+            Self::KnowledgeRead => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Exact document name as shown in the knowledge manifest (with or without the .md extension)"
+                    }
+                },
+                "required": ["name"]
+            }),
         }
     }
 
@@ -2866,6 +2886,7 @@ impl ToolType {
             Self::GetAgentDraft => "(no arguments)",
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
+            Self::KnowledgeRead => "name: str",
             Self::SwarmSpawn => "members: [{objective: str, workspace?: str, agent_type?: str, profile?: str, description: str}] (min 1)",
             Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: str, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str",
@@ -2963,6 +2984,7 @@ impl ToolType {
             Self::GetAgentDraft => "(no arguments)",
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
+            Self::KnowledgeRead => "name: str",
             Self::SwarmSpawn => "members: [{objective: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, description: str}] — spawn the FULL team in one call",
             Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str",

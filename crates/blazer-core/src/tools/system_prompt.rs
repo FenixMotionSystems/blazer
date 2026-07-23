@@ -100,6 +100,7 @@ fn should_expose_in_prompt(
                 | ToolType::SkillWrite
                 | ToolType::SkillRefine
                 | ToolType::KnowledgeSearch
+                | ToolType::KnowledgeRead
                 | ToolType::Ocr
         );
     }

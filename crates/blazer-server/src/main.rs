@@ -2822,7 +2822,10 @@ async fn handle_client_message(
             // Server-hosted core: give knowledge_search direct RAG access for this project.
             if let Some(engine) = crate::agentes::rag_engine_for(&state).await {
                 builder = builder.knowledge_search(std::sync::Arc::new(
-                    crate::knowledge_search_impl::ServerKnowledgeSearch::new(engine),
+                    crate::knowledge_search_impl::ServerKnowledgeSearch::new(
+                        engine,
+                        crate::agentes::projects_root(&state),
+                    ),
                 ));
             }
             if let Some(ref proj_root) = current_project_root {

@@ -982,7 +982,7 @@ pub fn knowledge_manifest(project_dir: &Path) -> Option<String> {
     let mut manifest =
         "The following knowledge files are available for this project:\n".to_string();
     manifest.push_str(&entries.join("\n"));
-    manifest.push_str("\n\nIMPORTANT: These are internal knowledge-base documents, NOT files in the workspace. read_file and glob CANNOT access them — they run in a separate sandbox. Use the `knowledge_search` tool to search within these documents semantically. Do NOT attempt read_file/glob on knowledge filenames.");
+    manifest.push_str("\n\nIMPORTANT: These are internal knowledge-base documents, NOT files in the workspace. read_file and glob CANNOT access them — they run in a separate sandbox. To use them: `knowledge_search` searches across all documents semantically (returns relevant chunks); `knowledge_read` returns a WHOLE document by its name above (use this when you need the full document, e.g. to summarise or fully understand it). Do NOT attempt read_file/glob on knowledge filenames.");
     Some(manifest)
 }
 

@@ -16,6 +16,14 @@ pub use blazer_common::tools::{
 pub trait KnowledgeSearch: Send + Sync {
     /// Returns a formatted result string for `query` within `project`.
     async fn search(&self, project: &str, query: &str, top_k: usize) -> anyhow::Result<String>;
+
+    /// Returns the FULL text of the named knowledge document within `project`,
+    /// or `Ok(None)` if no such document exists. `name` matches the manifest
+    /// entry (with or without a `.md` extension). Default: not supported —
+    /// runtimes without a document store (e.g. tests) fall through to `None`.
+    async fn read_document(&self, _project: &str, _name: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 // Re-export execution types from blazer-common protocol (also single source)
@@ -527,9 +535,45 @@ impl ToolExecutor {
         }
     }
 
+    async fn run_knowledge_read(&self, args: &serde_json::Value) -> String {
+        let name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if name.is_empty() {
+            return "knowledge_read: name parameter is required (the document name from the knowledge manifest)".to_string();
+        }
+        let ks = self.knowledge_search.lock().unwrap().clone();
+        match ks {
+            Some(ks) => {
+                let project = self
+                    .project_slug
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| "default".to_string());
+                match ks.read_document(&project, name).await {
+                    Ok(Some(content)) => content,
+                    Ok(None) => format!(
+                        "knowledge_read: no knowledge document named '{name}' in this project. Check the exact name in the knowledge manifest, or use knowledge_search to search across documents."
+                    ),
+                    Err(e) => format!("knowledge_read error: {e}"),
+                }
+            }
+            None => "knowledge_read is not available in this runtime (no server-side RAG)."
+                .to_string(),
+        }
+    }
+
     #[cfg(test)]
     async fn execute_knowledge_search_for_test(&self, args: &serde_json::Value) -> String {
         self.run_knowledge_search(args).await
+    }
+
+    #[cfg(test)]
+    async fn execute_knowledge_read_for_test(&self, args: &serde_json::Value) -> String {
+        self.run_knowledge_read(args).await
     }
 
     pub fn set_mcp_tools(&mut self, tools: Vec<McpToolEntry>) {
@@ -1242,6 +1286,7 @@ impl ToolExecutor {
             // ActivateGoal is dispatched by Agent (sets active_goal), not here.
             ToolType::ActivateGoal => Ok("{\"ok\":true}".to_string()),
             ToolType::KnowledgeSearch => Ok(self.run_knowledge_search(&args).await),
+            ToolType::KnowledgeRead => Ok(self.run_knowledge_read(&args).await),
         };
 
         let elapsed = start.elapsed();
@@ -1325,6 +1370,17 @@ mod knowledge_search_tests {
         ) -> anyhow::Result<String> {
             Ok(format!("hit project={project} query={query}"))
         }
+        async fn read_document(
+            &self,
+            project: &str,
+            name: &str,
+        ) -> anyhow::Result<Option<String>> {
+            if name == "ecosystem" {
+                Ok(Some(format!("FULL DOC project={project} name={name}")))
+            } else {
+                Ok(None)
+            }
+        }
     }
 
     #[tokio::test]
@@ -1350,6 +1406,43 @@ mod knowledge_search_tests {
         let args = serde_json::json!({"query": "needle", "top_k": 3});
         let out = exec.execute_knowledge_search_for_test(&args).await;
         assert_eq!(out, "hit project=proj-b query=needle");
+    }
+
+    #[tokio::test]
+    async fn knowledge_read_returns_full_doc_or_helpful_miss() {
+        let exec = ToolExecutor::new(30);
+        exec.set_knowledge_search(Some(Arc::new(MockKs)));
+        exec.set_project_slug(Some("proj-c".to_string()));
+
+        // Known doc → full content.
+        let out = exec
+            .execute_knowledge_read_for_test(&serde_json::json!({"name": "ecosystem"}))
+            .await;
+        assert_eq!(out, "FULL DOC project=proj-c name=ecosystem");
+
+        // Unknown doc → a helpful message, not an error/panic.
+        let miss = exec
+            .execute_knowledge_read_for_test(&serde_json::json!({"name": "ghost"}))
+            .await;
+        assert!(
+            miss.contains("no knowledge document named 'ghost'"),
+            "got: {miss}"
+        );
+
+        // Missing name arg → clear guidance.
+        let noarg = exec
+            .execute_knowledge_read_for_test(&serde_json::json!({}))
+            .await;
+        assert!(noarg.contains("name parameter is required"), "got: {noarg}");
+    }
+
+    #[tokio::test]
+    async fn knowledge_read_graceful_when_unset() {
+        let exec = ToolExecutor::new(30);
+        let out = exec
+            .execute_knowledge_read_for_test(&serde_json::json!({"name": "x"}))
+            .await;
+        assert!(out.contains("not available"), "got: {out}");
     }
 
     #[tokio::test]
