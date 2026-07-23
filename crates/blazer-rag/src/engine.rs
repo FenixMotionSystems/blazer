@@ -54,6 +54,11 @@ impl RagEngine {
         Ok(count)
     }
 
+    /// Source names already ingested for `project` (for the startup backfill).
+    pub async fn ingested_sources(&self, project: &str) -> anyhow::Result<Vec<String>> {
+        self.store.list_sources(project).await
+    }
+
     /// Remove all chunks from a given source.
     pub async fn remove(&self, project: &str, source: &str) -> anyhow::Result<()> {
         self.store.delete_source(project, source).await

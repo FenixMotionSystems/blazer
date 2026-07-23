@@ -116,6 +116,32 @@ impl VectorStore {
         Ok(())
     }
 
+    /// Distinct `source` names already stored for `project`. Empty if the
+    /// project has never been ingested (no table). Used by the startup backfill
+    /// to skip docs already indexed.
+    pub async fn list_sources(&self, project: &str) -> anyhow::Result<Vec<String>> {
+        let db = self.connect().await?;
+        let tables = db.table_names().execute().await?;
+        if !tables.contains(&project.to_string()) {
+            return Ok(Vec::new());
+        }
+        let table = db.open_table(project).execute().await?;
+        let results = table.query().limit(1_000_000).execute().await?;
+        let batches: Vec<RecordBatch> = results.try_collect().await?;
+        let mut sources = std::collections::HashSet::new();
+        for batch in &batches {
+            if let Some(col) = batch
+                .column_by_name("source")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+            {
+                for i in 0..batch.num_rows() {
+                    sources.insert(col.value(i).to_string());
+                }
+            }
+        }
+        Ok(sources.into_iter().collect())
+    }
+
     /// Delete all chunks from a given source in a project table.
     pub async fn delete_source(&self, project: &str, source: &str) -> anyhow::Result<()> {
         let db = self.connect().await?;
@@ -195,6 +221,27 @@ mod tests {
             source: source.to_string(),
             ordinal,
         }
+    }
+
+    #[tokio::test]
+    async fn list_sources_returns_distinct_ingested_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VectorStore::open(tmp.path()).await.unwrap();
+        // Empty project / never ingested → no sources.
+        assert!(store.list_sources("proj").await.unwrap().is_empty());
+
+        let items = vec![
+            (make_chunk("a1", "a.md", 0), vec![1.0, 0.0, 0.0, 0.0]),
+            (make_chunk("a2", "a.md", 1), vec![0.9, 0.1, 0.0, 0.0]),
+            (make_chunk("b1", "b.md", 0), vec![0.0, 1.0, 0.0, 0.0]),
+        ];
+        store.upsert("proj", &items, 4).await.unwrap();
+
+        let mut got = store.list_sources("proj").await.unwrap();
+        got.sort();
+        assert_eq!(got, vec!["a.md".to_string(), "b.md".to_string()]);
+        // A different project is unaffected.
+        assert!(store.list_sources("other").await.unwrap().is_empty());
     }
 
     #[tokio::test]

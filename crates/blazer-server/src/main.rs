@@ -923,6 +923,16 @@ async fn main() -> Result<()> {
 
     let state = Arc::new(state);
 
+    // Self-heal knowledge that was uploaded before an embeddings provider was
+    // configured (its ingestion was silently skipped). Runs in the background so
+    // it never delays the server accepting connections.
+    {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            agentes::backfill_knowledge_ingestion(&state).await;
+        });
+    }
+
     let protected = Router::new()
         .route("/api/capabilities", get(capabilities_handler))
         .route("/api/backend", get(backend_handler))
@@ -1090,6 +1100,10 @@ async fn main() -> Result<()> {
                 // used by the attachments route.
                 .post(agentes::upload_knowledge_handler)
                 .layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
+        .route(
+            "/api/projects/{slug}/knowledge/{name}",
+            delete(agentes::delete_knowledge_handler),
         )
         .route(
             "/api/projects/{slug}/memory",

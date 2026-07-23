@@ -889,6 +889,72 @@ pub async fn list_projects_handler(
 // ---------------------------------------------------------------------------
 
 /// Create a RAG engine for the given state, or None if no embeddings route is configured.
+/// One-shot backfill: ingest any project knowledge `.md` that is not yet in the
+/// vector store. Fixes the class of bug where knowledge was uploaded BEFORE an
+/// embeddings provider was configured — `rag_engine_for` was `None` then, so
+/// `upload_knowledge_handler` skipped ingestion, and nothing re-indexed the
+/// orphaned docs afterwards (knowledge_search found nothing until a manual
+/// re-upload). Idempotent: `ingest` upserts, and already-indexed sources are
+/// skipped via `ingested_sources`. Safe to run on every startup.
+pub async fn backfill_knowledge_ingestion(state: &crate::AppState) {
+    let Some(engine) = rag_engine_for(state).await else {
+        info!("knowledge backfill: no embeddings provider configured — skipping");
+        return;
+    };
+    let root = projects_root(state);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    let mut total = 0usize;
+    for entry in entries.flatten() {
+        let proj_dir = entry.path();
+        if !proj_dir.is_dir() {
+            continue;
+        }
+        let Some(slug) = proj_dir.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let kdir = knowledge_dir(&proj_dir);
+        if !kdir.exists() {
+            continue;
+        }
+        let existing: std::collections::HashSet<String> = engine
+            .ingested_sources(slug)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let Ok(files) = std::fs::read_dir(&kdir) else {
+            continue;
+        };
+        for f in files.flatten() {
+            let path = f.path();
+            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if existing.contains(name) {
+                continue;
+            }
+            match tokio::fs::read_to_string(&path).await {
+                Ok(md) => match engine.ingest(slug, &md, name).await {
+                    Ok(n) => {
+                        info!("knowledge backfill: ingested {n} chunks for {slug}/{name}");
+                        total += 1;
+                    }
+                    Err(e) => warn!("knowledge backfill: ingest failed for {slug}/{name}: {e}"),
+                },
+                Err(e) => warn!("knowledge backfill: read failed for {}: {e}", path.display()),
+            }
+        }
+    }
+    if total > 0 {
+        info!("knowledge backfill: indexed {total} previously-orphaned document(s)");
+    }
+}
+
 pub async fn rag_engine_for(state: &crate::AppState) -> Option<RagEngine> {
     let backend = &state.backend;
     // Resolve the DEDICATED embeddings route — never the chat provider. When no
@@ -1138,6 +1204,61 @@ pub async fn upload_knowledge_handler(
 }
 
 /// `GET /api/projects/:slug/knowledge` — list knowledge files for a project.
+/// `DELETE /api/projects/:slug/knowledge/:name` — remove a knowledge document:
+/// its file(s) on disk AND its chunks in the vector store. `name` matches by
+/// stem (with or without `.md`), and any legacy double-extension duplicate
+/// (`<name>.md.md`) is swept too. Idempotent-ish: a missing file is a 404.
+pub async fn delete_knowledge_handler(
+    State(state): State<Arc<crate::AppState>>,
+    AxumPath((slug, name)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse, StatusCode> {
+    if !is_safe_slug(&slug) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let kdir = knowledge_dir(&project_dir(&state, &slug));
+    if !kdir.exists() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    // Match by scanning entries (never join the raw name) so this cannot escape
+    // the knowledge dir and so it catches the `.md`/`.md.md` variants.
+    let want = name.trim().trim_end_matches(".md").to_ascii_lowercase();
+    let mut removed: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&kdir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let fname = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let stem_matches = fname
+                .to_ascii_lowercase()
+                .trim_end_matches(".md")
+                .trim_end_matches(".md") // handles the .md.md duplicate
+                == want;
+            if stem_matches && std::fs::remove_file(&path).is_ok() {
+                removed.push(fname);
+            }
+        }
+    }
+    if removed.is_empty() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    // Drop the corresponding chunks from the vector store (best-effort).
+    if let Some(engine) = rag_engine_for(&state).await {
+        for source in &removed {
+            if let Err(e) = engine.remove(&slug, source).await {
+                warn!("knowledge delete: RAG remove failed for {slug}/{source}: {e}");
+            }
+        }
+    }
+    info!("Deleted knowledge from {slug}: {}", removed.join(", "));
+    Ok(StatusCode::OK)
+}
+
 pub async fn list_knowledge_handler(
     State(state): State<Arc<crate::AppState>>,
     AxumPath(slug): AxumPath<String>,
