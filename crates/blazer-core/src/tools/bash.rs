@@ -504,12 +504,23 @@ pub(crate) async fn truncate_if_long(output: String) -> anyhow::Result<String> {
     ))
 }
 
+/// The shared scratch directory for ephemeral tool outputs: `~/.blazer/tmp/`.
+///
+/// Every tool that spills large output to disk (bash truncation, browser
+/// content/console/snapshot spills, browser + computer-use screenshots,
+/// background-task logs) writes here so a single retention policy applies:
+/// [`cleanup_old_tmp_files`] sweeps files older than 7 days. Falls back to the
+/// system temp dir if the home directory can't be resolved.
+pub(crate) fn blazer_tmp_dir() -> PathBuf {
+    dirs::home_dir()
+        .map(|h| h.join(".blazer").join("tmp"))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 /// Generates a unique path under ~/.blazer/tmp/ for storing command output.
 pub(crate) fn blazer_tmp_path() -> anyhow::Result<PathBuf> {
-    let home =
-        dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?;
     let id = uuid::Uuid::new_v4();
-    Ok(home.join(".blazer").join("tmp").join(format!("{id}.txt")))
+    Ok(blazer_tmp_dir().join(format!("{id}.txt")))
 }
 
 /// Clean up temp files in ~/.blazer/tmp older than 7 days.

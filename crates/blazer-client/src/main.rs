@@ -106,6 +106,13 @@ async fn main() -> Result<()> {
             .init();
     }
 
+    // Sweep stale tool scratch files (~/.blazer/tmp: bash spills, browser +
+    // computer-use screenshots, background-task logs) older than 7 days. The
+    // server does this at startup; the client — where browser/computer-use
+    // actually run and accumulate these — never did, so they leaked until the
+    // OS cleared /tmp on reboot. Non-blocking so the TUI starts immediately.
+    tokio::task::spawn_blocking(blazer_core::tools::bash::cleanup_old_tmp_files);
+
     // Refresh the models.dev catalog cache in the background if it's stale, so
     // DIRECT mode (no server) resolves per-model context/vision from a fresh
     // catalog instead of an empty/old cache. The server already does this; the

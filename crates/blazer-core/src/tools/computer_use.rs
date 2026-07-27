@@ -142,7 +142,10 @@ pub fn resolve_output_path(args: &ScreenshotArgs) -> PathBuf {
             .join("computer_use")
             .join(screenshot_filename());
     }
-    std::env::temp_dir().join(screenshot_filename())
+    // No caller-supplied destination: fall back to the shared scratch dir so the
+    // screenshot lands under the same 7-day retention sweep as every other tool
+    // output (see bash::blazer_tmp_dir / cleanup_old_tmp_files).
+    crate::tools::bash::blazer_tmp_dir().join(screenshot_filename())
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
@@ -185,7 +188,9 @@ mod tests {
             assets_dir: None,
         };
         let path = resolve_output_path(&args);
-        assert!(path.starts_with("/tmp/"));
+        // Lands in the shared scratch dir (~/.blazer/tmp, or the system temp dir
+        // when home can't be resolved) — never a caller-controlled location.
+        assert!(path.starts_with(crate::tools::bash::blazer_tmp_dir()));
         assert!(path.extension().map_or(false, |e| e == "png"));
     }
 

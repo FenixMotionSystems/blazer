@@ -704,11 +704,9 @@ fn render_or_spill(text: String, max_chars: usize, label: &str) -> String {
     if total <= max_chars {
         return text;
     }
-    let path = std::env::temp_dir().join(format!(
-        "blazer-browser-{}-{}.txt",
-        label,
-        uuid::Uuid::new_v4()
-    ));
+    let dir = super::bash::blazer_tmp_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!("blazer-browser-{}-{}.txt", label, uuid::Uuid::new_v4()));
     if std::fs::write(&path, text.as_bytes()).is_ok() {
         let head = super::web::truncate_chars(text, max_chars);
         format!(
@@ -829,7 +827,9 @@ pub async fn browser_screenshot(
             Err(_) => (bytes, "image/png", "png", None),
         };
     let size_bytes = image_bytes.len();
-    let path = std::env::temp_dir().join(format!(
+    let dir = super::bash::blazer_tmp_dir();
+    let _ = tokio::fs::create_dir_all(&dir).await;
+    let path = dir.join(format!(
         "blazer-browser-screenshot-{}.{}",
         uuid::Uuid::new_v4(),
         extension
