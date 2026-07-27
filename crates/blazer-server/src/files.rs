@@ -1016,18 +1016,30 @@ fn extract_preview(
             Ok(_) => (None, "docx_empty".to_string()),
             Err(_) => (None, "docx_parse_failed".to_string()),
         },
-        SessionFileKind::Pdf => match pdf_extract::extract_text_from_mem(bytes) {
-            Ok(text) if !text.trim().is_empty() => {
-                (Some(truncate_preview(&text)), "parsed_pdf".to_string())
+        SessionFileKind::Pdf => {
+            // pdf-extract PANICS (not just returns Err) on many malformed /
+            // edge-case PDFs — unsupported encodings, broken content streams,
+            // huge dense datasheets. A plain match lets that unwind out of the
+            // upload handler, so the request dies with an EMPTY response: the
+            // instant "Failed to fetch" the user hit attaching ESP32 datasheets.
+            // Catch the unwind and degrade gracefully, exactly like
+            // doc_convert::pdf::pdf_to_text already does for the knowledge path.
+            let extracted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pdf_extract::extract_text_from_mem(bytes)
+            }));
+            match extracted {
+                Ok(Ok(text)) if !text.trim().is_empty() => {
+                    (Some(truncate_preview(&text)), "parsed_pdf".to_string())
+                }
+                _ => (
+                    Some(format!(
+                        "PDF stored at {}. Text extraction failed or empty; use workspace tools.",
+                        name
+                    )),
+                    "pdf_stored".to_string(),
+                ),
             }
-            _ => (
-                Some(format!(
-                    "PDF stored at {}. Text extraction failed or empty; use workspace tools.",
-                    name
-                )),
-                "pdf_stored".to_string(),
-            ),
-        },
+        }
         SessionFileKind::Image => (
             Some(format!(
                 "Image uploaded ({}). Model vision support required for native understanding.",
@@ -1116,6 +1128,23 @@ fn truncate_preview(text: &str) -> String {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn extract_preview_on_malformed_pdf_does_not_panic() {
+        // A PDF header followed by garbage: pdf-extract may Err OR panic on it.
+        // extract_preview must swallow both (catch_unwind) and report "pdf_stored"
+        // rather than unwinding out of the upload handler (which reset the
+        // connection → the instant "Failed to fetch" on datasheet uploads).
+        let garbage = b"%PDF-1.7\n<<<< broken \xff\xfe not a real pdf >>>>\n%%EOF";
+        let (preview, status) = extract_preview(
+            garbage,
+            "datasheet.pdf",
+            "application/pdf",
+            &SessionFileKind::Pdf,
+        );
+        assert_eq!(status, "pdf_stored");
+        assert!(preview.is_some());
+    }
 
     #[test]
     fn project_assets_dir_is_workspace_level() {
