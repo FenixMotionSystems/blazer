@@ -249,6 +249,30 @@ mod tests {
         assert_eq!(args.url.as_deref(), Some("https://example.com"));
     }
 
+    #[cfg(feature = "browser")]
+    #[test]
+    fn render_or_spill_passes_short_and_spills_long() {
+        // Fits → returned verbatim, no spill file.
+        let short = "small output".to_string();
+        assert_eq!(render_or_spill(short.clone(), 100, "content"), short);
+        // 0 = unlimited → never spills.
+        assert_eq!(render_or_spill("x".repeat(5000), 0, "content").len(), 5000);
+        // Exceeds → preview + pointer to a real file that holds the FULL text.
+        let big = "Z".repeat(5000);
+        let out = render_or_spill(big.clone(), 100, "snapshot");
+        assert!(out.contains("read the rest with read_file"), "got: {out}");
+        assert!(out.contains("5000 chars"), "should report the true total");
+        // Extract the spill path and confirm it holds the whole output.
+        let path = out
+            .split("saved to ")
+            .nth(1)
+            .and_then(|s| s.split(" — read").next())
+            .expect("spill path in message");
+        let written = std::fs::read_to_string(path.trim()).expect("spill file exists");
+        assert_eq!(written, big, "spill file must hold the FULL output");
+        let _ = std::fs::remove_file(path.trim());
+    }
+
     // Reported live 2026-07-01: browser_content dumped a whole page's stripped
     // text into the prompt with no cap, jumping a turn from ~4k to 46k+ tokens
     // (confirmed in llama.cpp's own prompt-eval logs). Fixed by capping with the
@@ -665,6 +689,37 @@ pub mod session {
     }
 }
 
+/// Return `text` inline if it fits `max_chars`; otherwise spill the FULL output
+/// to a temp file and return a bounded preview + a pointer, so the model reads
+/// the rest incrementally with read_file instead of a huge dump at once (the
+/// "20k tokens de golpe" the user hit). Browser tools are CLIENT-side, so
+/// read_file reaches this local path — no sandbox indirection. `max_chars == 0`
+/// means unlimited, so nothing is spilled.
+#[cfg(feature = "browser")]
+fn render_or_spill(text: String, max_chars: usize, label: &str) -> String {
+    if max_chars == 0 {
+        return text;
+    }
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text;
+    }
+    let path = std::env::temp_dir().join(format!(
+        "blazer-browser-{}-{}.txt",
+        label,
+        uuid::Uuid::new_v4()
+    ));
+    if std::fs::write(&path, text.as_bytes()).is_ok() {
+        let head = super::web::truncate_chars(text, max_chars);
+        format!(
+            "{head}\n\n[Output truncated to {max_chars} of {total} chars. FULL output saved to {} — read the rest with read_file (offset/limit).]",
+            path.display()
+        )
+    } else {
+        super::web::truncate_chars(text, max_chars)
+    }
+}
+
 #[cfg(feature = "browser")]
 pub async fn browser_open(
     args: serde_json::Value,
@@ -882,7 +937,7 @@ pub async fn browser_content(
 
     let html = sess.page.content().await?;
     if args.format.as_deref() == Some("html") {
-        return Ok(super::web::truncate_chars(html, max_chars));
+        return Ok(render_or_spill(html, max_chars, "content"));
     }
     // Strip tags for text format
     let text = html
@@ -899,7 +954,7 @@ pub async fn browser_content(
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-    Ok(super::web::truncate_chars(collapsed, max_chars))
+    Ok(render_or_spill(collapsed, max_chars, "content"))
 }
 
 #[cfg(feature = "browser")]
@@ -975,7 +1030,7 @@ pub async fn browser_console(
     if messages.is_empty() {
         Ok("No console messages.".to_string())
     } else {
-        Ok(super::web::truncate_chars(messages.join("\n"), max_chars))
+        Ok(render_or_spill(messages.join("\n"), max_chars, "console"))
     }
 }
 
@@ -1114,7 +1169,7 @@ pub async fn browser_snapshot(
     if output.is_empty() {
         Ok("Accessibility tree is empty.".to_string())
     } else {
-        Ok(super::web::truncate_chars(output, max_chars))
+        Ok(render_or_spill(output, max_chars, "snapshot"))
     }
 }
 
