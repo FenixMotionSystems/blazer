@@ -1,8 +1,72 @@
 use serde::Deserialize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 static COMPUTER_USE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+// Last cursor position WE commanded. Wayland omits the real cursor from
+// screenshots (and does not expose its position to clients), but mk positions
+// the pointer ABSOLUTELY, so after a mouse_move/click we know exactly where it
+// is. Screenshots draw a synthetic crosshair here so the model can run its
+// move → screenshot → adjust → click loop with visual feedback. Cross-platform:
+// mk's own with-cursor capture uses the Windows-only GetCursorPos; this works on
+// Wayland too because it uses the coordinate we sent.
+#[cfg(feature = "computer-use")]
+static CURSOR_X: AtomicI32 = AtomicI32::new(0);
+#[cfg(feature = "computer-use")]
+static CURSOR_Y: AtomicI32 = AtomicI32::new(0);
+#[cfg(feature = "computer-use")]
+static CURSOR_KNOWN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "computer-use")]
+fn record_cursor(x: i32, y: i32) {
+    CURSOR_X.store(x, Ordering::Relaxed);
+    CURSOR_Y.store(y, Ordering::Relaxed);
+    CURSOR_KNOWN.store(true, Ordering::Relaxed);
+}
+
+#[cfg(feature = "computer-use")]
+fn last_cursor() -> Option<(i32, i32)> {
+    if CURSOR_KNOWN.load(Ordering::Relaxed) {
+        Some((
+            CURSOR_X.load(Ordering::Relaxed),
+            CURSOR_Y.load(Ordering::Relaxed),
+        ))
+    } else {
+        None
+    }
+}
+
+/// Draw a high-contrast magenta crosshair + ring at (cx, cy) onto a full-res
+/// screenshot, so the commanded cursor position is visible. Sized generously
+/// (long arms, a ring) so it survives the later pixel-budget downscale.
+#[cfg(feature = "computer-use")]
+fn draw_crosshair(img: &mut image::RgbaImage, cx: i32, cy: i32) {
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    let mark = image::Rgba([255u8, 0, 255, 255]);
+    let mut put = |x: i32, y: i32| {
+        if x >= 0 && y >= 0 && x < w && y < h {
+            img.put_pixel(x as u32, y as u32, mark);
+        }
+    };
+    let arm = 42;
+    let thick = 3;
+    let gap = 8; // leave a hole at the exact point so it isn't obscured
+    for d in gap..=arm {
+        for t in -thick..=thick {
+            put(cx + d, cy + t);
+            put(cx - d, cy + t);
+            put(cx + t, cy + d);
+            put(cx + t, cy - d);
+        }
+    }
+    // Ring so it stands out on busy backgrounds.
+    let r = 14.0;
+    for deg in 0..720 {
+        let a = (deg as f32 * 0.5).to_radians();
+        put(cx + (r * a.cos()).round() as i32, cy + (r * a.sin()).round() as i32);
+    }
+}
 
 pub fn enable_computer_use() {
     COMPUTER_USE_ENABLED.store(true, Ordering::Relaxed);
@@ -130,6 +194,34 @@ mod tests {
         let args: MouseClickArgs = serde_json::from_str(r#"{"x":100,"y":200}"#).unwrap();
         assert_eq!(args.button, "left");
     }
+
+}
+
+#[cfg(all(test, feature = "computer-use"))]
+mod crosshair_tests {
+    use super::*;
+
+    #[test]
+    fn draw_crosshair_marks_arms_leaves_center_gap_and_never_panics() {
+        let black = image::Rgba([0u8, 0, 0, 255]);
+        let magenta = image::Rgba([255u8, 0, 255, 255]);
+        let mut img = image::RgbaImage::from_pixel(200, 200, black);
+        draw_crosshair(&mut img, 100, 100);
+        // Arm pixels (beyond the gap) are marked.
+        assert_eq!(*img.get_pixel(100 + 20, 100), magenta);
+        assert_eq!(*img.get_pixel(100, 100 + 20), magenta);
+        // The exact centre is left as a gap so the target isn't obscured.
+        assert_eq!(*img.get_pixel(100, 100), black);
+        // Drawing at the very edges must clip, not panic.
+        draw_crosshair(&mut img, 0, 0);
+        draw_crosshair(&mut img, 199, 199);
+    }
+
+    #[test]
+    fn cursor_tracking_round_trips() {
+        record_cursor(640, 480);
+        assert_eq!(last_cursor(), Some((640, 480)));
+    }
 }
 
 // ─── Implementations (require `computer-use` feature) ─────────────────────
@@ -160,9 +252,26 @@ pub async fn take_screenshot(args: serde_json::Value) -> anyhow::Result<String> 
 
         // Cap to the vision pixel budget so we don't ship megapixels the model just
         // downsamples away. Decode with our `image` crate, downscale, overwrite.
-        let raw = std::fs::read(&capture_path).map_err(|e| {
+        let mut raw = std::fs::read(&capture_path).map_err(|e| {
             anyhow::anyhow!("Failed to read screenshot from {}: {}", capture_path, e)
         })?;
+
+        // Draw the commanded cursor at full resolution (before downscale, so the
+        // crosshair scales with the image). Best-effort: if decode/encode fails,
+        // ship the plain screenshot rather than error.
+        if let Some((cx, cy)) = last_cursor() {
+            if let Ok(decoded) = image::load_from_memory(&raw) {
+                let mut rgba = decoded.to_rgba8();
+                draw_crosshair(&mut rgba, cx, cy);
+                let mut buf = std::io::Cursor::new(Vec::new());
+                if image::DynamicImage::ImageRgba8(rgba)
+                    .write_to(&mut buf, image::ImageFormat::Png)
+                    .is_ok()
+                {
+                    raw = buf.into_inner();
+                }
+            }
+        }
         if let Ok((bytes, _, _)) = crate::tools::screenshot_util::downscale_to_pixel_budget(
             &raw,
             crate::tools::screenshot_util::MAX_SCREENSHOT_PIXELS,
@@ -193,6 +302,7 @@ pub async fn mouse_move(args: serde_json::Value) -> anyhow::Result<String> {
     backend
         .mouse_move(args.x, args.y, 0)
         .map_err(|e| anyhow::anyhow!("mk mouse_move via {} failed: {}", backend_name, e))?;
+    record_cursor(args.x as i32, args.y as i32);
 
     Ok(format!(
         "Mouse moved to ({}, {}) via {}",
@@ -221,6 +331,7 @@ pub async fn mouse_click(args: serde_json::Value) -> anyhow::Result<String> {
     backend
         .mouse_click(args.x, args.y, button, 0)
         .map_err(|e| anyhow::anyhow!("mk mouse_click via {} failed: {}", backend_name, e))?;
+    record_cursor(args.x as i32, args.y as i32);
 
     Ok(format!(
         "Clicked {} at ({}, {}) via {}",
