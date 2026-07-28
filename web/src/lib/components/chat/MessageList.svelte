@@ -736,6 +736,17 @@
   border-color: rgba(155,135,255,0.28);
 }
 
+/* Mobile: WhatsApp/ChatGPT-style layout. The speaker avatar (+ its 16px gap and
+   the wide 40px side padding) ate most of the width on a ~396px viewport. Drop
+   the avatar and tighten padding so the bubble reclaims that space; alignment
+   (user turns stay right, row-reverse) + the meta label still say who's talking.
+   The assistant keeps full width so code blocks and tables aren't crushed. */
+@media (max-width: 640px) {
+  .msg-wrap { padding: 6px 12px; gap: 0; }
+  .msg-ava { display: none; }
+  .msg-wrap.user .msg-body { max-width: 88%; }
+}
+
 /* Inside bubble: code blocks rendered via @html */
 :global(.bubble code) {
   font-family: var(--font-mono); font-size: 12.5px;
