@@ -731,20 +731,26 @@
 .msg-wrap:hover .bubble {
   border-color: var(--border-2);
 }
+/* User bubble: glassmorphism — frosted accent glass over the chat background,
+   with a top inset highlight + soft shadow so it reads as a raised pane rather
+   than a flat fill. Keeps the accent tint so a user turn is still recognisable. */
 .msg-wrap.user .bubble {
-  background: linear-gradient(135deg, rgba(155,135,255,0.14), rgba(155,135,255,0.08));
-  border-color: rgba(155,135,255,0.28);
+  background: linear-gradient(135deg, rgba(155,135,255,0.16), rgba(155,135,255,0.05));
+  backdrop-filter: blur(12px) saturate(150%);
+  -webkit-backdrop-filter: blur(12px) saturate(150%);
+  border-color: rgba(255,255,255,0.16);
+  box-shadow: 0 4px 18px rgba(80,60,160,0.14), inset 0 1px 0 rgba(255,255,255,0.10);
 }
 
 /* Mobile: WhatsApp/ChatGPT-style layout. The speaker avatar (+ its 16px gap and
    the wide 40px side padding) ate most of the width on a ~396px viewport. Drop
-   the avatar and tighten padding so the bubble reclaims that space; alignment
-   (user turns stay right, row-reverse) + the meta label still say who's talking.
-   The assistant keeps full width so code blocks and tables aren't crushed. */
+   the avatar; keep a notable side margin so a right-aligned user turn and a
+   left-aligned assistant turn read as clearly opposite sides. The assistant
+   keeps near-full width so code blocks and tables aren't crushed. */
 @media (max-width: 640px) {
-  .msg-wrap { padding: 6px 12px; gap: 0; }
+  .msg-wrap { padding: 7px 16px; gap: 0; }
   .msg-ava { display: none; }
-  .msg-wrap.user .msg-body { max-width: 88%; }
+  .msg-wrap.user .msg-body { max-width: 85%; }
 }
 
 /* Inside bubble: code blocks rendered via @html */
